@@ -30,7 +30,6 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
-import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.ConsistencyConfig;
@@ -105,7 +104,7 @@ class IndexCommitHistoryReconciliationIntegrationTest {
             var c = file(table, "c", 31);
             table.newAppend().appendFile(c).commit();
             String base = snapshot(table);
-            seed(indexes, claims, updated, base, table.schema());
+            seed(db, indexes, claims, updated, base, table.schema());
 
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
             var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(db),
@@ -122,9 +121,20 @@ class IndexCommitHistoryReconciliationIntegrationTest {
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
                 var services = new IndexBuildServices(builds, null);
                 var context = new IndexCommitContext(indexes, services, resolver);
-                var refresh = new IndexGenerationRefresher(context, null);
-                assertThat(refresh.refresh(indexes.findIndex(INDEX).orElseThrow(), new IndexRefreshInput(base,
-                        List.of(info(updated), info(c)), List.of(updated.location()), true))).isTrue();
+                var initial = indexes.findIndex(INDEX).orElseThrow();
+                assertThat(new IndexGenerationRefresher(context, null).refresh(initial, new IndexRefreshInput(base,
+                        List.of(info(updated), info(c)), List.of(updated.location()), true))).isFalse();
+                try (var ddl = new org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor(
+                        new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver),
+                        null, null)) {
+                    ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(INDEX,
+                            org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")),
+                            new org.pangrova.query.api.session.QuerySession("scalar-history-rebuild", Map.of(),
+                                    new org.pangrova.security.api.identity.UserIdentity(
+                                            "builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, java.util.Optional.empty(),
+                                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory()
+                                            .capture()));
+                }
                 verify(indexes, serializer, base, 1, List.of(updated, c), 18, 31);
                 try (var handler = new IndexCommitHandler(context, null,
                         new MaintenanceLeaderElection(new InMemoryDistributedLease(), "history-commit"), 16);
@@ -276,7 +286,8 @@ class IndexCommitHistoryReconciliationIntegrationTest {
                 .withFileSizeInBytes(table.io().newInputFile(path).getLength()).build();
     }
 
-    private static void seed(JdbcIndexMetadataStore indexes, JdbcIndexBuildClaimRepository claims,
+    private static void seed(DataSource db, JdbcIndexMetadataStore indexes,
+                             JdbcIndexBuildClaimRepository claims,
                              DataFile data, String snapshot, Schema schema) {
         Instant created = Instant.parse("2026-01-01T00:00:00Z");
         var descriptor = new IndexDescriptor(INDEX, INDEX, "cat", "db", "items", List.of("id"),
@@ -287,10 +298,9 @@ class IndexCommitHistoryReconciliationIntegrationTest {
         assertThat(claims.tryClaim(INDEX, 0, "legacy-writer", Instant.now())).isTrue();
         indexes.registerIndexFile("legacy-writer", new IndexFileMapping(INDEX, data.location(), "legacy:" + INDEX,
                 data.recordCount(), 1, "a".repeat(64), 0, snapshot, 0, created, 0));
-        indexes.publishIndexGeneration(new IndexPublicationRequest(INDEX, INDEX, 0, snapshot, "BTREE",
-                new IndexGenerationFormat(ScalarIndexArtifactFormat.ID, ScalarIndexArtifactFormat.MAJOR,
-                        ScalarIndexArtifactFormat.MINOR, ScalarIndexArtifactFormat.SCHEMA_SHA256,
-                        "unqualified-scalar-writer"), 1, created, created.plusSeconds(1)));
+        indexes.publishIndexGeneration(new IndexPublicationRequest(INDEX, INDEX, "a".repeat(64), 0,
+                snapshot, "BTREE", IndexGenerationFormat.currentScalar(), 1, created, created.plusSeconds(1)));
+        ScalarHistoricalPublicationFixture.makeHistorical(db, INDEX, "unqualified-scalar-writer");
     }
 
     private static Map<String, String> physicalPaths(JdbcIndexMetadataStore indexes, int generation) {

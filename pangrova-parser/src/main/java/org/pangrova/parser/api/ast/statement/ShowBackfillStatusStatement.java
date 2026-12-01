@@ -7,7 +7,7 @@ import org.pangrova.parser.api.enums.StatementType;
 /**
  * Represents SHOW BACKFILL STATUS ON table.
  *
- * <p>Returns the current status of backfill operations on the specified table.
+ * <p>Returns the current status of backfill operations on the specified table.</p>
  */
 public record ShowBackfillStatusStatement(Identifier tableName) implements Statement {
 

@@ -254,9 +254,9 @@ class JdbcScalarIndexAuthorityTest extends ContainerTestBase {
     }
 
     private static IndexPublicationRequest publication(IndexDescriptor descriptor) {
-        return new IndexPublicationRequest(descriptor.indexId(), descriptor.indexId(),
+        return new IndexPublicationRequest(descriptor.indexId(), descriptor.indexId(), "a".repeat(64),
                 descriptor.generation(), descriptor.buildSnapshotId(), descriptor.indexType().name(),
-                new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "test-writer"),
+                IndexGenerationFormat.currentScalar(),
                 0, descriptor.updatedAt(), descriptor.updatedAt().plusMillis(1));
     }
 

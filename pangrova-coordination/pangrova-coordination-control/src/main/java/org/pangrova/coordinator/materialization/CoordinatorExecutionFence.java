@@ -18,7 +18,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
  * <p>A fence never outlives the anchor's current lease: the repository checks
  * {@code anchor.expires_at >= lease_expires_at} when the attempt is reserved.
  * Publication additionally requires the anchor and leader lease to be live, so
- * a fence whose query was taken over can never publish.
+ * a fence whose query was taken over can never publish.</p>
  */
 public final class CoordinatorExecutionFence implements LeaseService, FenceValidator {
 

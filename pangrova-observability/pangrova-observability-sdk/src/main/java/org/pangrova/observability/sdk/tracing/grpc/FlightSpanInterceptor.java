@@ -20,7 +20,7 @@ import org.pangrova.observability.sdk.tracing.otel.OtelContextWrapper;
  *
  * <p>Extracts W3C traceparent from gRPC metadata, creates a SERVER span for each
  * Flight operation (DoGet, DoPut, DoExchange, etc.), and records method name,
- * ticket information, gRPC status code, and call duration as span attributes.
+ * ticket information, gRPC status code, and call duration as span attributes.</p>
  */
 public final class FlightSpanInterceptor implements ServerInterceptor {
 

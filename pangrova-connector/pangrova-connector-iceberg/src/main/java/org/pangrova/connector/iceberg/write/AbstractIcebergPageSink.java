@@ -45,11 +45,11 @@ import java.util.function.Consumer;
  *
  * <p>For unpartitioned tables, rows are written directly to a single data
  * file. For partitioned tables, rows are buffered in memory and grouped
- * by partition key at commit time, producing one data file per partition.
+ * by partition key at commit time, producing one data file per partition.</p>
  *
- * <p>Subclasses provide the metadata collection strategy via {@link #collectCommitMetadata()}.
+ * <p>Subclasses provide the metadata collection strategy via {@link #collectCommitMetadata()}.</p>
  *
- * <p>Not thread-safe: instances are confined to a single writer thread.
+ * <p>Not thread-safe: instances are confined to a single writer thread.</p>
  */
 @NotThreadSafe
 abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink

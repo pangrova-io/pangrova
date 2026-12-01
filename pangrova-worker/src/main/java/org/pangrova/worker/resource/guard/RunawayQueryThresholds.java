@@ -35,7 +35,7 @@ public record RunawayQueryThresholds(
         return maxMemoryBytes > 0;
     }
 
-    /** @return true when at least one dimension is enforced. */
+    /** {@return true when at least one dimension is enforced.} */
     public boolean enforcesAnything() {
         return enforcesCpuTime() || enforcesScannedBytes()
                 || enforcesScannedRows() || enforcesMemory();

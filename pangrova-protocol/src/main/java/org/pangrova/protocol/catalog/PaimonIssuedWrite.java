@@ -88,6 +88,9 @@ public record PaimonIssuedWrite(byte[] canonicalSeal, PaimonRetainedPublication.
     @Override public String uri() { return root.scope().tableRoot() + "/bucket-0/" + dataPrefix + generation() + ".parquet"; }
     @Override public String executionId() { return seal().getAttempt().getQueryOrJobId(); }
     @Override public String taskId() { return seal().getAttempt().getTaskId(); }
+    public String originalOwnerId() { return seal().getAttempt().getExecutionOwner().getOwnerId(); }
+    public String attemptSha256() { return Sha256Digests.sha256Hex(seal().getAttempt().toByteArray()); }
+    public long deadlineEpochMs() { return seal().getDeadlineEpochMs(); }
     @Override public String generation() { return generation(seal()); }
 
     private static String generation(TaskAdmissionSealRequest seal) {

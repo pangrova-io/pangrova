@@ -15,6 +15,9 @@ import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotFileDelta;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.SnapshotRelation;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -156,18 +159,30 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         String currentSnapshot = snapshotMetadata.currentSnapshotId().orElse(null);
         IndexGenerationManifest active = deps.metadataStore()
                 .findActiveIndexGeneration(descriptor.indexId()).orElse(null);
+        if (missingScalarPublication(descriptor, active)) {
+            markIndexStale(descriptor, "missing_active_generation_manifest");
+            return;
+        }
         if (currentSnapshot == null || currentSnapshot.isBlank()) {
-            reconcileEmpty(descriptor, config, active, accessors);
+            reconcileCurrentEmpty(descriptor, config, fullReplacement, active, accessors, snapshotMetadata);
             return;
         }
-        if (!descriptor.indexType().requiresNativeArtifact() && active != null && active.sourceSnapshot().isBlank()
-                && !matchesEmptyBase(descriptor, currentSnapshot, active, accessors)) {
-            markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
-            return;
-        }
+        if (!admitScalarSource(descriptor, active, accessors)) return;
         fullReplacement = requiresCompleteReplacement(descriptor, fullReplacement, currentSnapshot, accessors);
         if (active == null && descriptor.state() == IndexState.READY) {
             markIndexStale(descriptor, "missing_active_generation_manifest");
+            return;
+        }
+        if (NativeSourceTransition.isEmptyBase(descriptor, active)) {
+            reconcileNativeFirstSnapshot(descriptor, config, currentSnapshot, active, accessors, snapshotMetadata);
+            return;
+        }
+        if (isCurrentNative(descriptor, active, currentSnapshot)) {
+            reconcileCurrentNative(descriptor, config, fullReplacement,
+                    currentSnapshot, active, accessors, snapshotMetadata);
+            return;
+        }
+        if (!admitForwardNativeSource(descriptor, active, currentSnapshot, accessors)) {
             return;
         }
         if (reconcileCurrentScalarCoverage(descriptor, config, fullReplacement, currentSnapshot,
@@ -187,17 +202,91 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                 active, advance, snapshotMetadata);
     }
 
-    private static boolean matchesEmptyBase(IndexDescriptor descriptor, String currentSnapshot,
-            IndexGenerationManifest active, ConnectorAccessorResolver accessors) {
-        var selected = accessors.selectScalarRead(
-                descriptor.withBuildSnapshotId(currentSnapshot, descriptor.updatedAt()));
-        return ScalarPublicationSource.matchesEmptyBase(descriptor, active, accessors, selected);
+    private boolean admitForwardNativeSource(IndexDescriptor descriptor, IndexGenerationManifest active,
+            String snapshot, ConnectorAccessorResolver accessors) {
+        return !descriptor.indexType().requiresNativeArtifact()
+                || (active == null && descriptor.lastIndexedSnapshotId() == null)
+                || admitNativeSourceTransition(descriptor, active, snapshot, accessors);
+    }
+
+    private boolean admitNativeSourceTransition(IndexDescriptor descriptor, IndexGenerationManifest active,
+            String snapshot, ConnectorAccessorResolver accessors) {
+        var observed = NativeSourceTransition.observe(
+                deps.metadataStore(), deps.buildServices(), descriptor, active, accessors, snapshot);
+        if (observed == NativeSourceTransition.Observation.UNQUALIFIED) {
+            markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
+        }
+        return observed == NativeSourceTransition.Observation.QUALIFIED;
+    }
+
+    private void reconcileNativeFirstSnapshot(IndexDescriptor descriptor, ConsistencyConfig config,
+            String snapshot, IndexGenerationManifest active, ConnectorAccessorResolver accessors,
+            SnapshotAwareMetadata snapshotMetadata) {
+        if (!config.autoRebuildEnabled()) {
+            var observation = NativeSourceTransition.observe(deps.metadataStore(), deps.buildServices(),
+                    descriptor, active, accessors, snapshot);
+            if (observation != NativeSourceTransition.Observation.UNAVAILABLE) {
+                markIndexStale(descriptor, observation == NativeSourceTransition.Observation.QUALIFIED
+                        ? "source_empty_to_snapshot" : IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
+            }
+            return; // Never retire a retained logical empty publication merely because data arrived.
+        }
+        var target = snapshotMetadata.listFilesAtSnapshot(snapshot).stream()
+                .map(IndexConsistencyChecker::toDataFileInfo).toList();
+        if (generationRefresher.refresh(descriptor, new IndexRefreshInput(snapshot, target, List.of(), true))
+                && lifecycleMetrics != null) {
+            lifecycleMetrics.recordConsistencyRebuild();
+        }
+    }
+
+    private static boolean isCurrentNative(IndexDescriptor descriptor,
+            IndexGenerationManifest active, String snapshot) {
+        return active != null && descriptor.indexType().requiresNativeArtifact()
+                && active.sourceSnapshot().equals(snapshot);
+    }
+
+    private void reconcileCurrentEmpty(IndexDescriptor descriptor, ConsistencyConfig config,
+            boolean fullReplacement, IndexGenerationManifest active, ConnectorAccessorResolver accessors,
+            SnapshotAwareMetadata snapshotMetadata) {
+        if (descriptor.indexType().requiresNativeArtifact()) {
+            if (active != null && !NativeSourceTransition.isEmptyBase(descriptor, active)) {
+                if (admitNativeSourceTransition(
+                        descriptor, active, SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT, accessors)) {
+                    // Even a known owner with no current physical snapshot is
+                    // not a nonempty current coverage proof.
+                    markIndexStale(descriptor, "source_snapshot_unavailable");
+                }
+                return;
+            }
+            reconcileCurrentNative(descriptor, config, fullReplacement,
+                    SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT, active, accessors, snapshotMetadata);
+        } else if (admitScalarSource(descriptor, active, accessors)) {
+            reconcileEmpty(descriptor, config, active, accessors);
+        }
+    }
+
+    private static boolean missingScalarPublication(IndexDescriptor descriptor, IndexGenerationManifest active) {
+        return !descriptor.indexType().requiresNativeArtifact() && active == null
+                && descriptor.state() == IndexState.READY;
+    }
+
+    private boolean admitScalarSource(IndexDescriptor descriptor, IndexGenerationManifest active,
+            ConnectorAccessorResolver accessors) {
+        if (descriptor.indexType().requiresNativeArtifact()
+                || (active == null && descriptor.lastIndexedSnapshotId() == null)) {
+            return true;
+        }
+        var observed = ScalarPublicationSource.observeCurrent(
+                deps.metadataStore(), descriptor, active, accessors);
+        if (observed == ScalarPublicationSource.Observation.UNQUALIFIED) {
+            markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
+        }
+        return observed == ScalarPublicationSource.Observation.QUALIFIED;
     }
 
     /** No snapshot ID is not sufficient evidence that an index has zero physical members. */
     private void reconcileEmpty(IndexDescriptor descriptor, ConsistencyConfig config,
             IndexGenerationManifest active, ConnectorAccessorResolver accessors) {
-        if (descriptor.indexType().requiresNativeArtifact()) return;
         var selected = ScalarPublicationSource.current(descriptor, accessors).orElse(null);
         if (selected != null && selected.state() == ReadSnapshotState.SNAPSHOT) {
             return; // The source advanced after currentSnapshotId was observed.
@@ -209,7 +298,7 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             return;
         }
         if (!ScalarPublicationSource.current(descriptor, accessors)
-                .filter(current -> ScalarPublicationSource.sameSelection(selected, current)).isPresent()) {
+                .filter(current -> IndexSourceSelection.sameSelection(selected, current)).isPresent()) {
             return; // The exact empty observation changed while validating its inventory.
         }
         var complete = completeScalarCoverage(descriptor, config, "", active, List.of());
@@ -223,6 +312,79 @@ public final class IndexConsistencyChecker implements AutoCloseable {
                 && lifecycleMetrics != null) {
             lifecycleMetrics.recordConsistencyRebuild();
         }
+    }
+
+    /**
+     * Reconciles the current Native publication only after exact selected
+     * incarnation and schema evidence. Missing provider evidence is not zero
+     * coverage; a known unqualified publication needs an explicit rebuild.
+     */
+    private void reconcileCurrentNative(IndexDescriptor descriptor, ConsistencyConfig config,
+            boolean fullReplacement, String snapshot, IndexGenerationManifest active,
+            ConnectorAccessorResolver accessors, SnapshotAwareMetadata snapshotMetadata) {
+        var selected = qualifiedNativeSelection(descriptor, snapshot, active, accessors).orElse(null);
+        if (selected == null) return;
+        var incompatible = IndexGenerationAdmission.incompatibility(descriptor, active);
+        if (incompatible.isPresent() && !config.autoRebuildEnabled()) {
+            if (nativeObservationCurrent(descriptor, snapshot, active, accessors, selected)) {
+                markIndexStale(descriptor, incompatible.orElseThrow());
+            }
+            return;
+        }
+        boolean replace = fullReplacement || incompatible.isPresent();
+        var target = selected.state() == ReadSnapshotState.EMPTY ? List.<SnapshotDataFile>of()
+                : snapshotMetadata.listFilesAtSnapshot(snapshot);
+        var indexed = resolveCoverage(descriptor, active, replace);
+        if (indexed.isEmpty() || !nativeObservationCurrent(descriptor, snapshot, active, accessors, selected)) {
+            return;
+        }
+        var coverage = new IndexSnapshotCoverage(target, indexed.orElseThrow());
+        completeCoverageReconciliation(descriptor, config, replace, snapshot, active, null, coverage);
+    }
+
+    private Optional<ConnectorReadSelection> qualifiedNativeSelection(IndexDescriptor descriptor,
+            String snapshot, IndexGenerationManifest active, ConnectorAccessorResolver accessors) {
+        if (active != null && active.generation() != descriptor.generation()) return Optional.empty();
+        var selected = currentNativeSelection(descriptor, snapshot, accessors).orElse(null);
+        if (selected == null) return Optional.empty();
+        if (active == null) {
+            if (descriptor.state() == IndexState.READY
+                    && nativeObservationCurrent(descriptor, snapshot, null, accessors, selected)) {
+                markIndexStale(descriptor, "missing_active_generation_manifest");
+            }
+            return Optional.empty();
+        }
+        var expected = deps.buildServices().aiNative().publishedSourceIdentity(descriptor, active);
+        if (!active.sourceSnapshot().equals(snapshot)
+                || expected.filter(selected.sourceIdentity()::equals).isEmpty()
+                || !IndexSourceSelection.matchesDeclaration(descriptor, selected)) {
+            if (nativeObservationCurrent(descriptor, snapshot, active, accessors, selected)) {
+                markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
+            }
+            return Optional.empty();
+        }
+        return Optional.of(selected);
+    }
+
+    private static Optional<ConnectorReadSelection> currentNativeSelection(IndexDescriptor descriptor,
+            String snapshot, ConnectorAccessorResolver accessors) {
+        return accessors.selectCurrentRead(descriptor.catalogName(),
+                        new SchemaTableName(descriptor.schemaName(), descriptor.tableName()))
+                .filter(selected -> selected.schemaIdentity().isPresent())
+                .filter(selected -> SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(snapshot)
+                        ? selected.state() == ReadSnapshotState.EMPTY
+                        : selected.state() == ReadSnapshotState.SNAPSHOT
+                            && snapshot.equals(Long.toString(selected.snapshotId().orElseThrow())));
+    }
+
+    private boolean nativeObservationCurrent(IndexDescriptor descriptor, String snapshot,
+            IndexGenerationManifest active, ConnectorAccessorResolver accessors, ConnectorReadSelection selected) {
+        return currentNativeSelection(descriptor, snapshot, accessors)
+                .filter(current -> IndexSourceSelection.sameSelection(selected, current))
+                .isPresent()
+                && deps.metadataStore().findActiveIndexGeneration(descriptor.indexId())
+                        .equals(Optional.ofNullable(active))
+                && deps.metadataStore().findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent();
     }
 
     private Optional<Boolean> completeScalarCoverage(IndexDescriptor descriptor, ConsistencyConfig config,
@@ -272,11 +434,19 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             return;
         }
         var coverage = new IndexSnapshotCoverage(target, indexed.orElseThrow());
+        completeCoverageReconciliation(descriptor, config, fullReplacement, currentSnapshot, active, advance,
+                coverage);
+    }
+
+    private void completeCoverageReconciliation(IndexDescriptor descriptor, ConsistencyConfig config,
+            boolean fullReplacement, String currentSnapshot, IndexGenerationManifest active,
+            SnapshotAwareMetadata.SnapshotAdvance advance, IndexSnapshotCoverage coverage) {
         recordCoverage(descriptor, config, currentSnapshot, coverage);
         boolean currentManifest = active != null && active.sourceSnapshot().equals(currentSnapshot);
         if (descriptor.state() == IndexState.READY && !fullReplacement && coverage.exact() && currentManifest) {
             return;
         }
+        boolean forward = advance != null && advance.relation() == SnapshotRelation.LEFT_ANCESTOR;
         var delta = !fullReplacement && forward && coverage.proves(advance.delta())
                 ? advance.delta() : coverage.replacement();
         refreshSnapshot(descriptor, config, fullReplacement || currentManifest, currentSnapshot, active, delta);

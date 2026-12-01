@@ -305,7 +305,7 @@ a refreshing official OSS `CredentialsProvider` directly to the provider.
 | `worker.file.storage.s3.prefix` | string | `pangrova/ai-files` | Tenant-partitioned object prefix; `..` and absolute prefixes are rejected |
 | `worker.file.storage.s3.sse` | string | — | Required `AES256` or `aws:kms`; publication fails when HEAD does not prove the selected encryption |
 | `worker.file.storage.s3.kms-key-id` | string | — | Required for `aws:kms`; aliases are rejected because returned object metadata cannot prove alias identity |
-| `worker.file.storage.s3.expected-bucket-owner` | string | empty | Optional AWS account owner guard applied to PUT, HEAD and GET |
+| `worker.file.storage.s3.expected-bucket-owner` | string | empty | Optional AWS account owner guard for governed S3; required by the private exact managed FILE route. Preserved on supported object and multipart operations |
 | `worker.file.storage.s3.path-style-access` | bool | `false` | Enable only for an S3-compatible service that requires path-style addressing |
 | `worker.file.storage.oss.bucket` | string | — | Required for OSS: dedicated bucket that has never enabled versioning; enabled and suspended versioning are rejected before PUT |
 | `worker.file.storage.oss.region` | string | — | Required OSS signing region, for example `cn-hangzhou` |

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.system;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -41,6 +42,7 @@ public final class IcebergFilesSystemTable implements ConnectorSystemTable {
         if (table.currentSnapshot() == null) {
             return List.of();
         }
+        IcebergManifestCompatibility.requireSelected(table, table.currentSnapshot());
         List<TypedRow> rows = new ArrayList<>();
         try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
             for (FileScanTask task : tasks) {

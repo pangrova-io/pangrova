@@ -20,6 +20,9 @@ final class JdbcScalarManifestCoverage {
     private JdbcScalarManifestCoverage() {}
 
     static ScalarGenerationCoverage read(Connection connection, IndexGenerationManifest manifest) throws SQLException {
+        if (manifest.scalarSourceAuthority().filter(authority -> authority.verifies(manifest)).isEmpty()) {
+            return new ScalarGenerationCoverage(ScalarGenerationCoverage.State.INCONSISTENT, Optional.empty());
+        }
         try {
             var streamed = readOrdered(connection, manifest);
             if (streamed.isPresent()) return streamed.orElseThrow();

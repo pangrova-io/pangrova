@@ -111,7 +111,7 @@ public final class AiInvocationOperatorBinder {
         return switch (operation) {
             case TEXT_GENERATION -> BuiltInCapabilityCatalog.aiTextGenerationPlanRef();
             case MULTIMODAL_GENERATION ->
-                    BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
+                BuiltInCapabilityCatalog.aiMultimodalGenerationPlanRef();
             case EMBEDDING -> BuiltInCapabilityCatalog.aiEmbeddingPlanRef();
         };
     }

@@ -23,7 +23,12 @@ class PaimonCatalogSystemRowParityTest {
             var data = PaimonAppendManifestClosureTest.table(catalog);
             PaimonAppendManifestClosureTest.append(data, 55L);
             var snapshot = data.snapshotManager().latestSnapshot();
-            verify(new SnapshotsTable(data), PaimonCatalogSystemTables.snapshotRow(snapshot));
+            var row = PaimonCatalogSystemTables.snapshotRow(snapshot);
+            var type = PaimonCatalogSystemTables.rowType(PaimonCatalogSystemTables.View.SNAPSHOTS);
+            assertThat(type).isEqualTo(SnapshotsTable.TABLE_TYPE);
+            assertThat(row.getFieldCount()).isEqualTo(type.getFieldCount()).isEqualTo(16);
+            assertThat(type.getFieldNames()).endsWith("operation", "writer_version");
+            verify(new SnapshotsTable(data), row);
             verify(new SchemasTable(data), PaimonCatalogSystemTables.schemaRow(data.schemaManager().schema(data.schema().id())));
         }
     }

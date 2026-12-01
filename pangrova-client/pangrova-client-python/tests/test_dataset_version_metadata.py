@@ -79,20 +79,31 @@ class DatasetVersionMetadataTest(unittest.TestCase):
         self.assertTrue(all(request[2]["Authorization"] == "Bearer metadata-fixture-token"
                             for request in fixture.requests))
 
-    def test_legacy_version_absence_is_unknown_and_materialized_helper_unchanged(self):
+    def test_missing_lineage_cannot_be_treated_as_successful_current_metadata(self):
         payload = _version()
         payload.pop("sourceVersions")
+        with self.assertRaises(ProtocolError):
+            self._status(payload)
+
+    def test_materialized_and_retired_metadata_preserve_enrolled_lineage(self):
+        payload = _version()
         payload.update(state="PUBLISHED", generation="generation", manifestSha256="b" * 64,
                        splitRowCounts={"all": 3}, orderVersion="artifact-manifest-order-v1",
-                       epoch=0, jobId="job", readStrategy="MATERIALIZED", readCapability="MATERIALIZED_RANGE")
+                       epoch=0, jobId="job", readStrategy="MATERIALIZED", readCapability="MATERIALIZED_RANGE",
+                       sourceVersions=payload["sourceVersions"][:1])
         fixture = self._fixture(payload)
         with coordinator(fixture, (self.cert, self.key)) as url:
             with Client(url, token="metadata-fixture-token", ca_file=self.cert) as client:
                 status = get_dataset_version_status(client, "lake", "training", "samples", 7)
-                self.assertIsNone(status.source_versions)
+                self.assertEqual(status.source_versions, (
+                    DatasetSourceVersion("lake.raw.a", "ICEBERG", "9007199254740993"),))
                 manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
                 self.assertEqual(manifest.row_count, 3)
                 self.assertEqual(manifest.manifest_sha256, "b" * 64)
+                payload["state"] = "RETIRED"
+                retired = get_dataset_version_status(client, "lake", "training", "samples", 7)
+                self.assertEqual(retired.state, "RETIRED")
+                self.assertEqual(retired.source_versions, status.source_versions)
 
     def test_rejects_unbounded_ambiguous_or_physical_source_metadata(self):
         entries = _version()["sourceVersions"]

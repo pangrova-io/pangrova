@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StageSourceSelection;
@@ -73,7 +75,7 @@ class StageImportFileDeclarationTest {
                 "catalog-incarnation", 1, 0);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice",
                 UUID.randomUUID(), Instant.EPOCH, "profile", UUID.randomUUID(), 1, destination,
-                "b".repeat(64), StageSourceSelection.discoverCurrent(List.of("a.png")));
+                "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT, StageSourceSelection.discoverCurrent(List.of("a.png")));
         var source = new StageImportManifest.Source("a.png", "version", "etag", 7);
         var manifest = submission.manifest(Instant.EPOCH, List.of(source));
         var object = new BlobObjectId(Sha256Digests.sha256Hex("tenant"), "c".repeat(64), source.sizeBytes());

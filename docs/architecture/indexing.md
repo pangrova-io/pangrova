@@ -492,35 +492,42 @@ matching a human-readable algorithm name is insufficient.
 
 ## Selected scalar source identity
 
-The semantic scalar writer `pangrova-scalar-selected-source-v3` stores the
-connector's exact selected immutable source identity in the existing generation
-manifest `source_id`. Numeric snapshot IDs, table names and data-file paths are
-not table incarnation identities. Query admission requires that writer and the
-same selected identity, snapshot and indexed-column schema; the L2 mapping
-lookup rechecks the immutable ACTIVE manifest generation, snapshot, writer and
-source ID. An unavailable or mismatched publication leaves the ordinary scan
-intact. Native retrieval continues to use its typed qualified-table source ID
-and its existing artifact contracts.
+The semantic scalar writer `pangrova-scalar-selected-source-owner-v4` stores
+the connector's exact selected immutable source identity in the existing
+generation manifest `source_id`, together with its independently validated
+physical owner and canonical source-authority header digest. Numeric snapshot
+IDs, table names and file paths are not table incarnation identities. The
+single full manifest digest begins with that same canonical header and commits
+the exact mapping transcript; owner qualification is constant-sized and does
+not scan the old mappings. Query admission requires the current writer,
+verified header, exact selected identity, snapshot and indexed-column schema;
+the repeatable-read L2 lookup checks the exact ACTIVE publication and its header
+once per selected index, not once per data file. Unavailable or mismatched
+evidence preserves the ordinary scan. Native retrieval retains its separate
+qualified-table source and artifact contracts.
 
-A manifest without the current scalar envelope identity (format ID, version
-and schema digest), semantic selected-source writer and typed artifact identity
-is unqualified. Maintenance must create a fresh generation from the complete
-connector-validated selected inventory rather than relabel or copy its mappings.
-The candidate lookup and repeatable-read artifact selection require the same
-canonical format, exact generation, snapshot, selected source identity and
-scalar index type. There is no path-only mapping/coverage query or optional
-snapshot selection; unavailable evidence leaves the ordinary scan intact. The old generation and
-artifact references remain under the established retention lifecycle. A
-compatible READY forward refresh may reuse immutable scalar file mappings only
-with the retained source identity, same physical/schema owner and field-ID
+The owner witness is obtained from the connector's exact selected read before
+build and rechecked before publication. It survives ordinary expiry of an
+older scalar construction snapshot. Maintenance may then fully rebuild the
+complete current inventory only under the same authenticated physical owner;
+it cannot silently bind a replacement table or infer a previous owner from a
+snapshot number, path, table name or selected-source hash. Unknown historical
+writers and invalid owner headers remain unqualified and require explicit
+authorized rebuild. Previous scalar manifests and Native manifests have no
+invented owner witness, and the scalar artifact bytes themselves are unchanged.
+
+The old generation and artifacts remain under the established retention
+lifecycle. A compatible READY forward refresh may reuse immutable scalar file
+mappings only with the retained source identity, same physical/schema owner and field-ID
 namespace, connector-proved pairwise scalar values, and a complete forward file
 delta matching both inventories and published base coverage. Iceberg uses its
 immutable physical file values. Paimon permits append-only reuse only with both
 exact selected raw snapshots, the same physical owner, schema ID, declaration
 and options, no merged/deletion-vector read, and equal complete retained SDK
 file metadata. Selected-source field IDs alone are not reuse evidence.
-An unavailable prior proof, unsupported reuse contract or unqualified mapping
-set takes the full replacement path. STALE generations normally rebuild in
+When the original physical owner is verified, an unavailable retained mapping
+proof, unsupported reuse contract or unqualified mapping set takes the full
+replacement path. STALE generations normally rebuild in
 full. The sole destructive reuse exception is a scalar Iceberg v2 generation
 invalidated by a source DELETE/MERGE commit: complete forward selected
 inventories, unchanged file metadata and sequence numbers, and ordinary
@@ -534,14 +541,10 @@ ordinary retained splits still apply the target snapshot's row visibility.
 This does not enable row-visibility-sensitive Paimon reuse or new Native
 retrieval routes; hosted Native execution/provider qualification is separate.
 
-Upgrade coordinators that publish and consume scalar index generations together
-before admitting v3 publications. Old coordinators admit only the v2 writer
-and cannot consume v3 artifacts through ordinary scalar query admission; new
-coordinators reject v1/v2. Mixed-version scalar indexing maintenance is not
-supported: quiesce old writers and maintenance before replacement, and do not
-downgrade with active v3 publications without explicitly rebuilding under the
-older contract. There is no change to the artifact wire bytes, database schema
-or Native source identity.
+Install migration V224 and the current scalar semantic writer together. Only
+the v4 owner-qualified publication participates in scalar index admission.
+There is no legacy writer compatibility path, artifact wire change or change
+to the Native source identity.
 
 ## Scalar build attempts
 
@@ -898,9 +901,10 @@ same ownership protocol rather than relying on schema observation as a receipt.
 
 The declared key order, exact selected source and typed value representation
 are part of scalar index semantics, not merely the byte format. The single
-current scalar writer is `pangrova-scalar-selected-source-v3`. A manifest that
-does not carry the current exact contract cannot admit pruning or mapping
-reuse. Ordinary scan, complete replacement and existing retirement barriers
+current scalar writer is `pangrova-scalar-selected-source-owner-v4`. A manifest
+without a verified selected-source/owner header cannot admit pruning, mapping
+reuse or automatic rebinding. Ordinary scan, explicit authorized rebuild where
+required, complete same-owner replacement and existing retirement barriers
 remain the authoritative behavior. Native retrieval retains its separate
 format and provenance gates.
 
@@ -915,7 +919,12 @@ require explicit authorized rebuild after qualification. Normal SQL types and
 ordinary scan execution are unaffected. Native scalar pruning still excludes
 decimal keys until the separate cross-runtime contract is verified.
 
-Automatic rebuild enumerates the target snapshot and writes all keys into a new generation; no old artifacts are copied or deleted. With periodic rebuild disabled, the checker instead marks the index STALE; explicitly rebuild it before relying on it again. Ordinary generation publication and retention govern the switch and the lifetime of older files.
+A complete automatic rebuild first verifies the original physical owner, then
+enumerates the exact target snapshot and writes all keys into a new generation.
+Only separately qualified incremental maintenance copies reusable mappings.
+Unknown owners or source declarations require explicit authorized DDL. Older
+generations are retained under the ordinary publication and reclamation
+barriers.
 
 ### Physical files versus logical pruning units
 

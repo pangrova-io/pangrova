@@ -18,6 +18,8 @@ import threading
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
+from pangrova import Client
+from pangrova.files import FileClient, FileLocation
 from test_client import CoordinatorFixture, coordinator
 from test_seekable_file import media_corpus
 
@@ -30,9 +32,17 @@ class CorpusHttpFixture:
         self.objects = {}
         self.upload_counter = 0
         self.ranges = 0
+        self.read_intervals = []
         self.part_count = 0
         self.list_calls = 0
         self.auth_forwarded = False
+
+    def register_current(self, path, local, digest):
+        self.objects[path] = {"local": local,
+                              "metadata": {"path": path, "size": local.stat().st_size,
+                                           "providerVersion": "retained-current-" + path,
+                                           "etag": '"' + digest + '"', "contentType": "application/octet-stream",
+                                           "lastModified": "2026-11-30T00:00:00Z"}}
 
     def coordinator(self, origin: str):
         fixture = CoordinatorFixture()
@@ -173,12 +183,23 @@ class CorpusHttpFixture:
                 if query.get("version") != metadata["providerVersion"] or self.headers["If-Match"] != metadata["etag"]:
                     self.send_error(412)
                     return
+                if metadata["size"] == 0:
+                    if self.headers.get("Range") is not None:
+                        self.send_error(416)
+                        return
+                    owner.read_intervals.append((path, 0, 0))
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("ETag", metadata["etag"])
+                    self.end_headers()
+                    return
                 first, last = self.headers["Range"].removeprefix("bytes=").split("-")
                 start, stop = int(first), int(last)+1
                 if not 0 <= start < stop <= metadata["size"]:
                     self.send_error(416)
                     return
                 owner.ranges += 1
+                owner.read_intervals.append((path, start, stop))
                 self.send_response(206)
                 self.send_header("Content-Range", f"bytes {start}-{stop-1}/{metadata['size']}")
                 self.send_header("Content-Length", str(stop-start))
@@ -209,6 +230,87 @@ class CorpusHttpFixture:
 
 
 class MultimodalCorpusExampleTest(unittest.TestCase):
+    @staticmethod
+    def digest_file(path):
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            while chunk := source.read(64 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def test_real_stream_example_downloads_across_fresh_windows_and_verifies_empty_version(self):
+        root = Path(__file__).resolve().parents[3]
+        example = root / "examples/python/stream_file.py"
+        tls_dir = root / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+        tls = (str(tls_dir / "localhost-cert.pem"), str(tls_dir / "localhost-key.pem"))
+        window = 64 * 1024 ** 2
+        length = window + 257
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            fixture = CorpusHttpFixture(directory)
+            source = directory / "large.source"
+            with source.open("wb") as target:
+                target.seek(length - 1)
+                target.write(b"q")
+            expected = self.digest_file(source)
+            fixture.register_current("large.bin", source, expected)
+            empty = directory / "empty.source"
+            empty.touch()
+            empty_digest = self.digest_file(empty)
+            fixture.register_current("empty.bin", empty, empty_digest)
+            with fixture.worker(tls) as worker:
+                coord = fixture.coordinator(worker)
+                with coordinator(coord, tls) as url:
+                    env = dict(os.environ, PANGROVA_URL=url, PANGROVA_TOKEN="fixture-token",
+                               PANGROVA_REST_CA=tls[0], PANGROVA_FILE_CA=tls[0])
+                    for name, size, digest in (("large.bin", length, expected), ("empty.bin", 0, empty_digest)):
+                        output = directory / (name + ".download")
+                        args = [sys.executable, str(example), "--kind", "stages", "--catalog", "lake",
+                                "--schema", "media", "--space", "landing", "--path", name,
+                                "--worker-origin", worker, "download", "--output", str(output)]
+                        run = subprocess.run(args, env=env, capture_output=True, text=True, timeout=90)
+                        self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                        self.assertIn(f"Downloaded {size} bytes; SHA256 {digest}", run.stdout)
+                        self.assertEqual(output.stat().st_size, size)
+                        self.assertEqual(self.digest_file(output), digest)
+            self.assertEqual(fixture.read_intervals, [
+                ("large.bin", 0, window), ("large.bin", window, length), ("empty.bin", 0, 0)])
+            self.assertEqual(list(fixture.grants.values()), [
+                ("large.bin", "head"), ("large.bin", "read"), ("large.bin", "read"),
+                ("empty.bin", "head"), ("empty.bin", "read")])
+
+    def test_example_consumer_stops_on_application_failure_without_retry(self):
+        root = Path(__file__).resolve().parents[3]
+        examples = root / "examples/python"
+        sys.path.insert(0, str(examples))
+        try:
+            from stream_file import consume_file
+        finally:
+            sys.path.remove(str(examples))
+        tls_dir = root / "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls"
+        tls = (str(tls_dir / "localhost-cert.pem"), str(tls_dir / "localhost-key.pem"))
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            fixture = CorpusHttpFixture(directory)
+            source = directory / "small.source"
+            source.write_bytes(b"ordinary payload")
+            fixture.register_current("small.bin", source, self.digest_file(source))
+            with fixture.worker(tls) as worker:
+                coord = fixture.coordinator(worker)
+                with coordinator(coord, tls) as url, Client(url, token="fixture-token", ca_file=tls[0]) as client:
+                    files = FileClient(client, worker_origins=[worker], ca_file=tls[0], chunk_bytes=2)
+                    version = files.stat(FileLocation("stages", "lake", "media", "landing", "small.bin"))
+                    accepted = []
+                    def process(chunk):
+                        if accepted:
+                            raise RuntimeError("Application processing failed")
+                        accepted.append(chunk)
+                    with self.assertRaisesRegex(RuntimeError, "Application processing failed"):
+                        consume_file(files, version, process)
+                    self.assertEqual(accepted, [b"or"])
+            self.assertEqual(fixture.read_intervals, [("small.bin", 0, source.stat().st_size)])
+            self.assertEqual(list(fixture.grants.values()), [("small.bin", "head"), ("small.bin", "read")])
+
     def test_real_example_uploads_four_media_types_and_checks_current_content_through_tls(self):
         root = Path(__file__).resolve().parents[3]
         example = root / "examples/python/multimodal_corpus.py"

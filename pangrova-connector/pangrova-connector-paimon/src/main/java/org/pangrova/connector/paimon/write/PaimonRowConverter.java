@@ -90,7 +90,7 @@ public final class PaimonRowConverter {
             case DECIMAL -> toDecimal(value, (DecimalType) type);
             case VARBINARY, BINARY -> toBytes(value);
             case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                    toPaimonTimestamp(value);
+                toPaimonTimestamp(value);
             case ARRAY -> toArray(value, (ArrayType) type);
             case MAP -> toMap(value, (MapType) type);
             case ROW -> toRow(value, (RowType) type);

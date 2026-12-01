@@ -4,6 +4,8 @@ import org.pangrova.connector.api.enums.SnapshotRelation;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
+import org.pangrova.coordinator.indexing.ScalarSelectedSource;
+import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.build.DataFileInfo;
@@ -18,7 +20,7 @@ import java.util.Map;
 import java.util.Set;
 
 /** One exact target inventory and optional proved immutable base mapping reuse. */
-record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileInfo> buildFiles,
+record ScalarGenerationRefreshPlan(ScalarSelectedSource target, List<DataFileInfo> buildFiles,
         List<String> removedFiles, boolean reuse, int expectedObjects) {
 
     static boolean destructiveReuseCandidate(IndexDescriptor descriptor) {
@@ -28,11 +30,19 @@ record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileI
 
     static ScalarGenerationRefreshPlan select(IndexMetadataStore store, IndexDescriptor descriptor,
             IndexRefreshInput input, ConnectorAccessorResolver accessors) {
-        var target = accessors.selectScalarSource(
+        var selected = accessors.selectScalarSource(
                 descriptor.withBuildSnapshotId(input.sourceSnapshot(), descriptor.updatedAt()));
+        var target = ScalarPublicationSource.capture(descriptor, accessors, selected);
         var active = store.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
-        var files = accessors.selectedScalarFiles(descriptor.catalogName(), target);
-        requireEmptyAuthority(descriptor, input, accessors, active, target, files);
+        var observation = ScalarPublicationSource.observe(descriptor, active, target);
+        if (observation == ScalarPublicationSource.Observation.UNQUALIFIED) {
+            throw new GenerationSourceUnqualifiedException("Scalar replacement cannot inherit another source owner");
+        }
+        if (observation != ScalarPublicationSource.Observation.QUALIFIED) {
+            throw new IllegalStateException("Scalar replacement source owner evidence is unavailable");
+        }
+        var files = accessors.selectedScalarFiles(descriptor.catalogName(), selected);
+        requireEmptyAuthority(descriptor, input, accessors, active, selected, files);
         var replacement = new ScalarGenerationRefreshPlan(target, files, List.of(), false, files.size());
         if (input.forceReplacement()
                 || (descriptor.state() != IndexState.READY && !destructiveReuseCandidate(descriptor))) {
@@ -46,7 +56,7 @@ record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileI
                 descriptor.catalogName(), descriptor.schemaName(), descriptor.tableName());
         if (metadata == null) return replacement;
         var prior = ScalarPublicationSource.retained(descriptor, active, accessors, metadata).orElse(null);
-        if (prior == null || !ScalarPublicationSource.sameReusableOwner(prior, target)) {
+        if (prior == null || !ScalarPublicationSource.sameReusableOwner(prior, selected)) {
             return replacement;
         }
         try {
@@ -68,7 +78,7 @@ record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileI
             throw new IllegalStateException("Empty index publication has no selected source authority");
         }
         if (input.emptySource().isPresent()
-                && (!ScalarPublicationSource.sameSelection(input.emptySource().orElseThrow(), target)
+                && (!IndexSourceSelection.sameSelection(input.emptySource().orElseThrow(), target)
                     || !files.isEmpty())) {
             throw new IllegalStateException("Selected empty source changed during replacement");
         }
@@ -106,7 +116,7 @@ record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileI
                 List.copyOf(oldFiles.values()), retained)) {
             return replacement;
         }
-        return new ScalarGenerationRefreshPlan(replacement.source(), added, removed, true, files.size());
+        return new ScalarGenerationRefreshPlan(replacement.target(), added, removed, true, files.size());
     }
 
     private static boolean qualifiesReuse(IndexDescriptor descriptor, ConnectorAccessorResolver accessors,
@@ -114,9 +124,9 @@ record ScalarGenerationRefreshPlan(ConnectorReadSelection source, List<DataFileI
             List<DataFileInfo> priorFiles, List<DataFileInfo> retained) {
         return destructiveReuseCandidate(descriptor)
                 ? accessors.canReuseScalarMappingValuesAfterDelete(descriptor.catalogName(), prior,
-                        replacement.source(), priorFiles, replacement.buildFiles(), retained)
+                        replacement.target().selection(), priorFiles, replacement.buildFiles(), retained)
                 : accessors.canReuseScalarMappingValues(descriptor.catalogName(), prior,
-                        replacement.source(), priorFiles, replacement.buildFiles(), retained);
+                        replacement.target().selection(), priorFiles, replacement.buildFiles(), retained);
     }
 
     private static Map<String, DataFileInfo> byPath(List<DataFileInfo> files) {

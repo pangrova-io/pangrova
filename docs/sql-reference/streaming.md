@@ -68,6 +68,13 @@ publication cycle. An empty poll can occur while records are still available.
 If the provider reports an exclusive end below the admitted range end, the batch
 fails before publication and offset acknowledgement. A record at or beyond
 the range end can establish that a compacted interval was traversed.
+Kafka can also complete an invisible tail from its actual exclusive read
+position after a successful poll, only after all returned records are
+processed and exact assignment and log bounds are revalidated. A log end
+alone never completes a range. A completed range with no decoded rows still
+finishes its original connector INSERT or MERGE sink and publishes a real
+fingerprint-bearing catalog commit before acknowledging offsets. No
+processing time or event counts are inferred from invisible offsets.
 MAINTENANCE records the actual range observation with the original write
 intent and compact commit receipt. This retains exact source format,
 record/control/row counts and observed source times through recovery.
@@ -84,7 +91,19 @@ The identifier after `FROM` selects a source provider on the Coordinator. Kafka 
 the bundled source. Its `bootstrap.servers` and `topic` settings must be nonblank.
 Without an explicit `group.id`, each creation uses its own checkpoint identity as
 the consumer group suffix. Kafka readers use byte-array deserializers and explicit
-offset commits. `FORMAT` selects a separate envelope decoder. Unknown providers,
+offset commits. Once a durable range is admitted, its exact partition assignment
+and next offset must be within the current broker log bounds. A retention
+gap or truncated log fails the batch rather than silently resetting to an
+earlier or later offset. For each new partition the Coordinator first
+reconciles existing committed publication receipts, then freezes its initial
+next offset with the source observation, before admitting work or declaring the
+stream idle. A valid group-committed position takes precedence; otherwise
+`auto.offset.reset` selects earliest, latest (the Kafka default), or none
+(fail without a group offset). Existing durable positions never use that
+policy again. Choose earliest to consume the currently retained history.
+A missing prefix of an existing checkpoint requires reconciliation, not an
+implicit reset.
+`FORMAT` selects a separate envelope decoder. Unknown providers,
 unsupported formats, and invalid required source settings fail before the definition
 is stored. Restart uses the provider identifier recorded with that definition.
 

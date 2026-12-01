@@ -1,5 +1,7 @@
 package org.pangrova.planner.metadata.catalog;
 
+import org.pangrova.table.api.ownership.TableReadAuthority;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.metadata.api.exception.MetadataResolutionException;
@@ -36,6 +38,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     private final CurrentTableStatistics persistedStatistics;
     private final Map<QualifiedTableName, ConnectorReadDiscovery> selectedDiscoveries;
     private final Map<QualifiedTableName, ConnectorReadSelection> exactSelections;
+    private final Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments;
     private final PlanningRelationDeclarations relations;
     private final ConcurrentHashMap<PlanningRelationAuthority, CompletableFuture<AdmittedRead>> bindings =
             new ConcurrentHashMap<>();
@@ -55,6 +58,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         this.persistedStatistics = persistedStatistics;
         this.selectedDiscoveries = PlanningSnapshotSelectors.discoveries(session);
         this.exactSelections = PlanningSnapshotSelectors.exactSelections(session);
+        this.metadataOnlyDeployments = PlanningSnapshotSelectors.metadataOnlyDeployments(session);
     }
 
     boolean matchesExactSelections(Map<QualifiedTableName, ConnectorReadSelection> selections) {
@@ -326,13 +330,13 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             ConnectorSession session, ConnectorReadDiscovery discovery) {
         var key = authority.display();
         var metadataRelation = authority.relation().metadataKind().isPresent();
-        var control = catalogs.tableControl();
+        var control = tableAuthority(authority.base());
         var controlled = control.enabled() ? control.findForRead(authority.base(), "SQL read binding")
                 : Optional.<TableControlRecord>empty();
         if (!exactSelections.isEmpty()) {
             var selection = exactSelections.get(key);
             controlled.ifPresent(owner -> control.requireRetainedReadIdentity(owner,
-                    selection.schemaIdentity().orElseThrow().tableIdentity(), "Exact selected SQL read"));
+                    PlanningSnapshotSelectors.requireExactTableIdentity(selection), "Exact selected SQL read"));
             return new AdmittedRead(Optional.of(selection), controlled, false);
         }
         var metadata = catalogs.metadataForQuery(key.catalog(), session);
@@ -381,8 +385,17 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         return new AdmittedRead(Optional.of(binding), controlled, metadataRelation);
     }
 
+    private TableReadAuthority tableAuthority(QualifiedTableName table) {
+        var deployment = metadataOnlyDeployments.get(table);
+        if (deployment == null) {
+            return catalogs.tableControl();
+        }
+        return catalogs.retainedMetadataTableControl(table, deployment,
+                authenticatedSession.getProperties().get("tenant_id"));
+    }
+
     private void requireCurrentOwnership(QualifiedTableName key, Optional<TableControlRecord> expected) {
-        var control = catalogs.tableControl();
+        var control = tableAuthority(key);
         if (expected.isPresent()) {
             control.requireReadOwner(expected.orElseThrow(), "Cached SQL read binding");
         } else if (control.enabled() && control.find(key.catalog(), key.schema(), key.table()).isPresent()) {

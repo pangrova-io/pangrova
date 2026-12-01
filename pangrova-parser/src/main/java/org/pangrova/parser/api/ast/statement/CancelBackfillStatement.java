@@ -7,7 +7,7 @@ import org.pangrova.parser.api.enums.StatementType;
 /**
  * Represents CANCEL BACKFILL ON table COLUMN col.
  *
- * <p>Cancels an in-progress backfill operation for the specified column.
+ * <p>Cancels an in-progress backfill operation for the specified column.</p>
  */
 public record CancelBackfillStatement(
         Identifier tableName,

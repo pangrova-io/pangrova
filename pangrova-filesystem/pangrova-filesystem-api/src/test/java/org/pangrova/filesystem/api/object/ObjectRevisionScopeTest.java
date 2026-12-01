@@ -87,6 +87,24 @@ class ObjectRevisionScopeTest {
     }
 
     @Test
+    void canonicalExpectedBucketOwnerIsPartOfExactS3RouteIdentity() {
+        var options = Map.of(StorageProfile.EXPECTED_BUCKET_OWNER, "123456789012");
+        var first = ObjectLocation.forRoot("managed", StorageType.S3, "s3://bucket/root",
+                ENDPOINT, "us-east-1", Map.of(), options);
+        var sameOwner = ObjectLocation.forRoot("managed", StorageType.S3, "s3://bucket/root",
+                ENDPOINT, "us-east-1", Map.of("session-token", "rotated"), options);
+        assertThat(first.profile().expectedBucketOwner()).isEqualTo("123456789012");
+        assertThat(first.exactRevision("data", "original", 3))
+                .isEqualTo(sameOwner.exactRevision("data", "original", 3));
+        assertThat(first.revisionScopeSha256()).isNotEqualTo(
+                ObjectLocation.forRoot("managed", StorageType.S3, "s3://bucket/root",
+                        ENDPOINT, "us-east-1", Map.of(), Map.of()).revisionScopeSha256());
+        assertThatThrownBy(() -> new StorageProfile("managed", StorageType.S3, "bucket", "root",
+                ENDPOINT, "us-east-1", Map.of(), Map.of(StorageProfile.EXPECTED_BUCKET_OWNER, "123")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void rejectsOtherProviderRouteRootAndUnboundKeyEvenForZeroByteRange() {
         var initial = location(StorageType.S3, "bucket", ENDPOINT, "root", Map.of());
         var revision = initial.observedRevision(new FileStat("item", 0, MODIFIED, null, null, "v", null, "v"));

@@ -190,5 +190,7 @@ public final class JdbcQueryLineageOutbox implements QueryLineageOutbox {
     private record OwnedRow(Instant leaseUntil, boolean delivered) { }
 
     @FunctionalInterface
-    private interface SqlWork<T> { T perform(Connection connection) throws SQLException; }
+    private interface SqlWork<T> {
+        T perform(Connection connection) throws SQLException;
+    }
 }

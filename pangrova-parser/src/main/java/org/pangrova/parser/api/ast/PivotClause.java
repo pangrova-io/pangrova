@@ -5,7 +5,7 @@ import java.util.List;
 /**
  * Represents a PIVOT clause that transposes rows into columns.
  *
- * <p>SQL syntax:
+ * <p>SQL syntax:</p>
  * <pre>
  * table PIVOT (
  *   aggregate_function(value_column) [AS alias] [, ...]
@@ -16,7 +16,7 @@ import java.util.List;
  *
  * <p>Each {@link PivotAggregate} specifies an aggregate function applied to a value column.
  * The {@code forColumn} identifies which column's values become new column headers.
- * The {@code inValues} list specifies which values to pivot into columns.
+ * The {@code inValues} list specifies which values to pivot into columns.</p>
  */
 public record PivotClause(
         List<PivotAggregate> aggregates,

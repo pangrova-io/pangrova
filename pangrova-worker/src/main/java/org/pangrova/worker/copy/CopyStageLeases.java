@@ -3,7 +3,7 @@ package org.pangrova.worker.copy;
 import org.pangrova.worker.exception.CopyPreparationHaltedException;
 import org.pangrova.worker.exception.CopySourceReadRejectedException;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceRequest;
@@ -45,7 +45,7 @@ public final class CopyStageLeases implements AutoCloseable {
 
     /** Managed FILE source uses the same admitted owner/budget/join, but a distinct authorization port. */
     public interface ManagedStageStager {
-        StagePublicationMode publicationMode();
+        StagePreparationCapability capability();
         PreparedFileSource stage(PrepareStageImportRequest request, CopyPreparation budget) throws IOException;
         PreparedFileSource verify(PrepareStageImportRequest request);
     }
@@ -61,6 +61,7 @@ public final class CopyStageLeases implements AutoCloseable {
     private final ProofValidator validator;
     private final Materializer materializer;
     private final ManagedStageStager managedStage;
+    private final StagePreparationCapability managedStageCapability;
     private final Clock clock;
     private final AutoCloseable resource;
     private final int maxAttempts;
@@ -105,6 +106,7 @@ public final class CopyStageLeases implements AutoCloseable {
         this.validator = validator;
         this.materializer = materializer;
         this.managedStage = managedStage;
+        this.managedStageCapability = managedStage == null ? null : Objects.requireNonNull(managedStage.capability());
         this.clock = Objects.requireNonNull(clock, "clock");
         this.resource = resource;
         if (maxAttempts <= 0) throw new IllegalArgumentException("maxAttempts must be positive");
@@ -112,6 +114,11 @@ public final class CopyStageLeases implements AutoCloseable {
     }
 
     public boolean supportsNativeInputs() { return materializer != null; }
+
+    /** Only the actual assembled managed Stage owner can advertise its immutable installed capability. */
+    public java.util.Optional<StagePreparationCapability> stagePreparationCapability() {
+        return closed ? java.util.Optional.empty() : java.util.Optional.ofNullable(managedStageCapability);
+    }
 
     /** Joins real materialization I/O with close before releasing the managed client. */
     public VerifiedLocalCopySource materialize(SubmitTaskRequest request, CopyMaterialization ownership)
@@ -254,7 +261,7 @@ public final class CopyStageLeases implements AutoCloseable {
     private void requireSupported(SourcePreparationEnvelope request) {
         if (!(request instanceof PrepareCopySourceRequest && stager != null)
                 && !(request instanceof PrepareStageImportRequest stage && managedStage != null
-                        && managedStage.publicationMode() == stage.source().scope().publicationMode())) {
+                        && managedStageCapability.mode() == stage.source().scope().publicationMode())) {
             throw new IllegalArgumentException("Source preparation operation is not configured");
         }
     }

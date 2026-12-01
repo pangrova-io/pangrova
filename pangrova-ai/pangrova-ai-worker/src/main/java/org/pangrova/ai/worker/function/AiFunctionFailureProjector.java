@@ -43,7 +43,7 @@ public final class AiFunctionFailureProjector implements FunctionFailureProjecto
             case INVALID_REQUEST, MODEL_NOT_FOUND -> ErrorClass.ERROR_CLASS_INVALID_REQUEST;
             case CAPABILITY_MISMATCH -> ErrorClass.ERROR_CLASS_CAPABILITY_MISMATCH;
             case AUTHENTICATION, AUTHORIZATION, MODEL_DISABLED, CONTENT_REJECTED ->
-                    ErrorClass.ERROR_CLASS_POLICY_DENIED;
+                ErrorClass.ERROR_CLASS_POLICY_DENIED;
             case RATE_LIMIT -> ErrorClass.ERROR_CLASS_ADMISSION;
             case TIMEOUT -> ErrorClass.ERROR_CLASS_DEADLINE;
             case BUDGET_EXCEEDED -> ErrorClass.ERROR_CLASS_BUDGET_EXHAUSTED;

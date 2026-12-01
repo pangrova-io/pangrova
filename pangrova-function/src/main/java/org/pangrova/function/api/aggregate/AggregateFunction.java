@@ -10,7 +10,7 @@ import java.util.List;
  * A user-defined aggregate function: folds a multiset of rows into a single
  * scalar result.
  *
- * <p>The lifecycle for each aggregation group is:
+ * <p>The lifecycle for each aggregation group is:</p>
  * <ol>
  *   <li>{@link #createAccumulator()} — called once per group to allocate state</li>
  *   <li>{@link #addInput(Object, List)} — called once per input row in the group</li>

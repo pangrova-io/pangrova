@@ -14,9 +14,9 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *
  * <p>This handle contains only immutable metadata fields (String, long, Optional, List.of(), Map.of()).
  * The live Paimon SDK Table object is NOT stored here to prevent SDK object leakage
- * across module boundaries. Consumers needing the SDK Table must reload it via catalog API.
+ * across module boundaries. Consumers needing the SDK Table must reload it via catalog API.</p>
  *
- * <p>Metadata snapshot fields:
+ * <p>Metadata snapshot fields:</p>
  * <ul>
  *   <li>{@code tableLocation} - Base location URI of the table</li>
  *   <li>{@code tableUuid} - SDK table identity used to fence drop/recreate</li>

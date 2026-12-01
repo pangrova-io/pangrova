@@ -103,7 +103,7 @@ class CdcWorkerTaskBackendTest {
     @Test
     void cancellationProducesAnUnsuccessfulNoNativeOwnerReceipt() {
         CdcWorkerTaskBackend backend = new CdcWorkerTaskBackend(
-                request -> new Resources(reader(), envelopes -> List.of()), options());
+                request -> new Resources(reader(), envelopes -> List.of(new byte[]{1})), options());
         long handle = backend.create(request());
 
         backend.cancel(handle);
@@ -129,7 +129,7 @@ class CdcWorkerTaskBackendTest {
         var closing = new java.util.concurrent.CountDownLatch(1);
         var allowClose = new java.util.concurrent.CountDownLatch(1);
         try (var backend = new CdcWorkerTaskBackend(
-                request -> new Resources(reader(), envelopes -> List.of(), () -> {
+                request -> new Resources(reader(), envelopes -> List.of(new byte[]{1}), () -> {
                     closing.countDown();
                     boolean interrupted = false;
                     for (;;) {
@@ -177,9 +177,22 @@ class CdcWorkerTaskBackendTest {
     }
 
     private static void awaitFinished(CdcWorkerTaskBackend backend, long handle) throws Exception {
-        long deadline = System.nanoTime() + Duration.ofSeconds(2).toNanos();
-        while (!backend.isFinished(handle) && System.nanoTime() < deadline) {
-            Thread.sleep(5);
+        var polling = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+        var finished = new java.util.concurrent.CompletableFuture<Void>();
+        try {
+            polling.scheduleWithFixedDelay(() -> {
+                try {
+                    if (backend.isFinished(handle)) {
+                        finished.complete(null);
+                    }
+                } catch (RuntimeException | Error failure) {
+                    finished.completeExceptionally(failure);
+                }
+            }, 0, 5, java.util.concurrent.TimeUnit.MILLISECONDS);
+            finished.get(2, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            polling.shutdownNow();
+            assertThat(polling.awaitTermination(2, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
         }
         assertThat(backend.isFinished(handle)).isTrue();
     }

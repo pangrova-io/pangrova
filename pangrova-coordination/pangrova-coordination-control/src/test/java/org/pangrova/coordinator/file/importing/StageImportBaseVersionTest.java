@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StageSourceSelection;
@@ -29,7 +31,7 @@ class StageImportBaseVersionTest {
                 new StageImportRows.Target("catalog", "schema", "table", "file"),
                 "physical", "catalog-incarnation", 1, 3);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
-                Instant.EPOCH, "profile", UUID.randomUUID(), 1, target, "b".repeat(64),
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, target, "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT,
                         StageSourceSelection.discoverCurrent(List.of("source.bin")));
         var source = new StageImportManifest.Source("source.bin", "version", "etag", 5);
         var manifest = submission.manifest(Instant.EPOCH, List.of(source));
@@ -82,7 +84,7 @@ class StageImportBaseVersionTest {
         });
         try (var service = new StageImportJobService(new StageImportJobService.Dependencies(
                 jobs, imports, ownership, authority, (s, path, actor) -> { throw new AssertionError(); },
-                preparation, child), 1)) {
+                preparation, child), 1, StagePublicationMode.GOVERNED_CONTENT, null)) {
             assertThat(service.pollOnce()).isEqualTo(1);
             assertThat(binding.get().baseVersion()).isEqualTo(7);
             assertThat(service.pollOnce()).isEqualTo(1);

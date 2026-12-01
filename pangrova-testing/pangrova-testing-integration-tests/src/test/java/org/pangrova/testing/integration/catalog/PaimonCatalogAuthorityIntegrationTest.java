@@ -187,7 +187,7 @@ class PaimonCatalogAuthorityIntegrationTest {
         } finally {
             pool.shutdownNow();
         }
-        var latest = advanceAndVerifyRetention(db, deployment, first, head);
+        var latest = advanceAndVerifyRetention(db, deployment, first, head, competingUuids(a, b));
         assertThat(catalogs.deleteCatalogDescriptor(desc.identity())).isTrue();
         PaimonRetainedPublicationTests.verifyAfterDrop(db, latest);
     }
@@ -395,12 +395,19 @@ class PaimonCatalogAuthorityIntegrationTest {
 
     private static PaimonRetainedPublicationTests.Held advanceAndVerifyRetention(DataSource db,
             SourceCatalogDeployment deployment, JdbcPaimonCatalogAuthority first,
-            PaimonSnapshotCommitPolicy.Head head) throws Exception {
+            PaimonSnapshotCommitPolicy.Head head, List<String> competingParentUuids) throws Exception {
         var retained = PaimonRetainedPublicationTests.verifyBeforeDrop(db, head.tableId());
         var next = new PaimonSnapshotCommitPolicy.Head(head.tableId(), head.branch(), head.tableRoot(),
                 head.namespaceId(), retained.version().revision(), retained.version().snapshot());
         var successor = candidate(db, deployment, next);
         var competing = candidate(db, deployment, next);
+        String acceptedUuid = originalSdkBase(db, next);
+        String staleUuid = competingParentUuids.stream().filter(uuid -> !uuid.equals(acceptedUuid))
+                .findFirst().orElseThrow();
+        var stale = candidate(db, deployment, next, staleUuid);
+        assertThatThrownBy(() -> first.prepare(stale.owner(), stale.proposal(), objects(next).iterator()))
+                .hasMessageContaining("SDK base UUID differs");
+        assertThat(first.preparedForReplay(stale.owner())).isEmpty();
         var original = first.originalAppendParent(successor.owner(), retained.version().root(),
                 next.revision(), next.snapshotId()).orElseThrow();
         assertThat(original.accepted()).isEqualTo(retained.version());
@@ -441,13 +448,18 @@ class PaimonCatalogAuthorityIntegrationTest {
     private record Candidate(ExecutionAnchor owner, PaimonCatalogProposal proposal) {}
 
     private static Candidate candidate(DataSource db, SourceCatalogDeployment d, PaimonSnapshotCommitPolicy.Head head) {
+        return candidate(db, d, head, originalSdkBase(db, head));
+    }
+
+    private static Candidate candidate(DataSource db, SourceCatalogDeployment d, PaimonSnapshotCommitPolicy.Head head,
+            String baseSnapshotUuid) {
         var intent = originalIntent(db, d, head, HASH);
         var anchor = intent.owner();
         String fingerprint = intent.fingerprint();
         var rows = objects(head);
         var members = PaimonSnapshotCommitPolicy.membership(head, snapshot(head, fingerprint, Map.of()),
                 rows.stream().map(CatalogObjectMembership.Receipt::uri).iterator(), rows.iterator());
-        var request = new CommitTableRequest(head.tableId().toString(),
+        var request = new CommitTableRequest(head.tableId().toString(), baseSnapshotUuid,
                 snapshot(head, fingerprint, PaimonSnapshotCommitPolicy.properties(head, members)), List.of());
         var claim = new PaimonSnapshotCommitPolicy.Claim(fingerprint, PaimonSnapshotCommitPolicy.requestDigest(request));
         return new Candidate(anchor, PaimonSnapshotCommitPolicy.proposal(head, claim, members, request));
@@ -489,7 +501,7 @@ class PaimonCatalogAuthorityIntegrationTest {
                 new PaimonOutputTableHandle.Layout(List.of(), partitionKeys),
                 new PaimonOutputTableHandle.WriteSemantics(Map.of(), "INSERT", h.snapshotId() == 0 ? -1 : h.snapshotId(),
                         new PaimonOutputTableHandle.StagedFileNames(allocation, "data-pg-" + allocation + "-",
-                                "chg-pg-" + allocation + "-"), Optional.empty()));
+                                "chg-pg-" + allocation + "-"), Optional.empty(), Optional.empty()));
         var codec = new PaimonOutputHandleCodec();
         byte[] payload = codec.serialize(handle);
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(d.catalog()).setCatalogIncarnationId(d.incarnation())
@@ -511,7 +523,42 @@ class PaimonCatalogAuthorityIntegrationTest {
     private static Snapshot snapshot(PaimonSnapshotCommitPolicy.Head head, String fingerprint,
             Map<String, String> props) {
         return new Snapshot(head.snapshotId() + 1, 0, "base", 4L, "delta-" + (head.snapshotId() + 1), 4L, null, null, null, fingerprint,
-                1, Snapshot.CommitKind.APPEND, 100, 1, 1, null, null, null, props, null);
+                "2.1.1-fixture", 1, Snapshot.CommitKind.APPEND, 100, 1, 1, null, null, null, props, null,
+                Snapshot.Operation.WRITE);
+    }
+
+    private static List<String> competingUuids(Candidate a, Candidate b) {
+        return List.of(candidateSdkUuid(a), candidateSdkUuid(b));
+    }
+
+    private static String candidateSdkUuid(Candidate candidate) {
+        var req = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                new String(candidate.proposal().requestWire(), java.nio.charset.StandardCharsets.UTF_8),
+                CommitTableRequest.class);
+        return req.getSnapshot().uuid();
+    }
+
+    private static String originalSdkBase(DataSource db, PaimonSnapshotCommitPolicy.Head head) {
+        if (head.snapshotId() == 0) return null;
+        try (var c = db.getConnection(); var q = c.prepareStatement("""
+                SELECT p.request_wire FROM paimon_catalog_publications a
+                JOIN paimon_catalog_preparations p ON p.fingerprint=a.fingerprint
+                WHERE a.table_uuid=? AND a.branch=? AND a.reference_revision=? AND a.snapshot_id=?
+                """)) {
+            q.setObject(1, head.tableId());
+            q.setString(2, head.branch());
+            q.setObject(3, head.revision());
+            q.setLong(4, head.snapshotId());
+            try (var rows = q.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("No exact accepted SDK fixture parent");
+                var req = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                        new String(rows.getBytes(1), java.nio.charset.StandardCharsets.UTF_8),
+                        CommitTableRequest.class);
+                return req.getSnapshot().uuid();
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot restore exact accepted fixture parent", failure);
+        }
     }
 
     private static void sql(DataSource source, String sql) throws SQLException {

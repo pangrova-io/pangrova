@@ -54,7 +54,7 @@ public final class MaskFunctions {
      * Computes a deterministic, per-table-isolated hash of the input value using HMAC-SHA256.
      *
      * <p>The per-table salt ensures that the same column value produces different hashes
-     * across different tables, preventing cross-table correlation attacks and rainbow table lookups.
+     * across different tables, preventing cross-table correlation attacks and rainbow table lookups.</p>
      *
      * @param input the column value to mask; null returns null
      * @param perTableSalt the per-table salt used as the HMAC key; must not be null or empty

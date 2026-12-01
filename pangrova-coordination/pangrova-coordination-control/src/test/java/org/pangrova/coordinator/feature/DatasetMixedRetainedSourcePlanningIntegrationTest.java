@@ -93,7 +93,20 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         verifyMixed(MigratedPostgres.create(), warehouse);
     }
 
+    private static void verifyMixedCoverageBudget() {
+        var budget = new DatasetRetainedSourceAuthority.CoverageBudget(
+                new org.pangrova.connector.api.metadata.SplitPlanningBudget(
+                        System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10), 2));
+        budget.record();
+        budget.record();
+        assertThatThrownBy(budget::record).hasMessageContaining("stage capacity");
+        var expired = new DatasetRetainedSourceAuthority.CoverageBudget(
+                new org.pangrova.connector.api.metadata.SplitPlanningBudget(System.nanoTime() - 1, 2));
+        assertThatThrownBy(expired::requireCurrent).hasMessageContaining("stage deadline");
+    }
+
     static void verifyMixed(DataSource db, Path warehouse) throws Exception {
+        verifyMixedCoverageBudget();
         Path icebergWarehouse = warehouse.resolve("iceberg");
         Path lanceWarehouse = warehouse.resolve("lance");
         java.nio.file.Files.createDirectories(icebergWarehouse);
@@ -125,7 +138,10 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                 var current = lanceMetadata.getTableHandle(lanceSession, lance.table());
                 var selected = lanceMetadata.bindRead(lanceSession, current.withTimeTravelSnapshot("1"));
                 assertThat(selected.declaration().metadata().columns()).containsExactly("id", "label");
+                assertThat(selected.schemaIdentity()).isEmpty(); // No certified Lance format field-ID allocation.
                 var identity = selected.handle().tableIdentity().orElseThrow();
+                assertThat(identity.location()).isNotBlank();
+                assertThat(identity.schemaFingerprint()).isNotBlank();
                 var second = new Selected(new Source(lance.catalog() + "." + lance.table(), "1",
                         identity.format(), identity.formatTableUuid(), identity.location(), identity.schemaFingerprint()),
                         identity, selected, lance.table().table());
@@ -169,7 +185,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         DatasetVersionDescriptionFixture.verify(db, store, registry, context, key,
                 State.DEFINED, List.of(a.source(), b.source()));
         store.reservePublication(key, intent, now);
-        var retention = new TrainingDatasetSourceRetention(registry);
+        var retention = new TrainingDatasetSourceRetention(registry, java.util.Optional.empty());
         store.confirmSourceHold(key, intent, a, hold ->
                 retention.pin(hold.source(), hold.owner(), iceSession, hold.catalogSha256()), now);
         store.confirmSourceHold(key, intent, b, hold ->

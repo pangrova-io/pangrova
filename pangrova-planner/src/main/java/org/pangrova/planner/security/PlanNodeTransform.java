@@ -26,7 +26,7 @@ import java.util.function.UnaryOperator;
  * Shared utilities for recursive RelNode tree transformations used by
  * security policy appliers (column masking, row filtering).
  *
- * <p>Package-private — not part of the public API.
+ * <p>Package-private — not part of the public API.</p>
  */
 final class PlanNodeTransform {
 

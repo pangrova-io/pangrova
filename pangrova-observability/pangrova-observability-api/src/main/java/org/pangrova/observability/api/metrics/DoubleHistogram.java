@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * aggregates them into configurable buckets.
  *
  * <p>Histograms are typically used for measuring latencies or
- * value distributions.
+ * value distributions.</p>
  */
 @Experimental
 public interface DoubleHistogram {

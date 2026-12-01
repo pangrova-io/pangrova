@@ -11,7 +11,7 @@ import java.util.function.Supplier;
 /**
  * Isolated classloader for connector plugins with parent-first SPI delegation.
  *
- * <p>Delegation strategy:
+ * <p>Delegation strategy:</p>
  * <ul>
  *   <li>SPI packages: always delegate to the SPI classloader (mandatory)</li>
  *   <li>Shared packages: try the SPI classloader first, fall back to the plugin</li>
@@ -19,7 +19,7 @@ import java.util.function.Supplier;
  * </ul>
  *
  * <p>The shared-package set is supplied by the active {@link SharedPackagePolicy}
- * so operators can trade compatibility against version independence.
+ * so operators can trade compatibility against version independence.</p>
  */
 public class PluginClassLoader extends URLClassLoader {
 

@@ -72,14 +72,14 @@ public final class CardinalityFeedbackStore {
         });
     }
 
-    /** @return the learned correction factor for the shape, if any observations exist. */
+    /** {@return the learned correction factor for the shape, if any observations exist.} */
     public OptionalDouble correctionFactor(String shapeKey) {
         requireKey(shapeKey);
         CardinalityFeedback fb = entries.get(shapeKey);
         return fb == null ? OptionalDouble.empty() : OptionalDouble.of(fb.correctionFactor());
     }
 
-    /** @return the full feedback summary for the shape, if any observations exist. */
+    /** {@return the full feedback summary for the shape, if any observations exist.} */
     public Optional<CardinalityFeedback> get(String shapeKey) {
         requireKey(shapeKey);
         return Optional.ofNullable(entries.get(shapeKey));

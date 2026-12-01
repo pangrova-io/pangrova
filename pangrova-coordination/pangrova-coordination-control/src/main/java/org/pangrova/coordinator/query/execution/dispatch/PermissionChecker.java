@@ -120,7 +120,7 @@ public final class PermissionChecker {
             case DYNAMIC_TABLE -> checkDynamicTable(stmt, user, accessControl, parts);
             case MATERIALIZED_VIEW -> checkMaterializedView(stmt, user, accessControl, parts);
             case INDEX, CLUSTERING ->
-                    accessControl.checkCanAlterTable(user, parts.catalog(), parts.schema(), parts.table());
+                accessControl.checkCanAlterTable(user, parts.catalog(), parts.schema(), parts.table());
             case MAINTENANCE -> checkMaintenance(stmt, user, accessControl, parts);
             default -> { /* Non-table operations have their own authority boundary. */ }
         }

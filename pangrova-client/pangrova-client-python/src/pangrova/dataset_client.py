@@ -49,12 +49,10 @@ def _version_path(catalog: str, schema: str, name: str, version: int) -> str:
     return "/v1/training-datasets/" + "/".join(_component(x) for x in (catalog, schema, name)) + f"/versions/{version}"
 
 
-def _source_versions(response: dict) -> tuple[DatasetSourceVersion, ...] | None:
-    # Older servers did not expose this authorized metadata. Absence is
-    # unknown, not an empty source set or a synthetic scalar version.
-    if "sourceVersions" not in response:
-        return None
-    wire = response["sourceVersions"]
+def _source_versions(response: dict) -> tuple[DatasetSourceVersion, ...]:
+    # Every current public lifecycle response must include its enrolled
+    # authorized source set, even before publication or after retirement.
+    wire = response.get("sourceVersions")
     if not isinstance(wire, list) or not 1 <= len(wire) <= _MAX_SOURCE_VERSIONS:
         raise ProtocolError("Dataset source versions must be a bounded nonempty list")
     try:
@@ -114,8 +112,8 @@ def get_dataset_version_status(client: Client, catalog: str, schema: str, name: 
         if state == "PUBLISHED" and (rows is None or generation is None or job is None):
             raise ProtocolError("Published materialization lacks complete generation metadata")
     return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
-                                schema_digest, columns, retention, rows, order, generation, job,
-                                _source_versions(response))
+                                schema_digest, columns, retention, _source_versions(response),
+                                row_count=rows, order_version=order, generation=generation, job_id=job)
 
 
 def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:

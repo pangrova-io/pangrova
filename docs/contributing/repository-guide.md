@@ -85,7 +85,7 @@ or `.gitkeep` files.
 | Task | Entry point |
 |---|---|
 | Manage local processes | `bin/pangrova.sh` delegates to role-specific commands |
-| Build the pinned Iceberg SDK | `.pangrova/scripts/build-iceberg-sdk-candidate.sh` |
+| Verify the official Iceberg release | `.pangrova/scripts/verify-iceberg-release.sh` |
 | Build native dependencies, Lance, engine and JNI package | `pangrova-worker-native/bin/build-native.sh` |
 | Check native tools without installing packages | `pangrova-worker-native/bin/setup-native-build-env.sh --check-tools` |
 | Test native runtime | `python3 pangrova-worker-native/bin/run-native-tests.py` |

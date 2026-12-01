@@ -26,17 +26,12 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.PresignedObjectUrl;
+import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
-import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
-import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadResponse;
-import software.amazon.awssdk.services.s3.model.CompletedMultipartUpload;
-import software.amazon.awssdk.services.s3.model.CompletedPart;
-import software.amazon.awssdk.services.s3.model.CreateMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
@@ -48,7 +43,6 @@ import software.amazon.awssdk.services.s3.model.PutObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
-import software.amazon.awssdk.services.s3.model.UploadPartRequest;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.GetObjectPresignRequest;
 import software.amazon.awssdk.services.s3.presigner.model.PutObjectPresignRequest;
@@ -73,6 +67,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     private static final int PRECONDITION_FAILED = 412;
 
     private final S3Client client;
+    private final S3ObjectMultipartTransfer multipart;
     private final S3Presigner presigner;
     private final java.util.Set<String> conditionalDeleteEndpoints;
     private final java.util.function.Supplier<S3Client> conditionalCreateClient;
@@ -105,6 +100,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             java.util.function.Supplier<S3Client> conditionalCreateClient,
             java.util.Set<String> conditionalCreateEndpoints, StorageProfile exactProfile) {
         this.client = java.util.Objects.requireNonNull(client, "client");
+        this.multipart = new S3ObjectMultipartTransfer(client);
         this.presigner = presigner;
         this.conditionalDeleteEndpoints = java.util.Set.copyOf(conditionalDeleteEndpoints);
         this.conditionalCreateClient = conditionalCreateClient;
@@ -129,6 +125,10 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public PresignedObjectUrl presign(ObjectLocation location, String path, java.time.Duration ttl,
             boolean read) {
+        if (location.profile().expectedBucketOwner() != null) {
+            throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
+                    "Signed URL does not carry the required S3 bucket owner header");
+        }
         if (presigner == null) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "S3 signed URLs are not enabled by this owner");
@@ -199,9 +199,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public boolean supportsReservedPut(ObjectLocation location) {
         if (exactProfile == null || !exactProfile.equals(location.profile())) return false;
-        var options = exactProfile.options();
-        return supportsReservedPutEncryption(options.getOrDefault("sse-type", ""),
-                options.getOrDefault("sse-kms-key-id", ""));
+        return S3ReservedEncryption.from(exactProfile).supported();
     }
 
     private void requireExactProfile(ObjectLocation location) {
@@ -218,11 +216,17 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     @Override
     public FileStat statRevision(ObjectLocation location, ExactObjectRevision receipt) {
+        return statExactRevision(location, receipt, false);
+    }
+
+    private FileStat statExactRevision(ObjectLocation location, ExactObjectRevision receipt,
+            boolean verifyEncryption) {
         requireExactProfile(location);
         String path = location.requireRevisionPath(storageType(), receipt);
         try {
             var response = client.headObject(HeadObjectRequest.builder()
-                    .bucket(location.profile().bucket()).key(location.key(path))
+                    .bucket(location.profile().bucket()).expectedBucketOwner(location.profile().expectedBucketOwner())
+                    .key(location.key(path))
                     .versionId(receipt.versionId())
                     .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
             var observed = stat(path, response);
@@ -231,6 +235,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                     || observed.size() != receipt.sizeBytes()) {
                 throw precondition("Exact S3 revision identity or size changed");
             }
+            if (verifyEncryption) requireReservedEncryption(location.profile(), response);
             return observed;
         } catch (S3Exception failure) {
             throw translate("Failed to stat exact S3 revision", failure);
@@ -241,9 +246,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     @Override
     public FileStat statReservedRevision(ObjectLocation location, ExactObjectRevision receipt) {
-        // Reserved single PUT verifies the configured encryption policy in its original ACK.
-        // The receipt scope binds that policy; verify only the same immutable generation here.
-        return statRevision(location, receipt);
+        return statExactRevision(location, receipt, true);
     }
 
     @Override
@@ -272,7 +275,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         long expectedLength = checkedRangeLength(current, offset, length);
         if (expectedLength == 0) return InputStream.nullInputStream();
         long end = offset + expectedLength - 1;
-        var request = GetObjectRequest.builder().bucket(location.profile().bucket()).key(key)
+        var request = GetObjectRequest.builder().bucket(location.profile().bucket())
+                .expectedBucketOwner(location.profile().expectedBucketOwner()).key(key)
                 .range("bytes=" + offset + "-" + end);
         if (current.versionId() != null) {
             request.versionId(current.versionId());
@@ -345,11 +349,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     static boolean qualifiesConditionalCreate(org.pangrova.filesystem.api.profile.StorageProfile profile,
             java.util.Set<String> qualifiedEndpoints) {
         if (profile.type() != StorageType.S3) return false;
-        String endpoint = profile.endpoint();
-        String region = profile.region().isEmpty() ? "us-east-1" : profile.region();
-        return endpoint.isEmpty() || endpoint.equals("https://s3." + region + ".amazonaws.com")
-                || (region.equals("us-east-1") && endpoint.equals("https://s3.amazonaws.com"))
-                || qualifiedEndpoints.contains(endpoint);
+        return S3SdkClients.isStandardAwsRoute(profile) || qualifiedEndpoints.contains(profile.endpoint());
     }
 
     @Override
@@ -363,7 +363,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         var input = new ExactUploadStream(data, size);
         requireVersionedBucket(location);
         var request = PutObjectRequest.builder()
-                .bucket(location.profile().bucket()).key(key).contentLength(size).ifNoneMatch("*");
+                .bucket(location.profile().bucket()).expectedBucketOwner(location.profile().expectedBucketOwner())
+                .key(key).contentLength(size).ifNoneMatch("*");
         if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
         PutObjectResponse response;
         try {
@@ -390,7 +391,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     private void requireVersionedBucket(ObjectLocation location) {
         try {
-            var versioning = client.getBucketVersioning(request -> request.bucket(location.profile().bucket()));
+            var versioning = client.getBucketVersioning(request -> request.bucket(location.profile().bucket())
+                    .expectedBucketOwner(location.profile().expectedBucketOwner()));
             if (versioning.status() != software.amazon.awssdk.services.s3.model.BucketVersioningStatus.ENABLED) {
                 throw storageFailure("Exact S3 writes require enabled bucket versioning", null);
             }
@@ -418,22 +420,16 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             long size, String contentType) throws IOException {
         var target = requireReservedPutTarget(location, path, size);
         var input = new ExactUploadStream(data, target.sizeBytes());
-        var request = putRequest(location.profile().bucket(), target.objectKey(), target.sizeBytes(), contentType);
-        var options = location.profile().options();
-        String encryption = options.getOrDefault("sse-type", "");
-        String kmsKey = options.getOrDefault("sse-kms-key-id", "");
-        if (!encryption.isEmpty()) request.serverSideEncryption(encryption);
-        if (!kmsKey.isEmpty()) request.ssekmsKeyId(kmsKey);
+        var request = putRequest(location.profile(), target.objectKey(), target.sizeBytes(), contentType);
+        S3ReservedEncryption.from(location.profile()).apply(request::serverSideEncryption, request::ssekmsKeyId);
         requireVersionedBucket(location);
         request.overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
         try {
             var result = client.putObject(request.build(), RequestBody.fromInputStream(input, target.sizeBytes()));
             input.requireConsumed();
             String version = realVersionId(result.versionId());
-            if (version == null) throw precondition("Reserved S3 PUT returned no immutable authored version");
-            if (!encryption.isEmpty() && !encryption.equals(result.serverSideEncryptionAsString())
-                    || !kmsKey.isEmpty() && !kmsKey.equals(result.ssekmsKeyId())) {
-                throw precondition("Reserved S3 PUT did not acknowledge the exact encryption policy");
+            if (result.sdkHttpResponse().statusCode() != HTTP_OK || version == null) {
+                throw precondition("Reserved S3 PUT returned no immutable authored version");
             }
             return target.acknowledged(version);
         } catch (SdkException failure) {
@@ -441,9 +437,11 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private static boolean supportsReservedPutEncryption(String encryption, String kmsKey) {
-        return (encryption.isEmpty() || "AES256".equals(encryption) || "aws:kms".equals(encryption))
-                && (kmsKey.isEmpty() || "aws:kms".equals(encryption));
+    private static void requireReservedEncryption(StorageProfile profile, HeadObjectResponse response) {
+        if (!S3ReservedEncryption.from(profile).matches(response.serverSideEncryptionAsString(),
+                response.ssekmsKeyId())) {
+            throw precondition("Exact S3 revision does not prove the configured encryption policy");
+        }
     }
 
     private static void requireUploadSize(String path, long size) {
@@ -453,8 +451,10 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private static PutObjectRequest.Builder putRequest(String bucket, String key, long size, String contentType) {
-        var request = PutObjectRequest.builder().bucket(bucket).key(key).contentLength(size);
+    private static PutObjectRequest.Builder putRequest(StorageProfile profile, String key, long size,
+            String contentType) {
+        var request = PutObjectRequest.builder().bucket(profile.bucket())
+                .expectedBucketOwner(profile.expectedBucketOwner()).key(key).contentLength(size);
         if (contentType != null && !contentType.isBlank()) request.contentType(contentType);
         return request;
     }
@@ -463,7 +463,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     public FileStat put(ObjectLocation location, String path, InputStream data, long size,
             String contentType) throws IOException {
         requireUploadSize(path, size);
-        var request = putRequest(location.profile().bucket(), location.key(path), size, contentType);
+        var request = putRequest(location.profile(), location.key(path), size, contentType);
         PutObjectResponse response;
         try {
             response = client.putObject(request.build(), RequestBody.fromInputStream(data, size));
@@ -476,100 +476,69 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     @Override
-    public MultipartUpload beginMultipart(ObjectLocation location, String path,
-            String contentType) {
-        String key = location.key(path);
-        var request = CreateMultipartUploadRequest.builder()
-                .bucket(location.profile().bucket())
-                .key(key)
-                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
-        if (contentType != null && !contentType.isBlank()) {
-            request.contentType(contentType);
-        }
-        try {
-            String uploadId = org.pangrova.filesystem.s3.transfer.S3MultipartOperations
-                    .begin(client, request.build()).uploadId();
-            if (uploadId == null || uploadId.isBlank()) {
-                throw storageFailure("S3 did not acknowledge a multipart upload identifier", null);
-            }
-            return new MultipartUpload(uploadId, location, path);
-        } catch (SdkException failure) {
-            throw storageFailure("Cannot start multipart upload for '" + path + "'", failure);
-        }
+    public boolean supportsReservedMultipart(ObjectLocation location) {
+        return supportsReservedPut(location) && S3ReservedEncryption.qualifiesManaged(location.profile());
     }
 
     @Override
-    public UploadedPart uploadPart(MultipartUpload upload, int partNumber, InputStream data,
-            long size) throws IOException {
-        if (size < 0) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_LIMIT_EXCEEDED,
-                    "Multipart part size must be known");
+    public ExactObjectRevision.Target requireReservedMultipartTarget(ObjectLocation location, String path,
+            long sizeBytes) {
+        requireExactProfile(location);
+        ReservedMultipartUpload.requireSize(sizeBytes);
+        if (!supportsReservedMultipart(location)) {
+            throw new IllegalArgumentException("Reserved S3 multipart requires explicit owner and encryption");
         }
-        var input = new ExactUploadStream(data, size);
-        UploadPartRequest request = UploadPartRequest.builder()
-                .bucket(upload.location().profile().bucket())
-                .key(upload.location().key(upload.path()))
-                .uploadId(upload.uploadId())
-                .partNumber(partNumber)
-                .contentLength(size)
-                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt)
-                .build();
-        try {
-            String etag = org.pangrova.filesystem.s3.transfer.S3MultipartOperations.part(
-                    client, request, RequestBody.fromInputStream(input, size))
-                    .eTag();
-            input.requireConsumed();
-            if (etag == null || etag.isBlank()) {
-                throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
-                        "S3 returned no ETag for multipart part " + partNumber);
-            }
-            return new UploadedPart(partNumber, etag, size);
-        } catch (S3Exception failure) {
-            throw translate("Failed to upload multipart part " + partNumber, failure);
-        } catch (SdkException failure) {
-            throw storageFailure("Failed to upload multipart part " + partNumber, failure);
-        }
+        return location.exactTarget(path, sizeBytes);
+    }
+
+    @Override
+    public ReservedMultipartUpload beginReservedMultipart(ObjectLocation location, String path,
+            long sizeBytes, String contentType) {
+        var target = requireReservedMultipartTarget(location, path, sizeBytes);
+        requireVersionedBucket(location);
+        return multipart.beginReserved(location, path, target, contentType);
+    }
+
+    @Override
+    public UploadedPart uploadReservedPart(ObjectLocation location, String path, ReservedMultipartUpload upload,
+            int partNumber, InputStream data, long size) throws IOException {
+        requireReservedMultipartTarget(location, path, upload.target().sizeBytes());
+        var resolved = upload.resolve(location, path);
+        MultipartPartManifest.requireReservedPart(upload, partNumber, size);
+        return multipart.part(resolved, partNumber, data, size, true);
+    }
+
+    @Override
+    public ExactObjectRevision completeReservedMultipart(ObjectLocation location, String path,
+            ReservedMultipartUpload upload, List<UploadedPart> parts) {
+        requireReservedMultipartTarget(location, path, upload.target().sizeBytes());
+        var resolved = upload.resolve(location, path);
+        var manifest = MultipartPartManifest.forReservedTarget(upload, parts);
+        return multipart.completeReserved(resolved, upload, manifest);
+    }
+
+    @Override
+    public MultipartUpload beginMultipart(ObjectLocation location, String path, String contentType) {
+        return multipart.begin(location, path, contentType);
+    }
+
+    @Override
+    public UploadedPart uploadPart(MultipartUpload upload, int partNumber, InputStream data, long size)
+            throws IOException {
+        return multipart.part(upload, partNumber, data, size, false);
     }
 
     @Override
     public FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) {
         var manifest = MultipartPartManifest.of(parts);
-        List<CompletedPart> completed = manifest.parts().stream().map(part -> CompletedPart.builder()
-                .partNumber(part.partNumber()).eTag(part.etag()).build()).toList();
-        CompleteMultipartUploadResponse response;
-        try {
-            response = org.pangrova.filesystem.s3.transfer.S3MultipartOperations.complete(
-                    client, CompleteMultipartUploadRequest.builder()
-                    .bucket(upload.location().profile().bucket())
-                    .key(upload.location().key(upload.path()))
-                    .uploadId(upload.uploadId())
-                    .multipartUpload(CompletedMultipartUpload.builder().parts(completed).build())
-                    .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt)
-                    .build());
-        } catch (S3Exception failure) {
-            throw translate("Failed to complete multipart upload for '" + upload.path() + "'",
-                    failure);
-        } catch (SdkException failure) {
-            throw storageFailure("Failed to complete multipart upload for '" + upload.path() + "'",
-                    failure);
-        }
+        var response = multipart.complete(upload, manifest, false);
         return committedStat(upload.location(), upload.path(), response.versionId(), response.eTag(),
                 manifest.sizeBytes());
     }
 
     @Override
     public void abortMultipart(MultipartUpload upload) {
-        try {
-            org.pangrova.filesystem.s3.transfer.S3MultipartOperations.abort(
-                    client, AbortMultipartUploadRequest.builder()
-                    .bucket(upload.location().profile().bucket())
-                    .key(upload.location().key(upload.path()))
-                    .uploadId(upload.uploadId())
-                    .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt)
-                    .build());
-        } catch (SdkException failure) {
-            throw storageFailure("Failed to abort multipart upload " + upload.uploadId(), failure);
-        }
+        multipart.abort(upload);
     }
 
     @Override
@@ -584,6 +553,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         try {
             ListObjectsV2Request.Builder request = ListObjectsV2Request.builder()
                     .bucket(location.profile().bucket())
+                    .expectedBucketOwner(location.profile().expectedBucketOwner())
                     .prefix(scopedPrefix)
                     .maxKeys(pageSize);
             if (pageToken != null && !pageToken.isEmpty()) {
@@ -632,6 +602,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
         var request = DeleteObjectRequest.builder()
                 .bucket(location.profile().bucket())
+                .expectedBucketOwner(location.profile().expectedBucketOwner())
                 .key(key);
         String versionId = realVersionId(pinned.versionId());
         if (versionId != null) {
@@ -690,6 +661,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             throw precondition("Exact S3 reclaim requires an immutable byte receipt");
         }
         var request = GetObjectRequest.builder().bucket(location.profile().bucket())
+                .expectedBucketOwner(location.profile().expectedBucketOwner())
                 .key(receipt.objectKey()).versionId(receipt.versionId())
                 .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build();
         ExactObjectReclaimVerifier.checkpoint(requireOwner);
@@ -700,6 +672,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
         try {
             var deleted = client.deleteObject(DeleteObjectRequest.builder().bucket(request.bucket())
+                    .expectedBucketOwner(request.expectedBucketOwner())
                     .key(request.key()).versionId(request.versionId())
                     .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
             if (deleted.sdkHttpResponse().statusCode() != HTTP_NO_CONTENT
@@ -782,7 +755,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     private HeadObjectResponse headObject(ObjectLocation location, String key) {
         try {
             return client.headObject(HeadObjectRequest.builder()
-                    .bucket(location.profile().bucket()).key(key).build());
+                    .bucket(location.profile().bucket()).expectedBucketOwner(location.profile().expectedBucketOwner())
+                    .key(key).build());
         } catch (S3Exception failure) {
             throw translate("Object not found: " + key, failure);
         } catch (SdkException failure) {
@@ -798,7 +772,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
                     "S3 committed the write but returned no object identity for '" + path + "'");
         }
-        var request = HeadObjectRequest.builder().bucket(location.profile().bucket()).key(location.key(path));
+        var request = HeadObjectRequest.builder().bucket(location.profile().bucket())
+                .expectedBucketOwner(location.profile().expectedBucketOwner()).key(location.key(path));
         if (version != null) request.versionId(version);
         if (etag != null && !etag.isBlank()) request.ifMatch(etag);
         HeadObjectResponse metadata;
@@ -864,7 +839,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private static PangrovaException translate(String message, S3Exception failure) {
+    static PangrovaException translate(String message, S3Exception failure) {
         if (failure.statusCode() == NOT_FOUND) {
             return new PangrovaException(PangrovaErrorCode.FILE_OBJECT_NOT_FOUND, message, failure);
         }
@@ -878,7 +853,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         return new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED, message);
     }
 
-    private static PangrovaException storageFailure(String message, Throwable cause) {
+    static PangrovaException storageFailure(String message, Throwable cause) {
         return new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE, message, cause);
     }
 }

@@ -47,10 +47,25 @@ public final class ArtifactSnapshotPinValidator {
 
     /** Revalidates the durable and connector pin before Native work can proceed. */
     public void validate(GenerationJob job) {
-        if (!GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType())
-                && !GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType())) {
-            return;
+        if (isNativeIndex(job)) validateNative(job, false);
+    }
+
+    /** Observes the physical owner only through its original retained, authorized selection. */
+    NativeSourceOwnerObservation retainedOwner(GenerationJob job) {
+        if (!isNativeIndex(job)) return NativeSourceOwnerObservation.unavailable();
+        try {
+            return validateNative(job, true);
+        } catch (SnapshotExpiredException | GenerationSourceUnqualifiedException unavailable) {
+            return NativeSourceOwnerObservation.unavailable();
         }
+    }
+
+    private static boolean isNativeIndex(GenerationJob job) {
+        return GenerationOutputTypeIds.VECTOR_INDEX.equals(job.artifactType())
+                || GenerationOutputTypeIds.TEXT_INDEX.equals(job.artifactType());
+    }
+
+    private NativeSourceOwnerObservation validateNative(GenerationJob job, boolean observeOwner) {
         SnapshotPinIntent observed = store.findSnapshotPinForJob(job.tenantId(), job.jobId())
                 .orElseThrow(() -> new SnapshotExpiredException(
                         job.sourceSnapshot(), "Artifact job has no durable snapshot pin"));
@@ -72,17 +87,24 @@ public final class ArtifactSnapshotPinValidator {
         if (!job.tenantId().equals(resolved.tenantId()) || !job.sourceId().equals(fqn)) {
             throw unqualified("Native index source differs from the retained authorization scope");
         }
-        sourceCompilation.execute(resolved.session(), session -> {
+        var result = sourceCompilation.execute(resolved.session(), session -> {
             var scoped = new DeferredIndexAuthorityResolver.Resolved(resolved.tenantId(), resolved.table(), session);
             var deployment = RetainedCatalogDeployment.open(catalogs, scoped.table().catalog(), job.tenantId());
             if (!SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(authorized.sourceSnapshot())) {
                 validatePhysicalPin(authorized, scoped);
             }
             deployment.verifyCurrent();
-            verifySelectedSource(job, scoped, deployment, expectedIdentity);
+            var selected = verifySelectedSource(job, scoped, deployment, expectedIdentity, observeOwner);
             deployment.verifyCurrent();
-            return Boolean.TRUE;
+            return selected;
         });
+        if (observeOwner && !store.findSnapshotPinForJob(job.tenantId(), job.jobId())
+                .filter(authorized::equals).isPresent()) {
+            // Retired pins can be released while metadata is being observed.
+            // No stale observation may grant a new automatic build.
+            return NativeSourceOwnerObservation.unavailable();
+        }
+        return result;
     }
 
     private static void requirePinned(GenerationJob job, SnapshotPinIntent intent) {
@@ -106,17 +128,23 @@ public final class ArtifactSnapshotPinValidator {
                         intent.indexId(), intent.generation(), intent.attemptId()));
     }
 
-    private static void verifySelectedSource(GenerationJob job, DeferredIndexAuthorityResolver.Resolved resolved,
-            RetainedCatalogDeployment deployment, String expectedIdentity) {
+    private static NativeSourceOwnerObservation verifySelectedSource(
+            GenerationJob job, DeferredIndexAuthorityResolver.Resolved resolved,
+            RetainedCatalogDeployment deployment, String expectedIdentity, boolean observeOwner) {
         var metadata = deployment.queryCatalog(resolved.session()).metadata();
         try {
             var selected = NativeIndexBuildSource.select(
                     resolved.table(), job.sourceSnapshot(), resolved.session(), metadata);
+            metadata.validateReadBinding(resolved.session(), selected);
             if (!expectedIdentity.equals(selected.sourceIdentity())) {
+                if (observeOwner) return NativeSourceOwnerObservation.changed();
                 throw unqualified(
                         "Native index selected source differs from its original incarnation; rebuild required");
             }
-            metadata.validateReadBinding(resolved.session(), selected);
+            return observeOwner ? NativeIndexBuildSource.physicalOwner(metadata, selected)
+                    .map(owner -> NativeSourceOwnerObservation.qualified(owner, expectedIdentity))
+                    .orElseGet(NativeSourceOwnerObservation::unavailable)
+                    : NativeSourceOwnerObservation.unavailable();
         } catch (PangrovaException unavailable) {
             if (unavailable.getErrorCode() != PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR) {
                 throw unavailable;

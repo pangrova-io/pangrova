@@ -8,7 +8,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * Fully qualified identity of a table read by a materialization definition.
  *
  * <p>The connector identifier is part of the identity because the same catalog
- * and table name may resolve to different physical sources across connectors.
+ * and table name may resolve to different physical sources across connectors.</p>
  *
  * @param connectorId stable connector identifier, for example {@code iceberg}
  * @param catalog catalog name

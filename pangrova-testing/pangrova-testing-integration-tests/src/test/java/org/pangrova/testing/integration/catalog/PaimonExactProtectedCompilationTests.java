@@ -35,7 +35,6 @@ import org.pangrova.metadata.schema.SchemaEvolutionValidator;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
-import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
@@ -79,7 +78,9 @@ final class PaimonExactProtectedCompilationTests {
 
     private PaimonExactProtectedCompilationTests() {}
 
-    static AuthorizedRelation verify(DataSource db, QualifiedTableName source, ConnectorReadSelection paimon)
+    static AuthorizedRelation verify(DataSource db, QualifiedTableName source, ConnectorReadSelection paimon,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment,
+            org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority observer)
             throws Exception {
         Path warehouse = Files.createTempDirectory("selected-iceberg");
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
@@ -89,15 +90,13 @@ final class PaimonExactProtectedCompilationTests {
             long snapshot = append(table, "first", 101);
             new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(new CatalogDescriptor(
                     ICEBERG.catalog(), CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
-                    Map.of("warehouse", warehouse.toString()), "", Set.of("tenant")));
+                    Map.of("warehouse", warehouse.toString(), "type", "hadoop"), "", Set.of("tenant")));
 
             var grants = new JdbcGrantStore(db);
             grant(grants, source);
             var policies = new JdbcRowPolicyStore(db);
             policies.savePolicy(new RowPolicy(0, "retained-selection-test", source.catalog(), source.schema(),
                     source.table(), "region <> 'retained-region'", List.of("writer"), true, 1, null));
-            var access = new DynamicRbacAccessControl(grants, new JdbcRoleStore(db),
-                    new RowLevelSecurityFilter(policies), new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
             var actor = new QuerySession("exact-retained-compilation", Map.of("catalog", source.catalog(),
                     "schema", source.schema()), new UserIdentity("alice", Set.of(), Map.of(), Instant.EPOCH),
                     "tenant", Optional.empty(), new OtelExecutionTraceContextFactory().capture());
@@ -111,7 +110,9 @@ final class PaimonExactProtectedCompilationTests {
             metadata.validateReadBinding(iceSession, ice);
             assertThat(append(table, "later", 202)).isNotEqualTo(snapshot);
 
-            var registry = PaimonDatasetReferenceTests.openDescriptorRegistry(db);
+            var registry = PaimonDatasetReferenceTests.openDescriptorRegistry(db, source.catalog(), actor.tenantId());
+            assertThat(registry.listCatalogNames()).contains(ICEBERG.catalog()).doesNotContain(source.catalog());
+            var access = readAccess(db, grants, registry);
             var registered = registry.tableControl().registrations().registerCreated(
                     ICEBERG.catalog(), ICEBERG.schema(), ICEBERG.table(), "alice", Optional.of(identity),
                     Optional.empty());
@@ -134,13 +135,18 @@ final class PaimonExactProtectedCompilationTests {
                 var dispatcher = new QueryDispatcher(context, statements);
                 assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(
                         "SELECT id FROM " + source, actor.withSourceSnapshots(
-                                Map.of(key(source), paimon.snapshotId().orElseThrow())), Map.of(source, paimon)))
+                                Map.of(key(source), paimon.snapshotId().orElseThrow())), Map.of(source, paimon), Map.of(source, deployment)))
                         .hasMessageContaining("live query owner");
                 var state = new QueryStateMachine();
                 var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(actor.queryId()));
                 var admitted = actor.withQueryAuthority(authority);
                 try {
-                    var relation = verifyCompiled(dispatcher, admitted, grants, source, paimon, ice);
+                    var fixture = new PaimonDatasetEnrollmentTests.Fixture(
+                            db, registry, dispatcher, grants, access, tracker);
+                    var sources = new PaimonDatasetEnrollmentTests.Sources(source, paimon, ICEBERG, ice);
+                    verifyStableReadAuthority(fixture, admitted, sources, observer);
+                    var relation = verifyCompiled(dispatcher, admitted, grants, source, paimon, ice, deployment);
+                    PaimonDatasetEnrollmentTests.verify(fixture, admitted, sources, observer);
                     var tableName = TableIdentifier.of(ICEBERG.schema(), ICEBERG.table());
                     assertThat(sdk.dropTable(tableName, true)).isTrue();
                     var recreated = sdk.createTable(tableName, table.schema());
@@ -154,7 +160,7 @@ final class PaimonExactProtectedCompilationTests {
                             Optional.of(replacement), Optional.empty());
                     assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(
                             "SELECT id FROM " + ICEBERG,
-                            admitted.withSourceSnapshots(Map.of(key(ICEBERG), snapshot)), Map.of(ICEBERG, ice)))
+                            admitted.withSourceSnapshots(Map.of(key(ICEBERG), snapshot)), Map.of(ICEBERG, ice), Map.of()))
                             .hasStackTraceContaining("retained format identity");
                     var current = registry.tableControl().find(ICEBERG.catalog(), ICEBERG.schema(), ICEBERG.table())
                             .orElseThrow();
@@ -179,9 +185,35 @@ final class PaimonExactProtectedCompilationTests {
         }
     }
 
+    private static DynamicRbacAccessControl readAccess(DataSource db, JdbcGrantStore grants,
+            org.pangrova.metadata.catalog.registry.CatalogRegistry registry) {
+        var roles = new JdbcRoleStore(db);
+        return new DynamicRbacAccessControl(grants, roles,
+                new org.pangrova.persistence.workflow.postgresql.security.PostgresTableReadPolicyAuthority(
+                        db, registry::requireLocalDeployment, registry::requireRetainedMetadataPolicyTarget,
+                        new org.pangrova.metadata.security.MetadataTableControlPolicyProjections(),
+                        RowLevelSecurityFilter::renderPolicies, ColumnMaskingProcessor::renderMasks), roles);
+    }
+
+    private static void verifyStableReadAuthority(PaimonDatasetEnrollmentTests.Fixture fixture, QuerySession actor,
+            PaimonDatasetEnrollmentTests.Sources sources,
+            org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority observer)
+            throws Exception {
+        var source = sources.paimon();
+        var grants = fixture.grants();
+        grant(grants, ICEBERG);
+        grants.addGrant(PrivilegeGrant.of("writer", Privilege.ALL, "SCHEMA", source.catalog(), "ml", null, null));
+        PaimonDatasetQualificationTests.verifyUnboundPolicyAndRebind(fixture, actor, sources, observer);
+        assertThatThrownBy(() -> fixture.access().beginReadAuthorization(actor.userIdentity()).rowFilter(
+                source.catalog(), source.schema(), source.table())).hasMessageContaining(source.catalog());
+        assertThat(grants.revokeGrants("writer", Privilege.SELECT, ICEBERG.catalog(),
+                ICEBERG.schema(), ICEBERG.table())).isPositive();
+    }
+
     private static AuthorizedRelation verifyCompiled(QueryDispatcher dispatcher, QuerySession actor,
             JdbcGrantStore grants, QualifiedTableName source, ConnectorReadSelection paimon,
-            ConnectorReadSelection ice) {
+            ConnectorReadSelection ice, org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+        var metadata = Map.of(source, deployment);
         long paimonSnapshot = paimon.snapshotId().orElseThrow();
         long iceSnapshot = ice.snapshotId().orElseThrow();
         String first = key(source);
@@ -192,11 +224,15 @@ final class PaimonExactProtectedCompilationTests {
         var one = actor.withSourceSnapshots(Map.of(first, paimonSnapshot));
         var two = actor.withSourceSnapshots(Map.of(first, paimonSnapshot, second, iceSnapshot));
         var vector = Map.of(source, paimon, ICEBERG, ice);
-        assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(mixedSql, two, vector))
+        assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(mixedSql, two, vector, metadata))
                 .isInstanceOf(AuthorizationDeniedException.class);
         grant(grants, ICEBERG);
 
-        var relation = dispatcher.compileSelectedAuthorizedRelation(singleSql, one, Map.of(source, paimon));
+        assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(singleSql, one, Map.of(source, paimon),
+                Map.of(source, new org.pangrova.connector.api.metadata.SourceCatalogDeployment(deployment.catalog(),
+                        deployment.incarnation(), deployment.revision() + 1))))
+                .hasMessageContaining("metadata-only catalog deployment changed");
+        var relation = dispatcher.compileSelectedAuthorizedRelation(singleSql, one, Map.of(source, paimon), metadata);
         assertThat(relation.sources()).singleElement().satisfies(scan -> assertThat(scan.readBinding()).contains(paimon));
         assertThat(relation.observedPolicies().get(source.toString()).rowFilter())
                 .hasValueSatisfying(filter -> assertThat(filter).contains("retained-region"));
@@ -205,23 +241,23 @@ final class PaimonExactProtectedCompilationTests {
             assertThat(permission.columns()).containsExactlyInAnyOrder("id", "region");
         });
 
-        var mixed = dispatcher.compileSelectedAuthorizedRelation(mixedSql, two, vector);
+        var mixed = dispatcher.compileSelectedAuthorizedRelation(mixedSql, two, vector, metadata);
         assertThat(mixed.sources()).hasSize(2).allSatisfy(scan ->
                 assertThat(scan.readBinding()).contains(vector.get(scan.relationAuthority().base())));
         assertThat(mixed.sourceSchemas()).containsOnlyKeys(source.toString(), ICEBERG.toString());
         assertThat(mixed.observedPolicies().get(source.toString()).rowFilter()).isPresent();
-        assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(singleSql, two, vector))
+        assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(singleSql, two, vector, metadata))
                 .hasMessageContaining("exact authenticated source set");
-        assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(mixedSql, two, Map.of(source, paimon)))
+        assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(mixedSql, two, Map.of(source, paimon), Map.of(source, deployment)))
                 .hasMessageContaining("complete source snapshot vector");
         assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(singleSql,
-                actor.withSourceSnapshots(Map.of(first, paimonSnapshot + 1)), Map.of(source, paimon)))
+                actor.withSourceSnapshots(Map.of(first, paimonSnapshot + 1)), Map.of(source, paimon), Map.of(source, deployment)))
                 .hasMessageContaining("mismatched exact selected source");
         assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(
-                "SELECT id FROM " + source.catalog() + "." + source.schema() + ".absent", one, Map.of(source, paimon)))
+                "SELECT id FROM " + source.catalog() + "." + source.schema() + ".absent", one, Map.of(source, paimon), Map.of(source, deployment)))
                 .isInstanceOf(RuntimeException.class);
         assertThatThrownBy(() -> dispatcher.compileSelectedAuthorizedRelation(
-                singleSql + " FOR VERSION AS OF " + paimonSnapshot, one, Map.of(source, paimon)))
+                singleSql + " FOR VERSION AS OF " + paimonSnapshot, one, Map.of(source, paimon), Map.of(source, deployment)))
                 .hasMessageContaining("cannot override its explicit source snapshot");
         return relation;
     }

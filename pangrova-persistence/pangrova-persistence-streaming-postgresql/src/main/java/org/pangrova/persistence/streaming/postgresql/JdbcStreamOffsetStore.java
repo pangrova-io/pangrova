@@ -10,6 +10,7 @@ import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.checkpoint.StreamOffsetStore;
 import org.pangrova.streaming.api.exception.StreamingStoreException;
+import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -70,7 +71,7 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
             + "FROM ingestion_stream_offsets WHERE stream_name = ? ORDER BY topic, partition_id";
     private static final String LOCK_OFFSETS = READ_OFFSETS + " FOR UPDATE";
     private static final String LOCK_CURRENT_CHECKPOINT = """
-            SELECT source_format FROM ingestion_stream_state
+            SELECT source_format, source_provider, source_properties FROM ingestion_stream_state
             WHERE stream_name=? AND tenant_id=? AND checkpoint_id=? AND epoch=? AND lifecycle_state='RUNNING'
                 AND coordinator_id IS NOT DISTINCT FROM ?
             FOR UPDATE
@@ -93,6 +94,27 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
                 AND receipt.cdc_source_epoch=? AND receipt.cdc_write AND receipt.state='COMMITTED'
             ORDER BY part.ordinal
             FOR SHARE OF receipt
+            """;
+
+    private static final String PROTECT_ORIGINAL_POSITION = """
+            WITH requested AS MATERIALIZED (
+                SELECT topic, partition_id::text AS partition_id
+                FROM unnest(?::varchar[], ?::integer[]) AS p(topic,partition_id)
+            )
+            SELECT EXISTS (
+                SELECT 1 FROM write_commit_receipts r
+                CROSS JOIN LATERAL jsonb_array_elements(r.cdc_offset_ranges) AS part
+                JOIN requested p ON part->>'topic'=p.topic AND part->>'partition'=p.partition_id
+                WHERE r.tenant_id=? AND r.cdc_stream_id=? AND r.cdc_source_epoch=? AND r.cdc_write
+                    AND r.state IN ('PENDING','COMMITTED'))
+            """;
+    private static final String INSERT_INITIAL_POSITION = """
+            INSERT INTO ingestion_stream_offsets
+                (stream_name,topic,partition_id,committed_offset,updated_at,initial_position)
+            VALUES (?,?,?,?,statement_timestamp(),jsonb_build_object(
+                'checkpointId',?::text,'provider',?::text,'origin',?::text,
+                'beginOffset',?::bigint,'endOffset',?::bigint,'nextOffset',?::bigint))
+            ON CONFLICT (stream_name,topic,partition_id) DO NOTHING
             """;
 
     private final DataSource dataSource;
@@ -160,6 +182,83 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
         }
     }
 
+    /**
+     * Freeze a positive initial source decision only for genuinely absent positions.
+     * A peer's first successful initialization or committed advancement always wins.
+     * Callers reconcile original publication receipts before requesting these observations.
+     */
+    public Map<TopicPartitionOffset, Long> initializePositions(StreamState expected,
+            Map<TopicPartitionOffset, CdcInitialPosition> observed) {
+        Objects.requireNonNull(expected, "expected");
+        var requested = Map.copyOf(observed);
+        try (var connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                lockCurrentCheckpoint(connection, expected);
+                var current = readOffsets(connection, expected.streamName(), true);
+                var missing = new LinkedHashMap<>(requested);
+                missing.keySet().removeAll(current.keySet());
+                if (!missing.isEmpty()) {
+                    requireNoOriginalPartitionReceipt(connection, expected, missing.keySet());
+                    try (var insert = connection.prepareStatement(INSERT_INITIAL_POSITION)) {
+                        for (var entry : missing.entrySet()) {
+                            bindInitialPosition(insert, expected, entry.getKey(), entry.getValue());
+                            insert.addBatch();
+                        }
+                        insert.executeBatch();
+                    }
+                }
+                var frozen = Map.copyOf(readOffsets(connection, expected.streamName(), true));
+                connection.commit();
+                return frozen;
+            } catch (SQLException | RuntimeException | Error failure) {
+                rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to initialize exact CDC source positions for stream="
+                    + expected.streamName(), failure);
+        }
+    }
+
+    private static void requireNoOriginalPartitionReceipt(Connection connection, StreamState expected,
+            java.util.Set<TopicPartitionOffset> partitions) throws SQLException {
+        try (var guard = connection.prepareStatement(PROTECT_ORIGINAL_POSITION)) {
+            String[] topics = new String[partitions.size()];
+            Integer[] ids = new Integer[partitions.size()];
+            int index = 0;
+            for (var partition : partitions) {
+                topics[index] = partition.topic();
+                ids[index++] = partition.partition();
+            }
+            guard.setArray(1, connection.createArrayOf("varchar", topics));
+            guard.setArray(2, connection.createArrayOf("integer", ids));
+            guard.setString(3, expected.tenantId());
+            guard.setString(4, expected.streamName());
+            guard.setString(5, expected.checkpointId());
+            try (var result = guard.executeQuery()) {
+                if (!result.next() || result.getBoolean(1)) {
+                    throw new IllegalStateException("CDC original partition receipt must be reconciled before "
+                            + "initialization");
+                }
+            }
+        }
+    }
+
+    private static void bindInitialPosition(PreparedStatement statement, StreamState expected,
+            TopicPartitionOffset partition, CdcInitialPosition position) throws SQLException {
+        statement.setString(1, expected.streamName());
+        statement.setString(2, partition.topic());
+        statement.setInt(3, partition.partition());
+        statement.setLong(4, position.nextOffset());
+        statement.setString(5, expected.checkpointId());
+        statement.setString(6, expected.sourceProvider());
+        statement.setString(7, position.origin().name());
+        statement.setLong(8, position.beginOffset());
+        statement.setLong(9, position.endOffset());
+        statement.setLong(10, position.nextOffset());
+    }
+
     /** Internal qualified enrollment only. No SQL/REST registration or default policy. */
     public void enrollWatermarkPolicy(StreamState expected, CdcWatermarkPolicy policy) {
         Objects.requireNonNull(expected, "expected");
@@ -202,7 +301,10 @@ public final class JdbcStreamOffsetStore implements StreamOffsetStore {
             bindCurrentCheckpoint(statement, expected);
             statement.setString(5, expected.coordinatorId());
             try (var row = statement.executeQuery()) {
-                if (!row.next() || !expected.sourceFormat().equals(row.getString("source_format"))) {
+                if (!row.next() || !expected.sourceFormat().equals(row.getString("source_format"))
+                        || !expected.sourceProvider().equals(row.getString("source_provider"))
+                        || !expected.sourceProperties().equals(JdbcStreamStateStore.deserializeMap(
+                                row.getString("source_properties")))) {
                     throw new StaleEpochException(expected.streamName(), expected.epoch());
                 }
             }

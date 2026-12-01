@@ -366,7 +366,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
             case TAGS -> Optional.of(new MetadataTableListing(MetadataTableKind.REFS, Map.of("type", "TAG")));
             case BRANCHES -> Optional.of(new MetadataTableListing(MetadataTableKind.REFS, Map.of("type", "BRANCH")));
             case SNAPSHOTS, HISTORY, REFS, MANIFESTS, FILES, ENTRIES, PARTITIONS ->
-                    Optional.of(new MetadataTableListing(requested));
+                Optional.of(new MetadataTableListing(requested));
             default -> Optional.empty();
         };
     }

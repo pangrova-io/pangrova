@@ -21,6 +21,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.connector.api.enums.FileGranularity;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.v2.DataSplit;
@@ -42,7 +43,8 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 /** Checks complete durable member authority before selecting protected sources; no new source is implied. */
-final class DatasetRetainedSourceAuthority {
+@org.pangrova.common.api.annotation.Internal
+public final class DatasetRetainedSourceAuthority {
     private DatasetRetainedSourceAuthority() {}
 
     /**
@@ -182,8 +184,8 @@ final class DatasetRetainedSourceAuthority {
     }
 
     /** Stable source-qualified metadata only. Never contains a URI, descriptor bytes or a read ticket. */
-    record SplitIdentity(String sourceId, String splitId, String descriptorSha256) {
-        SplitIdentity {
+    public record SplitIdentity(String sourceId, String splitId, String descriptorSha256) {
+        public SplitIdentity {
             if (sourceId == null || sourceId.isBlank() || splitId == null || splitId.isBlank()
                     || !Sha256Digests.isSha256Hex(descriptorSha256)) {
                 throw new IllegalArgumentException("Invalid qualified Dataset split identity");
@@ -210,9 +212,9 @@ final class DatasetRetainedSourceAuthority {
     }
 
     /** Metadata enumeration position, not an acknowledgement of a physical task or row. */
-    record QualificationCheckpoint(String leaseSha256, String coverageSha256, String sourceId,
+    public record QualificationCheckpoint(String leaseSha256, String coverageSha256, String sourceId,
             int nextIndex, Optional<SplitIdentity> previous) {
-        QualificationCheckpoint {
+        public QualificationCheckpoint {
             Objects.requireNonNull(previous);
             if (!Sha256Digests.isSha256Hex(leaseSha256) || !Sha256Digests.isSha256Hex(coverageSha256)
                     || sourceId == null || sourceId.isBlank() || nextIndex < 0
@@ -223,8 +225,8 @@ final class DatasetRetainedSourceAuthority {
         }
     }
 
-    record QualificationPage(List<SplitIdentity> members, QualificationCheckpoint next, boolean complete) {
-        QualificationPage {
+    public record QualificationPage(List<SplitIdentity> members, QualificationCheckpoint next, boolean complete) {
+        public QualificationPage {
             members = List.copyOf(members);
             Objects.requireNonNull(next);
             if (members.size() > PreparedQualificationPlan.MAX_PAGE) {
@@ -238,7 +240,7 @@ final class DatasetRetainedSourceAuthority {
      * Discovery pages do not authorize any task, and an old process-local object is not a live read lease.
      * To reopen after restart, call prepareQualificationPlan again against the durable authority.
      */
-    static final class PreparedQualificationPlan {
+    public static final class PreparedQualificationPlan {
         private static final int MAX_PAGE = 256;
         private final ReadLease lease;
         private final CandidatePlan plan;
@@ -256,16 +258,18 @@ final class DatasetRetainedSourceAuthority {
             }
         }
 
-        ReadLease lease() { return lease; }
+        public ReadLease lease() { return lease; }
 
-        String coverageSha256() { return coverageSha256; }
+        public String coverageSha256() { return coverageSha256; }
 
-        QualificationCheckpoint start(String sourceId) {
+        /** Starts a metadata-only checkpoint for one exact member of this prepared lease. */
+        public QualificationCheckpoint start(String sourceId) {
             requireSource(sourceId);
             return new QualificationCheckpoint(leaseSha256, coverageSha256, sourceId, 0, Optional.empty());
         }
 
-        QualificationPage page(String sourceId, QualificationCheckpoint from, int limit) {
+        /** Reads a bounded metadata page under this exact prepared lease and source checkpoint. */
+        public QualificationPage page(String sourceId, QualificationCheckpoint from, int limit) {
             Objects.requireNonNull(from);
             List<SplitIdentity> source = requireSource(sourceId).identities();
             int start = from.nextIndex();
@@ -311,7 +315,13 @@ final class DatasetRetainedSourceAuthority {
 
     /** Borrow the real catalog service only through its exact protected inspection operation. */
     static QualificationPlanner qualificationPlanner(CatalogRegistry catalogs) {
-        return new QualificationPlanner(catalogs);
+        return qualificationPlanner(catalogs,
+                new TrainingDatasetSourceRetention(catalogs, Optional.empty()));
+    }
+
+    static QualificationPlanner qualificationPlanner(CatalogRegistry catalogs,
+            TrainingDatasetSourceRetention retention) {
+        return new QualificationPlanner(catalogs, retention);
     }
 
     @FunctionalInterface
@@ -324,9 +334,10 @@ final class DatasetRetainedSourceAuthority {
     static final class QualificationPlanner {
         private final Inspection inspect;
 
-        private QualificationPlanner(CatalogRegistry catalogs) {
+        private QualificationPlanner(CatalogRegistry catalogs, TrainingDatasetSourceRetention retention) {
             Objects.requireNonNull(catalogs);
-            inspect = (receipt, caller, relation) -> inspectLocked(receipt, caller, relation, catalogs);
+            Objects.requireNonNull(retention);
+            inspect = (receipt, caller, relation) -> inspectLocked(receipt, caller, relation, catalogs, retention);
         }
 
         /** Enumerate real protected split metadata under the same locked version/member observation. */
@@ -393,12 +404,16 @@ final class DatasetRetainedSourceAuthority {
     }
 
     private static CandidatePlan inspectLocked(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
-            QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs) {
-        var retention = new TrainingDatasetSourceRetention(catalogs);
-        Consumer<DatasetSourceHold> validateOwner = hold -> retention.validate(hold.source(), hold.owner(),
-                TrainingDatasetSourceRetention.retainedSession(receipt.version(), hold.source()), hold.catalogSha256());
-        receipt.members().forEach(member -> TrainingDatasetSourceRetention.requireSupported(
-                ReadStrategy.SNAPSHOT, member.hold().source().format()));
+            QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs,
+            TrainingDatasetSourceRetention retention) {
+        var statuses = new HashMap<DatasetSourceHold, SourceHoldStatus>();
+        receipt.members().forEach(member -> {
+            statuses.put(member.hold(), member);
+            if (!"PAIMON".equals(member.hold().source().format())) {
+                TrainingDatasetSourceRetention.requireSupported(ReadStrategy.SNAPSHOT, member.hold().source().format());
+            }
+        });
+        Consumer<DatasetSourceHold> validateOwner = hold -> retention.validate(receipt.version(), statuses.get(hold));
         verifyPlanningSchemas(receipt, relation);
         var fence = pinnedFence(receipt.version(), receipt.logical(), receipt.members(), relation, validateOwner);
         var selectors = new HashMap<String, Long>();
@@ -414,11 +429,44 @@ final class DatasetRetainedSourceAuthority {
             coverage.put(id, new java.util.TreeMap<>(org.pangrova.common.text.Utf8Order::compareUnsigned));
         }
         var guarded = caller.withSourceSnapshots(selectors).withSnapshotReadFence(fence);
-        SplitFetcher.visitRawConnectorSplits(relation.sources(), catalogs, selectors, relation.outputNames(), guarded,
+        var budget = new CoverageBudget(new SplitPlanningBudget(System.nanoTime()
+                + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(SplitPlanningBudget.DEFAULT_TIMEOUT_MS),
+                SplitPlanningBudget.DEFAULT_MAX_SPLITS));
+        Consumer<DataSplit> visit = split -> {
+            budget.record();
+            recordSplit(split, members, coverage);
+        };
+        var ordinary = relation.sources().stream().filter(scan ->
+                !"PAIMON".equals(members.get(scan.qualifiedName()).source().format())).toList();
+        SplitFetcher.visitRawConnectorSplits(ordinary, catalogs, selectors, relation.outputNames(), guarded,
                 FileGranularity.WHOLE_OBJECT,
-                split -> recordSplit(CanonicalConnectorSplit.from(split), members, coverage));
+                split -> visit.accept(CanonicalConnectorSplit.from(split)));
+        budget.requireCurrent();
+        for (var member : receipt.members()) {
+            var hold = member.hold();
+            if (!"PAIMON".equals(hold.source().format())) {
+                continue;
+            }
+            budget.requireCurrent();
+            var actual = retention.inspectPaimon(receipt.version(), member, visit);
+            budget.requireCurrent();
+            for (var scan : relation.sources()) {
+                if (hold.source().id().equals(scan.qualifiedName())) {
+                    var compiled = scan.readBinding().orElseThrow();
+                    if (!actual.declaration().equals(compiled.declaration())
+                            || !actual.schemaIdentity().equals(compiled.schemaIdentity())
+                            || !actual.snapshotId().equals(compiled.snapshotId())
+                            || !actual.sourceIdentity().equals(compiled.sourceIdentity())
+                            || !actual.handle().equals(compiled.handle())) {
+                        throw new IllegalStateException(
+                                "Paimon inspected declaration differs from the protected selection");
+                    }
+                }
+            }
+        }
         // A SQL PINNED receipt is never a live physical owner proof after connector I/O either.
         receipt.members().forEach(member -> validateOwner.accept(member.hold()));
+        budget.requireCurrent();
         if (caller.queryAuthority().orElseThrow().isClosed()) {
             throw new IllegalStateException("Dataset candidate metadata query closed during planning");
         }
@@ -444,6 +492,30 @@ final class DatasetRetainedSourceAuthority {
             if (hold == null) throw new IllegalStateException("Dataset compilation contains an unretained source");
             DatasetSelectedSourceEvidence.requireSelection(hold, scan,
                     relation.sourceSchemas().get(scan.qualifiedName()));
+        }
+    }
+
+    /** The same stage limit applies to the full mixed-format metadata collector. */
+    static final class CoverageBudget {
+        private final SplitPlanningBudget stage;
+        private int count;
+
+        CoverageBudget(SplitPlanningBudget stage) {
+            this.stage = Objects.requireNonNull(stage);
+        }
+
+        void record() {
+            requireCurrent();
+            if (count >= stage.remainingSplits()) {
+                throw new IllegalStateException("Dataset split coverage exceeds its stage capacity");
+            }
+            count++;
+        }
+
+        void requireCurrent() {
+            if (Thread.currentThread().isInterrupted() || System.nanoTime() - stage.deadlineNanos() >= 0) {
+                throw new IllegalStateException("Dataset split coverage exceeded its stage deadline");
+            }
         }
     }
 

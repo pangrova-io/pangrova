@@ -48,6 +48,9 @@ public interface StageImportStore {
     /** Current private evidence resolver: only an actual closed joined exact result and its retained winner. */
     ManagedFileRevision requireJoinedExactFile(StageImportAccess.Request request, UserIdentity identity,
             ExecutionAnchor anchor);
+    /** Positive joined exact sources after actual predecessor drain; incomplete work remains absent. */
+    List<StageImportManifest.JoinedExactCopy> observeJoinedExactFiles(UUID id, String manifestSha256,
+            UserIdentity identity, ExecutionAnchor anchor);
     /**
      * Current private row emission evidence for every immutable manifest source. Resolves original
      * joined selections under the current Stage owner, without retaining or reconstructing Worker tickets.
@@ -57,6 +60,9 @@ public interface StageImportStore {
             UserIdentity identity, ExecutionAnchor anchor);
     /** Freezes a private exact row intent in the original child authority; never admits the child. */
     FrozenExactIntent freezeExactIntent(UUID id, String manifestSha256, FrozenExactIntent intent,
+            UserIdentity identity, ExecutionAnchor anchor);
+    /** Observe only an actual frozen exact intent; absent immutable binding is not completed work. */
+    Optional<FrozenExactIntent> observeFrozenExactIntent(StageImportManifest manifest,
             UserIdentity identity, ExecutionAnchor anchor);
     /** Returns only the original frozen intent after current authority verifies its retained generation. */
     FrozenExactIntent requireFrozenExactIntent(UUID id, String manifestSha256,

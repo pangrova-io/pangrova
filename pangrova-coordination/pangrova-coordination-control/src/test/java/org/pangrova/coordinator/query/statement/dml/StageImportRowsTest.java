@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.statement.dml;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -29,7 +31,7 @@ class StageImportRowsTest {
     void joinedReceiptsProduceStableTypedFileRowsThroughActualParserAndEvaluator() {
         var first = new StageImportManifest.Source("a", "version-a", "etag-a", 4);
         var second = new StageImportManifest.Source("b", "version-b", "etag-b", 8);
-        var manifest = manifest(first, second);
+        var manifest = manifest(StagePublicationMode.GOVERNED_CONTENT, first, second);
         var left = verified(first, "c".repeat(64));
         var right = verified(second, "d".repeat(64));
         var target = new StageImportRows.Target("lake", "data", "events", "file");
@@ -60,10 +62,12 @@ class StageImportRowsTest {
     void exactSelectedFileRowsUseOneCanonicalSqlProjectionAndKeepProviderIdentityOpaque() {
         var first = new StageImportManifest.Source("a", "version-a", "etag-a", 4);
         var second = new StageImportManifest.Source("b", "version-b", "etag-b", 8);
-        var manifest = manifest(first, second);
+        var manifest = manifest(StagePublicationMode.EXACT_VERSIONED, first, second);
         var left = selected(first, "c".repeat(64));
         var right = selected(second, "d".repeat(64));
         var target = new StageImportRows.Target("lake", "data", "events", "file");
+        assertThatThrownBy(() -> StageImportRows.plan(manifest, List.of(), Set.of(), target))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("publication mode");
         UUID generation = UUID.randomUUID();
         try (var keys = ManagedFileCapabilityKeyring.resolve(generation, Map.of(generation, "fixture"),
                 ref -> Base64.getEncoder().encodeToString(new byte[32]))) {
@@ -104,9 +108,10 @@ class StageImportRowsTest {
                 new ManagedFileRevision(UUID.randomUUID(), receipt.object(), receipt.mimeType(), revision));
     }
 
-    private static StageImportManifest manifest(StageImportManifest.Source first, StageImportManifest.Source second) {
+    private static StageImportManifest manifest(StagePublicationMode publicationMode,
+            StageImportManifest.Source first, StageImportManifest.Source second) {
         return new StageImportManifest(UUID.randomUUID(), "tenant", "alice", "stage-anchor", UUID.randomUUID(),
-                Instant.EPOCH, "profile", UUID.randomUUID(), 1, "table-id", "b".repeat(64),
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, "table-id", "b".repeat(64), publicationMode,
                 Instant.parse("2026-11-30T01:02:03.123456Z"), List.of(second, first));
     }
 

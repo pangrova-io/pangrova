@@ -15,7 +15,7 @@ import org.pangrova.common.concurrency.NotThreadSafe;
  * abandoned content or probes beyond the declared length.
  *
  * <p>Only one thread may read or skip. Another thread may close to cancel that
- * read, and exactly one terminal action will be invoked on the underlying response.
+ * read, and exactly one terminal action will be invoked on the underlying response.</p>
  */
 @Internal
 @NotThreadSafe

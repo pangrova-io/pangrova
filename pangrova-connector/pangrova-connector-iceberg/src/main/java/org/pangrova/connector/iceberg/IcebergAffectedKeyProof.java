@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
@@ -148,6 +149,7 @@ final class IcebergAffectedKeyProof {
             List<Types.NestedField> identifier, List<Types.NestedField> grouping) {
         Map<Key, Row> rows = new HashMap<>();
         var budget = new ReadBudget();
+        IcebergManifestCompatibility.requireSelected(table, table.snapshot(snapshot));
         try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
             for (FileScanTask task : tasks) {
                 budget.admit(task);

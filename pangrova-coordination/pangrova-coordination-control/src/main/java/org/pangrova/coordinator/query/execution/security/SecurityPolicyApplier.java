@@ -13,7 +13,11 @@
  */
 package org.pangrova.coordinator.query.execution.security;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.query.api.session.QuerySession;
+
+import java.util.Map;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.analysis.SqlCompiler;
@@ -105,13 +109,19 @@ public class SecurityPolicyApplier {
 
     /** Applies the same authority while retaining the exact policy values consumed. */
     public ObservedPlan applyPoliciesObserved(PlannedQuery plan, QuerySession session) {
+        return applyPoliciesObserved(plan, session, Map.of());
+    }
+
+    /** Applies policies using the exact metadata-only scope of the selected sources. */
+    public ObservedPlan applyPoliciesObserved(PlannedQuery plan, QuerySession session,
+            Map<QualifiedTableName, TableReadPolicySource.MetadataScope> metadataScopes) {
         if (accessControlEnforcer == null || columnMaskApplier == null || rowFilterApplier == null) {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Protected compilation requires complete authorization and policy enforcement");
         }
         var physicalToLogical = plan.physicalToLogicalDynamicTables();
         var authorization = accessControlEnforcer.authorizeReadRelations(plan.readRelations(), session.userIdentity(),
-                physicalToLogical, session.internalMaterializationExecution());
+                physicalToLogical, session.internalMaterializationExecution(), metadataScopes);
         ObservedQueryPolicies observations = new ObservedQueryPolicies();
         PlannedQuery protectedPlan = plan
                 .applyAuthorizedMasks(columnMaskApplier.withAuthorityMapping(physicalToLogical)
@@ -150,7 +160,7 @@ public class SecurityPolicyApplier {
      *
      * <p>Rewrite stays disabled for time travel and for any query whose policy
      * application observed a row filter or column mask, mirroring the execution
-     * path. The decision is diagnostic only and never changes the guards.
+     * path. The decision is diagnostic only and never changes the guards.</p>
      *
      * @param sql inner statement SQL
      * @param session authenticated session

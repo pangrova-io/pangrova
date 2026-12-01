@@ -45,10 +45,10 @@ public interface ConnectorIndexCapabilities {
 
     /**
      * Canonical empty-source identity of the same validated physical incarnation
-     * as this selected scalar source. This is owner evidence, not a claim that
+     * as this exact selected source. This is owner evidence, not a claim that
      * the target snapshot is empty. Unknown ownership returns an empty optional.
      */
-    default Optional<String> emptyScalarSourceIdentity(ConnectorReadSelection source) {
+    default Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
         return Optional.empty();
     }
 

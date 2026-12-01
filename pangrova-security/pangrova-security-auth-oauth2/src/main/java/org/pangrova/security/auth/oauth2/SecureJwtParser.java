@@ -23,7 +23,7 @@ import io.jsonwebtoken.security.SecurityException;
  * <p>Replaces the former hand-written JSON parser which had no nesting depth limit
  * and was vulnerable to DoS via deeply nested JSON payloads.</p>
  *
- * <p>Security hardening:
+ * <p>Security hardening:</p>
  * <ul>
  *   <li>Max content decompression size: 256 KB (prevents zip-bomb attacks)</li>
  *   <li>Clock skew tolerance: 60 seconds (handles minor clock drift)</li>

@@ -67,6 +67,15 @@ public final class S3SdkClients {
                 region(profile), endpoint(profile), profile.isPathStyleAccess());
     }
 
+    /** Standard AWS route used by the existing exact provider capability checks; no custom endpoint inference. */
+    public static boolean isStandardAwsRoute(StorageProfile profile) {
+        if (profile.type() != StorageType.S3) return false;
+        String endpoint = profile.endpoint();
+        String region = region(profile);
+        return endpoint.isEmpty() || endpoint.equals("https://s3." + region + ".amazonaws.com")
+                || (region.equals(DEFAULT_REGION) && endpoint.equals("https://s3.amazonaws.com"));
+    }
+
     private static String region(StorageProfile profile) {
         return profile.region().isEmpty() ? DEFAULT_REGION : profile.region();
     }
@@ -128,6 +137,9 @@ public final class S3SdkClients {
     /** A closed catalog authority; no implicit credential chain and no cached-client ownership transfer. */
     public static Explicit explicit(StorageProfile profile) {
         requireExplicit(profile);
+        if (profile.expectedBucketOwner() != null) {
+            throw unavailable("The explicit streaming SDK does not support its required bucket owner guard");
+        }
         if (blank(profile.endpoint()) || blank(profile.region())) {
             throw unavailable("Explicit S3 client routing requires endpoint and region");
         }

@@ -6,7 +6,7 @@ import java.util.Set;
  * Defines which configuration key prefixes are allowed for hot reload per §6.1
  * of the operations guide (docs/operations/day-2.md).
  *
- * <p>Classification from §6.1:
+ * <p>Classification from §6.1:</p>
  * <ul>
  *   <li><b>Hot (reloadable)</b>: Runtime Config, Resource Limits, Feature Flags, Security rules</li>
  *   <li><b>Cold (requires restart)</b>: Connector Config, Cluster Config, structural config</li>
@@ -14,7 +14,7 @@ import java.util.Set;
  *
  * <p>Cold prefixes are those that require a process restart. Any key matching a cold prefix
  * will be rejected by {@link HotReloadableConfig#reload} to prevent unsafe runtime changes
- * to structural configuration.
+ * to structural configuration.</p>
  */
 public final class ConfigReloadPolicy {
 

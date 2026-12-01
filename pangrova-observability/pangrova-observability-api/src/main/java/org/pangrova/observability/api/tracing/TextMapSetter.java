@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * Functional interface for injecting trace context into a carrier object.
  *
  * <p>Used by the tracing provider to propagate context across
- * process boundaries (e.g. HTTP headers, gRPC metadata).
+ * process boundaries (e.g. HTTP headers, gRPC metadata).</p>
  *
  * @param <C> the type of the carrier object
  */

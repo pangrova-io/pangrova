@@ -97,10 +97,12 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
     private static boolean matchesSnapshot(PaimonSnapshotCommitPolicy.Head planned, PaimonRetainedPublication accepted,
             CommitTableRequest request) {
         var snapshot = request.getSnapshot();
-        return snapshot != null && planned.tableId().toString().equals(request.getTableId())
+        if (snapshot == null) return false;
+        PaimonSnapshotCommitPolicy.requireSdkIdentity(snapshot);
+        return planned.tableId().toString().equals(request.getTableId())
                 && Sha256Digests.equalSha256(PaimonSnapshotCommitPolicy.requestDigest(request),
                         accepted.requestSha256())
-                && snapshot.version() == 3 && snapshot.id() == planned.snapshotId()
+                && snapshot.id() == planned.snapshotId()
                 && snapshot.schemaId() == accepted.root().schemaId()
                 && snapshot.commitKind() == Snapshot.CommitKind.APPEND
                 && accepted.fingerprint().equals(snapshot.commitUser());
@@ -138,6 +140,11 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
         byte[] payload = JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writeValueAsBytes(json);
         return new PaimonCatalogSnapshotFile(paths.snapshotPath(id), paths.snapshotDirectory(),
                 tableRoot, payload, committedAt);
+    }
+
+    /** The SDK's actual base UUID (not our catalog revision); absence is allowed only for the empty head. */
+    String snapshotUuid() {
+        return wire == null ? null : PaimonSnapshotCommitPolicy.requireSdkIdentity(decode(wire).getSnapshot());
     }
 
     @Override public Optional<Snapshot> load() throws IOException {

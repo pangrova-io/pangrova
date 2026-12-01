@@ -368,6 +368,7 @@ class PaimonSharedObjectFileIOTest {
             var fingerprint = org.pangrova.common.crypto.Sha256Digests.sha256Hex("catalog-snapshot-writer");
             try (var writer = table.newWrite(fingerprint); var commit = table.newCommit(fingerprint)) {
                 writer.write(org.apache.paimon.data.GenericRow.of(7L));
+                commit.withOperation(org.apache.paimon.Snapshot.Operation.WRITE);
                 commit.commit(writer.prepareCommit());
             }
             for (var provider : List.of(StorageType.S3, StorageType.OSS)) physicalSnapshot(table, local, provider);
@@ -394,7 +395,7 @@ class PaimonSharedObjectFileIOTest {
                 inventory)) {
             var selected = PaimonSnapshotCommitPolicy.appendMembership(head, schema, snapshot, prepare, budget);
             var marked = PaimonSnapshotCommitPolicy.mark(snapshot, PaimonSnapshotCommitPolicy.properties(head, selected.membership()));
-            var request = new org.apache.paimon.rest.requests.CommitTableRequest(head.tableId().toString(), marked, List.of());
+            var request = new org.apache.paimon.rest.requests.CommitTableRequest(head.tableId().toString(), null, marked, List.of());
             var claim = new PaimonSnapshotCommitPolicy.Claim(snapshot.commitUser(), PaimonSnapshotCommitPolicy.requestDigest(request));
             var original = PaimonSnapshotCommitPolicy.proposal(head, claim, selected.membership(), request);
             var accepted = new org.pangrova.protocol.catalog.PaimonRetainedPublication(root, planned.revision(), 1,

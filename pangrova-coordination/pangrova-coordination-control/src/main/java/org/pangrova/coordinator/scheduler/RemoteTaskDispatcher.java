@@ -535,9 +535,9 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     private void settleCircuitBreaker(String breakerTarget, TaskDispatchException classified) {
         switch (classified.getCategory()) {
             case NETWORK, RPC_TIMEOUT, WORKER_FATAL ->
-                    circuitBreakerPolicy.recordFailure(breakerTarget, classified);
+                circuitBreakerPolicy.recordFailure(breakerTarget, classified);
             case WORKER_BUSY, CONTROL_FENCED ->
-                    circuitBreakerPolicy.recordSuccess(breakerTarget);
+                circuitBreakerPolicy.recordSuccess(breakerTarget);
             default -> throw new IllegalStateException(
                     "Unhandled ErrorCategory: " + classified.getCategory());
         }
@@ -547,7 +547,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
      * Classifies a dispatch exception by inspecting its type and wraps it in a
      * {@link TaskDispatchException} carrying the appropriate {@link ErrorCategory}.
      *
-     * <p>Classification rules:
+     * <p>Classification rules:</p>
      * <ul>
      *   <li>{@link ConnectException} / general {@link IOException} → {@link ErrorCategory#NETWORK}</li>
      *   <li>{@link HttpTimeoutException} / {@link HttpConnectTimeoutException} /

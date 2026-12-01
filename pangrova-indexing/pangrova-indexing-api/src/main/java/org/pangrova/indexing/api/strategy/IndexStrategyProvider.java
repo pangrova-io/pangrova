@@ -16,7 +16,7 @@ import org.pangrova.connector.api.enums.IndexEvalResult;
  *
  * <p>Each implementation handles one {@link IndexType} and provides both
  * build and evaluate capabilities. Implementations are discovered via
- * {@link java.util.ServiceLoader}.
+ * {@link java.util.ServiceLoader}.</p>
  */
 @Experimental
 public interface IndexStrategyProvider {
@@ -64,7 +64,7 @@ public interface IndexStrategyProvider {
      * based on the provided index data.
      *
      * <p>The evaluation contract guarantees no false negatives: if the data
-     * file contains matching rows, the result is never {@link IndexEvalResult#SKIP}.
+     * file contains matching rows, the result is never {@link IndexEvalResult#SKIP}.</p>
      *
      * @param indexData the index data for the target data file
      * @param predicate the predicate to evaluate

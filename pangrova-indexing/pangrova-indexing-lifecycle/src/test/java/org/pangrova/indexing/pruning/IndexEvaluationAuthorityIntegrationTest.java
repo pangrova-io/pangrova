@@ -243,7 +243,7 @@ class IndexEvaluationAuthorityIntegrationTest {
         try (var filter = filter(10_000)) {
             assertThat(filter.filterSplits(splits, List.of(first), "lake", null,
                     "1", "selected-1", Map.of(), 0)).isSameAs(splits);
-            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-1", 0, "1",
+            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-1", "a".repeat(64), 0, "1",
                     "BLOOM_FILTER", format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
             var ready = metadata.findIndex(indexId).orElseThrow();
             var stagedAt = ready.updatedAt().plusSeconds(1);
@@ -269,7 +269,7 @@ class IndexEvaluationAuthorityIntegrationTest {
                 assertThat(hint.checksum()).isEqualTo("a".repeat(64));
                 assertThat(hint.generation()).isZero();
             });
-            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-2", 1, "2",
+            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-2", "a".repeat(64), 1, "2",
                     "BLOOM_FILTER", format, 1, stagedAt, stagedAt.plusSeconds(1)));
             assertThat(filter.filterSplits(splits, List.of(first), "lake", null,
                     "1", "selected-1", Map.of(), 0)).isSameAs(splits);

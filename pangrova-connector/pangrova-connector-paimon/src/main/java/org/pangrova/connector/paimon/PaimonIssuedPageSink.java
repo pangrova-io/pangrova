@@ -82,6 +82,10 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
             PaimonRetainedPublication.Root root, UUID parentRevision, PaimonOutputTableHandle handle) {
         var write = request.getExecutionOptions().getWrite();
         requireHandle(root, handle);
+        var selected = handle.authoritativeAppend().orElseThrow();
+        if (!selected.root().equals(root) || !selected.revision().equals(parentRevision)) {
+            throw new IllegalArgumentException("Paimon original Worker allocation differs from selected parent");
+        }
         if (request.getTaskKind() != TaskKind.TASK_KIND_WRITE || !write.getOutputBinding().hasConnector()
                 || !"INSERT".equals(write.getWriteMode()) || write.getFileFormat() != FileFormat.FILE_FORMAT_PARQUET
                 || write.getPartitionSpecCount() != 0 || request.hasCopySourceStagingCommandSha256()
@@ -149,6 +153,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
                 || !allocation.dataPrefix().equals(handle.stagedFileNames().dataPrefix())) {
             throw new IllegalArgumentException("Paimon original Worker output handle differs from issuance");
         }
+        requireOriginalInput(allocation, handle, seed, parent);
         PaimonCatalogAppendSession.requireRetainedRoute(allocation.scope(), location);
         var schema = requireSeed(allocation, handle, seed);
         var converter = new PaimonRowConverter(schema.logicalRowType());
@@ -216,11 +221,21 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
         }
     }
 
+    private static void requireOriginalInput(PaimonIssuedWrite allocation, PaimonOutputTableHandle handle,
+            PaimonInitialSchema seed, Optional<PaimonAcceptedRequest> parent) {
+        var original = handle.authoritativeAppend().orElseThrow();
+        if (!original.root().equals(allocation.root()) || !original.revision().equals(allocation.parentRevision())
+                || !original.seed().equals(seed)
+                || !original.parent().equals(parent.map(PaimonAcceptedRequest::accepted))) {
+            throw new IllegalArgumentException("Paimon Worker input differs from its original sealed selection");
+        }
+    }
+
     private static TableSchema requireSeed(PaimonIssuedWrite allocation, PaimonOutputTableHandle handle,
             PaimonInitialSchema seed) {
         var schema = TableSchema.fromJson(seed.json());
         PaimonCatalogAppendSession.requireSchema(schema, allocation.root());
-        var expectedSchemaPath = new org.apache.paimon.schema.SchemaManager(null,
+        var expectedSchemaPath = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(allocation.scope().tableRoot()), "main").toSchemaPath(schema.id());
         if (!seed.objectUri().equals(expectedSchemaPath.toString()) || !schema.primaryKeys().isEmpty()
                 || !schema.partitionKeys().isEmpty()
@@ -306,7 +321,8 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
             var local = draft.completed();
             String relative = allocation.uri().substring(allocation.scope().tableRoot().length() + 1);
             byte[] message = PaimonIssuedMessage.rename(messages, local, new org.apache.paimon.fs.Path(
-                    allocation.uri()).getName(), rows, allocation.root().schemaId());
+                    allocation.uri()).getName(), rows, allocation.root().schemaId(),
+                    Math.max(0, allocation.baseSnapshot()));
             var storage = owner.accessor(location.profile());
             if (!location.exactTarget(relative, local.bytes()).equals(
                     storage.requireReservedPutTarget(location, relative, local.bytes()))) {

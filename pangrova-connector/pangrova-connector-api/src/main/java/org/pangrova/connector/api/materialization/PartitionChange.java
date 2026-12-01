@@ -8,7 +8,7 @@ import org.pangrova.common.api.annotation.Stable;
  *
  * <p>Multi-column partition specs carry one value per partition field, in spec
  * order. The kernel replaces exactly these partitions and copies every other
- * partition from the base generation.
+ * partition from the base generation.</p>
  *
  * @param values identity partition values, in partition spec order
  */

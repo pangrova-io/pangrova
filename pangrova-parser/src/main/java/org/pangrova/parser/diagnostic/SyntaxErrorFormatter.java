@@ -18,7 +18,7 @@ import org.antlr.v4.runtime.misc.Interval;
 import org.antlr.v4.runtime.misc.IntervalSet;
 
 /**
- * Rewrites raw ANTLR syntax errors into Trino-style diagnostics that carry:
+ * Rewrites raw ANTLR syntax errors into Trino-style diagnostics with the following information.
  * <ol>
  *   <li>an <b>expected-token hint</b> derived from the {@link RecognitionException}'s
  *       expected-token set (or, when unavailable, the recognizer's current

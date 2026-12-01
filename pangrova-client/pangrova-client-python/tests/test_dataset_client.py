@@ -54,6 +54,7 @@ class FixtureRest:
             "orderVersion": "artifact-manifest-order-v1", "epoch": 0,
             "generation": "fixture-generation", "jobId": "fixture-job",
             "retentionUntilEpochMs": self.retention,
+            "sourceVersions": [{"sourceId": "lake.raw.samples", "format": "ICEBERG", "snapshot": "1"}],
         }
         self.echo_changes = {}
         self.close_status = 204

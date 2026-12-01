@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import com.google.protobuf.ByteString;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import org.junit.jupiter.api.Test;
@@ -116,7 +118,7 @@ class StageExpectedSourceAdmissionPostgresTest {
                     spaces, profiles, new JdbcFileSpaceAuthority(db, tenants), access, storageAccess,
                     id -> target.tableId().equals(id) ? Optional.of(target) : Optional.empty(),
                     port(TableAccessControl.class, "checkCanInsertIntoTable", null)),
-                    db, port(CatalogReadAccess.class, "getCatalog", handle), BACKEND);
+                    db, port(CatalogReadAccess.class, "getCatalog", handle), BACKEND, StagePublicationMode.GOVERNED_CONTENT);
             var fence = new JdbcExecutionTransactionFence();
             var jobs = new JdbcStageImportJobStore(db, fence);
             var anchors = new JdbcExecutionAnchorStore(db);
@@ -147,7 +149,8 @@ class StageExpectedSourceAdmissionPostgresTest {
                         if (value == null) throw new FileStorageException("fixture temporarily unavailable");
                         return value;
                     }, port(StageImportJobService.Preparation.class, "never", null),
-                    port(StageImportJobService.ChildWriter.class, "never", null)), 1)) {
+                    port(StageImportJobService.ChildWriter.class, "never", null)),
+                    1, StagePublicationMode.GOVERNED_CONTENT, null)) {
                 requireExactAdmission(service, jobs, tenants, request, destination.version(),
                         observation, calls, owned);
             }

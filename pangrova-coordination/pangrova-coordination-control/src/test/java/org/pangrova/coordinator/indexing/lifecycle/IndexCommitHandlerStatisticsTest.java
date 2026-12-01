@@ -140,8 +140,12 @@ class IndexCommitHandlerStatisticsTest {
                     snapshot, snapshot, timestamp, timestamp, "tenant-a")
                     .withSourceSchemaFingerprint(IndexSchemaFingerprint.of(List.of("col1"), REPLAY_FIELDS));
             env.store.indexesForTable = List.of(descriptor);
-            env.store.active = new IndexGenerationManifest(descriptor.indexId(), "selected-" + snapshot, 0, snapshot,
-                    "BLOOM_FILTER", format, 1, 1, 128, "b".repeat(64), 1, timestamp);
+            var request = new org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest(
+                    descriptor.indexId(), "selected-" + snapshot, REPLAY_OWNER, 0, snapshot,
+                    "BLOOM_FILTER", format, 1, timestamp, timestamp);
+            env.store.active = new IndexGenerationManifest(descriptor.indexId(), request.sourceId(),
+                    Optional.of(org.pangrova.persistence.indexing.api.metadata.ScalarSourceAuthority.of(request)),
+                    0, snapshot, "BLOOM_FILTER", format, 1, 1, 128, "b".repeat(64), 1, timestamp);
             env.handler.processTableCommit(new IndexCommitHandler.MergedCommitFiles(
                     "tenant-a", "cat", "sch", "tbl", new ArrayList<>(), new ArrayList<>(),
                     CommitEventType.APPEND, "1", null));
@@ -427,7 +431,9 @@ class IndexCommitHandlerStatisticsTest {
         @Override public Optional<IndexGenerationManifest> findActiveIndexGeneration(String id) {
             return Optional.ofNullable(active).filter(manifest -> manifest.indexId().equals(id));
         }
-        @Override public Optional<IndexDescriptor> findIndex(String id) { return Optional.empty(); }
+        @Override public Optional<IndexDescriptor> findIndex(String id) {
+            return indexesForTable.stream().filter(index -> index.indexId().equals(id)).findFirst();
+        }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return indexesForTable; }
         @Override public List<IndexDescriptor> findReadyIndexesForColumns(String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
@@ -451,6 +457,7 @@ class IndexCommitHandlerStatisticsTest {
         @Override public void updateLastIndexedSnapshotId(String id, String snap) {}
     }
 
+    private static final String REPLAY_OWNER = "a".repeat(64);
     private static final List<ConnectorTableMetadata.Column> REPLAY_FIELDS = List.of(
             new ConnectorTableMetadata.Column("col1", PangrovaType.INTEGER, OptionalInt.of(1)));
 
@@ -499,6 +506,22 @@ class IndexCommitHandlerStatisticsTest {
         StatisticsConnectorMetadata(List<DataFileStatistics> stats, SnapshotAwareMetadata snapshots) {
             this.stats = stats;
             this.snapshots = snapshots;
+        }
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+            if (snapshots == null) return Optional.empty();
+            return Optional.of(new org.pangrova.connector.api.index.ConnectorIndexCapabilities() {
+                @Override
+                public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
+                    return Optional.of(snapshots);
+                }
+
+                @Override
+                public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
+                    return Optional.of(REPLAY_OWNER);
+                }
+            });
         }
 
         @Override

@@ -12,7 +12,7 @@ import java.time.Instant;
  * as if it were a role; this caused per-coordinator divergence (each coordinator
  * could load a different static config) and made it impossible to refactor the
  * RBAC model without touching the IdP. Resolving the two at the Pangrova layer
- * keeps roles authoritative inside the engine.
+ * keeps roles authoritative inside the engine.</p>
  *
  * @param groupName the IdP-supplied group (matches an entry in {@link org.pangrova.security.api.identity.UserIdentity#groups()})
  * @param roleName  Pangrova role granted to members of the group (FK → {@link Role#name()})

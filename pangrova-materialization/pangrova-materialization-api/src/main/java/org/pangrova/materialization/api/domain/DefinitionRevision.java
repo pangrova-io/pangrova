@@ -21,7 +21,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>Any semantic change to the definition creates a new revision; existing
  * revisions are never updated or deleted. The revision fingerprint binds the
  * SQL, its bound plan, output schema, source set, dependency set, policy
- * snapshot, security mode, and definer.
+ * snapshot, security mode, and definer.</p>
  *
  * @param object owning object
  * @param revision monotonically increasing revision, starting at one

@@ -16,7 +16,7 @@ import org.pangrova.materialization.api.port.PublicationVerifier;
  *
  * <p>The durable capture row is written by a database trigger before the
  * coordinator can purge the write journal, so an optimistic or reconstructed
- * verdict is impossible: a missing or differing capture fails publication.
+ * verdict is impossible: a missing or differing capture fails publication.</p>
  */
 public final class NativeCommitPublicationVerifier implements PublicationVerifier {
 

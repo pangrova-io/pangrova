@@ -39,10 +39,16 @@ required = {"test_client.py", "test_flight.py", "test_sql.py",
 if not required <= {path.name for path in root.glob("test_*.py")}:
     raise SystemExit("Required SDK contract suites are missing")
 acceptance = Path(sys.argv[2])
-if not (acceptance / "test_multimodal_contract.py").is_file():
-    raise SystemExit("Required multimodal fixture contract suite is missing")
+required_acceptance = {"test_multimodal_contract.py", "test_consumer_contract.py",
+                       "test_file_consumer_contract.py"}
+if not required_acceptance <= {path.name for path in acceptance.glob("test_*.py")}:
+    raise SystemExit("Required acceptance fixture contract suites are missing")
 suite = unittest.TestLoader().discover(str(root))
-suite.addTests(unittest.TestLoader().discover(str(acceptance), pattern="test_multimodal_contract.py"))
+for name in sorted(required_acceptance):
+    contracts = unittest.TestLoader().discover(str(acceptance), pattern=name)
+    if not contracts.countTestCases():
+        raise SystemExit("Required acceptance fixture contract suite is empty: " + name)
+    suite.addTests(contracts)
 if not suite.countTestCases():
     raise SystemExit("No SDK tests discovered")
 result = unittest.TextTestRunner(verbosity=2).run(suite)

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.SchemaParser;
@@ -102,6 +103,7 @@ final class IcebergReadBinder {
             beforeSnapshotBinding.accept(Optional.of(IcebergReadSchema.identity(capturedMetadata, currentSchemaJson)));
         }
         Snapshot snapshot = selectedSnapshot(table, handle);
+        IcebergManifestCompatibility.requireSelected(table, snapshot);
         String identity = identity(table, snapshot);
         var properties = new LinkedHashMap<>(table.properties());
         properties.put(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY, identity);

@@ -211,7 +211,7 @@ public final class ReservedWordPolicy {
      * Returns whether the given word is a reserved keyword. Reserved keywords
      * cannot be used as unquoted identifiers — they must be quoted.
      *
-     * <p>The check is case-insensitive.
+     * <p>The check is case-insensitive.</p>
      *
      * @param word the word to check
      * @return true if the word is a reserved keyword
@@ -227,7 +227,7 @@ public final class ReservedWordPolicy {
      * Returns whether the given word is a non-reserved keyword. Non-reserved
      * keywords can be used as unquoted identifiers.
      *
-     * <p>The check is case-insensitive.
+     * <p>The check is case-insensitive.</p>
      *
      * @param word the word to check
      * @return true if the word is a non-reserved keyword
@@ -242,7 +242,7 @@ public final class ReservedWordPolicy {
     /**
      * Returns whether the given word is any keyword (reserved or non-reserved).
      *
-     * <p>The check is case-insensitive.
+     * <p>The check is case-insensitive.</p>
      *
      * @param word the word to check
      * @return true if the word is a keyword
@@ -255,7 +255,7 @@ public final class ReservedWordPolicy {
      * Returns the category of a keyword, or {@code null} if the word is not
      * a keyword.
      *
-     * <p>The check is case-insensitive.
+     * <p>The check is case-insensitive.</p>
      *
      * @param word the word to check
      * @return the category, or null if not a keyword
@@ -307,7 +307,7 @@ public final class ReservedWordPolicy {
      * <p>If the identifier is not a reserved keyword, it is returned unchanged.
      * If the dialect supports double-quotes (ANSI, TRINO, PANGROVA), the identifier
      * is double-quoted. If the dialect only supports backticks (SPARK), it is
-     * backtick-quoted.
+     * backtick-quoted.</p>
      *
      * @param identifier the identifier to conditionally quote
      * @param dialect    the SQL dialect to determine quoting style

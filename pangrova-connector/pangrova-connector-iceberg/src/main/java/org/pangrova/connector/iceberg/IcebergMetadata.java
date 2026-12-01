@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
@@ -105,6 +106,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 IcebergSchemaBuilder.buildIcebergSchema(metadata.typedColumns(), declaredProperties));
         TableIdentifier id = TableIdentifier.of(metadata.table().schema(), metadata.table().table());
         PartitionSpec spec = IcebergSchemaBuilder.buildPartitionSpec(schema, declaredProperties);
+        IcebergManifestCompatibility.requireSpec(spec);
         org.apache.iceberg.SortOrder sortOrder = IcebergSchemaBuilder.buildSortOrder(schema, declaredProperties);
         Map<String, String> icebergProps =
                 IcebergFormatVersions.creationProperties(schema, declaredProperties);
@@ -164,6 +166,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     private Table writeTable(IcebergTableHandle handle) {
         Table table = catalogTables.resolveTable(handle);
         IcebergDeclarationCommit.requireSupported(catalog, table);
+        IcebergManifestCompatibility.requireWrite(table, -1L);
         return table;
     }
 
@@ -239,6 +242,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 || !handle.tableUuid().equals(context.copyFile().tableUuid()))) {
             throw new IllegalArgumentException("COPY claim does not match the Iceberg INSERT target");
         }
+        IcebergManifestCompatibility.requireWrite(icebergTable, handle.baseSnapshotId());
         return icebergTable;
     }
 
@@ -371,8 +375,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                                 ConnectorTableHandle table,
                                 DeleteFilter filter) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        writeCommitter.deleteByFilter(
-                catalogTables.resolveTable(handle), handle, filter, tenantId(session));
+        writeCommitter.deleteByFilter(writeTable(handle), handle, filter, tenantId(session));
     }
 
     private static String tenantId(ConnectorSession session) {

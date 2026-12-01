@@ -8,7 +8,7 @@ import org.pangrova.common.api.annotation.Stable;
  *
  * <p>Pangrova-owned SPI type with no external tracing SDK on its surface (the tracing-backed
  * implementation wraps the SDK's own scope internally only), so the SPI module stays free of
- * tracing-SDK dependencies. Use with try-with-resources:
+ * tracing-SDK dependencies. Use with try-with-resources:</p>
  *
  * <pre>{@code
  * Span span = tracer.startSpan("work");
@@ -19,7 +19,7 @@ import org.pangrova.common.api.annotation.Stable;
  * }
  * }</pre>
  *
- * <p>{@link #close()} does not throw, so it is safe in try-with-resources without extra handling.
+ * <p>{@link #close()} does not throw, so it is safe in try-with-resources without extra handling.</p>
  */
 @Stable(since = "1.0")
 public interface Scope extends AutoCloseable {

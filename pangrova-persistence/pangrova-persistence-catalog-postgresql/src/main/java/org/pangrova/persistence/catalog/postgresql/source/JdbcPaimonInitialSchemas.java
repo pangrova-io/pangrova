@@ -125,7 +125,7 @@ final class JdbcPaimonInitialSchemas {
         }
     }
 
-    private static PaimonInitialSchema require(Connection c, Root root) throws SQLException {
+    static PaimonInitialSchema require(Connection c, Root root) throws SQLException {
         return selected(c, root.tableUuid(), root.branch()).filter(seed ->
                 root.schemaId() == 0 && root.schemaFingerprint().equals(seed.fingerprint())).orElseThrow(
                         () -> new IllegalStateException("Paimon head has no exact authoritative initial schema"));

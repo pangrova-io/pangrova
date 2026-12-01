@@ -3,7 +3,7 @@ package org.pangrova.worker.resource.memory;
 /**
  * Coordinates memory accounting across Java control plane and Native execution domain.
  *
- * <p>Responsibilities:
+ * <p>Responsibilities:</p>
  * <ul>
  *   <li>Java→Native: push tenant quota changes to native side via proto message</li>
  *   <li>Native→Java: receive periodic {@link NativeMemoryEvent} heartbeats and
@@ -13,9 +13,9 @@ package org.pangrova.worker.resource.memory;
  *
  * <p>Failure mode: if native heartbeat is stale (no event received within
  * the configured timeout), the coordinator degrades to Java-only view and
- * increments the {@code native_stat_stale_total} metric.
+ * increments the {@code native_stat_stale_total} metric.</p>
  *
- * <p>Consistency model: async sync with worst-case window = heartbeat interval + RPC RTT.
+ * <p>Consistency model: async sync with worst-case window = heartbeat interval + RPC RTT.</p>
  */
 public interface CrossDomainMemoryCoordinator {
 
@@ -23,7 +23,7 @@ public interface CrossDomainMemoryCoordinator {
      * Publishes a tenant quota change to the native execution domain.
      *
      * <p>Called when the Java control plane adjusts a tenant's memory budget.
-     * The implementation pushes a setTenantQuota proto message to native side.
+     * The implementation pushes a setTenantQuota proto message to native side.</p>
      *
      * @param tenantId tenant identifier (must not be null or blank)
      * @param bytes    new quota in bytes (must be positive)
@@ -34,7 +34,7 @@ public interface CrossDomainMemoryCoordinator {
      * Receives a memory event from the native execution domain.
      *
      * <p>Called when native reports a periodic stat heartbeat or a
-     * spill/shrink/oom event. Updates the internal native usage ledger.
+     * spill/shrink/oom event. Updates the internal native usage ledger.</p>
      *
      * @param event native memory event (must not be null)
      */
@@ -44,7 +44,7 @@ public interface CrossDomainMemoryCoordinator {
      * Returns the combined memory usage for a tenant across Java and Native domains.
      *
      * <p>If native stats are stale (heartbeat timeout exceeded), returns
-     * Java-only usage and logs a degraded-mode warning.
+     * Java-only usage and logs a degraded-mode warning.</p>
      *
      * @param tenantId tenant identifier (must not be null or blank)
      * @return combined usage in bytes (Java arbitrator + latest native stat)

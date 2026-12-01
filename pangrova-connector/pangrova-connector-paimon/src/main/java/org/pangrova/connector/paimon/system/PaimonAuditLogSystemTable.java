@@ -137,10 +137,10 @@ public final class PaimonAuditLogSystemTable implements ConnectorSystemTable {
             case TIME_WITHOUT_TIME_ZONE -> LocalTime.ofNanoOfDay(
                     row.getInt(position) * NANOS_PER_MILLI).format(TIME_FORMAT);
             case TIMESTAMP_WITHOUT_TIME_ZONE ->
-                    row.getTimestamp(position, ((TimestampType) type).getPrecision())
+                row.getTimestamp(position, ((TimestampType) type).getPrecision())
                             .toLocalDateTime().format(TIMESTAMP_FORMAT);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                    row.getTimestamp(position, ((LocalZonedTimestampType) type).getPrecision())
+                row.getTimestamp(position, ((LocalZonedTimestampType) type).getPrecision())
                             .toInstant().toString();
             case BINARY, VARBINARY -> HEX.formatHex(row.getBinary(position));
             case VARIANT -> String.valueOf(row.getVariant(position));

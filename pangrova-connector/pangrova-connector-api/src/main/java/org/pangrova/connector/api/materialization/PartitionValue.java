@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Stable;
  *
  * <p>The literal is canonical SQL, rendered by the connector for the source
  * column type (for example {@code 42}, {@code 'eu'}, or {@code DATE '2024-01-01'}).
- * A null literal means the partition value is null.
+ * A null literal means the partition value is null.</p>
  *
  * @param column source column name of the identity partition field
  * @param literal canonical SQL literal of the partition value, or null for null

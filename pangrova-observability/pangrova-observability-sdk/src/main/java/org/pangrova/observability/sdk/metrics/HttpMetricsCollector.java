@@ -10,7 +10,7 @@ import java.util.List;
 /**
  * Collects HTTP request metrics and exports them through the Metrics SPI.
  *
- * <p>Metrics collected:
+ * <p>Metrics collected:</p>
  * <ul>
  *   <li>Request count: total number of HTTP requests processed</li>
  *   <li>Duration: request duration distribution (histogram, in seconds)</li>
@@ -19,11 +19,11 @@ import java.util.List;
  *
  * <p>All metrics are recorded with dimensional attributes (status code class,
  * HTTP method) enabling per-dimension aggregation without metric name
- * concatenation.
+ * concatenation.</p>
  *
  * <p>This collector is designed to be called from an HTTP interceptor/filter
  * at request completion time. The caller provides the response status code
- * and elapsed duration for each request.
+ * and elapsed duration for each request.</p>
  */
 public final class HttpMetricsCollector {
 

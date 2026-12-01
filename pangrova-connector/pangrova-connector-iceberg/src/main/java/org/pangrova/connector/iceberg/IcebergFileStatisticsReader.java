@@ -32,7 +32,7 @@ import java.util.Set;
 
 /**
  * Builds per-file column statistics for L0 partition pruning, sourcing values
- * from the connector's native (Iceberg) metadata rather than a JDBC sidecar:
+ * from the connector's native (Iceberg) metadata rather than a JDBC sidecar.
  *
  * <ul>
  *   <li>min/max/nullCount come from {@link DataFile#lowerBounds()} / {@code upperBounds()} /
@@ -98,7 +98,7 @@ final class IcebergFileStatisticsReader {
      * proven: equality deletes reference key values rather than positions, and
      * a delete-read failure means the position set is incomplete. Returning the
      * raw record count in those cases would over-report live rows and mislead
-     * pruning.
+     * pruning.</p>
      */
     static long liveRowCount(Table table, FileScanTask task) {
         long total = task.file().recordCount();
@@ -137,7 +137,7 @@ final class IcebergFileStatisticsReader {
      * positional delete Parquet files.
      *
      * <p>Callers must screen equality deletes first: they reference values, not
-     * positions, so they cannot be represented in this position set.
+     * positions, so they cannot be represented in this position set.</p>
      */
     private static Set<Long> collectDeletedPositions(Table table, FileScanTask task) {
         Set<Long> positions = new HashSet<>();

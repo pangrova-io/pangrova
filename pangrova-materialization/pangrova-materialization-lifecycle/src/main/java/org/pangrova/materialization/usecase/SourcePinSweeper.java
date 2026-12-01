@@ -20,7 +20,7 @@ import org.pangrova.connector.api.materialization.PinnedSource;
  * {@code ACQUIRED}, so a provider or database failure is retried on the next
  * maintenance tick instead of forgetting a live hold. Providers must make
  * {@link SourceSnapshotPinner#unpin} idempotent for the attempt-scoped pin owner
- * because a crash can leave a durable row without a matching physical hold.
+ * because a crash can leave a durable row without a matching physical hold.</p>
  */
 public final class SourcePinSweeper {
 

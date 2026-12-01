@@ -63,6 +63,8 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     private final org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageWrites;
 
     /**
+     * Creates a plan execution factory from its bundled dependencies.
+     *
      * @param ctx bundled dependencies for plan execution
      */
     public PlanExecutionFactory(PlanExecutionFactoryContext ctx) {

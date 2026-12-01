@@ -28,17 +28,16 @@ explicit Maven generator interpreter use
 accepts `PANGROVA_FUNCTION_CONTRACT_PYTHON`, and CMake accepts `Python3_EXECUTABLE`.
 The host OS's older default Python is not a compliant build runtime.
 
-Run these commands from the repository root with JDK 17, Maven 3.9+, Python 3.10+,
-and Gradle 8.14.4 installed. The native prerequisite check reports the additional
+Run these commands from the repository root with JDK 17, Maven 3.9+, and Python 3.10+
+installed. The native prerequisite check reports the additional
 platform toolchain requirements without installing OS packages.
 
 ```bash
 git clone https://github.com/pangrova-io/pangrova.git
 cd pangrova
 
-# Check native tools, then build the pinned Java connector dependency.
+# Check native tools.
 ./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
-.pangrova/scripts/build-iceberg-sdk-candidate.sh
 
 # Build native dependencies, Lance, the engine, and packaged JNI resources.
 ./pangrova-worker-native/bin/build-native.sh
@@ -52,14 +51,10 @@ mvn test
 ./bin/pangrova-standalone.sh
 ```
 
-The patched Iceberg candidate is built from pinned upstream source and checked
-patches; it is not a Maven Central release. Set `GRADLE_BIN` when Gradle 8.14.4 is
-not the default executable. For the full release validation chain, use the
-repository's build-pipeline rule and the production CI workflow.
-
-Runtime CI builds and tests the pinned candidate once per workflow run. Native
-fixtures, Maven jobs, and the production image consume that run's SDK artifact.
-A Docker build from a local checkout builds the pinned candidate from source.
+Pangrova uses official Apache Iceberg 1.12.0 Maven artifacts. Runtime CI checks
+the pinned published JAR and POM checksums, and Java/Native fixtures and the
+production image resolve the same official version through Maven. Connector
+regressions remain part of the production validation chain.
 
 The Lance Rust archive is tied to its Rust sources, Cargo lock/configuration,
 owned SDK patch, canonical protocols and C header by

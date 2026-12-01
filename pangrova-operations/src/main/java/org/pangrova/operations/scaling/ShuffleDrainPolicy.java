@@ -10,7 +10,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Coordinates shuffle data drain before worker removal during scale-down (G-RES-08).
  *
- * <p>When the auto-scaler decides to reduce the worker pool, this policy:
+ * <p>When the auto-scaler decides to reduce the worker pool, this policy:</p>
  * <ol>
  *   <li>Consults the {@link ShuffleResidencyCheck} to determine whether any workers
  *       targeted for removal hold live shuffle data.</li>
@@ -22,12 +22,12 @@ import org.slf4j.LoggerFactory;
  *
  * <p>If drain fails or times out, the policy blocks scale-down to prevent shuffle data loss.
  * The auto-scaler can then retry on the next evaluation cycle or log a warning for operator
- * attention.
+ * attention.</p>
  *
  * <p>Industry context: Spark's external shuffle service (ESS) decouples shuffle data from
  * executors, allowing safe dynamic allocation. Celeborn and Uniffle serve the same role for
  * Spark/Flink. This policy provides equivalent protection for Pangrova's built-in local shuffle
- * before an external RSS is deployed.
+ * before an external RSS is deployed.</p>
  */
 public final class ShuffleDrainPolicy {
 
@@ -60,7 +60,7 @@ public final class ShuffleDrainPolicy {
     /**
      * Prepares for scale-down by checking shuffle data residency and draining if needed.
      *
-     * <p>Flow:
+     * <p>Flow:</p>
      * <ol>
      *   <li>Query the residency check for the proposed scale-down.</li>
      *   <li>If no drain is needed, return immediately with the safe target.</li>
@@ -111,7 +111,7 @@ public final class ShuffleDrainPolicy {
      *
      * <p>Implementations coordinate with the worker-side
      * {@link org.pangrova.shuffle.api.ShuffleDrainHandler} to flush pending
-     * shuffle buffers to durable storage or migrate data to peer workers.
+     * shuffle buffers to durable storage or migrate data to peer workers.</p>
      */
     @FunctionalInterface
     public interface DrainExecutor {

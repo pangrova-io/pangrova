@@ -7,6 +7,7 @@ import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 
 import java.sql.Connection;
@@ -64,6 +65,8 @@ final class JdbcPaimonWorkerReceipts {
             throws SQLException {
         var fragments = recognizedOriginal(intent);
         String originalHandle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
+        String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.requirePublication(
+                c, plan.root(), plan.parentRevision(), plan.parentSnapshot()).fingerprint();
         var result = new ArrayList<Worker>(fragments.size());
         var tasks = new HashSet<String>();
         var uris = new HashSet<String>();
@@ -76,9 +79,33 @@ final class JdbcPaimonWorkerReceipts {
                     || !tasks.add(allocation.taskId()) || !uris.add(allocation.uri())) {
                 throw new IllegalArgumentException("Paimon original Worker winners differ from their elected owners");
             }
-            result.add(new Worker(JdbcOriginalWorkerIssuance.requireEvent(c, allocation), receipt));
+            UUID event = JdbcOriginalWorkerIssuance.requireEvent(c, allocation);
+            if (parent != null) requireParentRoot(c, event, allocation, parent);
+            result.add(new Worker(event, receipt));
         }
         return List.copyOf(result);
+    }
+
+    /** Positive writes must prove the original task retained its exact accepted parent, even after retirement. */
+    private static void requireParentRoot(Connection c, UUID event, PaimonIssuedWrite allocation, String fingerprint)
+            throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT owner_incarnation,owner_fencing_token FROM managed_source_task_read_roots
+                WHERE issuance_event_id=? AND source_format='PAIMON' AND fingerprint=?
+                  AND execution_id=? AND task_id=? AND attempt_sha256=?
+                """)) {
+            query.setObject(1, event);
+            query.setString(2, fingerprint);
+            query.setString(3, allocation.executionId());
+            query.setString(4, allocation.taskId());
+            query.setString(5, allocation.attemptSha256());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !allocation.matchesOriginalOwner(allocation.originalOwnerId(),
+                        row.getString("owner_incarnation"), row.getLong("owner_fencing_token")) || row.next()) {
+                    throw new IllegalStateException("Original Paimon Worker has no exact retained parent root");
+                }
+            }
+        }
     }
 
     private static List<byte[]> recognizedOriginal(WriteCommitEntry intent) {

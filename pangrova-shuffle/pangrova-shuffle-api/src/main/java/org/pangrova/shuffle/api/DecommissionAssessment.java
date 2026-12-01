@@ -13,7 +13,7 @@ import java.util.Objects;
  * its shuffle data (G-RES-08).
  *
  * <p>Returned by {@link ShuffleDataInventory#assessDecommission(String)} to guide the
- * coordinator's scale-down logic.
+ * coordinator's scale-down logic.</p>
  *
  * @param readiness         the decommission readiness level
  * @param ephemeralData     live EPHEMERAL shuffle data that would be lost; empty when safe

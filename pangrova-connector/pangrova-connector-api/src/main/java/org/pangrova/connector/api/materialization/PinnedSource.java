@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Stable;
  *
  * <p>The pin owner is the durable identity that acquired the pin, normally the
  * attempt identifier. It is part of the value so that concurrent attempts can
- * pin the same snapshot independently and release only their own hold.
+ * pin the same snapshot independently and release only their own hold.</p>
  *
  * @param tenant tenant on whose behalf the source is read
  * @param source source table identity

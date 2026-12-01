@@ -30,7 +30,7 @@ class BoundCdcPageSinkWriterTest {
 
     @Test
     void appendsThroughTheExactOutputHandleWhenTheConnectorHasNoCdcSink() {
-        FakeProvider provider = new FakeProvider();
+        FakeProvider provider = new FakeProvider("INSERT");
         BoundCdcPageSinkWriter writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
 
         List<byte[]> fragments = writer.writeBatch(List.of(envelope(CdcOperation.INSERT, null, row(1)),
@@ -45,20 +45,20 @@ class BoundCdcPageSinkWriterTest {
     @ParameterizedTest
     @EnumSource(value = CdcOperation.class, names = {"UPDATE", "DELETE"})
     void rejectsMutationsBeforeAnOverwriteOrPartialAppendCanBeStaged(CdcOperation operation) {
-        FakeProvider provider = new FakeProvider();
+        FakeProvider provider = new FakeProvider("INSERT");
         BoundCdcPageSinkWriter writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
         CdcRow after = operation == CdcOperation.UPDATE ? row(3) : null;
 
         assertThatThrownBy(() -> writer.writeBatch(List.of(envelope(CdcOperation.INSERT, null, row(1)),
                 envelope(operation, row(2), after))))
                 .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("atomic CDC UPDATE/DELETE");
+                .hasMessageContaining("CDC INSERT allocation cannot stage UPDATE/DELETE");
         assertThat(provider.insertHandles).isEmpty();
     }
 
     @Test
     void stagesOneFragmentInSourceOrderUsingTheExactOutputHandle() {
-        var provider = new FakeProvider();
+        var provider = new FakeProvider("MERGE");
         provider.cdcSink = new RecordingCdcSink();
         var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
 
@@ -78,6 +78,40 @@ class BoundCdcPageSinkWriterTest {
         assertThat(provider.cdcSink.aborted).isFalse();
     }
 
+    @Test
+    void actualBoundModeSelectsTheSinkEvenForZeroRows() {
+        var append = new FakeProvider("INSERT");
+        append.cdcSink = new RecordingCdcSink();
+        var appendWriter = new BoundCdcPageSinkWriter(append, new Session(), append.handle);
+        assertThat(appendWriter.writeBatch(List.of())).containsExactly(new byte[]{2});
+        assertThat(append.insertSink.pages).isEmpty();
+        assertThat(append.insertHandles).containsExactly(append.handle);
+        assertThat(append.cdcHandles).isEmpty();
+        assertThat(append.cdcSink.finished).isFalse();
+
+        var merge = new FakeProvider("MERGE");
+        merge.cdcSink = new RecordingCdcSink();
+        var mergeWriter = new BoundCdcPageSinkWriter(merge, new Session(), merge.handle);
+        assertThat(mergeWriter.writeBatch(List.of())).containsExactly(new byte[]{0});
+        assertThat(merge.cdcSink.rows).isEmpty();
+        assertThat(merge.cdcSink.finished).isTrue();
+        assertThat(merge.cdcHandles).containsExactly(merge.handle);
+        assertThat(merge.insertHandles).isEmpty();
+    }
+
+    @Test
+    void mutationAllocationNeverFallsBackToAppendOrUnknownMode() {
+        var merge = new FakeProvider("MERGE");
+        assertThatThrownBy(() -> new BoundCdcPageSinkWriter(merge, new Session(), merge.handle)
+                .writeBatch(List.of(envelope(CdcOperation.INSERT, null, row(1)))))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("CDC MERGE row-kind");
+        assertThat(merge.insertHandles).isEmpty();
+        var unknown = new FakeProvider("UNKNOWN");
+        assertThatThrownBy(() -> new BoundCdcPageSinkWriter(unknown, new Session(), unknown.handle)
+                .writeBatch(List.of()))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("output allocation mode");
+    }
+
     @ParameterizedTest
     @EnumSource(value = CdcOperation.class, names = {"INSERT", "UPDATE", "DELETE"})
     void missingImageAbortsTheSingleStagingSinkWithoutReturningAFragment(CdcOperation operation) {
@@ -90,7 +124,7 @@ class BoundCdcPageSinkWriterTest {
     }
 
     private static void assertMissingImage(CdcEnvelope invalid, String image) {
-        var provider = new FakeProvider();
+        var provider = new FakeProvider("MERGE");
         provider.cdcSink = new RecordingCdcSink();
         var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
 
@@ -149,11 +183,15 @@ class BoundCdcPageSinkWriterTest {
     }
 
     private static final class FakeProvider implements ConnectorPageSinkProvider {
-        private final FakeHandle handle = new FakeHandle();
+        private final FakeHandle handle;
         private final FakeSink insertSink = new FakeSink((byte) 2);
         private final List<ConnectorOutputTableHandle> insertHandles = new ArrayList<>();
         private final List<ConnectorOutputTableHandle> cdcHandles = new ArrayList<>();
         private RecordingCdcSink cdcSink;
+
+        private FakeProvider(String mode) {
+            handle = new FakeHandle(mode);
+        }
 
         @Override
         public ConnectorCdcPageSink createCdcPageSink(
@@ -183,7 +221,7 @@ class BoundCdcPageSinkWriterTest {
         }
     }
 
-    private static final class FakeHandle implements ConnectorOutputTableHandle { }
+    private record FakeHandle(String writeMode) implements ConnectorOutputTableHandle {}
 
     private static final class FakeSink implements ConnectorPageSink {
         private final byte fragment;

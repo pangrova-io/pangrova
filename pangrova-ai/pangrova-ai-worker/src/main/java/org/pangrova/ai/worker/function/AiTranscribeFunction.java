@@ -30,9 +30,9 @@ import java.util.function.Function;
  * Scalar SQL function: {@code ai_transcribe(model, FILE) -> VARCHAR}.
  *
  * <p>Transcribes audio content from a FILE column into text using a
- * speech-to-text model. Supports common audio formats (MP3, WAV, OGG, FLAC).
+ * speech-to-text model. Supports common audio formats (MP3, WAV, OGG, FLAC).</p>
  *
- * <p>Example:
+ * <p>Example:</p>
  * <pre>
  *   SELECT ai_transcribe('whisper-large-v3', recording) FROM call_logs
  * </pre>

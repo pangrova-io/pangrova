@@ -18,30 +18,29 @@ final class JdbcPaimonAcceptedRequests {
     private JdbcPaimonAcceptedRequests() {}
 
     private static final String SELECTED = """
-            SELECT h.*,p.reference_revision AS selected_revision,p.snapshot_id AS selected_snapshot,p.fingerprint,
-                   a.request_digest,a.membership_digest,s.member_count
-              FROM paimon_catalog_publications p
-              JOIN paimon_catalog_heads h ON h.table_uuid=p.table_uuid AND h.branch=p.branch
-              JOIN paimon_catalog_preparations a ON a.fingerprint=p.fingerprint
-              JOIN paimon_catalog_membership_seals s ON s.fingerprint=p.fingerprint
-              JOIN write_commit_receipts w ON w.commit_fingerprint=p.fingerprint
-             WHERE p.table_uuid=? AND p.branch=? AND p.reference_revision=? AND p.snapshot_id=?
-               AND w.state='COMMITTED' AND w.published_version=p.snapshot_id AND w.manifest_sha256=a.request_digest
-               AND w.tenant_id=h.tenant_id AND w.catalog_name=h.catalog_name
-               AND w.table_name=h.schema_name || '.' || h.table_name
-               AND w.base_snapshot_id=CASE WHEN p.parent_snapshot=0 THEN -1 ELSE p.parent_snapshot END
-               AND h.snapshot_id>=p.snapshot_id
+            SELECT * FROM paimon_accepted_publication_inventory
+             WHERE table_uuid=? AND branch=? AND selected_revision=? AND selected_snapshot=?
             """;
 
     /** Resolve one exact historical snapshot within an already locked physical root; never select latest. */
     static PaimonRetainedPublication requireSnapshot(Connection c, Root root, long snapshot) throws SQLException {
+        var publication = requireSnapshot(c, root.tableUuid(), root.branch(), snapshot);
+        if (!root.equals(publication.root())) {
+            throw new IllegalStateException("No exact accepted Paimon snapshot in this physical scope");
+        }
+        return publication;
+    }
+
+    /** Exact original physical lookup used for terminal owner release, never a current-name selection. */
+    static PaimonRetainedPublication requireSnapshot(Connection c, UUID tableUuid, String branch, long snapshot)
+            throws SQLException {
         if (snapshot <= 0) throw new IllegalArgumentException("Paimon selected snapshot must be positive");
         try (var query = c.prepareStatement("""
                 SELECT reference_revision FROM paimon_catalog_publications
                  WHERE table_uuid=? AND branch=? AND snapshot_id=? LIMIT 2
                 """)) {
-            query.setObject(1, root.tableUuid());
-            query.setString(2, root.branch());
+            query.setObject(1, tableUuid);
+            query.setString(2, branch);
             query.setLong(3, snapshot);
             UUID revision;
             try (var rows = query.executeQuery()) {
@@ -49,7 +48,7 @@ final class JdbcPaimonAcceptedRequests {
                 revision = rows.getObject("reference_revision", UUID.class);
                 if (rows.next()) throw new IllegalStateException("Ambiguous accepted Paimon snapshot");
             }
-            return requirePublication(c, root, revision, snapshot);
+            return requirePublication(c, tableUuid, branch, revision, snapshot);
         }
     }
 

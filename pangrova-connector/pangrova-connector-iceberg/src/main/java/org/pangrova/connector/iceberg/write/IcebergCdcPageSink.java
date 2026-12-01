@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
@@ -179,6 +180,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     private void loadMatches(Map<List<Object>, List<Match>> matches, Map<String, DataFile> sourceFiles) {
         if (handle.baseSnapshotId() == IcebergOutputTableHandle.NO_SNAPSHOT) return;
         var budget = new ScanBudget();
+        IcebergManifestCompatibility.requireSelected(table, table.snapshot(handle.baseSnapshotId()));
         try (var tasks = table.newScan().useSnapshot(handle.baseSnapshotId()).planFiles()) {
             for (var task : tasks) {
                 if (Thread.currentThread().isInterrupted()) {

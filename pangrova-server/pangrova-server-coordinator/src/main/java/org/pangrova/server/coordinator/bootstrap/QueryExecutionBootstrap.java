@@ -367,25 +367,28 @@ final class QueryExecutionBootstrap {
             registerSemanticViewTasks(metadataFactory, semanticViewStore);
         }
         if (featureViewServiceFactory != null) {
-            var featureViewService = featureViewServiceFactory.apply((sql, actor) -> {
-                QueryDispatcher dispatcher = queryDispatcherRef.get();
-                if (dispatcher == null) {
-                    throw new IllegalStateException(
-                            "QueryDispatcher not initialized for authenticated Feature compilation");
-                }
-                return dispatcher.compileAuthorizedRelation(sql, actor);
-            });
+            var featureViewService = featureViewServiceFactory.apply(
+                    (sql, actor, selections, metadataOnlyDeployments) -> {
+                    QueryDispatcher dispatcher = queryDispatcherRef.get();
+                    if (dispatcher == null) {
+                        throw new IllegalStateException(
+                                "QueryDispatcher not initialized for authenticated Feature compilation");
+                    }
+                    return dispatcher.compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments);
+                });
             org.pangrova.coordinator.feature.FeatureViewMetadataTasks.register(
                     metadataFactory, featureViewService);
         }
         if (trainingDatasetServiceFactory != null) {
-            trainingDatasetService = trainingDatasetServiceFactory.apply((sql, actor) -> {
-                QueryDispatcher dispatcher = queryDispatcherRef.get();
-                if (dispatcher == null) {
-                    throw new IllegalStateException("QueryDispatcher not initialized for Training Dataset compilation");
-                }
-                return dispatcher.compileAuthorizedRelation(sql, actor);
-            });
+            trainingDatasetService = trainingDatasetServiceFactory.apply(
+                    (sql, actor, selections, metadataOnlyDeployments) -> {
+                    QueryDispatcher dispatcher = queryDispatcherRef.get();
+                    if (dispatcher == null) {
+                        throw new IllegalStateException(
+                                "QueryDispatcher not initialized for Training Dataset compilation");
+                    }
+                    return dispatcher.compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments);
+                });
             org.pangrova.coordinator.feature.TrainingDatasetMetadataTasks.register(
                     metadataFactory, trainingDatasetService);
         }

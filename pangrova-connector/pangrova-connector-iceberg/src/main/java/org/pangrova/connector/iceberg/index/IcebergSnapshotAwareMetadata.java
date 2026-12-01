@@ -5,6 +5,7 @@ import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotFileDelta;
 import org.pangrova.connector.api.enums.SnapshotRelation;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
@@ -135,9 +136,11 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         long snapId = Long.parseLong(snapshotId);
         Snapshot snapshot = table.snapshot(snapId);
         Map<String, SnapshotDataFile> files = new LinkedHashMap<>();
+        var specs = table.specs();
         for (ManifestFile manifest : snapshot.dataManifests(table.io())) {
+            IcebergManifestCompatibility.requireManifest(specs, manifest);
             try (CloseableIterable<DataFile> reader =
-                         ManifestFiles.read(manifest, table.io())) {
+                         ManifestFiles.read(manifest, table.io(), specs)) {
                 for (DataFile dataFile : reader) {
                     String path = dataFile.path().toString();
                     if (requestedPaths != null && !requestedPaths.contains(path)) continue;

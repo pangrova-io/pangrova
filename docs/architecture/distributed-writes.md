@@ -249,7 +249,7 @@ and writer exit, plus reconciliation of the catalog publication and every
 protected reference. No age-based expiry applies. Older issued tasks lack this
 inventory. An empty result for those tasks leaves file ownership unknown.
 
-Paimon output handle version 5 binds a distinct SDK staging allocation. The
+Paimon output handle version 6 binds a distinct SDK staging allocation. The
 handle preserves the catalog's data and changelog filename prefixes with an
 allocation-specific suffix. Each INSERT, OVERWRITE, DELETE, and CDC SDK
 sink uses those exact names from its dispatched handle. The versioned fragment
@@ -270,6 +270,35 @@ record identities for data and changelog files. If an SDK message also publishes
 separate index or a data-file sidecar, recovery retains the entire set, including the
 observed data files. Version 3 can verify and remove a present matching file and
 defers for an absent file.
+
+The authoritative object-store append cohort additionally seals its original V215
+SDK schema bytes, exact table scope, parent revision, and (for a positive parent)
+V178 accepted publication identity in the same connector output handle. It never
+reselects a newer snapshot or combines that authority with a Native physical
+allocation. Before transport, the original SDK allocation and its positive
+Paimon parent enter the existing V156/V170 task-issuance transaction. V221
+extends the same typed task read-root ledger to exact Paimon publications;
+the prior Lance root and drainage semantics are unchanged. The retained SDK
+parent request and bounded member pages can be restored using only the exact
+active original task root and current owner. No secondary pin ledger, complete
+membership in each task handle, current-key lookup, or premature physical
+cleanup is required. Logical finish does not release a root; actual Worker
+drain and execution retirement are both required. This private JVM/SDK
+qualification is not a public Worker transport, Native route or cloud guarantee.
+
+For the explicitly qualified in-process SDK Worker, the existing catalog
+deployment client authenticates to the existing catalog-deployment endpoint.
+The same tenant, unresolved fingerprint, locally resolved credential route and
+counted Worker catalog lease are used for ordinary and private resources.
+Only the private host installs the Paimon task read authority. It restores the
+original V156 issuance and V221 positive parent before admitting the task, and
+checks that authority again before opening the one-use SDK sink. Bounded member
+pages are borrowed from that same task root; the ordinary mutable catalog is
+not opened. The actual Worker Arrow write and resource release still produce
+the original receipt, not a Native drain receipt. The default Worker bootstrap
+does not install this authority and the object-store route remains unavailable
+to it. Cross-process task admission, Native execution and real-cloud acceptance
+remain separate gates.
 
 ### Problem Statement
 

@@ -1,6 +1,7 @@
 package org.pangrova.worker.copy;
 
 import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
@@ -42,7 +43,10 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
         this.maxBytes = maxBytes;
     }
 
-    @Override public StagePublicationMode publicationMode() { return StagePublicationMode.GOVERNED_CONTENT; }
+    @Override
+    public StagePreparationCapability capability() {
+        return new StagePreparationCapability(StagePublicationMode.GOVERNED_CONTENT, storage.backendIdentitySha256());
+    }
 
     @Override
     public PreparedFileSource stage(PrepareStageImportRequest request, CopyPreparation budget) throws IOException {

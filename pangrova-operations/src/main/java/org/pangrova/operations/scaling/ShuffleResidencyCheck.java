@@ -6,7 +6,7 @@ import java.util.Objects;
  * Module-local contract for checking shuffle data residency before scale-down.
  *
  * <p>Kept module-local so pangrova-operations does not depend on the shuffle
- * runtime; production wiring bridges the concrete check to this interface.
+ * runtime; production wiring bridges the concrete check to this interface.</p>
  */
 @FunctionalInterface
 public interface ShuffleResidencyCheck {

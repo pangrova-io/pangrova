@@ -85,5 +85,7 @@ final class JournalSqlOperation implements AutoCloseable {
 
     Throwable failure() { return failure; }
 
-    @FunctionalInterface interface SqlWork<T> { T run(Connection connection) throws SQLException; }
+    @FunctionalInterface interface SqlWork<T> {
+        T run(Connection connection) throws SQLException;
+    }
 }

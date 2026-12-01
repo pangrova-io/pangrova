@@ -22,7 +22,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Unified JAX-RS exception-to-JSON mapper for all Coordinator REST endpoints.
  *
- * <p>Maps exception types to HTTP status codes and produces {@link ErrorDetail} JSON responses:
+ * <p>Maps exception types to HTTP status codes and produces {@link ErrorDetail} JSON responses:</p>
  * <ul>
  *   <li>{@link IllegalArgumentException} → 400 BAD_REQUEST</li>
  *   <li>{@link AccessDeniedException} → 403 ACCESS_DENIED</li>
@@ -112,7 +112,7 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
                 case METADATA_FILE_SPACE_NOT_FOUND, FILE_OBJECT_NOT_FOUND -> HTTP_STATUS_NOT_FOUND;
                 case FILE_PATH_INVALID, PARSER_SYNTAX_ERROR, PARSER_UNSUPPORTED_FEATURE -> HTTP_STATUS_BAD_REQUEST;
                 case FILE_STORAGE_UNAVAILABLE, FILE_STORAGE_NOT_CONFIGURED, COORDINATOR_QUERY_REJECTED ->
-                        HTTP_STATUS_SERVICE_UNAVAILABLE;
+                    HTTP_STATUS_SERVICE_UNAVAILABLE;
                 default -> null;
             };
             if (domainStatus != null) return domainStatus;

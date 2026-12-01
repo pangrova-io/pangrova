@@ -100,7 +100,7 @@ public final class DispatchCanceller {
     public org.pangrova.query.api.journal.TaskStateEvent issuanceFact(
             org.pangrova.protocol.rest.task.SubmitTaskRequest request,
             org.pangrova.coordinator.worker.WorkerInfo worker,
-            org.pangrova.protocol.catalog.OriginalSdkWriteIssuance original) {
+            org.pangrova.protocol.catalog.OriginalSdkWriteAdmission original) {
         return taskTracker.issuanceFact(request, worker, original);
     }
 

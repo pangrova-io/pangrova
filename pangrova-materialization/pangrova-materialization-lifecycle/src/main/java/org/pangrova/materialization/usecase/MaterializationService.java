@@ -35,7 +35,7 @@ import org.pangrova.materialization.api.port.PlanningRequest;
  * immutable candidate under a live execution fence, execute in the data plane,
  * record exact commit evidence, verify it, and publish with CAS. A failure
  * whose commit outcome cannot be disproved quarantines the candidate instead of
- * pretending the attempt failed cleanly.
+ * pretending the attempt failed cleanly.</p>
  */
 public final class MaterializationService {
 
@@ -167,7 +167,7 @@ public final class MaterializationService {
      *
      * <p>The old published head stays readable until the forced full refresh of
      * the replacement succeeds. A failed replacement therefore never exposes
-     * partial data; retrying the command resumes the pending publication.
+     * partial data; retrying the command resumes the pending publication.</p>
      */
     public MaterializationOutcome createOrReplace(CreateMaterialization command) {
         if (command.ifNotExists()) {
@@ -312,7 +312,7 @@ public final class MaterializationService {
      *
      * <p>A rename is rejected while live materializations consume the object:
      * their submitted SQL still spells the old name, so allowing the rename
-     * would make their next refresh fail. Drop those dependents first.
+     * would make their next refresh fail. Drop those dependents first.</p>
      */
     public void rename(RenameMaterialization command) {
         Optional<CommandRecord> receipt = ports.repository().findCommand(

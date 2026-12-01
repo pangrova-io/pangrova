@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DeleteFile;
@@ -73,6 +74,7 @@ final class IcebergPositionDeleteScalarReuse {
         var snapshot = table.snapshot(snapshotId);
         if (snapshot == null) return false;
         for (var manifest : snapshot.deleteManifests(table.io())) {
+            IcebergManifestCompatibility.requireManifest(table.specs(), manifest);
             try (var deletes = ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs())) {
                 if (deletes.iterator().hasNext()) return false;
             } catch (IOException failure) {
@@ -102,6 +104,7 @@ final class IcebergPositionDeleteScalarReuse {
         if (snapshot == null || !qualifiedDeleteManifests(table, snapshot)) {
             return Optional.empty();
         }
+        IcebergManifestCompatibility.requireSelected(table, snapshot);
         var actual = new HashMap<String, FileEvidence>();
         var paths = new HashSet<String>();
         try (var tasks = table.newScan().useSnapshot(snapshotId).includeColumnStats().planFiles()) {
@@ -141,6 +144,7 @@ final class IcebergPositionDeleteScalarReuse {
 
     private static boolean qualifiedDeleteManifests(Table table, org.apache.iceberg.Snapshot snapshot) {
         for (var manifest : snapshot.deleteManifests(table.io())) {
+            IcebergManifestCompatibility.requireManifest(table.specs(), manifest);
             try (var deletes = ManifestFiles.readDeleteManifest(manifest, table.io(), table.specs())) {
                 for (DeleteFile delete : deletes) {
                     if (!qualifiedPositionDelete(delete)) return false;

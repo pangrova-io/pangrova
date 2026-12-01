@@ -8,6 +8,7 @@ import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -26,6 +27,7 @@ import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.scheduler.api.enums.HealthState;
 
 import java.sql.SQLException;
 import java.util.Comparator;
@@ -84,29 +86,38 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     @Override
     public StageImportManifest.VerifiedCopy prepare(StageImportManifest manifest, StageImportManifest.Source source,
             UserIdentity actor, ExecutionAnchor anchor) {
-        dispatch(manifest, source, actor, anchor, false);
+        dispatch(manifest, source, actor, anchor, StagePublicationMode.GOVERNED_CONTENT, false);
         return imports.read(manifest.importId(), manifest.sha256(), actor, anchor).verified().stream()
                 .filter(copy -> copy.receipt().sourceSha256().equals(source.sha256())).findFirst()
                 .orElseThrow(() -> new IllegalStateException("Joined Stage receipt is not durable"));
     }
 
+    /** Private exact-only preparation; a joined revision is not a child write or public FILE read permit. */
+    @Override
+    public ManagedFileRevision prepareExact(StageImportManifest manifest, StageImportManifest.Source source,
+            UserIdentity actor, ExecutionAnchor anchor) {
+        var request = dispatch(manifest, source, actor, anchor, StagePublicationMode.EXACT_VERSIONED, false);
+        return imports.requireJoinedExactFile(request, actor, anchor);
+    }
+
     @Override
     public void cleanupPending(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor) {
         for (var pending : imports.pendingMultipart(manifest.importId(), manifest.sha256(), actor, anchor)) {
-            dispatch(manifest, manifest.requireSource(pending.sourceSha256()), actor, anchor, true);
+            dispatch(manifest, manifest.requireSource(pending.sourceSha256()), actor, anchor,
+                    StagePublicationMode.GOVERNED_CONTENT, true);
         }
         if (!imports.pendingMultipart(manifest.importId(), manifest.sha256(), actor, anchor).isEmpty()) {
             throw new IllegalStateException("Managed multipart cleanup remains unresolved");
         }
     }
 
-    private void dispatch(StageImportManifest manifest, StageImportManifest.Source source,
-            UserIdentity actor, ExecutionAnchor anchor, boolean cleanupOnly) {
+    private StageImportAccess.Request dispatch(StageImportManifest manifest, StageImportManifest.Source source,
+            UserIdentity actor, ExecutionAnchor anchor, StagePublicationMode mode, boolean cleanupOnly) {
+        if (manifest.publicationMode() != mode) {
+            throw new IllegalArgumentException("Stage preparation mode differs from immutable manifest");
+        }
         long heap = StageImportManifest.preparationHeapBytes(source.sizeBytes(), cleanupOnly);
-        var worker = activeWorkers.get().stream()
-                .filter(w -> w.copyTaskTlsPort() > 0 && w.availableMemoryBytes() >= heap)
-                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
-                .orElseThrow(() -> new IllegalStateException("No private Stage preparation Worker available"));
+        var worker = selectWorker(activeWorkers.get(), manifest.backendSha256(), mode, heap);
         var target = ManagedFilePreparationTransport.Target.from(worker);
         var taskId = "stage-source-" + UUID.randomUUID();
         long deadline = java.time.Instant.now().plus(PREPARATION_DEADLINE).toEpochMilli();
@@ -116,7 +127,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
                 target.workerExecutionIdentity().admissionDomainId(),
                 target.workerExecutionIdentity().incarnationId(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
-                epoch.getAsLong(), deadline, StagePublicationMode.GOVERNED_CONTENT, cleanupOnly);
+                epoch.getAsLong(), deadline, mode, cleanupOnly);
         var command = command(scope, target, cleanupOnly ? 0 : source.sizeBytes());
         var checksum = ProtocolChecksums.sha256(command.toByteArray());
         var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(command.getProtocol())
@@ -148,6 +159,18 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
         } else if (!response.hasSource()) {
             throw new IllegalStateException("Stage source preparation did not succeed");
         }
+        return request;
+    }
+
+    /** Current durable membership must establish the exact Java operation and root, never just a TLS port. */
+    static WorkerInfo selectWorker(List<WorkerInfo> workers, String backendSha256,
+            StagePublicationMode mode, long heapBytes) {
+        return workers.stream()
+                .filter(w -> w.healthState() == HealthState.ACTIVE
+                        && w.copyTaskTlsPort() > 0 && w.availableMemoryBytes() >= heapBytes
+                        && w.stagePreparation() != null && w.stagePreparation().matches(mode, backendSha256))
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(() -> new IllegalStateException("No matching private Stage preparation Worker available"));
     }
 
     static SourcePreparationRequest command(StageImportSourceHttp.Scope scope,

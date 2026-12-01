@@ -11,7 +11,7 @@ import java.util.Objects;
  * Validates query results by comparing expected vs actual {@link TypedRow} sets.
  *
  * <p>Provides ordered and unordered comparison with detailed mismatch reporting
- * including row index and column name.
+ * including row index and column name.</p>
  */
 public final class ResultValidator {
 
@@ -66,7 +66,7 @@ public final class ResultValidator {
      *
      * <p>Numeric values are compared with the given relative tolerance to handle
      * ULP-level differences from non-deterministic partial aggregation order in
-     * distributed/native execution engines.
+     * distributed/native execution engines.</p>
      *
      * @param expected  expected rows; must not be null
      * @param actual    actual rows; must not be null

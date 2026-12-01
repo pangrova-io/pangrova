@@ -6,7 +6,7 @@ import java.util.Objects;
  * Intermediate builder for type-safe construction of {@link ConfigOption} instances.
  * Obtained via {@link ConfigOptions.KeyBuilder#intType()}, {@link ConfigOptions.KeyBuilder#stringType()}, etc.
  *
- * <p>Usage:
+ * <p>Usage:</p>
  * <pre>{@code
  * ConfigOption<Integer> port = ConfigOptions.key("server.port")
  *     .intType()

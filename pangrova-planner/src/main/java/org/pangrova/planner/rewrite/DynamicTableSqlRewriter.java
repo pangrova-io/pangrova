@@ -399,9 +399,9 @@ public final class DynamicTableSqlRewriter {
             String actual = switch (token.getType()) {
                 case PangrovaSqlLexer.IDENTIFIER -> token.getText();
                 case PangrovaSqlLexer.QUOTED_IDENTIFIER ->
-                        token.getText().substring(1, token.getText().length() - 1).replace("\"\"", "\"");
+                    token.getText().substring(1, token.getText().length() - 1).replace("\"\"", "\"");
                 case PangrovaSqlLexer.BACKTICK_IDENTIFIER ->
-                        token.getText().substring(1, token.getText().length() - 1).replace("``", "`");
+                    token.getText().substring(1, token.getText().length() - 1).replace("``", "`");
                 // The parsed AST has already established that this is an identifier.
                 // Non-reserved SQL keywords such as DEFAULT are legal name parts but
                 // have their own lexer token type rather than IDENTIFIER.

@@ -35,7 +35,7 @@ nodes without Java packages. Graph export leaves the tracked baseline untouched.
 
 | File | Decision | Purpose | Consumer or discovery evidence |
 |---|---|---|---|
-| `.pangrova/scripts/build-iceberg-sdk-candidate.sh` | Keep | Build and verify the pinned patched Iceberg SDK in Maven Local. | `.github/actions/setup-iceberg-sdk/action.yml`; `.pangrova/scripts/ci_change_scope.py` |
+| `.pangrova/scripts/verify-iceberg-release.sh` | Keep | Resolve official Iceberg Maven artifacts and verify the publisher checksum lock. | `.github/workflows/ci.yml`; `.pangrova/scripts/ci_change_scope.py` |
 | `.pangrova/scripts/check-dev-artifacts.sh` | Keep | Reject tracked or staged development caches and a recreated `docs/internal/`; warn on local leftovers unless `--strict`. | `.github/workflows/ci.yml`; `.pangrova/rules/ci-gates.md` |
 | `.pangrova/scripts/clean-dev-artifacts.sh` | Keep | Remove ephemeral Java/Python/test caches; `--all` also removes build outputs; never touches runtime state or user plans. | `AGENTS.md`; `.pangrova/rules/development.md` |
 | `.pangrova/scripts/check-doc-class-refs.sh` | Keep | Verify class names referenced in docs/architecture/*.md actually exist in the codebase. Catches documentation drift where docs reference renamed or deleted classes. Heuristic: extracts backtick-quoted PascalCase identifiers from architectur | `.github/workflows/ci.yml`; `.pangrova/rules/ci-gates.md` |

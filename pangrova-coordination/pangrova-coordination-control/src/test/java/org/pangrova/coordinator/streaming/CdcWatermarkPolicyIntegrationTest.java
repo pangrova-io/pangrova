@@ -15,6 +15,8 @@ import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot.State;
+import org.pangrova.streaming.api.source.CdcInitialPosition;
+import org.pangrova.streaming.api.source.CdcInitialPosition.Origin;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -43,6 +45,29 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
     @Test
     void allPartitionFrontierAndLateBlock() throws Exception {
         verify(MigratedPostgres.create());
+    }
+
+    @Test
+    void initialPositionCannotSkipAnEnrolledWatermarkOrigin() throws Exception {
+        verifyInitialOrigin(MigratedPostgres.create());
+    }
+
+    static void verifyInitialOrigin(DataSource db) {
+        var f = new Fixture(db);
+        assertThatThrownBy(() -> f.store.initializePositions(f.stream, Map.of(
+                FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 5, 0),
+                SECOND, new CdcInitialPosition(Origin.LATEST, 0, 5, 5))))
+                .hasStackTraceContaining("Enrolled CDC watermark partition requires its exact zero origin");
+        assertThat(f.store.loadOffsets(f.stream.streamName())).isEmpty();
+        assertThat(f.store.initializePositions(f.stream, Map.of(
+                FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 5, 0),
+                SECOND, new CdcInitialPosition(Origin.EARLIEST, 0, 5, 0))))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 0L, SECOND, 0L));
+        assertStatus(f, State.INITIALIZING, Optional.empty());
+        var receipt = f.commit(INCARNATION, 0, 1, 0, 1, known(0, 0, 1, 10, 10), known(1, 0, 1, 11, 11));
+        assertThat(f.store.acknowledgeCommitted(f.stream, receipt.commitFingerprint()))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 1L));
+        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(5)));
     }
 
     static void verify(DataSource db) throws Exception {

@@ -5,7 +5,7 @@ import org.pangrova.scheduler.api.speculation.TaskDuration;
 import java.util.List;
 
 /**
- * Detects straggler tasks eligible for speculative re-execution using multiple heuristics:
+ * Detects straggler tasks eligible for speculative re-execution using multiple heuristics.
  * <ul>
  *   <li>Elapsed-time-based: task duration exceeds median * multiplier</li>
  *   <li>Progress-rate-based: task progress rate is significantly below peer average</li>

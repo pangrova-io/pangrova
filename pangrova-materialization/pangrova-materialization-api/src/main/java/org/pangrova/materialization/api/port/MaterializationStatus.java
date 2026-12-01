@@ -21,7 +21,7 @@ import static org.pangrova.common.validation.Preconditions.requireNonNullField;
  * <p>The configured request is on the current header, a nonterminal attempt's execution
  * decision is independently observed, and the published head describes only the generation
  * that actually became visible. None of these predicts the next strategy or source freshness.
- * This is not the epoch-cached query planning directory.
+ * This is not the epoch-cached query planning directory.</p>
  */
 public record MaterializationStatus(
         MaterializationObject object,

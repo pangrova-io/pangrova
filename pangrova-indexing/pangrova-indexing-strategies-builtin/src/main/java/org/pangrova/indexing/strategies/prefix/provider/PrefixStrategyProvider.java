@@ -22,7 +22,7 @@ import java.util.TreeSet;
 /**
  * Prefix index strategy for prefix-based string matching (LIKE 'abc%').
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code prefix.length} — prefix truncation length (default 8)</li>
  * </ul>

@@ -79,6 +79,16 @@ The selected read schema is encoded once for the connector handle and its
 fingerprint. Historical reads use the selected snapshot's schema even when the
 current table has a different schema.
 
+The connector uses the published Apache Iceberg 1.12.0 SDK. Its JDBC catalog
+initialization scopes metadata discovery to the actual connection's physical
+catalog/schema and exact table and column spelling; the SDK retains ordinary
+SQL, DDL and catalog pointer compare-and-set ownership. PostgreSQL startup
+serializes concurrent bootstrap in the same database/schema, with a bounded
+lock wait. With `jdbc.init-catalog-tables=false`, both catalog tables must
+already exist in that schema. The local PostgreSQL fixture verifies distinct
+schemas, independent initialization and V0-to-V1 migration with retained
+Parquet rows. This does not qualify distributed catalog startup or cloud paths.
+
 ### Iceberg Feature Boundaries
 
 | Feature | Status | Notes |
@@ -95,6 +105,21 @@ current table has a different schema.
 | VACUUM | Connector procedures only by default | Standalone `VACUUM` invokes orphan cleanup with a 24-hour cutoff, not snapshot expiration; use `CALL ...remove_orphan_files` / `expire_snapshots` |
 | Hidden partitioning | Supported | year/month/day/hour/bucket/truncate transforms |
 | Metadata tables | Partially supported | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, and supported projections of `$files`/`$entries`. |
+
+The published Iceberg 1.12.0 internal manifest codec does not qualify physical
+`FIXED` partition fields: an independently decoded actual manifest from the SDK
+fails standard Apache Avro decoding. Pangrova rejects these partition
+specifications before creating data or committing a supported write, and rejects
+selected manifest reads that contain the affected specification. An unused
+historical partition specification alone does not reject an unrelated selected
+snapshot. Operations that traverse all retained manifests, such as purge or
+expiration, must preflight that retained scope. Incomplete reachability
+prevents orphan enumeration and deletion. Ordinary FIXED data columns and
+transforms that produce non-FIXED partition fields (such as bucket) are not
+subject to this defect. Local official SDK tests qualify the public Avro data
+writer/reader and independent fixed-byte representation; ordinary Avro data
+files are not yet supported by Pangrova Native or JVM page sources. They are
+rejected rather than interpreted as Parquet.
 
 Metadata Avro containers support `null`, `deflate`, and `zstandard` compression.
 The Native reader rejects unsupported codecs and malformed or oversized blocks.

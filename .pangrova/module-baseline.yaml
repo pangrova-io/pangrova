@@ -566,6 +566,7 @@ artifacts:
       - org.pangrova.connector.iceberg.fs
       - org.pangrova.connector.iceberg.handle
       - org.pangrova.connector.iceberg.index
+      - org.pangrova.connector.iceberg.manifest
       - org.pangrova.connector.iceberg.read
       - org.pangrova.connector.iceberg.schema
       - org.pangrova.connector.iceberg.system
@@ -2622,6 +2623,7 @@ artifacts:
       pangrova-testing-kit: test
     imports:
       main:
+        - pangrova-common
         - pangrova-coordination-api
         - pangrova-persistence-coordination-api
         - pangrova-persistence-jdbc-support
@@ -4296,6 +4298,7 @@ artifacts:
       pangrova-execution-api: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
+      pangrova-filesystem-oss: runtime
       pangrova-filesystem-s3: runtime
       pangrova-generation-api: compile
       pangrova-generation-codec: test
@@ -4520,6 +4523,7 @@ artifacts:
         - pangrova-security-auth-oauth2
         - pangrova-security-codec
         - pangrova-security-policy-builtin
+        - pangrova-security-secret-file
         - pangrova-security-secrets
         - pangrova-server-bootstrap
         - pangrova-shuffle-api
@@ -4542,6 +4546,7 @@ artifacts:
       - org.pangrova.server.coordinator.enums
       - org.pangrova.server.coordinator.http
       - org.pangrova.server.coordinator.http.endpoint
+      - org.pangrova.server.coordinator.http.endpoint.catalog
       - org.pangrova.server.coordinator.http.endpoint.copy
       - org.pangrova.server.coordinator.http.endpoint.file
       - org.pangrova.server.coordinator.sql.security
@@ -4910,6 +4915,7 @@ artifacts:
         - pangrova-common
         - pangrova-streaming-api
       test:
+        - pangrova-common
         - pangrova-streaming-api
         - pangrova-testing-kit
     exportedPackages: []

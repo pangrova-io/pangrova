@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.TableMetadata;
@@ -72,7 +73,10 @@ final class IcebergDeclarationTableOperations implements TableOperations {
             }
             throw new IllegalStateException("Iceberg table metadata changed during clustering maintenance");
         }
-        if (matches(metadata)) return metadata;
+        if (matches(metadata)) {
+            IcebergManifestCompatibility.requireWrite(metadata, delegate.io(), handle.baseSnapshotId());
+            return metadata;
+        }
         throw new IllegalStateException("Iceberg write declaration changed since allocation: "
                 + handle.schemaName() + "." + handle.tableName());
     }

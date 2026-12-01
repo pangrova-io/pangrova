@@ -26,7 +26,7 @@ import java.util.List;
  * Scalar SQL function: {@code ai_extract(model, text, schema) -> VARCHAR}.
  *
  * <p>Extracts structured data from text according to a schema, returning valid
- * JSON. Example:
+ * JSON. Example:</p>
  * <pre>
  *   SELECT ai_extract('gpt-4o', body, '{"name": "string", "age": "int"}') FROM docs
  * </pre>

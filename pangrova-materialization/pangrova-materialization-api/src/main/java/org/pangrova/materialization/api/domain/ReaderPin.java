@@ -9,7 +9,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * Reader-held pin that prevents garbage collection of a generation.
  *
  * <p>Queries lease generations used in scans. Incremental refresh attempts lease their base
- * generation while computing and publishing. Each owner releases only its own leases.
+ * generation while computing and publishing. Each owner releases only its own leases.</p>
  *
  * @param generation pinned generation
  * @param reader owning query or refresh attempt

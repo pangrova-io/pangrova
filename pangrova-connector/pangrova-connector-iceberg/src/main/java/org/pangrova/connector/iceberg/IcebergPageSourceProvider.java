@@ -30,7 +30,7 @@ import java.util.List;
  * Creates page sources for reading Iceberg data files via Parquet reader.
  * Delegates file I/O to IcebergParquetReader for anti-corruption isolation.
  *
- * <p>Requires a Catalog reference to resolve live Table objects from immutable handles.
+ * <p>Requires a Catalog reference to resolve live Table objects from immutable handles.</p>
  */
 public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
 
@@ -57,6 +57,10 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
             List<ColumnHandle> columns,
             DynamicFilter dynamicFilter) {
         IcebergSplit icebergSplit = (IcebergSplit) split;
+        if ("AVRO".equalsIgnoreCase(icebergSplit.fileFormat())) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Iceberg ordinary Avro data files are not qualified for the JVM page source");
+        }
         IcebergTableHandle icebergHandle = (IcebergTableHandle) table;
         List<IcebergColumnHandle> projected = toIcebergColumns(columns);
 

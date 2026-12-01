@@ -51,8 +51,11 @@ and replay instructions.
   retrieval within supported query paths. Optional governed model invocation
   connects external providers for data derivatives; Pangrova is not a model
   training or serving platform.
-- **Familiar SQL clients:** Connect through JDBC, REST, or the CLI for
-  applications and interactive data exploration.
+- **Open SQL clients:** Connect through JDBC, REST, the CLI, or the
+  [Python SDK](docs/getting-started/clients/python.md) for authenticated SQL,
+  streaming results and interactive data exploration. See the
+  [Roadmap](docs/getting-started/roadmap.md#release-qualification) for production
+  qualification boundaries.
 
 ## Architecture
 

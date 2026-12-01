@@ -10,7 +10,7 @@ import java.util.Map;
 /**
  * Index evaluation context attached to a split by the coordinator.
  *
- * <p>Contains two types of information:
+ * <p>Contains two types of information:</p>
  * <ul>
  *   <li>{@code fileResults}: Pre-computed L0/L1 evaluation results from the
  *       coordinator. Files marked SKIP are filtered out by

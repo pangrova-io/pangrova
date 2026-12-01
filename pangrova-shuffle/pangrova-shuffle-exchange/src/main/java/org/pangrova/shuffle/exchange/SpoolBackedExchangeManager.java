@@ -25,9 +25,9 @@ import org.pangrova.shuffle.exchange.enums.ExchangeReadMode;
  * <p>The sink writes Java pages to the supplied store; the source reads its committed segments.
  * This manager is not wired into Native execution. Local spool integration requires an explicit
  * producer-attempt selection and exchange publication protocol before it can claim Native or
- * retry support. The production remote egress is a separate provider path.
+ * retry support. The production remote egress is a separate provider path.</p>
  *
- * <p>Thread-safe: SpoolStore implementations are required to be thread-safe.
+ * <p>Thread-safe: SpoolStore implementations are required to be thread-safe.</p>
  */
 public final class SpoolBackedExchangeManager implements ExchangeChannelManager {
 

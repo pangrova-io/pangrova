@@ -71,10 +71,9 @@ The Native build consumes both Protocol schema trees, the function-contract
 resources and their Python generators. Java-only Protocol changes reuse the
 same Native layers and rebuild the Java runtime.
 
-A standalone build compiles and tests the locked, patched Iceberg SDK with
-Gradle 8.14.4 before resolving the Pangrova Java reactor. CI passes the tested
-same-run SDK as a named context and grants Bake read access to that directory.
-Both paths work on a fresh builder without a host Maven repository.
+Both a standalone build and CI resolve the official Iceberg 1.12.0 artifacts
+from Maven as part of the Pangrova reactor. No locally built SDK or special
+Bake context is needed; a fresh builder does not need a host Maven repository.
 
 Hosted CI passes Maven's strict checksum option and the repository's CI Maven
 settings to the Java image build. Those settings use Google Cloud's public

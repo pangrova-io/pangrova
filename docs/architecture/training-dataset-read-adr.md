@@ -449,3 +449,44 @@ publication and retained owner before split or row access; compilation is not
 a publication or a pin. A selected vector is not a cross-provider atomic
 transaction cut, and this private compiler does not enable Native dispatch,
 public Paimon OSS discovery, or Flight result delivery.
+
+### Private authoritative Paimon enrollment
+
+The private multi-source qualification service opens its real query-operation
+permit before observing any source. It uses V215's exact accepted Paimon
+metadata observation with the current tenant-visible durable catalog
+deployment, without requiring or inventing an ordinary OSS/S3 Paimon
+connector handle. Ordinary retained formats still use their current
+connector-owned selected read resolution. Exact source declarations and
+physical identity, current authorization and the protected compiled source
+set are required before the existing V177 logical definition and canonical
+member holds are atomically enrolled. The Paimon observation is checked
+again before that enrollment; it does not add a pin or read any object bytes.
+
+A Paimon-containing candidate initially records a private DEFINED metadata
+version with ABSENT holds. The separate internal qualification uses the same
+authenticated protected compile and V177 reservation and confirmation
+transaction for the canonical members. The original V180 owner retains the
+accepted Paimon publication; the existing V193 receipt covers the immutable
+per-source file selections. A PREPARING metadata lease reopens the same
+coverage under its real query owner and the common stage planning budget.
+It has no ACTIVE admission, public publication, data ticket, or Native
+dispatch. Uncertain acquisition and retirement use the existing V208 member
+claims and require a positive terminal owner result after real query drain;
+an unattempted version does not manufacture a release acknowledgment.
+
+Foreground policy capture also uses the ordinary PostgreSQL authorization
+pass. Only the authenticated selected compiler supplies the exact V215
+deployment, tenant, and physical source identity. The policy snapshot and the
+same joined TableControl owner must agree; a mismatched or unbound policy
+fails closed before the definition or any pin is created. Ordinary serving
+catalog and metadata relation checks remain unchanged. A historical Lance
+selection can use its
+positive immutable physical table identity and exact typed declaration
+without claiming format field IDs that the connector has not established.
+The protected schema verification is unchanged.
+
+The local qualification uses the actual catalog reconciliation path to
+demonstrate that the unqualified Paimon descriptor has no ordinary serving
+handle. Startup admission of an authoritative descriptor-only deployment
+and the complete Native/Flight data-read path require separate evidence.

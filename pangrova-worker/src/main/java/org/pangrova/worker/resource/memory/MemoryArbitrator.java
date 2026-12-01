@@ -20,10 +20,10 @@ import java.util.stream.Collectors;
  *
  * <p>All memory pools created via {@link #subPool(String, MemoryPool)} delegate their
  * reserve/release operations through this arbitrator. This eliminates dual-ledger inconsistency by
- * ensuring exactly one authoritative counter for global memory usage.
+ * ensuring exactly one authoritative counter for global memory usage.</p>
  *
  * <p>Concurrency strategy: all mutable state is managed via {@link AtomicLong} with CAS loops,
- * ensuring thread-safe allocation and release without locks.
+ * ensuring thread-safe allocation and release without locks.</p>
  */
 @ThreadSafe
 public class MemoryArbitrator {
@@ -279,7 +279,7 @@ public class MemoryArbitrator {
      * #STALE_ALLOCATION_THRESHOLD}. This acts as a watchdog against leaked allocations from queries
      * that terminated abnormally without calling {@link #release(String, long)}.
      *
-     * <p>Intended to be called periodically by an external scheduler (e.g., every 10 minutes).
+     * <p>Intended to be called periodically by an external scheduler (e.g., every 10 minutes).</p>
      *
      * @return the number of stale query allocations evicted
      */
@@ -338,7 +338,7 @@ public class MemoryArbitrator {
      * callbacks on registered consumers to reclaim memory.
      *
      * <p>This method is the unified entry point for all memory consumers (native off-heap, Java
-     * heap buffers) to participate in a single global memory cap, preventing OS-level OOM.
+     * heap buffers) to participate in a single global memory cap, preventing OS-level OOM.</p>
      *
      * @param bytes requested byte count (positive)
      * @return actual bytes reserved (0 if denied even after shrink attempts)

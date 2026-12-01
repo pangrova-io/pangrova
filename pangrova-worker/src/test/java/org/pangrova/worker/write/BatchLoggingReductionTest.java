@@ -11,12 +11,6 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.batch.api.page.Page;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
-import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
@@ -36,7 +30,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -189,12 +182,12 @@ class BatchLoggingReductionTest {
 
     private static NativeWriteExecutor createExecutor() {
         return new NativeWriteExecutor(new TestCatalogResourceResolver((taskId) -> {
-            ConnectorMetadata metadata = new StubMetadata();
+
             ConnectorPageSinkProvider provider = (txn, session, outputHandle) ->
                     new NoOpPageSink();
             ConnectorSession session = new StubSession();
             return new CatalogResourceResolver.CatalogResources(
-                    metadata, provider, session, TestOutputHandles.outputHandle(),
+                    provider, session, TestOutputHandles.outputHandle(),
                     List.of("id", "name"));
         }));
     }
@@ -212,45 +205,6 @@ class BatchLoggingReductionTest {
         @Override public byte[] finishWithMetadata() { return new byte[0]; }
         @Override public void abort() {}
         @Override public void close() {}
-    }
-
-    private static final class StubMetadata implements ConnectorMetadata {
-        private static final ConnectorTableHandle TABLE_HANDLE = new ConnectorTableHandle() {};
-        private static final ConnectorOutputTableHandle OUTPUT_HANDLE = new ConnectorOutputTableHandle() {};
-
-        @Override
-        public List<String> listSchemaNames(ConnectorSession session) { return List.of(); }
-
-        @Override
-        public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
-            return List.of();
-        }
-
-        @Override
-        public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
-            return TABLE_HANDLE;
-        }
-
-        @Override
-        public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return null;
-        }
-
-        @Override
-        public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(
-                ConnectorSession session, ConnectorTableHandle table) {
-            return Map.of();
-        }
-
-        @Override
-        public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-            return TableStatistics.UNKNOWN;
-        }
-
-        @Override
-        public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
-            return OUTPUT_HANDLE;
-        }
     }
 
     private static final class StubSession implements ConnectorSession {

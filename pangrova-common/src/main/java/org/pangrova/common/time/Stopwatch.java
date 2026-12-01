@@ -8,9 +8,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Unlike {@link System#currentTimeMillis()}, {@code nanoTime} is monotonic
  * and immune to wall-clock adjustments, making it the correct choice for
- * measuring elapsed durations.
+ * measuring elapsed durations.</p>
  *
- * <p>Usage:
+ * <p>Usage:</p>
  * <pre>{@code
  * Stopwatch sw = Stopwatch.start();
  * doWork();
@@ -19,7 +19,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Instances are immutable after creation (the start time never changes).
  * This class is thread-safe: the same instance can be read from multiple
- * threads, though each read captures a different "now".
+ * threads, though each read captures a different "now".</p>
  */
 public final class Stopwatch {
 

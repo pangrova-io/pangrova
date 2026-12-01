@@ -5,7 +5,6 @@ import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.connector.session.TaskConnectorSession;
@@ -25,7 +24,7 @@ public final class IssuedSdkWorkerTestDriver {
     private IssuedSdkWorkerTestDriver() {}
 
     /** The actual Arrow IPC batch and actual Worker session publish only the opaque sink-produced receipt. */
-    public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle, ConnectorMetadata metadata,
+    public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle,
             Supplier<ConnectorPageSink> open, long value) throws IOException {
         String task = request.getAttempt().getTaskId();
         var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(), "lake", Map.of());
@@ -49,8 +48,7 @@ public final class IssuedSdkWorkerTestDriver {
                 return open.get();
             }
         };
-        var resources = new CatalogResourceResolver.CatalogResources(metadata,
-                sinkProvider, session, handle, List.of("id"));
+        var resources = new CatalogResourceResolver.CatalogResources(sinkProvider, session, handle, List.of("id"));
         var resolver = new CatalogResourceResolver() {
             private boolean bound;
 
@@ -71,9 +69,17 @@ public final class IssuedSdkWorkerTestDriver {
                 bound = false;
             }
         };
+        return produce(request, handle, resolver, value, () -> {});
+    }
+
+    /** Uses the actual private Worker catalog runtime and its genuine task lease. */
+    public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle, CatalogResourceResolver resolver,
+            long value, Runnable afterBind) throws IOException {
+        String task = request.getAttempt().getTaskId();
         try (var executor = new NativeWriteExecutor(resolver)) {
             executor.bindTask(task, request);
             try {
+                afterBind.run();
                 long write = executor.beginWrite(new WriteDescriptor(DmlOperation.valueOf(handle.writeMode()),
                         List.of(new WriteDescriptor.ColumnSchema("id", "BIGINT")),
                         Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));

@@ -5,6 +5,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
+import org.pangrova.persistence.indexing.api.metadata.ScalarSourceAuthority;
 
 import java.security.MessageDigest;
 import java.util.HexFormat;
@@ -16,28 +17,21 @@ final class ScalarManifestTranscript {
     private long rows;
     private long bytes;
 
-    private ScalarManifestTranscript(String indexId, String sourceId, int generation,
+    private ScalarManifestTranscript(String indexId, String sourceId, String sourceOwnerIdentity, int generation,
             String snapshot, String artifactType, IndexGenerationFormat format) {
-        update(indexId);
-        update(sourceId);
-        update(Integer.toString(generation));
-        update(snapshot);
-        update(artifactType);
-        update(format.formatId());
-        update(Integer.toString(format.majorVersion()));
-        update(Integer.toString(format.minorVersion()));
-        update(format.schemaSha256());
-        // The established digest transcript does not include the writer marker.
-        // Readers qualify the complete format and writer separately.
+        ScalarSourceAuthority.appendHeader(digest, indexId, sourceId, sourceOwnerIdentity, generation,
+                snapshot, artifactType, format);
     }
 
     static ScalarManifestTranscript forPublication(IndexPublicationRequest request) {
-        return new ScalarManifestTranscript(request.indexId(), request.sourceId(), request.generation(),
+        return new ScalarManifestTranscript(request.indexId(), request.sourceId(),
+                request.scalarSourceOwnerIdentity(), request.generation(),
                 request.sourceSnapshot(), request.artifactType(), request.format());
     }
 
     static ScalarManifestTranscript forManifest(IndexGenerationManifest manifest) {
-        return new ScalarManifestTranscript(manifest.indexId(), manifest.sourceId(), manifest.generation(),
+        return new ScalarManifestTranscript(manifest.indexId(), manifest.sourceId(),
+                manifest.scalarSourceAuthority().orElseThrow().ownerIdentity(), manifest.generation(),
                 manifest.sourceSnapshot(), manifest.artifactType(), manifest.format());
     }
 

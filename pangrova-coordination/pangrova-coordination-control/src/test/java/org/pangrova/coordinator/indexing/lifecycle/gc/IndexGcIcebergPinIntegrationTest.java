@@ -294,8 +294,8 @@ class IndexGcIcebergPinIntegrationTest {
                 assertThat(table.snapshot(snapshot)).isNotNull();
 
                 indexes.publishIndexGeneration(new IndexPublicationRequest(
-                        descriptor.indexId(), descriptor.indexId(), 0, token, IndexType.BLOOM_FILTER.name(),
-                        new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "test-writer"),
+                        descriptor.indexId(), descriptor.indexId(), "a".repeat(64), 0, token, IndexType.BLOOM_FILTER.name(),
+                        IndexGenerationFormat.currentScalar(),
                         0, indexes.findIndex(descriptor.indexId()).orElseThrow().updatedAt(), Instant.now()));
                 assertThat(provider.cleanupDrainedScalarPins(() -> false)).isZero();
                 assertThat(provider.cleanupDrainedScalarPins(() -> true)).isEqualTo(1);
@@ -334,9 +334,9 @@ class IndexGcIcebergPinIntegrationTest {
 
     private static void publishGeneration(JdbcIndexMetadataStore indexes, String indexId,
             int generation, long snapshotId, Instant updatedAt) {
-        indexes.publishIndexGeneration(new IndexPublicationRequest(indexId, indexId, generation,
+        indexes.publishIndexGeneration(new IndexPublicationRequest(indexId, indexId, "a".repeat(64), generation,
                 Long.toString(snapshotId), IndexType.BLOOM_FILTER.name(),
-                new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "test-writer"),
+                IndexGenerationFormat.currentScalar(),
                 1, updatedAt, updatedAt.plusMillis(1)));
     }
 }

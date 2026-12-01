@@ -14,6 +14,8 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
 
 import static org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonAcceptedRequests.requirePublication;
@@ -25,7 +27,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
  * No public connector route or physical-expiry permission is installed.
  */
 @Internal
-public final class JdbcPaimonRetainedPublications {
+public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAccess {
     private static final int MAX_PAGE = 256;
     private static final int MAX_OWNER_BYTES = 512;
     private final Connections connections;
@@ -39,6 +41,17 @@ public final class JdbcPaimonRetainedPublications {
         return transaction(c -> {
             requireCurrent(c, root);
             return requirePublication(c, root, revision, snapshot);
+        });
+    }
+
+    /** Resolve the exact immutable accepted receipt for terminal owner release, never a read or pin grant. */
+    public PaimonRetainedPublication resolveAccepted(UUID tableUuid, long snapshot, String readIdentity) {
+        return transaction(c -> {
+            var publication = JdbcPaimonAcceptedRequests.requireSnapshot(c, tableUuid, "main", snapshot);
+            if (!publication.reference().readIdentity().equals(readIdentity)) {
+                throw new IllegalStateException("Accepted Paimon publication differs from the retained reference");
+            }
+            return publication;
         });
     }
 
@@ -129,6 +142,83 @@ public final class JdbcPaimonRetainedPublications {
             requireReadable(c, expected, owner);
             return new PaimonAcceptedRequest(expected, JdbcPaimonAcceptedRequests.original(c, expected));
         });
+    }
+
+    @Override
+    public void requireOriginal(OriginalSdkWriteAdmission.Paimon admission) {
+        transaction(c -> {
+            if (admission.selection().parent().isPresent()) {
+                requireTaskReadable(c, admission);
+            } else {
+                JdbcOriginalWorkerIssuance.requireActive(c, admission.allocation());
+                var original = admission.selection();
+                var root = original.root();
+                requireCurrent(c, root);
+                var head = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false);
+                if (!head.root().equals(root) || !head.revision().equals(original.revision())
+                        || head.snapshot() != 0 || !head.seed().equals(original.seed())) {
+                    throw new IllegalStateException("Paimon initial task differs from its exact original empty head");
+                }
+            }
+            return null;
+        });
+    }
+
+    /** Restore the original accepted bytes under the exact original live task root, not a second pin owner. */
+    @Override
+    public PaimonAcceptedRequest taskParent(OriginalSdkWriteAdmission.Paimon admission) {
+        return transaction(c -> {
+            var parent = requireTaskReadable(c, admission);
+            return new PaimonAcceptedRequest(parent, JdbcPaimonAcceptedRequests.original(c, parent));
+        });
+    }
+
+    /** Bounded membership page from the same exact original live task root. */
+    @Override
+    public List<CatalogObjectMembership.Receipt> taskMembers(OriginalSdkWriteAdmission.Paimon admission,
+            long start, int limit) {
+        if (start < 0 || limit <= 0 || limit > MAX_PAGE) {
+            throw new IllegalArgumentException("Invalid Paimon task membership page");
+        }
+        return transaction(c -> {
+            var parent = requireTaskReadable(c, admission);
+            if (start > parent.memberCount()) throw new IllegalArgumentException("Paimon task member ordinal");
+            return JdbcPaimonAcceptedRequests.members(c, parent, start, limit);
+        });
+    }
+
+    private static PaimonRetainedPublication requireTaskReadable(Connection c, OriginalSdkWriteAdmission.Paimon owner)
+            throws SQLException {
+        var parent = owner.selection().parent().orElseThrow();
+        var original = owner.allocation();
+        UUID event = JdbcOriginalWorkerIssuance.requireActive(c, original);
+        requireCurrent(c, parent.root());
+        requireExpected(c, parent);
+        if (!owner.selection().seed().equals(JdbcPaimonInitialSchemas.require(c, parent.root()))) {
+            throw new IllegalStateException("Paimon task source differs from original enrolled SDK schema");
+        }
+        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, parent, owner.selection().seed());
+        try (var read = c.prepareStatement("""
+                SELECT 1 FROM managed_source_task_read_roots r
+                JOIN managed_source_task_drain_evidence e ON e.issuance_event_id=r.issuance_event_id
+                    AND e.source_format='PAIMON' AND e.issuance_state='PENDING_RECEIPT'
+                WHERE r.issuance_event_id=? AND r.source_format='PAIMON' AND r.fingerprint=?
+                  AND r.execution_id=? AND r.task_id=? AND r.attempt_sha256=?
+                  AND r.drained_at IS NULL AND r.execution_drained_at IS NULL
+                FOR SHARE OF r
+                """)) {
+            read.setObject(1, event);
+            read.setString(2, parent.fingerprint());
+            read.setString(3, original.executionId());
+            read.setString(4, original.taskId());
+            read.setString(5, original.attemptSha256());
+            try (var row = read.executeQuery()) {
+                if (!row.next() || row.next()) {
+                    throw new IllegalStateException("Paimon parent has no exact active original task root");
+                }
+            }
+        }
+        return parent;
     }
 
     private static void requireReadable(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner)
@@ -223,7 +313,11 @@ public final class JdbcPaimonRetainedPublications {
         }
     }
 
-    @FunctionalInterface private interface Connections { Connection open() throws SQLException; }
+    @FunctionalInterface private interface Connections {
+        Connection open() throws SQLException;
+    }
 
-    @FunctionalInterface private interface Work<T> { T run(Connection c) throws SQLException; }
+    @FunctionalInterface private interface Work<T> {
+        T run(Connection c) throws SQLException;
+    }
 }

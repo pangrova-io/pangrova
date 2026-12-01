@@ -2,6 +2,7 @@ package org.pangrova.filesystem.s3.object;
 
 import com.sun.net.httpserver.HttpExchange;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 
@@ -12,6 +13,10 @@ final class S3UploadWire {
     record Recorded(long bytes, String sha256) {}
 
     static Recorded read(HttpExchange exchange) throws IOException {
+        return read(exchange, OutputStream.nullOutputStream());
+    }
+
+    static Recorded read(HttpExchange exchange, OutputStream sink) throws IOException {
         var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
         var input = exchange.getRequestBody();
         byte[] buffer = new byte[64 * 1024];
@@ -31,6 +36,7 @@ final class S3UploadWire {
                     int count = input.read(buffer, 0, (int) Math.min(length, buffer.length));
                     if (count <= 0) throw new IOException("Incomplete AWS upload chunk");
                     digest.update(buffer, 0, count);
+                    sink.write(buffer, 0, count);
                     received += count;
                     length -= count;
                 }
@@ -41,6 +47,7 @@ final class S3UploadWire {
         } else {
             for (int count; (count = input.read(buffer)) >= 0;) {
                 digest.update(buffer, 0, count);
+                sink.write(buffer, 0, count);
                 received += count;
             }
         }

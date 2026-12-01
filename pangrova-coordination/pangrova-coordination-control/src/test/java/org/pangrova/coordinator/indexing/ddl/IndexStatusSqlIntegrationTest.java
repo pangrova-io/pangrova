@@ -51,7 +51,6 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
-import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.IndexingConfig;
@@ -194,16 +193,17 @@ class IndexStatusSqlIntegrationTest {
                 var current = row(fixture.status(), "full");
                 assertCoverage(current, firstSnapshot, 2, 2, 1.0);
                 fixture.assertDigestMismatch();
+                fixture.assertOwnerHeaderMismatch();
                 assertThat(row(fixture.status(), "empty").getString("freshness_status")).isEqualTo("SOURCE_CHANGED");
                 assertThat(row(fixture.status(), "empty").getRaw("coverage_ratio")).isNull();
                 assertThat(fixture.indexes.findIndex(emptyId).orElseThrow().generation()).isZero();
 
                 var legacy = fixture.statusFixture("legacy", full, 1, "unqualified-source-writer");
                 var partial = fixture.statusFixture("partial", full, 1,
-                        IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+                        IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
                 var legacyStatus = row(fixture.status(), legacy);
                 assertThat(legacyStatus.getString("freshness_status")).isEqualTo("UNQUALIFIED");
-                assertThat(legacyStatus.getRaw("published_source_objects")).isEqualTo(1L);
+                assertThat(legacyStatus.getRaw("published_source_objects")).isNull();
                 assertThat(legacyStatus.getRaw("coverage_ratio")).isNull();
                 var partialStatus = row(fixture.status(), partial);
                 assertThat(partialStatus.getString("freshness_status")).isEqualTo("CURRENT_SOURCE");
@@ -418,7 +418,7 @@ class IndexStatusSqlIntegrationTest {
                 assertThat(sourceReader.selectedIdentity(descriptor, exact)).contains(selected.sourceIdentity());
                 assertThat(sourceReader.selectedIdentity(fixture.indexes.findIndex("snapshot-native").orElseThrow(),
                         legacy)).isEmpty();
-                var other = new IndexGenerationManifest(exact.indexId(), exact.sourceId(), exact.generation(),
+                var other = new IndexGenerationManifest(exact.indexId(), exact.sourceId(), exact.scalarSourceAuthority(), exact.generation(),
                         exact.sourceSnapshot(), exact.artifactType(), exact.format(), exact.objectCount(),
                         exact.rowCount(), exact.totalBytes(), "0".repeat(64),
                         exact.publicationEpoch(), exact.publishedAt());
@@ -620,6 +620,21 @@ class IndexStatusSqlIntegrationTest {
             assertThat(status.getRaw("coverage_ratio")).isNull();
         }
 
+        void assertOwnerHeaderMismatch() throws SQLException {
+            String id = create("header_mismatch");
+            try (var connection = db.getConnection();
+                 var update = connection.prepareStatement(
+                         "UPDATE index_generation_manifests SET scalar_source_authority_sha256=? WHERE index_id=?")) {
+                update.setString(1, "c".repeat(64));
+                update.setString(2, id);
+                assertThat(update.executeUpdate()).isEqualTo(1);
+            }
+            var status = row(status(), "header_mismatch");
+            assertThat(status.getString("freshness_status")).isEqualTo("UNQUALIFIED");
+            assertThat(status.getRaw("published_source_objects")).isNull();
+            assertThat(status.getRaw("coverage_ratio")).isNull();
+        }
+
         String create(String name) {
             try (var ddl = ddl(indexes)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(name, SQL_TABLE, List.of("id"),
@@ -682,13 +697,15 @@ class IndexStatusSqlIntegrationTest {
                         mapping.dataFilePath(), path.toUri().toString(), mapping.rowCount(), mapping.indexSizeBytes(),
                         mapping.checksum(), 0, active.sourceSnapshot(), 0, now, 0));
             }
-            var format = new IndexGenerationFormat(ScalarIndexArtifactFormat.ID,
-                    ScalarIndexArtifactFormat.MAJOR, ScalarIndexArtifactFormat.MINOR,
-                    ScalarIndexArtifactFormat.SCHEMA_SHA256, writer);
-            indexes.publishIndexGeneration(new IndexPublicationRequest(id,
-                    IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER.equals(writer)
-                            ? selected.sourceIdentity() : id,
-                    0, active.sourceSnapshot(), "BTREE", format, count, now, now.plusSeconds(1)));
+            boolean qualified = IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER.equals(writer);
+            String owner = caller.emptySelectedSourceIdentity("cat", selected).orElseThrow();
+            indexes.publishIndexGeneration(new IndexPublicationRequest(id, qualified ? selected.sourceIdentity() : id,
+                    owner, 0, active.sourceSnapshot(), "BTREE", IndexGenerationFormat.currentScalar(),
+                    count, now, now.plusSeconds(1)));
+            if (!qualified) {
+                org.pangrova.coordinator.indexing.lifecycle.ScalarHistoricalPublicationFixture
+                        .makeHistorical(db, id, writer);
+            }
             return name;
         }
 

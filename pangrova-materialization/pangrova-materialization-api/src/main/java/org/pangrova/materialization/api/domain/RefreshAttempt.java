@@ -18,7 +18,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>An attempt is reserved before any data-plane I/O and binds a single
  * candidate table, source vector, execution fence, requesting principal, and
  * definer. Its identity and candidate are immutable; retries create new
- * attempts.
+ * attempts.</p>
  *
  * @param id attempt identity
  * @param commandId original command identity
@@ -140,7 +140,7 @@ public record RefreshAttempt(
      *
      * <p>The reservation snapshots the object header and the definition revision
      * it executes against, so a later header or definition change can never
-     * retroactively alter what this attempt reserved.
+     * retroactively alter what this attempt reserved.</p>
      *
      * @param id attempt identity
      * @param commandId original command identity

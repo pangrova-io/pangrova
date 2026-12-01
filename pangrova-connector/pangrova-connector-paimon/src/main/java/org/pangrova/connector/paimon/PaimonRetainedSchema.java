@@ -2,7 +2,7 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -27,7 +27,7 @@ final class PaimonRetainedSchema {
             throw new IllegalArgumentException("Unsupported Paimon retained schema identity");
         }
         var root = new Path(head.tableRoot());
-        var path = new SchemaManager(io, root, head.branch()).toSchemaPath(snapshot.schemaId());
+        var path = new FileSystemSchemaManager(io, root, head.branch()).toSchemaPath(snapshot.schemaId());
         var member = io.admittedMember(path.toString());
         long length = member.revision().sizeBytes();
         if (length == 0 || length > MAX_SCHEMA_BYTES || length >= budget.metadataBytes()

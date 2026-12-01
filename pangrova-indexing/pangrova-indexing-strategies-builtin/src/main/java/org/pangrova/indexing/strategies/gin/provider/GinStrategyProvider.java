@@ -22,7 +22,7 @@ import java.util.Map;
 /**
  * GIN (Generalized Inverted) index strategy for composite value containment queries.
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code gin.store_positions} — store posting lists (default false)</li>
  * </ul>

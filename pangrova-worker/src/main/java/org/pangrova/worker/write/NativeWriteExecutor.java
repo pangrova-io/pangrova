@@ -33,13 +33,13 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  *
  * <p>Native workers call this adapter via JNI to write data through Java connector page sink
  * implementations. Each write session is keyed by an opaque handle and backed by a {@link
- * ConnectorPageSink} resolved from the immutable connector resources already bound to the task.
+ * ConnectorPageSink} resolved from the immutable connector resources already bound to the task.</p>
  *
  * <p>Thread safety: uses {@link ConcurrentHashMap} for active sessions and {@link AtomicLong} for
  * handle generation. Individual sessions are accessed by the native operator and cleanup threads.
  * Short ownership claims exclude concurrent sink operations without holding a monitor during
  * connector IO. Cleanup rejects in-flight operations and retains owners for retry; global shutdown
- * seals new-session admission.
+ * seals new-session admission.</p>
  */
 @ThreadSafe
 public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
@@ -52,7 +52,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      *
      * <p>Per-task isolation: the canonical taskId is mandatory in {@link
      * WriteDescriptor#properties()}. Metadata is only ever drained by an exact task identifier;
-     * cross-task fallback would violate commit fencing.
+     * cross-task fallback would violate commit fencing.</p>
      */
     private final ConcurrentHashMap<String, byte[]> pendingCommitMetadata =
             new ConcurrentHashMap<>();
@@ -472,7 +472,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      * <p>Intended for cleanup when the native side crashes or the executor is being shut down. Each
      * session is removed only after its actual abort and close return. Failures do not prevent
      * trying remaining sessions, but are propagated to prevent early resource or catalog-lease
-     * release.
+     * release.</p>
      */
     public void closeAllSessions() {
         admission.beginCleanup(false);
@@ -572,13 +572,13 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             DmlOperation dmlOperation) {
         return switch (dmlOperation) {
             case INSERT ->
-                    sinkProvider.createPageSink(
+                sinkProvider.createPageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
             case OVERWRITE ->
-                    sinkProvider.createOverwritePageSink(
+                sinkProvider.createOverwritePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
             case DELETE ->
-                    sinkProvider.createDeletePageSink(
+                sinkProvider.createDeletePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
         };
     }

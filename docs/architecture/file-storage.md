@@ -395,6 +395,22 @@ historical readback without another write. V202 retains a definitive original
 late response from its joined in-process producer as evidence only; it
 neither revives the owner nor advances an active publication.
 
+The S3 provider implements this same reserved multipart SPI with the official
+AWS SDK. The private route requires a declared bucket-owner account, an exact
+dedicated prefix and explicit AES256 or a canonical regional KMS key ARN.
+The installed factory projects only a standard AWS route; custom compatible
+endpoints are not qualified by that projection. Configuration is not live
+bucket qualification: issuance still requires enabled versioning, original
+acknowledgements and exact historical verification. S3 negotiates full-object
+CRC32, checks each originating part's acknowledged CRC32 against its consumed
+byte window, then retains immutable completion before verifying encryption and
+SHA-256 of that exact version. Ordinary and reserved S3 abort use the same
+bounded original-upload absence observation (AbortMultipartUpload followed by
+ListParts); it is not a proof that no completed object exists or a GC permit.
+The local official SDK TLS tests establish these transfer contracts and
+bounded streaming only, not real AWS cloud, public managed FILE, Native
+or accepted child publication.
+
 The private normal active transport uses the same durable Stage task and
 original issuance. A read-only multipart proposal does not grant custody;
 the Worker validates its target through the filesystem SPI and the Coordinator
@@ -432,6 +448,69 @@ publication resource is not registered in the production control plane;
 normal active transport does not expose a remote late-receipt operation.
 No new public managed-provider route or physical GC is admitted by these
 private proofs.
+
+V220 separates installed Java Stage preparation from the Native capability
+inventory. Only a real started private COPY TLS listener with an assembled
+managed Stage owner advertises its typed publication mode and nonsecret
+backend scope. The current Worker membership retains that pair only for
+the original process incarnation, unchanged by heartbeats or refresh; a
+different process may explicitly register another configuration. A port-only
+registration, including a prior registration with no positive Stage evidence,
+does not qualify for Stage preparation.
+
+Both governed and private exact preparation selection require the current
+active Worker to advertise the matching mode and backend scope before any
+task-journal issuance or Stage nonce. Private exact preparation preserves the
+original joined Worker receipt and does not admit the public child write.
+A dedicated pure exact root projection and private host assembly reuse the
+configured filesystem factory, current typed ObjectLocation and per-task
+provider ownership. The isolated official OSS TLS/actual Java endpoint and
+PostgreSQL membership lifecycle are verified; current same-SHA Native
+catalogue registration and complete scheduler integration remain separate
+hosted gates. No exact public deployment mode, public Stage selection or
+physical GC is enabled; the existing governed product path remains distinct.
+
+V222 makes the Stage publication mode an explicit immutable submission and
+manifest property, included in the canonical manifest digest. Host policy
+selects the mode; a request path, registration port or storage URI cannot
+select it. Governed public imports, private exact preparation, task issuance,
+row projection and child intent validation must match the original mode.
+The migration refuses unresolved work without one proven consistent mode;
+rollout therefore requires draining pre-mode work before migration. Drained
+historical terminal records and their exact durable ownership evidence are
+retained verbatim, not reinterpreted, assigned a default or removed. This does
+not activate exact public import, child acceptance, public reads or reclamation.
+
+The explicit private exact host uses the same Stage job reconciler, current
+subject/source and table authority, installed filesystem location, Worker
+preparation contract and existing durable original task receipts. It has
+no public resource or child writer, and neither the source provider policy
+nor public governed admission changes. Only positive closed original exact
+selections advance private source work. Once every source has joined, the
+existing V216 intent freezes the original locators and explicit key generation
+under the same current owner and uncancelled job. A verified freeze retires
+only its HA reconciliation claim; the job remains nonterminal, its roots
+retained, and it is no longer runnable. Recovery verifies that same frozen
+intent with its retained generation without a new storage operation. Early
+cancellation follows actual predecessor drain and retains exact roots; a
+frozen cancellation remains held for separate no-child qualification.
+There is no automatically installed exact route, accepted snapshot, public
+reader or GC authority in this private composition. Full current Native
+registration and production source/provider qualification still apply.
+
+Private exact row inventory verification compares an independently inspected
+physical row multiset with the original frozen row/SQL digests and retained
+locator generation. Duplicate content across different source paths is not a
+single observed row: multiplicity, MIME, size, timestamp and canonical locator
+all matter. The bounded verifier consumes each inspected row once; wrong or
+incomplete observations cannot qualify a partial result. A real Lance SDK
+fixture can correlate separately prepared physical data files with the exact
+committed append's assigned fragment IDs, scan those fragments and distinguish
+inherited rows at the historical format version even after its head advances.
+This is format-local evidence only. Actual connector publication must still
+prove the authorized accepted child, exact winning data files and that every
+written row was inspected; the verifier alone neither accepts table membership
+nor grants a read or GC authority.
 
 ### Retained exact managed FILE reads
 

@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.s3.blob;
 
+import org.pangrova.filesystem.s3.transfer.S3MultipartAbort;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
@@ -182,7 +183,7 @@ final class S3ManagedMultipart {
             abort.expectedBucketOwner(settings.expectedBucketOwner());
             list.expectedBucketOwner(settings.expectedBucketOwner());
         }
-        S3ManagedMultipartAbort.requireAbsent(client, abort.build(), list.build());
+        S3MultipartAbort.requireAbsent(client, abort.build(), list.build());
     }
 
     /** A seekable bounded local part; no part-sized buffer or whole staged object allocation. */

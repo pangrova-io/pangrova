@@ -6,7 +6,7 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.common.api.annotation.Internal;
 
@@ -60,7 +60,7 @@ public final class StagePartitionDispatcher {
      * is mandatory and must complete before transport entry. This is not a public task-selection route.
      */
     public Issued dispatchSdkWrite(SubmitTaskRequest request, WorkerInfo worker,
-            Function<SubmitTaskRequest, OriginalSdkWriteIssuance> allocate) {
+            Function<SubmitTaskRequest, OriginalSdkWriteAdmission> allocate) {
         java.util.Objects.requireNonNull(allocate, "allocate");
         if (recordIssuances == null) {
             throw new IllegalStateException("SDK write dispatch requires the durable task journal");

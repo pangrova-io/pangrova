@@ -44,9 +44,13 @@ final class IcebergExactInputFile implements InputFile {
         this.leases = leases;
     }
 
-    interface Lease extends AutoCloseable { @Override void close(); }
+    interface Lease extends AutoCloseable {
+        @Override void close();
+    }
 
-    interface LeaseSource { Lease retainRead(); }
+    interface LeaseSource {
+        Lease retainRead();
+    }
 
     @Override public long getLength() { return revision.sizeBytes(); }
     @Override public String location() { return path; }

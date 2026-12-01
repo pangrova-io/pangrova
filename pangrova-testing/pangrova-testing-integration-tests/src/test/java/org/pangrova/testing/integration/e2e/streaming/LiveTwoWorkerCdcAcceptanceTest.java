@@ -150,7 +150,8 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             firstAttempt = failingFleet;
             retry = retryFleet;
 
-            CdcTaskPlanner.CdcTaskPlan firstPlan = plan(sources, writePlan, output, "attempt-a", Map.of());
+            var initial = initialPositions(sources);
+            CdcTaskPlanner.CdcTaskPlan firstPlan = plan(sources, writePlan, output, "attempt-a", initial);
             assertThatThrownBy(() -> execution(failingFleet, metadata, output,
                     journal, published, acknowledged, Duration.ofSeconds(5))
                     .execute(firstPlan, writePlan, stream(), SESSION,
@@ -165,7 +166,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             assertThat(readRows(catalog)).isEmpty();
             assertThat(firstAttempt.executedTasks()).isGreaterThan(0);
 
-            CdcTaskPlanner.CdcTaskPlan retryPlan = plan(sources, writePlan, output, "attempt-b", Map.of());
+            CdcTaskPlanner.CdcTaskPlan retryPlan = plan(sources, writePlan, output, "attempt-b", initial);
             WriteCommitEntry committed = execution(retryFleet, metadata, output,
                     journal, published, acknowledged, Duration.ofSeconds(30))
                     .execute(retryPlan, writePlan, stream(), SESSION,
@@ -192,7 +193,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                     .execute(nextPlan, nextWrite, stream(), SESSION,
                             nextOutput.baseSnapshotId(), 3_000L, "coordinator", "process", 9L))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("state=FAILED");
-            assertThat(retryFleet.lastFailure.get()).contains("source end 0", "admitted end 7");
+            assertThat(retryFleet.lastFailure.get()).contains("beyond the current log end");
             assertThat(journal.getEntry(nextPlan.tasks().get(0).getAttempt().getQueryOrJobId())).isEmpty();
             assertThat(published).containsExactly(committed);
             assertThat(acknowledged).containsExactly(retryPlan.sourceIdentity(stream()));
@@ -230,6 +231,16 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                 },
                 (source, fingerprint) -> acknowledged.add(source),
                 timeout);
+    }
+
+    private Map<TopicPartitionOffset, Long> initialPositions(CdcSourceRegistry sources) {
+        try (CdcSourceReader reader = sources.open("kafka", "fixture-initial",
+                sourceProperties("fixture-initial"))) {
+            var result = new java.util.HashMap<TopicPartitionOffset, Long>();
+            reader.initialPositions(reader.partitions()).forEach(
+                    (partition, position) -> result.put(partition, position.nextOffset()));
+            return Map.copyOf(result);
+        }
     }
 
     private CdcTaskPlanner.CdcTaskPlan plan(

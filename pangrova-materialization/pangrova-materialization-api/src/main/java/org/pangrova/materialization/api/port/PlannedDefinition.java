@@ -15,7 +15,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  *
  * <p>Planning also pins the exact source snapshots the attempt will read, so an
  * attempt reservation never runs against a source set the planner did not
- * observe. A source that cannot be pinned makes planning fail.
+ * observe. A source that cannot be pinned makes planning fail.</p>
  *
  * @param binding normalized SQL and plan fingerprint
  * @param outputSchema output schema

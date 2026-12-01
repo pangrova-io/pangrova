@@ -98,6 +98,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
+import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexCoverageRetainedFixture.originalFixturePin;
+import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexCoverageRetainedFixture.priorPinVerifier;
+import static org.pangrova.coordinator.indexing.lifecycle.NativeIndexCoverageRetainedFixture.bindOriginalFixtureJob;
+
 /** Real publication and connector evidence for Native index maintenance coverage. */
 class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
 
@@ -127,11 +131,12 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         indexes.registerIndex(descriptor(IndexState.BUILDING));
         GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
         publishTwoPartitions(dataSource, builds, publications, indexes, BuiltInCapabilityCatalog.diskAnnArtifactFormat(),
-                GenerationDependencySet.sourceSnapshot(TABLE.toString(), SNAPSHOT));
+                GenerationDependencySet.sourceSnapshot(TABLE.toString(), SNAPSHOT), false);
         assertThat(resolvePublishedVector(builds, false)).isEmpty();
         assertThat(resolvePublishedVector(builds, true)).isEmpty();
         assertThat(indexes.findIndex(INDEX).orElseThrow().state()).isEqualTo(IndexState.READY);
-        assertThat(indexes.findActiveIndexGeneration(INDEX)).isPresent();
+        NativeIndexMaintenanceSourceIntegrationTest.assertUnqualifiedHistoricalPublication(
+                indexes, builds, temporaryDirectory);
     }
 
     void verifyQualifiedDiskAnnCoverage(DataSource dataSource) throws Exception {
@@ -342,7 +347,8 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
         indexes.registerIndex(descriptor(IndexState.BUILDING));
         GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
-        publishTwoPartitions(dataSource, builds, publications, indexes);
+        publishTwoPartitions(dataSource, builds, publications, indexes, BuiltInCapabilityCatalog.diskAnnArtifactFormat(),
+                fixtureDependencies(), true);
         var ready = indexes.findIndex(INDEX).orElseThrow();
         var active = indexes.findActiveIndexGeneration(INDEX).orElseThrow();
         assertThat(indexes.retireNativeGenerationForSourceDrift(
@@ -351,9 +357,7 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         CatalogRegistry registry = registry(forwardSnapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
         var nativeBuilds = new DurableIndexBuildService(
-                builds, indexes, registry, temporaryDirectory.toString(), session -> {
-                    throw new AssertionError("No build or connector pin may be submitted");
-                });
+                builds, indexes, registry, temporaryDirectory.toString(), session -> priorPinVerifier());
         var config = new IndexingConfig(temporaryDirectory.toString(), false, null,
                 new LifecycleConfig(null, new ConsistencyConfig(30, 0.8, false, 2), null));
         try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(
@@ -402,7 +406,8 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         IndexDescriptor descriptor = descriptor(IndexState.BUILDING);
         indexes.registerIndex(descriptor);
         GenerationAuthorityFixtures.provision(dataSource, TENANT, "native-builder", authority());
-        publishTwoPartitions(dataSource, builds, publications, indexes);
+        publishTwoPartitions(dataSource, builds, publications, indexes, BuiltInCapabilityCatalog.diskAnnArtifactFormat(),
+                fixtureDependencies(), true);
 
         CatalogRegistry registry = registry(forwardSnapshotMetadata());
         IndexBuildCoordinator coordinator = buildCoordinator();
@@ -413,7 +418,14 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                     @Override public void unpinSnapshot(String catalog, String schema, String table,
                             String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {}
                     @Override public void validateSnapshotPin(String catalog, String schema, String table,
-                            String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {}
+                            String snapshot, org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                        if (owner.generation() == 0) {
+                            assertThat(owner).isEqualTo(originalFixturePin());
+                            assertThat(snapshot).isEqualTo(SNAPSHOT);
+                        } else {
+                            assertThat(snapshot).isEqualTo(NEXT_SNAPSHOT);
+                        }
+                    }
                     @Override public List<String> getPinnedSnapshots(String catalog, String schema, String table) {
                         return List.of();
                     }
@@ -490,12 +502,12 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
             JdbcIndexGenerationPublicationStore publications,
             JdbcIndexMetadataStore indexes,
             ArtifactFormatRef format) {
-        publishTwoPartitions(dataSource, builds, publications, indexes, format, fixtureDependencies());
+        publishTwoPartitions(dataSource, builds, publications, indexes, format, fixtureDependencies(), false);
     }
 
     private void publishTwoPartitions(DataSource dataSource, PostgresGenerationJobStore builds,
             JdbcIndexGenerationPublicationStore publications, JdbcIndexMetadataStore indexes,
-            ArtifactFormatRef format, GenerationDependencySet dependencySet) {
+            ArtifactFormatRef format, GenerationDependencySet dependencySet, boolean pinnedFixture) {
         var executions = new GenerationExecutionFixtures(dataSource);
         List<GenerationPage> pages = List.of(page("page-1", "data-object-1", 0), page("page-2", "data-object-2", 1));
         GenerationJob job = new GenerationJob(
@@ -507,7 +519,12 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
                 format.getMajorVersion(), format.getMinorVersion(),
                 HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId(),
                 "", "native-coverage-request", pages.size(), 0, GenerationJobState.QUEUED, 0, START, START, START);
-        builds.createJob(job, dispatch(pages, format, dependencySet), pages);
+        var dispatch = dispatch(pages, format, dependencySet);
+        if (pinnedFixture) {
+            bindOriginalFixtureJob(builds, job, dispatch, pages);
+        } else {
+            builds.createJob(job, dispatch, pages);
+        }
         String graphRole = BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID.equals(format.getFormatId())
                 ? "HNSW_GRAPH" : "DISKANN_GRAPH";
         completePage(builds, executions, pages.get(0), 11, graphRole);

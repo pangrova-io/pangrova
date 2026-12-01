@@ -1,5 +1,7 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -74,7 +76,7 @@ class StageImportPublicJobPostgresTest {
         store.cancel(submission.importId(), "tenant", USER);
         var finished = store.finish(submission.importId(), StageImportJobStore.Terminal.ABORTED, anchor);
         assertThat(finished.terminal()).contains(StageImportJobStore.Terminal.ABORTED);
-        assertThat(store.runnable(10)).doesNotContain(submission.importId());
+        assertThat(store.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).doesNotContain(submission.importId());
     }
 
     @Test
@@ -153,7 +155,7 @@ class StageImportPublicJobPostgresTest {
                 new StageImportRows.Target("lake", "data", "events", "file"), "physical",
                 "catalog-incarnation", 1, 0);
         return new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
-                Instant.EPOCH, "profile", UUID.randomUUID(), 1, destination, "b".repeat(64),
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, destination, "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT,
                         StageSourceSelection.discoverCurrent(paths));
     }
 }

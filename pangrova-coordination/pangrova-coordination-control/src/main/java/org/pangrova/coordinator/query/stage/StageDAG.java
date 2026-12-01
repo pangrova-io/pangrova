@@ -21,10 +21,10 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * Edges map each stageId to its upstream dependency stageIds.
  * StageEdges carry distribution type metadata for each edge.
  *
- * <p>Holds the immutable plan nodes and the lifecycle entities for an admitted execution.
+ * <p>Holds the immutable plan nodes and the lifecycle entities for an admitted execution.</p>
  *
  * <p>Pre-computes O(1) lookup indexes for stageId-based queries and a
- * reverse (upstream → downstream) edge index for efficient DAG traversal.
+ * reverse (upstream → downstream) edge index for efficient DAG traversal.</p>
  */
 public record StageDAG(
         List<Stage> stageEntities,

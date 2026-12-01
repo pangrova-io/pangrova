@@ -8,7 +8,7 @@ import java.util.Optional;
  * memory is critically low.
  * <p>
  * Implementations decide which query to kill based on memory usage,
- * priority, or other heuristics.
+ * priority, or other heuristics.</p>
  */
 public interface LowMemoryKiller {
 

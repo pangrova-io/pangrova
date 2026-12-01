@@ -25,7 +25,7 @@ import org.pangrova.security.api.enums.AuthenticatorHealthStatus;
  *
  * <p>Authentication failures return a generic user-facing message to prevent
  * leaking backend implementation details (LDAP paths, connection strings, etc.).
- * Full exception details are logged to the controlled audit log at WARN level.
+ * Full exception details are logged to the controlled audit log at WARN level.</p>
  *
  * <h3>Failure Observability</h3>
  * Tracks per-authenticator metrics: success/failure counts, latency, and health status.
@@ -33,7 +33,7 @@ import org.pangrova.security.api.enums.AuthenticatorHealthStatus;
  *
  * <p>Health is observable, never an authorization routing decision. A matching
  * authenticator remains authoritative even when its backend is unhealthy; failure
- * must not select a less restrictive authenticator.
+ * must not select a less restrictive authenticator.</p>
  *
  * <h3>Periodic Health Check</h3>
  * Optionally runs periodic health checks against all authenticators to update their

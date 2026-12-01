@@ -29,9 +29,9 @@ import java.util.Objects;
  *
  * <p>Constructs a FILE struct from raw bytes with an explicit MIME type.
  * The bytes are stored using a content-addressable scheme (SHA-256 as key)
- * and the resulting FILE struct references the storage URI.
+ * and the resulting FILE struct references the storage URI.</p>
  *
- * <p>Example:
+ * <p>Example:</p>
  * <pre>
  *   INSERT INTO docs (id, doc) VALUES (1, FILE_FROM_BYTES(X'255044462D', 'application/pdf'))
  * </pre>

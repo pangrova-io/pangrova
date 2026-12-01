@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>The coordinator adapter submits the plan to a worker and returns only
  * exact commit evidence. Implementations must not expose rows, buffers, or
- * connector page sinks to the kernel.
+ * connector page sinks to the kernel.</p>
  */
 @Experimental
 public interface ExecutionEngine {

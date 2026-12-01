@@ -331,7 +331,7 @@ class IndexSelectedSnapshotIntegrationTest {
             assertThat(candidate.descriptor().indexName()).isEqualTo(expectedName);
             assertThat(candidate.sourceSnapshot()).isEqualTo(read.snapshot());
             assertThat(candidate.sourceId()).isEqualTo(read.source().readBinding().orElseThrow().sourceIdentity());
-            assertThat(candidate.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+            assertThat(candidate.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
         });
         assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id", List.of(read.source()), Map.of()))
                 .containsExactly(published.get(0).descriptor());
@@ -410,7 +410,7 @@ class IndexSelectedSnapshotIntegrationTest {
                     new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(
                             active.generation(), current.snapshot(), "", index.indexType()))
                     .isInstanceOf(IllegalArgumentException.class);
-            assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+            assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
             // A cached same-name statistic from an older schema declaration does not
             // carry stable field provenance. This fixture deliberately supplies such
             // incompatible bounds for the file containing the actual matching value.

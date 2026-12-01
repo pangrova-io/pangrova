@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.s3.blob;
 
+import org.pangrova.filesystem.s3.transfer.S3MultipartAbort;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
@@ -96,7 +97,7 @@ class S3ManagedMultipartAbortHttpTest {
     void requestPairMustIdentifyTheExactSameUploadBeforeAnyIo() throws Exception {
         try (var fixture = new Fixture(204, "", 404, "NoSuchUpload")) {
             var different = fixture.probe().toBuilder().key("managed/another-fixture").build();
-            assertThatThrownBy(() -> S3ManagedMultipartAbort.requireAbsent(fixture.client,
+            assertThatThrownBy(() -> S3MultipartAbort.requireAbsent(fixture.client,
                     fixture.abort(), different)).isInstanceOf(IllegalArgumentException.class);
             assertThat(fixture.aborts).hasValue(0);
             assertThat(fixture.probes).hasValue(0);
@@ -140,7 +141,7 @@ class S3ManagedMultipartAbortHttpTest {
         }
 
         void requireAbsent() throws IOException {
-            S3ManagedMultipartAbort.requireAbsent(client, abort(), probe());
+            S3MultipartAbort.requireAbsent(client, abort(), probe());
         }
 
         private void request(HttpExchange exchange) throws IOException {

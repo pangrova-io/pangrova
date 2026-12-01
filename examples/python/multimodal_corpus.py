@@ -21,7 +21,7 @@ import zlib
 
 from pangrova import Client
 from pangrova.files import FileClient, FileLocation, FileSpace
-from stream_file import upload_source
+from stream_file import consume_file, upload_source
 
 MAX_FILES = 4096
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -112,14 +112,16 @@ def inspect_current(files, location, uploaded, expected_sha256: str, mime_type: 
         raise ValueError("Current FILE metadata differs from the acknowledged upload")
 
     digest = hashlib.sha256()
-    count = characters = 0
+    characters = 0
     decoder = codecs.getincrementaldecoder("utf-8")() if mime_type == "text/plain" else None
-    with files.open_range(version) as chunks:
-        for chunk in chunks:
-            digest.update(chunk)
-            count += len(chunk)
-            if decoder is not None:
-                characters += len(decoder.decode(chunk))
+
+    def inspect_chunk(chunk):
+        nonlocal characters
+        digest.update(chunk)
+        if decoder is not None:
+            characters += len(decoder.decode(chunk))
+
+    count = consume_file(files, version, inspect_chunk)
     if count != version.size or digest.hexdigest() != expected_sha256:
         raise ValueError("Conditional FILE stream differs from the bound source bytes")
 

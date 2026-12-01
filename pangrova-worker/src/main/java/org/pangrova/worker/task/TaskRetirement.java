@@ -90,7 +90,7 @@ final class TaskRetirement {
         }
         return switch (actual) {
             case TASK_STATE_FINISHED ->
-                    current == org.pangrova.worker.enums.TaskState.INITIALIZING
+                current == org.pangrova.worker.enums.TaskState.INITIALIZING
                             ? org.pangrova.worker.enums.TaskState.RUNNING
                             : current == org.pangrova.worker.enums.TaskState.RUNNING
                                     ? org.pangrova.worker.enums.TaskState.FINISHING

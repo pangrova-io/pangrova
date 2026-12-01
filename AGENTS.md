@@ -23,13 +23,15 @@ C++20 Velox runtime through JNI and exchange Arrow data over Flight.
 
 ## Commands
 
-Use JDK 17, Maven 3.9+, Docker for container tests, and CMake/Ninja with a C++20
-compiler for native work. On a clean machine, run
-`.pangrova/scripts/build-iceberg-sdk-candidate.sh` once before Maven.
+Use JDK 17 for product build/test, JDK 21 for the Checkstyle tool only,
+Maven 3.9+, Docker for container tests, and CMake/Ninja with a C++20 compiler
+for native work. Maven resolves the official, pinned Iceberg release
+directly; no separate SDK build is required.
 
 ```bash
 mvn -q -pl <module> -am test                      # focused module tests (compiles)
-mvn -q -pl <module> -am verify -Pstatic-analysis  # Checkstyle + SpotBugs
+mvn -q -pl <module> -am checkstyle:check         # run with JDK 21
+mvn -q -pl <module> -am verify -Pspotbugs-analysis # run with JDK 17
 mvn -q -DskipTests install && mvn -q test         # full reactor, daily selection
 mvn -q -Pfull-regression verify                   # full production regression
 

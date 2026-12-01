@@ -203,8 +203,8 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
                         SnapshotPinOwner.fromId(hold.owner()), first.identity()), NOW);
         assertThatThrownBy(() -> DatasetRetainedSourceAuthority.pinnedFence(partial, persisted,
                 store.sourceHolds(key), relation, unexpectedOwner())).hasMessageContaining("every source hold");
-        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.inspectCandidate(store, key, intent, NOW,
-                context, relation, registry)).hasMessageContaining("every confirmed source hold");
+        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.qualificationPlanner(registry).inspectCandidate(store, key, intent, NOW,
+                context, relation)).hasMessageContaining("every confirmed source hold");
 
         // Even while the second exact hold is pending, independent writers
         // and a mutable ordinary user tag must not change the enrolled tuple.
@@ -253,8 +253,8 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
                 restarted.sourceHolds(key), rebind(metadata, session, first, second), validateOwner(provider))).isEqualTo(fence);
         assertThat(inspectLockedCandidate(db, restarted, key, intent, context,
                 rebind(metadata, session, first, second), registry, provider)).isEqualTo(planning);
-        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.inspectCandidate(restarted, key, intent, NOW,
-                context, compile(moved, JOIN_SQL), registry))
+        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.qualificationPlanner(registry).inspectCandidate(restarted, key, intent, NOW,
+                context, compile(moved, JOIN_SQL)))
                 .hasMessageContaining("Dataset compiled selected member differs from its retained source");
         assertThatThrownBy(() -> DatasetRetainedSourceAuthority.pinnedFence(reloaded, reloadedLogical,
                 restarted.sourceHolds(key), compile(moved, JOIN_SQL), unexpectedOwner()))
@@ -265,8 +265,8 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         verifyLostSecondaryOwner(provider, restarted, key, reloadedLogical,
                 rebind(metadata, session, first, second), a, b);
 
-        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.inspectCandidate(restarted, key, intent, NOW, context,
-                rebind(metadata, session, first, second), registry))
+        assertThatThrownBy(() -> DatasetRetainedSourceAuthority.qualificationPlanner(registry).inspectCandidate(restarted, key, intent, NOW, context,
+                rebind(metadata, session, first, second)))
                 .isInstanceOf(org.pangrova.connector.api.exception.SnapshotExpiredException.class);
         assertThatThrownBy(() -> org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.snapshotManifestSha256(
                 definition, persisted, intent.principal(), DeferredAuthorizationScopeCodec.sha256(
@@ -312,8 +312,8 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
             return receipt.manifestSha256();
         });
         assertThat(checked).containsExactly("lake.raw.a", "lake.raw.b");
-        var result = DatasetRetainedSourceAuthority.inspectCandidate(store, key, intent, NOW,
-                context, relation, registry);
+        var result = DatasetRetainedSourceAuthority.qualificationPlanner(registry).inspectCandidate(store, key, intent, NOW,
+                context, relation);
         assertThat(result.manifestSha256()).isEqualTo(manifest);
         try (var connection = db.getConnection(); var query = connection.prepareStatement(
                 "SELECT count(*) FROM training_dataset_read_leases WHERE tenant_id=? AND dataset_name=?")) {

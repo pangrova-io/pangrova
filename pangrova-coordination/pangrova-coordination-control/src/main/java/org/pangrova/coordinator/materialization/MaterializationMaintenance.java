@@ -53,7 +53,7 @@ import org.slf4j.LoggerFactory;
  * state machine, and runs the normal kernel refresh under that identity, so
  * task completion, terminal cleanup, and ownership release follow the same
  * path as an interactive query. Reconciliation and GC are leader-gated; a
- * recovery tick owns its own short-lived anchor for publication fences.
+ * recovery tick owns its own short-lived anchor for publication fences.</p>
  */
 public final class MaterializationMaintenance implements AutoCloseable {
     private final ExecutionTraceContextFactory traceContexts;
@@ -153,7 +153,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
      *
      * <p>Control-plane work and scheduled refreshes use different executors so a
      * refresh that runs for minutes cannot starve reconciliation, source-pin
-     * reclamation, or GC of subsequent ticks.
+     * reclamation, or GC of subsequent ticks.</p>
      */
     private static void submit(AtomicBoolean scheduled, ExecutorService executor,
             Runnable task, String failureEvent) {

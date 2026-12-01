@@ -270,8 +270,9 @@ final class JdbcStageExactPublicationRows {
      * differently selected revisions or incomplete manifest coverage are not a row plan.
      */
     static List<StageImportManifest.JoinedExactCopy> joinedFiles(Connection connection,
-            StageImportStore.State state) throws SQLException {
+            StageImportStore.State state, boolean complete) throws SQLException {
         var manifest = state.manifest();
+        requireJoinedObservationDrain(connection, manifest);
         var prepared = new HashMap<String, StageImportManifest.CopyReceipt>();
         for (var receipt : state.prepared()) {
             manifest.requireReceipt(receipt);
@@ -289,8 +290,6 @@ final class JdbcStageExactPublicationRows {
                 WHERE a.import_id=? AND a.execution_id=? AND a.manifest_sha256=?
                     AND a.closed_kind='RESULT' AND a.closed_succeeded AND a.redeemed
                     AND a.closed_result_sha256=encode(sha256(a.closed_result_bytes),'hex')
-                    AND NOT EXISTS(SELECT 1 FROM stage_import_copy_admissions pending
-                        WHERE pending.import_id=a.import_id AND pending.closed_result_sha256 IS NULL)
                     AND stage_exact_joined_selection_matches(j.nonce_sha256,j.candidate_publication_id,
                         j.selected_publication_id)
                 LIMIT ?
@@ -316,11 +315,27 @@ final class JdbcStageExactPublicationRows {
         var result = new ArrayList<StageImportManifest.JoinedExactCopy>();
         for (var source : manifest.sources()) {
             var copy = joined.get(source.sha256());
-            if (copy == null) throw denied();
+            if (copy == null) {
+                if (complete) throw denied();
+                continue;
+            }
             result.add(copy);
         }
         if (joined.size() != result.size()) throw denied();
         return List.copyOf(result);
+    }
+
+    private static void requireJoinedObservationDrain(Connection connection, StageImportManifest manifest)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_import_copy_admissions WHERE import_id=? AND closed_result_sha256 IS NULL
+                LIMIT 1
+                """)) {
+            query.setObject(1, manifest.importId());
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) throw denied();
+            }
+        }
     }
 
     // The original prepared root is permanent under V187 and excluded from retirement by V200.

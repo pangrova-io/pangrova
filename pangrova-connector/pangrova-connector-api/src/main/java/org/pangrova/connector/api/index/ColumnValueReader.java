@@ -10,7 +10,7 @@ import java.util.List;
  * SPI contract for reading column values from a data file.
  *
  * <p>Implementations bridge the indexing module to connector-specific data
- * formats (e.g. Parquet, ORC) to extract column values for index building.
+ * formats (e.g. Parquet, ORC) to extract column values for index building.</p>
  */
 @Experimental
 public interface ColumnValueReader extends AutoCloseable {

@@ -48,7 +48,7 @@ artifact names distinct from validation artifacts.
 | Stub patterns | `detect-dead-stubs.sh` (heuristic) | Runtime CI |
 | Wiring and reachability | `SpiReachabilityTest`, `BootstrapReachabilityTest` | Maven tests |
 | Golden plans | `TpchPlanStabilityTest`, `TpcdsPlanStabilityTest`; review changed goldens | Maven tests |
-| Java structure and bugs | One `verify -Pstatic-analysis` (Checkstyle, SpotBugs/FindSecBugs) | Static analysis job |
+| Java structure and bugs | Required Checkstyle source check on JDK 21 and `verify -Pspotbugs-analysis` on JDK 17; unchanged source/target 17 | Static analysis job |
 | Native build and tests | Warnings as errors, CTest, `check-native-boundaries.sh`, `jni-symbol-symmetry.sh` | Native jobs |
 | Native memory and UB | ASan, UBSan | Native/boundary/build PRs, pushes, releases |
 | Production execution | Same-source image identity, staged JNI manifest, `native-runtime,full-regression verify`, isolated owner suites | Runtime CI |

@@ -13,7 +13,7 @@ import org.pangrova.protocol.rest.version.ServerInfo;
  * <p>Reports the supported protocol range even when the request asks for a different
  * API version. The Coordinator's configured authentication policy applies.</p>
  *
- * <p>Response example:
+ * <p>Response example:</p>
  * <pre>{@code
  * {
  *   "server_version": "0.1.0-SNAPSHOT",

@@ -18,6 +18,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
+import org.pangrova.persistence.indexing.api.metadata.ScalarSourceAuthority;
 import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 import org.pangrova.indexing.api.enums.IndexPublicationMode;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -49,6 +50,9 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
                     schemaLock.executeQuery().close();
                 }
                 DescriptorFence descriptor = lockDescriptor(connection, request.indexId());
+                if (!request.format().isExactScalar(descriptor.type(), request.artifactType())) {
+                    throw new IllegalArgumentException("Scalar publication type differs from its descriptor");
+                }
                 descriptors.requireCurrentScalarPublicationAuthority(
                         connection, request.indexId());
                 List<IndexFileMapping> mappings = loadMappings(connection, request);
@@ -198,7 +202,7 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
 
     private static DescriptorFence lockDescriptor(
             Connection connection, String indexId) throws SQLException {
-        String sql = "SELECT state, generation, updated_at FROM index_descriptors "
+        String sql = "SELECT state, generation, updated_at, index_type FROM index_descriptors "
                 + "WHERE index_id=? FOR UPDATE";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, indexId);
@@ -209,7 +213,8 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
                 return new DescriptorFence(
                         IndexState.valueOf(result.getString("state")),
                         result.getInt("generation"),
-                        getInstant(result, "updated_at"));
+                        getInstant(result, "updated_at"),
+                        org.pangrova.indexing.api.enums.IndexType.valueOf(result.getString("index_type")));
             }
         }
     }
@@ -284,7 +289,8 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
                 .forEach(transcript::append);
         var summary = transcript.finish();
         return new IndexGenerationManifest(
-                request.indexId(), request.sourceId(), request.generation(),
+                request.indexId(), request.sourceId(), Optional.of(ScalarSourceAuthority.of(request)),
+                request.generation(),
                 request.sourceSnapshot(),
                 request.artifactType(), request.format(), summary.objectCount(),
                 summary.rowCount(), summary.totalBytes(), summary.sha256(),
@@ -319,10 +325,11 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
     private static void insertManifest(
             Connection connection, IndexGenerationManifest manifest) throws SQLException {
         String sql = "INSERT INTO index_generation_manifests "
-                + "(index_id,generation,source_id,source_snapshot,artifact_type,format_id,"
+                + "(index_id,generation,source_id,scalar_source_owner_identity,scalar_source_authority_sha256,"
+                + "source_snapshot,artifact_type,format_id,"
                 + "format_major,format_minor,schema_sha256,writer_build_id,object_count,"
                 + "row_count,total_bytes,manifest_sha256,publication_epoch,state,published_at) "
-                + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+                + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             bindManifest(statement, manifest);
             statement.executeUpdate();
@@ -335,6 +342,9 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
         statement.setString(parameter++, manifest.indexId());
         statement.setInt(parameter++, manifest.generation());
         statement.setString(parameter++, manifest.sourceId());
+        var authority = manifest.scalarSourceAuthority().orElseThrow();
+        statement.setString(parameter++, authority.ownerIdentity());
+        statement.setString(parameter++, authority.headerSha256());
         statement.setString(parameter++, manifest.sourceSnapshot());
         statement.setString(parameter++, manifest.artifactType());
         statement.setString(parameter++, manifest.format().formatId());
@@ -434,6 +444,7 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
             IndexGenerationManifest left, IndexGenerationManifest right) {
         return left.indexId().equals(right.indexId())
                 && left.sourceId().equals(right.sourceId())
+                && left.scalarSourceAuthority().equals(right.scalarSourceAuthority())
                 && left.generation() == right.generation()
                 && left.sourceSnapshot().equals(right.sourceSnapshot())
                 && left.artifactType().equals(right.artifactType())
@@ -453,8 +464,11 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
                 result.getString("format_id"), result.getInt("format_major"),
                 result.getInt("format_minor"), result.getString("schema_sha256"),
                 result.getString("writer_build_id"));
+        String owner = result.getString("scalar_source_owner_identity");
         return new IndexGenerationManifest(
                 result.getString("index_id"), result.getString("source_id"),
+                owner == null ? Optional.empty() : Optional.of(new ScalarSourceAuthority(
+                        owner, result.getString("scalar_source_authority_sha256"))),
                 result.getInt("generation"),
                 result.getString("source_snapshot"), result.getString("artifact_type"),
                 format, result.getLong("object_count"), result.getLong("row_count"),
@@ -463,5 +477,6 @@ final class JdbcIndexPublicationStore extends JdbcIndexMetadataStoreBase {
                 getInstant(result, "published_at"));
     }
 
-    private record DescriptorFence(IndexState state, int generation, java.time.Instant updatedAt) {}
+    private record DescriptorFence(IndexState state, int generation, java.time.Instant updatedAt,
+            org.pangrova.indexing.api.enums.IndexType type) {}
 }

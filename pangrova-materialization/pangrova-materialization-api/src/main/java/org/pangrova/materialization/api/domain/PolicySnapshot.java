@@ -12,7 +12,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  *
  * <p>Captured at planning time and re-checked before publication. A mismatch
  * means row filters or column masks changed while the result was being built;
- * the attempt must fail rather than publish data computed under stale policy.
+ * the attempt must fail rather than publish data computed under stale policy.</p>
  *
  * @param fingerprints source-to-policy-fingerprint mapping
  */

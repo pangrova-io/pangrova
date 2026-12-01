@@ -49,11 +49,11 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * <p>Every mutating method is one database transaction. Object mutations use
  * CAS on the observed head revision; attempt reservations use unique indexes on
  * the active attempt and candidate table. Command ids are idempotency keys: a
- * replay must return the recorded result and must not repeat side effects.
+ * replay must return the recorded result and must not repeat side effects.</p>
  *
  * <p>The repository validates execution fences, commit evidence, source-vector
  * identity, and state transitions in SQL and triggers. It never performs
- * data-plane I/O and never processes row data.
+ * data-plane I/O and never processes row data.</p>
  */
 @Experimental
 public interface MaterializationRepository {
@@ -80,7 +80,7 @@ public interface MaterializationRepository {
      *
      * <p>Only the latest recorded definition revision of each downstream object
      * counts, and objects already dropping or dropped are excluded. The result
-     * is ordered by canonical name so callers can render deterministic errors.
+     * is ordered by canonical name so callers can render deterministic errors.</p>
      *
      * @param upstream object consumed by dependents
      * @return live dependent object identities
@@ -185,7 +185,7 @@ public interface MaterializationRepository {
      * <p>An attempt is reconcilable only when its execution anchor is no longer
      * live, or when it is quarantined and has been observed for the full grace
      * period. A live anchor means the owning coordinator may still be writing,
-     * so recovery must never race it.
+     * so recovery must never race it.</p>
      *
      * @param observedBefore quarantine observation cutoff
      * @return attempts safe to reconcile
@@ -252,7 +252,7 @@ public interface MaterializationRepository {
      * Creates an object only when its logical name is free.
      *
      * <p>Used by {@code IF NOT EXISTS}: losing the insert race is not an error
-     * and must leave every table untouched.
+     * and must leave every table untouched.</p>
      *
      * @param object creating header
      * @param definition first definition revision
@@ -273,7 +273,7 @@ public interface MaterializationRepository {
      * schedule rows owned by the dropped incarnation, because those tables are
      * keyed by the logical name rather than the incarnation. The attempt fails
      * without side effects when the object is no longer dropped or has already
-     * been reclaimed by a concurrent create.
+     * been reclaimed by a concurrent create.</p>
      *
      * @param expectedDropped object header observed in the dropped state
      * @param replacement new incarnation header starting at revision 0
@@ -294,7 +294,7 @@ public interface MaterializationRepository {
      * <p>The rename is a single transaction that CASes the header, rewrites the
      * name in definitions, generations, attempts, dependencies, and schedules,
      * records the command receipt, and appends the rename event. Historical
-     * events and command receipts keep the name they were written under.
+     * events and command receipts keep the name they were written under.</p>
      *
      * @param object renamed header positioned at the new identity
      * @param previous previous object identity
@@ -310,7 +310,7 @@ public interface MaterializationRepository {
      *
      * <p>The revision must be bound to the object's current incarnation and be
      * exactly one greater than the highest recorded revision. The object header
-     * is not advanced; the caller follows with {@link #updateObject}.
+     * is not advanced; the caller follows with {@link #updateObject}.</p>
      *
      * @param definition new definition revision
      */
@@ -321,7 +321,7 @@ public interface MaterializationRepository {
      * transaction without changing the published generation.
      *
      * <p>The header must still be at {@code expectedRevision} and the definition
-     * revision must be exactly one greater than the current head definition.
+     * revision must be exactly one greater than the current head definition.</p>
      *
      * @param definition new definition revision
      * @param object header advanced to the new definition revision
@@ -399,7 +399,7 @@ public interface MaterializationRepository {
      *
      * <p>The update is conditional on the attempt still being in the state the
      * caller observed, so recovery can never overwrite a transition that won a
-     * concurrent race.
+     * concurrent race.</p>
      *
      * @param previous attempt state the caller observed
      * @param settled settled attempt
@@ -414,7 +414,7 @@ public interface MaterializationRepository {
      *
      * <p>The header CAS, generation retirement, active-attempt settlement, and
      * event append are one transaction so a crash cannot leave a dropped object
-     * that still hides its physical table from garbage collection.
+     * that still hides its physical table from garbage collection.</p>
      *
      * @param dropped dropped header without a published generation
      * @param publishedGeneration generation referenced before the drop, when any
@@ -431,7 +431,7 @@ public interface MaterializationRepository {
      * <p>An attempt's pins are reclaimable when the attempt settled before
      * {@code settledBefore}, or when every hold expired at or before
      * {@code now}. The result contains all acquired pins of each selected
-     * attempt so a durable release never hides a hold the sweep did not see.
+     * attempt so a durable release never hides a hold the sweep did not see.</p>
      *
      * @param now current instant used to evaluate expiry
      * @param settledBefore only attempts settled before this instant qualify
@@ -445,7 +445,7 @@ public interface MaterializationRepository {
      * Marks every acquired source pin of an attempt as released.
      *
      * <p>Called only after the physical holds were released. An attempt without
-     * acquired pins is unchanged.
+     * acquired pins is unchanged.</p>
      *
      * @param attempt attempt whose pins were released
      * @param now release instant
@@ -511,7 +511,7 @@ public interface MaterializationRepository {
      * Releases every reader pin held by one query or refresh attempt.
      *
      * <p>Terminal query cleanup releases by typed reader identity because a reader may
-     * have scanned several generations of the same or different objects.
+     * have scanned several generations of the same or different objects.</p>
      *
      * @param reader exact reader kind and identifier
      */
@@ -521,7 +521,7 @@ public interface MaterializationRepository {
      * Renews every reader pin held by one query or refresh attempt.
      *
      * <p>Renewal must only extend the lease; an expired pin stays expired
-     * unless its owner renews it before purge. Renewal cannot reinsert a purged or released pin.
+     * unless its owner renews it before purge. Renewal cannot reinsert a purged or released pin.</p>
      *
      * @param reader exact reader kind and identifier
      * @param expiresAt new expiry instant
@@ -551,7 +551,7 @@ public interface MaterializationRepository {
      * <p>A generation is eligible when it is retired past its retention
      * deadline, or unpublished with a terminal attempt, and no live reader pin,
      * no active base reference, and no published head still depends on it.
-     * Quarantined generations are never returned.
+     * Quarantined generations are never returned.</p>
      *
      * @param now current instant used to evaluate reader pins
      * @param eligibleBefore only generations settled before this instant
@@ -575,7 +575,7 @@ public interface MaterializationRepository {
      * appears after the candidate scan either blocks until collection finishes
      * or is rejected by the pin path. The physical drop runs inside the same
      * transaction; the durable state transition and the applied ledger entry
-     * commit only after it succeeds.
+     * commit only after it succeeds.</p>
      *
      * @param generation generation expected to be collectable
      * @param entry pending ledger entry

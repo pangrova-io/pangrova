@@ -38,7 +38,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * <p>Recovery decodes the exact canonical v2 write binding sent to Workers. A changed
  * catalog incarnation or revision is quarantined, never rebound to the current table.</p>
  *
- * <p>Outcomes:
+ * <p>Outcomes:</p>
  * <ul>
  *   <li>{@code COMMITTED} — handle rehydrated and the (idempotent) commit succeeded;</li>
  *   <li>{@code ABORTED} — the connector committed an exact durable abort barrier;</li>
@@ -279,7 +279,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         return new SchemaTableName(schema, table);
     }
 
-    /** Connector-agnostic heuristic: does the failure chain indicate the table no longer exists? */
+    /** Connector-agnostic heuristic for determining whether the table no longer exists. */
     private static boolean isTableGone(RuntimeException e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
             String n = t.getClass().getSimpleName();

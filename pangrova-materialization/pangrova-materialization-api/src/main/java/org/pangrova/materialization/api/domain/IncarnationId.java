@@ -7,7 +7,7 @@ import java.util.UUID;
  *
  * <p>A new incarnation starts when an object is dropped and recreated, or when
  * its identity is deliberately reset. Generations and attempts never cross
- * incarnation boundaries.
+ * incarnation boundaries.</p>
  *
  * @param value incarnation identifier
  */

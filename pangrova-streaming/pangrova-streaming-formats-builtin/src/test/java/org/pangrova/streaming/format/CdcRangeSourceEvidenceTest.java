@@ -73,15 +73,17 @@ class CdcRangeSourceEvidenceTest {
     }
 
     @Test
-    void actualTombstoneControlCarriesNoRowsOrFabricatedTimeAndStagesNothing() {
+    void actualTombstoneControlCarriesNoRowsButFinishesATypedEmptyRange() {
         var range = new CdcTaskRange("orders", 0, 0, 1);
         var reader = new Reader(List.of(record(0, 0, null)));
         var result = new CdcRangeIngestor(spec(range), reader, new DebeziumJsonConverter(),
-                changes -> { throw new AssertionError("Control-only range must not stage rows"); },
-                () -> false).ingest(true);
+                changes -> {
+                    assertThat(changes).isEmpty();
+                    return List.of(new byte[]{1});
+                }, () -> false).ingest(true);
         assertThat(result.consumedRecordCount()).isEqualTo(1);
         assertThat(result.decodedEnvelopeCount()).isZero();
-        assertThat(result.commitFragments()).isEmpty();
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1});
         assertThat(result.rangeEvidence()).singleElement().satisfies(evidence -> {
             assertThat(evidence.controlRecords()).isEqualTo(1);
             assertThat(evidence.earliest()).isEmpty();

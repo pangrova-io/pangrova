@@ -249,7 +249,38 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertRegex(workflow, r'native-runtime,full-regression verify')
         self.assertNotIn('-Pcoverage', workflow)
         self.assertNotIn('diff-coverage-check.sh', workflow)
-        self.assertEqual(workflow.count('verify -Pstatic-analysis'), 1)
+        static = workflow.split('  static-analysis:\n', 1)[1].split('\n  validation:', 1)[0]
+        self.assertIn("if: needs.change-scope.outputs.runtime == 'true'", static)
+        steps = (
+            "java-version: '21'",
+            'python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py',
+            "mvn -B -pl '!pangrova-native-bundle' checkstyle:check",
+            "java-version: '17'",
+            "mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle'",
+        )
+        for step in steps:
+            self.assertEqual(static.count(step), 1)
+        self.assertEqual([static.index(step) for step in steps],
+                         sorted(static.index(step) for step in steps))
+        self.assertNotIn('checkstyle.skip', static)
+        self.assertNotIn('spotbugs.skip', static)
+        self.assertNotIn('continue-on-error', static)
+        summary = config.find('.//module[@name="SummaryJavadoc"]/property[@name="violateExecutionOnNonTightHtml"]')
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary.get('value'), 'true')
+        self.assertIsNone(config.find('.//module[@name="JavadocStyle"]'))
+        pom = ET.parse(ROOT / 'pom.xml')
+        namespace = {'m': 'http://maven.apache.org/POM/4.0.0'}
+        self.assertEqual(pom.find('m:properties/m:maven.compiler.source', namespace).text, '17')
+        self.assertEqual(pom.find('m:properties/m:maven.compiler.target', namespace).text, '17')
+        profile = pom.find("m:profiles/m:profile[m:id='spotbugs-analysis']", namespace)
+        self.assertIsNotNone(profile)
+        self.assertEqual(
+            [plugin.find('m:artifactId', namespace).text
+             for plugin in profile.findall('m:build/m:plugins/m:plugin', namespace)],
+            ['spotbugs-maven-plugin'])
+        self.assertEqual(
+            [goal.text for goal in profile.findall('.//m:goals/m:goal', namespace)], ['check'])
 
     def test_native_jobs_take_their_toolchain_from_the_verified_action(self):
         action = (ROOT / '.github/actions/setup-native-build/action.yml').read_text()
@@ -630,8 +661,8 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_native_fixture_jobs_prepare_java_before_building(self):
         action = (ROOT / '.github/actions/prepare-native-java-fixture/action.yml').read_text()
-        steps = ('actions/cache/restore@', 'uses: ./.github/actions/restore-iceberg-sdk',
-                 '--prepare-java ', 'actions/cache/save@')
+        steps = ('actions/cache/restore@', '--prepare-java ', 'actions/cache/save@')
+        self.assertNotIn('restore-iceberg-sdk', action)
         positions = [action.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
@@ -643,29 +674,29 @@ class RuntimeScopeTest(unittest.TestCase):
                                 job.index('Setup native build environment'))
                 self.assertIn('--prepared-java "$RUNNER_TEMP/native-java-fixture"', job)
 
-    def test_runtime_validation_shares_the_tested_iceberg_sdk(self):
+    def test_runtime_validation_uses_verified_official_iceberg_release(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         jobs = dict(re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)',
                                workflow.split('\njobs:\n', 1)[1], re.MULTILINE | re.DOTALL))
         producer = jobs['iceberg-sdk']
         self.assertIn("if: needs.change-scope.outputs.runtime == 'true'", producer)
-        self.assertLess(producer.index('/setup-iceberg-sdk'), producer.index('actions/upload-artifact@'))
-        self.assertEqual(workflow.count('uses: ./.github/actions/setup-iceberg-sdk'), 1)
-        self.assertIn('name: pinned-iceberg-sdk', producer)
-        self.assertIn('if-no-files-found: error', producer)
+        self.assertIn('actions/setup-java@', producer)
+        self.assertIn('bash .pangrova/scripts/verify-iceberg-release.sh', producer)
+        self.assertNotIn('continue-on-error', producer)
+        self.assertNotIn('actions/upload-artifact@', producer)
         for name in ('linux-native', 'native-build', 'native-sanitizers', 'java-build', 'static-analysis',
                      'production-image', 'production-regression', 'jmh-benchmarks', 'validation'):
             with self.subTest(name=name):
                 self.assertIn('iceberg-sdk', re.search(r'^    needs: .*', jobs[name], re.MULTILINE)[0])
-        restore = (ROOT / '.github/actions/restore-iceberg-sdk/action.yml').read_text()
-        self.assertIn('name: pinned-iceberg-sdk', restore)
-        self.assertIn('digest-mismatch: error', restore)
-        self.assertIn('pangrova.contexts.iceberg-sdk=$RUNNER_TEMP/pangrova-iceberg-sdk',
-                      jobs['production-image'])
-        self.assertIn('--allow "fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk"',
-                      jobs['production-image'])
+        self.assertNotIn('restore-iceberg-sdk', workflow)
+        self.assertNotIn('contexts.iceberg-sdk', jobs['production-image'])
+        self.assertNotIn('fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk', jobs['production-image'])
         self.assertNotIn('BUILDX_BAKE_ENTITLEMENTS_FS', jobs['production-image'])
         self.assertIn("needs.iceberg-sdk.result == 'success'", jobs['production-regression'])
+        docker = (ROOT / 'deploy/docker/Dockerfile').read_text()
+        self.assertNotIn('iceberg-sdk-build', docker)
+        self.assertNotIn('/pinned-iceberg/', docker)
+        self.assertNotIn('gradle-8.14.4', docker)
 
     def test_hosted_maven_builds_use_one_checksum_enforced_central_mirror(self):
         settings = ET.parse(ROOT / '.mvn/ci-settings.xml').getroot()
@@ -685,43 +716,39 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertLess(builder.index('ARG MAVEN_ARGS'), builder.index('RUN --mount=type=cache,target=/root/.m2'))
         self.assertNotIn('MAVEN_ARGS', runtime)
 
-    def test_pinned_iceberg_sdk_uses_bounded_gradle_repository_backoff(self):
-        script = (ROOT / '.pangrova/scripts/build-iceberg-sdk-candidate.sh').read_text()
-        # Gradle 8.14.4 dependency resolution has its own retry settings;
-        # the Maven Resolver configuration does not cover these invocations.
-        self.assertIn('-Dorg.gradle.internal.repository.max.tentatives=3', script)
-        self.assertIn('-Dorg.gradle.internal.repository.initial.backoff=30000', script)
-        self.assertEqual(script.count('"$gradle_bin" "${gradle_repository_args[@]}"'), 2)
-        self.assertIn('--no-daemon --max-workers=2', script)
-        self.assertIn('publish_args=(--no-daemon --max-workers=2)', script)
-        self.assertIn(':iceberg-core:test --tests org.apache.iceberg.avro.TestFixedByteBufferWriter', script)
-        for module in ('api', 'bundled-guava', 'common', 'core', 'aws', 'aliyun', 'orc', 'parquet'):
-            self.assertEqual(script.count(f':iceberg-{module}:publishToMavenLocal'), 1)
+    def test_iceberg_release_has_exact_verified_maven_cohort(self):
+        script = (ROOT / '.pangrova/scripts/verify-iceberg-release.sh').read_text()
+        lock = (ROOT / '.pangrova/scripts/iceberg-release.sha512').read_text().splitlines()
+        modules = ('api', 'common', 'bundled-guava', 'core', 'aws', 'aliyun', 'orc', 'parquet', 'arrow', 'data')
+        expected_paths = {f'org/apache/iceberg/iceberg-{m}/1.12.0/iceberg-{m}-1.12.0.{ext}'
+                          for m in modules for ext in ('jar', 'pom')}
+        self.assertEqual(len(lock), len(expected_paths))
+        self.assertEqual({line.split()[1] for line in lock}, expected_paths)
+        self.assertTrue(all(re.fullmatch(r'[0-9a-f]{128}', line.split()[0]) for line in lock))
+        self.assertIn('mvn -N -B -C -ntp', script)
+        self.assertIn('maven-dependency-plugin:3.7.0:get', script)
+        self.assertIn('sha512sum --check --strict', script)
+        self.assertNotIn('publishToMavenLocal', script)
+        self.assertNotIn('git clone', script)
+        self.assertIn('<iceberg.version>1.12.0</iceberg.version>', (ROOT / 'pom.xml').read_text())
 
     def test_pinned_iceberg_aws_sdk_and_runtime_share_one_cohort(self):
-        script = (ROOT / '.pangrova/scripts/build-iceberg-sdk-candidate.sh').read_text()
-        self.assertIn('gradle/libs.versions.toml', script)
-        self.assertIn('Iceberg AWS SDK cohort differs', script)
-        self.assertIn(':iceberg-aws:publishToMavenLocal', script)
-        self.assertIn('common core aws aliyun orc parquet', script)
         root_pom = (ROOT / 'pom.xml').read_text()
-        self.assertIn('<awssdk.version>2.44.4</awssdk.version>', root_pom)
+        self.assertIn('<awssdk.version>2.54.17</awssdk.version>', root_pom)
         self.assertIn('<artifactId>iceberg-aws</artifactId>', root_pom)
         connector = (ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').read_text()
-        for artifact in ('iceberg-aws', 's3', 'sts', 'apache-client', 'netty-nio-client'):
+        for artifact in ('iceberg-aws', 's3', 'sts', 'apache5-client', 'netty-nio-client'):
             self.assertIn(f'<artifactId>{artifact}</artifactId>', connector)
+        self.assertNotIn('<artifactId>apache-client</artifactId>', connector)
 
     def test_pinned_iceberg_oss_sdk_and_runtime_share_one_cohort(self):
-        script = (ROOT / '.pangrova/scripts/build-iceberg-sdk-candidate.sh').read_text()
-        self.assertIn('Iceberg OSS SDK cohort differs', script)
-        self.assertIn(':iceberg-aliyun:publishToMavenLocal', script)
         root_pom = (ROOT / 'pom.xml').read_text()
         self.assertIn('<iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>', root_pom)
         connector = (ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').read_text()
         for artifact in ('iceberg-aliyun', 'aliyun-sdk-oss'):
             self.assertIn(f'<artifactId>{artifact}</artifactId>', root_pom)
             self.assertIn(f'<artifactId>{artifact}</artifactId>', connector)
-            self.assertIn(f'<artifactId>{artifact}</artifactId>\n            <scope>provided</scope>', connector)
+        self.assertIn('<artifactId>aliyun-sdk-oss</artifactId>\n            <scope>provided</scope>', connector)
 
     def test_native_fixture_uses_bounded_maven_transport_backoff(self):
         action = (ROOT / '.github/actions/prepare-native-java-fixture/action.yml').read_text()
@@ -946,11 +973,10 @@ class RuntimeScopeTest(unittest.TestCase):
                  '.pangrova/scripts/proto-descriptors/canonical-v2.descriptor',
                  '.pangrova/scripts/stage-production-regression-native.sh',
                  '.pangrova/scripts/macos-native-stage.sh',
-                 '.pangrova/scripts/build-iceberg-sdk-candidate.sh',
+                 '.pangrova/scripts/verify-iceberg-release.sh',
+                 '.pangrova/scripts/iceberg-release.sha512',
                  '.pangrova/scripts/ci_change_scope.py', '.pangrova/modules.yaml',
                  '.github/workflows/ci.yml', '.github/workflows/release.yml',
-                 '.github/actions/setup-iceberg-sdk/action.yml',
-                 '.github/actions/restore-iceberg-sdk/action.yml',
                  '.github/actions/new-runtime-action/action.yml',
                  '.github/workflows/new-runtime-build.yml',
                  'config/checkstyle/checkstyle.xml', 'new-build-input.lock']

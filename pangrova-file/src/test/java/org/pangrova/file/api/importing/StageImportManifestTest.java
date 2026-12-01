@@ -1,5 +1,7 @@
 package org.pangrova.file.api.importing;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -34,6 +36,16 @@ class StageImportManifestTest {
     }
 
     @Test
+    void publicationModeIsAnIndependentImmutablePartOfTheManifestDigest() {
+        var source = new StageImportManifest.Source("asset", "v1", "", 10);
+        var governed = manifest(List.of(source));
+        var exact = manifest(StagePublicationMode.EXACT_VERSIONED, List.of(source));
+        assertThat(exact.sources()).isEqualTo(governed.sources());
+        assertThat(exact.backendSha256()).isEqualTo(governed.backendSha256());
+        assertThat(exact.sha256()).isNotEqualTo(governed.sha256());
+    }
+
+    @Test
     void manifestFreezesAndBoundsTheSourceSequence() {
         var source = new StageImportManifest.Source("asset", "v1", "", 10);
         var input = new ArrayList<>(List.of(source));
@@ -63,7 +75,11 @@ class StageImportManifestTest {
     }
 
     private static StageImportManifest manifest(List<StageImportManifest.Source> sources) {
+        return manifest(StagePublicationMode.GOVERNED_CONTENT, sources);
+    }
+
+    private static StageImportManifest manifest(StagePublicationMode mode, List<StageImportManifest.Source> sources) {
         return new StageImportManifest(ID, "tenant", "alice", "execution", STAGE, Instant.EPOCH, "profile",
-                PROFILE, 1, "table", BACKEND, Instant.EPOCH, sources);
+                PROFILE, 1, "table", BACKEND, mode, Instant.EPOCH, sources);
     }
 }

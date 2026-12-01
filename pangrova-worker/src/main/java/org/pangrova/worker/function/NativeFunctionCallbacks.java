@@ -27,7 +27,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * Provides invocation callbacks for Java UDF/UDAF implementations used by
  * the native execution engine.
  *
- * <p>The registry performs two operations.
+ * <p>The registry performs two operations.</p>
  * <ol>
  *   <li><b>Registration:</b> At worker startup, it collects function descriptors
  *       from {@link org.pangrova.function.api.registry.FunctionFactory} instances and

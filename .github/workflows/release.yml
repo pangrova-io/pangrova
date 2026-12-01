@@ -126,9 +126,6 @@ jobs:
       - name: Remove stale reactor artifacts from the runner's Maven cache
         run: rm -rf -- "$HOME/.m2/repository/org/pangrova"
 
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
-
       - name: Install validated classifier
         shell: bash
         env:

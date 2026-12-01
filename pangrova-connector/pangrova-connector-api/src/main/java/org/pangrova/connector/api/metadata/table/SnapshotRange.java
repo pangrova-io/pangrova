@@ -7,12 +7,12 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>The coordinator binds a range from an SQL append-range statement or a
  * materialization refresh source vector. Client session properties never
- * create ranges. Equal endpoints select an empty interval.
+ * create ranges. Equal endpoints select an empty interval.</p>
  *
  * <p>Snapshot identifiers are opaque provider values, not ordered counters:
  * Iceberg generates random 63-bit ids, so only the provider can prove that the
  * target snapshot descends from the base snapshot. The range therefore validates
- * identity only, and the connector rejects a pair that is not an append chain.
+ * identity only, and the connector rejects a pair that is not an append chain.</p>
  *
  * @param fromInclusive base snapshot the change set starts after
  * @param toInclusive target snapshot the change set ends at

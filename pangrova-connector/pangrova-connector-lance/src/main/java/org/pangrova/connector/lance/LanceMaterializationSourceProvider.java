@@ -31,11 +31,11 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>Every new hold names an exact accepted membership and has an independent
  * durable owner in the managed source authority. Numeric versions alone are
  * not immutable across table incarnations. Version {@code 0} has no accepted
- * publication. Physical CTAS dispatch requires a separate protected-source qualification.
+ * publication. Physical CTAS dispatch requires a separate protected-source qualification.</p>
  *
  * <p>Lance does not expose an append-only proof over the write journal, so this
  * provider declares no change-set capability and fails closed instead of
- * inferring one from accepted versions.
+ * inferring one from accepted versions.</p>
  */
 public final class LanceMaterializationSourceProvider implements SourceProvider {
 

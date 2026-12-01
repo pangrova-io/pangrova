@@ -16,19 +16,19 @@ import java.time.Duration;
  * <p>Iceberg's {@code FileScanTask.residual()} produces a per-file expression that
  * survives partition + file-level (manifest) pruning. Passing this residual to
  * {@code Parquet.read().filter(expression)} enables Parquet's native
- * row-group / page-index pruning, which is otherwise off in the Java fallback path.
+ * row-group / page-index pruning, which is otherwise off in the Java fallback path.</p>
  *
  * <p>Why a registry instead of a field on {@code IcebergSplit}? The split record is
  * proto-serialized for native dispatch — Iceberg's {@code Expression} is not
  * proto-serializable, and the native engine consumes a Substrait-encoded copy of
  * the same predicate (see {@code IcebergSplit#residualPredicate}). The registry
  * keeps the Java-only {@code Expression} alongside the split for in-process use,
- * exactly mirroring {@link PaimonSplitRegistry}.
+ * exactly mirroring {@link PaimonSplitRegistry}.</p>
  *
  * <p>Backed by Caffeine with a 30-minute idle TTL and 100k-entry ceiling so a
- * cancelled or abandoned plan doesn't leak. Cleared on connector shutdown.
+ * cancelled or abandoned plan doesn't leak. Cleared on connector shutdown.</p>
  *
- * <p>Thread-safe.
+ * <p>Thread-safe.</p>
  */
 public final class IcebergResidualRegistry {
 

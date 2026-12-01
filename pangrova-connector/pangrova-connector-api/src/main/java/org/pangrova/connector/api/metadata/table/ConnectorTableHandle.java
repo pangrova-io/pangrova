@@ -31,7 +31,7 @@ public interface ConnectorTableHandle {
      *
      * <p>Only connectors that can serve an incremental change set implement this
      * method. The default fails closed so a planner mistake can never silently
-     * turn an incremental refresh into a full scan.
+     * turn an incremental refresh into a full scan.</p>
      *
      * @param range inclusive append-only snapshot range
      * @return a handle bound to the incremental range

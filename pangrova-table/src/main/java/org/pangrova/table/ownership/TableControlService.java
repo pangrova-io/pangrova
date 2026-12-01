@@ -11,6 +11,7 @@ import org.pangrova.table.api.ownership.TableControlStore;
 import org.pangrova.table.api.ownership.TableControlView;
 import org.pangrova.table.api.ownership.TableReadAuthority;
 import org.pangrova.table.api.ownership.TableReadOwnerStore.ReadOwnerObservation;
+import org.pangrova.table.api.ownership.TableReadOwnerStore;
 import org.pangrova.table.config.TableControlSettings;
 import org.pangrova.table.identity.TableCatalogAuthority;
 import org.pangrova.table.observation.TableVersionObservations;
@@ -22,6 +23,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static org.pangrova.table.identity.TablePhysicalIdentity.hasFormatUuid;
 import static org.pangrova.table.identity.TablePhysicalIdentity.sameIdentity;
@@ -252,11 +254,100 @@ public final class TableControlService implements TableReadAuthority {
     /** A retained identity is historical evidence, not a report of the current physical table. */
     @Override
     public void requireRetainedReadIdentity(TableControlRecord expected, TableIdentity identity, String operation) {
+        requireMatchingRetainedIdentity(expected, identity, operation);
+        requireReadOwner(expected, operation);
+    }
+
+    private static void requireMatchingRetainedIdentity(TableControlRecord expected, TableIdentity identity,
+            String operation) {
         if (!hasFormatUuid(expected) || !identity.hasFormatUuid() || !sameIdentity(expected, identity)) {
             throw new AccessDeniedException(operation + " rejected: retained format identity differs from "
                     + expected.qualifiedName());
         }
-        requireReadOwner(expected, operation);
+    }
+
+    /**
+     * Borrow exactly one persisted metadata-only source read scope. The existing co-located owner
+     * store remains authoritative; no serving handle or mutable observation can be used here.
+     */
+    public TableReadAuthority borrowRetainedMetadataAuthority(QualifiedTableName table,
+            CatalogDeploymentIdentity deployment, Supplier<CatalogDeploymentIdentity> current) {
+        if (!(store instanceof TableReadOwnerStore joined)) {
+            throw new AccessDeniedException("Exact metadata-only read requires a joined table/catalog owner");
+        }
+        var authority = new MetadataReadAuthority(table, deployment, current, joined);
+        authority.requireDeployment();
+        return authority;
+    }
+
+    private final class MetadataReadAuthority implements TableReadAuthority {
+        private final QualifiedTableName table;
+        private final CatalogDeploymentIdentity deployment;
+        private final Supplier<CatalogDeploymentIdentity> current;
+        private final TableReadOwnerStore joined;
+
+        private MetadataReadAuthority(QualifiedTableName table, CatalogDeploymentIdentity deployment,
+                Supplier<CatalogDeploymentIdentity> current, TableReadOwnerStore joined) {
+            this.table = java.util.Objects.requireNonNull(table);
+            this.deployment = java.util.Objects.requireNonNull(deployment);
+            this.current = java.util.Objects.requireNonNull(current);
+            this.joined = java.util.Objects.requireNonNull(joined);
+        }
+
+        @Override public boolean enabled() { return TableControlService.this.enabled(); }
+
+        @Override public Optional<TableControlRecord> find(String catalog, String schema, String name) {
+            return findForRead(new QualifiedTableName(catalog, schema, name), "Exact retained metadata lookup");
+        }
+
+        @Override public Optional<TableControlRecord> findForRead(QualifiedTableName requested, String operation) {
+            requireTable(requested);
+            requireDeployment();
+            var result = joined.observeReadOwner(table.catalog(), table.schema(), table.table()).map(observed -> {
+                var actual = observed.deployment().orElseThrow(() ->
+                        new AccessDeniedException("Exact metadata-only source catalog disappeared"));
+                if (!deployment.equals(actual)) {
+                    throw new AccessDeniedException("Exact metadata-only source deployment changed");
+                }
+                TableCatalogAuthority.requireCurrent(observed.record(), actual, operation);
+                return observed.record();
+            });
+            requireDeployment();
+            return result;
+        }
+
+        @Override public void requireReadIdentity(TableControlRecord expected, Optional<TableIdentity> identity,
+                String operation) {
+            throw new AccessDeniedException("Exact retained metadata scope does not admit an ordinary live read");
+        }
+
+        @Override public void requireRetainedReadIdentity(TableControlRecord expected, TableIdentity identity,
+                String operation) {
+            requireMatchingRetainedIdentity(expected, identity, operation);
+            requireReadOwner(expected, operation);
+        }
+
+        @Override public void requireReadOwner(TableControlRecord expected, String operation) {
+            requireTable(new QualifiedTableName(expected.catalog(), expected.schema(), expected.table()));
+            requireDeployment();
+            TableCatalogAuthority.requireCurrent(expected, deployment, operation);
+            if (!joined.matchesCurrentReadOwner(expected)) {
+                throw readOwnerChanged(expected, operation);
+            }
+            requireDeployment();
+        }
+
+        private void requireTable(QualifiedTableName requested) {
+            if (!table.equals(requested)) {
+                throw new AccessDeniedException("Exact retained metadata scope belongs to another table");
+            }
+        }
+
+        private void requireDeployment() {
+            if (!deployment.equals(current.get())) {
+                throw new AccessDeniedException("Exact metadata-only source deployment changed");
+            }
+        }
     }
 
     /** Revalidates a cached binding's captured owner without treating old evidence as a new observation. */

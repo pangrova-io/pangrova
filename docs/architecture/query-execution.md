@@ -470,6 +470,13 @@ display and selected metadata object receipts. Local actual Paimon 1.4.1,
 Calcite, RBAC and Coordinator split enumeration verify this handoff. Literal
 dollar-bearing SELECT relations and new catalog-owned/cloud metadata routes
 remain gated pending the distinct identity and Native execution qualification.
+The private catalog-owned metadata reader maps the exact accepted snapshot to
+the pinned Paimon 2.1.1 system-table layout, including `operation` and
+`writer_version`. Its direct retained schema path uses the SDK filesystem
+schema manager and the admitted immutable FileIO. Ordinary append manifest
+membership excludes Blob descriptor/view, video, BYTES-as-BLOB and external
+object dependencies; it cannot infer a complete read from those declarations.
+This private local SDK metadata qualification does not open a new Native route.
 
 ## 2. Calcite Integration
 
@@ -1797,7 +1804,13 @@ worker:
     flow-control-window: 4MB
 ```
 
-Design rationale: the Coordinator belongs to the control plane; its sole responsibility is SQL parsing, optimization, and scheduling. All data processing is pushed down to the Workers, ensuring full isolation of the control plane and data plane. The Output Worker has full Velox execution capability, is not restricted by operator type, and has production-grade fault tolerance such as Spill and memory arbitration.
+Design rationale: the Coordinator owns control-plane work, including SQL
+planning, authorization, admission, scheduling and publication coordination.
+Workers own the distributed relational data-plane execution. The Output Worker
+uses supported Velox operators and the same resource-management mechanisms,
+including spill and memory arbitration. These mechanisms can bound resource
+pressure; they do not establish process-loss recovery, independent-host fault
+tolerance or production readiness without separate qualification.
 
 ## 4. Velox Pipeline Execution Model
 

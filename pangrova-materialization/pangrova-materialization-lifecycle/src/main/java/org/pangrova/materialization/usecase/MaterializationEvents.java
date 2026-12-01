@@ -15,7 +15,7 @@ import org.pangrova.materialization.api.enums.MaterializationEventType;
  * Builds durable materialization events.
  *
  * <p>Every event carries a fresh identity so repository replay can deduplicate
- * by event id without relying on timestamps.
+ * by event id without relying on timestamps.</p>
  */
 final class MaterializationEvents {
 

@@ -16,7 +16,7 @@ import java.util.Set;
  * <p>This is the dynamic, DB-backed counterpart of the legacy static config: it lets
  * coordinators agree on a single source of truth for role membership. These trusted
  * administrative operations do not themselves expose or authorize SQL role-management DDL.
- * Implementations perform mutations atomically and return immutable snapshots from reads.
+ * Implementations perform mutations atomically and return immutable snapshots from reads.</p>
  */
 @Experimental
 public interface RoleStore {

@@ -57,6 +57,8 @@ public final class ZooKeeperLeaseProvider implements CoordinationProvider {
     }
 
     /**
+     * Creates a lease provider for the configured ZooKeeper ensemble.
+     *
      * @param connectString     ZooKeeper connect string (host:port,...)
      * @param basePath          parent znode under which lease nodes are stored
      * @param sessionTimeout    ZooKeeper session timeout

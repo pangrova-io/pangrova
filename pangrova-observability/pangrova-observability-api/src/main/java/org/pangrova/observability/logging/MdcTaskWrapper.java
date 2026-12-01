@@ -13,10 +13,10 @@ import org.pangrova.observability.api.context.TaskWrapper;
  *
  * <p>Captures MDC snapshot at decoration time (immutable copy), restores on the target
  * thread before execution, and cleans up after execution to prevent MDC leakage in
- * pooled threads.
+ * pooled threads.</p>
  *
  * <p>Thread safety: stateless singleton. All state is captured per-wrap invocation
- * into the returned task closure.
+ * into the returned task closure.</p>
  */
 public final class MdcTaskWrapper implements TaskWrapper {
 

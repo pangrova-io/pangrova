@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.common.file.StageDiscoveryFailureCode;
 import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
@@ -28,7 +29,7 @@ public interface StageImportJobStore {
     /** Persist cancellation intent; it is not proof of physical drain. */
     Job cancel(UUID importId, String tenantId, UserIdentity identity);
     /** Bounded durable runnable jobs; ownership comes from the existing execution authority. */
-    List<UUID> runnable(int limit);
+    List<UUID> runnable(StagePublicationMode mode, int limit);
     /** Read exact job under a current parent anchor. */
     Job owned(UUID importId, ExecutionAnchor anchor);
     /** Persist a single exact HEAD result without replacing an earlier checkpoint. */
@@ -136,7 +137,8 @@ public interface StageImportJobStore {
     /** Persist only current immutable scope, never credentials, bearer tokens or login claims. */
     record Submission(UUID importId, String tenantId, String principal, UUID stageId, Instant stageRevision,
                       String profileName, UUID profileIncarnation, long profileRevision,
-                      Destination destination, String backendSha256, StageSourceSelection selection) {
+                      Destination destination, String backendSha256, StagePublicationMode publicationMode,
+                      StageSourceSelection selection) {
         public Submission {
             Objects.requireNonNull(importId);
             Objects.requireNonNull(stageId);
@@ -148,6 +150,7 @@ public interface StageImportJobStore {
                 throw new IllegalArgumentException("Invalid Stage storage scope");
             }
             Objects.requireNonNull(selection, "Stage source selection");
+            Objects.requireNonNull(publicationMode, "Stage destination publication mode");
         }
 
         /** Derived execution view; the durable selection is the sole source of request identity. */
@@ -179,7 +182,7 @@ public interface StageImportJobStore {
             }
             return new StageImportManifest(importId, tenantId, principal, executionId(), stageId, stageRevision,
                     profileName, profileIncarnation, profileRevision, destination.tableId(), backendSha256,
-                    discoveredAt, sources);
+                    publicationMode, discoveredAt, sources);
         }
     }
 

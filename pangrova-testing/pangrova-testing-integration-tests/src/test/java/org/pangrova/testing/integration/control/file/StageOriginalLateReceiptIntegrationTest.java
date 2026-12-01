@@ -514,17 +514,34 @@ class StageOriginalLateReceiptIntegrationTest {
     private static IssuedAttempt openIssuedSources(DataSource db, ObjectLocation destination, String sourceProfile,
             List<StageImportManifest.Source> originals, StageImportManifest.Source selected,
             BlobObjectId content, long deadlineWindow, boolean redeem, WorkerExecutionIdentity actualWorker) {
+        var opened = openManifest(db, destination, sourceProfile, originals);
+        return issueExistingSource(db, opened.store(), opened.jobs(), opened.manifest(), opened.owner(),
+                selected, content, deadlineWindow, redeem, actualWorker);
+    }
+
+    record OpenedManifest(JdbcStageImportJobStore jobs, JdbcStageImportStore store,
+                          StageImportManifest manifest, ExecutionAnchor owner) {}
+
+    /** Actual immutable discovery/ownership with no issued Worker or nonce yet. */
+    static OpenedManifest openManifest(DataSource db, ObjectLocation destination, String sourceProfile,
+            List<StageImportManifest.Source> originals) {
+        return openManifestAtBase(db, destination, sourceProfile, originals, 0);
+    }
+
+    /** Local format oracle supplies the actual selected base; no Pangrova catalog acceptance is simulated. */
+    static OpenedManifest openManifestAtBase(DataSource db, ObjectLocation destination, String sourceProfile,
+            List<StageImportManifest.Source> originals, long selectedFormatBase) {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         // Actual production issuance check; the unrelated subject/catalog fixture is never exercised.
         var real = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                null, null, null, null, null, null, null), db, unusedCatalogs(), destination.revisionScopeSha256());
+                null, null, null, null, null, null, null), db, unusedCatalogs(), destination.revisionScopeSha256(), StagePublicationMode.EXACT_VERSIONED);
         var store = new JdbcStageImportStore(db, fence, new FixtureAuthority(real), destination);
         var target = new StageImportJobStore.Destination("table-uuid",
                 new StageImportRows.Target("catalog", "schema", "table", "file"),
-                "physical", "catalog-incarnation", 1, 0);
+                "physical", "catalog-incarnation", 1, selectedFormatBase);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", STAGE,
-                Instant.EPOCH, sourceProfile, PROFILE, 1, target, destination.revisionScopeSha256(),
+                Instant.EPOCH, sourceProfile, PROFILE, 1, target, destination.revisionScopeSha256(), StagePublicationMode.EXACT_VERSIONED,
                 StageSourceSelection.discoverCurrent(originals.stream().map(StageImportManifest.Source::relativePath).toList()));
         jobs.submit(submission, USER);
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(submission.executionId(), "owner", "incarnation",
@@ -532,8 +549,7 @@ class StageOriginalLateReceiptIntegrationTest {
         originals.forEach(source -> jobs.discover(submission.importId(), source, owner));
         var manifest = jobs.sealDiscovery(submission.importId(), owner).manifest().orElseThrow();
         store.seal(manifest, USER, owner);
-        return issueExistingSource(db, store, jobs, manifest, owner, selected, content, deadlineWindow, redeem,
-                actualWorker);
+        return new OpenedManifest(jobs, store, manifest, owner);
     }
 
     private static IssuedAttempt issueExisting(DataSource db, JdbcStageImportStore store,
@@ -653,7 +669,7 @@ class StageOriginalLateReceiptIntegrationTest {
                 new StageImportRows.Target("catalog", "schema", "table", "file"),
                 "physical", "catalog-incarnation", 1, 0);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", STAGE,
-                Instant.EPOCH, "profile", PROFILE, 1, target, destination.revisionScopeSha256(),
+                Instant.EPOCH, "profile", PROFILE, 1, target, destination.revisionScopeSha256(), StagePublicationMode.EXACT_VERSIONED,
                 StageSourceSelection.discoverCurrent(List.of(draft.source().relativePath())));
         jobs.submit(submission, USER);
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(submission.executionId(), "owner", "incarnation",
@@ -722,6 +738,15 @@ class StageOriginalLateReceiptIntegrationTest {
             if (stopReadback) throw new IllegalStateException("fixture readback stopped");
             read += bytes;
         }
+    }
+
+    static JdbcStageImportStore exactOrchestrationStore(DataSource db, ObjectLocation destination,
+            ManagedFileCapabilityKeyring keys) {
+        var real = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
+                null, null, null, null, null, null, null), db, unusedCatalogs(), destination.revisionScopeSha256(),
+                StagePublicationMode.EXACT_VERSIONED);
+        return new JdbcStageImportStore(db, new JdbcExecutionTransactionFence(), new FixtureAuthority(real, keys),
+                destination);
     }
 
     static JdbcStageImportStore exactIntentStore(DataSource db, ObjectLocation destination,

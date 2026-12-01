@@ -15,7 +15,7 @@ import javax.sql.DataSource;
  * Base for the security/governance policy stores persisted on the shared SQL state (SI-4).
  *
  * <p>Uses the supplied data source and owns only transactions it opens itself.
- * The canonical Schema Migrations bundle must initialize the datasource before construction.
+ * The canonical Schema Migrations bundle must initialize the datasource before construction.</p>
  */
 public abstract class JdbcPolicyStoreBase {
 

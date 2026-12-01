@@ -1,8 +1,20 @@
 package org.pangrova.testing.integration.catalog;
 
 import com.aliyun.sdk.service.oss2.hash.CRC64;
-import org.apache.paimon.catalog.FileSystemCatalog;
-import org.apache.paimon.fs.local.LocalFileIO;
+import org.eclipse.jetty.server.Server;
+import org.eclipse.jetty.servlet.ServletContextHandler;
+import org.eclipse.jetty.servlet.ServletHolder;
+import org.glassfish.jersey.jackson.JacksonFeature;
+import org.glassfish.jersey.server.ResourceConfig;
+import org.glassfish.jersey.servlet.ServletContainer;
+import org.pangrova.metadata.catalog.CatalogMetadata;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.security.authentication.AuthenticationManager;
+import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
+import org.pangrova.server.coordinator.http.endpoint.CoordinatorExceptionMapper;
+import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogDeploymentResource;
+import org.pangrova.transport.http.EmbeddedHttpServerFactory;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,8 +29,6 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.paimon.PaimonIssuedPageSink;
-import org.pangrova.connector.paimon.PaimonMetadata;
-import org.pangrova.connector.paimon.PaimonSplitRegistry;
 import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
 import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
@@ -49,6 +59,10 @@ import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRole
 import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.worker.task.TaskManager;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
@@ -173,21 +187,24 @@ class PaimonIssuedWorkerIntegrationTest {
         Path drafts = Files.createDirectory(scratch.resolve("drafts"));
         var retained = new JdbcPaimonRetainedPublications(db);
         try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024));
-             var metadataCatalog = new FileSystemCatalog(new LocalFileIO(),
-                     new org.apache.paimon.fs.Path(scratch.resolve("metadata").toString()));
-             var registry = new PaimonSplitRegistry()) {
-            var metadata = new PaimonMetadata(metadataCatalog, "lake", registry);
+             var endpoint = new OriginalCatalogEndpoint(db)) {
             var firstPlan = catalog.planAppend("tenant", table);
             var firstOwner = owner(db);
             var issuer = new Issuer(db, journal, catalog, dispatch);
             var winner = issuer.issue(firstPlan, firstOwner, 0);
             var loser = issuer.issue(firstPlan, firstOwner, 1);
-            byte[] selected = produce(winner, firstPlan, metadata, Optional.empty(), List.of(), location, drafts, 101);
-            byte[] losing = produce(loser, firstPlan, metadata, Optional.empty(), List.of(), location, drafts, 999);
+            try (var ordinary = endpoint.ordinaryRuntime()) {
+                assertThatThrownBy(() -> ordinary.bindTask(winner.allocation().taskId(), winner.request()))
+                        .hasMessageContaining("not qualified");
+            }
+            byte[] selected = produceRuntime(winner, endpoint, retained, drafts, 101, true);
+            byte[] losing = produceRuntime(loser, endpoint, retained, drafts, 999, false);
             assertThat(PaimonWorkerWriteReceipt.decode(losing).object().uri()).isEqualTo(loser.allocation().uri());
             finish(journal, firstOwner, winner, "FINISHED");
             finish(journal, firstOwner, loser, "FINISHED");
-            var ignored = verifyNoReceiptAttempts(db, journal, issuer, firstPlan, firstOwner, metadata,
+            assertThatThrownBy(() -> retained.requireOriginal(winner.admission()))
+                    .hasMessageContaining("active original task issuance");
+            var ignored = verifyNoReceiptAttempts(db, journal, issuer, firstPlan, firstOwner, endpoint,
                     location, drafts, wire);
             int before = wire.requests().size();
             // A distinct legitimate pending owner cannot adopt the original receipt of another task execution.
@@ -197,6 +214,9 @@ class PaimonIssuedWorkerIntegrationTest {
                     .hasStackTraceContaining("original Worker winners differ");
             assertThat(wire.requests()).hasSize(before);
             assertNotAdopted(db, winner);
+            // Bootstrap has no retained parent, so terminal original V156 receipts can archive normally.
+            journal.purgeQuery(firstOwner.executionId());
+            assertArchived(db, winner);
             record(db, firstPlan, firstOwner, List.of(selected));
             assertThatThrownBy(() -> catalog.append(firstOwner, table,
                     List.of(TypedRow.builder().putRaw("id", 777L).build()).iterator(), drafts))
@@ -213,7 +233,7 @@ class PaimonIssuedWorkerIntegrationTest {
             var firstMembers = retained.members(first, pin, 0, 256);
             assertThat(firstMembers).hasSize((int) first.memberCount());
 
-            verifySecondGeneration(db, declaration, location, drafts, journal, metadata,
+            verifySecondGeneration(db, declaration, location, drafts, journal, endpoint,
                     new SelectedFirst(first, pin, firstRequest, firstMembers,
                             PaimonWorkerWriteReceipt.decode(selected).object()), wire, dispatch);
             assertThat(wire.requests()).noneMatch(req -> "DELETE".equals(req.method()));
@@ -224,7 +244,7 @@ class PaimonIssuedWorkerIntegrationTest {
     }
 
     private static List<Issued> verifyNoReceiptAttempts(DataSource db, JdbcQueryStateJournal journal,
-            Issuer issuer, Planned plan, ExecutionAnchor owner, PaimonMetadata metadata,
+            Issuer issuer, Planned plan, ExecutionAnchor owner, OriginalCatalogEndpoint endpoint,
             ObjectLocation location, Path drafts, OssVersionedObjectFixture wire) throws Exception {
         var cancelled = issuer.issue(plan, owner, 2);
         var empty = issuer.issue(plan, owner, 3);
@@ -246,6 +266,13 @@ class PaimonIssuedWorkerIntegrationTest {
             }
         }).hasStackTraceContaining("byte budget");
         finish(journal, owner, bounded, "FAILED");
+        var stopped = issuer.issue(plan, owner, 6);
+        try (var runtime = endpoint.runtime(new JdbcPaimonRetainedPublications(db), drafts)) {
+            // Binding is not permission to open a new sink after ordinary cancellation becomes durable.
+            assertThatThrownBy(() -> IssuedSdkWorkerTestDriver.produce(stopped.request(), stopped.handle(),
+                    runtime, 8L, () -> finish(journal, owner, stopped, "CANCELLED")))
+                    .hasStackTraceContaining("active original task issuance");
+        }
         assertThat(wire.requests()).hasSize(before);
 
         // The actual versioned SDK received a successful physical write but omitted its original version
@@ -253,7 +280,7 @@ class PaimonIssuedWorkerIntegrationTest {
         var uncertain = issuer.issue(plan, owner, 5);
         wire.omitPutVersion(true);
         try {
-            assertThatThrownBy(() -> produce(uncertain, plan, metadata, Optional.empty(), List.of(), location,
+            assertThatThrownBy(() -> produce(uncertain, plan, Optional.empty(), List.of(), location,
                     drafts, 888L)).isInstanceOf(RuntimeException.class);
         } finally {
             wire.omitPutVersion(false);
@@ -262,8 +289,8 @@ class PaimonIssuedWorkerIntegrationTest {
         var requests = wire.requests().subList(before, wire.requests().size());
         assertThat(requests.stream().filter(r -> "PUT".equals(r.method())).toList()).hasSize(1);
         assertThat(requests).noneMatch(r -> "DELETE".equals(r.method()));
-        assertNotAdopted(db, cancelled, empty, bounded, uncertain);
-        return List.of(cancelled, empty, bounded, uncertain);
+        assertNotAdopted(db, cancelled, empty, bounded, stopped, uncertain);
+        return List.of(cancelled, empty, bounded, stopped, uncertain);
     }
 
     private record SelectedFirst(PaimonRetainedPublication publication, SnapshotPinOwner owner,
@@ -275,7 +302,7 @@ class PaimonIssuedWorkerIntegrationTest {
     }
 
     private static void verifySecondGeneration(DataSource db, SourceCatalogDeclaration declaration,
-            ObjectLocation location, Path drafts, JdbcQueryStateJournal journal, PaimonMetadata metadata,
+            ObjectLocation location, Path drafts, JdbcQueryStateJournal journal, OriginalCatalogEndpoint endpoint,
             SelectedFirst selected, OssVersionedObjectFixture wire, boolean dispatch) throws Exception {
         var first = selected.publication();
         var pin = selected.owner();
@@ -299,14 +326,23 @@ class PaimonIssuedWorkerIntegrationTest {
         assertThat(secondPlan.snapshot()).isEqualTo(1);
         assertThat(secondPlan.revision()).isEqualTo(first.revision());
         var secondOwner = owner(db);
-        var second = new Issuer(db, journal, restarted, dispatch).issue(secondPlan, secondOwner, 0);
-        byte[] next = produce(second, secondPlan, metadata, Optional.of(firstRequest),
-                firstMembers, location, drafts, 202);
+        var issuer = new Issuer(db, journal, restarted, dispatch);
+        verifyNeverEnteredRoot(db, journal, issuer, secondPlan, first);
+        verifyMissingTaskRoot(db, journal, issuer, secondPlan, selected, location, drafts, wire, endpoint);
+        var second = issuer.issue(secondPlan, secondOwner, 0);
+        var retained = new JdbcPaimonRetainedPublications(db);
+        var taskParent = retained.taskParent(second.admission());
+        var taskMembers = retained.taskMembers(second.admission(), 0, 256);
+        assertThat(taskParent).isEqualTo(firstRequest);
+        assertThat(taskParent.hashCode()).isEqualTo(firstRequest.hashCode());
+        assertThat(taskParent.original().requestWire()).containsExactly(firstRequest.original().requestWire());
+        assertThat(taskMembers).containsExactlyElementsOf(firstMembers);
+        byte[] next = produceRuntime(second, endpoint, retained, drafts, 202, false);
         finish(journal, secondOwner, second, "FINISHED");
-        // After all issued participants are terminal, the actual journal local-facts retirement archives
-        // their immutable statements. Original ACK adoption must still resolve this exact V156 event.
-        journal.purgeQuery(secondOwner.executionId());
-        assertArchived(db, second);
+        // Logical finish and even a genuine JVM writer exit are not a full Native task-drain receipt.
+        assertHeld(db, second, false);
+        assertThatThrownBy(() -> retained.taskParent(second.admission())).hasMessageContaining("active original task");
+        assertUndrainedCannotArchive(db, second);
         record(db, secondPlan, secondOwner, List.of(next));
         var published = restarted.appendIssued(secondOwner, table, drafts);
         assertThat(published.snapshot()).isEqualTo(2);
@@ -333,8 +369,103 @@ class PaimonIssuedWorkerIntegrationTest {
                 PaimonIssuedWorkerIntegrationTest.class.getClassLoader()).orElseThrow();
     }
 
-    private record Issued(UUID event, TaskRequest request, PaimonIssuedWrite allocation,
-            PaimonOutputTableHandle handle, PaimonIssuedPageSink.Permit permit) {}
+    private record Issued(UUID event, TaskRequest request, OriginalSdkWriteAdmission.Paimon admission,
+            PaimonOutputTableHandle handle, PaimonIssuedPageSink.Permit permit) {
+        PaimonIssuedWrite allocation() { return admission.allocation(); }
+    }
+
+    /** An older private producer's independent retained pin cannot replace the original task's durable root. */
+    private static void verifyMissingTaskRoot(DataSource db, JdbcQueryStateJournal journal, Issuer issuer,
+            Planned plan, SelectedFirst retained, ObjectLocation location, Path drafts,
+            OssVersionedObjectFixture wire, OriginalCatalogEndpoint endpoint) throws Exception {
+        var owner = owner(db);
+        var missing = issuer.issueWithoutTaskRoot(plan, owner);
+        assertThatThrownBy(() -> new JdbcPaimonRetainedPublications(db).taskParent(missing.admission()))
+                .hasMessageContaining("active original task");
+        int beforeRuntime = wire.requests().size();
+        try (var runtime = endpoint.runtime(new JdbcPaimonRetainedPublications(db), drafts)) {
+            assertThatThrownBy(() -> runtime.bindTask(missing.allocation().taskId(), missing.request()))
+                    .hasMessageContaining("active original task root");
+            assertThatThrownBy(() -> runtime.resolve(missing.allocation().taskId()))
+                    .hasMessageContaining("not found");
+        }
+        assertThat(wire.requests()).hasSize(beforeRuntime);
+        // The actual parent remains protected by the existing independent V180 test pin. The legacy
+        // private fixture produces genuine SDK bytes, but may not claim that another owner's pin was its task root.
+        byte[] receipt = produce(missing, plan, Optional.of(retained.request()),
+                retained.members(), location, drafts, 303);
+        finish(journal, owner, missing, "FINISHED");
+        record(db, plan, owner, List.of(receipt));
+        int before = wire.requests().size();
+        assertThatThrownBy(() -> issuer.catalog().appendIssued(owner, plan.root().tableUuid(), drafts))
+                .hasMessageContaining("no exact retained parent root");
+        assertThat(wire.requests()).hasSize(before);
+        assertNotAdopted(db, missing);
+    }
+
+    /** The actual Worker admission registry proves a never-entered owner exited; no Native receipt is fabricated. */
+    private static void verifyNeverEnteredRoot(DataSource db, JdbcQueryStateJournal journal, Issuer issuer,
+            Planned plan, PaimonRetainedPublication parent) throws Exception {
+        var owner = owner(db);
+        try (var manager = TaskManager.forHttpWiringOnly()) {
+            var issued = issuer.issueNeverEntered(plan, owner, manager.workerExecutionIdentity());
+            var retained = new JdbcPaimonRetainedPublications(db);
+            assertThat(retained.taskParent(issued.admission()).accepted()).isEqualTo(parent);
+            assertHeld(db, issued, false);
+            assertUndrainedCannotArchive(db, issued);
+            var report = manager.sealAdmission(issued.allocation().seal()).orElseThrow();
+            var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report);
+            assertThat(compact.getExecutionDrainState()).isEqualTo(
+                    org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER);
+            String attempt = Sha256Digests.sha256Hex(issued.request().getAttempt().toByteArray());
+            journal.retainJoinedTaskDrain(owner.executionId(), issued.allocation().taskId(), owner.ownerIncarnation(),
+                    owner.fencingToken(), attempt, compact.toByteArray());
+            assertHeld(db, issued, true);
+            assertThatThrownBy(() -> retained.taskMembers(issued.admission(), 0, 256))
+                    .hasMessageContaining("active original task");
+            assertThat(new JdbcExecutionAnchorStore(db).releaseLocallyDrainedQuery(owner)).isTrue();
+            try (var c = db.getConnection(); var query = c.prepareStatement(
+                    "SELECT execution_drained_at IS NOT NULL FROM managed_source_task_read_roots WHERE issuance_event_id=?")) {
+                query.setObject(1, issued.event());
+                try (var rows = query.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getBoolean(1)).isTrue();
+                    assertThat(rows.next()).isFalse();
+                }
+            }
+            journal.purgeQuery(owner.executionId());
+            assertArchived(db, issued);
+        }
+    }
+
+    private static void assertHeld(DataSource db, Issued issued, boolean drained) throws Exception {
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT source_format, paimon_fingerprint, drained_at IS NOT NULL, execution_drained_at IS NULL,
+                       lance_fingerprint IS NULL
+                FROM managed_source_task_read_roots WHERE issuance_event_id=?
+                """)) {
+            query.setObject(1, issued.event());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("PAIMON");
+                assertThat(rows.getString(2)).isEqualTo(issued.admission().selection().parent().orElseThrow().fingerprint());
+                assertThat(rows.getBoolean(3)).isEqualTo(drained);
+                assertThat(rows.getBoolean(4)).isTrue();
+                assertThat(rows.getBoolean(5)).isTrue();
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static void assertUndrainedCannotArchive(DataSource db, Issued issued) {
+        assertThatThrownBy(() -> {
+            try (var c = db.getConnection(); var remove = c.prepareStatement(
+                    "DELETE FROM task_state_journal WHERE event_id=?")) {
+                remove.setObject(1, issued.event());
+                remove.executeUpdate();
+            }
+        }).hasMessageContaining("physical drain");
+    }
 
     private record Issuer(DataSource db, JdbcQueryStateJournal journal, Catalog catalog, boolean dispatch) {
         private static final org.pangrova.protocol.execution.identity.WorkerExecutionIdentity IDENTITY =
@@ -342,6 +473,21 @@ class PaimonIssuedWorkerIntegrationTest {
                         "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
 
         Issued issue(Planned plan, ExecutionAnchor owner, int part) throws Exception {
+            return issue(plan, owner, part, dispatch, IDENTITY, true);
+        }
+
+        Issued issueNeverEntered(Planned plan, ExecutionAnchor owner,
+                org.pangrova.protocol.execution.identity.WorkerExecutionIdentity identity) throws Exception {
+            return issue(plan, owner, 0, false, identity, true);
+        }
+
+        Issued issueWithoutTaskRoot(Planned plan, ExecutionAnchor owner) throws Exception {
+            return issue(plan, owner, 0, false, IDENTITY, false);
+        }
+
+        private Issued issue(Planned plan, ExecutionAnchor owner, int part, boolean useDispatch,
+                org.pangrova.protocol.execution.identity.WorkerExecutionIdentity identity, boolean retainRoot)
+                throws Exception {
             var binding = WriteOutputBinding.parseFrom(plan.outputWire());
             var output = binding.getConnector().getOutputHandle();
             var handle = (PaimonOutputTableHandle) new PaimonOutputHandleCodec().deserialize(output.getCodecVersion(),
@@ -356,22 +502,33 @@ class PaimonIssuedWorkerIntegrationTest {
             builder.setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
                     .setTargetTable("lake.db.docs").setWriteMode("INSERT").setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                     .setOutputBinding(binding)));
-            if (dispatch) return throughDispatcher(builder.build(), plan, handle);
+            if (useDispatch) return throughDispatcher(builder.build(), plan, handle);
             var request = builder.setAttempt(builder.getAttempt().toBuilder()
-                    .setWorkerExecutionIdentity(IDENTITY.toProto())).build();
+                    .setWorkerExecutionIdentity(identity.toProto())).build();
             // Independent projection/SDK regression, with no invented capability inventory.
-            var allocation = catalog.allocateWorker(plan, request);
+            var admission = catalog.allocateWorker(plan, request);
+            var allocation = admission.allocation();
+            assertThat(handle.authoritativeAppend()).contains(admission.selection());
+            var codec = new PaimonOutputHandleCodec();
+            assertThat(output.getCodecVersion()).isEqualTo(6);
+            assertThat(codec.serialize(handle)).containsExactly(output.getPayload().toByteArray());
+            assertThatThrownBy(() -> codec.deserialize(5, output.getPayload().toByteArray()))
+                    .hasMessageContaining("Unsupported Paimon output handle version");
+            assertThatThrownBy(() -> handle.withBaseSnapshotId(handle.baseSnapshotId() + 1))
+                    .hasMessageContaining("cannot change its exact parent");
             // A distinct, earlier/later normal dispatch deadline changes its original NETWORK seal.
             var otherRequest = request.toBuilder().setDeadlineEpochMs(request.getDeadlineEpochMs() - 1).build();
             assertThatThrownBy(() -> TaskPhysicalWriteInventory.projectSdk(otherRequest, allocation))
                     .hasMessageContaining("exact issued task");
             var physical = TaskPhysicalWriteInventory.projectSdk(request, allocation);
             var context = TaskJournalEventContext.create(request.getAttempt(), 0, System.currentTimeMillis());
+            var reads = retainRoot ? TaskPhysicalWriteInventory.projectSdkReadRoots(request, admission, null) : null;
+            var drain = new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(request.getAttempt().toByteArray()), false);
             var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
-                    allocation.seal().toByteArray(), physical);
+                    allocation.seal().toByteArray(), physical, reads, drain);
             journal.appendTaskIssuancesSync(List.of(new TaskStateEvent(context, owner.executionId(), task, WORKER,
                     "SCHEDULED", 1, 0, issuance)));
-            return new Issued(context.eventId(), request, allocation, handle, new PaimonIssuedPageSink.Permit(allocation));
+            return new Issued(context.eventId(), request, admission, handle, new PaimonIssuedPageSink.Permit(allocation));
         }
 
         private Issued throughDispatcher(TaskRequest request, Planned plan, PaimonOutputTableHandle handle)
@@ -381,7 +538,7 @@ class PaimonIssuedWorkerIntegrationTest {
                     org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
                     0, 0, 1024L * 1024 * 1024, Instant.now(), 1, null, 2, null, List.of(), null,
                     CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes()), IDENTITY);
-            var original = new AtomicReference<PaimonIssuedWrite>();
+            var original = new AtomicReference<OriginalSdkWriteAdmission.Paimon>();
             var persisted = new AtomicReference<TaskStateEvent>();
             var tracker = new CoordinatorTaskTracker();
             TaskDispatcher transport = new TaskDispatcher() {
@@ -393,10 +550,14 @@ class PaimonIssuedWorkerIntegrationTest {
                         SubmitTaskRequest bound, WorkerInfo target) {
                     var fact = persisted.get();
                     assertThat(fact).isNotNull();
-                    assertThat(original.get().matchesCanonicalSeal(fact.issuance().admissionSeal())).isTrue();
+                    assertThat(original.get().allocation().matchesCanonicalSeal(fact.issuance().admissionSeal())).isTrue();
                     assertThat(bound.taskRequest().getAttempt().getWorkerExecutionIdentity())
                             .isEqualTo(target.workerExecutionIdentity().toProto());
-                    assertBeforeTransport(db, fact, original.get());
+                    assertBeforeTransport(db, fact, original.get().allocation());
+                    if (original.get().selection().parent().isPresent()) {
+                        assertThat(new JdbcPaimonRetainedPublications(db).taskParent(original.get()).accepted())
+                                .isEqualTo(original.get().selection().parent().orElseThrow());
+                    }
                     return CompletableFuture.completedFuture(new DispatchResult(target.host(),
                             bound.taskRequest().getAttempt().getTaskId(), null));
                 }
@@ -408,13 +569,13 @@ class PaimonIssuedWorkerIntegrationTest {
                         persisted.set(facts.get(0));
                     });
             var dispatched = dispatcher.dispatchSdkWrite(SubmitTaskRequest.from(request), worker, bound -> {
-                var allocation = catalog.allocateWorker(plan, bound.taskRequest());
-                assertThat(original.compareAndSet(null, allocation)).isTrue();
-                return allocation;
+                var admission = catalog.allocateWorker(plan, bound.taskRequest());
+                assertThat(original.compareAndSet(null, admission)).isTrue();
+                return admission;
             });
-            assertThat(dispatched.acknowledgement().join().taskId()).isEqualTo(original.get().taskId());
+            assertThat(dispatched.acknowledgement().join().taskId()).isEqualTo(original.get().allocation().taskId());
             return new Issued(persisted.get().context().eventId(), dispatched.request().taskRequest(),
-                    original.get(), handle, new PaimonIssuedPageSink.Permit(original.get()));
+                    original.get(), handle, new PaimonIssuedPageSink.Permit(original.get().allocation()));
         }
     }
 
@@ -459,14 +620,86 @@ class PaimonIssuedWorkerIntegrationTest {
         }
     }
 
-    private static byte[] produce(Issued issued, Planned plan, PaimonMetadata metadata,
+    private static byte[] produce(Issued issued, Planned plan,
             Optional<PaimonAcceptedRequest> parent, List<CatalogObjectMembership.Receipt> members,
             ObjectLocation location, Path drafts, long value) throws Exception {
-        byte[] receipt = IssuedSdkWorkerTestDriver.produce(issued.request(), issued.handle(), metadata,
+        byte[] receipt = IssuedSdkWorkerTestDriver.produce(issued.request(), issued.handle(),
                 () -> open(issued, plan, parent, members, location, drafts), value);
         assertThatThrownBy(() -> open(issued, plan, parent, members, location, drafts))
                 .hasStackTraceContaining("already opened");
         return receipt;
+    }
+
+    private static byte[] produceRuntime(Issued issued, OriginalCatalogEndpoint endpoint,
+            JdbcPaimonRetainedPublications retained, Path drafts, long value, boolean checkDrain) throws Exception {
+        try (var runtime = endpoint.runtime(retained, drafts)) {
+            return IssuedSdkWorkerTestDriver.produce(issued.request(), issued.handle(), runtime, value, () -> {
+                var task = issued.allocation().taskId();
+                assertThat(runtime.resolve(task).outputHandle()).isEqualTo(issued.handle());
+                assertThat(runtime.cachedCatalogRevisionCount()).isZero();
+                if (checkDrain) {
+                    assertThatThrownBy(runtime::close).hasMessageContaining("active private declaration leases");
+                    assertThatThrownBy(() -> runtime.bindTask(task, issued.request())).hasMessageContaining("closed");
+                    assertThat(runtime.resolve(task).outputHandle()).isEqualTo(issued.handle());
+                }
+            });
+        }
+    }
+
+    /** Existing authenticated deployment endpoint over the real repository; not a new task transport. */
+    private static final class OriginalCatalogEndpoint implements AutoCloseable {
+        private static final String INTERNAL_AUTH = "paimon-original-catalog-fixture";
+        private final CatalogRegistry catalogs;
+        private final AuthenticationManager authentication;
+        private final Server server;
+
+        OriginalCatalogEndpoint(DataSource db) throws Exception {
+            catalogs = new CatalogRegistry(org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores(),
+                    new PostgresCatalogDeploymentRepository(db));
+            authentication = new AuthenticationManager(List.of());
+            var config = new ResourceConfig();
+            config.register(new AuthenticationFilter(authentication, INTERNAL_AUTH));
+            config.register(new CatalogDeploymentResource(new CatalogMetadata(catalogs, null, null, null)));
+            config.register(CoordinatorExceptionMapper.class);
+            config.register(JacksonFeature.class);
+            var handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
+            handler.setContextPath("/");
+            handler.addServlet(new ServletHolder(new ServletContainer(config)), "/*");
+            server = EmbeddedHttpServerFactory.create(new java.net.InetSocketAddress("127.0.0.1", 0), handler, 16);
+            try {
+                server.start();
+            } catch (Exception | Error failure) {
+                try {
+                    close();
+                } catch (Exception cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
+        }
+
+        WorkerCatalogRuntime ordinaryRuntime() {
+            return WorkerCatalogRuntime.discover("http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server),
+                    INTERNAL_AUTH, getClass().getClassLoader());
+        }
+
+        WorkerCatalogRuntime runtime(JdbcPaimonRetainedPublications retained, Path drafts) {
+            return WorkerCatalogRuntime.discoverIssuedPaimon(
+                    "http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server), INTERNAL_AUTH,
+                    getClass().getClassLoader(), retained, drafts, 16L * 1024 * 1024);
+        }
+
+        @Override public void close() throws Exception {
+            try {
+                server.stop();
+            } finally {
+                try {
+                    authentication.close();
+                } finally {
+                    catalogs.shutdown();
+                }
+            }
+        }
     }
 
     private static ExecutionAnchor owner(DataSource db) {

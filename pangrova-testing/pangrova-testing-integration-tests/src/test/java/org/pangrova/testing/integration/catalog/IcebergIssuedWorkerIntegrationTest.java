@@ -418,7 +418,6 @@ public class IcebergIssuedWorkerIntegrationTest {
             IcebergOutputTableHandle handle, Issued issued, Supplier<ObjectStoreAccessorProvider> stores, Path spool,
             long value) throws IOException {
         byte[] receipt = IssuedSdkWorkerTestDriver.produce(issued.request(), handle,
-                new org.pangrova.connector.iceberg.IcebergMetadata(new org.apache.iceberg.jdbc.JdbcCatalog(), "lake"),
                 () -> sink(p, handle, issued, stores, spool), value);
         assertThatThrownBy(() -> sink(p, handle, issued, stores, spool))
                 .hasMessageContaining("already opened");

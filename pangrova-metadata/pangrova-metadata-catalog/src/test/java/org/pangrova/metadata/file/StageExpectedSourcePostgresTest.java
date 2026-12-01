@@ -1,5 +1,7 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -75,7 +77,7 @@ class StageExpectedSourcePostgresTest {
             assertThat(rejected.manifest()).isEmpty();
             assertThat(rejected.childSubmissionStarted()).isFalse();
             assertThat(store.rejectDiscovery(id, observed(changed), owner)).isEqualTo(rejected);
-            assertThat(store.runnable(10)).doesNotContain(id);
+            assertThat(store.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).doesNotContain(id);
             assertThat(anchors.yield(owner)).isTrue();
             var recovered = new JdbcStageImportJobStore(db, fence);
             assertThat(recovered.submit(submission, USER)).isEqualTo(rejected);
@@ -121,7 +123,7 @@ class StageExpectedSourcePostgresTest {
             assertThat(store.sealDiscovery(id, owner)).isEqualTo(sealed);
             assertThatThrownBy(() -> store.submit(new StageImportJobStore.Submission(good.importId(),
                     good.tenantId(), good.principal(), good.stageId(), good.stageRevision(), good.profileName(),
-                    good.profileIncarnation(), good.profileRevision(), good.destination(), good.backendSha256(),
+                    good.profileIncarnation(), good.profileRevision(), good.destination(), good.backendSha256(), good.publicationMode(),
                     StageSourceSelection.discoverCurrent(List.of(head.path()))), USER))
                     .isInstanceOf(AccessDeniedException.class);
             var wrongSize = submission(StageSourceSelection.expectedExact(List.of(
@@ -231,7 +233,7 @@ class StageExpectedSourcePostgresTest {
                 new StageImportRows.Target("lake", "data", "events", "file"), "physical",
                 "catalog-incarnation", 1, 0);
         return new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", UUID.randomUUID(),
-                Instant.EPOCH, "profile", UUID.randomUUID(), 1, destination, "b".repeat(64), selection);
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, destination, "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT, selection);
     }
 
     private static long count(DataSource db, String table) throws Exception {

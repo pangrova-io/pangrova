@@ -42,10 +42,10 @@ import java.util.Set;
  * {@link TableScan} encountered, computes the set of column names of the underlying
  * table that are actually referenced by the surrounding plan — taking projection,
  * filter conditions, join conditions, group keys and aggregate arguments,
- * sort keys, and DML write expressions into account.
+ * sort keys, and DML write expressions into account.</p>
  *
  * <p>Thread-safe: stateless beyond stack/local maps; instances may be reused
- * across queries without synchronization.
+ * across queries without synchronization.</p>
  */
 public final class TableScanColumnUsage {
 

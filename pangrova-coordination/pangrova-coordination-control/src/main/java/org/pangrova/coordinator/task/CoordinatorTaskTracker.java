@@ -17,7 +17,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
@@ -495,28 +495,32 @@ public class CoordinatorTaskTracker {
     /** Encodes the exact frozen attempt and Worker endpoint without any discovery or journal read. */
     public TaskStateEvent issuanceFact(SubmitTaskRequest request, WorkerInfo worker) {
         var seal = CanonicalTaskAdmissionSeals.create(request.taskRequest());
-        return issuanceFact(request, worker, seal, TaskPhysicalWriteInventory.projectNative(request.taskRequest()));
+        return issuanceFact(request, worker, seal, TaskPhysicalWriteInventory.projectNative(request.taskRequest()),
+                managedSourceReads(request.taskRequest()));
     }
 
     /** The trusted format's original SDK allocation is recorded under the same durable task authority. */
     public TaskStateEvent issuanceFact(SubmitTaskRequest request, WorkerInfo worker,
-            OriginalSdkWriteIssuance original) {
+            OriginalSdkWriteAdmission original) {
         var seal = CanonicalTaskAdmissionSeals.create(request.taskRequest());
         if (!request.equals(getTaskRequest(seal.getAttempt().getTaskId()))
                 || !seal.getAttempt().getWorkerExecutionIdentity().equals(worker.workerExecutionIdentity().toProto())) {
             throw new IllegalStateException("SDK allocation requires the actual prepared Worker request");
         }
         return issuanceFact(request, worker, seal,
-                TaskPhysicalWriteInventory.projectSdk(request.taskRequest(), seal, original));
+                TaskPhysicalWriteInventory.projectSdk(request.taskRequest(), seal, original.allocation()),
+                TaskPhysicalWriteInventory.projectSdkReadRoots(request.taskRequest(), original,
+                        managedSourceReads(request.taskRequest())));
     }
 
     private TaskStateEvent issuanceFact(SubmitTaskRequest request, WorkerInfo worker,
-            TaskAdmissionSealRequest seal, PhysicalWriteIssuance physical) {
+            TaskAdmissionSealRequest seal, PhysicalWriteIssuance physical,
+            org.pangrova.query.api.journal.ManagedSourceReadSet reads) {
         var owner = seal.getAttempt().getExecutionOwner();
         var fact = taskIdentityStore.scheduledEvent(seal.getAttempt().getTaskId());
         var issuance = new TaskIssuance(worker.host(), worker.httpPort(), owner.getOwnerIncarnation(),
                 owner.getFencingToken(), seal.toByteArray(), physical,
-                managedSourceReads(request.taskRequest()), canonicalDrainIdentity(request.taskRequest(), seal));
+                reads, canonicalDrainIdentity(request.taskRequest(), seal));
         return new TaskStateEvent(fact.context(), fact.queryId(), fact.taskId(), fact.workerId(),
                 fact.state(), fact.stageId(), fact.reportSequence(), issuance);
     }

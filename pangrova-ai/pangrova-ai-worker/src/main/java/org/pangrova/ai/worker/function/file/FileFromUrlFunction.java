@@ -29,9 +29,9 @@ import java.util.Objects;
  *
  * <p>Constructs a FILE struct (Claim-Check reference) from a storage URL.
  * The URL must use HTTPS and pass Worker host, DNS, size and MIME policy. Content
- * is imported into the governed store before a FILE reference is returned.
+ * is imported into the governed store before a FILE reference is returned.</p>
  *
- * <p>Example:
+ * <p>Example:</p>
  * <pre>
  *   INSERT INTO docs (id, img)
  *   VALUES (1, FILE_FROM_URL('https://media.example/photo.jpg'))

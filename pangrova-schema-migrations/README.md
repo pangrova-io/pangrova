@@ -286,3 +286,31 @@ write and compact receipt binds its exact policy observation; partition
 progression and global minimum frontier commit with exact offset acknowledgement.
 Unknown, changed, late or incomplete observations block eligibility without
 dropping valid data; existing receipts remain unqualified.
+
+V220 persists one immutable, positively installed Stage preparation mode
+and backend scope per Worker process incarnation. Prior registrations
+without positive evidence remain unqualified.
+
+V221 generalizes the existing task source-retention ledger with explicit
+typed Lance/Paimon roots, exact original issuance and accepted-publication
+ownership. Historical Lance rows are classified only by existing foreign-key
+authority; new writes supply the format explicitly. V185 joined/recovered
+drain remains mandatory before retirement.
+
+V222 requires one explicit immutable publication mode in Stage submission
+and manifest JSON and its canonical digest. It rejects unresolved inconsistent
+or absent pre-mode evidence until ordinary drain, preserves terminal historical
+roots unchanged, and enforces mode consistency for new manifests, task
+admissions and immutable child intents.
+
+V223 freezes the source-selected first position on the original checkpoint
+offset row before planning or declaring idle. Pending and committed exact
+receipts must be reconciled first; existing offsets and original evidence are
+immutable and peer initial observations never overwrite durable progress.
+Historical receipts remain unknown for initial positioning. Qualified enrolled
+watermark origins cannot skip their original zero start.
+
+V224 records the independently validated physical scalar source owner and
+canonical source-authority header SHA-256 in the existing generation manifest.
+It requires both witnesses only for the current v4 semantic scalar writer;
+historical and Native manifests remain unwitnessed rather than being relabeled.

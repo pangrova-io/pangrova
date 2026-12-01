@@ -31,10 +31,10 @@ import com.github.benmanes.caffeine.cache.Caffeine;
  *
  * <p>Thread-safe. Uses a per-file bounds cache to avoid repeated manifest scans.
  * The cache is populated externally via {@link #cacheBounds(String, FileBounds)}
- * during split enumeration when manifest entries are already available.
+ * during split enumeration when manifest entries are already available.</p>
  *
  * <p>The cache is bounded by {@code maximumSize(100_000)} and entries expire after
- * {@code 10 minutes} of no access, preventing unbounded memory growth.
+ * {@code 10 minutes} of no access, preventing unbounded memory growth.</p>
  */
 public final class IcebergNativeIndexEvaluator implements NativeIndexEvaluator {
 
@@ -99,7 +99,7 @@ public final class IcebergNativeIndexEvaluator implements NativeIndexEvaluator {
      * Populates bounds cache from an Iceberg ContentFile's column statistics.
      *
      * <p>Uses the table schema to resolve field types so that ByteBuffer bounds
-     * can be deserialized to typed Comparable values for correct min/max pruning.
+     * can be deserialized to typed Comparable values for correct min/max pruning.</p>
      *
      * @param file      the Iceberg content file with statistics
      * @param fieldIds  mapping from column name to Iceberg field ID
@@ -198,7 +198,7 @@ public final class IcebergNativeIndexEvaluator implements NativeIndexEvaluator {
      * <p>Stores raw ByteBuffer bounds keyed by Iceberg field ID, with a name-to-ID mapping
      * for column name resolution and a field-ID-to-Type mapping for typed deserialization.
      * Bounds are deserialized to typed Comparable values on access using
-     * {@link Conversions#fromByteBuffer(Type, ByteBuffer)}.
+     * {@link Conversions#fromByteBuffer(Type, ByteBuffer)}.</p>
      */
     public static final class FileBounds {
 

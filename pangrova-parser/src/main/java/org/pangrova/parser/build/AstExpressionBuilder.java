@@ -173,16 +173,16 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
      * generates parser calls that let any of {@code value}, {@code low}, or
      * {@code high} greedily consume logical AND chains. SQL semantics require
      * BETWEEN to bind tighter than AND, so {@code x BETWEEN a AND b AND c} must
-     * parse as {@code (x BETWEEN a AND b) AND c}, never {@code x BETWEEN (a AND b) AND c}.
+     * parse as {@code (x BETWEEN a AND b) AND c}, never {@code x BETWEEN (a AND b) AND c}.</p>
      *
-     * <p>Depending on the surrounding tokens, the parser may produce any of:
+     * <p>Depending on the surrounding tokens, the parser may produce any of:</p>
      * <ul>
      *   <li>{@code low} = AndExpression: extract the deepest left chain into outer AND
-     *       (e.g. {@code BETWEEN (a AND b) AND c} -> {@code (BETWEEN value a b) AND c})
+     *       (e.g. {@code BETWEEN (a AND b) AND c} -> {@code (BETWEEN value a b) AND c})</li>
      *   <li>{@code high} = AndExpression: extract the deepest left chain into outer AND
-     *       (e.g. {@code BETWEEN a AND (b AND c) AND d} -> {@code (BETWEEN value a b) AND c AND d})
+     *       (e.g. {@code BETWEEN a AND (b AND c) AND d} -> {@code (BETWEEN value a b) AND c AND d})</li>
      *   <li>{@code value} = AndExpression: extract rightmost as real value and AND the rest
-     *       (e.g. {@code (A AND B) BETWEEN c AND d} -> {@code A AND (B BETWEEN c AND d)})
+     *       (e.g. {@code (A AND B) BETWEEN c AND d} -> {@code A AND (B BETWEEN c AND d)})</li>
      * </ul>
      */
     private static Expression rebalanceBetweenAnd(

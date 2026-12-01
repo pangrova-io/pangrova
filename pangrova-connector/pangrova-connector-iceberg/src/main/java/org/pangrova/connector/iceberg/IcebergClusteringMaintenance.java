@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
@@ -61,6 +62,7 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
         Integer sortId = table.sortOrder().orderId();
         int total = 0;
         int clustered = 0;
+        IcebergManifestCompatibility.requireSelected(table, table.currentSnapshot());
         try (var tasks = table.newScan().planFiles()) {
             for (var task : tasks) {
                 total++;

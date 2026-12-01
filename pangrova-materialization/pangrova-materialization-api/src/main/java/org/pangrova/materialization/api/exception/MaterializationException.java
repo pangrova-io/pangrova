@@ -7,7 +7,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
  * Recoverable domain failure of the materialization kernel.
  *
  * <p>Every factory maps to a stable error code so that SQL clients, the
- * reconciler, and operators can classify failures without parsing messages.
+ * reconciler, and operators can classify failures without parsing messages.</p>
  */
 public class MaterializationException extends DomainException {
 

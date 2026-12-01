@@ -68,9 +68,10 @@ final class DatasetVersionDescriptionFixture {
                     throw new AssertionError("Reference version description must not create or refresh an export");
                 }));
         return new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), store, jobs, access,
-                (sql, actor) -> { throw new AssertionError("Version metadata must not execute source SQL"); },
+                (sql, actor, selected, metadataOnlyDeployments) -> { throw new AssertionError("Version metadata must not execute source SQL"); },
                 new SnapshotGenerationSplitPlanner(catalogs), "file:/unused-export", catalogs,
-                reference -> { throw new AssertionError("Version metadata must not resolve storage credentials"); });
+                reference -> { throw new AssertionError("Version metadata must not resolve storage credentials"); },
+                java.util.Optional.empty());
     }
 
     private static AccessControl access(UserIdentity actor, List<String> checks, String denied) {

@@ -60,15 +60,12 @@ public class IcebergConnectorFactory implements ConnectorFactory {
         FileIO fileIO = null;
         if (IcebergS3Storage.isS3(properties)) {
             var scoped = IcebergS3Storage.create(properties);
-            var jdbc = new JdbcCatalog(ignored -> scoped, null, true);
             try {
-                jdbc.initialize(catalogName, properties);
+                catalog = IcebergJdbcCatalogScope.open(catalogName, properties, hadoopConf, scoped);
             } catch (RuntimeException | Error failure) {
-                ResourceCloser.closeOnFailure(failure, jdbc);
                 ResourceCloser.closeOnFailure(failure, scoped);
                 throw failure;
             }
-            catalog = jdbc;
             fileIO = scoped;
         } else if (CATALOG_TYPE_REST.equals(properties.get("type"))) {
             properties.forEach(hadoopConf::set);
@@ -91,14 +88,16 @@ public class IcebergConnectorFactory implements ConnectorFactory {
             properties.forEach(hadoopConf::set);
             fileIO = new HadoopFileIO(hadoopConf);
             try {
-                catalog = CatalogUtil.buildIcebergCatalog(catalogName, properties, hadoopConf);
+                catalog = "jdbc".equals(properties.get("type"))
+                        ? IcebergJdbcCatalogScope.open(catalogName, properties, hadoopConf, null)
+                        : CatalogUtil.buildIcebergCatalog(catalogName, properties, hadoopConf);
             } catch (RuntimeException | Error failure) {
                 ResourceCloser.closeOnFailure(failure, fileIO);
                 throw failure;
             }
         }
         try {
-            boolean exactTableNameLookup = catalog.getClass() == org.apache.iceberg.jdbc.JdbcCatalog.class
+            boolean exactTableNameLookup = catalog.getClass() == JdbcCatalog.class
                     && properties.getOrDefault("uri", "").startsWith("jdbc:postgresql:");
             return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys, exactTableNameLookup);
         } catch (RuntimeException | Error failure) {

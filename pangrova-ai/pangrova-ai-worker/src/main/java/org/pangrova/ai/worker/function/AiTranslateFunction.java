@@ -25,7 +25,7 @@ import java.util.List;
 /**
  * Scalar SQL function: {@code ai_translate(model, text, target_language) -> VARCHAR}.
  *
- * <p>Translates text to the specified target language. Example:
+ * <p>Translates text to the specified target language. Example:</p>
  * <pre>
  *   SELECT ai_translate('gpt-4o', body, 'Spanish') FROM articles
  * </pre>

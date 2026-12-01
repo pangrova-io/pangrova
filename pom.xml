@@ -73,10 +73,10 @@
              hosts without Rosetta 2; 1.76.0 ships a universal (x86_64+arm64) binary. -->
         <grpc.version>1.76.0</grpc.version>
         <protobuf.version>4.36.2</protobuf.version>
-        <netty.version>4.1.114.Final</netty.version>
+        <netty.version>4.1.138.Final</netty.version>
         <guava.version>32.1.3-jre</guava.version>
         <!-- Manage every Jackson component through the same compatible BOM. -->
-        <jackson.version>2.18.6</jackson.version>
+        <jackson.version>2.22.2</jackson.version>
         <jetty.version>11.0.18</jetty.version>
         <jersey.version>4.0.2</jersey.version>
         <httpclient4.version>4.5.14</httpclient4.version>
@@ -98,9 +98,9 @@
         <awaitility.version>4.2.2</awaitility.version>
 
         <!-- Connector dependencies -->
-        <iceberg.version>1.11.0-pangrova-schema-candidate4</iceberg.version>
+        <iceberg.version>1.12.0</iceberg.version>
         <iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>
-        <avro.version>1.12.1</avro.version>
+        <avro.version>1.12.2</avro.version>
         <paimon.version>2.1.1</paimon.version>
         <hadoop.version>3.5.0</hadoop.version>
         <yetus.audience.version>0.12.0</yetus.audience.version>
@@ -127,13 +127,13 @@
         <roaringbitmap.version>1.6.30</roaringbitmap.version>
 
         <!-- Caching -->
-        <caffeine.version>3.1.8</caffeine.version>
+        <caffeine.version>3.2.4</caffeine.version>
         <jedis.version>5.2.0</jedis.version>
 
         <!-- Infrastructure -->
         <tomcat-annotations-api.version>6.0.53</tomcat-annotations-api.version>
-        <!-- Match the AWS SDK cohort of the pinned Iceberg source. -->
-        <awssdk.version>2.44.4</awssdk.version>
+        <!-- Match the AWS SDK cohort of the official Iceberg release. -->
+        <awssdk.version>2.54.17</awssdk.version>
         <oss-sdk.version>0.6.1</oss-sdk.version>
         <findsecbugs.version>1.14.0</findsecbugs.version>
 
@@ -1408,22 +1408,9 @@
             </build>
         </profile>
         <profile>
-            <id>static-analysis</id>
+            <id>spotbugs-analysis</id>
             <build>
                 <plugins>
-                    <plugin>
-                        <groupId>org.apache.maven.plugins</groupId>
-                        <artifactId>maven-checkstyle-plugin</artifactId>
-                        <executions>
-                            <execution>
-                                <id>checkstyle-check</id>
-                                <phase>verify</phase>
-                                <goals>
-                                    <goal>check</goal>
-                                </goals>
-                            </execution>
-                        </executions>
-                    </plugin>
                     <plugin>
                         <groupId>com.github.spotbugs</groupId>
                         <artifactId>spotbugs-maven-plugin</artifactId>

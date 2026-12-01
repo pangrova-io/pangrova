@@ -191,13 +191,13 @@ final class GenerationTaskReportValidator {
             case ARTIFACT_WORK_KIND_SOURCE_MAP -> target.getOutputScopeId().isEmpty()
                     && target.getExpectedSourceObjectIdsCount() > 0;
             case ARTIFACT_WORK_KIND_DEPENDENCY_REDUCE ->
-                    target.getExpectedSourceObjectIdsCount() == 0
+                target.getExpectedSourceObjectIdsCount() == 0
                     && target.getOutputScopeId().equals(target.getWorkUnitId());
             case ARTIFACT_WORK_KIND_GENERATION_FINALIZE ->
-                    target.getExpectedSourceObjectIdsCount() == 0
+                target.getExpectedSourceObjectIdsCount() == 0
                     && target.getOutputScopeId().equals(target.getGeneration());
             case ARTIFACT_WORK_KIND_RELATIONAL_PARTITION ->
-                    target.getExpectedSourceObjectIdsCount() == 0
+                target.getExpectedSourceObjectIdsCount() == 0
                     && target.getOutputScopeId().equals(target.getWorkUnitId())
                     && !target.getWorkUnitId().isBlank()
                     && !target.hasRowLocator()
@@ -277,18 +277,18 @@ final class GenerationTaskReportValidator {
             ArtifactObject object, ArtifactWriteBinding target) {
         boolean valid = switch (object.getScope()) {
             case ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT ->
-                    target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
+                target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
                     && target.getExpectedSourceObjectIdsList()
                             .contains(object.getSourceObjectId());
             case ARTIFACT_OBJECT_SCOPE_WORK_UNIT ->
-                    (target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
+                (target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
                     || target.getWorkKind()
                     == ArtifactWorkKind.ARTIFACT_WORK_KIND_DEPENDENCY_REDUCE
                     || target.getWorkKind()
                     == ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION)
                     && object.getSourceObjectId().equals(target.getWorkUnitId());
             case ARTIFACT_OBJECT_SCOPE_GENERATION ->
-                    target.getWorkKind()
+                target.getWorkKind()
                     == ArtifactWorkKind.ARTIFACT_WORK_KIND_GENERATION_FINALIZE
                     && object.getSourceObjectId().equals(target.getGeneration());
             case ARTIFACT_OBJECT_SCOPE_UNSPECIFIED, UNRECOGNIZED -> false;

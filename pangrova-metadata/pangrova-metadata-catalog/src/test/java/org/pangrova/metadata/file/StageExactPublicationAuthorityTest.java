@@ -741,12 +741,15 @@ class StageExactPublicationAuthorityTest {
     private static Attempt open(DataSource db, ObjectLocation destination, Draft draft, StagePublicationMode mode) {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
-        var store = new JdbcStageImportStore(db, fence, new FixtureAuthority(), destination);
+        var authority = new FixtureAuthority();
+        var store = mode == StagePublicationMode.EXACT_VERSIONED
+                ? new JdbcStageImportStore(db, fence, authority, destination)
+                : new JdbcStageImportStore(db, fence, authority);
         var target = new StageImportJobStore.Destination("table-uuid",
                 new StageImportRows.Target("catalog", "schema", "table", "file"),
                 "physical", "catalog-incarnation", 1, 0);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", STAGE,
-                Instant.EPOCH, "profile", PROFILE, 1, target, destination.revisionScopeSha256(),
+                Instant.EPOCH, "profile", PROFILE, 1, target, destination.revisionScopeSha256(), mode,
                 StageSourceSelection.discoverCurrent(List.of(draft.source().relativePath())));
         jobs.submit(submission, USER);
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(submission.executionId(), "owner", "incarnation",

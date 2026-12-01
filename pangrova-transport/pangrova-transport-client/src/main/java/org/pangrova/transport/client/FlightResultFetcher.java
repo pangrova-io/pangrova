@@ -27,6 +27,7 @@ import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
@@ -39,6 +40,8 @@ import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
@@ -159,6 +162,23 @@ public final class FlightResultFetcher implements AutoCloseable {
 
     /** Opens the stream and reads through the first data batch or EOF under the caller's deadline. */
     public ResultCursor open(ResultEndpoint endpoint, long deadlineEpochMs) {
+        return openCursor(endpoint, deadlineEpochMs, true);
+    }
+
+    /**
+     * Writes the native Flight stream as Arrow IPC without decoding Java rows.
+     * The caller owns the channel; this method closes only the owned result stream.
+     */
+    public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output)
+            throws IOException {
+        Objects.requireNonNull(output, "Arrow IPC output");
+        if (!output.isOpen()) throw new IOException("Arrow IPC output is closed");
+        try (var cursor = openCursor(endpoint, deadlineEpochMs, false)) {
+            return cursor.exportArrowIpc(output);
+        }
+    }
+
+    private FlightCursor openCursor(ResultEndpoint endpoint, long deadlineEpochMs, boolean readColumnDescriptors) {
         Objects.requireNonNull(endpoint, "endpoint");
         var operation = lifecycle.enter();
         ResultTransportLifecycle.ClientLease lease = null;
@@ -168,7 +188,7 @@ public final class FlightResultFetcher implements AutoCloseable {
             lease = lifecycle.client(poolKey(endpoint), () -> buildClient(location));
             stream = lifecycle.stream(lease, openStream(lease.client(), endpoint, deadlineEpochMs), batchReadExecutor);
             var cursor = new FlightCursor(endpoint, deadlineEpochMs, operation, lease, stream);
-            cursor.prime();
+            cursor.prime(readColumnDescriptors);
             return cursor;
         } catch (RuntimeException failure) {
             TransportException error = readError(endpoint, deadlineEpochMs, failure, lease);
@@ -249,13 +269,46 @@ public final class FlightResultFetcher implements AutoCloseable {
             this.stream = owner.stream();
         }
 
-        void prime() {
+        void prime(boolean readColumnDescriptors) {
             loadBatch();
             if (root == null) {
                 throw serverError("TRANSPORT_RESULT_SCHEMA_MISSING", "Flight DoGet ended without a schema at "
                         + detail(endpoint), -1, null);
             }
-            columns = List.copyOf(ArrowBatchDecoder.buildColumns(root.getSchema()));
+            if (readColumnDescriptors) {
+                columns = List.copyOf(ArrowBatchDecoder.buildColumns(root.getSchema()));
+            }
+        }
+
+        /** The Flight root and dictionaries remain owned by this live stream. */
+        long exportArrowIpc(WritableByteChannel output) throws IOException {
+            requireDeadline();
+            long rows = 0;
+            try (var writer = new ArrowStreamWriter(root, stream.getDictionaryProvider(),
+                    new BorrowedChannel(output))) {
+                writer.start();
+                while (!exhausted) {
+                    requireDeadline();
+                    writer.writeBatch();
+                    rows = Math.addExact(rows, root.getRowCount());
+                    try {
+                        loadBatch();
+                    } catch (RuntimeException failure) {
+                        readFailure = readError(endpoint, deadlineEpochMs, failure, lease);
+                        throw readFailure;
+                    }
+                }
+                requireDeadline();
+                writer.end();
+            }
+            requireDeadline();
+            return rows;
+        }
+
+        private void requireDeadline() {
+            if (deadlineEpochMs != Long.MAX_VALUE && System.currentTimeMillis() >= deadlineEpochMs) {
+                throw queryDeadlineExceeded(endpoint, null);
+            }
         }
 
         @Override
@@ -269,9 +322,7 @@ public final class FlightResultFetcher implements AutoCloseable {
             if (readFailure != null) throw readFailure;
             if (exhausted) return false;
             try {
-                if (deadlineEpochMs != Long.MAX_VALUE && System.currentTimeMillis() >= deadlineEpochMs) {
-                    throw queryDeadlineExceeded(endpoint, null);
-                }
+                requireDeadline();
                 if (++row >= root.getRowCount()) {
                     loadBatch();
                     row = 0;
@@ -311,6 +362,24 @@ public final class FlightResultFetcher implements AutoCloseable {
             try (operation; lease; owner) {
                 root = null;
             }
+        }
+    }
+
+    /** Arrow's writer closes its channel, but the local output owner must still be able to force it. */
+    private record BorrowedChannel(WritableByteChannel delegate) implements WritableByteChannel {
+        @Override
+        public int write(ByteBuffer source) throws IOException {
+            return delegate.write(source);
+        }
+
+        @Override
+        public boolean isOpen() {
+            return delegate.isOpen();
+        }
+
+        @Override
+        public void close() {
+            // The caller owns the destination.
         }
     }
 

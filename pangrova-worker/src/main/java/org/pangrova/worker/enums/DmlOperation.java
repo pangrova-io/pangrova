@@ -5,7 +5,7 @@ package org.pangrova.worker.enums;
  *
  * <p>This enum models the DML operation intent as seen by the native
  * execution engine; the storage-layer append/upsert/overwrite choice is
- * encoded by the connector write task that owns the target table.
+ * encoded by the connector write task that owns the target table.</p>
  */
 public enum DmlOperation {
     /** Insert new rows into the target table. */

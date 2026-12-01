@@ -22,18 +22,39 @@ class PaimonSnapshotCommitPolicyTest {
     static final String SHA = Sha256Digests.sha256Hex("data");
 
     @Test
-    void pinnedSdkCarriesSameBindingForBothBackendsWithoutPretendingToSupplyParentCas() {
+    void pinnedSdkCarriesExactSnapshotAndBootstrapBaseUuidForBothBackends() {
         for (String provider : List.of("s3", "oss")) {
             var head = head(provider);
             var members = verified(head, "provider-generation");
             var request = request(head, members, WRITE);
             String json = JsonSerdeUtil.toJson(request);
-            assertThat(json).contains("tableId", "properties", "pangrova.snapshot-cas.v1.parent")
-                    .doesNotContain("baseSnapshotUuid");
+            assertThat(json).contains("tableId", "properties", "pangrova.snapshot-cas.v1.parent",
+                    "uuid", "writerVersion", "operation");
             var decoded = JsonSerdeUtil.fromJson(json, CommitTableRequest.class);
             requireApplicable(head, claim(request), members, decoded);
+            assertThat(decoded.getBaseSnapshotUuid()).isNull();
             assertThat(decoded.getSnapshot()).isEqualTo(request.getSnapshot());
+            assertThat(decoded.getSnapshot().uuid()).isEqualTo(request.getSnapshot().uuid());
         }
+    }
+
+    @Test
+    void sdkBaseUuidMustBeTheExactOriginalParentAndMarkPreservesSdkFields() {
+        var empty = head("oss");
+        var parent = snapshot(1, Map.of(), WRITE);
+        var next = new PaimonSnapshotCommitPolicy.Head(empty.tableId(), empty.branch(), empty.tableRoot(),
+                empty.namespaceId(), UUID.randomUUID(), parent.id());
+        var sdk = snapshot(2, Map.of("ordinary", "yes"), WRITE);
+        var marked = PaimonSnapshotCommitPolicy.mark(sdk, Map.of("pangrova.snapshot-cas.v1.parent", SHA));
+        assertThat(PaimonSnapshotCommitPolicy.unmarked(marked)).isEqualTo(sdk);
+        assertThat(marked.uuid()).isEqualTo(sdk.uuid());
+        assertThat(marked.writerVersion()).isEqualTo(sdk.writerVersion());
+        assertThat(marked.operation()).isEqualTo(Snapshot.Operation.WRITE);
+        PaimonSnapshotCommitPolicy.requireSdkBase(next, parent.uuid(), parent.uuid(), sdk);
+        assertThatThrownBy(() -> PaimonSnapshotCommitPolicy.requireSdkBase(next, parent.uuid(),
+                snapshot(1, Map.of(), WRITE).uuid(), sdk)).hasMessageContaining("base UUID");
+        assertThatThrownBy(() -> PaimonSnapshotCommitPolicy.requireSdkBase(next, parent.uuid(), null, sdk))
+                .hasMessageContaining("base UUID");
     }
 
     @Test
@@ -59,7 +80,7 @@ class PaimonSnapshotCommitPolicyTest {
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> requireApplicable(head, claim(request), verified(head("s3"), "v1"), request))
                 .isInstanceOf(IllegalArgumentException.class);
-        var stripped = new CommitTableRequest(head.tableId().toString(), snapshot(1, Map.of(), WRITE), List.of());
+        var stripped = new CommitTableRequest(head.tableId().toString(), null, snapshot(1, Map.of(), WRITE), List.of());
         assertThatThrownBy(() -> requireApplicable(head, claim(request), members, stripped))
                 .isInstanceOf(IllegalStateException.class);
     }
@@ -92,7 +113,7 @@ class PaimonSnapshotCommitPolicyTest {
         var members = verified(h, "v1");
         var original = request(h, members, WRITE);
         var stats = new org.apache.paimon.partition.PartitionStatistics(Map.of("p", "q"), 1, 4, 1, 10, 1);
-        var changed = new CommitTableRequest(h.tableId().toString(), original.getSnapshot(), List.of(stats));
+        var changed = new CommitTableRequest(h.tableId().toString(), original.getBaseSnapshotUuid(), original.getSnapshot(), List.of(stats));
         assertThatThrownBy(() -> requireApplicable(h, claim(original), members, changed))
                 .isInstanceOf(IllegalStateException.class);
     }
@@ -150,12 +171,13 @@ class PaimonSnapshotCommitPolicyTest {
 
     static CommitTableRequest request(PaimonSnapshotCommitPolicy.Head h, PaimonSnapshotCommitPolicy.Membership m,
             String write) {
-        return new CommitTableRequest(h.tableId().toString(), snapshot(h.snapshotId() + 1, properties(h, m), write),
+        return new CommitTableRequest(h.tableId().toString(), null, snapshot(h.snapshotId() + 1, properties(h, m), write),
                 List.of());
     }
 
     private static Snapshot snapshot(long id, Map<String, String> props, String write) {
         return new Snapshot(id, 0, "manifest-base", 4L, "manifest-delta", 4L, null, null, null,
-                write, 1, Snapshot.CommitKind.APPEND, 100, 1, 1, null, null, null, props, null);
+                write, "2.1.1-fixture", 1, Snapshot.CommitKind.APPEND, 100, 1, 1, null, null, null, props, null,
+                Snapshot.Operation.WRITE);
     }
 }

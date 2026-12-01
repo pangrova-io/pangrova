@@ -17,14 +17,31 @@ public final class QueryObservation {
 
     /** Starts one bounded monotonic budget before the first observation. */
     public QueryObservation(Duration timeout) {
+        this(requireBudget(timeout), System.nanoTime());
+    }
+
+    private QueryObservation(long budgetNanos, long startedNanos) {
+        this.budgetNanos = budgetNanos;
+        this.startedNanos = startedNanos;
+    }
+
+    private static long requireBudget(Duration timeout) {
         Objects.requireNonNull(timeout, "Query observation timeout");
+        long nanos;
         try {
-            budgetNanos = timeout.toNanos();
+            nanos = timeout.toNanos();
         } catch (ArithmeticException overflow) {
             throw new IllegalArgumentException("Query observation timeout is too large");
         }
-        if (budgetNanos <= 0) throw new IllegalArgumentException("Query observation timeout must be positive");
-        startedNanos = System.nanoTime();
+        if (nanos <= 0) throw new IllegalArgumentException("Query observation timeout must be positive");
+        return nanos;
+    }
+
+    /** A bounded diagnostic sub-budget that cannot extend the original monotonic deadline. */
+    public QueryObservation capped(Duration maximum) {
+        long cap = requireBudget(maximum);
+        long now = System.nanoTime();
+        return new QueryObservation(Math.min(cap, remainingNanos(now)), now);
     }
 
     /** Converts the remaining monotonic budget at the existing SDK HTTP/Flight deadline boundary. */
@@ -55,7 +72,11 @@ public final class QueryObservation {
     }
 
     private long remainingNanos() {
-        long remaining = budgetNanos - (System.nanoTime() - startedNanos);
+        return remainingNanos(System.nanoTime());
+    }
+
+    private long remainingNanos(long now) {
+        long remaining = budgetNanos - (now - startedNanos);
         if (remaining <= 0) {
             throw new PangrovaClientException("QUERY_STATUS_DEADLINE_EXCEEDED",
                     "Query observation deadline expired", null);

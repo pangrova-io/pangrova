@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>Every guard must allow the rewrite; the first skip wins. Guards are
  * ordered at registration so policy, privilege, freshness, and generation
- * checks can be evaluated deterministically.
+ * checks can be evaluated deterministically.</p>
  */
 @Experimental
 public interface RewriteGuard {

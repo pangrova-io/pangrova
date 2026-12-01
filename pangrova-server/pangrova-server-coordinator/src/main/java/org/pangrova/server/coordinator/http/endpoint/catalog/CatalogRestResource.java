@@ -30,7 +30,7 @@ import java.util.regex.Pattern;
  * Provides namespace, table, and view management endpoints compatible with
  * Polaris, Tabular, and any REST-catalog-compatible client.
  *
- * <p>Endpoint paths follow the REST catalog specification v1:
+ * <p>Endpoint paths follow the REST catalog specification v1:</p>
  * <ul>
  *   <li>{@code /v1/namespaces} — namespace CRUD</li>
  *   <li>{@code /v1/namespaces/{ns}/tables} — table CRUD within a namespace</li>

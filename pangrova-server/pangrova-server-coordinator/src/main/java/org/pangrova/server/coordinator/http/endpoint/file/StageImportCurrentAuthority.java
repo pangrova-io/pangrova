@@ -4,6 +4,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -70,20 +71,37 @@ public final class StageImportCurrentAuthority
     private final JdbcConnectionSource connections;
     private final CatalogReadAccess catalogs;
     private final String managedBackendSha256;
+    private final StagePublicationMode publicationMode;
+    private final ManagedFileCapabilityKeyring exactKeys;
 
     /** Uses current file, table, catalog and backend authorities; no caller-supplied provider credentials. */
     public StageImportCurrentAuthority(Dependencies deps, DataSource dataSource, CatalogReadAccess catalogs,
-            String managedBackendSha256) {
+            String managedBackendSha256, StagePublicationMode publicationMode) {
+        this(deps, dataSource, catalogs, managedBackendSha256, publicationMode, null);
+    }
+
+    /** Explicit private qualification owner; the scope is derived from the actual installed storage location. */
+    public static StageImportCurrentAuthority privateExact(Dependencies deps, DataSource dataSource,
+            CatalogReadAccess catalogs, ObjectLocation destination, ManagedFileCapabilityKeyring keys) {
+        return new StageImportCurrentAuthority(deps, dataSource, catalogs, destination.revisionScopeSha256(),
+                StagePublicationMode.EXACT_VERSIONED, Objects.requireNonNull(keys));
+    }
+
+    private StageImportCurrentAuthority(Dependencies deps, DataSource dataSource, CatalogReadAccess catalogs,
+            String managedBackendSha256, StagePublicationMode publicationMode, ManagedFileCapabilityKeyring exactKeys) {
         this.deps = Objects.requireNonNull(deps);
         this.connections = Objects.requireNonNull(dataSource)::getConnection;
         this.catalogs = Objects.requireNonNull(catalogs);
         if (!Sha256Digests.isSha256Hex(managedBackendSha256)) throw denied();
         this.managedBackendSha256 = managedBackendSha256;
+        this.publicationMode = Objects.requireNonNull(publicationMode);
+        this.exactKeys = exactKeys;
     }
 
     @Override
     public StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated,
             StageImportRequest request) {
+        if (publicationMode == StagePublicationMode.EXACT_VERSIONED && exactKeys == null) throw denied();
         return deps.subjects().read(() -> {
             var source = resolveSource(request.stageId(), tenantId, authenticated);
             var target = resolveDestination(request.destinationTableId().toString(), source.identity());
@@ -92,7 +110,8 @@ public final class StageImportCurrentAuthority
             return new StageImportJobStore.Submission(request.importId(), tenantId,
                     source.identity().principal(), source.stage().id(), source.stage().updatedAt(),
                     source.profile().profile().name(), UUID.fromString(source.profile().incarnationId()),
-                    source.profile().revision(), destination, managedBackendSha256, request.selection());
+                    source.profile().revision(), destination, managedBackendSha256, publicationMode,
+                    request.selection());
         });
     }
 
@@ -106,7 +125,8 @@ public final class StageImportCurrentAuthority
                     || !source.profile().profile().name().equals(submission.profileName())
                     || !source.profile().incarnationId().equals(submission.profileIncarnation().toString())
                     || source.profile().revision() != submission.profileRevision()
-                    || !managedBackendSha256.equals(submission.backendSha256())) {
+                    || !managedBackendSha256.equals(submission.backendSha256())
+                    || publicationMode != submission.publicationMode()) {
                 throw denied();
             }
             var target = resolveDestination(submission.destination().tableId(), source.identity());
@@ -172,7 +192,8 @@ public final class StageImportCurrentAuthority
                 || !source.profile().profile().name().equals(manifest.profileName())
                 || !source.profile().incarnationId().equals(manifest.profileIncarnation().toString())
                 || source.profile().revision() != manifest.profileRevision()
-                || !managedBackendSha256.equals(manifest.backendSha256())) {
+                || !managedBackendSha256.equals(manifest.backendSha256())
+                || publicationMode != manifest.publicationMode()) {
             throw denied();
         }
         return source;
@@ -262,6 +283,9 @@ public final class StageImportCurrentAuthority
     @Override
     public void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt)
             throws SQLException {
+        if (attempt.publicationMode() != publicationMode || manifest.publicationMode() != publicationMode) {
+            throw denied();
+        }
         issued(connection, manifest, attempt);
         // The same durable job row prevents admission after cancellation intent, including a race before nonce issue.
         try (var query = connection.prepareStatement("""
@@ -435,8 +459,30 @@ public final class StageImportCurrentAuthority
     }
 
     @Override
+    public void requireExactIntent(Connection connection, StageImportStore.State state,
+            StageImportStore.FrozenExactIntent intent, java.util.List<StageImportManifest.JoinedExactCopy> joined,
+            UserIdentity identity, boolean initial) throws SQLException {
+        if (publicationMode != StagePublicationMode.EXACT_VERSIONED || exactKeys == null
+                || initial && !exactKeys.activeGeneration().equals(intent.rows().keyGeneration())) throw denied();
+        var source = resolveStage(state.manifest(), identity);
+        var target = resolveDestination(state.manifest(), source.identity());
+        var write = intent.write();
+        requireTarget(target, write);
+        var resolved = destination(target, source.identity(), false, write.baseVersion());
+        if (!resolved.target().fileColumn().equals(write.fileColumn())) throw denied();
+        if (initial && JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
+                key(target, state.manifest().tenantId()), target.formatTableUuid()).version() != write.baseVersion()) {
+            throw denied();
+        }
+        var plan = StageImportRows.replayExactPlan(state.manifest(), joined, intent.rows(), exactKeys,
+                resolved.target());
+        requirePlan(write, plan);
+    }
+
+    @Override
     public void requireBinding(Connection connection, StageImportStore.State state,
             StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException {
+        if (state.manifest().publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
         var source = resolveStage(state.manifest(), identity);
         var target = resolveDestination(state.manifest(), source.identity());
         requireTarget(target, binding);
@@ -449,6 +495,7 @@ public final class StageImportCurrentAuthority
     @Override
     public void requireCommitted(Connection connection, StageImportStore.State state,
             StageImportStore.SnapshotPublication publication, UserIdentity identity) throws SQLException {
+        if (state.manifest().publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
         var binding = state.writeBinding().orElseThrow();
         var source = resolveStage(state.manifest(), identity);
         var target = resolveDestination(state.manifest(), source.identity());
@@ -599,12 +646,15 @@ public final class StageImportCurrentAuthority
         var plan = StageImportRows.plan(state.manifest(), state.verified(), state.joinedSources(),
                 new StageImportRows.Target(binding.catalogName(), binding.schemaName(), binding.tableName(),
                         binding.fileColumn()));
-        if (!binding.childExecutionId().equals(plan.childExecutionId())
-                || !binding.rowManifestSha256().equals(plan.rowManifestSha256())
-                || !binding.sqlSha256().equals(plan.sqlSha256()) || binding.expectedRows() != plan.expectedRows()) {
-            throw denied();
-        }
+        requirePlan(binding, plan);
         return plan;
+    }
+
+    private static void requirePlan(StageImportStore.StageWriteIntent binding, StageImportRows.Plan plan) {
+        if (!binding.childExecutionId().equals(plan.childExecutionId())
+                || !Sha256Digests.equalSha256(binding.rowManifestSha256(), plan.rowManifestSha256())
+                || !Sha256Digests.equalSha256(binding.sqlSha256(), plan.sqlSha256())
+                || binding.expectedRows() != plan.expectedRows()) throw denied();
     }
 
     private static void requireTarget(TableControlRecord target, StageImportStore.StageWriteIntent binding) {

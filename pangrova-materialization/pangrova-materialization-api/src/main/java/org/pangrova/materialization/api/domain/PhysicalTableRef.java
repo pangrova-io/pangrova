@@ -7,7 +7,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *
  * <p>The table must live in the internal materialization schema and carry a
  * well-formed candidate name. Construction fails otherwise, so an invalid
- * physical location cannot reach persistence or execution.
+ * physical location cannot reach persistence or execution.</p>
  *
  * @param catalog catalog name
  * @param schema internal schema name

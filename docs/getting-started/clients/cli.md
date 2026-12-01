@@ -113,11 +113,32 @@ Use the same deployment and authentication for subsequent commands:
   inspect the returned state. A timeout does not cancel the query.
 
 The receipt contains private owner and result route authority; never log or
-share that file. Stdout contains only the accepted query identity, state,
-disposition, observation evidence, or cancellation outcome, not the route
-or result ticket. These operations do not consume query results, including
-streaming SELECT results, and do not establish that a result was fetched.
-Use synchronous SQL batch execution when result consumption is required.
+share that file. Stdout contains query identity, state, disposition and
+observed outcomes, not route or result tickets. Status, cancel and await
+do not consume query results or establish that a result was fetched.
+
+For explicit one-time detached result consumption, use a new dedicated file:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-job-action consume \
+  --query-job-receipt /private/query-job.json \
+  --query-job-output /private/result.arrow --query-job-timeout 10m
+```
+
+The existing query owner is observed; no SQL is submitted again. The
+native Flight stream is written batch by batch as Arrow IPC, retaining
+actual schema, dictionaries, nulls and data types without formatting or
+materializing the entire result. A private claim is forced before DoGet.
+Only actual EOF, successful terminal state, actual drain and a forced
+complete file permit no-replace publication. The JSON receipt reports
+observed rows, bytes and SHA-256, not stream tickets. A failed or uncertain
+claim is never automatically replayed or implicitly cancelled. A process
+failure may leave a private unpublished draft (or a published complete
+file with an unconfirmed receipt); reconcile the original query rather
+than requesting its result again. An observed successful operation with
+no result set reports NO_RESULT and creates no output. Empty tabular
+results still produce a valid Arrow schema.
 
 ### Authorized FILE observations
 

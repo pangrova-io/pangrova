@@ -218,7 +218,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
     }
 
     private static void verifyRetainedReads(DataSource db, OssVersionedObjectFixture wire,
-            SourceCatalogDeployment deployment, PaimonAuthoritativeCatalogFactory.ObservedMetadata firstMetadata,
+            SourceCatalogDeployment deployment, PaimonRetainedPublication.ObservedMetadata firstMetadata,
             PaimonRetainedPublication second, SnapshotPinOwner owner, SnapshotPinOwner nextOwner,
             UUID table, Path drafts) throws Exception {
         var first = firstMetadata.publication();
@@ -265,10 +265,13 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
         }
+        int beforeRelease = wire.requests().size();
+        PaimonDatasetQualificationTests.verifyOriginalRelease(db, first, discover(db).datasetSourceAuthority());
+        assertThat(wire.requests()).hasSize(beforeRelease);
     }
 
     private static void verifyObservedMetadata(DataSource db, OssVersionedObjectFixture wire,
-            PaimonAuthoritativeCatalogFactory.Catalog catalog, PaimonAuthoritativeCatalogFactory.ObservedMetadata first,
+            PaimonAuthoritativeCatalogFactory.Catalog catalog, PaimonRetainedPublication.ObservedMetadata first,
             PaimonRetainedPublication second) throws Exception {
         int requests = wire.requests().size();
         long owners = count(db, "paimon_retained_publication_owners");
@@ -292,7 +295,9 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
         var source = new QualifiedTableName(publication.root().deployment().catalog(),
                 publication.root().schema(), publication.root().table());
         // Compile the actual pure selected metadata before the new Dataset owner exists.
-        var protectedRelation = PaimonExactProtectedCompilationTests.verify(db, source, metadata);
+        var factory = discover(db);
+        var protectedRelation = PaimonExactProtectedCompilationTests.verify(db, source, metadata, publication.root().deployment(),
+                factory.datasetSourceAuthority());
         var retained = new JdbcPaimonRetainedPublications(db);
         try (var held = PaimonDatasetReferenceTests.enroll(db, retained, publication)) {
             var restored = held.restore();

@@ -39,6 +39,7 @@ final class JdbcStageExactIntent {
                 || !intent.write().destinationTableId().equals(state.manifest().destinationTableId())
                 || intent.write().expectedRows() != copies.size()
                 || !intent.write().childExecutionId().equals(StageImportRows.childExecutionId(id))) throw denied();
+        requireUncancelledJob(connection, state);
         authority.requireExactIntent(connection, state, intent, copies, identity, true);
         insert(connection, id, intent);
         return intent;
@@ -50,6 +51,21 @@ final class JdbcStageExactIntent {
         var intent = read(connection, state).orElseThrow(JdbcStageImportStore::denied);
         authority.requireExactIntent(connection, state, intent, copies, identity, false);
         return intent;
+    }
+
+    private static void requireUncancelledJob(Connection connection, StageImportStore.State state)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_import_jobs WHERE import_id=? AND manifest_sha256=?
+                    AND NOT cancel_requested AND terminal IS NULL AND NOT child_submission_started
+                    AND submission_json->>'publicationMode'='EXACT_VERSIONED' FOR UPDATE
+                """)) {
+            query.setObject(1, state.manifest().importId());
+            query.setString(2, state.manifest().sha256());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw denied();
+            }
+        }
     }
 
     private static Optional<FrozenExactIntent> read(Connection connection, StageImportStore.State state)

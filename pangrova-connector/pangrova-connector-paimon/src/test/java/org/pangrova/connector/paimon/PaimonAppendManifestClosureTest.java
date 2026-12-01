@@ -1,11 +1,14 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
@@ -14,6 +17,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 
 import java.nio.file.Files;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.StreamSupport;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -76,6 +80,54 @@ class PaimonAppendManifestClosureTest {
                 Integer.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void rejectsEveryUnqualifiedBlobOrExternalObjectDependencyDeclaredByTheCurrentSdk() {
+        assertThat(PaimonAppendManifestClosure.ordinaryStorage(new CoreOptions(new Options()))).isTrue();
+        var unqualified = List.of(
+                Map.of(CoreOptions.BLOB_FIELD.key(), "payload"),
+                Map.of(CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), "payload"),
+                Map.of(CoreOptions.BLOB_VIEW_FIELD.key(), "payload"),
+                Map.of(CoreOptions.VIDEO_FRAME_FIELD.key(), "payload"),
+                Map.of(CoreOptions.BLOB_AS_DESCRIPTOR.key(), "true"),
+                Map.of(CoreOptions.BLOB_DESCRIPTOR_SOURCE_TABLE.key(), "db.source"),
+                Map.of(CoreOptions.DATA_FILE_EXTERNAL_PATHS.key(), "file:///outside"),
+                Map.of("blob.stored-descriptor-fields", "payload"),
+                Map.of("blob-external-storage-field", "payload"),
+                Map.of("blob-external-storage-path", "file:///outside"));
+        for (var declaration : unqualified) {
+            var options = new CoreOptions(Options.fromMap(declaration));
+            assertThat(PaimonAppendManifestClosure.ordinaryStorage(options)).as(declaration.toString()).isFalse();
+        }
+    }
+
+    @Test
+    void rejectsBlobViewBeforeOpeningTheOfficialSdkManifest() throws Exception {
+        var io = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(io, new Path(directory.toString()))) {
+            catalog.createDatabase("db", true);
+            var id = Identifier.create("db", "blob_view");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("payload", DataTypes.BLOB()).option("bucket", "-1")
+                    .option("file.format", "parquet").option("row-tracking.enabled", "true")
+                    .option("data-evolution.enabled", "true")
+                    .option(CoreOptions.BLOB_VIEW_FIELD.key(), "payload").build(), false);
+            var view = (FileStoreTable) catalog.getTable(id);
+            var builder = view.newBatchWriteBuilder();
+            try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
+                writer.write(GenericRow.of(10L, null));
+                commit.withOperation(Snapshot.Operation.WRITE);
+                commit.commit(writer.prepareCommit());
+            }
+            var snapshot = view.snapshotManager().latestSnapshot();
+            assertThat(view.coreOptions().blobViewField()).containsExactly("payload");
+            assertThat(snapshot.totalRecordCount()).isOne();
+            // This is a real SDK snapshot. Its declaration cannot turn into a partial ordinary-file selection.
+            assertThatThrownBy(() -> walk(view, snapshot, io, standard))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unqualified Paimon append manifest scope");
+        }
+    }
+
     private static List<CatalogObjectMembership.Required> walk(FileStoreTable t, org.apache.paimon.Snapshot s,
             LocalFileIO io, PaimonAppendManifestClosure.Budget budget) throws Exception {
         var selection = PaimonAppendManifestClosure.inspect(t, s, io, budget);
@@ -95,6 +147,7 @@ class PaimonAppendManifestClosureTest {
         var builder = t.newBatchWriteBuilder();
         try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
             writer.write(GenericRow.of(value));
+            commit.withOperation(Snapshot.Operation.WRITE);
             commit.commit(writer.prepareCommit());
         }
     }

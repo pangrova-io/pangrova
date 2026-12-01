@@ -8,7 +8,7 @@ import org.pangrova.observability.api.logging.Logger;
  * No-operation {@link Logger} implementation.
  *
  * <p>All log messages are silently discarded. Thread-safe by design
- * as this class holds no mutable state.
+ * as this class holds no mutable state.</p>
  */
 @Internal
 public final class NoOpLogger implements Logger {

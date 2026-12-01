@@ -283,7 +283,7 @@ class JournalManagedSourceReadRootsTest {
 
     static void exerciseUpgradeMissing(DataSource source) throws Exception {
         migrate184(source);
-        var claim = seedRecovery(source);
+        var claim = seedRecovery(source, true);
         // This deletion was permitted under V170 despite the independent undrained root.
         execute(source, "DELETE FROM task_state_journal");
         assertThat(active(source)).isOne();
@@ -309,7 +309,7 @@ class JournalManagedSourceReadRootsTest {
 
     static void exerciseUpgradeMismatch(DataSource source) throws Exception {
         migrate184(source);
-        var claim = seedRecovery(source);
+        var claim = seedRecovery(source, true);
         execute(source, "UPDATE task_state_journal SET managed_source_reads=NULL");
         migrate185(source);
         assertThat(confirm(source, claim)).isEqualTo(RecoveredTaskDrainOutcome.MISSING_ISSUANCE);
@@ -336,12 +336,23 @@ class JournalManagedSourceReadRootsTest {
         assertThat(migration.migrate().migrationsExecuted).isOne();
         assertThat(migration.validateWithResult().validationSuccessful).isTrue();
         assertThat(migration.migrate().migrationsExecuted).isZero();
+        // Current DAO references current V204+ columns. Genuine old fixture remains untouched;
+        // advance the schema instead of executing a new writer against an earlier schema.
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
     }
 
     private static ExecutionAnchor seedRecovery(DataSource source) throws Exception {
+        return seedRecovery(source, false);
+    }
+
+    private static ExecutionAnchor seedRecovery(DataSource source, boolean historical) throws Exception {
         var issuance = seedIssuance(source);
-        try (var connection = source.getConnection()) {
-            JournalTaskIssuanceSql.commit(connection, List.of(event("task-recover", issuance)));
+        var event = event("task-recover", issuance);
+        if (historical) seedHistoricalIssuance(source, event);
+        else {
+            try (var connection = source.getConnection()) {
+                JournalTaskIssuanceSql.commit(connection, List.of(event));
+            }
         }
         execute(source, "INSERT INTO query_state_journal(query_id,state,timestamp_ms,event_id)"
                 + " VALUES ('query','QUEUED',1,gen_random_uuid())");
@@ -349,6 +360,97 @@ class JournalManagedSourceReadRootsTest {
                 + "fencing_token=2,recovery_drain_state=1");
         var now = Instant.now();
         return new ExecutionAnchor("query", "recovery", "recovery-process", 2, now, now.plusSeconds(600));
+    }
+
+    /** Actual pre-V221 table shape only for migration fixtures, never a production compatibility writer. */
+    private static void seedHistoricalIssuance(DataSource source, TaskStateEvent event) throws SQLException {
+        var issuance = event.issuance();
+        var reads = issuance.managedSourceReads();
+        try (var c = source.getConnection()) {
+            c.setAutoCommit(false);
+            try (var task = c.prepareStatement("""
+                    INSERT INTO task_state_journal(event_id,query_id,task_id,worker_id,state,stage_id,report_sequence,
+                        timestamp_ms,coordinator_id,worker_host,worker_http_port,owner_incarnation,owner_fencing_token,
+                        admission_seal,managed_source_reads)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb)
+                    """);
+                 var root = c.prepareStatement("""
+                    INSERT INTO managed_source_task_read_roots(issuance_event_id,execution_id,task_id,owner_incarnation,
+                        owner_fencing_token,attempt_sha256,fingerprint) VALUES (?,?,?,?,?,?,?)
+                    """)) {
+                task.setObject(1, event.context().eventId());
+                task.setString(2, event.queryId());
+                task.setString(3, event.taskId());
+                task.setString(4, event.workerId());
+                task.setString(5, event.state());
+                task.setInt(6, event.stageId());
+                task.setLong(7, event.reportSequence());
+                task.setLong(8, event.context().timestampMs());
+                task.setString(9, event.context().coordinatorId());
+                task.setString(10, issuance.workerHost());
+                task.setInt(11, issuance.workerHttpPort());
+                task.setString(12, issuance.ownerIncarnation());
+                task.setLong(13, issuance.fencingToken());
+                task.setBytes(14, issuance.admissionSeal());
+                task.setString(15, org.pangrova.common.json.CanonicalJsonMapper.writeValueAsStringUnchecked(reads));
+                task.executeUpdate();
+                root.setObject(1, event.context().eventId());
+                root.setString(2, event.queryId());
+                root.setString(3, event.taskId());
+                root.setString(4, issuance.ownerIncarnation());
+                root.setLong(5, issuance.fencingToken());
+                root.setString(6, reads.attemptSha256());
+                root.setString(7, reads.memberships().get(0).fingerprint());
+                root.executeUpdate();
+            }
+            c.commit();
+        }
+    }
+
+    @Test
+    void exactLanceRootAndJournalRemainUnchangedAcrossV221() throws Exception {
+        exerciseV221Upgrade(SharedPostgres.isolatedDataSource());
+    }
+
+    static void exerciseV221Upgrade(DataSource source) throws Exception {
+        var previous = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("220").load();
+        previous.migrate();
+        var issuance = seedIssuance(source);
+        var original = event("before-v221", issuance);
+        seedHistoricalIssuance(source, original);
+        var migrator = Flyway.configure().dataSource(source).locations("classpath:db/migration").load();
+        assertThat(migrator.migrate().migrationsExecuted).isOne();
+        assertThat(migrator.validateWithResult().validationSuccessful).isTrue();
+        assertThat(migrator.migrate().migrationsExecuted).isZero();
+        assertThat(count(source, "SELECT count(*) FROM information_schema.columns "
+                + "WHERE table_schema='public' AND table_name='managed_source_task_read_roots' "
+                + "AND column_name='source_format' AND column_default IS NULL")).isOne();
+        try (var c = source.getConnection(); var statement = c.prepareStatement("""
+                SELECT r.source_format,r.lance_fingerprint,r.paimon_fingerprint,r.drained_at,
+                    r.execution_drained_at,t.* FROM managed_source_task_read_roots r
+                JOIN task_state_journal t ON t.event_id=r.issuance_event_id
+                WHERE r.issuance_event_id=?
+                """)) {
+            statement.setObject(1, original.context().eventId());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("source_format")).isEqualTo("LANCE");
+                assertThat(rows.getString("lance_fingerprint")).isEqualTo(issuance.managedSourceReads()
+                        .memberships().get(0).fingerprint());
+                assertThat(rows.getString("paimon_fingerprint")).isNull();
+                assertThat(rows.getTimestamp("drained_at")).isNull();
+                assertThat(rows.getTimestamp("execution_drained_at")).isNull();
+                assertThat(JournalEventSql.readTask(rows).issuance()).isEqualTo(issuance);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        assertThat(held(source)).isOne();
+        try (var c = source.getConnection()) {
+            JournalManagedSourceReadRoots.drain(c, "query", "before-v221", "process", 1,
+                    issuance.managedSourceReads().attemptSha256(), "c".repeat(64));
+        }
+        assertThat(active(source)).isZero();
+        assertThat(held(source)).isOne();
     }
 
     private static RecoveredTaskDrainOutcome confirm(DataSource source, ExecutionAnchor claim) throws Exception {

@@ -147,7 +147,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
         var ready = indexStore.findIndex("index-1").orElseThrow();
         var active = indexStore.findActiveIndexGeneration("index-1").orElseThrow();
         var mismatched = new IndexGenerationManifest(
-                active.indexId(), active.sourceId(), active.generation(), active.sourceSnapshot(),
+                active.indexId(), active.sourceId(), active.scalarSourceAuthority(), active.generation(), active.sourceSnapshot(),
                 active.artifactType(), active.format(), active.objectCount(), active.rowCount(),
                 active.totalBytes(), "f".repeat(64), active.publicationEpoch(), active.publishedAt());
 
@@ -164,7 +164,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
                 .orElseThrow();
         byte[] report = "canonical-native-report".getBytes(StandardCharsets.UTF_8);
-        assertThatThrownBy(() -> completePage(buildStore, 
+        assertThatThrownBy(() -> completePage(buildStore,
                 lease.jobId(), lease.pageId(), lease.fencingToken(), lease.ownerEpoch(),
                 report, sha256(report), List.of(
                         output("graph", "DISKANN_GRAPH", 0),
@@ -246,7 +246,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
                 .orElseThrow();
         byte[] report = "bm25-map-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(buildStore, 
+        assertThat(completePage(buildStore,
                 map.jobId(), map.pageId(), map.fencingToken(), map.ownerEpoch(),
                 report, sha256(report), List.of(
                         textOutput("postings", "BM25_POSTINGS", "data-object-1", 0,
@@ -262,7 +262,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 START.plusSeconds(2)).orElseThrow();
         assertThat(finalizer.kind()).isEqualTo(GenerationPageKind.GENERATION_FINALIZE);
         byte[] finalReport = "bm25-final-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(buildStore, 
+        assertThat(completePage(buildStore,
                 finalizer.jobId(), finalizer.pageId(), finalizer.fencingToken(),
                 finalizer.ownerEpoch(), finalReport, sha256(finalReport),
                 List.of(textOutput(
@@ -405,7 +405,7 @@ class JdbcIndexGenerationPublicationStoreTest extends ContainerTestBase {
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "maintenance-a", 7), 7, Duration.ofSeconds(30), START)
                 .orElseThrow();
         byte[] report = "canonical-native-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(buildStore, 
+        assertThat(completePage(buildStore,
                 page.jobId(), page.pageId(), page.fencingToken(), page.ownerEpoch(),
                 report, sha256(report), outputs, START.plusSeconds(1))).isTrue();
         return buildStore.claimReadyForPublication(

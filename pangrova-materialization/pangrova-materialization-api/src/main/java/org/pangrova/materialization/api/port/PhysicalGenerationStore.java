@@ -11,7 +11,7 @@ import org.pangrova.materialization.api.domain.PhysicalTableRef;
  * <p>Both operations must be idempotent. The kernel marks a generation
  * collected only after the store proves the table is gone; a store failure
  * leaves the durable intent in the GC ledger for a later retry. The owning
- * object carries the tenant whose catalog session performs the drop.
+ * object carries the tenant whose catalog session performs the drop.</p>
  */
 @Experimental
 public interface PhysicalGenerationStore {

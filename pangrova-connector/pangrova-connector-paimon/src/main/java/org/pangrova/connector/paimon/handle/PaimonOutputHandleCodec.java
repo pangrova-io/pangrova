@@ -2,6 +2,11 @@ package org.pangrova.connector.paimon.handle;
 
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonAppendSelection;
+import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -21,7 +26,7 @@ import java.util.UUID;
 public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec {
 
     public static final String TYPE_URL = "pangrova.io/connector/paimon/output-handle";
-    public static final int VERSION = 5;
+    public static final int VERSION = 6;
     private static final int MAX_STRING_BYTES = 16 * 1024 * 1024;
     private static final int MAX_ENTRIES = 100_000;
     private static final int MAX_ALLOCATION_BYTES = 32 * 1024 * 1024;
@@ -66,6 +71,9 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
                 out.writeInt(physical.length);
                 out.write(physical);
             }
+            var authoritative = paimon.authoritativeAppend();
+            out.writeBoolean(authoritative.isPresent());
+            if (authoritative.isPresent()) writeAppend(out, authoritative.orElseThrow());
             out.flush();
             return bytes.toByteArray();
         } catch (IOException impossible) {
@@ -88,7 +96,7 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
                             readMap(in), readString(in), in.readLong(),
                             new PaimonOutputTableHandle.StagedFileNames(
                                     new UUID(in.readLong(), in.readLong()), readString(in), readString(in)),
-                            Optional.empty()));
+                            Optional.empty(), Optional.empty()));
             if (in.readBoolean()) {
                 int length = in.readInt();
                 if (length < 1 || length > MAX_ALLOCATION_BYTES || length > in.available()) {
@@ -97,6 +105,13 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
                 handle = handle.withPhysicalAllocation(
                         PaimonPhysicalAllocationCodec.decode(in.readNBytes(length), handle));
             }
+            if (in.readBoolean()) {
+                handle = new PaimonOutputTableHandle(handle.schemaName(), handle.tableName(),
+                        handle.tableLocation(), handle.tableUuid(), handle.schemaFingerprint(), handle.rowTypeJson(),
+                        handle.layout(), new PaimonOutputTableHandle.WriteSemantics(handle.overwritePartition(),
+                                handle.mode(), handle.baseSnapshotId(), handle.stagedFileNames(),
+                                handle.nativePhysicalWriteAllocation(), Optional.of(readAppend(in))));
+            }
             if (in.available() != 0) {
                 throw new IllegalArgumentException("Trailing bytes in Paimon output handle");
             }
@@ -104,6 +119,61 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
         } catch (IOException failure) {
             throw new IllegalArgumentException("Malformed Paimon output handle", failure);
         }
+    }
+
+    /** Encode one immutable SDK-owned selection; credentials and physical member lists never enter this handle. */
+    private static void writeAppend(DataOutputStream out, PaimonAppendSelection append) throws IOException {
+        var root = append.root();
+        var deployment = root.deployment();
+        writeString(out, deployment.catalog());
+        writeString(out, deployment.incarnation());
+        out.writeLong(deployment.revision());
+        writeString(out, root.tenant());
+        writeUuid(out, root.tableUuid());
+        writeString(out, root.branch());
+        writeString(out, root.schema());
+        writeString(out, root.table());
+        writeString(out, root.scope().namespaceId());
+        writeString(out, root.scope().tableRoot());
+        out.writeLong(root.schemaId());
+        writeString(out, root.schemaFingerprint());
+        writeUuid(out, append.revision());
+        out.writeLong(append.snapshot());
+        var seed = append.seed();
+        writeString(out, seed.objectUri());
+        writeString(out, seed.json());
+        writeString(out, seed.sha256());
+        if (append.parent().isPresent()) {
+            var parent = append.parent().orElseThrow();
+            writeString(out, parent.fingerprint());
+            writeString(out, parent.requestSha256());
+            writeString(out, parent.membershipSha256());
+            out.writeLong(parent.memberCount());
+        }
+    }
+
+    private static PaimonAppendSelection readAppend(DataInputStream in) throws IOException {
+        var deployment = new SourceCatalogDeployment(readString(in), readString(in), in.readLong());
+        var root = new PaimonRetainedPublication.Root(deployment, readString(in), readUuid(in), readString(in),
+                readString(in), readString(in), new CatalogObjectMembership.Scope(readString(in), readString(in)),
+                in.readLong(), readString(in));
+        var revision = readUuid(in);
+        long snapshot = in.readLong();
+        var seed = new PaimonInitialSchema(root.schemaFingerprint(), readString(in),
+                readString(in, PaimonInitialSchema.MAX_BYTES), readString(in));
+        Optional<PaimonRetainedPublication> parent = snapshot > 0
+                ? Optional.of(new PaimonRetainedPublication(root, revision, snapshot, readString(in),
+                        readString(in), readString(in), in.readLong())) : Optional.empty();
+        return new PaimonAppendSelection(root, revision, snapshot, seed, parent);
+    }
+
+    private static void writeUuid(DataOutputStream out, UUID value) throws IOException {
+        out.writeLong(value.getMostSignificantBits());
+        out.writeLong(value.getLeastSignificantBits());
+    }
+
+    private static UUID readUuid(DataInputStream in) throws IOException {
+        return new UUID(in.readLong(), in.readLong());
     }
 
     @Override
@@ -154,8 +224,12 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
     }
 
     private static String readString(DataInputStream in) throws IOException {
+        return readString(in, MAX_STRING_BYTES);
+    }
+
+    private static String readString(DataInputStream in, int maximum) throws IOException {
         int length = in.readInt();
-        if (length < 0 || length > MAX_STRING_BYTES || length > in.available()) {
+        if (length < 0 || length > maximum || length > in.available()) {
             throw new IllegalArgumentException("Invalid Paimon output handle field length");
         }
         return new String(in.readNBytes(length), StandardCharsets.UTF_8);

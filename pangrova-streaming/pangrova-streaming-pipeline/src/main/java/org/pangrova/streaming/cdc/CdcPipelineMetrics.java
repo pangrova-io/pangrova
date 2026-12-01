@@ -21,7 +21,7 @@ import java.util.function.Supplier;
  *
  * <p>Tracks records/bytes consumed, write duration, batches processed, failures,
  * consumer lag, commit latency, source poll duration, and pipeline uptime.
- * Each metric is tagged with the stream name for dimensional filtering.
+ * Each metric is tagged with the stream name for dimensional filtering.</p>
  *
  * <h3>Metric Inventory</h3>
  * <ul>

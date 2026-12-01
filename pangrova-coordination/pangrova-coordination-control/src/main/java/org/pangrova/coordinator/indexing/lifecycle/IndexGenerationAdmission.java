@@ -42,9 +42,9 @@ final class IndexGenerationAdmission {
                 && !matches(format, qualified)) {
             String reason = switch (qualified.getFormatId()) {
                 case BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID ->
-                        "hnsw_strong_level_zero_provenance_required";
+                    "hnsw_strong_level_zero_provenance_required";
                 case BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_ID ->
-                        "diskann_reachability_provenance_required";
+                    "diskann_reachability_provenance_required";
                 default -> "native_graph_provenance_required";
             };
             return Optional.of(reason);

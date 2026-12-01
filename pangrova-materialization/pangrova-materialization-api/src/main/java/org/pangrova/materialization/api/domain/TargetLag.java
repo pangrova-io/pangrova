@@ -8,7 +8,7 @@ import java.time.Instant;
  *
  * <p>Target lag is a staleness objective, not a refresh interval. Manual
  * objects have no target lag at all; the ambiguous {@code PT0S} convention is
- * rejected.
+ * rejected.</p>
  *
  * @param value positive freshness target
  */

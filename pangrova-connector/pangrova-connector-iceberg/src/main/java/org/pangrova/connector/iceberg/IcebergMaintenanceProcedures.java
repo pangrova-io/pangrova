@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.api.cache.CacheEvictionListener;
@@ -180,6 +181,7 @@ public final class IcebergMaintenanceProcedures {
         }
 
         Table table = loadTable(tableName);
+        IcebergManifestCompatibility.requireAllRetained(table);
         Set<Long> snapshotsBefore = collectSnapshotIds(table);
         Set<String> deletedFiles = new HashSet<>();
         try {

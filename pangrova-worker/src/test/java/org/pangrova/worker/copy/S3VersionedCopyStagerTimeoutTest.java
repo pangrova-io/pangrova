@@ -9,7 +9,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -109,7 +109,7 @@ class S3VersionedCopyStagerTimeoutTest {
                 .overrideConfiguration(config -> config
                         .apiCallTimeout(Duration.ofSeconds(4))
                         .apiCallAttemptTimeout(Duration.ofSeconds(3)))
-                .httpClientBuilder(ApacheHttpClient.builder()
+                .httpClientBuilder(Apache5HttpClient.builder()
                         .connectionTimeout(Duration.ofSeconds(1))
                         .socketTimeout(socketTimeout))
                 .build()) {

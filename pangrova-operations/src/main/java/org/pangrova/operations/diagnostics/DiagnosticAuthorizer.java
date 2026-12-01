@@ -7,7 +7,7 @@ import org.pangrova.operations.exception.DiagnosticException;
  * Implementations should throw {@link DiagnosticException} if the caller
  * is not permitted to execute the requested operation.
  *
- * <p>The default role policy requires an authenticated admin or operator.
+ * <p>The default role policy requires an authenticated admin or operator.</p>
  */
 @FunctionalInterface
 public interface DiagnosticAuthorizer {

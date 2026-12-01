@@ -27,7 +27,7 @@ import org.pangrova.protocol.transport.DataTicket;
  * and a cryptographic signature. The shared secret is rotatable via configuration
  * reload without server restart.</p>
  *
- * <p>Wire format of a signed ticket:
+ * <p>Wire format of a signed ticket:</p>
  * <pre>
  *   [4 bytes: payload length]
  *   [N bytes: original DataTicket serialized payload]

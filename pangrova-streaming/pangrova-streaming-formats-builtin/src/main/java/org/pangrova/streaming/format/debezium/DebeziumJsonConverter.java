@@ -25,7 +25,7 @@ import java.util.Map;
 /**
  * Converts Debezium JSON CDC messages into {@link CdcEnvelope}.
  *
- * <p>Expected payload structure (with or without outer {@code payload} wrapper):
+ * <p>Expected payload structure (with or without outer {@code payload} wrapper):</p>
  * <pre>{@code
  * {
  *   "before": { ... },

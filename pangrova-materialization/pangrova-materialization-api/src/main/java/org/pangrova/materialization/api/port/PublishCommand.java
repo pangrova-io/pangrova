@@ -14,7 +14,7 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * the object head with CAS, mark the generation published, retire the previous
  * head, settle the attempt, record the command receipt, and append the outbox
  * event. The original attempt's immutable base object revision is the sole
- * publication CAS authority. A lost CAS is not retried against a newer head.
+ * publication CAS authority. A lost CAS is not retried against a newer head.</p>
  *
  * @param object owning object
  * @param generation candidate generation

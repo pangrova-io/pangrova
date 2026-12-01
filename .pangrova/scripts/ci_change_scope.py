@@ -63,7 +63,8 @@ def needs_runtime(paths):
                 ".pangrova/scripts/ci_change_scope.py",
                 ".pangrova/scripts/stage-production-regression-native.sh",
                 ".pangrova/scripts/record-native-capability-capture.py",
-                ".pangrova/scripts/build-iceberg-sdk-candidate.sh",
+                ".pangrova/scripts/verify-iceberg-release.sh",
+                ".pangrova/scripts/iceberg-release.sha512",
                 ".pangrova/scripts/setup-macos-native-test-docker.",
                 ".pangrova/scripts/macos-native-stage.",
                 ".pangrova/scripts/linux-asan-stage.sh",
@@ -111,7 +112,8 @@ def needs_performance(paths):
                             "org/pangrova/testing/integration/e2e/performance/")):
             return True
         if name in {".pangrova/scripts/ci_change_scope.py",
-                    ".pangrova/scripts/build-iceberg-sdk-candidate.sh"}:
+                    ".pangrova/scripts/verify-iceberg-release.sh",
+                    ".pangrova/scripts/iceberg-release.sha512"}:
             return True
         if name == ".pangrova/setup.sh":
             continue

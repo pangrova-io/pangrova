@@ -29,7 +29,7 @@ public sealed interface ContentPart permits ContentPart.Text, ContentPart.FileRe
      *
      * <p>The Coordinator-side provider resolves it through the governed blob store and
      * currently sends the bytes inline as a base64 data URL; pass-by-reference
-     * (presigned URL or streamed body) is not implemented yet.
+     * (presigned URL or streamed body) is not implemented yet.</p>
      *
      * @param reference the blob reference (must not be null)
      */

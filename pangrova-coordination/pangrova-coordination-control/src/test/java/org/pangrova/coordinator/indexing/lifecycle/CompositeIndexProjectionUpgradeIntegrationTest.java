@@ -30,7 +30,6 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
-import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.ConsistencyConfig;
@@ -99,8 +98,8 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
             var source = file(table, "initial", List.of(oldA, b));
             table.newAppend().appendFile(source).commit();
             var snapshot = Long.toString(table.currentSnapshot().snapshotId());
-            seedLegacy(indexes, claims, INDEX, COLUMNS, source, snapshot, table.schema());
-            seedLegacy(indexes, claims, "single", List.of("id"), source, snapshot, table.schema());
+            seedLegacy(db, indexes, claims, INDEX, COLUMNS, source, snapshot, table.schema());
+            seedLegacy(db, indexes, claims, "single", List.of("id"), source, snapshot, table.schema());
             assertThat(selectable(indexes)).isEmpty();
 
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
@@ -120,19 +119,14 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                 try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(indexes, services, resolver,
                         config, new MaintenanceLeaderElection(new InMemoryDistributedLease(), "test")), null)) {
                     checker.checkAll();
-                    if (!automatic) {
-                        assertThat(selectable(indexes)).isEmpty();
-                        var refresh = new IndexGenerationRefresher(
-                                new IndexCommitContext(indexes, services, resolver), null);
-                        for (String id : List.of(INDEX, "single")) {
-                            var stale = indexes.findIndex(id).orElseThrow();
-                            assertThat(stale.state()).isEqualTo(IndexState.STALE);
-                            assertThat(stale.staleReason()).isEqualTo("exact_scalar_source_required");
-                            assertThat(refresh.refresh(stale, new IndexRefreshInput(snapshot,
-                                    List.of(new DataFileInfo(source.location(), source.recordCount(),
-                                            source.fileSizeInBytes(), "parquet")),
-                                    List.of(source.location()), true))).isTrue();
-                        }
+                    assertThat(selectable(indexes)).isEmpty();
+                    for (String id : List.of(INDEX, "single")) {
+                        var stale = indexes.findIndex(id).orElseThrow();
+                        assertThat(stale.state()).isEqualTo(IndexState.STALE);
+                        assertThat(stale.staleReason()).isEqualTo(
+                                org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
+                        assertThat(indexes.findIndexGenerationSnapshotReservation(id, 1, snapshot)).isEmpty();
+                        rebuild(indexes, services, registry, resolver, id);
                     }
                     verify(indexes, serializer, table, 1, List.of(oldA, b));
                     assertThat(selectable(indexes)).containsExactlyInAnyOrder("single", INDEX);
@@ -144,7 +138,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                     assertThat(indexes.findActiveIndexGeneration("single").orElseThrow().sourceId())
                             .isNotEqualTo("single");
                     assertThat(indexes.findActiveIndexGeneration("single").orElseThrow().format().writerBuildId())
-                            .isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+                            .isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
                     var single = indexes.getIndexFileMappings("single").stream()
                             .filter(mapping -> mapping.generation() == 1).findFirst().orElseThrow();
                     assertThat(single.indexFilePath()).isNotEqualTo("old:single");
@@ -211,7 +205,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
             var source = file(table, "shared", List.of(item));
             table.newAppend().appendFile(source).commit();
             String snapshot = Long.toString(table.currentSnapshot().snapshotId());
-            seedLegacy(indexes, claims, INDEX, COLUMNS, source, snapshot, table.schema());
+            seedLegacy(db, indexes, claims, INDEX, COLUMNS, source, snapshot, table.schema());
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(configuration), Set.of());
             var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(db),
                     descriptor -> new ConnectorCatalogHandle(descriptor, connector), null, null);
@@ -230,6 +224,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                             new MaintenanceLeaderElection(new InMemoryDistributedLease(), "test")), null)) {
                 var services = new IndexBuildServices(builds, null);
                 checker.checkAll();
+                rebuild(indexes, services, registry, resolver, INDEX);
                 verify(indexes, serializer, table, 1, List.of(item));
                 var base = indexes.findIndex(INDEX).orElseThrow();
                 var accessors = org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority.forDescriptor(
@@ -276,13 +271,14 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                     var event = new IndexCommitHandler.MergedCommitFiles(TENANT, "cat", "db", "items",
                             List.of(), List.of(), org.pangrova.connector.api.enums.CommitEventType.APPEND,
                             snapshot, Sha256Digests.sha256Hex("same-snapshot-replay"));
-                    var refresh = handler.resolveRefreshInput(indexes, metadata, base, event);
-                    assertThat(refresh).isNotNull();
-                    assertThat(refresh.forceReplacement()).isTrue();
-                    assertThat(refresh.addedFiles()).containsExactlyElementsOf(
-                            accessors.selectedScalarFiles("cat", current));
+                    assertThat(handler.resolveRefreshInput(indexes, metadata, base, event)).isNull();
                 }
                 checker.checkAll();
+                assertThat(indexes.findIndex(INDEX).orElseThrow().staleReason()).isEqualTo(
+                        org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
+                assertThat(indexes.findActiveIndexGeneration(INDEX)).contains(oldPublication);
+                assertThat(indexes.findIndexGenerationSnapshotReservation(INDEX, 2, snapshot)).isEmpty();
+                rebuild(indexes, services, registry, resolver, INDEX);
                 verify(indexes, serializer, replacement, 2, List.of(item));
                 assertThat(indexes.findActiveIndexGeneration(INDEX).orElseThrow().sourceId())
                         .isEqualTo(current.sourceIdentity());
@@ -328,7 +324,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
         var active = indexes.findActiveIndexGeneration(INDEX).orElseThrow();
         assertThat(active.sourceSnapshot()).isEqualTo(Long.toString(table.currentSnapshot().snapshotId()));
         assertThat(active.generation()).isEqualTo(generation);
-        assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+        assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
         var keys = new ArrayList<Comparable<?>>();
         for (var m : indexes.getIndexFileMappings(INDEX)) {
             if (m.generation() != generation) continue;
@@ -340,7 +336,22 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
         assertThat(keys).containsExactlyInAnyOrderElementsOf(expected.stream().map(Item::key).toList());
     }
 
-    private static void seedLegacy(JdbcIndexMetadataStore indexes, JdbcIndexBuildClaimRepository claims,
+    private static void rebuild(JdbcIndexMetadataStore indexes, IndexBuildServices services,
+            CatalogRegistry registry, ConnectorAccessorResolver resolver, String name) {
+        try (var ddl = new org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor(
+                new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver),
+                null, null)) {
+            ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(name,
+                    org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")),
+                    new org.pangrova.query.api.session.QuerySession("scalar-owner-rebuild", Map.of(),
+                            new org.pangrova.security.api.identity.UserIdentity(
+                                    "builder", Set.of(), Map.of(), Instant.EPOCH), TENANT, java.util.Optional.empty(),
+                            new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()));
+        }
+    }
+
+    private static void seedLegacy(DataSource db, JdbcIndexMetadataStore indexes,
+                                   JdbcIndexBuildClaimRepository claims,
                                    String id, List<String> columns, DataFile data, String snapshot, Schema schema) {
         Instant created = Instant.parse("2026-01-01T00:00:00Z");
         var desc = new IndexDescriptor(id, id, "cat", "db", "items", columns, IndexType.BTREE, Map.of(),
@@ -351,10 +362,9 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
         assertThat(claims.tryClaim(id, 0, "old-writer", Instant.now())).isTrue();
         indexes.registerIndexFile("old-writer", new IndexFileMapping(id, data.location(), "old:" + id,
                 data.recordCount(), 1, "a".repeat(64), 0, snapshot, 0, created, 0));
-        indexes.publishIndexGeneration(new IndexPublicationRequest(id, id, 0, snapshot, "BTREE",
-                new IndexGenerationFormat(ScalarIndexArtifactFormat.ID, ScalarIndexArtifactFormat.MAJOR,
-                        ScalarIndexArtifactFormat.MINOR, ScalarIndexArtifactFormat.SCHEMA_SHA256,
-                        columns.size() > 1 ? "unqualified-declared-projection"
-                                : "unqualified-source-writer"), 1, created, created.plusSeconds(1)));
+        indexes.publishIndexGeneration(new IndexPublicationRequest(id, id, "a".repeat(64), 0, snapshot, "BTREE",
+                IndexGenerationFormat.currentScalar(), 1, created, created.plusSeconds(1)));
+        ScalarHistoricalPublicationFixture.makeHistorical(db, id,
+                columns.size() > 1 ? "unqualified-declared-projection" : "unqualified-source-writer");
     }
 }

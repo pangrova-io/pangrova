@@ -8,21 +8,76 @@ import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
+import org.pangrova.coordinator.indexing.ScalarSelectedSource;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
-import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
+import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 
 import java.util.Optional;
 
 /** Exact selected-source provenance for scalar maintenance, independent of numeric snapshot IDs. */
 final class ScalarPublicationSource {
+    enum Observation { QUALIFIED, UNQUALIFIED, UNAVAILABLE }
+
     private ScalarPublicationSource() {}
+
+    /**
+     * Authenticates the original physical owner using the exact immutable
+     * header, independently of reusable artifact mappings or snapshot expiry.
+     * An unknown historical writer never grants rebinding.
+     */
+    static Observation observe(IndexDescriptor descriptor, IndexGenerationManifest active,
+            ScalarSelectedSource target) {
+        if (active == null) {
+            return descriptor.lastIndexedSnapshotId() == null ? Observation.QUALIFIED : Observation.UNAVAILABLE;
+        }
+        if (!active.indexId().equals(descriptor.indexId()) || active.generation() != descriptor.generation()
+                || !active.sourceSnapshot().equals(descriptor.lastIndexedSnapshotId())) {
+            return Observation.UNAVAILABLE;
+        }
+        if (!active.format().isExactScalar(descriptor.indexType(), active.artifactType())
+                || active.scalarSourceAuthority().filter(authority -> authority.verifies(active)).isEmpty()) {
+            return Observation.UNQUALIFIED;
+        }
+        String snapshot = target.selection().snapshotId().isPresent()
+                ? Long.toString(target.selection().snapshotId().orElseThrow()) : "";
+        String originalOwner = active.scalarSourceAuthority().orElseThrow().ownerIdentity();
+        if (active.sourceSnapshot().equals(snapshot)) {
+            return active.sourceId().equals(target.selection().sourceIdentity())
+                    && originalOwner.equals(target.ownerIdentity()) ? Observation.QUALIFIED : Observation.UNQUALIFIED;
+        }
+        return originalOwner.equals(target.ownerIdentity()) ? Observation.QUALIFIED : Observation.UNQUALIFIED;
+    }
+
+    static Observation observeCurrent(IndexMetadataStore store, IndexDescriptor descriptor,
+            IndexGenerationManifest active, ConnectorAccessorResolver accessors) {
+        var selected = current(descriptor, accessors).orElse(null);
+        if (selected == null || selected.schemaIdentity().isEmpty()) return Observation.UNAVAILABLE;
+        var observation = IndexSourceSelection.matchesDeclaration(descriptor, selected)
+                ? observe(descriptor, active, capture(descriptor, accessors, selected))
+                : Observation.UNQUALIFIED;
+        if (!current(descriptor, accessors).filter(value -> IndexSourceSelection.sameSelection(selected, value))
+                .isPresent()
+                || !store.findActiveIndexGeneration(descriptor.indexId()).equals(Optional.ofNullable(active))
+                || !store.findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent()) {
+            return Observation.UNAVAILABLE;
+        }
+        return observation;
+    }
+
+    static ScalarSelectedSource capture(IndexDescriptor descriptor, ConnectorAccessorResolver accessors,
+            ConnectorReadSelection selected) {
+        String snapshot = selected.snapshotId().isPresent() ? Long.toString(selected.snapshotId().orElseThrow()) : "";
+        return ScalarSelectedSource.capture(
+                descriptor.withBuildSnapshotId(snapshot, descriptor.updatedAt()), accessors, selected);
+    }
 
     static Optional<ConnectorReadSelection> retained(
             IndexDescriptor descriptor, IndexGenerationManifest active, ConnectorAccessorResolver accessors,
             SnapshotAwareMetadata metadata) {
         if (active.generation() != descriptor.generation() || active.sourceSnapshot().isBlank()
-                || !active.format().isExactScalar(descriptor.indexType(), active.artifactType())) {
+                || !active.format().isExactScalar(descriptor.indexType(), active.artifactType())
+                || active.scalarSourceAuthority().filter(authority -> authority.verifies(active)).isEmpty()) {
             return Optional.empty();
         }
         try {
@@ -32,9 +87,22 @@ final class ScalarPublicationSource {
         } catch (SnapshotExpiredException expired) {
             return Optional.empty();
         }
-        var selected = accessors.selectScalarRead(
-                descriptor.withBuildSnapshotId(active.sourceSnapshot(), descriptor.updatedAt()));
-        if (!active.sourceId().equals(selected.sourceIdentity()) || !matchesDeclaration(descriptor, selected)) {
+        final ConnectorReadSelection selected;
+        try {
+            selected = accessors.selectScalarRead(
+                    descriptor.withBuildSnapshotId(active.sourceSnapshot(), descriptor.updatedAt()));
+        } catch (SnapshotExpiredException expired) {
+            return Optional.empty();
+        } catch (ConnectorException unavailable) {
+            return switch (unavailable.getErrorCode()) {
+                case CONNECTOR_SNAPSHOT_NOT_FOUND, CONNECTOR_UNSUPPORTED_OPERATION -> Optional.empty();
+                default -> throw unavailable;
+            };
+        }
+        if (!active.sourceId().equals(selected.sourceIdentity())
+                || !IndexSourceSelection.matchesDeclaration(descriptor, selected)
+                || accessors.emptySelectedSourceIdentity(descriptor.catalogName(), selected)
+                        .filter(active.scalarSourceAuthority().orElseThrow().ownerIdentity()::equals).isEmpty()) {
             return Optional.empty();
         }
         return Optional.of(selected);
@@ -48,7 +116,7 @@ final class ScalarPublicationSource {
         } catch (ConnectorException unavailable) {
             return switch (unavailable.getErrorCode()) {
                 case CONNECTOR_TABLE_NOT_FOUND, CONNECTOR_SNAPSHOT_NOT_FOUND, CONNECTOR_UNSUPPORTED_OPERATION ->
-                        Optional.empty();
+                    Optional.empty();
                 default -> throw unavailable;
             };
         }
@@ -60,7 +128,9 @@ final class ScalarPublicationSource {
                 || active.generation() != descriptor.generation()
                 || !active.sourceSnapshot().isEmpty()
                 || !"".equals(descriptor.lastIndexedSnapshotId())
-                || !active.format().isExactScalar(descriptor.indexType(), active.artifactType())) {
+                || !active.format().isExactScalar(descriptor.indexType(), active.artifactType())
+                || active.scalarSourceAuthority().filter(authority -> authority.verifies(active)
+                    && active.sourceId().equals(authority.ownerIdentity())).isEmpty()) {
             return false;
         }
         return true;
@@ -68,30 +138,14 @@ final class ScalarPublicationSource {
 
     static boolean matchesEmptyBase(IndexDescriptor descriptor, IndexGenerationManifest active,
             ConnectorAccessorResolver accessors, ConnectorReadSelection target) {
-        if (!exactEmptyBase(descriptor, active) || !matchesDeclaration(descriptor, target)) return false;
+        if (!exactEmptyBase(descriptor, active)
+                || !IndexSourceSelection.matchesDeclaration(descriptor, target)) return false;
         if (target.state() == ReadSnapshotState.EMPTY) {
             return active.sourceId().equals(target.sourceIdentity());
         }
         return target.state() == ReadSnapshotState.SNAPSHOT
-                && accessors.emptyScalarSourceIdentity(descriptor.catalogName(), target)
+                && accessors.emptySelectedSourceIdentity(descriptor.catalogName(), target)
                         .filter(active.sourceId()::equals).isPresent();
-    }
-
-    static boolean sameSelection(ConnectorReadSelection left, ConnectorReadSelection right) {
-        return left.state() == right.state() && left.snapshotId().equals(right.snapshotId())
-                && left.sourceIdentity().equals(right.sourceIdentity())
-                && left.schemaIdentity().equals(right.schemaIdentity());
-    }
-
-    static boolean matchesDeclaration(IndexDescriptor descriptor, ConnectorReadSelection source) {
-        return source.schemaIdentity().map(schema -> {
-            try {
-                return IndexSchemaFingerprint.of(descriptor.columnNames(), schema.fields())
-                        .equals(descriptor.sourceSchemaFingerprint());
-            } catch (IllegalArgumentException missingField) {
-                return false;
-            }
-        }).orElse(false);
     }
 
     /**

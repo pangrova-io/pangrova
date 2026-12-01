@@ -1,6 +1,6 @@
 package org.pangrova.filesystem.s3.object;
 
-import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 
 import java.time.Duration;
@@ -41,7 +41,7 @@ public final class ObjectStoreS3ClientPolicy {
                         .maxAttempts(1).build());
             }
         });
-        builder.httpClientBuilder(ApacheHttpClient.builder()
+        builder.httpClientBuilder(Apache5HttpClient.builder()
                 .maxConnections(MAX_CONNECTIONS)
                 .connectionTimeout(CONNECT_TIMEOUT)
                 .connectionAcquisitionTimeout(CONNECTION_ACQUISITION_TIMEOUT)

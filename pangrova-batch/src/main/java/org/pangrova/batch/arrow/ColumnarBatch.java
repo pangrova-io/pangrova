@@ -107,13 +107,13 @@ public final class ColumnarBatch implements ReadableBatch {
         }
     }
 
-    /** @return ordered names (duplicates in source streams are preserved) */
+    /** {@return ordered names (duplicates in source streams are preserved)} */
     public List<String> columns() {
         ensureOpen();
         return columns;
     }
 
-    /** @return number of rows, including zero for a schema-bearing empty batch */
+    /** {@return number of rows, including zero for a schema-bearing empty batch} */
     public int rowCount() {
         ensureOpen();
         return owner == null ? root.getRowCount() : owner.rowCount();

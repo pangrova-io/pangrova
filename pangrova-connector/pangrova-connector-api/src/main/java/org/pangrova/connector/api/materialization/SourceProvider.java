@@ -16,9 +16,9 @@ import org.pangrova.common.api.annotation.Stable;
  * {@link MaterializationSourceException} rather than return an empty or
  * optimistic result. The kernel converts those failures into
  * {@code INCREMENTAL_UNSUPPORTED} or a failed attempt; there is no implicit
- * fallback to a weaker execution mode.
+ * fallback to a weaker execution mode.</p>
  *
- * <p>Implementations must be thread-safe.
+ * <p>Implementations must be thread-safe.</p>
  */
 @Stable(since = "1.0")
 public interface SourceProvider {
@@ -45,7 +45,7 @@ public interface SourceProvider {
      * <p>Planning uses this to verify that a definition exposes every
      * partition column before offering partition replacement. A source
      * without identity partitioning, or a connector that cannot prove
-     * partition replacement, returns an empty list.
+     * partition replacement, returns an empty list.</p>
      *
      * @param source source table
      * @return partition column names, empty when partition replacement is unavailable
@@ -61,7 +61,7 @@ public interface SourceProvider {
      * fingerprint, and pinnability. A token that does not designate an
      * existing immutable snapshot must fail with
      * {@link MaterializationSourceException}; a provider must never substitute
-     * the current snapshot for the requested token.
+     * the current snapshot for the requested token.</p>
      *
      * @param source source table
      * @param tenant tenant on whose behalf the source is read
@@ -95,7 +95,7 @@ public interface SourceProvider {
      * planner; the returned token must use
      * {@link SourceSnapshotRef#EMPTY_TOKEN_PREFIX} so the kernel can recognize
      * that no snapshot selector exists. A provider that cannot retain or
-     * verify the empty state must fail with {@link MaterializationSourceException}.
+     * verify the empty state must fail with {@link MaterializationSourceException}.</p>
      *
      * @param source source table
      * @param tenant tenant on whose behalf the source is read
@@ -118,7 +118,7 @@ public interface SourceProvider {
      * twice under different owners must create two independent holds; pinning
      * twice under the same owner is idempotent. If the requested snapshot is
      * no longer available, the provider must fail with
-     * {@link MaterializationSourceException} instead of pinning a newer one.
+     * {@link MaterializationSourceException} instead of pinning a newer one.</p>
      *
      * @param source source table
      * @param tenant tenant on whose behalf the source is read

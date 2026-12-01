@@ -21,7 +21,7 @@ import java.util.regex.Pattern;
 /**
  * Entry point for the Pangrova command-line SQL shell.
  *
- * <p>Usage:
+ * <p>Usage:</p>
  * <pre>
  *   java -jar pangrova-client-cli-0.1.0-SNAPSHOT-exec.jar --host localhost --port 8080
  * </pre>

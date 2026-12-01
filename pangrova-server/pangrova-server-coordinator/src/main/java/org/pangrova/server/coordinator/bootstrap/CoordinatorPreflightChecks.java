@@ -15,7 +15,7 @@ import java.sql.SQLException;
  * <p>These fail fast on misconfiguration that would otherwise surface much later
  * as a confusing runtime error: an unreachable metadata store looks like a query
  * failure, and a loopback advertised host looks like workers silently ignoring
- * the coordinator.
+ * the coordinator.</p>
  */
 final class CoordinatorPreflightChecks {
 

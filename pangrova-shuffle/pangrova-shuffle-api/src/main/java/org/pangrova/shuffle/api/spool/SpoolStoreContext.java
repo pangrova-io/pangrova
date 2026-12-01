@@ -10,7 +10,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>Carries the selected store name and the resolved {@code spool.*} configuration so a backend can
  * read its own settings (base directory, bucket, min-object-bytes, ...) without coupling the SPI to a
- * concrete config type used by spool-backed implementations.
+ * concrete config type used by spool-backed implementations.</p>
  */
 @Experimental(reason = "ADR-002 D6 persistent-plane spool SPI; evolving alongside D4 providers")
 public final class SpoolStoreContext {

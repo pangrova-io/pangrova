@@ -21,7 +21,7 @@ import java.util.function.Consumer;
  * on completion or error.
  *
  * <p>Concurrency strategy: stateless -- all mutable state lives in TaskInfo. Thread safety
- * delegated to TaskManager's ConcurrentHashMap registry and per-task AtomicReference state.
+ * delegated to TaskManager's ConcurrentHashMap registry and per-task AtomicReference state.</p>
  *
  * <p><b>Task 188 -- Thread pool separation:</b> The completion monitor runs on a dedicated
  * orchestration executor pool ({@code WorkerTaskBootstrap.createOrchestrationExecutor}) that is
@@ -31,7 +31,7 @@ import java.util.function.Consumer;
  * java.util.concurrent.ThreadPoolExecutor} with {@link
  * java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy} as the saturation strategy -- if all
  * orchestration threads are busy, the submitting thread runs the monitor task inline rather than
- * deadlocking.
+ * deadlocking.</p>
  */
 @ThreadSafe
 public final class TaskCompletionMonitor {

@@ -9,7 +9,7 @@ import org.slf4j.MDC;
  * Sets trace_id, span_id, and query_id into SLF4J MDC for log correlation.
  *
  * <p>Thread propagation: use {@link #snapshot()} to capture the current MDC state
- * and {@link #restore(Map)} to apply it on a different thread (e.g., via TaskDecorator).
+ * and {@link #restore(Map)} to apply it on a different thread (e.g., via TaskDecorator).</p>
  */
 public final class LogContext {
 

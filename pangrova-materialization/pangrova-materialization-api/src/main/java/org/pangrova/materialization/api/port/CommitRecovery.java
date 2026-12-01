@@ -12,7 +12,7 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * holds an exact commit for the reserved candidate, {@link Uncommitted} means
  * the connector proves that no commit exists, and {@link Unknown} is used for
  * every weaker observation. The kernel never treats a timeout or an empty
- * lookup as proof of an uncommitted attempt.
+ * lookup as proof of an uncommitted attempt.</p>
  */
 @Experimental
 public interface CommitRecovery {

@@ -8,7 +8,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * <p>Verification is a mandatory gate before publication. Implementations
  * check that the exact commit fingerprint exists, that its ancestry reaches the
  * expected base generation, and that the committed manifest hash matches the
- * receipt. A failure must throw; it must never return an optimistic verdict.
+ * receipt. A failure must throw; it must never return an optimistic verdict.</p>
  */
 @Experimental
 public interface PublicationVerifier {

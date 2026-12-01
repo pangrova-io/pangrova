@@ -59,7 +59,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
  * materialization JDBC adapters.
  *
  * <p>Every mapper re-derives and re-checks persisted fingerprints so a
- * corrupted row fails closed instead of becoming a domain object.
+ * corrupted row fails closed instead of becoming a domain object.</p>
  */
 final class JdbcMaterializationRows {
 

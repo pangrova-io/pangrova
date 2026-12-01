@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.file.api.importing.StageImportRows;
@@ -35,6 +37,7 @@ public final class StageImportWriteAdmission {
         var permit = session.stageImportWrite().orElseThrow(StageImportWriteAdmission::denied);
         var job = jobs.owned(permit.importId(), permit.parentAnchor());
         var submission = job.submission();
+        if (submission.publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
         requireJob(job, session);
         var actor = authority.current(submission);
         if (actor == null || !submission.principal().equals(actor.principal()) || !actor.groups().isEmpty()) {

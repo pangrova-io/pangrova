@@ -16,10 +16,10 @@ import org.pangrova.observability.api.tracing.TracingProvider;
  *
  * <p>Enables the Flight hop (worker-to-worker shuffle, coordinator-to-worker result fetch)
  * to propagate the distributed trace. Without this interceptor, outbound Flight RPCs
- * start a new trace root on the receiving side, breaking the end-to-end trace chain.
+ * start a new trace root on the receiving side, breaking the end-to-end trace chain.</p>
  *
  * <p>Paired with {@link FlightSpanInterceptor} on the server side which extracts the
- * injected context and creates a child SERVER span.
+ * injected context and creates a child SERVER span.</p>
  */
 public final class FlightClientTracingInterceptor implements ClientInterceptor {
 

@@ -3,6 +3,7 @@ package org.pangrova.worker.http;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.pangrova.common.file.StagePreparationCapability;
 import jakarta.ws.rs.ext.ContextResolver;
 import org.pangrova.transport.http.EmbeddedHttpServerFactory;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -32,6 +33,7 @@ import org.glassfish.jersey.servlet.ServletContainer;
 
 import java.nio.file.Path;
 import java.util.EnumSet;
+import java.util.Optional;
 
 /**
  * Embedded HTTP server for Worker task operations and health checks.
@@ -270,6 +272,12 @@ public final class WorkerHttpServer {
     /** Zero means no private mTLS task listener is configured. */
     public int getCopyTaskTlsPort() {
         return copyTaskTlsConnector == null ? 0 : copyTaskTlsConnector.getLocalPort();
+    }
+
+    /** Advertises only after the real private task connector has started with its assembled Stage owner. */
+    public Optional<StagePreparationCapability> stagePreparationCapability() {
+        if (!server.isStarted() || getCopyTaskTlsPort() <= 0 || copyStageLeases == null) return Optional.empty();
+        return copyStageLeases.stagePreparationCapability();
     }
 
     private static ResourceConfig buildResourceConfig(

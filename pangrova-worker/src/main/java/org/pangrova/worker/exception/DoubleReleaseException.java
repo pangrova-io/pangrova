@@ -6,7 +6,7 @@ package org.pangrova.worker.exception;
  * or duplicate release of the same allocation.
  * <p>
  * This is a fail-fast signal — the pool refuses to let usage go negative,
- * preserving memory accounting integrity.
+ * preserving memory accounting integrity.</p>
  */
 public final class DoubleReleaseException extends RuntimeException {
 

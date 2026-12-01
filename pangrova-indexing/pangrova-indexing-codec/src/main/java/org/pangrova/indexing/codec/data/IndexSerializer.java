@@ -16,12 +16,12 @@ import java.util.zip.CRC32;
 /**
  * Serializes and deserializes {@link IndexData} with a common binary header.
  *
- * <p>Wire format:
+ * <p>Wire format:</p>
  * <pre>
  * [magic: 4B] [version: 2B] [typeStableId: 2B] [reserved: 4B] [payloadLen: 4B] [payload: N B] [crc32: 4B]
  * </pre>
  *
- * <p>Delegates type-specific serialization to {@link TypeSerializer} implementations.
+ * <p>Delegates type-specific serialization to {@link TypeSerializer} implementations.</p>
  */
 public final class IndexSerializer {
 
@@ -91,7 +91,7 @@ public final class IndexSerializer {
      * Deserializes index data from bytes, validating header and CRC32.
      *
      * <p>Returns {@link Optional#empty()} with a WARN log if the format version
-     * is newer than {@link #CURRENT_FORMAT_VERSION} (forward-compatible skip).
+     * is newer than {@link #CURRENT_FORMAT_VERSION} (forward-compatible skip).</p>
      *
      * @param bytes the serialized bytes
      * @return the deserialized index data, or empty if version is unsupported

@@ -8,6 +8,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
@@ -46,7 +47,7 @@ public final class PaimonCatalogSystemTables {
         SNAPSHOTS, SCHEMAS, OPTIONS, MANIFESTS, FILES, PARTITIONS
     }
 
-    /** Return the original Paimon 1.4.1 system-table schema for these exact views. */
+    /** Return the official Paimon 2.1.1 system-table schema for these exact views. */
     public static RowType rowType(View view) {
         return switch (view) {
             case SNAPSHOTS -> SnapshotsTable.TABLE_TYPE;
@@ -108,14 +109,16 @@ public final class PaimonCatalogSystemTables {
     }
 
     // SDK equality filters for snapshots and schemas are range filters and can enumerate earliest/latest.
-    // Map the exact official 1.4.1 row schemas from immutable typed objects instead. Parity is tested.
+    // Map the exact official 2.1.1 row schemas from immutable typed objects instead. Parity is tested.
     static InternalRow snapshotRow(Snapshot snapshot) {
         return GenericRow.of(snapshot.id(), snapshot.schemaId(), text(snapshot.commitUser()),
-                snapshot.commitIdentifier(), text(snapshot.commitKind().name()), timestamp(snapshot.timeMillis()),
+                snapshot.commitIdentifier(), text(snapshot.commitKind().toString()), timestamp(snapshot.timeMillis()),
                 text(snapshot.baseManifestList()), text(snapshot.deltaManifestList()),
                 text(snapshot.changelogManifestList()),
                 snapshot.totalRecordCount(), snapshot.deltaRecordCount(), snapshot.changelogRecordCount(),
-                snapshot.watermark(), snapshot.nextRowId());
+                snapshot.watermark(), snapshot.nextRowId(),
+                snapshot.operation() == null ? null : text(snapshot.operation().toString()),
+                text(snapshot.writerVersion()));
     }
 
     static InternalRow schemaRow(TableSchema schema) {
@@ -156,7 +159,7 @@ public final class PaimonCatalogSystemTables {
             this.view = view;
             manifestRoot = head.tableRoot() + "/manifest/";
             expectedRecords = snapshot.totalRecordCount();
-            String schema = new org.apache.paimon.schema.SchemaManager(null, new Path(head.tableRoot()), head.branch())
+            String schema = new FileSystemSchemaManager(null, new Path(head.tableRoot()), head.branch())
                     .toSchemaPath(snapshot.schemaId()).toString();
             for (var receipt : receipts) {
                 String uri = receipt.uri();

@@ -3,16 +3,28 @@ package org.pangrova.client.cli;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.arrow.flight.CallStatus;
+import org.apache.arrow.flight.FlightServer;
+import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.NoOpFlightProducer;
+import org.apache.arrow.flight.Ticket;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SubmitQueryResponse;
+import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -34,6 +46,8 @@ class CliQueryJobTest {
     private static final String ROUTE_TICKET = "synthetic-owner-fixture";
     private static final String TOKEN = "query-fixture";
     private static final String SQL = "SELECT 1";
+    private static final String RESULT_TICKET = "fixture-result-ticket";
+    private static final String LONG_VALUE = "warehouse".repeat(20);
 
     @Test
     void crossProcessSubmitObservationCancelAndDrainRetainTheSameOwnerReceipt(@TempDir Path directory)
@@ -170,6 +184,175 @@ class CliQueryJobTest {
         }
     }
 
+    @Test
+    void actualDetachedArrowExportPublishesOnlyAfterDurableClaimEofTerminalAndDrain(@TempDir Path directory)
+            throws Exception {
+        Path receipt = directory.resolve("job.json");
+        Path output = directory.resolve("result.arrow");
+        try (var fixture = new Fixture(receipt)) {
+            fixture.enableResult(ResultMode.STREAM);
+            assertThat(process(fixture, directory, receipt, "submit", "--file", sql(directory).toString()).exit())
+                    .isZero();
+            Files.writeString(output, "caller-existing");
+            int observations = fixture.observations.size();
+            var refused = consume(fixture, directory, receipt, output, "10s");
+            assertThat(refused.exit()).isNotZero();
+            assertThat(Files.readString(output)).isEqualTo("caller-existing");
+            assertThat(fixture.observations).hasSize(observations);
+            assertThat(fixture.resultCalls).hasValue(0);
+            Files.delete(output); // This is the isolated test's own fixture file.
+            var consumed = consume(fixture, directory, receipt, output, "10s");
+            assertThat(consumed.exit()).as(consumed.stderr()).isZero();
+            var result = json(consumed.stdout());
+            assertThat(result.get("result_consumption").textValue()).isEqualTo("CONSUMED");
+            assertThat(result.get("state").textValue()).isEqualTo("FINISHED");
+            assertThat(result.get("drained").booleanValue()).isTrue();
+            assertThat(result.get("result_rows").longValue()).isEqualTo(4L);
+            assertThat(result.get("result_bytes").longValue()).isEqualTo(Files.size(output));
+            String digest = Sha256Digests.sha256Hex(Files.readAllBytes(output));
+            assertThat(result.get("result_sha256").textValue()).isEqualTo(digest);
+            assertThat(consumed.stdout()).doesNotContain(ROUTE_TICKET, RESULT_TICKET, TOKEN);
+            assertThat(Files.getPosixFilePermissions(output)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
+            var evidence = QueryJobReceipt.readEvidence(Files.readString(receipt));
+            assertThat(evidence.submission()).isEqualTo(fixture.submission());
+            assertThat(evidence.consumption().state()).isEqualTo(QueryJobReceipt.ResultState.CONSUMED);
+            assertThat(evidence.consumption().sha256()).isEqualTo(digest);
+            assertActualIpc(output, false);
+            assertThat(fixture.resultCalls).hasValue(1);
+            assertThat(fixture.cancelCalls).hasValue(0);
+            assertThat(fixture.submitCalls).hasValue(1);
+            assertThat(fixture.claimObserved).isTrue();
+            int calls = fixture.observations.size();
+            var duplicate = consume(fixture, directory, receipt, directory.resolve("another.arrow"), "10s");
+            assertThat(duplicate.exit()).isNotZero();
+            assertThat(duplicate.stdout()).isEmpty();
+            assertThat(fixture.observations).hasSize(calls);
+            assertThat(fixture.resultCalls).hasValue(1);
+            // Existing status controls still use the exact accepted submission after consumption.
+            assertThat(process(fixture, directory, receipt, "status").exit()).isZero();
+            assertThat(noDrafts(directory)).isTrue();
+        }
+    }
+
+    @Test
+    void actualEmptyIpcAndResultlessOperationRemainDistinct(@TempDir Path directory) throws Exception {
+        Path emptyReceipt = directory.resolve("empty.json");
+        Path empty = directory.resolve("empty.arrow");
+        try (var fixture = new Fixture(emptyReceipt)) {
+            fixture.enableResult(ResultMode.EMPTY);
+            assertThat(process(fixture, directory, emptyReceipt, "submit", "--file", sql(directory).toString())
+                    .exit()).isZero();
+            var consumed = consume(fixture, directory, emptyReceipt, empty, "10s");
+            assertThat(consumed.exit()).as(consumed.stderr()).isZero();
+            assertThat(json(consumed.stdout()).get("result_rows").longValue()).isZero();
+            assertActualIpc(empty, true);
+        }
+        Path noneReceipt = directory.resolve("none.json");
+        Path none = directory.resolve("none.arrow");
+        try (var fixture = new Fixture(noneReceipt)) {
+            fixture.enableResult(ResultMode.NO_RESULT);
+            assertThat(process(fixture, directory, noneReceipt, "submit", "--file", sql(directory).toString())
+                    .exit()).isZero();
+            var consumed = consume(fixture, directory, noneReceipt, none, "10s");
+            assertThat(consumed.exit()).as(consumed.stderr()).isZero();
+            assertThat(json(consumed.stdout()).get("result_consumption").textValue()).isEqualTo("NO_RESULT");
+            assertThat(json(consumed.stdout()).get("result_rows").isNull()).isTrue();
+            assertThat(Files.exists(none)).isFalse();
+            assertThat(fixture.resultCalls).hasValue(0);
+            assertThat(QueryJobReceipt.readEvidence(Files.readString(noneReceipt)).consumption().state())
+                    .isEqualTo(QueryJobReceipt.ResultState.NO_RESULT);
+        }
+    }
+
+    @Test
+    void partialFlightTerminalFailureAndDrainDeadlineNeverPublishOrReplay(@TempDir Path directory)
+            throws Exception {
+        for (ResultMode mode : List.of(ResultMode.PARTIAL, ResultMode.TERMINAL_FAILED,
+                ResultMode.TERMINAL_MISMATCH, ResultMode.DRAIN_PENDING)) {
+            Path receipt = directory.resolve(mode + ".json");
+            Path output = directory.resolve(mode + ".arrow");
+            try (var fixture = new Fixture(receipt)) {
+                fixture.enableResult(mode);
+                assertThat(process(fixture, directory, receipt, "submit", "--file", sql(directory).toString())
+                        .exit()).isZero();
+                var failed = consume(fixture, directory, receipt, output,
+                        mode == ResultMode.DRAIN_PENDING ? "3s" : "10s");
+                assertThat(failed.exit()).as(mode + " " + failed.stderr()).isNotZero();
+                assertThat(failed.stdout()).isEmpty();
+                assertThat(Files.exists(output)).isFalse();
+                var evidence = QueryJobReceipt.readEvidence(Files.readString(receipt));
+                assertThat(evidence.consumption().state()).isEqualTo(QueryJobReceipt.ResultState.CLAIM_UNCONFIRMED);
+                assertThat(fixture.resultCalls).hasValue(1);
+                assertThat(fixture.claimObserved).isTrue();
+                assertThat(fixture.cancelCalls).hasValue(0);
+                assertThat(noDrafts(directory)).isTrue();
+                int observations = fixture.observations.size();
+                var duplicate = consume(fixture, directory, receipt, directory.resolve("replay-" + mode + ".arrow"),
+                        "10s");
+                assertThat(duplicate.exit()).isNotZero();
+                assertThat(fixture.observations).hasSize(observations);
+                assertThat(fixture.resultCalls).hasValue(1);
+                assertThat(fixture.submitCalls).hasValue(1);
+            }
+        }
+    }
+
+    @Test
+    void preClaimTimeoutRemainsUnstartedAndInvalidConsumeOptionsAreLocal(@TempDir Path directory) throws Exception {
+        Path receipt = directory.resolve("job.json");
+        Path output = directory.resolve("result.arrow");
+        try (var fixture = new Fixture(receipt)) {
+            assertThat(process(fixture, directory, receipt, "submit", "--file", sql(directory).toString()).exit())
+                    .isZero();
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(arguments(fixture, receipt, "consume",
+                    "--query-job-output", output.toString()))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(arguments(fixture, receipt, "status",
+                    "--query-job-output", output.toString()))).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(arguments(fixture, receipt, "consume",
+                    "--query-job-output", output.toString(), "--query-job-timeout", "1s", "--file",
+                    sql(directory).toString()))).isInstanceOf(IllegalArgumentException.class);
+            var timeout = consume(fixture, directory, receipt, output, "1s");
+            assertThat(timeout.exit()).isNotZero();
+            assertThat(timeout.stdout()).isEmpty();
+            assertThat(Files.exists(output)).isFalse();
+            assertThat(QueryJobReceipt.readEvidence(Files.readString(receipt)).consumption().state())
+                    .isEqualTo(QueryJobReceipt.ResultState.NOT_STARTED);
+            assertThat(fixture.resultCalls).hasValue(0);
+            assertThat(fixture.cancelCalls).hasValue(0);
+        }
+    }
+
+    private static ProcessReceipt consume(Fixture fixture, Path directory, Path receipt, Path output, String timeout)
+            throws Exception {
+        return process(fixture, directory, receipt, "consume", "--query-job-output", output.toString(),
+                "--query-job-timeout", timeout);
+    }
+
+    private static boolean noDrafts(Path directory) throws IOException {
+        try (var entries = Files.list(directory)) {
+            return entries.noneMatch(path -> path.getFileName().toString().endsWith(".partial"));
+        }
+    }
+
+    private static void assertActualIpc(Path output, boolean empty) throws IOException {
+        try (var allocator = new RootAllocator(8L * 1024 * 1024); var input = Files.newInputStream(output);
+                var reader = new ArrowStreamReader(input, allocator)) {
+            var root = reader.getVectorSchemaRoot();
+            assertThat(root.getSchema().getFields()).extracting(field -> field.getName()).containsExactly("id", "text");
+            assertThat(reader.loadNextBatch()).isEqualTo(!empty);
+            if (empty) return;
+            var ids = (IntVector) root.getVector("id");
+            var text = (VarCharVector) root.getVector("text");
+            assertThat(ids.get(0)).isEqualTo(1);
+            assertThat(new String(text.get(0), StandardCharsets.UTF_8)).isEqualTo(LONG_VALUE);
+            assertThat(text.isNull(1)).isTrue();
+            assertThat(reader.loadNextBatch()).isTrue();
+            assertThat(ids.get(0)).isEqualTo(3);
+            assertThat(new String(text.get(1), StandardCharsets.UTF_8)).isEqualTo("湖");
+            assertThat(reader.loadNextBatch()).isFalse();
+        }
+    }
+
     private static Path sql(Path directory) throws IOException {
         Path sql = directory.resolve("sql.txt");
         Files.writeString(sql, SQL);
@@ -210,6 +393,10 @@ class CliQueryJobTest {
 
     private record ProcessReceipt(int exit, String stdout, String stderr) {}
 
+    private enum ResultMode {
+        CONTROL_ONLY, STREAM, EMPTY, PARTIAL, TERMINAL_FAILED, TERMINAL_MISMATCH, DRAIN_PENDING, NO_RESULT
+    }
+
     private static final class Fixture implements AutoCloseable {
         private final HttpServer server;
         private final Path receipt;
@@ -219,6 +406,13 @@ class CliQueryJobTest {
         private volatile boolean submitFailure;
         private volatile boolean selected;
         private volatile String key;
+        private volatile ResultMode resultMode = ResultMode.CONTROL_ONLY;
+        private RootAllocator allocator;
+        private FlightServer flight;
+        private final AtomicInteger resultCalls = new AtomicInteger();
+        private volatile boolean streamCompleted;
+        private volatile boolean actualDrained;
+        private volatile boolean claimObserved;
 
         Fixture(Path receipt) throws IOException {
             this.receipt = receipt;
@@ -231,6 +425,14 @@ class CliQueryJobTest {
 
         int port() {
             return server.getAddress().getPort();
+        }
+
+        void enableResult(ResultMode mode) throws Exception {
+            resultMode = mode;
+            if (mode == ResultMode.NO_RESULT) return;
+            allocator = new RootAllocator(32L * 1024 * 1024);
+            flight = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
+                    new ResultProducer()).build().start();
         }
 
         SubmitQueryResponse submission() {
@@ -267,11 +469,90 @@ class CliQueryJobTest {
         private void state(HttpExchange exchange) throws IOException {
             requireOwner(exchange);
             observations.add(exchange.getRequestURI().getRawQuery());
+            if (resultMode != ResultMode.CONTROL_ONLY) {
+                resultState(exchange);
+                return;
+            }
             boolean cancellation = cancelCalls.get() > 0;
             int version = cancellation ? observations.size() : 1;
             boolean drained = cancellation && observations.size() >= 3;
             reply(exchange, 200, Map.of("query_id", QUERY_ID, "state", cancellation ? "CANCELLED" : "RUNNING",
                     "result_disposition", cancellation ? "NONE" : "PENDING", "version", version, "drained", drained));
+        }
+
+        private void resultState(HttpExchange exchange) throws IOException {
+            if (resultMode == ResultMode.NO_RESULT) {
+                reply(exchange, 200, Map.of("query_id", QUERY_ID, "state", "FINISHED", "result_disposition", "NONE",
+                        "version", 1, "drained", true));
+                return;
+            }
+            if (streamCompleted && resultMode == ResultMode.TERMINAL_FAILED) {
+                reply(exchange, 200, Map.of("query_id", QUERY_ID, "state", "FAILED", "result_disposition", "NONE",
+                        "version", 2, "drained", false, "error", Map.of("error_code", "FIXTURE_TERMINAL_FAILED",
+                                "message", "Ordinary fixture query failure")));
+                return;
+            }
+            if (streamCompleted && resultMode == ResultMode.TERMINAL_MISMATCH) {
+                reply(exchange, 200, Map.of("query_id", QUERY_ID, "state", "FINISHED", "result_disposition", "NONE",
+                        "version", 2, "drained", true));
+                return;
+            }
+            if (streamCompleted && resultMode != ResultMode.DRAIN_PENDING
+                    && exchange.getRequestURI().getRawQuery().contains("until=DRAINED")) {
+                actualDrained = true;
+            }
+            reply(exchange, 200, Map.of("query_id", QUERY_ID, "state", streamCompleted ? "FINISHED" : "RUNNING",
+                    "result_disposition", "STREAM", "result_endpoint",
+                    new ResultEndpoint("127.0.0.1", flight.getPort(), RESULT_TICKET, "grpc"),
+                    "version", actualDrained ? 3 : streamCompleted ? 2 : 1, "drained", actualDrained));
+        }
+
+        private final class ResultProducer extends NoOpFlightProducer {
+            @Override
+            public void getStream(CallContext context, Ticket ticket, ServerStreamListener listener) {
+                resultCalls.incrementAndGet();
+                try {
+                    assertThat(new String(ticket.getBytes(), StandardCharsets.UTF_8)).isEqualTo(RESULT_TICKET);
+                    var evidence = QueryJobReceipt.readEvidence(Files.readString(receipt));
+                    assertThat(evidence.consumption().state()).isEqualTo(QueryJobReceipt.ResultState.CLAIM_UNCONFIRMED);
+                    assertThat(Files.exists(Path.of(evidence.consumption().outputPath()))).isFalse();
+                    assertThat(Files.getPosixFilePermissions(Path.of(evidence.consumption().draftPath())))
+                            .isEqualTo(PosixFilePermissions.fromString("rw-------"));
+                    claimObserved = true;
+                    publish(listener);
+                } catch (IOException | RuntimeException | AssertionError failure) {
+                    listener.error(failure);
+                }
+            }
+
+            private void publish(ServerStreamListener listener) {
+                var ids = new IntVector("id", allocator);
+                var text = new VarCharVector("text", allocator);
+                try (var root = VectorSchemaRoot.of(ids, text)) {
+                    root.allocateNew();
+                    listener.start(root);
+                    if (resultMode != ResultMode.EMPTY) {
+                        ids.setSafe(0, 1);
+                        ids.setSafe(1, 2);
+                        text.setSafe(0, LONG_VALUE.getBytes(StandardCharsets.UTF_8));
+                        text.setNull(1);
+                        root.setRowCount(2);
+                        listener.putNext();
+                        if (resultMode == ResultMode.PARTIAL) {
+                            listener.error(CallStatus.INTERNAL.withDescription("Ordinary partial fixture").toRuntimeException());
+                            return;
+                        }
+                        ids.setSafe(0, 3);
+                        ids.setSafe(1, 4);
+                        text.setSafe(0, "second".getBytes(StandardCharsets.UTF_8));
+                        text.setSafe(1, "湖".getBytes(StandardCharsets.UTF_8));
+                        root.setRowCount(2);
+                        listener.putNext();
+                    }
+                    streamCompleted = true;
+                    listener.completed();
+                }
+            }
         }
 
         private void cancel(HttpExchange exchange) throws IOException {
@@ -294,8 +575,16 @@ class CliQueryJobTest {
             }
         }
 
-        @Override public void close() {
+        @Override
+        public void close() throws Exception {
             server.stop(0);
+            if (flight != null) {
+                try {
+                    flight.close();
+                } finally {
+                    allocator.close();
+                }
+            }
         }
     }
 }

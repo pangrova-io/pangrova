@@ -58,6 +58,8 @@ public final class IndexSplitFilter implements AutoCloseable {
     private final ExecutorService evalPool;
 
     /**
+     * Creates an index split filter with the supplied metadata and evaluation policy.
+     *
      * @param metadataStore     index metadata access
      * @param evalConfig        evaluation configuration (metrics, timeout, parallelism)
      */

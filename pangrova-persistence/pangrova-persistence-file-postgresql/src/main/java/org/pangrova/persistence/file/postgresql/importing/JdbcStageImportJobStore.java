@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -118,15 +119,21 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     }
 
     @Override
-    public List<UUID> runnable(int limit) {
+    public List<UUID> runnable(StagePublicationMode mode, int limit) {
+        Objects.requireNonNull(mode, "Stage publication mode");
         if (limit < 1 || limit > MAX_RUNNABLE) throw new IllegalArgumentException("Invalid Stage poll bound");
         return transaction(null, connection -> {
             try (var query = connection.prepareStatement("""
-                    SELECT import_id FROM stage_import_jobs
-                    WHERE terminal IS NULL AND next_poll_at<=clock_timestamp()
-                    ORDER BY next_poll_at,created_at,import_id LIMIT ?
+                    SELECT job.import_id FROM stage_import_jobs job
+                    WHERE job.terminal IS NULL AND job.next_poll_at<=clock_timestamp()
+                        AND job.submission_json->>'publicationMode'=?
+                        AND (job.submission_json->>'publicationMode'<>'EXACT_VERSIONED' OR NOT EXISTS (
+                            SELECT 1 FROM stage_import_write_bindings frozen WHERE frozen.import_id=job.import_id
+                                AND frozen.publication_mode='EXACT_VERSIONED'))
+                    ORDER BY job.next_poll_at,job.created_at,job.import_id LIMIT ?
                     """)) {
-                query.setInt(1, limit);
+                query.setString(1, mode.name());
+                query.setInt(2, limit);
                 try (var rows = query.executeQuery()) {
                     var ids = new ArrayList<UUID>();
                     while (rows.next()) ids.add(rows.getObject(1, UUID.class));
@@ -223,7 +230,8 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     public boolean allowChildSubmission(UUID id, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             var job = requireOwned(connection, id, anchor);
-            if (job.cancelRequested() || job.terminal().isPresent() || job.manifest().isEmpty()) return false;
+            if (job.submission().publicationMode() != StagePublicationMode.GOVERNED_CONTENT
+                    || job.cancelRequested() || job.terminal().isPresent() || job.manifest().isEmpty()) return false;
             try (var query = connection.prepareStatement("""
                     SELECT 1 FROM stage_import_write_bindings b
                     JOIN stage_import_manifests m ON m.import_id=b.import_id
@@ -398,7 +406,9 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     }
 
     @FunctionalInterface
-    private interface Work<T> { T run(Connection connection) throws SQLException; }
+    private interface Work<T> {
+        T run(Connection connection) throws SQLException;
+    }
 
     private <T> T transaction(ExecutionAnchor anchor, Work<T> work) {
         try (var connection = connections.open()) {

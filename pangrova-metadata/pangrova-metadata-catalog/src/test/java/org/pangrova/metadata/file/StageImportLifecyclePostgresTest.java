@@ -359,7 +359,7 @@ class StageImportLifecyclePostgresTest {
                 new StageImportRows.Target("catalog", "schema", "table", "attachment"),
                 "physical", "catalog-incarnation", 1, 0);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", STAGE,
-                Instant.EPOCH, "profile", PROFILE, 1, destination, BACKEND,
+                Instant.EPOCH, "profile", PROFILE, 1, destination, BACKEND, StagePublicationMode.GOVERNED_CONTENT,
                         StageSourceSelection.discoverCurrent(List.of("file.pdf")));
         var id = submission.importId();
         jobs.submit(submission, USER);
@@ -486,7 +486,7 @@ class StageImportLifecyclePostgresTest {
 
     private static StageImportManifest emptyManifest(ExecutionAnchor owner) {
         return new StageImportManifest(UUID.randomUUID(), "tenant", "alice", owner.executionId(), STAGE,
-                Instant.EPOCH, "profile", PROFILE, 1, "table-uuid", BACKEND, Instant.EPOCH,
+                Instant.EPOCH, "profile", PROFILE, 1, "table-uuid", BACKEND, StagePublicationMode.GOVERNED_CONTENT, Instant.EPOCH,
                 List.of(new StageImportManifest.Source("empty.txt", "version", "opaque-etag", 0)));
     }
 
@@ -753,7 +753,7 @@ class StageImportLifecyclePostgresTest {
 
     private static StageImportManifest manifest(ExecutionAnchor anchor, String path) {
         return new StageImportManifest(UUID.randomUUID(), "tenant", "alice", anchor.executionId(), STAGE,
-                Instant.EPOCH, "profile", PROFILE, 1, "table-uuid", BACKEND, Instant.EPOCH,
+                Instant.EPOCH, "profile", PROFILE, 1, "table-uuid", BACKEND, StagePublicationMode.GOVERNED_CONTENT, Instant.EPOCH,
                 List.of(new StageImportManifest.Source(path, "version", "opaque-etag", 5)));
     }
 

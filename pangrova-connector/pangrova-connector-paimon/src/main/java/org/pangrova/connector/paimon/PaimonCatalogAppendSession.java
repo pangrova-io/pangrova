@@ -7,7 +7,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.SnapshotCommit;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -108,6 +108,10 @@ public final class PaimonCatalogAppendSession {
             throw new IllegalStateException("Paimon already has a sealed prepare; replay it instead of writing again");
         }
         if (!issued) authority.reservations().requireUnissuedRows(plan);
+        // Original physical ACKs are retained under the same durable owner before opening any provider.
+        // A later read or verification failure leaves these observations held, not falsely published.
+        java.util.List<PaimonAppendAuthority.IssuedObject> original = issued
+                ? authority.reservations().adoptOriginalWorkers(plan) : java.util.List.of();
         var accepted = authority.parent().load(plan);
         var parent = PaimonOriginalAppendParent.from(head, plan.root(), plan.root().schemaFingerprint(), accepted);
         var prior = accepted.map(proof -> retained(plan.root().scope(), location,
@@ -116,8 +120,8 @@ public final class PaimonCatalogAppendSession {
         // the authenticated original schema object is authoritative for both decoding and new writes.
         TableSchema decoder = prior.isEmpty() ? schema : originalSchema(head, plan.root(), parent,
                 prior.orElseThrow(), location, stores, closureBudget);
-        var commitPlan = new PaimonPreparedAppendCommit.Plan(head, plan.root().schemaFingerprint(),
-                plan.fingerprint(), closureBudget);
+        var commitPlan = new PaimonPreparedAppendCommit.Plan(head, parent.snapshotUuid(),
+                plan.root().schemaFingerprint(), plan.fingerprint(), closureBudget);
         try (var io = owned(stores, owner -> PaimonSharedObjectFileIO.staging(plan, parent, prior,
                 authority.reservations(), location, owner, drafts, limits.fileBytes(), limits.spoolBytes()))) {
             try (var commit = new PaimonPreparedAppendCommit(commitPlan,
@@ -125,14 +129,14 @@ public final class PaimonCatalogAppendSession {
                             provider, io.freezeStagedMembers())), authority.preparations(), endpoint.get())) {
                 var messages = new java.util.ArrayList<org.apache.paimon.table.sink.CommitMessage>();
                 if (issued) {
-                    var original = authority.reservations().adoptOriginalWorkers(plan);
                     for (var worker : original) {
-                        messages.add(PaimonIssuedMessage.decode(worker.receipt(), plan.root().schemaId()));
+                        messages.add(PaimonIssuedMessage.decode(worker.receipt(), plan.root().schemaId(),
+                                plan.parentSnapshot()));
                     }
                     for (var worker : original) io.admitIssued(worker);
                 }
                 if (head.snapshotId() == 0) seedOriginalSchema(io, decoder, head);
-                // Official SDK 1.4.1 retries both false CAS and callback exceptions. The original
+                // The official SDK may retry both false CAS and callback exceptions. The original
                 // journal alone owns replay; an SDK rebase would create another candidate.
                 // The runtime copy never changes the retained schema bytes or ordinary connector options.
                 var table = FileStoreTableFactory.create(io, new Path(head.tableRoot()), decoder,
@@ -142,6 +146,7 @@ public final class PaimonCatalogAppendSession {
                     throw new IllegalStateException("Paimon SDK exact-parent writer must not retry commits");
                 }
                 try (var publish = table.newCommit(plan.fingerprint())) {
+                    publish.withOperation(Snapshot.Operation.WRITE);
                     operation.run(table, publish, java.util.List.copyOf(messages));
                 }
             }
@@ -149,10 +154,12 @@ public final class PaimonCatalogAppendSession {
     }
 
     /** A lost commit response retries the exact sealed wire only, with no physical storage input or new SDK write. */
-    public static boolean retry(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Preparations authority,
-            Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
-        var frozen = new PaimonPreparedAppendCommit.Plan(
-                head(plan.root(), plan.parentRevision(), plan.parentSnapshot()),
+    public static boolean retry(PaimonStagedObject.Plan plan, Optional<PaimonAcceptedRequest> accepted,
+            PaimonAppendAuthority.Preparations authority, Limits limits, Supplier<SnapshotCommit> endpoint)
+            throws Exception {
+        var head = head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
+        var original = PaimonOriginalAppendParent.from(head, plan.root(), plan.root().schemaFingerprint(), accepted);
+        var frozen = new PaimonPreparedAppendCommit.Plan(head, original.snapshotUuid(),
                 plan.root().schemaFingerprint(), plan.fingerprint(), limits.closure());
         try (var commit = new PaimonPreparedAppendCommit(frozen, sdk -> {
             throw new IOException("Paimon replay has no new staging permission");
@@ -298,7 +305,8 @@ public final class PaimonCatalogAppendSession {
 
     private static void seedOriginalSchema(PaimonSharedObjectFileIO io, TableSchema schema,
             PaimonSnapshotCommitPolicy.Head head) throws IOException {
-        var file = new SchemaManager(null, new Path(head.tableRoot()), head.branch()).toSchemaPath(schema.id());
+        var file = new FileSystemSchemaManager(null, new Path(head.tableRoot()), head.branch())
+                .toSchemaPath(schema.id());
         if (!io.tryToWriteAtomic(file, JsonSerdeUtil.toJson(schema))) {
             throw new IOException("Original Paimon schema must be created with its verified reservation");
         }

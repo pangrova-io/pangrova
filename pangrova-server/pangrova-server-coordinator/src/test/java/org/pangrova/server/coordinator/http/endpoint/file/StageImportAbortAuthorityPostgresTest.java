@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -43,7 +45,7 @@ class StageImportAbortAuthorityPostgresTest {
         UUID id = UUID.randomUUID();
         var source = new StageImportManifest.Source("file.bin", "v1", "opaque", 5);
         var manifest = new StageImportManifest(id, "tenant", "alice", "stage-import:" + id, UUID.randomUUID(),
-                Instant.EPOCH, "profile", UUID.randomUUID(), 1, "table", "b".repeat(64), Instant.EPOCH,
+                Instant.EPOCH, "profile", UUID.randomUUID(), 1, "table", "b".repeat(64), StagePublicationMode.GOVERNED_CONTENT, Instant.EPOCH,
                 List.of(source));
         var receipt = new StageImportManifest.CopyReceipt(source.sha256(),
                 new BlobObjectId(Sha256Digests.sha256Hex("tenant"), "c".repeat(64), 5),
@@ -62,7 +64,7 @@ class StageImportAbortAuthorityPostgresTest {
                 1, 7);
         var submission = new StageImportJobStore.Submission(id, manifest.tenantId(), manifest.principal(),
                 manifest.stageId(), manifest.stageRevision(), manifest.profileName(), manifest.profileIncarnation(),
-                manifest.profileRevision(), destination, manifest.backendSha256(),
+                manifest.profileRevision(), destination, manifest.backendSha256(), StagePublicationMode.GOVERNED_CONTENT,
                 StageSourceSelection.discoverCurrent(List.of(source.relativePath())));
         try (var c = db.getConnection();
                 var job = c.prepareStatement("""
@@ -101,7 +103,7 @@ class StageImportAbortAuthorityPostgresTest {
         }
         var authority = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
                 null, null, null, null, null, null, null), db, new CatalogRegistry(memoryTableStores(), null),
-                manifest.backendSha256());
+                manifest.backendSha256(), StagePublicationMode.GOVERNED_CONTENT);
         var actor = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"), Instant.EPOCH);
         try (var c = db.getConnection()) {
             c.setAutoCommit(false);

@@ -146,5 +146,5 @@ For the complete, authoritative protocol-mapping table, see the
 
 - **Java:** 17+
 - **C++ standard:** C++20
-- **Core dependencies:** Calcite 1.42.0, Arrow 19.0.0, Velox (repository-pinned revision), Iceberg 1.11.0-pangrova-schema-candidate4,
-  Paimon 1.4.1, Substrait 0.95.0, Hadoop 3.3.6
+- **Core dependencies:** Calcite 1.42.0, Arrow 20.0.0, Velox (repository-pinned revision), Iceberg 1.12.0,
+  Paimon 2.1.1, Substrait 0.95.0, Hadoop 3.5.0

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -11,6 +12,7 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.types.Type;
@@ -37,6 +39,12 @@ final class IcebergDdlOperations {
     /** Drops the table, purging its underlying data. */
     static void dropTable(Catalog catalog, IcebergTableHandle handle) {
         TableIdentifier id = TableIdentifier.of(handle.schemaName(), handle.tableName());
+        try {
+            IcebergManifestCompatibility.requireAllRetained(loadTable(catalog, handle));
+        } catch (NoSuchTableException failure) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                    "Iceberg drop outcome could not be established: " + id, failure);
+        }
         if (!catalog.dropTable(id, true)) {
             // Hadoop may return false after purging data; JDBC may retry an
             // uncertain delete. A false result is not a no-mutation receipt.
@@ -204,6 +212,7 @@ final class IcebergDdlOperations {
         org.apache.iceberg.UpdatePartitionSpec updateSpec = icebergTable.updateSpec();
         removeExistingFields(icebergTable, updateSpec);
         applyTransforms(transforms, updateSpec);
+        IcebergManifestCompatibility.requireSpec(updateSpec.apply());
         updateSpec.commit();
         LOG.info("event=partition_spec_updated table={}.{} transforms={}",
                 handle.schemaName(), handle.tableName(), transforms.size());

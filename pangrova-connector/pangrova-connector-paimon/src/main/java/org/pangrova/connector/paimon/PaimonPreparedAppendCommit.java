@@ -21,11 +21,12 @@ import java.util.Objects;
  * fenced journal. Never install on a filesystem catalog or let a REST receiver manufacture a prepare from its body.
  */
 final class PaimonPreparedAppendCommit implements SnapshotCommit {
-    record Plan(PaimonSnapshotCommitPolicy.Head parent, String schemaFingerprint, String fingerprint,
-            PaimonAppendManifestClosure.Budget budget) {
+    record Plan(PaimonSnapshotCommitPolicy.Head parent, String baseSnapshotUuid, String schemaFingerprint,
+            String fingerprint, PaimonAppendManifestClosure.Budget budget) {
         Plan {
             Objects.requireNonNull(parent);
             Objects.requireNonNull(budget);
+            PaimonSnapshotCommitPolicy.requireParentUuid(parent, baseSnapshotUuid);
             if (!"main".equals(parent.branch()) || !Sha256Digests.isSha256Hex(schemaFingerprint)
                     || !Sha256Digests.isSha256Hex(fingerprint)) {
                 throw new IllegalArgumentException("Unsealed catalog-managed Paimon append plan");
@@ -55,10 +56,11 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
     }
 
     @Override
-    public synchronized boolean commit(Snapshot snapshot, String branch, List<PartitionStatistics> stats)
-            throws Exception {
+    public synchronized boolean commit(String baseSnapshotUuid, Snapshot snapshot, String branch,
+            List<PartitionStatistics> stats) throws Exception {
         requireOpen();
         var parent = plan.parent();
+        PaimonSnapshotCommitPolicy.requireSdkBase(parent, plan.baseSnapshotUuid(), baseSnapshotUuid, snapshot);
         if (!parent.branch().equals(branch) || !plan.fingerprint().equals(snapshot.commitUser())
                 || snapshot.version() != 3 || snapshot.commitKind() != Snapshot.CommitKind.APPEND
                 || parent.snapshotId() == Long.MAX_VALUE || snapshot.id() != parent.snapshotId() + 1) {
@@ -108,6 +110,8 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
             throw new IllegalStateException("Paimon journal restore differs from its original plan");
         }
         var req = JsonSerdeUtil.fromJson(new String(p.requestWire(), StandardCharsets.UTF_8), CommitTableRequest.class);
+        PaimonSnapshotCommitPolicy.requireSdkBase(parent, plan.baseSnapshotUuid(), req.getBaseSnapshotUuid(),
+                req.getSnapshot());
         if (!Sha256Digests.equalSha256(PaimonSnapshotCommitPolicy.requestDigest(req), p.requestDigest())) {
             throw new IllegalStateException("Retained Paimon wire is not the original typed SDK request");
         }
@@ -115,7 +119,7 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
     }
 
     private CommitTableRequest request(Snapshot snapshot, List<PartitionStatistics> stats) {
-        return new CommitTableRequest(plan.parent().tableId().toString(), snapshot,
+        return new CommitTableRequest(plan.parent().tableId().toString(), plan.baseSnapshotUuid(), snapshot,
                 stats == null ? null : List.copyOf(stats));
     }
 
@@ -128,7 +132,8 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
     }
 
     private boolean send(CommitTableRequest sealed) throws Exception {
-        return transport.commit(sealed.getSnapshot(), plan.parent().branch(), sealed.getStatistics());
+        return transport.commit(sealed.getBaseSnapshotUuid(), sealed.getSnapshot(), plan.parent().branch(),
+                sealed.getStatistics());
     }
 
     /** The SDK owns only its borrowed callback. Its quiet close must not own the catalog transport. */
@@ -169,10 +174,10 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
         }
 
         @Override
-        public synchronized boolean commit(Snapshot snapshot, String branch, List<PartitionStatistics> stats)
-                throws Exception {
+        public synchronized boolean commit(String baseSnapshotUuid, Snapshot snapshot, String branch,
+                List<PartitionStatistics> stats) throws Exception {
             if (closed) throw new IllegalStateException("Paimon SDK commit callback is closed");
-            return owner.commit(snapshot, branch, stats);
+            return owner.commit(baseSnapshotUuid, snapshot, branch, stats);
         }
 
         @Override public synchronized void close() { closed = true; }

@@ -36,6 +36,9 @@ public record StorageProfile(
         Map<String, String> options
 ) {
 
+    /** Non-secret expected ownership of an S3 bucket, not a credential or a grant. */
+    public static final String EXPECTED_BUCKET_OWNER = "expected-bucket-owner";
+
     public StorageProfile {
         Objects.requireNonNull(name, "name must not be null");
         Objects.requireNonNull(type, "type must not be null");
@@ -45,6 +48,10 @@ public record StorageProfile(
         if (region == null) region = "";
         credentials = credentials == null ? Map.of() : Map.copyOf(credentials);
         options = options == null ? Map.of() : Map.copyOf(options);
+        if (options.containsKey(EXPECTED_BUCKET_OWNER)
+                && (type != StorageType.S3 || !options.get(EXPECTED_BUCKET_OWNER).matches("[0-9]{12}"))) {
+            throw new IllegalArgumentException("Expected bucket owner requires a canonical S3 account id");
+        }
         // An explicitly declared route cannot be ignored by a legacy provider caller.
         if (options.containsKey(StorageAddressingMode.OPTION)) resolveAddressing(type, endpoint, options);
     }
@@ -129,6 +136,11 @@ public record StorageProfile(
         var mode = StorageAddressingMode.resolve(type, pathStyle, explicit);
         if (mode == StorageAddressingMode.CNAME) mode.requireOrigin(URI.create(endpoint));
         return mode;
+    }
+
+    /** Returns the declared expected S3 account owner, or null when no owner is specified. */
+    public String expectedBucketOwner() {
+        return options.get(EXPECTED_BUCKET_OWNER);
     }
 
     /**

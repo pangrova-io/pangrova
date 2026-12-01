@@ -18,12 +18,12 @@ import org.slf4j.LoggerFactory;
  * Spills shuffle partition data to local disk when memory pressure is high.
  *
  * <p>Thread-safe: concurrent spill/read from multiple partitions via
- * {@link ConcurrentHashMap} for partition → sequence tracking.
+ * {@link ConcurrentHashMap} for partition → sequence tracking.</p>
  *
  * <p>Implements {@link AutoCloseable} — task completion must call {@link #close()}
- * to clean up spill files.
+ * to clean up spill files.</p>
  *
- * <p>Placement: shuffle/ — shuffle data management.
+ * <p>Placement: shuffle/ — shuffle data management.</p>
  */
 @ThreadSafe
 public final class ShuffleDiskSpiller implements AutoCloseable {
@@ -48,6 +48,8 @@ public final class ShuffleDiskSpiller implements AutoCloseable {
     }
 
     /**
+     * Creates a disk spill store with an explicit byte budget.
+     *
      * @param spillBaseDir  base directory for spill files (created if absent)
      * @param maxSpillBytes maximum total bytes allowed to spill (0 = unlimited)
      */

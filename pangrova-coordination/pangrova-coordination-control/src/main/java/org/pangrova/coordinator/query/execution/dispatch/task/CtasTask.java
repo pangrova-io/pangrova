@@ -27,7 +27,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Executes CREATE TABLE AS SELECT (CTAS) by:
+ * Executes CREATE TABLE AS SELECT (CTAS) in three steps.
  * <ol>
  *   <li>Compiling the inner SELECT to derive output schema (column names + types)</li>
  *   <li>Creating the target table via DDL executor</li>

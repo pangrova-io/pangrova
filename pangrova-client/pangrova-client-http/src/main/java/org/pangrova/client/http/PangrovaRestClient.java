@@ -45,19 +45,9 @@ import java.util.UUID;
  * Thread-safe, immutable config, AutoCloseable for resource cleanup.
  *
  * <p>Supports configurable retry with exponential backoff via {@link RetryPolicy}
- * and multi-endpoint failover via {@link ConnectionPoolConfig}.
+ * and multi-endpoint failover via {@link ConnectionPoolConfig}.</p>
  *
- * <p>Usage:
- * <pre>{@code
- * try (PangrovaRestClient client = PangrovaRestClient.builder()
- *         .coordinatorHost("localhost")
- *         .coordinatorPort(8080)
- *         .retryPolicy(RetryPolicy.DEFAULT)
- *         .connectionPoolConfig(ConnectionPoolConfig.singleEndpoint("localhost", 8080))
- *         .build()) {
- *     SubmitQueryResponse resp = client.submitQuery("SELECT 1", Map.of());
- * }
- * }</pre>
+ * <p>Construct with {@link #builder()} and close the client when its queries are complete.</p>
  */
 public final class PangrovaRestClient implements QueryClient, AutoCloseable {
 
@@ -80,6 +70,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     private final RetryableHttpExecutor executor;
 
     /**
+     * Creates a REST client with an optional shared HTTP transport.
+     *
      * @param config         client configuration
      * @param sharedClient   optional shared HttpClient; if null, a new one is created (and owned)
      */
@@ -374,6 +366,12 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     @Override
     public ResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
         return resultFetcher.open(endpoint, deadlineEpochMs);
+    }
+
+    /** Streams native Arrow IPC to a caller-owned output using the existing result transport and deadline. */
+    public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs,
+            java.nio.channels.WritableByteChannel output) throws java.io.IOException {
+        return resultFetcher.exportArrowIpc(endpoint, deadlineEpochMs, output);
     }
 
     @Override

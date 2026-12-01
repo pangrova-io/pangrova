@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 
@@ -40,7 +41,7 @@ final class PaimonWriteStage {
         this.plan = Objects.requireNonNull(plan);
         this.writer = Objects.requireNonNull(writer);
         this.spoolLimit = spoolLimit;
-        schemaPath = new org.apache.paimon.schema.SchemaManager(null, new Path(plan.root().scope().tableRoot()),
+        schemaPath = new FileSystemSchemaManager(null, new Path(plan.root().scope().tableRoot()),
                 plan.root().branch()).toSchemaPath(plan.root().schemaId());
         exact = new HashMap<>();
         admitted.forEach(this::add);

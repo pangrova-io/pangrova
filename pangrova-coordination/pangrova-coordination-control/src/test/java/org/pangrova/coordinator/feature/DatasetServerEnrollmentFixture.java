@@ -132,13 +132,14 @@ final class DatasetServerEnrollmentFixture {
                     (proxy, method, arguments) -> { throw new AssertionError("No public job for vector enrollment"); }));
             java.util.function.Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services =
                     durable -> new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), durable, jobs, access,
-                            (sql, actor) -> {
+                            (sql, actor, selected, metadataOnlyDeployments) -> {
                                 compileCount.incrementAndGet();
-                                var relation = dispatcher.compileAuthorizedRelation(sql, actor);
+                                var relation = dispatcher.compileAuthorizedRelation(sql, actor, selected, metadataOnlyDeployments);
                                 compiled.set(relation);
                                 return relation;
                             }, new SnapshotGenerationSplitPlanner(registry), "file:/unused-vector-export", registry,
-                            reference -> { throw new AssertionError("No artifact storage in vector enrollment"); });
+                            reference -> { throw new AssertionError("No artifact storage in vector enrollment"); },
+                            java.util.Optional.empty());
             var persisted = new EnrollmentPersistence(db, store, services.apply(store),
                     store(db, access, caller, expectedIntent), services, catalog);
             var state = new QueryStateMachine();
@@ -387,7 +388,7 @@ final class DatasetServerEnrollmentFixture {
         DatasetSourceHold rejected = members.get(1).hold();
         var sourceName = TrainingDatasetSourceRetention.name(rejected.source());
         var session = SessionContextConverter.toConnectorSession(caller, sourceName.catalog(), sourceName.schema());
-        var retention = new TrainingDatasetSourceRetention(fixture.registry());
+        var retention = new TrainingDatasetSourceRetention(fixture.registry(), java.util.Optional.empty());
         assertThat(retention.revokeUnconfirmed(rejected.source(), rejected.owner(), session, rejected.catalogSha256()))
                 .isTrue();
         assertThatThrownBy(() -> service.qualifyPublication(key, caller)).isInstanceOf(RuntimeException.class);
@@ -407,7 +408,7 @@ final class DatasetServerEnrollmentFixture {
         Key key = version.definition().key();
         store.retire(key, now);
         var expired = version.definition().retentionUntil().plusSeconds(1);
-        var retention = new TrainingDatasetSourceRetention(fixture.registry());
+        var retention = new TrainingDatasetSourceRetention(fixture.registry(), java.util.Optional.empty());
         var claims = store.claimSourceReleases(key, expired);
         assertThat(claims).hasSize(store.sourceHolds(key).size());
         for (var claim : claims) {

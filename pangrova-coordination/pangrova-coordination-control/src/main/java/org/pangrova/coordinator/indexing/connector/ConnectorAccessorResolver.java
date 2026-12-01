@@ -17,8 +17,8 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
-import org.pangrova.coordinator.indexing.IndexTypeCompatibility;
-import org.pangrova.coordinator.indexing.ScalarIndexValueContractException;
+import org.pangrova.indexing.api.descriptor.IndexTypeCompatibility;
+import org.pangrova.indexing.api.exception.ScalarIndexValueContractException;
 
 import java.util.Locale;
 import java.util.List;
@@ -170,9 +170,9 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
     }
 
     /** Connector-derived canonical empty identity of the validated selected owner. */
-    public Optional<String> emptyScalarSourceIdentity(String catalogName, ConnectorReadSelection source) {
+    public Optional<String> emptySelectedSourceIdentity(String catalogName, ConnectorReadSelection source) {
         ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
-        return metadata.getIndexSupport().flatMap(support -> support.emptyScalarSourceIdentity(source));
+        return metadata.getIndexSupport().flatMap(support -> support.emptySelectedSourceIdentity(source));
     }
 
     /** Pairwise connector value proof; absence of proof cannot admit reusable artifacts. */

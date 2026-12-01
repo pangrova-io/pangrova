@@ -23,7 +23,7 @@ import org.pangrova.security.api.identity.UserIdentity;
  *
  * <p>The store runs as the internal GC principal in the candidate table's
  * catalog and schema. Both operations are idempotent; a connector failure is
- * surfaced so the collector records the failed ledger attempt for retry.
+ * surfaced so the collector records the failed ledger attempt for retry.</p>
  */
 public final class CoordinatorPhysicalGenerationStore implements PhysicalGenerationStore {
     private final ExecutionTraceContextFactory traceContexts;

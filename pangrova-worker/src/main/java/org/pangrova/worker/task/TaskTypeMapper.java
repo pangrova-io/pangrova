@@ -6,7 +6,7 @@ import org.pangrova.protocol.v2.TaskKind;
  * Maps REST taskType string to canonical v2 TaskKind.
  * Exhaustive switch (no default) ensures compile-time safety on new task types.
  *
- * <p>Mapping table (see docs/architecture/jni-runtime.md §1):
+ * <p>Mapping table (see docs/architecture/jni-runtime.md §1):</p>
  * <pre>
  *   COMPUTE → TASK_KIND_READ
  *   OUTPUT  → TASK_KIND_READ

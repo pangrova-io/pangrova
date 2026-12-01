@@ -191,8 +191,9 @@ class IndexDestructiveScalarRefreshIntegrationTest {
         }
     }
 
-    @Test
-    void incompatibleCurrentEnvelopeRequiresFreshVerifiedReplacement() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void incompatibleCurrentEnvelopeOrOwnerRequiresExplicitVerifiedReplacement(boolean owner) throws Exception {
         var db = SharedPostgresContainer.migratedDataSource("scalar_unqualified_format");
         try (var catalog = new HadoopCatalog(new Configuration(), directory.resolve("format-wh").toUri().toString())) {
             catalog.createNamespace(Namespace.of("db"));
@@ -211,27 +212,38 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                 var oldPins = pins.getSnapshotPinsForIndex("cat", "db", "items", id);
                 assertThat(oldPins).isNotEmpty();
                 try (var connection = db.getConnection();
-                     var update = connection.prepareStatement(
-                             "UPDATE index_generation_manifests SET schema_sha256=? WHERE index_id=?")) {
+                     var update = connection.prepareStatement(owner
+                             ? "UPDATE index_generation_manifests SET scalar_source_owner_identity=? WHERE index_id=?"
+                             : "UPDATE index_generation_manifests SET schema_sha256=? WHERE index_id=?")) {
                     update.setString(1, "b".repeat(64));
                     update.setString(2, id);
                     assertThat(update.executeUpdate()).isEqualTo(1);
                 }
                 var incompatible = fixture.indexes.findActiveIndexGeneration(id).orElseThrow();
                 assertThat(incompatible.format().writerBuildId()).isEqualTo(
-                        org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+                        org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
                 assertThat(fixture.indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items",
                         snapshot(table), List.of("id"))).isEmpty();
                 assertThat(fixture.indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items",
                         List.of("id"), false)).isEmpty();
+                var selection = new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(
+                        incompatible.generation(), incompatible.sourceSnapshot(),
+                        incompatible.sourceId(), base.indexType());
+                assertThat(fixture.indexes.batchGetIndexArtifacts(Map.of(id, selection), List.of(file.location())))
+                        .isEmpty();
                 try (var disabled = fixture.checker(false)) {
                     disabled.checkAll();
                 }
                 var stale = fixture.indexes.findIndex(id).orElseThrow();
                 assertThat(stale.state()).isEqualTo(IndexState.STALE);
-                assertThat(stale.staleReason()).isEqualTo(IndexGenerationAdmission.EXACT_SCALAR_SOURCE_REQUIRED);
+                assertThat(stale.staleReason()).isEqualTo(
+                        org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
                 assertThat(fixture.indexes.findActiveIndexGeneration(id)).contains(incompatible);
                 fixture.checker.checkAll();
+                assertThat(fixture.indexes.findIndex(id)).contains(stale);
+                assertThat(fixture.indexes.findIndexGenerationSnapshotReservation(
+                        id, base.generation() + 1, snapshot(table))).isEmpty();
+                fixture.rebuild("current_format");
                 var repaired = fixture.indexes.findIndex(id).orElseThrow();
                 assertThat(repaired.state()).isEqualTo(IndexState.READY);
                 assertThat(repaired.generation()).isEqualTo(base.generation() + 1);
@@ -243,6 +255,42 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                 assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", id)).containsAll(oldPins);
                 fixture.assertFreshArtifacts(id, "fresh_current_format");
                 fixture.assertVisible(id, snapshot(table), List.of(3L, 9L), List.of(3L, 9L, 99L));
+            }
+        }
+    }
+
+    @Test
+    void expiredScalarSnapshotUsesOriginalOwnerForFreshReplacementWithoutMappingReuse() throws Exception {
+        var db = SharedPostgresContainer.migratedDataSource("scalar_expired_owner");
+        try (var catalog = new HadoopCatalog(new Configuration(), directory.resolve("expiry-wh").toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), new Schema(
+                    Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.required(2, "region", Types.StringType.get())));
+            var first = dataFile(table, "original", "east", 3, 9);
+            table.newAppend().appendFile(first).commit();
+            var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
+            try (var fixture = new Fixture(db, connector, directory.resolve("expiry-indexes"))) {
+                String id = fixture.create("expired_owner");
+                var prior = fixture.indexes.findActiveIndexGeneration(id).orElseThrow();
+                var priorMapping = fixture.mappings(id).get(first.location());
+                var second = dataFile(table, "later", "west", 4, 11);
+                table.newAppend().appendFile(second).commit();
+                assertThat(new DeferredSnapshotPinProvider(fixture.indexes, null, fixture.resolver)
+                        .cleanupDrainedScalarPins(() -> true)).isGreaterThan(0);
+                table.refresh();
+                table.expireSnapshots().expireSnapshotId(Long.parseLong(prior.sourceSnapshot()))
+                        .cleanExpiredFiles(false).commit();
+                assertThat(table.snapshot(Long.parseLong(prior.sourceSnapshot()))).isNull();
+                fixture.refreshUnobserved(id, table);
+                var current = fixture.indexes.findActiveIndexGeneration(id).orElseThrow();
+                assertThat(current.scalarSourceAuthority().orElseThrow().ownerIdentity()).isEqualTo(
+                        prior.scalarSourceAuthority().orElseThrow().ownerIdentity());
+                assertThat(current.sourceId()).isNotEqualTo(prior.sourceId());
+                assertThat(fixture.mappings(id).get(first.location()).indexFilePath())
+                        .isNotEqualTo(priorMapping.indexFilePath());
+                fixture.assertFreshArtifacts(id, "fresh_after_expiry");
+                fixture.assertVisible(id, snapshot(table), List.of(3L, 9L, 4L, 11L), List.of(3L, 4L, 99L));
             }
         }
     }
@@ -262,12 +310,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                 var repaired = EmptyScalarLifecycleAssertions.repair(db, fixture.indexes, id, fixture::checker);
                 String observed = fixture.create("empty_observed");
                 String unknown = fixture.create("empty_unknown");
-                try (var connection = db.getConnection();
-                     var update = connection.prepareStatement(
-                             "UPDATE index_generation_manifests SET writer_build_id='unqualified-source' WHERE index_id=?")) {
-                    update.setString(1, unknown);
-                    assertThat(update.executeUpdate()).isEqualTo(1);
-                }
+                ScalarHistoricalPublicationFixture.makeHistorical(db, unknown, "unqualified-source");
                 var unknownPublication = fixture.indexes.findActiveIndexGeneration(unknown).orElseThrow();
                 var accessors = IndexSourceAuthority.forDescriptor(
                         fixture.indexes, fixture.services, fixture.resolver, repaired);
@@ -481,7 +524,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                 .overwrite().<org.apache.iceberg.data.Record>buildPositionWriter();
         try (writer) {
             writer.write(org.apache.iceberg.deletes.PositionDelete.<org.apache.iceberg.data.Record>create()
-                    .set(source.location(), 0L, null));
+                    .set(source.location(), 0L));
         }
         return writer.toDeleteFile();
     }
@@ -572,6 +615,14 @@ class IndexDestructiveScalarRefreshIntegrationTest {
             }
             return indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
                     .filter(index -> index.indexName().equals(name)).findFirst().orElseThrow().indexId();
+        }
+
+        void rebuild(String name) {
+            try (var ddl = new IndexDdlExecutor(
+                    new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(name,
+                        org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")), actor());
+            }
         }
 
         Map<String, IndexFileMapping> mappings(String indexId) {

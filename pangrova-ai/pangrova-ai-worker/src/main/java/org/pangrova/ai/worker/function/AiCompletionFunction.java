@@ -31,7 +31,7 @@ import java.util.Map;
  * Scalar SQL function: {@code ai_complete(model, prompt[, file_or_json_mode]) -> VARCHAR}.
  *
  * <p>Invokes the generative inference provider on the Worker data plane to
- * produce a text completion for each row. Supports two optional third-argument modes:
+ * produce a text completion for each row. Supports two optional third-argument modes:</p>
  * <ul>
  *   <li>If the third argument is a ROW (FILE struct) &rarr; multimodal prompt (text + file)</li>
  *   <li>If the third argument is VARCHAR {@code 'true'} &rarr; JSON-formatted output</li>

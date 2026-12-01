@@ -33,6 +33,8 @@ public final class IndexCostFactor {
     private final IndexAvailabilityProvider indexProvider;
 
     /**
+     * Creates a cost factor using the supplied index availability provider.
+     *
      * @param indexProvider provides index availability and skip ratio per table/column
      */
     public IndexCostFactor(IndexAvailabilityProvider indexProvider) {

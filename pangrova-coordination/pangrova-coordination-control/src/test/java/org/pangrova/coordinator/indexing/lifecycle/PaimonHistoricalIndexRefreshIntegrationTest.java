@@ -185,7 +185,7 @@ class PaimonHistoricalIndexRefreshIntegrationTest {
         assertThat(indexes.findActiveIndexGeneration(indexId)).hasValueSatisfying(active -> {
             assertThat(active.generation()).isEqualTo(generation);
             assertThat(active.sourceSnapshot()).isEqualTo(snapshot);
-            assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+            assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
         });
         var keys = new ArrayList<Comparable<?>>();
         for (var mapping : indexes.getIndexFileMappings(indexId)) {

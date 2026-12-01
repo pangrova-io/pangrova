@@ -25,7 +25,7 @@ import org.pangrova.security.api.authorization.AccessControl;
  *
  * <p>The planner, executor, fence, and authorizer all observe the exact query
  * identity, session, tenant, and execution anchor of the current statement.
- * There is no ambient or cached command identity.
+ * There is no ambient or cached command identity.</p>
  */
 public final class MaterializationKernelFactory {
 

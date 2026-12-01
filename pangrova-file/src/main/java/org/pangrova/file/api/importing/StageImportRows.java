@@ -1,5 +1,7 @@
 package org.pangrova.file.api.importing;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
@@ -107,10 +109,16 @@ public final class StageImportRows {
                 + ":" + plan.sqlSha256() + ":" + plan.rowManifestSha256());
     }
 
+    private static void requireMode(StageImportManifest manifest, StagePublicationMode mode) {
+        if (manifest.publicationMode() != mode) {
+            throw new IllegalArgumentException("Stage row publication mode differs from immutable manifest");
+        }
+    }
+
     /** No arbitrary caller SQL or path escapes this generator. */
     public static Plan plan(StageImportManifest manifest, List<StageImportManifest.VerifiedCopy> verified,
                             Set<String> joinedSources, Target target) {
-        Objects.requireNonNull(manifest);
+        requireMode(manifest, StagePublicationMode.GOVERNED_CONTENT);
         var bySource = new HashMap<String, FileRow>();
         for (var copy : verified) {
             manifest.requireReceipt(copy.receipt());
@@ -128,7 +136,7 @@ public final class StageImportRows {
     /** Private exact row projection from actual joined evidence supplied by current Stage authority. */
     public static Plan exactPlan(StageImportManifest manifest, List<StageImportManifest.JoinedExactCopy> joined,
             ManagedFileCapabilityKeyring keys, Target target) {
-        Objects.requireNonNull(manifest);
+        requireMode(manifest, StagePublicationMode.EXACT_VERSIONED);
         Objects.requireNonNull(keys);
         var bySource = new HashMap<String, FileRow>();
         for (var copy : joined) {
@@ -159,6 +167,7 @@ public final class StageImportRows {
     /** Reconstructs the immutable original projection using its retained key, never the active mint key. */
     public static Plan replayExactPlan(StageImportManifest manifest, List<StageImportManifest.JoinedExactCopy> joined,
             FrozenExactRows frozen, ManagedFileCapabilityKeyring keys, Target target) {
+        requireMode(manifest, StagePublicationMode.EXACT_VERSIONED);
         var copies = new HashMap<String, StageImportManifest.JoinedExactCopy>();
         for (var copy : joined) {
             manifest.requireReceipt(copy.receipt());

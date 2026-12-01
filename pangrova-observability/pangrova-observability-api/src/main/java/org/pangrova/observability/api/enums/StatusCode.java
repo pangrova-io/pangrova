@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * it represents succeeded, failed, or has not been set.
  *
  * <p>This is Pangrova's own lightweight abstraction, independent of any
- * specific tracing SDK such as OpenTelemetry.
+ * specific tracing SDK such as OpenTelemetry.</p>
  */
 @Experimental
 public enum StatusCode {

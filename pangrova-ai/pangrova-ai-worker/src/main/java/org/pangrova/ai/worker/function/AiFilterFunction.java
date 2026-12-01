@@ -15,7 +15,7 @@ import java.util.Set;
  * Scalar SQL function: {@code ai_filter(model, text, criteria) -> BOOLEAN}.
  *
  * <p>Returns true if the text matches the specified criteria using LLM reasoning.
- * Example:
+ * Example:</p>
  * <pre>
  *   SELECT * FROM reviews WHERE ai_filter('gpt-4o', body, 'mentions product defect')
  * </pre>

@@ -45,9 +45,9 @@ public final class PaimonDatasetRetainedSource {
 
         var name = TrainingDatasetSourceRetention.name(hold.source());
         var tenant = definition.key().id().tenantId();
-        var catalog = RetainedCatalogDeployment.open(catalogs, name.catalog(), tenant)
+        var catalog = RetainedCatalogDeployment.openPaimonMetadata(catalogs, name.catalog(), tenant)
                 .requireExpected(hold.catalogSha256());
-        var descriptor = catalog.serving().getDescriptor();
+        var descriptor = catalog.descriptor();
         if (!"paimon".equals(descriptor.provider())) {
             throw new IllegalStateException("Dataset source requires its exact Paimon catalog");
         }

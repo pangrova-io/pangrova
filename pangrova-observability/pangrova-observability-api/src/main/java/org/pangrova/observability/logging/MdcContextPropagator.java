@@ -11,17 +11,17 @@ import org.pangrova.observability.api.context.TaskWrapper;
  * Ensures trace_id, query_id, and other MDC fields are available in
  * thread-pool-executed tasks.
  *
- * <p>Usage: wrap tasks before submitting to an executor:
+ * <p>Usage: wrap tasks before submitting to an executor:</p>
  * <pre>{@code
  * executor.submit(MdcContextPropagator.wrap(task));
  * }</pre>
  *
  * <p>For the full unified API (Callable, Executor, ExecutorService wrapping),
- * use an explicitly supplied {@link TaskWrapper}.
+ * use an explicitly supplied {@link TaskWrapper}.</p>
  *
  * <p>Thread safety: captures MDC snapshot at decoration time (immutable copy),
  * restores on the target thread before execution, and cleans up after execution
- * to prevent MDC leakage in pooled threads.
+ * to prevent MDC leakage in pooled threads.</p>
  */
 public final class MdcContextPropagator {
 

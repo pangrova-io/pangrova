@@ -9,6 +9,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from zipfile import ZipFile
@@ -221,8 +222,25 @@ class ReleaseDistributionTest(unittest.TestCase):
                         project / "deploy/docker/stage-role-classpaths.py")
         for name in ("LICENSE", "NOTICE"):
             shutil.copyfile(ROOT / name, project / name)
+        # Synthetic Iceberg package inputs and lock are intentionally local to
+        # this compiled packaging fixture; real publisher bytes are qualified
+        # by the independent official Maven release gate.
+        iceberg_version = "fixture-1"
+        iceberg_dependencies = []
+        iceberg_lock = project / ".pangrova/scripts/iceberg-release.sha512"
+        iceberg_lock.parent.mkdir(parents=True)
+        lock_lines = []
+        for module in ("api", "core", "common", "bundled-guava", "aws", "parquet", "orc"):
+            artifact = self.root / f"iceberg-{module}-{iceberg_version}.jar"
+            with ZipFile(artifact, "w") as archive:
+                archive.writestr("fixture.txt", module)
+            iceberg_dependencies.append(artifact)
+            lock_lines.append(f"{hashlib.sha512(artifact.read_bytes()).hexdigest()}  "
+                              f"org/apache/iceberg/iceberg-{module}/{iceberg_version}/{artifact.name}")
+        iceberg_lock.write_text("\n".join(lock_lines) + "\n")
         (project / "pom.xml").write_text(
-            f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{VERSION}</version></project>')
+            f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{VERSION}</version>'
+            f'<properties><iceberg.version>{iceberg_version}</iceberg.version></properties></project>')
         subprocess.run(["git", "init", "-q", project], check=True)
         subprocess.run(["git", "-C", project, "add", "."], check=True)
         subprocess.run(["git", "-C", project, "-c", "user.name=Fixture", "-c",
@@ -295,7 +313,7 @@ public class NativeLibraryLoader {
             artifact = Path(module).name
             (properties / "pom.properties").write_text(f"artifactId={artifact}\nversion={VERSION}\n")
             application = target / f"{artifact}-{VERSION}.jar"
-            dependencies = [common]
+            dependencies = [common, *iceberg_dependencies]
             main_classes = [release.ROLE_MAINS[role]]
             if role == "worker":
                 main_classes.append(release.NATIVE_LOADER)
@@ -318,7 +336,15 @@ public class NativeLibraryLoader {
         self.assertEqual({"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True},
                          metadata["verification"])
         self.assertEqual(commit, metadata["sourceCommit"])
-        self.assertEqual(metadata["archive"]["sha256"], release.sha256(output / (name + ".tar.gz")))
+        archive = output / (name + ".tar.gz")
+        self.assertEqual(metadata["archive"]["sha256"], release.sha256(archive))
+        with tarfile.open(archive) as packaged:
+            for role in ("standalone", "coordinator", "worker", ""):
+                for artifact in iceberg_dependencies:
+                    location = f"{name}/lib/{role + '/' if role else ''}{artifact.name}"
+                    with packaged.extractfile(location) as content:
+                        self.assertEqual(hashlib.sha512(artifact.read_bytes()).digest(),
+                                         hashlib.sha512(content.read()).digest())
 
     def test_source_identity_rejects_dirty_or_wrong_revision_and_excludes_untracked_config(self):
         project = self.root / "project"

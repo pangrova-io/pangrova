@@ -96,7 +96,7 @@ final class PaimonCatalogWireHarness implements AutoCloseable {
         status = 0;
         var request = JsonSerdeUtil.fromJson(new String(p.requestWire(), StandardCharsets.UTF_8), CommitTableRequest.class);
         try (var sdk = transport(UUID.fromString(request.getTableId()))) {
-            return sdk.commit(request.getSnapshot(), "main", different
+            return sdk.commit(request.getBaseSnapshotUuid(), request.getSnapshot(), "main", different
                     ? List.of(new PartitionStatistics(Map.of("p", "x"), 1, 4, 1, 10, 1))
                     : request.getStatistics());
         }

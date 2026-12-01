@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority;
+
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 
@@ -74,6 +76,7 @@ final class QueryBootstrap {
     private final org.pangrova.security.api.secret.SecretResolver secretResolver;
     private final org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores;
     private final CurrentModelAuthority modelAuthority;
+    private final java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority;
     private final PostgresGenerationStores artifactStores;
 
     private WorkerManager workerManager;
@@ -142,7 +145,8 @@ final class QueryBootstrap {
                    MetadataBootstrap metadataBootstrap, ModuleIntegrationBootstrap moduleBootstrap,
                    javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority) {
         this(config, tracingProvider, metricsProvider, accessControl,
-                metadataBootstrap, moduleBootstrap, metadataDataSource, null, null, null, null, modelAuthority);
+                metadataBootstrap, moduleBootstrap, metadataDataSource, null, null, null, null, modelAuthority,
+                java.util.Optional.empty());
     }
 
     // The bootstrap assembles these lifecycle owners exactly once at process startup.
@@ -154,7 +158,8 @@ final class QueryBootstrap {
                    HighAvailabilityCoordinationService coordinationService,
                    org.pangrova.security.api.secret.SecretResolver secretResolver,
                    org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores dataCatalogStores,
-                   CurrentModelAuthority modelAuthority) {
+                   CurrentModelAuthority modelAuthority,
+                   java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.metricsProvider = metricsProvider;
@@ -175,6 +180,7 @@ final class QueryBootstrap {
         this.secretResolver = secretResolver;
         this.dataCatalogStores = dataCatalogStores;
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
+        this.paimonSourceAuthority = java.util.Objects.requireNonNull(paimonSourceAuthority, "paimonSourceAuthority");
         artifactStores = new PostgresGenerationStores(modelAuthority, CoordinatorTableWriteAuthority.create());
     }
 
@@ -291,7 +297,8 @@ final class QueryBootstrap {
                 new QueryMaterializationFactory.Dependencies(
                         config, moduleBootstrap, metadataDataSource, artifactBuildStore,
                         workerManager, taskScheduler, cacheAffinityAssigner,
-                        dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver));
+                        dataCatalogStores, accessControl, embeddingModelRegistry, modelAuthority, secretResolver,
+                        paimonSourceAuthority));
         generatedValueMaterialization = materializationFactory.createGeneratedValue(catalog);
         var generatedValueReads = materializationFactory.createGeneratedValueReads();
         var publishedReads = artifactBuildStore == null ? null

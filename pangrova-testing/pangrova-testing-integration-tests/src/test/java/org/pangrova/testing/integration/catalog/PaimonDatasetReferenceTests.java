@@ -29,19 +29,11 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
-import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
-import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.feature.PaimonDatasetRetainedSource;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
-import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
-import org.pangrova.metadata.api.catalog.CatalogHealthStatus;
-import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -65,9 +57,9 @@ final class PaimonDatasetReferenceTests {
 
     static Held enroll(DataSource db, JdbcPaimonRetainedPublications retained, PaimonRetainedPublication proof) {
         var root = proof.root();
-        var catalog = openDescriptorRegistry(db);
+        var catalog = openDescriptorRegistry(db, root.deployment().catalog(), root.tenant());
         try {
-            var deployment = RetainedCatalogDeployment.open(catalog, root.deployment().catalog(), root.tenant());
+            var deployment = RetainedCatalogDeployment.openPaimonMetadata(catalog, root.deployment().catalog(), root.tenant());
             var name = new QualifiedTableName(root.deployment().catalog(), root.schema(), root.table());
             var source = new Source(name.toString(), Long.toString(proof.snapshot()), "PAIMON",
                     root.tableUuid().toString(), root.scope().tableRoot(), root.schemaFingerprint());
@@ -210,35 +202,35 @@ final class PaimonDatasetReferenceTests {
     }
 
     /** Only a descriptor handle; all data access must use the actual retained SDK fixture. */
-    /** Private selected sources must not ask the ordinary connector to list or resolve metadata. */
-    static CatalogRegistry openDescriptorRegistry(DataSource db) {
+    /**
+     * Uses the actual peer-reconciliation load isolation. Unqualified Paimon object storage
+     * cannot obtain a serving handle; its durable descriptor remains available to V215.
+     */
+    static CatalogRegistry openDescriptorRegistry(DataSource db, String privateCatalog, String tenant) {
         var registry = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)),
-                new PostgresCatalogDeploymentRepository(db), DescriptorCatalog::new, null, null);
+                new PostgresCatalogDeploymentRepository(db), descriptor -> {
+                    if ("paimon".equals(descriptor.provider())) {
+                        new org.pangrova.connector.paimon.PaimonConnectorFactory()
+                                .validateConfiguration(descriptor.properties());
+                        throw new AssertionError("The private object-store descriptor must not serve ordinary data");
+                    }
+                    if ("iceberg".equals(descriptor.provider())) {
+                        return new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor,
+                                new org.pangrova.connector.iceberg.IcebergConnector(descriptor.name(),
+                                        new org.apache.iceberg.hadoop.HadoopCatalog(new org.apache.hadoop.conf.Configuration(),
+                                                descriptor.properties().get("warehouse"))));
+                    }
+                    throw new AssertionError("Unexpected fixture catalog");
+                }, null, null);
         try {
-            registry.initialize();
+            var report = registry.reconcileFromStore();
+            assertThat(report.loadFailed()).contains(privateCatalog);
+            assertThat(registry.listCatalogNames()).doesNotContain(privateCatalog);
+            assertThat(registry.requireVisibleDescriptor(privateCatalog, tenant).provider()).isEqualTo("paimon");
             return registry;
         } catch (RuntimeException | Error failure) {
             registry.shutdown();
             throw failure;
         }
-    }
-
-    private static final class DescriptorCatalog implements CatalogHandle {
-        private final CatalogDescriptor descriptor;
-        private CatalogState state;
-
-        private DescriptorCatalog(CatalogDescriptor descriptor) {
-            this.descriptor = descriptor;
-            state = descriptor.state();
-        }
-
-        @Override public CatalogDescriptor getDescriptor() { return descriptor; }
-        @Override public CatalogState getState() { return state; }
-        @Override public void setState(CatalogState value) { state = value; }
-        @Override public ConnectorMetadata getMetadata(ConnectorSession session) { throw new AssertionError("No live metadata"); }
-        @Override public ConnectorSplitManager getSplitManager() { throw new AssertionError("No unqualified split"); }
-        @Override public ConnectorPageSourceProvider getPageSourceProvider() { throw new AssertionError("No public data route"); }
-        @Override public CatalogHealthStatus checkHealth() { return CatalogHealthStatus.healthy(); }
-        @Override public void shutdown() { }
     }
 }

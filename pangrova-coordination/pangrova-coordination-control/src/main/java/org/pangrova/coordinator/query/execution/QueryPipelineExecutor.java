@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
@@ -168,14 +170,19 @@ final class QueryPipelineExecutor {
     /** Compiles reusable read intent through the current authenticated query authority. */
     AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session) {
         requireAuthorizedSession(session);
-        return compileAuthorizedRelation(sql, session, Map.of());
+        return compileAuthorizedRelation(sql, session, Map.of(), Map.of());
     }
 
     /** Server-owned exact metadata selections use the ordinary protected compiler without catalog fallback. */
     AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
-            Map<QualifiedTableName, ConnectorReadSelection> selections) {
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
         requireAuthorizedSession(session);
         var exact = Map.copyOf(selections);
+        var metadata = Map.copyOf(metadataOnlyDeployments);
+        if (!exact.keySet().containsAll(metadata.keySet())) {
+            throw new IllegalArgumentException("Metadata-only deployment is outside the exact source vector");
+        }
         if (exact.isEmpty() || catalogRegistry == null || !session.sourceIncrementalRanges().isEmpty()) {
             throw new IllegalArgumentException("Selected compilation requires complete physical source snapshots");
         }
@@ -183,7 +190,15 @@ final class QueryPipelineExecutor {
                 new IllegalStateException("Selected compilation requires its live query owner"));
         try (var operation = owner.enterOperation()) {
             var deployments = selectedDeployments(session, exact.keySet());
-            var relation = compileAuthorizedRelation(sql, session, exact);
+            metadata.forEach((table, expected) -> {
+                var observed = deployments.get(table.catalog());
+                if (!expected.catalog().equals(table.catalog())
+                        || !expected.incarnation().equals(observed.incarnationId())
+                        || expected.revision() != observed.revision()) {
+                    throw new IllegalStateException("Exact metadata-only catalog deployment changed");
+                }
+            });
+            var relation = compileAuthorizedRelation(sql, session, exact, metadata);
             if (!deployments.equals(selectedDeployments(session, exact.keySet())) || owner.isClosed()) {
                 throw new IllegalStateException("Selected compilation lost its current owner or catalog deployment");
             }
@@ -208,11 +223,12 @@ final class QueryPipelineExecutor {
     }
 
     private AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session,
-            Map<QualifiedTableName, ConnectorReadSelection> selections) {
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
         var connectorSession = SessionContextConverter.toConnectorSession(session);
         if (!selections.isEmpty()) {
             connectorSession = PlanningSnapshotSelectors.bindExactSources(connectorSession,
-                    session.sourceSnapshots(), selections);
+                    session.sourceSnapshots(), selections, metadataOnlyDeployments);
         }
         SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(connectorSession,
                 session.publicationRevision());
@@ -234,7 +250,15 @@ final class QueryPipelineExecutor {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent cannot contain a write operation");
         }
-        var protectedResult = securityPolicyApplier.applyPoliciesObserved(result.toPlannedQuery(), session);
+        Map<QualifiedTableName, TableReadPolicySource.MetadataScope> metadataPolicyScopes =
+                new java.util.LinkedHashMap<>();
+        metadataOnlyDeployments.forEach((table, deployment) -> metadataPolicyScopes.put(table,
+                new TableReadPolicySource.MetadataScope(deployment, session.tenantId(),
+                        selections.get(table).schemaIdentity().orElseThrow(() ->
+                                new IllegalArgumentException("Exact metadata read requires physical schema identity"))
+                                .tableIdentity())));
+        var protectedResult = securityPolicyApplier.applyPoliciesObserved(result.toPlannedQuery(), session,
+                metadataPolicyScopes);
         PlannedQuery plan = compiler.optimizeProtectedQuery(protectedResult.plan());
         if (!selections.isEmpty()) requireExactSources(plan, selections);
         byte[] bytes = plan.serializeValidated(compiler);

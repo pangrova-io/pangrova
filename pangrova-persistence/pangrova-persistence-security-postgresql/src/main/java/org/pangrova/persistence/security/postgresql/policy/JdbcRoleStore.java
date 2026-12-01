@@ -35,10 +35,10 @@ import java.util.Set;
  *
  * <p>Schema is initialized by the canonical Schema Migrations bundle. Mutations are atomic at
  * the row level; idempotent INSERTs are guarded by primary-key collisions and duplicate keys are
- * reported as {@code false} return values rather than thrown exceptions.
+ * reported as {@code false} return values rather than thrown exceptions.</p>
  *
  * <p>Per naming rule C13 this is {@code Persistent*} because {@code pangrova-security} is a policy
- * module rather than the owning persistence module.
+ * module rather than the owning persistence module.</p>
  */
 public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStore, ReadAuthorizationSubjectSource {
 

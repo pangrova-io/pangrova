@@ -182,8 +182,7 @@ class RegressionSelectionTest {
         assertThat(inspectStart).isGreaterThan(bakeStart);
         assertThat(image.substring(bakeStart, inspectStart).trim())
                 .startsWith("docker buildx bake --load -f deploy/docker/docker-bake.hcl ")
-                .contains("--allow \"fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk\"",
-                        "--set \"pangrova.contexts.iceberg-sdk=$RUNNER_TEMP/pangrova-iceberg-sdk\"")
+                .doesNotContain("pangrova-iceberg-sdk", "contexts.iceberg-sdk", "fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk")
                 .endsWith(" pangrova");
         assertThat(production.indexOf("docker image load")).isLessThan(production.indexOf("docker image inspect"));
         assertThat(production.indexOf("docker image inspect"))

@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * a data file may contain matching rows.
  *
  * <p>A scalar predicate targets a specific column; a complete composite key
- * carries ordered columns and uses the first column only as its routing anchor.
+ * carries ordered columns and uses the first column only as its routing anchor.</p>
  *
  * @see org.pangrova.connector.api.enums.IndexEvalResult
  */

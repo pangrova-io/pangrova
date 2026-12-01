@@ -40,7 +40,7 @@ import java.util.Optional;
  * Resolves one RLS predicate per authorization target in a compilation, then applies
  * it as a {@link LogicalFilter} in each applicable scan's column order.
  *
- * <p>Thread-safe: stateless beyond the injected references.
+ * <p>Thread-safe: stateless beyond the injected references.</p>
  */
 public final class RowFilterApplier {
 

@@ -164,7 +164,7 @@ class StageExactJoinedTaskIntegrationTest {
                     issued = StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, old.store(), old.jobs(),
                             old.manifest(), old.owner(), source, content, 120_000, false);
                 }
-                UUID winner = runIssued(db, http, incoming, issued, bytes.length, content, priorWinner,
+                UUID winner = runIssued(directory, db, http, incoming, issued, content, priorWinner,
                         upgradePending && index == 0, qualifyReader, observed);
                 if (priorWinner != null) assertThat(winner).isEqualTo(priorWinner);
                 priorWinner = winner;
@@ -204,7 +204,7 @@ class StageExactJoinedTaskIntegrationTest {
         var content = new BlobObjectId(selectedContent.tenantScope(), Sha256Digests.sha256Hex(bytes), bytes.length);
         var issued = StageOriginalLateReceiptIntegrationTest.openIssuedSources(db, destination,
                 incoming.profile().name(), List.of(selected, auxiliary), auxiliary, content, 120_000);
-        runIssued(db, http, incoming, issued, bytes.length, content, null, false, false, null);
+        runIssued(directory, db, http, incoming, issued, content, null, false, false, null);
         var prior = issued.attempt();
         return StageOriginalLateReceiptIntegrationTest.issueExistingSource(db, prior.store(), prior.jobs(),
                 prior.manifest(), prior.owner(), selected, selectedContent, 120_000, false);
@@ -216,7 +216,7 @@ class StageExactJoinedTaskIntegrationTest {
         var request = request(issued);
         // The actual in-process admission is sealed and drained before I/O, so no source ticket
         // need be redeemed; the result is the original canonical joined cancellation.
-        var result = worker(http, incoming, request, "http://127.0.0.1:1", UUID.randomUUID().toString(),
+        var result = worker(directory, http, incoming, request, "http://127.0.0.1:1", UUID.randomUUID().toString(),
                 Action.CANCEL, null);
         assertThat(PrepareCopySourceResponse.from(result).resultFor(request)).isEqualTo(result);
         assertThat(result.getIoJoined()).isTrue();
@@ -242,10 +242,18 @@ class StageExactJoinedTaskIntegrationTest {
         }
     }
 
-    private UUID runIssued(DataSource db, StageExactOssFixture http, ObjectLocation incoming,
-            StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, int bytes,
+    static UUID runActualJoinedSource(java.nio.file.Path directory, DataSource db, StageExactOssFixture http,
+            ObjectLocation incoming, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
+            BlobObjectId content, UUID priorWinner) throws Exception {
+        return runIssued(directory, db, http, incoming, issued, content, priorWinner, false, false, null);
+    }
+
+    private static UUID runIssued(java.nio.file.Path directory, DataSource db, StageExactOssFixture http,
+            ObjectLocation incoming,
+            StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
             BlobObjectId content, UUID priorWinner, boolean upgradePending, boolean qualifyReader,
             SelectedReceiptQueries observed) throws Exception {
+        long bytes = content.size();
         var request = request(issued);
         String secret = UUID.randomUUID().toString();
         try (var auth = new AuthenticationManager(List.of())) {
@@ -268,7 +276,7 @@ class StageExactJoinedTaskIntegrationTest {
             try {
                 server.start();
                 String coordinator = "http://127.0.0.1:" + EmbeddedHttpServerFactory.getPort(server);
-                var result = worker(http, incoming, request, coordinator, secret, Action.PUBLISH, null);
+                var result = worker(directory, http, incoming, request, coordinator, secret, Action.PUBLISH, null);
                 if (upgradePending) {
                     // The original selected physical object predates the witness, but the actual live
                     // Worker result is now joined under the new authority, not inferred or backfilled.
@@ -296,7 +304,7 @@ class StageExactJoinedTaskIntegrationTest {
                 assertThat(result.getUsage().getObjectStoreWriteBytes()).isEqualTo(bytes);
                 assertThat(result.getUsage().getSpillBytes()).isEqualTo(bytes);
                 int requests = http.requestCount();
-                var replay = worker(http, incoming, request, coordinator, secret, Action.REPLAY, result);
+                var replay = worker(directory, http, incoming, request, coordinator, secret, Action.REPLAY, result);
                 assertThat(replay).isEqualTo(result);
                 assertThat(requireJoined(db, issued, request, replay, content, priorWinner)).isEqualTo(winner);
                 assertThat(http.requestCount()).isEqualTo(requests);
@@ -524,7 +532,8 @@ class StageExactJoinedTaskIntegrationTest {
         }
     }
 
-    private SourcePreparationResult worker(StageExactOssFixture http, ObjectLocation incoming,
+    private static SourcePreparationResult worker(java.nio.file.Path directory, StageExactOssFixture http,
+            ObjectLocation incoming,
             PrepareStageImportRequest request, String coordinator, String secret, Action action,
             SourcePreparationResult previous) throws Exception {
         var log = Files.createTempFile(directory, "joined-worker-", ".log");
@@ -712,13 +721,18 @@ class StageExactJoinedTaskIntegrationTest {
      */
     @Path("/v1/internal/stage-import-source")
     public static final class SourceProjection {
-        private final StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued;
-        private final StageImportSourceHttp.Request wire;
+        private final java.util.function.Supplier<StageOriginalLateReceiptIntegrationTest.Attempt> attempt;
+        private final java.util.function.Supplier<StageImportSourceHttp.Request> wire;
         private final ObjectLocation incoming;
 
         SourceProjection(StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
                 StageImportSourceHttp.Request wire, ObjectLocation incoming) {
-            this.issued = issued;
+            this(issued::attempt, () -> wire, incoming);
+        }
+
+        SourceProjection(java.util.function.Supplier<StageOriginalLateReceiptIntegrationTest.Attempt> attempt,
+                java.util.function.Supplier<StageImportSourceHttp.Request> wire, ObjectLocation incoming) {
+            this.attempt = attempt;
             this.wire = wire;
             this.incoming = incoming;
         }
@@ -728,7 +742,7 @@ class StageExactJoinedTaskIntegrationTest {
         public StageImportSourceHttp.Redemption redeem(StageImportSourceHttp.Request request,
                 @Context ContainerRequestContext context) {
             requireCurrent(request, context);
-            var actual = issued.attempt();
+            var actual = java.util.Objects.requireNonNull(attempt.get());
             actual.store().redeem(actual.request(), USER, actual.owner());
             return current(request, context);
         }
@@ -738,7 +752,7 @@ class StageExactJoinedTaskIntegrationTest {
         public StageImportSourceHttp.Redemption current(StageImportSourceHttp.Request request,
                 @Context ContainerRequestContext context) {
             requireCurrent(request, context);
-            var actual = issued.attempt();
+            var actual = java.util.Objects.requireNonNull(attempt.get());
             var state = actual.store().current(actual.request(), USER, actual.owner());
             var manifest = state.manifest();
             var source = manifest.requireSource(actual.request().sourceSha256());
@@ -756,7 +770,7 @@ class StageExactJoinedTaskIntegrationTest {
 
         private void requireCurrent(StageImportSourceHttp.Request request, ContainerRequestContext context) {
             AuthenticationFilter.requireInternalServiceIdentity(context);
-            if (!wire.equals(request)) throw new AccessDeniedException("Different original fixture task");
+            if (!request.equals(wire.get())) throw new AccessDeniedException("Different original fixture task");
         }
     }
 }

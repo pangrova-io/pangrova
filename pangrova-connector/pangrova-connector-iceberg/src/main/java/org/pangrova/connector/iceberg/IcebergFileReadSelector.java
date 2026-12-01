@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -82,6 +83,7 @@ final class IcebergFileReadSelector {
         }
         List<IcebergFileTableHandle.ManifestObject> children = new ArrayList<>();
         for (ManifestFile manifest : snapshot.allManifests(table.io())) {
+            IcebergManifestCompatibility.requireManifest(table.specs(), manifest);
             InputFile input = table.io().newInputFile(manifest.path());
             long length = input.getLength();
             if (length <= 0 || length != manifest.length()) {

@@ -58,13 +58,17 @@ class TrainingDatasetsResourceTest {
     void versionMetadataOwnsImmutableColumnAndSplitSnapshots() {
         var columns = new java.util.ArrayList<>(java.util.List.of("id"));
         var counts = new java.util.HashMap<>(java.util.Map.of("all", 3L));
+        var source = new SourceVersion("lake.raw.samples", "ICEBERG", "1");
+        var sources = new ArrayList<>(List.of(source));
         var metadata = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 1,
                 "PUBLISHED", "generation", "manifest", "schema", columns, counts,
-                "artifact-manifest-order-v1", 0, 1000, "job");
+                "artifact-manifest-order-v1", 0, 1000, "job", "MATERIALIZED", "MATERIALIZED_RANGE", sources);
         columns.clear();
         counts.clear();
+        sources.clear();
         assertThat(metadata.columns()).containsExactly("id");
         assertThat(metadata.splitRowCounts()).containsEntry("all", 3L);
+        assertThat(metadata.sourceVersions()).containsExactly(source);
         assertThatThrownBy(() -> metadata.columns().clear()).isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> metadata.splitRowCounts().clear()).isInstanceOf(UnsupportedOperationException.class);
     }
@@ -86,10 +90,14 @@ class TrainingDatasetsResourceTest {
                 "private-location", "private-uuid", "private-schema", "private-pin");
         assertThatThrownBy(() -> metadata.sourceVersions().clear()).isInstanceOf(UnsupportedOperationException.class);
 
-        var legacy = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+        assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
                 "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
-                "artifact-manifest-order-v1", 0, 1893456000000L, null);
-        assertThat(mapper.readTree(mapper.writeValueAsBytes(legacy)).has("sourceVersions")).isFalse();
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", null))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     static TrainingDatasetsResource.VersionMetadata lineageMetadata() {

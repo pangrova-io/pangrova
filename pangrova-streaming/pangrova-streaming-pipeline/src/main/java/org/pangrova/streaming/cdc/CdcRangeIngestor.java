@@ -28,8 +28,9 @@ import java.util.function.BooleanSupplier;
  * Executes one bounded CDC range without committing source offsets or publishing the target.
  *
  * <p>The reader is positioned at every admitted partition start. Records outside the
- * exact intervals are ignored, and an offset at or past an exclusive end proves that
- * interval exhausted. The caller owns the reader and writer lifecycle; this class
+ * exact intervals are ignored. An observed record at or past an exclusive end, or a
+ * positive provider traversal after processing every returned record, proves exhaustion.
+ * A retained log end alone is not that proof. The caller owns the reader and writer lifecycle; this class
  * neither acknowledges offsets nor claims catalog publication.</p>
  */
 @Experimental
@@ -83,6 +84,7 @@ public final class CdcRangeIngestor {
         reader.seekToOffsets(Map.copyOf(starts));
 
         Set<Cursor> completed = new HashSet<>();
+        Map<TopicPartitionOffset, Long> provenPositions = new HashMap<>();
         long lastProgress = System.nanoTime();
         long idleNanos = spec.idleTimeout().toNanos();
 
@@ -93,32 +95,106 @@ public final class CdcRangeIngestor {
             if (batch == null) {
                 throw new IllegalStateException("CDC source returned a null batch");
             }
-            if (batch.isEmpty()) {
-                requireAdmittedEnds(cursors, completed);
-                if (System.nanoTime() - lastProgress >= idleNanos) {
-                    throw new SourceUnavailableException(
-                            PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
-                            "CDC source produced no admitted records before the idle deadline for stream "
-                                    + spec.streamId());
-                }
-                continue;
-            }
-            boolean progressed = false;
-            for (SourceRecord record : batch) {
-                if (consumeRecord(record, cursors, completed, staging)) {
+            boolean progressed = consumeBatch(batch, cursors, completed, staging, provenPositions);
+            staging.finishPoll();
+            requireNotCancelled();
+            var remaining = remainingPartitions(cursors, completed);
+            if (!remaining.isEmpty()) {
+                var traversal = applyTraversal(remaining, cursors, completed, provenPositions);
+                if (traversal.progressed()) {
                     progressed = true;
                 }
+                if (batch.isEmpty() && completed.size() < orderedCursors.size()) {
+                    requireAdmittedEnds(cursors, completed, traversal.checkedPartitions());
+                }
             }
-            staging.finishPoll();
             if (progressed) {
                 lastProgress = System.nanoTime();
+            } else if (System.nanoTime() - lastProgress >= idleNanos) {
+                throw traversalFailure("CDC source produced no admitted records or proven traversal before the idle "
+                        + "deadline");
             }
         }
+        requireNotCancelled();
         staging.flush();
         var evidence = orderedCursors.stream().map(Cursor::evidence).toList();
         long consumed = evidence.stream().mapToLong(RangeEvidence::consumedRecords).sum();
         long decoded = evidence.stream().mapToLong(RangeEvidence::decodedEnvelopes).sum();
+        if (decoded == 0) {
+            // A completely traversed range with no rows still requires the owning
+            // connector's real typed no-data fragment, not a synthetic success.
+            stage(List.of(), staging.fragments);
+        }
         return new CdcRangeIngestResult(consumed, decoded, staging.fragments, evidence);
+    }
+
+    private boolean consumeBatch(List<SourceRecord> batch, Map<TopicPartitionOffset, List<Cursor>> cursors,
+            Set<Cursor> completed, Staging staging, Map<TopicPartitionOffset, Long> provenPositions) {
+        boolean progressed = false;
+        for (SourceRecord record : batch) {
+            var key = new TopicPartitionOffset(record.topic(), record.partition());
+            Long proven = provenPositions.get(key);
+            if (proven != null && record.offset() < proven) {
+                throw traversalFailure("CDC source returned a record behind its proven read position for " + key);
+            }
+            if (consumeRecord(record, cursors, completed, staging)) {
+                progressed = true;
+            }
+        }
+        return progressed;
+    }
+
+    private record TraversalOutcome(boolean progressed, Set<TopicPartitionOffset> checkedPartitions) {
+        TraversalOutcome {
+            checkedPartitions = Set.copyOf(checkedPartitions);
+        }
+    }
+
+    private TraversalOutcome applyTraversal(List<TopicPartitionOffset> requested,
+            Map<TopicPartitionOffset, List<Cursor>> cursors, Set<Cursor> completed,
+            Map<TopicPartitionOffset, Long> provenPositions) {
+        var observed = reader.traversedPositions(requested);
+        if (observed == null || !Set.copyOf(requested).containsAll(observed.keySet())) {
+            throw traversalFailure("CDC source traversal differs from its requested partition membership");
+        }
+        boolean progressed = false;
+        for (var entry : observed.entrySet()) {
+            var key = entry.getKey();
+            var proof = Objects.requireNonNull(entry.getValue(), "source traversal");
+            Long prior = provenPositions.get(key);
+            if (prior != null && proof.fromOffset() < prior) {
+                throw traversalFailure("CDC source traversal regressed for " + key);
+            }
+            for (Cursor cursor : cursors.get(key)) {
+                if (completed.contains(cursor)) {
+                    continue;
+                }
+                if (proof.endOffset() < cursor.endOffset) {
+                    throw traversalFailure("CDC source end " + proof.endOffset() + " is below admitted end "
+                            + cursor.endOffset + " for " + key);
+                }
+                if (proof.nextOffset() <= cursor.nextOffset) {
+                    continue;
+                }
+                if (proof.fromOffset() > cursor.nextOffset) {
+                    throw traversalFailure("CDC source traversal has a gap before its admitted cursor for " + key);
+                }
+                cursor.nextOffset = Math.min(proof.nextOffset(), cursor.endOffset);
+                progressed = true;
+                if (cursor.nextOffset >= cursor.endOffset) {
+                    completed.add(cursor);
+                }
+            }
+            if (proof.nextOffset() > proof.fromOffset()) {
+                provenPositions.put(key, proof.nextOffset());
+            }
+        }
+        return new TraversalOutcome(progressed, observed.keySet());
+    }
+
+    private SourceUnavailableException traversalFailure(String reason) {
+        return new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                reason + " in stream " + spec.streamId());
     }
 
     private boolean consumeRecord(SourceRecord record, Map<TopicPartitionOffset, List<Cursor>> cursors,
@@ -205,20 +281,29 @@ public final class CdcRangeIngestor {
 
     private void stage(List<CdcEnvelope> envelopes, List<byte[]> fragments) {
         List<byte[]> actual = writer.writeBatch(List.copyOf(envelopes));
-        if (actual == null || actual.stream().anyMatch(Objects::isNull)) {
-            throw new IllegalStateException("CDC batch writer returned a null commit fragment");
+        if (actual == null || actual.isEmpty()
+                || actual.stream().anyMatch(fragment -> fragment == null || fragment.length == 0)) {
+            throw new IllegalStateException("CDC batch writer returned no typed connector commit fragment");
         }
         actual.forEach(fragment -> fragments.add(fragment.clone()));
     }
 
-    private void requireAdmittedEnds(
-            Map<TopicPartitionOffset, List<Cursor>> cursors,
-            Set<Cursor> completed) {
-        List<TopicPartitionOffset> remaining = cursors.entrySet().stream()
-                .filter(entry -> entry.getValue().stream().anyMatch(
-                        cursor -> !completed.contains(cursor)))
+    private static List<TopicPartitionOffset> remainingPartitions(
+            Map<TopicPartitionOffset, List<Cursor>> cursors, Set<Cursor> completed) {
+        return cursors.entrySet().stream()
+                .filter(entry -> entry.getValue().stream().anyMatch(cursor -> !completed.contains(cursor)))
                 .map(Map.Entry::getKey)
                 .toList();
+    }
+
+    private void requireAdmittedEnds(
+            Map<TopicPartitionOffset, List<Cursor>> cursors,
+            Set<Cursor> completed, Set<TopicPartitionOffset> checkedPartitions) {
+        var remaining = remainingPartitions(cursors, completed).stream()
+                .filter(partition -> !checkedPartitions.contains(partition)).toList();
+        if (remaining.isEmpty()) {
+            return;
+        }
         Map<TopicPartitionOffset, Long> endOffsets;
         try {
             endOffsets = reader.endOffsets(remaining);

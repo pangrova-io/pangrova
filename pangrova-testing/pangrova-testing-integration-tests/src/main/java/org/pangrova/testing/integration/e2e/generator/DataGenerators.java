@@ -19,7 +19,7 @@ import java.util.Objects;
  * jqwik generators for random row data used in write-path property testing.
  *
  * <p>Provides {@link Arbitrary} instances for generating random {@link TypedRow}
- * and {@link ColumnValue} objects matching TPC-H table schemas.
+ * and {@link ColumnValue} objects matching TPC-H table schemas.</p>
  */
 public final class DataGenerators {
 

@@ -27,9 +27,9 @@ import java.util.concurrent.ScheduledExecutorService;
  *
  * <p>Assembly and cleanup writes are serialized by WorkerBootstrapLifecycle. Readiness and
  * heartbeat callbacks read installed owners after publication. Dynamic registration belongs to
- * the heartbeat scheduler, which must drain before cleanup mutates these references.
+ * the heartbeat scheduler, which must drain before cleanup mutates these references.</p>
  *
- * <p>Internal to Worker assembly; not a public extension API.
+ * <p>Internal to Worker assembly; not a public extension API.</p>
  */
 @NotThreadSafe
 public final class WorkerComponentRefs {

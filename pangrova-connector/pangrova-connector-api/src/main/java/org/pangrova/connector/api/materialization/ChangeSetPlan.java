@@ -15,7 +15,7 @@ import org.pangrova.common.api.annotation.Stable;
  * <p>The plan is opaque to the kernel. Its fingerprint identifies the exact change interval and strategy version;
  * durable publication must bind the corresponding validated execution plan. A partition-replace plan additionally
  * names every partition whose rows changed; the kernel copies all other
- * partitions from the base generation.
+ * partitions from the base generation.</p>
  *
  * @param source source table the plan applies to
  * @param fromSnapshot base snapshot

@@ -16,10 +16,10 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>Contains only immutable metadata fields, including the non-reusable table UUID.
  * The live Iceberg SDK Table and Schema
  * objects are NOT stored here to prevent SDK object leakage. Consumers needing
- * the SDK objects must reload them via catalog API.
+ * the SDK objects must reload them via catalog API.</p>
  *
  * <p>The {@code schemaJson} field contains the JSON serialization of the write schema,
- * which can be parsed back using {@link IcebergTableHandleFactory#parseSchema}.
+ * which can be parsed back using {@link IcebergTableHandleFactory#parseSchema}.</p>
  *
  * <p>{@code overwriteScope} is mandatory for {@code OVERWRITE} mode: a commit refuses to widen
  * a static-partition replacement into a whole-table replacement, and refuses an overwrite that

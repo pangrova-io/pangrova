@@ -7,7 +7,7 @@ import org.pangrova.observability.api.metrics.LongUpDownCounter;
 /**
  * No-operation {@link LongUpDownCounter} implementation.
  *
- * <p>Thread-safe by design as this class holds no mutable state.
+ * <p>Thread-safe by design as this class holds no mutable state.</p>
  */
 @Internal
 public final class NoOpLongUpDownCounter implements LongUpDownCounter {

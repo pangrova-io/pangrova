@@ -14,19 +14,35 @@ public final class RetainedCatalogDeployment {
     private final String name;
     private final String tenant;
     private final String fingerprint;
+    private final Scope scope;
 
-    private RetainedCatalogDeployment(CatalogRegistry registry, String name, String tenant, CatalogHandle serving) {
+    private enum Scope { SERVING_CONNECTOR, PAIMON_AUTHORITATIVE_METADATA }
+
+    private RetainedCatalogDeployment(CatalogRegistry registry, String name, String tenant,
+            CatalogDescriptor observed, Scope scope) {
         this.registry = registry;
         this.name = name;
         this.tenant = tenant;
-        this.fingerprint = digest(serving.getDescriptor());
+        this.fingerprint = digest(observed);
+        this.scope = scope;
         verifyCurrent();
     }
 
     /** Borrows the serving handle and checks its immutable descriptor against the tenant-visible deployment. */
     public static RetainedCatalogDeployment open(CatalogRegistry registry, String name, String tenant) {
         if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Retained source lacks a tenant");
-        return new RetainedCatalogDeployment(registry, name, tenant, registry.getCatalog(name));
+        return new RetainedCatalogDeployment(registry, name, tenant, registry.getCatalog(name).getDescriptor(),
+                Scope.SERVING_CONNECTOR);
+    }
+
+    /** The private authoritative Paimon host proves its own exact root without a public serving handle. */
+    public static RetainedCatalogDeployment openPaimonMetadata(CatalogRegistry registry, String name, String tenant) {
+        if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Retained source lacks a tenant");
+        var descriptor = registry.requireVisibleDescriptor(name, tenant);
+        if (!"paimon".equals(descriptor.provider())) {
+            throw new IllegalStateException("Authoritative retained metadata requires its exact Paimon deployment");
+        }
+        return new RetainedCatalogDeployment(registry, name, tenant, descriptor, Scope.PAIMON_AUTHORITATIVE_METADATA);
     }
 
     /** A null requested digest is used only by pre-enrollment legacy versions or for the initial capture. */
@@ -39,6 +55,7 @@ public final class RetainedCatalogDeployment {
 
     /** Borrow the current serving handle. The captured authority itself owns no mutable plugin handle. */
     public CatalogHandle serving() {
+        requireServingScope();
         var handle = registry.getCatalog(name);
         if (handle.getState() != CatalogState.ACTIVE || !fingerprint.equals(digest(handle.getDescriptor()))) {
             throw new IllegalStateException("Retained source catalog deployment changed");
@@ -48,6 +65,7 @@ public final class RetainedCatalogDeployment {
 
     /** Retains the same query-owned handle and metadata, fenced by this exact current deployment. */
     public CatalogRegistry.QueryCatalog queryCatalog(ConnectorSession session) {
+        requireServingScope();
         verifyCurrent();
         var selected = registry.queryCatalog(name, session);
         if (selected.handle().getState() != CatalogState.ACTIVE
@@ -60,13 +78,25 @@ public final class RetainedCatalogDeployment {
 
     public String fingerprint() { return fingerprint; }
 
-    /** Must be called after connector I/O, including a successful empty enumeration. */
-    public void verifyCurrent() {
+    /** Returns only the exact tenant-visible current declaration, not a connector handle. */
+    public CatalogDescriptor descriptor() {
         var descriptor = registry.requireVisibleDescriptor(name, tenant);
         if (descriptor.state() != CatalogState.ACTIVE || !fingerprint.equals(digest(descriptor))) {
             throw new IllegalStateException("Retained source catalog deployment changed");
         }
-        serving();
+        if (scope == Scope.SERVING_CONNECTOR) serving();
+        return descriptor;
+    }
+
+    private void requireServingScope() {
+        if (scope != Scope.SERVING_CONNECTOR) {
+            throw new IllegalStateException("Authoritative Paimon metadata is not a serving connector");
+        }
+    }
+
+    /** Must be called after connector I/O, including a successful empty enumeration. */
+    public void verifyCurrent() {
+        descriptor();
     }
 
     private static String digest(CatalogDescriptor descriptor) {

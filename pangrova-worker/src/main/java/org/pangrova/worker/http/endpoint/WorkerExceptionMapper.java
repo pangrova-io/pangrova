@@ -16,7 +16,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Unified JAX-RS exception-to-JSON mapper for all Worker REST endpoints.
  *
- * <p>Maps exception types to HTTP status codes and produces {@link ErrorDetail} JSON responses:
+ * <p>Maps exception types to HTTP status codes and produces {@link ErrorDetail} JSON responses:</p>
  * <ul>
  *   <li>{@link IllegalArgumentException} → 400 BAD_REQUEST</li>
  *   <li>{@link AccessDeniedException} → 403 ACCESS_DENIED</li>

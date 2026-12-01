@@ -41,7 +41,7 @@ public interface CatalogHandle {
      * Returns the page sink provider for writing data.
      * Default throws UnsupportedOperationException for read-only catalogs.
      *
-     * <p>Compatibility: additive default method — no migration required for existing implementations.
+     * <p>Compatibility: additive default method — no migration required for existing implementations.</p>
      */
     default ConnectorPageSinkProvider getPageSinkProvider() {
         throw new UnsupportedOperationException("Page sink not supported for this catalog");

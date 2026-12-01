@@ -22,12 +22,18 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Semaphore;
@@ -67,6 +73,39 @@ class FlightResultCursorTest {
                 assertThat(fetcher.peakAllocatedBytes()).isPositive().isLessThan(WINDOW_BYTES);
             }
             assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    @Test
+    void exportsActualArrowIpcLargerThanAllocatorWindowWithoutClosingOutput(@TempDir Path directory)
+            throws Exception {
+        Path output = directory.resolve("ordered.arrow");
+        try (var allocator = new RootAllocator(32L * 1024 * 1024);
+                var producer = new BatchProducer(allocator, false);
+                var server = server(allocator, producer);
+                var fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), WINDOW_BYTES);
+                var destination = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+            assertThat(fetcher.exportArrowIpc(endpoint(server), deadline(), destination)).isEqualTo(BATCHES * ROWS);
+            assertThat(destination.isOpen()).isTrue();
+            destination.force(true);
+            assertThat(Files.size(output)).isGreaterThan(WINDOW_BYTES);
+            assertThat(fetcher.peakAllocatedBytes()).isPositive().isLessThan(WINDOW_BYTES);
+        }
+        try (var allocator = new RootAllocator(WINDOW_BYTES);
+                var source = Files.newInputStream(output);
+                var reader = new ArrowStreamReader(source, allocator)) {
+            var root = reader.getVectorSchemaRoot();
+            assertThat(root.getSchema().getFields()).extracting(field -> field.getName()).containsExactly("id", "payload");
+            int index = 0;
+            while (reader.loadNextBatch()) {
+                var ids = (IntVector) root.getVector("id");
+                var binary = (VarBinaryVector) root.getVector("payload");
+                for (int row = 0; row < root.getRowCount(); row++, index++) {
+                    assertThat(ids.get(row)).isEqualTo(index);
+                    assertThat(binary.get(row)[0]).isEqualTo((byte) (index / ROWS));
+                }
+            }
+            assertThat(index).isEqualTo(BATCHES * ROWS);
         }
     }
 

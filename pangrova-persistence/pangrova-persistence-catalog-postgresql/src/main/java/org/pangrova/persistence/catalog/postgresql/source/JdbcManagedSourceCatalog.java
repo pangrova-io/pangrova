@@ -1074,5 +1074,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private static void text(String value) {
         if (value == null || value.isBlank()) throw new IllegalArgumentException("Source identity is required");
     }
-    @FunctionalInterface private interface SqlOperation<T> { T execute(Connection connection) throws SQLException; }
+    @FunctionalInterface private interface SqlOperation<T> {
+        T execute(Connection connection) throws SQLException;
+    }
 }

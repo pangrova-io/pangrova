@@ -30,9 +30,9 @@ import java.util.function.Function;
  * Scalar SQL function: {@code ai_parse_document(model, FILE) -> VARCHAR}.
  *
  * <p>Extracts text content from a document file (PDF, DOCX, etc.) using
- * multimodal LLM inference. Returns the parsed textual content.
+ * multimodal LLM inference. Returns the parsed textual content.</p>
  *
- * <p>Example:
+ * <p>Example:</p>
  * <pre>
  *   SELECT ai_parse_document('gpt-4o', contract_doc) FROM contracts
  * </pre>

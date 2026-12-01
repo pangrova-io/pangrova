@@ -13,7 +13,7 @@ import java.math.BigInteger;
  * negatives (data loss). Similarly, {@code Long(100).equals(Integer(100))}
  * is false, breaking Bitmap HashMap lookups.</p>
  *
- * <p>Two normalization modes:
+ * <p>Two normalization modes:</p>
  * <ul>
  *   <li>{@link #toCanonicalString} — for Bloom filter keys (string-based)</li>
  *   <li>{@link #toCanonicalKey} — for Bitmap map keys (preserves Comparable)</li>

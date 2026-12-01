@@ -13,9 +13,9 @@ import java.util.Set;
  *
  * <p>The factory resolves the effective shared-package set once at construction
  * time from the configured {@link SharedPackagePolicy} and optional custom
- * packages, then reuses that set for every classloader it creates.
+ * packages, then reuses that set for every classloader it creates.</p>
  *
- * <p>Role-owned external connector inventories select the narrow policy.
+ * <p>Role-owned external connector inventories select the narrow policy.</p>
  */
 public final class DefaultConnectorClassLoaderFactory implements ConnectorClassLoaderFactory {
 

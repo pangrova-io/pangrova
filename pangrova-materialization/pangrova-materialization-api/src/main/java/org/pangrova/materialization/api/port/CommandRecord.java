@@ -8,7 +8,7 @@ import org.pangrova.materialization.api.domain.TenantId;
  * Durable receipt of an idempotent command.
  *
  * <p>Command ids are scoped by tenant: two tenants may independently use the
- * same client-supplied id without observing each other's results.
+ * same client-supplied id without observing each other's results.</p>
  *
  * @param tenant tenant that issued the command
  * @param commandId client-visible idempotency key

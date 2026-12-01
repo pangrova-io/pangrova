@@ -3,15 +3,18 @@ package org.pangrova.coordinator.task;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.query.api.journal.ManagedSourceReadSet;
 
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.List;
 
 /** Native and original SDK file allocations projected into the sole V156 physical inventory. */
 @Internal
@@ -71,6 +74,29 @@ public final class TaskPhysicalWriteInventory {
                 || !Sha256Digests.equalSha256(original.generation(), generation)) {
             throw new IllegalArgumentException("SDK allocation differs from its exact connector output");
         }
+    }
+
+    /** Exact authoritative write-parent root; existing ordinary Lance read memberships are preserved. */
+    public static ManagedSourceReadSet projectSdkReadRoots(TaskRequest request, OriginalSdkWriteAdmission admission,
+            ManagedSourceReadSet ordinary) {
+        if (!(admission instanceof OriginalSdkWriteAdmission.Paimon paimon)
+                || paimon.selection().parent().isEmpty()) return ordinary;
+        var selected = paimon.selection();
+        var parent = selected.parent().orElseThrow();
+        var root = selected.root();
+        var deployment = root.deployment();
+        String attempt = Sha256Digests.sha256Hex(request.getAttempt().toByteArray());
+        if (ordinary != null && (!attempt.equals(ordinary.attemptSha256())
+                || !ordinary.paimonMemberships().isEmpty())) {
+            throw new IllegalArgumentException("SDK write parent differs from the supported ordinary task read cohort");
+        }
+        var member = new ManagedSourceReadSet.PaimonMembership(deployment.catalog(), deployment.incarnation(),
+                deployment.revision(), root.tenant(), root.tableUuid(), root.branch(), root.schema(), root.table(),
+                root.scope().tableRoot(), root.scope().namespaceId(), root.schemaId(), root.schemaFingerprint(),
+                parent.revision(), parent.snapshot(), parent.fingerprint(), parent.requestSha256(),
+                parent.membershipSha256(), parent.memberCount(), selected.seed().objectUri(), selected.seed().sha256());
+        return new ManagedSourceReadSet(attempt, ordinary == null ? List.of() : ordinary.memberships(),
+                List.of(member));
     }
 
     static PhysicalWriteIssuance projectNative(TaskRequest request) {

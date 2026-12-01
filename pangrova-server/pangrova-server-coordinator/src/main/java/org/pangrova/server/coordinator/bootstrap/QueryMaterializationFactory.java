@@ -110,7 +110,7 @@ final class QueryMaterializationFactory {
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
                 new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog,
-                dependencies.secretResolver());
+                dependencies.secretResolver(), dependencies.paimonSourceAuthority());
     }
 
     private DefaultWorkerSelector workerSelector() {
@@ -133,6 +133,7 @@ final class QueryMaterializationFactory {
             org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                     embeddingModelRegistry,
             CurrentModelAuthority modelAuthority,
-            org.pangrova.security.api.secret.SecretResolver secretResolver) {
+            org.pangrova.security.api.secret.SecretResolver secretResolver,
+            java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority) {
     }
 }

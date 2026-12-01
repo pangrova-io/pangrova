@@ -24,7 +24,7 @@ import org.pangrova.security.api.authorization.AccessControl;
  * Read-only system surfaces over the durable materialization kernel.
  *
  * <p>Every projection is tenant-scoped and served from metadata only; no
- * physical generation is opened and no object definition is recompiled.
+ * physical generation is opened and no object definition is recompiled.</p>
  */
 public final class KernelMaterializationObservabilityService {
 

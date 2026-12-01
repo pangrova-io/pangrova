@@ -236,8 +236,9 @@ class PaimonStagedFileIOTest {
                 }
             }
             var endpoint = new DelegateCatalog(catalog) {
-                @Override public boolean commitSnapshot(Identifier id, String uuid, Snapshot snapshot,
+                @Override public boolean commitSnapshot(Identifier id, String uuid, String baseSnapshotUuid, Snapshot snapshot,
                         List<PartitionStatistics> stats) {
+                    assertThat(baseSnapshotUuid).isEqualTo(parent.snapshotUuid());
                     assertThat(snapshot.id()).isEqualTo(head.snapshotId() + 1);
                     assertThat(snapshot.totalRecordCount()).isEqualTo(head.snapshotId() + 1);
                     assertThat(capture.proposal).isNotNull();
@@ -248,7 +249,7 @@ class PaimonStagedFileIOTest {
                 @Override public void close() { }
             };
             try (var callback = new PaimonPreparedAppendCommit(new PaimonPreparedAppendCommit.Plan(
-                    head, root.schemaFingerprint(), fingerprint, closure), sdk -> {
+                    head, parent.snapshotUuid(), root.schemaFingerprint(), fingerprint, closure), sdk -> {
                         capture.inventory = staged.freezeStagedMembers();
                         return PaimonSharedObjectFileIO.retained(root.scope().tableRoot(), location,
                                 new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
@@ -259,6 +260,7 @@ class PaimonStagedFileIOTest {
                 var remote = FileStoreTableFactory.create(staged, new Path(root.scope().tableRoot()), schema.schema(), env);
                 try (var writer = remote.newWrite(fingerprint); var commit = remote.newCommit(fingerprint)) {
                     writer.write(GenericRow.of(value));
+                    commit.withOperation(Snapshot.Operation.WRITE);
                     commit.commit(writer.prepareCommit());
                 }
             }

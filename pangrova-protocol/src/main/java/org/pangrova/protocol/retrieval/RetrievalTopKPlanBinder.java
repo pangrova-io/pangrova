@@ -247,10 +247,10 @@ public final class RetrievalTopKPlanBinder {
             SortField.SortDirection direction, RetrievalTopKSpec binding) {
         return switch (binding.scoreDirection()) {
             case SCORE_DIRECTION_LOWER_IS_BETTER ->
-                    direction == SortField.SortDirection.SORT_DIRECTION_ASC_NULLS_FIRST
+                direction == SortField.SortDirection.SORT_DIRECTION_ASC_NULLS_FIRST
                             || direction == SortField.SortDirection.SORT_DIRECTION_ASC_NULLS_LAST;
             case SCORE_DIRECTION_HIGHER_IS_BETTER ->
-                    direction == SortField.SortDirection.SORT_DIRECTION_DESC_NULLS_FIRST
+                direction == SortField.SortDirection.SORT_DIRECTION_DESC_NULLS_FIRST
                             || direction == SortField.SortDirection.SORT_DIRECTION_DESC_NULLS_LAST;
             default -> false;
         };

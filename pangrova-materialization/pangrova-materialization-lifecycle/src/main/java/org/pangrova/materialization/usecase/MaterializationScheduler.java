@@ -15,7 +15,7 @@ import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRep
  * the refresh callback under a command id derived from the due deadline, and
  * settles the schedule with success or bounded exponential backoff. Deriving
  * the id from the incarnation and deadline makes a lease-expiry re-claim of the same window
- * replay the recorded command instead of refreshing twice.
+ * replay the recorded command instead of refreshing twice.</p>
  */
 public final class MaterializationScheduler {
 

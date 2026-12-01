@@ -33,7 +33,7 @@ import org.slf4j.LoggerFactory;
  * cannot drop the physical generation while the query reads it. Groups are not
  * carried by {@link ConnectorSession}; the reconstructed identity can only
  * under-approximate a role-derived grant, so a skipped rewrite is the safe
- * outcome.
+ * outcome.</p>
  */
 public final class KernelMaterializedViewRewriteCatalog implements MaterializedViewRewriteCatalog {
 

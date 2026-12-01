@@ -13,7 +13,7 @@ import org.pangrova.observability.api.tracing.TracingProvider;
  * No-operation {@link TracingProvider} implementation.
  *
  * <p>All span operations return a shared {@link NoOpSpan} singleton.
- * Context injection and extraction are no-ops. Thread-safe by design.
+ * Context injection and extraction are no-ops. Thread-safe by design.</p>
  */
 @Internal
 public class NoOpTracingProvider implements TracingProvider {

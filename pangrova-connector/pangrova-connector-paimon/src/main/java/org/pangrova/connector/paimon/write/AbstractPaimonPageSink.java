@@ -29,9 +29,9 @@ import java.util.List;
  * resource cleanup logic.
  *
  * <p>Subclasses construct a {@link PaimonPageSinkContext} that determines
- * the write semantics (append vs overwrite).
+ * the write semantics (append vs overwrite).</p>
  *
- * <p>Not thread-safe: instances are confined to a single writer thread.
+ * <p>Not thread-safe: instances are confined to a single writer thread.</p>
  */
 @NotThreadSafe
 abstract class AbstractPaimonPageSink implements ColumnarPageSink {

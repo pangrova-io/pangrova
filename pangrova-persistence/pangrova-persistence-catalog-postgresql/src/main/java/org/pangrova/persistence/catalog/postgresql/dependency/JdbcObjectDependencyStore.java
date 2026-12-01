@@ -30,12 +30,12 @@ import org.pangrova.metadata.api.relation.ObjectRef;
  * identity. This store treats inserts as idempotent on the natural key by
  * issuing a DELETE+INSERT in the same PostgreSQL transaction when the edge
  * already exists. The cost is acceptable: dependency edges churn on DDL only,
- * which is rare relative to query traffic.
+ * which is rare relative to query traffic.</p>
  *
  * <p>All multi-row writes run inside a single transaction so partial
  * failures roll back cleanly and the graph never observes a half-applied
  * replace. A transaction lock for the child's natural identity serializes
- * concurrent additions/replacements, including when no edge exists yet.
+ * concurrent additions/replacements, including when no edge exists yet.</p>
  */
 public final class JdbcObjectDependencyStore implements ObjectDependencyStore {
 

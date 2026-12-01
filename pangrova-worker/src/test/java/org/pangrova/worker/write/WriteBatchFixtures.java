@@ -8,13 +8,6 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.batch.api.page.Page;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
-import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
-import org.pangrova.connector.api.metadata.table.ColumnHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.DecimalVector;
@@ -192,8 +185,8 @@ public final class WriteBatchFixtures {
         }
         return new NativeWriteExecutor(new TestCatalogResourceResolver((taskId) ->
                 new CatalogResourceResolver.CatalogResources(
-                new TableMetadata(List.of(tableColumns)), (transaction, session, output) -> sink,
-                new WriteSession(), TestOutputHandles.outputHandle(), List.of(tableColumns))));
+                    (transaction, session, output) -> sink,
+                    new WriteSession(), TestOutputHandles.outputHandle(), List.of(tableColumns))));
     }
 
     static class RowSink implements ConnectorPageSink {
@@ -252,43 +245,6 @@ public final class WriteBatchFixtures {
             batchCalls++;
             borrowed = batch;
             onBatch.accept(batch);
-        }
-    }
-
-    private record TableMetadata(List<String> columns) implements ConnectorMetadata {
-        @Override
-        public List<String> listSchemaNames(ConnectorSession session) {
-            return List.of("schema");
-        }
-
-        @Override
-        public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
-            return List.of(new SchemaTableName("schema", "table"));
-        }
-
-        @Override
-        public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
-            return new ConnectorTableHandle() {};
-        }
-
-        @Override
-        public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return new ConnectorTableMetadata(new SchemaTableName("schema", "table"), columns, List.of(), Map.of());
-        }
-
-        @Override
-        public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle table) {
-            return Map.of();
-        }
-
-        @Override
-        public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-            return TableStatistics.UNKNOWN;
-        }
-
-        @Override
-        public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
-            return new ConnectorOutputTableHandle() {};
         }
     }
 

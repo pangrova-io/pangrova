@@ -2,6 +2,7 @@ package org.pangrova.worker.copy;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -44,7 +45,10 @@ public final class StageExactImportSourceCommand implements CopyStageLeases.Mana
         this.allowedMimeTypes = Set.copyOf(allowedMimeTypes);
     }
 
-    @Override public StagePublicationMode publicationMode() { return StagePublicationMode.EXACT_VERSIONED; }
+    @Override
+    public StagePreparationCapability capability() {
+        return new StagePreparationCapability(StagePublicationMode.EXACT_VERSIONED, destination.revisionScopeSha256());
+    }
 
     @Override
     public PreparedFileSource stage(PrepareStageImportRequest request, CopyPreparation budget) throws IOException {

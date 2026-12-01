@@ -12,7 +12,7 @@ from pathlib import Path
 import tempfile
 
 from pangrova import Client
-from pangrova.files import FileClient, FileLocation, MultipartReceipt
+from pangrova.files import FileClient, FileLocation, FileRangeCheckpoint, MultipartReceipt
 
 
 def durable_receipt(path: Path, receipt):
@@ -56,6 +56,33 @@ def upload_source(files, location, source, receipt_path: Path, *, content_type=N
     return files.complete_upload(receipt, save), receipt
 
 
+def consume_file(files, version, consume):
+    """Consume exactly the original current version in fresh bounded windows.
+
+    Progress advances only after the caller successfully consumes a full
+    window. This in-process example is not a durable download checkpoint.
+    """
+    checkpoint = FileRangeCheckpoint.begin(version)
+    if checkpoint.complete:
+        # Preserve the actual conditional empty-object request: an empty
+        # local range alone is not evidence of the observed current object.
+        with files.open_range(version) as chunks:
+            for chunk in chunks:
+                raise RuntimeError("Empty FILE returned unexpected content")
+        return 0
+    while not checkpoint.complete:
+        start, stop = checkpoint.next_window()
+        position = start
+        with files.open_checkpoint(checkpoint) as chunks:
+            for chunk in chunks:
+                consume(chunk)
+                position += len(chunk)
+        if position != stop:
+            raise RuntimeError("Consumed byte count differs from exact FILE window")
+        checkpoint = checkpoint.advance(start, stop)
+    return checkpoint.next_offset
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", choices=["stages", "volumes"], required=True)
@@ -94,14 +121,14 @@ def main():
         else:
             version = files.stat(location)
             digest = hashlib.sha256()
-            count = 0
             # Never overwrite a local file. A partial output remains visible
             # after failure; the application may reconcile its own offset.
-            with args.output.open("xb") as output, files.open_range(version) as chunks:
-                for chunk in chunks:
-                    output.write(chunk)
+            with args.output.open("xb") as output:
+                def write_chunk(chunk):
+                    if output.write(chunk) != len(chunk):
+                        raise IOError("Incomplete application output")
                     digest.update(chunk)
-                    count += len(chunk)
+                count = consume_file(files, version, write_chunk)
             if count != version.size:
                 raise RuntimeError("Downloaded byte count differs from observed current version")
             print(f"Downloaded {count} bytes; SHA256 {digest.hexdigest()}")

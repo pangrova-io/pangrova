@@ -73,9 +73,13 @@ public final class CdcStreamExecution {
                         "CDC task did not finish: task=" + task.getAttempt().getTaskId()
                                 + " state=" + report.state());
             }
-            if (report.writeResult() != null) {
-                fragments.addAll(report.writeResult().commitFragments());
+            var staged = report.writeResult() == null
+                    ? List.<byte[]>of() : report.writeResult().commitFragments();
+            if (staged.isEmpty() || staged.stream().anyMatch(fragment -> fragment == null || fragment.length == 0)) {
+                throw new IllegalStateException("Completed CDC task has no typed connector commit fragment: task="
+                        + task.getAttempt().getTaskId());
             }
+            fragments.addAll(staged);
         }
         String executionId = plan.tasks().get(0).getAttempt().getQueryOrJobId();
         completions.retireBatch(executionId);

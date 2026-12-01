@@ -154,7 +154,7 @@ public final class IndexEvaluationService {
     /**
      * Aggregates evaluation results across multiple index hints for a single data file.
      *
-     * <p>Aggregation rules:
+     * <p>Aggregation rules:</p>
      * <ul>
      *   <li>Any SKIP → SKIP (short-circuit)</li>
      *   <li>Any KEEP + no SKIP → KEEP</li>
@@ -162,7 +162,7 @@ public final class IndexEvaluationService {
      * </ul>
      *
      * <p>Ordinary loading failure for a hint is UNKNOWN. Authority failures,
-     * cancellation and interruption abort evaluation instead.
+     * cancellation and interruption abort evaluation instead.</p>
      */
     public IndexEvalResult aggregateResults(
             List<IndexDescriptor> descriptors,

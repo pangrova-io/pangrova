@@ -17,7 +17,7 @@ import java.util.Objects;
  * capture and comparison — not general "management".</p>
  *
  * <p>After the planner produces an optimized RelNode, the caller invokes
- * {@link #onPlanOptimized(String, RelNode)} which:
+ * {@link #onPlanOptimized(String, RelNode)} which:</p>
  * <ol>
  *   <li>Computes the canonical query hash and plan hash via {@link PlanHasher}.</li>
  *   <li>Records the plan choice in the {@link PlanCaptureRegistry} (bounded LRU).</li>

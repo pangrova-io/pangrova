@@ -123,7 +123,7 @@ class S3MultipartTransferHttpTest {
         rejectedOperation = "abort";
         assertThatThrownBy(() -> storage.abortMultipart(new MultipartUpload("abort-upload", location, "abort")))
                 .isInstanceOf(PangrovaException.class);
-        assertThat(calls).containsExactly("begin", "part", "complete", "abort");
+        assertThat(calls).containsExactly("begin", "part", "complete", "abort", "abort-probe");
     }
 
     @Test
@@ -158,7 +158,7 @@ class S3MultipartTransferHttpTest {
     @Test
     void successfulAbortDoesNotReadOrPublishCurrentObject() {
         storage.abortMultipart(new MultipartUpload(UPLOAD_ID, location, "object"));
-        assertThat(calls).containsExactly("abort");
+        assertThat(calls).containsExactly("abort", "abort-probe");
     }
 
     private void handle(HttpExchange exchange) throws IOException {
@@ -190,6 +190,15 @@ class S3MultipartTransferHttpTest {
                             + "<Key>root/object</Key><ETag>" + ETAG + "</ETag></CompleteMultipartUploadResult>");
                 }
                 case "abort" -> exchange.sendResponseHeaders(204, -1);
+                case "abort-probe" -> {
+                    if ("abort".equals(rejectedOperation)) {
+                        xml(exchange, 200, "<ListPartsResult><Bucket>bucket</Bucket><Key>root/object</Key>"
+                                + "<UploadId>" + UPLOAD_ID + "</UploadId><MaxParts>1</MaxParts>"
+                                + "<IsTruncated>false</IsTruncated></ListPartsResult>");
+                    } else {
+                        xml(exchange, 404, "<Error><Code>NoSuchUpload</Code></Error>");
+                    }
+                }
                 default -> throw new IOException("Unexpected multipart protocol operation");
             }
         }
@@ -206,6 +215,7 @@ class S3MultipartTransferHttpTest {
 
     private static String operation(String method, String query) {
         if ("HEAD".equals(method)) return "head";
+        if ("GET".equals(method)) return "abort-probe";
         if ("DELETE".equals(method)) return "abort";
         if ("PUT".equals(method)) return "part";
         if ("POST".equals(method) && query != null && query.startsWith("uploads")) return "begin";

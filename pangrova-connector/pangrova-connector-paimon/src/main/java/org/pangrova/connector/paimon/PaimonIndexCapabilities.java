@@ -83,7 +83,7 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
     }
 
     @Override
-    public Optional<String> emptyScalarSourceIdentity(ConnectorReadSelection source) {
+    public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
         if (!(source.handle() instanceof PaimonTableHandle handle)
                 || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {

@@ -402,7 +402,7 @@ final class QuerySchedulingEngine {
         return switch (context.writeMode()) {
             case "INSERT" -> metadata.beginInsert(session, table);
             case "OVERWRITE", "UPDATE", "DELETE", "MERGE" ->
-                    context.partitionSpec().isEmpty() ? metadata.beginOverwrite(session, table)
+                context.partitionSpec().isEmpty() ? metadata.beginOverwrite(session, table)
                             : metadata.beginOverwrite(session, table, staticPartitionBindings(context.partitionSpec()));
             default -> throw new IllegalArgumentException(
                     "Unsupported distributed write mode: " + context.writeMode());

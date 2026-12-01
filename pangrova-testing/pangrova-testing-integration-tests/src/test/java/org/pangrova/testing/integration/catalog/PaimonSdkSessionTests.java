@@ -11,7 +11,6 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -215,6 +214,7 @@ final class PaimonSdkSessionTests {
                 root.schemaFingerprint(), schema.partitionKeys());
         var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), intent.fingerprint());
         var port = jdbc.session(intent.owner());
+        var originalParent = port.parent().load(plan);
         try (var http = new PaimonCatalogWireHarness(jdbc, intent.owner())) {
             if (parent.snapshotId() == 0) {
                 int priorPuts = objects.puts();
@@ -252,7 +252,7 @@ final class PaimonSdkSessionTests {
             var frozen = jdbc.preparedForReplay(intent.owner()).orElseThrow();
             int puts = objects.puts();
             int ranges = objects.ranges();
-            assertThat(PaimonCatalogAppendSession.retry(plan, port.preparations(), LIMITS, () -> http.transport(root.tableUuid())))
+            assertThat(PaimonCatalogAppendSession.retry(plan, originalParent, port.preparations(), LIMITS, () -> http.transport(root.tableUuid())))
                     .isTrue();
             assertThatThrownBy(() -> PaimonCatalogAppendSession.append(plan, schema,
                     List.<InternalRow>of(GenericRow.of(-1L, BinaryString.fromString("foreign"))).iterator(), port, location, objects::provider,

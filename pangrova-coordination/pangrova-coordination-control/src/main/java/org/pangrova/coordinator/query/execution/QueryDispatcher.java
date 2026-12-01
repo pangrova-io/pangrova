@@ -46,7 +46,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * Orchestrates the query execution pipeline via a phase-based architecture.
  * Pipeline: StatementDispatch → Compilation → CacheLookup → DistributedDispatch.
  *
- * <p>This class is a thin facade that delegates to:
+ * <p>This class is a thin facade that delegates to:</p>
  * <ul>
  *   <li>{@link QueryPipelineExecutor} — pipeline execution and DML compilation</li>
  *   <li>{@link QuerySchedulingEngine} — dispatch to workers and DAG execution</li>
@@ -167,12 +167,27 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         return pipelineExecutor.compileAuthorizedRelation(sql, session);
     }
 
+    /** The same protected compiler, optionally restricted to a complete private selected vector. */
+    public AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
+        if (selections.isEmpty() && !metadataOnlyDeployments.isEmpty()) {
+            throw new IllegalArgumentException("Exact metadata-only source requires selected physical sources");
+        }
+        return selections.isEmpty() ? compileAuthorizedRelation(sql, session)
+                : compileSelectedAuthorizedRelation(sql, session, selections, metadataOnlyDeployments);
+    }
+
     /** Internal retained-source compilation; no public dispatch admission is created. */
     public AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
             java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
-                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections) {
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
         return pipelineExecutor.compileSelectedAuthorizedRelation(checkNotNull(sql, "sql must not be null"),
-                session, selections);
+                session, selections, metadataOnlyDeployments);
     }
 
     /** Compiles and schedules a parsed DML statement under the admitted authority. */

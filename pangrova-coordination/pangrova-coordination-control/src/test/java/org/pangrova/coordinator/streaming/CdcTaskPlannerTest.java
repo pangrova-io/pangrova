@@ -39,7 +39,8 @@ class CdcTaskPlannerTest {
         var reader = new Reader();
         var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
         CdcTaskPlanner.CdcTaskPlan plan = CdcTaskPlanner.plan(
-                stream(), observed, plan(), Map.of(new TopicPartitionOffset("orders", 0), 4L),
+                stream(), observed, plan(), Map.of(new TopicPartitionOffset("orders", 0), 4L,
+                        new TopicPartitionOffset("orders", 1), 0L),
                 100L, 100L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
                 "00000000-0000-0000-0000-000000000001", 42L);
 
@@ -126,7 +127,8 @@ class CdcTaskPlannerTest {
         var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
         assertThat(reader.partitionReads).isZero();
         assertThat(reader.endOffsetReads).isZero();
-        var plan = CdcTaskPlanner.plan(stream(), observed, plan(), Map.of(),
+        var plan = CdcTaskPlanner.plan(stream(), observed, plan(), Map.of(
+                new TopicPartitionOffset("orders", 0), 0L, new TopicPartitionOffset("orders", 1), 0L),
                 100L, 100L, 2, attempt(), security(), grant(), 4_102_444_800_000L,
                 "00000000-0000-0000-0000-000000000001", 42L);
         var evidence = plan.sourceIdentity(stream()).ranges().stream().map(range -> new RangeEvidence(
@@ -163,6 +165,30 @@ class CdcTaskPlannerTest {
     }
 
     @Test
+    void planningAndIdleUseOnlyTheCompleteFrozenInitialVector() {
+        var observed = CdcTaskPlanner.SourceOffsets.observe(new Reader());
+        var first = new TopicPartitionOffset("orders", 0);
+        var second = new TopicPartitionOffset("orders", 1);
+        var partial = Map.of(first, 4L);
+        assertThat(observed.uninitialized(partial)).containsExactly(second);
+        assertThatThrownBy(() -> observed.isIdle(partial))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("uninitialized");
+        assertThatThrownBy(() -> CdcTaskPlanner.plan(stream(), observed, plan(), partial,
+                100L, 100L, 2, attempt(), security(), grant(), 4_102_444_800_000L, "uuid", 42L))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("uninitialized");
+        assertThatThrownBy(() -> observed.isIdle(Map.of(first, 4L, second, 0L,
+                new TopicPartitionOffset("orders", 2), 0L)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("lost a durable checkpoint partition");
+        var starts = Map.of(first, 10L, second, 7L);
+        assertThat(observed.isIdle(starts)).isFalse();
+        var plan = CdcTaskPlanner.plan(stream(), observed, plan(), starts, 100L, 100L, 2,
+                attempt(), security(), grant(), 4_102_444_800_000L, "uuid", 42L);
+        assertThat(plan.sourceIdentity(stream()).ranges()).containsExactly(
+                new CdcSourceCommitIdentity.OffsetRange("orders", 1, 7, 12));
+        assertThat(observed.isIdle(observed.endOffsets())).isTrue();
+    }
+
+    @Test
     void rejectsAnIncompleteSourceObservation() {
         var reader = new Reader() {
             @Override
@@ -177,7 +203,8 @@ class CdcTaskPlannerTest {
     @Test
     void rejectsALogEndBehindTheDurableOffset() {
         var observed = CdcTaskPlanner.SourceOffsets.observe(new Reader());
-        var behind = Map.of(new TopicPartitionOffset("orders", 0), 11L);
+        var behind = Map.of(new TopicPartitionOffset("orders", 0), 11L,
+                new TopicPartitionOffset("orders", 1), 0L);
         assertThatThrownBy(() -> CdcTaskPlanner.plan(
                 stream(), observed, plan(), behind, 100L, 100L, 2, attempt(), security(), grant(),
                 4_102_444_800_000L, "00000000-0000-0000-0000-000000000001", 42L))

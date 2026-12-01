@@ -53,7 +53,7 @@ class StageImportSourceProgressPostgresTest {
                 new StageImportRows.Target("catalog", "schema", "table", "attachment"),
                 "physical", "catalog-incarnation", 1, 0);
         var submission = new StageImportJobStore.Submission(id, "tenant", "alice", STAGE, Instant.EPOCH,
-                "profile", PROFILE, 1, destination, BACKEND,
+                "profile", PROFILE, 1, destination, BACKEND, StagePublicationMode.GOVERNED_CONTENT,
                         StageSourceSelection.discoverCurrent(List.of("a.png", "b.pdf")));
         jobs.submit(submission, USER);
         var owner = anchors.tryAcquire(submission.executionId(), "owner", "incarnation", Duration.ofMinutes(5))
@@ -131,7 +131,7 @@ class StageImportSourceProgressPostgresTest {
                 new StageImportRows.Target("catalog", "schema", "table", "attachment"), "physical",
                 "catalog-incarnation", 1, 0);
         var submission = new StageImportJobStore.Submission(UUID.randomUUID(), "tenant", "alice", STAGE,
-                Instant.EPOCH, "profile", PROFILE, 1, destination, BACKEND,
+                Instant.EPOCH, "profile", PROFILE, 1, destination, BACKEND, StagePublicationMode.GOVERNED_CONTENT,
                         StageSourceSelection.discoverCurrent(List.of("a")));
         var id = submission.importId();
         jobs.submit(submission, USER);

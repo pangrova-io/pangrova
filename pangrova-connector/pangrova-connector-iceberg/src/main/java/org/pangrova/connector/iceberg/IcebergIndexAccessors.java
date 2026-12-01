@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.fs.IcebergSnapshotColumnValueReader;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -104,7 +105,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     }
 
     @Override
-    public Optional<String> emptyScalarSourceIdentity(ConnectorReadSelection source) {
+    public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
         if (!(source.handle() instanceof IcebergTableHandle handle)
                 || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
@@ -228,9 +229,10 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     private List<DataFileStatistics> scanFileStatistics(Table table, Schema schema,
                                                         Set<String> targetPaths, Snapshot snapshot)
             throws java.io.IOException {
+        IcebergManifestCompatibility.requireSelected(table, snapshot);
         List<DataFileStatistics> result = new ArrayList<>();
         try (CloseableIterable<FileScanTask> tasks =
-                table.newScan().includeColumnStats().planFiles()) {
+                table.newScan().useSnapshot(snapshot.snapshotId()).includeColumnStats().planFiles()) {
             for (FileScanTask task : tasks) {
                 DataFile dataFile = task.file();
                 String filePath = dataFile.path().toString();

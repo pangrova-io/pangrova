@@ -26,7 +26,7 @@ import java.util.List;
  * Scalar SQL function: {@code ai_guard(model, text, policy) -> VARCHAR}.
  *
  * <p>Evaluates text against a safety policy and returns the assessment
- * (PASS or FAIL with reason). Example:
+ * (PASS or FAIL with reason). Example:</p>
  * <pre>
  *   SELECT ai_guard('gpt-4o', comment, 'no hate speech') FROM comments
  * </pre>

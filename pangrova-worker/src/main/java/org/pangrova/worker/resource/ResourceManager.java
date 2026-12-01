@@ -67,7 +67,7 @@ public class ResourceManager {
      * Responds to memory pressure by triggering spill and, at CRITICAL level,
      * killing the largest query to prevent OOM.
      *
-     * <p>At CRITICAL pressure, the sequence is:
+     * <p>At CRITICAL pressure, the sequence is:</p>
      * <ol>
      *   <li>Attempt spill to reclaim {@code targetBytes}</li>
      *   <li>If spill alone is insufficient and a {@link CriticalPressureHandler}

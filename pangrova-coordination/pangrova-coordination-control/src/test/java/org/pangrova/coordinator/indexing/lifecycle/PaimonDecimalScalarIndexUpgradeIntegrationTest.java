@@ -39,7 +39,6 @@ import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
-import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.config.ConsistencyConfig;
@@ -159,7 +158,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                     new MetadataBackedGenerationChecker(indexes),
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
                 var services = new IndexBuildServices(builds, null);
-                var fixture = new Fixture(indexes, services, resolver, serializer,
+                var fixture = new Fixture(dataSource, indexes, services, resolver, serializer,
                         new IndexDdlContext(indexes, services, registry, resolver));
                 createQualified(fixture.ddl());
                 String id = indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
@@ -241,7 +240,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
                 var services = new IndexBuildServices(builds, null);
                 var ddl = new IndexDdlContext(indexes, services, registry, resolver);
-                var context = new Fixture(indexes, services, resolver, serializer, ddl);
+                var context = new Fixture(dataSource, indexes, services, resolver, serializer, ddl);
                 seedLegacy(context, catalog, LEGACY, "amount", snapshot, files.get(0));
                 seedLegacy(context, catalog, TEMPORAL, "day", snapshot, files.get(0));
                 verifyUpgrade(context, snapshot, files.get(0));
@@ -253,7 +252,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
         }
     }
 
-    private record Fixture(JdbcIndexMetadataStore indexes, IndexBuildServices services,
+    private record Fixture(DataSource database, JdbcIndexMetadataStore indexes, IndexBuildServices services,
                            ConnectorAccessorResolver resolver, IndexSerializer serializer, IndexDdlContext ddl) {}
 
     private void verifyUpgrade(Fixture fixture, String snapshot, SnapshotDataFile first) throws Exception {
@@ -278,17 +277,21 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
         for (String id : List.of(LEGACY, TEMPORAL)) {
             var stale = indexes.findIndex(id).orElseThrow();
             assertThat(stale.state()).isEqualTo(IndexState.STALE);
-            assertThat(stale.staleReason()).isEqualTo("exact_scalar_source_required");
+            assertThat(stale.staleReason()).isEqualTo(IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
         }
         assertThat(indexes.findActiveIndexGeneration(LEGACY)).contains(old);
         try (var enabled = checker(fixture, true)) {
             enabled.checkAll();
+            assertThat(selectable(indexes, "amount")).isEmpty();
             var parked = indexes.findIndex(TEMPORAL).orElseThrow();
             assertThat(parked.state()).isEqualTo(IndexState.STALE);
-            assertThat(parked.staleReason()).isEqualTo(IndexSchemaRebuildPolicy.VALUE_CONTRACT_UNQUALIFIED);
+            assertThat(parked.staleReason()).isEqualTo(IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
             assertThat(indexes.getIndexFileMappings(TEMPORAL)).hasSize(1);
             enabled.checkAll();
             assertThat(indexes.findIndex(TEMPORAL)).contains(parked);
+        }
+        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null, null)) {
+            ddl.executeAlterIndex(new AlterIndexStatement(LEGACY, SQL_TABLE), session());
         }
         assertThat(selectable(indexes, "amount")).containsExactly(LEGACY);
         assertThat(selectable(indexes, "day")).isEmpty();
@@ -363,7 +366,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
         assertThat(descriptor.generation()).isEqualTo(generation);
         assertThat(indexes.findActiveIndexGeneration(indexId)).hasValueSatisfying(active -> {
             assertThat(active.sourceSnapshot()).isEqualTo(snapshot);
-            assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+            assertThat(active.format().writerBuildId()).isEqualTo(IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
         });
         var mappings = indexes.getIndexFileMappings(indexId).stream()
                 .filter(mapping -> mapping.generation() == generation).toList();
@@ -436,11 +439,10 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
                 accessors.resolve("cat"), legacy,
                 batch -> BuildMappingPersister.persist(fixture.indexes(), batch, 0, snapshot)).join();
         assertThat(result.isFullySuccessful()).isTrue();
-        fixture.indexes().publishIndexGeneration(new IndexPublicationRequest(id, id, 0, snapshot,
-                IndexType.BLOOM_FILTER.name(), new IndexGenerationFormat(ScalarIndexArtifactFormat.ID,
-                        ScalarIndexArtifactFormat.MAJOR, ScalarIndexArtifactFormat.MINOR,
-                        ScalarIndexArtifactFormat.SCHEMA_SHA256, "unqualified-scalar-writer"),
+        fixture.indexes().publishIndexGeneration(new IndexPublicationRequest(id, id, "a".repeat(64), 0, snapshot,
+                IndexType.BLOOM_FILTER.name(), IndexGenerationFormat.currentScalar(),
                 1, descriptor.updatedAt(), Instant.now()));
+        ScalarHistoricalPublicationFixture.makeHistorical(fixture.database(), id, "unqualified-scalar-writer");
     }
 
     private IndexingConfig config(boolean automatic) {

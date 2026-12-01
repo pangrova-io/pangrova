@@ -16,12 +16,12 @@ public record IndexGenerationFormat(
         String schemaSha256,
         String writerBuildId) {
 
-    /** Current semantic writer: source_id is the connector-selected immutable source identity. */
-    public static final String EXACT_SCALAR_SELECTED_SOURCE_WRITER = "pangrova-scalar-selected-source-v3";
+    /** Current semantic writer binds both immutable selection and physical source incarnation. */
+    public static final String EXACT_SCALAR_SOURCE_OWNER_WRITER = "pangrova-scalar-selected-source-owner-v4";
 
     private static final IndexGenerationFormat CURRENT_SCALAR = new IndexGenerationFormat(
             ScalarIndexArtifactFormat.ID, ScalarIndexArtifactFormat.MAJOR, ScalarIndexArtifactFormat.MINOR,
-            ScalarIndexArtifactFormat.SCHEMA_SHA256, EXACT_SCALAR_SELECTED_SOURCE_WRITER);
+            ScalarIndexArtifactFormat.SCHEMA_SHA256, EXACT_SCALAR_SOURCE_OWNER_WRITER);
 
     /** The only scalar publication format admitted by the current codec and value contract. */
     public static IndexGenerationFormat currentScalar() {

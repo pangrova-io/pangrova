@@ -12,7 +12,7 @@ import static org.pangrova.shuffle.api.enums.ShuffleCapability.SPECULATIVE_ATTEM
  *
  * <p>The caller must already intersect implementation, deployment and current exchange evidence.
  * Current dispatch rejects consumer replay because no deployed provider can renew read authority.
- * Speculation is checked during assembly. Receipt validation and attempt selection belong to publication.
+ * Speculation is checked during assembly. Receipt validation and attempt selection belong to publication.</p>
  */
 public final class ShuffleRetryPolicyValidator {
     private ShuffleRetryPolicyValidator() {}

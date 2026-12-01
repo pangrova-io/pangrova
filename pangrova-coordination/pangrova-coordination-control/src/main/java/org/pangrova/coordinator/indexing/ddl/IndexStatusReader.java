@@ -48,9 +48,14 @@ final class IndexStatusReader {
     List<Status> read(QualifiedTableName table, List<IndexDescriptor> descriptors) {
         if (descriptors.isEmpty()) return List.of();
         var selected = selectCurrent(table);
-        var current = new SourceObservation(selected, currentRows(table, selected));
+        boolean observeScalar = descriptors.stream()
+                .anyMatch(descriptor -> !descriptor.indexType().requiresNativeArtifact());
+        var owner = observeScalar ? scalarOwner(table, selected) : Optional.<String>empty();
+        var current = new SourceObservation(selected, currentRows(table, selected), owner);
         var statuses = descriptors.stream().map(descriptor -> readOne(descriptor, current)).toList();
-        if (!sameSelection(selected, selectCurrent(table))) {
+        var reselected = selectCurrent(table);
+        if (!sameSelection(selected, reselected)
+                || (observeScalar && !owner.equals(scalarOwner(table, reselected)))) {
             // Neither file counts nor freshness from the first observation may
             // masquerade as the source that changed while the command ran.
             return Collections.nCopies(descriptors.size(), Status.changed());
@@ -64,9 +69,24 @@ final class IndexStatusReader {
         } catch (ConnectorException unavailable) {
             return switch (unavailable.getErrorCode()) {
                 case CONNECTOR_TABLE_NOT_FOUND, CONNECTOR_SNAPSHOT_NOT_FOUND, CONNECTOR_UNSUPPORTED_OPERATION ->
-                        Optional.empty();
+                    Optional.empty();
                 default -> throw unavailable;
             };
+        }
+    }
+
+    private Optional<String> scalarOwner(QualifiedTableName table, Optional<ConnectorReadSelection> selected) {
+        if (selected.isEmpty() || selected.orElseThrow().schemaIdentity().isEmpty()) return Optional.empty();
+        try {
+            return accessors.emptySelectedSourceIdentity(table.catalog(), selected.orElseThrow());
+        } catch (ConnectorException unavailable) {
+            return switch (unavailable.getErrorCode()) {
+                case CONNECTOR_TABLE_NOT_FOUND, CONNECTOR_SNAPSHOT_NOT_FOUND, CONNECTOR_UNSUPPORTED_OPERATION ->
+                    Optional.empty();
+                default -> throw unavailable;
+            };
+        } catch (SnapshotExpiredException expired) {
+            return Optional.empty();
         }
     }
 
@@ -172,8 +192,14 @@ final class IndexStatusReader {
             publishedIdentity = nativeSource.flatMap(sourceReader ->
                     sourceReader.selectedIdentity(descriptor, manifest));
         } else {
-            publishedIdentity = manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType())
-                    ? Optional.of(manifest.sourceId()) : Optional.empty();
+            var authority = manifest.scalarSourceAuthority().filter(proof -> proof.verifies(manifest));
+            if (!manifest.format().isExactScalar(descriptor.indexType(), manifest.artifactType())
+                    || authority.isEmpty()) return Freshness.UNQUALIFIED;
+            if (source.scalarOwner().isEmpty()) return Freshness.UNKNOWN;
+            if (!source.scalarOwner().orElseThrow().equals(authority.orElseThrow().ownerIdentity())) {
+                return Freshness.SOURCE_CHANGED;
+            }
+            publishedIdentity = Optional.of(manifest.sourceId());
         }
         if (publishedIdentity.isEmpty()) return Freshness.UNQUALIFIED;
         if (!publishedIdentity.orElseThrow().equals(selected.sourceIdentity())) return Freshness.SOURCE_CHANGED;
@@ -200,7 +226,8 @@ final class IndexStatusReader {
         return manifest.sourceSnapshot().isBlank() ? null : manifest.sourceSnapshot();
     }
 
-    private record SourceObservation(Optional<ConnectorReadSelection> selected, Optional<Map<String, Long>> rows) {
+    private record SourceObservation(Optional<ConnectorReadSelection> selected, Optional<Map<String, Long>> rows,
+            Optional<String> scalarOwner) {
         String snapshotDisplay() {
             return selected.map(source -> source.state() == ReadSnapshotState.EMPTY ? EMPTY
                     : Long.toString(source.snapshotId().orElseThrow())).orElse(null);

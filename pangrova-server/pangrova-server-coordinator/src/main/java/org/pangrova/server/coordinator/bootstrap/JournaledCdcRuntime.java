@@ -229,8 +229,11 @@ final class JournaledCdcRuntime implements AutoCloseable {
 
     private void executeObservedStream(StreamState state, CdcSourceReader reader,
             CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts, long maintenanceTerm) {
-        if (observed.endOffsets().entrySet().stream()
-                .allMatch(entry -> starts.getOrDefault(entry.getKey(), 0L).equals(entry.getValue()))) {
+        var frozen = freezeSourceCheckpoint(state, reader, observed, starts, offsetStore,
+                () -> requireCurrentStream(state, maintenanceTerm));
+        observed = frozen.source();
+        starts = frozen.positions();
+        if (observed.isIdle(starts)) {
             idleCheckpoints.put(state.streamName(), new IdleCheckpoint(
                     state.tenantId(), state.checkpointId(), state.epoch(), maintenanceTerm, observed));
             return;
@@ -243,6 +246,40 @@ final class JournaledCdcRuntime implements AutoCloseable {
         ConnectorSession session = StreamingBootstrap.sessionFor(state);
         ConnectorMetadata metadata = catalog.getMetadata(session);
         executeOwnedBatch(state, catalog, session, metadata, reader, starts, observed, maintenanceTerm);
+    }
+
+    /** One actual provider observation with the complete frozen durable next-offset vector. */
+    record FrozenSourceCheckpoint(CdcTaskPlanner.SourceOffsets source, Map<TopicPartitionOffset, Long> positions) {
+        FrozenSourceCheckpoint {
+            positions = Map.copyOf(positions);
+        }
+    }
+
+    /** The caller has reconciled the original journal before obtaining its observed checkpoint. */
+    static FrozenSourceCheckpoint freezeSourceCheckpoint(StreamState state, CdcSourceReader reader,
+            CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts,
+            JdbcStreamOffsetStore offsetStore, Runnable requireCurrent) {
+        var uninitialized = observed.uninitialized(starts);
+        if (!uninitialized.isEmpty()) {
+            requireCurrent.run();
+            var positions = reader.initialPositions(uninitialized);
+            if (!uninitialized.equals(positions.keySet())) {
+                throw new IllegalStateException("CDC initial positions differ from uninitialized partitions");
+            }
+            // Initial observation can race writes, partition creation or a qualified physical source
+            // change. Reobserve before freezing, rather than plan against an older extent vector.
+            var refreshed = CdcTaskPlanner.SourceOffsets.observe(reader);
+            if (!observed.sameMembership(refreshed)) {
+                throw new IllegalStateException("CDC source changed during initial position observation");
+            }
+            var candidate = new HashMap<>(starts);
+            positions.forEach((partition, position) -> candidate.put(partition, position.nextOffset()));
+            refreshed.requireCompleteCheckpoint(candidate);
+            requireCurrent.run();
+            starts = offsetStore.initializePositions(state, positions);
+            observed = refreshed;
+        }
+        return new FrozenSourceCheckpoint(observed, starts);
     }
 
     private record IdleCheckpoint(String tenantId, String checkpointId, long streamEpoch, long maintenanceTerm,

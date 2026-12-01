@@ -1,6 +1,8 @@
 package org.pangrova.coordinator.streaming;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -34,6 +36,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CdcStreamExecutionTest {
 
@@ -49,7 +52,7 @@ class CdcStreamExecutionTest {
         var acknowledgements = new java.util.ArrayList<String>();
         var observed = new CdcTaskPlanner.SourceOffsets(Map.of(new TopicPartitionOffset("orders", 0), 10L), Optional.empty());
         var plan = CdcTaskPlanner.plan(stream(), observed, writePlan(),
-                Map.of(), 100L, 100L, 1, attempt(), security(), grant(),
+                Map.of(new TopicPartitionOffset("orders", 0), 0L), 100L, 100L, 1, attempt(), security(), grant(),
                 4_102_444_800_000L, "uuid", 42L);
         var dispatcher = (CdcTaskDispatchPort) task -> {
             String queryId = task.getAttempt().getQueryOrJobId();
@@ -79,10 +82,46 @@ class CdcStreamExecutionTest {
         assertThat(intent.cdcSource()).isEqualTo(source);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void oneMissingTypedTaskResultCannotBeMaskedByAnotherCompletedTask(boolean missingResult) {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var observed = new CdcTaskPlanner.SourceOffsets(
+                Map.of(new TopicPartitionOffset("orders", 0), 10L), Optional.empty());
+        var plan = CdcTaskPlanner.plan(stream(), observed, writePlan(),
+                Map.of(new TopicPartitionOffset("orders", 0), 0L), 5L, 10L, 1,
+                attempt(), security(), grant(), 4_102_444_800_000L, "uuid", 42L);
+        assertThat(plan.tasks()).hasSize(2);
+        var dispatcher = (CdcTaskDispatchPort) task -> {
+            var taskId = task.getAttempt().getTaskId();
+            tracker.registerTask(task.getAttempt().getQueryOrJobId(), taskId);
+            tracker.markScheduled(task.getAttempt().getQueryOrJobId(), taskId);
+            var submitted = SubmitTaskRequest.from(task);
+            tracker.registerTaskRequest(taskId, submitted);
+            var report = task.getAttempt().getPartitionId() == 0 ? report(task)
+                    : report(task, missingResult ? null : new WriteResultDescriptor(
+                            List.of(), 0, 0, new byte[0], List.of()));
+            assertThat(completions.accept(submitted, report, canonical(task))).isTrue();
+        };
+        var execution = new CdcStreamExecution(dispatcher, completions, journal,
+                intent -> { throw new AssertionError("Missing range cannot publish"); },
+                (source, fingerprint) -> { throw new AssertionError("Missing range cannot acknowledge"); },
+                Duration.ofSeconds(2));
+        assertThatThrownBy(() -> execution.execute(plan, writePlan(), stream(), new Session(),
+                42L, 1_000L, "coordinator", "process", 7L))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no typed connector commit fragment");
+        assertThat(journal.getEntry("query")).isEmpty();
+    }
+
     private static TaskStatusReport report(org.pangrova.protocol.v2.TaskRequest task) {
+        return report(task, new WriteResultDescriptor(List.of(), 1, 10, new byte[0],
+                List.of(new byte[]{3}, new byte[]{4})));
+    }
+
+    private static TaskStatusReport report(org.pangrova.protocol.v2.TaskRequest task, WriteResultDescriptor write) {
         var attempt = task.getAttempt();
-        var write = new WriteResultDescriptor(List.of(), 1, 10, new byte[0],
-                List.of(new byte[]{3}, new byte[]{4}));
         return new TaskStatusReport(attempt.getTaskId(), attempt.getQueryOrJobId(),
                 attempt.getStageId(), attempt.getPartitionId(), "CDC_INGEST", "worker-1",
                 "FINISHED", null, null, write, 1, 1, null, null,

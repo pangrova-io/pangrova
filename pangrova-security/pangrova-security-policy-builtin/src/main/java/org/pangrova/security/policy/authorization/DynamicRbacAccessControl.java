@@ -80,17 +80,35 @@ public final class DynamicRbacAccessControl implements AccessControl {
 
     @Override
     public ReadAuthorization beginReadAuthorization(UserIdentity user) {
-        return new RbacReadAuthorization(user);
+        return new RbacReadAuthorization(user, Set.of());
+    }
+
+    @Override
+    public ReadAuthorization beginReadAuthorization(UserIdentity user,
+            Set<Target> metadataTargets) {
+        return new RbacReadAuthorization(user, metadataTargets);
     }
 
     private final class RbacReadAuthorization implements ReadAuthorization {
         private final UserIdentity user;
+        private final Map<Target, Target> metadataScopes;
         private ReadAuthorizationSubjectSource.Subject subject;
         private Map<Target, PolicyRead> policies;
         private Set<Target> prepared = Set.of();
 
-        private RbacReadAuthorization(UserIdentity user) {
+        private RbacReadAuthorization(UserIdentity user,
+                Set<Target> metadataTargets) {
             this.user = user;
+            if (metadataTargets.stream().anyMatch(target -> target.metadataScope().isEmpty())) {
+                throw new AuthorizationDeniedException("Exact metadata authorization requires typed scopes");
+            }
+            this.metadataScopes = metadataTargets.stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                    target -> new Target(target.catalog(), target.schema(), target.table()), target -> target));
+        }
+
+        private Target policyTarget(String catalog, String schema, String table) {
+            var ordinary = new Target(catalog, schema, table);
+            return metadataScopes.getOrDefault(ordinary, ordinary);
         }
 
         private ReadAuthorizationSubjectSource.Subject subject() {
@@ -103,18 +121,36 @@ public final class DynamicRbacAccessControl implements AccessControl {
 
         @Override
         public void preparePolicies(Set<Target> targets) {
+            var scoped = targets.stream().map(target -> {
+                var authorized = policyTarget(target.catalog(), target.schema(), target.table());
+                if (target.metadataScope().isPresent() && !target.equals(authorized)) {
+                    throw new AuthorizationDeniedException("Exact metadata policy target changed");
+                }
+                return authorized;
+            }).collect(java.util.stream.Collectors.toUnmodifiableSet());
             if (policies == null) {
-                prepared = Set.copyOf(targets);
+                prepared = scoped;
             } else {
-                var unread = new LinkedHashSet<>(targets);
+                var unread = new LinkedHashSet<>(scoped);
                 unread.removeAll(policies.keySet());
                 prepared = Set.copyOf(unread);
+            }
+            if (!metadataScopes.isEmpty()) {
+                if (!scoped.containsAll(metadataScopes.values())) {
+                    throw new AuthorizationDeniedException("Exact metadata policy targets are incomplete");
+                }
+                // Validate scoped policy bindings even if later optimization removes a selected scan.
+                for (var target : metadataScopes.values()) {
+                    var selected = policy(target.catalog(), target.schema(), target.table());
+                    selected.rowFilter();
+                    selected.hasApplicableMask();
+                }
             }
         }
 
         private PolicyRead policy(String catalog, String schema, String table) {
             if (policies == null) policies = new HashMap<>();
-            var target = new Target(catalog, schema, table);
+            var target = policyTarget(catalog, schema, table);
             var existing = policies.get(target);
             if (existing != null) return existing;
 

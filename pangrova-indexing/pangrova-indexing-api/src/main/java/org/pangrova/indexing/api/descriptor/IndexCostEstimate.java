@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * Cost estimate for a single index evaluation, used by the cost-based
  * index selection gate in {@code IndexSplitFilter}.
  *
- * <p>Fields:
+ * <p>Fields:</p>
  * <ul>
  *   <li>{@code estimatedSelectivity} — fraction of files expected to be pruned (0.0–1.0)</li>
  *   <li>{@code estimatedFilesToPrune} — absolute count of files expected to be pruned</li>

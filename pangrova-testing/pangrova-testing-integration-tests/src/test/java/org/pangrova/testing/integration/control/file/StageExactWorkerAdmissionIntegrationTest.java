@@ -12,11 +12,15 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StagePreparationCapability;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
+import org.pangrova.coordinator.file.importing.StageImportJobService;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.coordinator.transport.ShuffleTlsConfig;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -107,6 +111,11 @@ class StageExactWorkerAdmissionIntegrationTest {
     }
 
     @Test
+    void actualMutualTlsJoinedWorkerCompletesPrivatePollerFreezeWithoutRepeatingProviderWrites() throws Exception {
+        run(false, directory.resolve("private-poller-keys"));
+    }
+
+    @Test
     void installedExactOnlyHostUsesSharedStorageWithoutOpeningAnyProviderObject() throws Exception {
         try (var http = new StageExactOssFixture(directory)) {
             var file = StageExactJoinedTaskIntegrationTest.exactFile(http.location("managed").profile().endpoint(),
@@ -120,6 +129,10 @@ class StageExactWorkerAdmissionIntegrationTest {
     }
 
     private void run(boolean cancel) throws Exception {
+        run(cancel, null);
+    }
+
+    private void run(boolean cancel, Path pollerKeys) throws Exception {
         var db = MigratedPostgres.create();
         try (var http = new StageExactOssFixture(directory); var uploader = http.provider();
                 var tls = new TestTlsAuthority(directory); var worker = new WorkerOwner(directory)) {
@@ -175,7 +188,7 @@ class StageExactWorkerAdmissionIntegrationTest {
                     var leases = StagePreparationHost.openExact(file, client,
                             StageExactJoinedTaskIntegrationTest.exactFactories(),
                             SourceObjectAccess.forLoopbackTest(providers), providers);
-                    exerciseLeased(db, http, tls, worker, issued, request, content, leases, cancel);
+                    exerciseLeased(db, http, tls, worker, issued, request, content, leases, cancel, pollerKeys);
                 } finally {
                     coordinator.stop();
                 }
@@ -194,17 +207,17 @@ class StageExactWorkerAdmissionIntegrationTest {
     private static void exerciseLeased(DataSource db, StageExactOssFixture http, TestTlsAuthority tls,
             WorkerOwner worker, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
             PrepareStageImportRequest request, BlobObjectId content, CopyStageLeases leases,
-            boolean cancel) throws Exception {
+            boolean cancel, Path pollerKeys) throws Exception {
         try (leases) {
             assertThat(leases.supportsNativeInputs()).isFalse();
-            exercise(db, http, tls, worker, issued, request, content, leases, cancel);
+            exercise(db, http, tls, worker, issued, request, content, leases, cancel, pollerKeys);
         }
     }
 
     private static void exercise(DataSource db, StageExactOssFixture http, TestTlsAuthority tls,
             WorkerOwner worker, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued,
             PrepareStageImportRequest request, BlobObjectId content, CopyStageLeases leases,
-            boolean cancel) throws Exception {
+            boolean cancel, Path pollerKeys) throws Exception {
         var serverIdentity = tls.issue("worker", "localhost", false);
         var coordinatorIdentity = tls.issue("coordinator", "localhost", false);
         String secret = UUID.randomUUID().toString();
@@ -224,7 +237,10 @@ class StageExactWorkerAdmissionIntegrationTest {
                     .map(current -> new ExecutionOwnerIdentity(current.ownerId(), current.ownerIncarnation(),
                             current.fencingToken())).orElse(null));
             try {
+                assertThat(server.stagePreparationCapability()).isEmpty();
                 server.start();
+                assertThat(server.stagePreparationCapability()).contains(new StagePreparationCapability(
+                        StagePublicationMode.EXACT_VERSIONED, issued.attempt().manifest().backendSha256()));
                 var target = new ManagedFilePreparationTransport.Target("worker", "localhost",
                         server.getCopyTaskTlsPort(), worker.manager.workerExecutionIdentity());
                 runDispatched(db, http, worker, issued, request, content, cancel,
@@ -232,13 +248,58 @@ class StageExactWorkerAdmissionIntegrationTest {
                 // The ordinary owner lifecycle now yields its exact live anchor.
                 // A previously accepted result does not authorize a new transfer under an absent owner.
                 int providerRequests = http.requestCount();
-                assertThat(anchors.yield(issued.attempt().owner())).isTrue();
+                if (pollerKeys == null) {
+                    assertThat(anchors.yield(issued.attempt().owner())).isTrue();
+                } else {
+                    freezeActualJoinedWorker(db, http, issued, anchors, pollerKeys);
+                }
                 assertThatThrownBy(() -> dispatcher.prepareManagedFile(request, target))
                         .isInstanceOf(IllegalStateException.class)
                         .hasMessageContaining("requires current private Worker transport");
                 assertThat(http.requestCount()).isEqualTo(providerRequests);
             } finally {
                 server.stop();
+            }
+        }
+    }
+
+    private static void freezeActualJoinedWorker(DataSource db, StageExactOssFixture http,
+            StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, JdbcExecutionAnchorStore anchors,
+            Path pollerKeys) throws Exception {
+        var attempt = issued.attempt();
+        var destination = StageExactJoinedTaskIntegrationTest.exactDestination(http.location("managed")
+                .profile().endpoint());
+        var generations = StageExactIntentFixture.generations(pollerKeys);
+        try (var keys = generations.first()) {
+            var store = StageOriginalLateReceiptIntegrationTest.exactOrchestrationStore(db, destination, keys);
+            var ownership = StagePrivateOrchestrationIntegrationTest.actualOwnership(anchors);
+            var prep = new StageImportJobService.Preparation() {
+                @Override public void recoverPredecessors(StageImportManifest m, UserIdentity actor,
+                        ExecutionAnchor anchor) {
+                    assertThat(store.openAttempts(m.importId(), m.sha256(), actor, anchor)).isEmpty();
+                }
+                @Override public void signalCancellation(StageImportManifest m, UserIdentity a, ExecutionAnchor e) {
+                    throw new AssertionError("No active predecessor");
+                }
+                @Override public void cleanupPending(StageImportManifest m, UserIdentity a, ExecutionAnchor e) {
+                    throw new AssertionError("Exact is not governed cleanup");
+                }
+                @Override public StageImportManifest.VerifiedCopy prepare(StageImportManifest m,
+                        StageImportManifest.Source source, UserIdentity a, ExecutionAnchor e) {
+                    throw new AssertionError("Exact is not governed preparation");
+                }
+                // Default prepareExact fails: original already joined and must not prepare a second time.
+            };
+            try (var service = StagePrivateOrchestrationIntegrationTest.privateService(attempt.jobs(), store, ownership,
+                    prep, keys)) {
+                assertThat(service.pollOnce()).isOne();
+                assertThat(anchors.current(attempt.manifest().executionId())).isEmpty();
+                assertThat(service.pollOnce()).isZero();
+                var owner = ownership.acquire(attempt.manifest().executionId()).orElseThrow();
+                var frozen = store.requireFrozenExactIntent(attempt.manifest().importId(),
+                        attempt.manifest().sha256(), USER, owner);
+                StageExactIntentFixture.assertNoChild(db, attempt.manifest().importId(), frozen);
+                assertThat(ownership.release(owner)).isTrue();
             }
         }
     }
@@ -335,13 +396,13 @@ class StageExactWorkerAdmissionIntegrationTest {
         }
     }
 
-    private static final class WorkerOwner implements AutoCloseable {
+    static final class WorkerOwner implements AutoCloseable {
         private final ProcessIncarnationStore incarnation;
         private final NodeMemoryPool node;
-        private final TenantResourceTracker tracker = new TenantResourceTracker();
+        final TenantResourceTracker tracker = new TenantResourceTracker();
         private final TenantExecutionQuotaEnforcer quota = new TenantExecutionQuotaEnforcer(tracker);
         private final List<TaskStatusReport> nativeReports = new CopyOnWriteArrayList<>();
-        private final TaskManager manager;
+        final TaskManager manager;
 
         WorkerOwner(Path directory) {
             incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));

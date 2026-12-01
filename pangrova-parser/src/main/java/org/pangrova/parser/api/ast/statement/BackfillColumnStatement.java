@@ -11,7 +11,7 @@ import org.pangrova.parser.api.enums.StatementType;
 /**
  * Represents ALTER TABLE ... BACKFILL COLUMN ... [WHERE ...] [BATCH_SIZE n] [CONCURRENCY c].
  *
- * <p>Triggers distributed embedding backfill for the specified column on matching rows.
+ * <p>Triggers distributed embedding backfill for the specified column on matching rows.</p>
  */
 public record BackfillColumnStatement(
         Identifier tableName,

@@ -51,18 +51,19 @@ class PaimonPreparedAppendCommitTest {
             var parent = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", "s3://bucket/root/events",
                     "journaled-sdk-writer", UUID.randomUUID(), 0);
             var budget = new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
-            var plan = new PaimonPreparedAppendCommit.Plan(parent, PaimonTableIdentity.schemaFingerprint(table.schema()),
+            var plan = new PaimonPreparedAppendCommit.Plan(parent, null, PaimonTableIdentity.schemaFingerprint(table.schema()),
                     Sha256Digests.sha256Hex("original-authorized-execution"), budget);
             var journal = new Journal();
             var requests = new ArrayList<String>();
             var conflict = new java.util.concurrent.atomic.AtomicBoolean();
             var statistics = new AtomicReference<List<PartitionStatistics>>();
             var endpoint = new DelegateCatalog(local) {
-                @Override public boolean commitSnapshot(Identifier id, String uuid, Snapshot snapshot,
+                @Override public boolean commitSnapshot(Identifier id, String uuid, String baseSnapshotUuid, Snapshot snapshot,
                         List<PartitionStatistics> stats) {
+                    assertThat(baseSnapshotUuid).isNull();
                     assertThat(id.getObjectName()).isEqualTo("events");
                     assertThat(journal.prepared.tableUuid().toString()).isEqualTo(uuid);
-                    var digest = PaimonSnapshotCommitPolicy.requestDigest(new CommitTableRequest(uuid, snapshot, stats));
+                    var digest = PaimonSnapshotCommitPolicy.requestDigest(new CommitTableRequest(uuid, baseSnapshotUuid, snapshot, stats));
                     assertThat(digest).isEqualTo(journal.prepared.requestDigest());
                     statistics.set(stats);
                     requests.add(digest);
@@ -85,6 +86,7 @@ class PaimonPreparedAppendCommitTest {
                 try (var write = writerTable.newWrite(plan.fingerprint());
                      var commit = writerTable.newCommit(plan.fingerprint())) {
                     write.write(GenericRow.of(101L));
+                    commit.withOperation(Snapshot.Operation.WRITE);
                     commit.commit(write.prepareCommit());
                 }
                 assertThat(raw.get().id()).isOne();
@@ -94,14 +96,14 @@ class PaimonPreparedAppendCommitTest {
                         .anyMatch(r -> r.uri().contains("/manifest/"));
                 assertThatThrownBy(callback::retryPrepared).hasMessageContaining("unknown response");
                 assertThat(callback.retryPrepared()).isTrue();
-                assertThat(callback.commit(raw.get(), "main", statistics.get())).isTrue();
+                assertThat(callback.commit(null, raw.get(), "main", statistics.get())).isTrue();
                 var forged = PaimonSnapshotCommitPolicy.mark(raw.get(), Map.of("pangrova.snapshot-cas.v1.parent", "fake"));
-                assertThatThrownBy(() -> callback.commit(forged, "main", statistics.get())).hasMessageContaining("reserved");
+                assertThatThrownBy(() -> callback.commit(null, forged, "main", statistics.get())).hasMessageContaining("reserved");
                 try (var failing = new PaimonPreparedAppendCommit(plan, sdk -> {
                     throw new java.io.IOException("staged receipt absent");
                 }, new Journal(), new CatalogSnapshotCommit(endpoint, identity, parent.tableId().toString()))) {
                     assertThatThrownBy(failing::retryPrepared).hasMessageContaining("No Paimon prepare");
-                    assertThatThrownBy(() -> failing.commit(raw.get(), "main", statistics.get()))
+                    assertThatThrownBy(() -> failing.commit(null, raw.get(), "main", statistics.get()))
                             .hasMessageContaining("staged receipt absent");
                 }
                 var revoked = new Journal() {
@@ -112,20 +114,20 @@ class PaimonPreparedAppendCommitTest {
                 try (var fenced = new PaimonPreparedAppendCommit(plan,
                         sdk -> PaimonSharedObjectFileIOTest.stagedInput(table, sdk, io, parent, budget), revoked,
                         new CatalogSnapshotCommit(endpoint, identity, parent.tableId().toString()))) {
-                    assertThatThrownBy(() -> fenced.commit(raw.get(), "main", statistics.get()))
+                    assertThatThrownBy(() -> fenced.commit(null, raw.get(), "main", statistics.get()))
                             .hasMessageContaining("lost original journal fence");
                 }
                 assertThat(requests).hasSize(4).containsOnly(journal.prepared.requestDigest());
-                assertThatThrownBy(() -> callback.commit(raw.get(), "main", List.of(
+                assertThatThrownBy(() -> callback.commit(null, raw.get(), "main", List.of(
                         new PartitionStatistics(Map.of("p", "changed"), 1, 1, 1, 1, 1))))
                         .hasMessageContaining("different SDK append");
-                assertThatThrownBy(() -> callback.commit(raw.get(), "topic", List.of()))
+                assertThatThrownBy(() -> callback.commit(null, raw.get(), "topic", List.of()))
                         .hasMessageContaining("original catalog plan");
                 assertThat(sourceOpens).hasValue(1);
                 assertThat(journal.prepares).isOne();
                 verifySecondGeneration(table, io, local, parent, budget, plan, journal);
                 conflict.set(true);
-                assertThatThrownBy(() -> callback.commit(raw.get(), "main", statistics.get()))
+                assertThatThrownBy(() -> callback.commit(null, raw.get(), "main", statistics.get()))
                         .hasMessageContaining("Paimon original catalog parent changed");
                 assertThat(callback.retryPrepared()).isFalse();
                 assertThat(requests).hasSize(6).containsOnly(journal.prepared.requestDigest());
@@ -143,7 +145,7 @@ class PaimonPreparedAppendCommitTest {
             var parent = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", "s3://bucket/root/events",
                     "journaled-sdk-writer", UUID.randomUUID(), 0);
             var budget = new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
-            var plan = new PaimonPreparedAppendCommit.Plan(parent, PaimonTableIdentity.schemaFingerprint(table.schema()),
+            var plan = new PaimonPreparedAppendCommit.Plan(parent, null, PaimonTableIdentity.schemaFingerprint(table.schema()),
                     Sha256Digests.sha256Hex("borrowed-sdk-owner"), budget);
             var journal = new Journal();
             var calls = new AtomicInteger();
@@ -154,9 +156,9 @@ class PaimonPreparedAppendCommitTest {
             var transportClosed = new CountDownLatch(1);
             var cleanupFailure = new IllegalStateException("catalog transport cleanup failed");
             var endpoint = new DelegateCatalog(local) {
-                @Override public boolean commitSnapshot(Identifier id, String uuid, Snapshot snapshot,
+                @Override public boolean commitSnapshot(Identifier id, String uuid, String baseSnapshotUuid, Snapshot snapshot,
                         List<PartitionStatistics> stats) {
-                    var digest = PaimonSnapshotCommitPolicy.requestDigest(new CommitTableRequest(uuid, snapshot, stats));
+                    var digest = PaimonSnapshotCommitPolicy.requestDigest(new CommitTableRequest(uuid, baseSnapshotUuid, snapshot, stats));
                     assertThat(digest).isEqualTo(journal.prepared.requestDigest());
                     if (calls.incrementAndGet() == 2) {
                         replayEntered.countDown();
@@ -180,6 +182,7 @@ class PaimonPreparedAppendCommitTest {
             try (var write = writerTable.newWrite(plan.fingerprint());
                  var commit = writerTable.newCommit(plan.fingerprint())) {
                 write.write(GenericRow.of(101L));
+                commit.withOperation(Snapshot.Operation.WRITE);
                 commit.commit(write.prepareCommit());
             }
             // Actual Paimon FileStoreCommitImpl.close() quietly closes the borrowed callback, not the host.
@@ -187,7 +190,7 @@ class PaimonPreparedAppendCommitTest {
             assertThat(journal.prepares).isOne();
             var borrowed = env.snapshotCommit(null);
             borrowed.close();
-            assertThatThrownBy(() -> borrowed.commit(null, "main", List.of())).hasMessageContaining("callback is closed");
+            assertThatThrownBy(() -> borrowed.commit(null, null, "main", List.of())).hasMessageContaining("callback is closed");
             var executor = Executors.newFixedThreadPool(2);
             try {
                 var replay = executor.submit(callback::retryPrepared);
@@ -249,8 +252,9 @@ class PaimonPreparedAppendCommitTest {
         assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(2);
         var nextJournal = new Journal();
         var catalog = new DelegateCatalog(local) {
-            @Override public boolean commitSnapshot(Identifier id, String uuid, Snapshot snapshot,
+            @Override public boolean commitSnapshot(Identifier id, String uuid, String baseSnapshotUuid, Snapshot snapshot,
                     List<PartitionStatistics> statistics) {
+                assertThat(baseSnapshotUuid).isEqualTo(pinned.snapshotUuid());
                 assertThat(snapshot.id()).isEqualTo(2);
                 assertThat(snapshot.totalRecordCount()).isEqualTo(2L);
                 return true;
@@ -258,7 +262,7 @@ class PaimonPreparedAppendCommitTest {
             @Override public CatalogLoader catalogLoader() { return local.catalogLoader(); }
             @Override public void close() { }
         };
-        var nextPlan = new PaimonPreparedAppendCommit.Plan(next, first.schemaFingerprint(),
+        var nextPlan = new PaimonPreparedAppendCommit.Plan(next, pinned.snapshotUuid(), first.schemaFingerprint(),
                 Sha256Digests.sha256Hex("second-authorized-owner"), budget);
         try (var callback = new PaimonPreparedAppendCommit(nextPlan,
                 sdk -> PaimonSharedObjectFileIOTest.stagedInput(table, sdk, io, next, budget), nextJournal,
@@ -269,6 +273,7 @@ class PaimonPreparedAppendCommitTest {
             assertThat(authoritative.snapshotManager().latestSnapshot().commitUser()).isEqualTo(first.fingerprint());
             try (var w = authoritative.newWrite(nextPlan.fingerprint()); var c = authoritative.newCommit(nextPlan.fingerprint())) {
                 w.write(GenericRow.of(202L));
+                c.withOperation(Snapshot.Operation.WRITE);
                 c.commit(w.prepareCommit());
             }
         }

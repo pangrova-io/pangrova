@@ -94,6 +94,15 @@ provider-fixture and real SDK/PostgreSQL qualification, not a public enrollment,
 Kafka broker, distributed Worker event-time receipt or watermark scheduling
 contract.
 
+A standalone Kafka-provider qualification observer uses the configured Kafka
+clients to obtain the official cluster ID and nonzero topic UUID, verifies the
+consumer's own official cluster metadata callback agrees with Admin, and
+cross-checks complete partition membership and actual beginning/end offsets
+around the observation. Unknown or changed identity/extent is not a qualified
+inventory. This observer does not associate an existing checkpoint with a
+new source identity, enable public watermark enrollment, or issue a Worker
+source token; those durable contracts and real broker acceptance remain separate.
+
 
 ## 0. Product Positioning
 
@@ -294,6 +303,13 @@ live position or an earlier staged row, then emits one fragment containing
 position delete files and surviving after-images. The Coordinator publishes
 one fenced RowDelta. Recovery uses the original fingerprint and rejects a
 legacy mutation fragment without typed CDC evidence.
+Paimon CDC append and merge retain the exact positive SDK completion, including
+zero-message completions for an observed empty range. With Paimon 2.1.1, the
+original fragment includes the SDK serializer version 14. Readers require the
+current SDK version before interpreting any message count; an unqualified older
+or unknown fragment cannot be reinterpreted as an empty successful commit,
+relabeled, or used to acknowledge source offsets. This does not qualify physical
+upgrade of an unresolved write intent or change the outer Pangrova fragment.
 Position delete files contain the file path and physical row number. Native
 scans with positional deletes apply them before predicate and runtime filters
 can change row positions.

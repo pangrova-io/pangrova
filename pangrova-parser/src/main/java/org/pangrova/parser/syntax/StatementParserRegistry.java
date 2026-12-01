@@ -11,7 +11,7 @@ import java.util.ServiceLoader;
 /**
  * Registry of {@link StatementParser} extensions.
  *
- * <p>Extension parsers are discovered in two ways:
+ * <p>Extension parsers are discovered in two ways:</p>
  * <ol>
  *   <li><b>ServiceLoader discovery</b> — at construction time, all
  *       {@code StatementParser} implementations declared in
@@ -23,13 +23,13 @@ import java.util.ServiceLoader;
  *
  * <p>When multiple parsers are registered, they are consulted in priority order
  * (lowest {@link StatementParser#priority()} first). The first parser whose
- * {@link StatementParser#canParse(String)} returns {@code true} wins.
+ * {@link StatementParser#canParse(String)} returns {@code true} wins.</p>
  *
  * <p>Each registration publishes a new revision. A parse uses the same revision for
- * its cache lookup and its extension selection.
+ * its cache lookup and its extension selection.</p>
  *
  * <p>This class is thread-safe. Readers observe one immutable snapshot on the hot path; synchronized registration
- * publishes a fully sorted replacement once, without intermediate removals or gaps.
+ * publishes a fully sorted replacement once, without intermediate removals or gaps.</p>
  */
 @org.pangrova.common.concurrency.ThreadSafe
 public final class StatementParserRegistry {

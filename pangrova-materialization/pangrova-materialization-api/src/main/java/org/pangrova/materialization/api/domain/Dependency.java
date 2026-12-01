@@ -7,7 +7,7 @@ import org.pangrova.materialization.api.enums.DependencyKind;
  *
  * <p>The edge records the downstream definition revision that created it, so a
  * stale graph rebuild cannot silently authorize CASCADE deletion or upstream
- * publication.
+ * publication.</p>
  *
  * @param upstream materialization consumed by the downstream definition
  * @param downstream materialization that consumes the upstream object

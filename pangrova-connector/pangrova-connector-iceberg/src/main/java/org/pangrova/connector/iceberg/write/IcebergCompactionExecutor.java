@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
@@ -189,6 +190,7 @@ public final class IcebergCompactionExecutor {
         long bytes = 0;
         long rows = 0;
         int files = 0;
+        IcebergManifestCompatibility.requireSelected(table, snapshot);
         try (var tasks = table.newScan().useSnapshot(snapshot.snapshotId()).filter(scope).planFiles()) {
             for (FileScanTask task : tasks) {
                 if (task.residual().op() != Expression.Operation.TRUE) {

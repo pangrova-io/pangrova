@@ -102,13 +102,13 @@ final class GovernedAiScalarFunction implements BatchableScalarFunction {
             String capabilityId) {
         return switch (capabilityId) {
             case org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.AI_TEXT_GENERATION_ID ->
-                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                org.pangrova.protocol.capability.BuiltInCapabilityCatalog
                             .aiTextGenerationPlanRef();
             case org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.AI_MULTIMODAL_GENERATION_ID ->
-                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                org.pangrova.protocol.capability.BuiltInCapabilityCatalog
                             .aiMultimodalGenerationPlanRef();
             case org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.AI_EMBEDDING_ID ->
-                    org.pangrova.protocol.capability.BuiltInCapabilityCatalog
+                org.pangrova.protocol.capability.BuiltInCapabilityCatalog
                             .aiEmbeddingPlanRef();
             default -> throw new IllegalArgumentException(
                     "Unsupported AI invocation capability: " + capabilityId);
@@ -118,11 +118,11 @@ final class GovernedAiScalarFunction implements BatchableScalarFunction {
     private static AiOperation operation(String capabilityId) {
         return switch (capabilityId) {
             case org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.AI_TEXT_GENERATION_ID ->
-                    AiOperation.TEXT_GENERATION;
+                AiOperation.TEXT_GENERATION;
             case org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.AI_MULTIMODAL_GENERATION_ID ->
-                    AiOperation.MULTIMODAL_GENERATION;
+                AiOperation.MULTIMODAL_GENERATION;
             case org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.AI_EMBEDDING_ID ->
-                    AiOperation.EMBEDDING;
+                AiOperation.EMBEDDING;
             default -> throw new IllegalArgumentException(
                     "Unsupported AI invocation capability: " + capabilityId);
         };

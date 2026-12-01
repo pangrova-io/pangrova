@@ -240,7 +240,61 @@ P0/P1 production gates.
 
 The SDK FILE range checkpoint and seekable adapter have local actual file-backed
 TLS range evidence at offsets greater than 100 GiB. These are **not** full
-100 GiB transfers or real S3/OSS evidence. For release qualification, provision
+100 GiB transfers or real S3/OSS evidence.
+
+### Full client read without a large local copy
+
+The same installed-wheel launcher has a read-only `--large-file` mode. It
+requires an operator-provisioned dedicated current Stage/Volume FILE with an
+independently known SHA-256 and length of at least 100 GiB. Retain the exact
+canonical `FileVersion` JSON originally obtained from the public FILE client
+(or the CLI `stat` operation). The launcher does not stat a new version,
+create an object, generate a load fixture, upload, or write a large local
+copy. Run only against an approved acceptance deployment and object.
+
+```bash
+./pangrova-client/pangrova-client-python/acceptance/run.sh --large-file \
+  --version-receipt /private/fixture-version.json \
+  --expected-sha256 '<independently known lowercase SHA-256>' \
+  --max-bytes 107374182400 \
+  --worker-origin https://worker.example.test:8443 \
+  --window-bytes 67108864 --chunk-bytes 1048576 \
+  --rss-limit-mib '<approved positive consumer limit>' \
+  --timeout-seconds '<approved whole scan deadline>' \
+  --request-timeout-seconds 30 \
+  --deployment-evidence /path/to/deployment-evidence.json \
+  --metrics /path/to/new-file-evidence.json
+```
+
+Use the same authenticated HTTPS Coordinator, independent Worker CA
+(`PANGROVA_FILE_CA`) and reachable Worker origins as the FILE SDK. The
+`--max-bytes` value is an explicit operator-approved upper bound; the example
+is exactly 100 GiB, and must be increased for a larger admitted fixture. The
+file-only driver installs the base wheel, not PyArrow or PyTorch.
+
+The driver reauthorizes each conditional range of the original observed
+version, incrementally hashes every received byte, confirms contiguous
+checkpoint progress after the full window, validates the first checkpoint
+codec round trip, and fails on incomplete windows, changed versions,
+unexpected bytes, digest mismatch or resource bound. It reports actual
+client-delivered bytes, successful windows, maximum chunk/window, elapsed
+time, process RSS high-water and the exact canonical version receipt digest.
+The whole-scan budget is checked between chunks/windows; each active network
+request also has its explicit timeout. The client does not preempt an already
+blocking OS/network call.
+
+Only exit 0 with `LIVE FULL FILE CLIENT CONSUMPTION PASSED` and the complete
+new evidence file qualifies this read-only client run. Provider physical
+bytes and network bytes are deliberately null because the SDK cannot
+independently measure those counters. Correlate the evidence's exact version
+receipt digest and UTC interval with actual provider/Worker telemetry; do
+not infer physical reads from client logical bytes. A single process's RSS
+is not cluster RSS. This gate does not prove restart recovery, physical
+retention/GC, provider placement or industry performance.
+
+### Independently qualify restart and physical provider behavior
+
+For release qualification, provision
 a dedicated actual provider object with independently known immutable version,
 length of at least 100 GiB and expected SHA-256. Use the public signed FILE
 range API with the original `FileRangeCheckpoint` identity, bounded fresh

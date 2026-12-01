@@ -1,6 +1,8 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogEntry;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogRuntime;
 
@@ -34,14 +36,16 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
 
     private final WorkerCatalogRegistry catalogs;
     private final ConnectorPluginInventory plugins;
+    private final Optional<PaimonIssuedTaskRuntime> issuedPaimon;
     private final ConcurrentHashMap<String, TaskCatalogResources> taskBindings = new ConcurrentHashMap<>();
 
     /** Creates a runtime from trusted deployment and plugin inventories. */
     private WorkerCatalogRuntime(
             CatalogDeploymentClient deployments,
             ConnectorPluginInventory plugins,
-            SecretResolver secrets) {
+            SecretResolver secrets, Optional<PaimonIssuedTaskRuntime> issuedPaimon) {
         this.plugins = plugins;
+        this.issuedPaimon = issuedPaimon;
         catalogs = new WorkerCatalogRegistry(deployments, plugins, secrets);
     }
 
@@ -54,11 +58,25 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     /** Opens a role-scoped inventory with separately deployed connector plugin JARs. */
     public static WorkerCatalogRuntime discover(String coordinatorUrl, String internalAuthSecret,
             ClassLoader classLoader, Optional<Path> pluginDirectory) {
+        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory, Optional.empty());
+    }
+
+    /** Explicitly trusted in-process qualification only; ordinary Worker bootstrap never installs this authority. */
+    @Internal
+    public static WorkerCatalogRuntime discoverIssuedPaimon(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader classLoader, PaimonTaskReadAccess authority,
+            Path drafts, long spoolLimit) {
+        return open(coordinatorUrl, internalAuthSecret, classLoader, Optional.empty(),
+                Optional.of(PaimonIssuedTaskRuntime.discover(classLoader, authority, drafts, spoolLimit)));
+    }
+
+    private static WorkerCatalogRuntime open(String coordinatorUrl, String internalAuthSecret,
+            ClassLoader classLoader, Optional<Path> pluginDirectory, Optional<PaimonIssuedTaskRuntime> issuedPaimon) {
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
         var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
         try {
-            return new WorkerCatalogRuntime(client, plugins, secrets);
+            return new WorkerCatalogRuntime(client, plugins, secrets, issuedPaimon);
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, plugins::close);
             throw failure;
@@ -82,6 +100,11 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
         CatalogExecutionBinding catalogBinding = WorkerWriteOutputs.catalog(output);
         String tenantId = request.getSecurity().getTenantId();
+        if (!cdc && !nativeSink && issuedPaimon.isPresent()
+                && issuedPaimon.orElseThrow().recognizes(request)) {
+            bindIssuedPaimon(taskId, request, catalogBinding, tenantId);
+            return;
+        }
         // Connector instances hold locally resolved credentials. A deployment
         // shared by tenants must never share the first tenant's connector.
         CatalogEntry entry = catalogs.acquireCatalog(catalogBinding, tenantId);
@@ -105,22 +128,35 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             validateNativeOutput(runtime, session, request, outputHandle);
             CatalogResources resources =
                     taskResources(runtime, session, outputHandle, serialized, nativeSink);
-            catalogs.publish(() -> {
-                TaskCatalogResources previous =
-                        taskBindings.putIfAbsent(
-                                taskId,
-                                new TaskCatalogResources(entry, resources));
-                if (previous != null) {
-                    throw new IllegalStateException(
-                            "Task connector binding already exists: " + taskId);
-                }
-            });
+            publish(taskId, resources, () -> catalogs.releaseCatalog(entry));
             bound = true;
         } finally {
             if (!bound) {
                 catalogs.releaseCatalog(entry);
             }
         }
+    }
+
+    private void bindIssuedPaimon(String taskId, TaskRequest request, CatalogExecutionBinding catalog, String tenant) {
+        var lease = catalogs.acquirePrivateDeclaration(catalog, tenant);
+        boolean bound = false;
+        try {
+            var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(),
+                    catalog.getCatalogName(), request.getExecutionOptions().getSessionPropertiesMap());
+            var resources = issuedPaimon.orElseThrow().resources(request, lease.declaration(), session);
+            publish(taskId, resources, lease::close);
+            bound = true;
+        } finally {
+            if (!bound) lease.close();
+        }
+    }
+
+    private void publish(String taskId, CatalogResources resources, Runnable release) {
+        catalogs.publish(() -> {
+            if (taskBindings.putIfAbsent(taskId, new TaskCatalogResources(release, resources)) != null) {
+                throw new IllegalStateException("Task connector binding already exists: " + taskId);
+            }
+        });
     }
 
     private static void validateNativeOutput(
@@ -154,7 +190,6 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             return null;
         }
         return new CatalogResources(
-                runtime.connector().getMetadata(session),
                 runtime.connector().getPageSinkProvider(),
                 session,
                 handle,
@@ -178,7 +213,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     public void releaseTask(String taskId) {
         TaskCatalogResources binding = taskBindings.remove(taskId);
         if (binding != null) {
-            catalogs.releaseCatalog(binding.entry());
+            binding.release().run();
         }
     }
 
@@ -324,5 +359,5 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
-    private record TaskCatalogResources(CatalogEntry entry, CatalogResources resources) {}
+    private record TaskCatalogResources(Runnable release, CatalogResources resources) {}
 }

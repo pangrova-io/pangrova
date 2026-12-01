@@ -26,7 +26,7 @@ final class SubstraitRelationShapes {
             case AGGREGATE -> SubstraitAggregateShape.describe(relation.getAggregate(), unary(inputs));
             case WINDOW -> window(relation, unary(inputs));
             case JOIN, HASH_JOIN, MERGE_JOIN, NESTED_LOOP_JOIN ->
-                    SubstraitJoinShape.describe(relation, inputs, context);
+                SubstraitJoinShape.describe(relation, inputs, context);
             case SET -> SubstraitSetShape.describe(relation.getSet(), inputs);
             default -> remaining(relation, inputs, context);
         };
@@ -39,7 +39,7 @@ final class SubstraitRelationShapes {
             case EXCHANGE -> exchange(relation, unary(inputs));
             case CROSS -> binary(inputs, context);
             case EXTENSION_LEAF, EXTENSION_SINGLE, EXTENSION_MULTI ->
-                    SubstraitExtensionShape.describe(relation, inputs);
+                SubstraitExtensionShape.describe(relation, inputs);
             case EXPAND -> expand(relation, unary(inputs));
             case TOP_N -> sorted(relation.getTopN().getSortsList(), unary(inputs));
             default -> structural(relation, inputs);

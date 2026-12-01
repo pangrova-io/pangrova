@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
-import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -59,28 +58,14 @@ public final class TrainingDatasetsResource {
             String generation, String manifestSha256, String schemaSha256, List<String> columns,
             Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
             String jobId, String readStrategy, String readCapability,
-            @JsonInclude(JsonInclude.Include.NON_NULL) List<TrainingDatasetStatementService.SourceVersion> sourceVersions) {
-        public VersionMetadata(String catalog, String schema, String name, long version, String state,
-                String generation, String manifestSha256, String schemaSha256, List<String> columns,
-                Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
-                String jobId, String readStrategy, String readCapability) {
-            this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256, columns,
-                    splitRowCounts, orderVersion, epoch, retentionUntilEpochMs, jobId, readStrategy,
-                    readCapability, null);
-        }
-
-        public VersionMetadata(String catalog, String schema, String name, long version, String state,
-                String generation, String manifestSha256, String schemaSha256, List<String> columns,
-                Map<String, Long> splitRowCounts, String orderVersion, int epoch, long retentionUntilEpochMs,
-                String jobId) {
-            this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256,
-                    columns, splitRowCounts, orderVersion, epoch, retentionUntilEpochMs,
-                    jobId, "MATERIALIZED", "MATERIALIZED_RANGE");
-        }
+            List<TrainingDatasetStatementService.SourceVersion> sourceVersions) {
         public VersionMetadata {
             columns = List.copyOf(columns);
             splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
-            sourceVersions = sourceVersions == null ? null : List.copyOf(sourceVersions);
+            sourceVersions = List.copyOf(sourceVersions);
+            if (sourceVersions.isEmpty()) {
+                throw new IllegalArgumentException("Dataset metadata requires enrolled source versions");
+            }
         }
     }
 

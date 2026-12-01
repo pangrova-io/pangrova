@@ -5,7 +5,7 @@ package org.pangrova.worker.write;
  *
  * <p>Native workers call these methods via JNI to write data through Java
  * connector {@link org.pangrova.connector.api.data.ConnectorPageSink}
- * implementations.
+ * implementations.</p>
  *
  * <h3>Thread model</h3>
  * The native thread calls JNI; Java executes on the same thread (pull mode).

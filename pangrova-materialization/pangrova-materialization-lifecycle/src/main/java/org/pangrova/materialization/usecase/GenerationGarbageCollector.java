@@ -25,7 +25,7 @@ import java.util.UUID;
  * collected. A crash between the phases leaves a pending entry whose retry is
  * safe because both the drop and the state transition are idempotent.
  * Quarantined generations and generations protected by a live reader pin or an
- * active base reference are never listed by the repository.
+ * active base reference are never listed by the repository.</p>
  */
 public final class GenerationGarbageCollector {
 

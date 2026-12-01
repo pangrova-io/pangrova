@@ -154,6 +154,8 @@ public final class JdbcStageImportStore implements StageImportStore {
                 requireOpen(state);
                 state.manifest().requireSource(sourceSha256);
                 if (state.joinedSources().contains(sourceSha256)
+                        || state.manifest().publicationMode() == StagePublicationMode.EXACT_VERSIONED
+                            && exactSourceAlreadyJoined(connection, state.manifest(), sourceSha256)
                         || attempt.cleanupOnly() && JdbcStageMultipartEvidence.pending(connection, id).stream()
                                 .noneMatch(value -> Sha256Digests.equalSha256(value.sourceSha256(), sourceSha256))) {
                     throw denied();
@@ -183,6 +185,24 @@ public final class JdbcStageImportStore implements StageImportStore {
             });
         } finally {
             java.util.Arrays.fill(nonce, (byte) 0);
+        }
+    }
+
+    /** Existing lockedState already validates every successful exact admission's original V214 witness. */
+    private static boolean exactSourceAlreadyJoined(Connection connection, StageImportManifest manifest,
+            String sourceSha256) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT 1 FROM stage_import_copy_admissions
+                WHERE import_id=? AND execution_id=? AND manifest_sha256=? AND source_sha256=? AND closed_succeeded
+                LIMIT 1
+                """)) {
+            query.setObject(1, manifest.importId());
+            query.setString(2, manifest.executionId());
+            query.setString(3, manifest.sha256());
+            query.setString(4, sourceSha256);
+            try (var rows = query.executeQuery()) {
+                return rows.next();
+            }
         }
     }
 
@@ -516,19 +536,27 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     @Override
+    public java.util.List<StageImportManifest.JoinedExactCopy> observeJoinedExactFiles(UUID id, String digest,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> joinedExactFiles(connection,
+                lockedState(connection, id, digest, identity, anchor, null, true), false));
+    }
+
+    @Override
     public java.util.List<StageImportManifest.JoinedExactCopy> requireJoinedExactFiles(UUID id, String digest,
             UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             var state = lockedState(connection, id, digest, identity, anchor, null, true);
-            return joinedExactFiles(connection, state);
+            return joinedExactFiles(connection, state, true);
         });
     }
 
-    private java.util.List<StageImportManifest.JoinedExactCopy> joinedExactFiles(Connection connection, State state)
-            throws SQLException {
+    private java.util.List<StageImportManifest.JoinedExactCopy> joinedExactFiles(Connection connection, State state,
+            boolean complete) throws SQLException {
         requireOpen(state);
+        requireManifestMode(state, StagePublicationMode.EXACT_VERSIONED);
         var location = exactDestination.orElseThrow(JdbcStageImportStore::denied);
-        var copies = JdbcStageExactPublicationRows.joinedFiles(connection, state);
+        var copies = JdbcStageExactPublicationRows.joinedFiles(connection, state, complete);
         for (var copy : copies) {
             location.requireRevisionPath(location.profile().type(), copy.revision().revision());
         }
@@ -540,9 +568,32 @@ public final class JdbcStageImportStore implements StageImportStore {
             UserIdentity identity, ExecutionAnchor anchor) {
         Objects.requireNonNull(intent);
         return transaction(anchor, connection -> {
+            lockPublicJob(connection, id);
             var state = lockedState(connection, id, digest, identity, anchor, null, true);
-            return JdbcStageExactIntent.freeze(connection, state, joinedExactFiles(connection, state),
+            return JdbcStageExactIntent.freeze(connection, state, joinedExactFiles(connection, state, true),
                     intent, identity, authority);
+        });
+    }
+
+    @Override
+    public Optional<FrozenExactIntent> observeFrozenExactIntent(StageImportManifest manifest,
+            UserIdentity identity, ExecutionAnchor anchor) {
+        return transaction(anchor, connection -> {
+            if (manifest.publicationMode() != StagePublicationMode.EXACT_VERSIONED) throw denied();
+            try (var query = connection.prepareStatement("""
+                    SELECT 1 FROM stage_import_write_bindings WHERE import_id=?
+                    """)) {
+                query.setObject(1, manifest.importId());
+                try (var rows = query.executeQuery()) {
+                    if (!rows.next()) {
+                        requireIdentity(connection, manifest, identity, anchor);
+                        return Optional.empty();
+                    }
+                }
+            }
+            var state = lockedState(connection, manifest.importId(), manifest.sha256(), identity, anchor, null, true);
+            return Optional.of(JdbcStageExactIntent.requireFrozen(connection, state,
+                    joinedExactFiles(connection, state, true), identity, authority));
         });
     }
 
@@ -551,7 +602,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             var state = lockedState(connection, id, digest, identity, anchor, null, true);
-            return JdbcStageExactIntent.requireFrozen(connection, state, joinedExactFiles(connection, state),
+            return JdbcStageExactIntent.requireFrozen(connection, state, joinedExactFiles(connection, state, true),
                     identity, authority);
         });
     }
@@ -588,7 +639,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     public java.util.List<StageImportAccess.Attempt> openAttempts(UUID id, String digest,
             UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
-            lockedState(connection, id, digest, identity, anchor);
+            var state = lockedState(connection, id, digest, identity, anchor);
             var result = new ArrayList<StageImportAccess.Attempt>();
             try (var query = connection.prepareStatement("""
                     SELECT attempt_json::text FROM stage_import_copy_admissions
@@ -596,7 +647,11 @@ public final class JdbcStageImportStore implements StageImportStore {
                     """)) {
                 query.setObject(1, id);
                 try (var rows = query.executeQuery()) {
-                    while (rows.next()) result.add(decode(rows.getString(1), StageImportAccess.Attempt.class));
+                    while (rows.next()) {
+                        var attempt = decode(rows.getString(1), StageImportAccess.Attempt.class);
+                        requireManifestMode(state, attempt.publicationMode());
+                        result.add(attempt);
+                    }
                 }
             }
             return java.util.List.copyOf(result);
@@ -609,6 +664,7 @@ public final class JdbcStageImportStore implements StageImportStore {
         byte[] drain = JdbcStageCopyEvidence.boundedResult(canonicalDrain);
         transaction(anchor, connection -> {
             var state = lockedState(connection, id, digest, identity, anchor);
+            requireManifestMode(state, predecessor.publicationMode());
             requireOpen(state);
             if (!anchor.executionId().equals(predecessor.executionId())
                     || anchor.fencingToken() < predecessor.fencingToken()
@@ -656,6 +712,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             var state = lockedState(connection, id, digest, identity, anchor);
+            requireManifestMode(state, StagePublicationMode.GOVERNED_CONTENT);
             requireOpen(state);
             if (state.writeBinding().isPresent()) {
                 if (!state.writeBinding().orElseThrow().equals(binding)) throw denied();
@@ -692,6 +749,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             UserIdentity identity, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             var state = lockedState(connection, id, digest, identity, anchor);
+            requireManifestMode(state, StagePublicationMode.GOVERNED_CONTENT);
             if (state.published().isPresent()) {
                 if (!state.published().orElseThrow().equals(publication)) throw denied();
                 return state;
@@ -842,8 +900,9 @@ public final class JdbcStageImportStore implements StageImportStore {
                 try (var rows = query.executeQuery()) {
                     if (!rows.next()) throw denied();
                     String mode = rows.getString(1);
-                    if (!StagePublicationMode.GOVERNED_CONTENT.name().equals(mode)
-                            && !(allowPrivateExact && StagePublicationMode.EXACT_VERSIONED.name().equals(mode))) {
+                    if (!manifest.publicationMode().name().equals(mode)
+                            || (manifest.publicationMode() == StagePublicationMode.EXACT_VERSIONED
+                                && !allowPrivateExact)) {
                         throw denied();
                     }
                 }
@@ -895,12 +954,21 @@ public final class JdbcStageImportStore implements StageImportStore {
             ExecutionAnchor anchor) throws SQLException {
         if (identity == null || !manifest.principal().equals(identity.principal())
                 || !manifest.executionId().equals(anchor.executionId())) throw denied();
+        if (manifest.publicationMode() == StagePublicationMode.EXACT_VERSIONED) {
+            var destination = exactDestination.orElseThrow(JdbcStageImportStore::denied);
+            if (!Sha256Digests.equalSha256(manifest.backendSha256(), destination.revisionScopeSha256())) {
+                throw denied();
+            }
+        } else if (exactDestination.isPresent()) {
+            throw denied();
+        }
         authority.requireCurrent(connection, manifest, identity);
     }
 
     private void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
             ExecutionAnchor anchor, boolean requireLive) throws SQLException {
-        if (!attempt.executionId().equals(manifest.executionId())
+        if (attempt.publicationMode() != manifest.publicationMode()
+                || !attempt.executionId().equals(manifest.executionId())
                 || !attempt.ownerId().equals(anchor.ownerId())
                 || !attempt.ownerIncarnation().equals(anchor.ownerIncarnation())
                 || attempt.fencingToken() != anchor.fencingToken()) throw denied();
@@ -920,6 +988,10 @@ public final class JdbcStageImportStore implements StageImportStore {
 
     private static void requireOpen(State state) {
         if (state.aborted() || state.published().isPresent()) throw denied();
+    }
+
+    private static void requireManifestMode(State state, StagePublicationMode mode) {
+        if (state.manifest().publicationMode() != mode) throw denied();
     }
 
     private static void requirePublicationMode(StageImportAccess.Request request, StagePublicationMode mode) {
@@ -947,7 +1019,9 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     @FunctionalInterface
-    private interface Work<T> { T run(Connection connection) throws SQLException; }
+    private interface Work<T> {
+        T run(Connection connection) throws SQLException;
+    }
 
     private <T> T transaction(ExecutionAnchor anchor, Work<T> work) {
         Objects.requireNonNull(anchor);

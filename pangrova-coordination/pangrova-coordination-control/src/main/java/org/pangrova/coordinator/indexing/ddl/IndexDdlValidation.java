@@ -4,7 +4,7 @@ import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.coordinator.indexing.IndexTypeCompatibility;
+import org.pangrova.indexing.api.descriptor.IndexTypeCompatibility;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.connector.api.session.ConnectorSession;

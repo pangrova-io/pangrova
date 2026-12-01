@@ -30,9 +30,9 @@ import java.util.function.Function;
  * Scalar SQL function: {@code ai_describe_image(model, FILE) -> VARCHAR}.
  *
  * <p>Generates a natural language description of an image stored as a FILE column.
- * Uses the multimodal inference API to analyze the image content.
+ * Uses the multimodal inference API to analyze the image content.</p>
  *
- * <p>Example:
+ * <p>Example:</p>
  * <pre>
  *   SELECT ai_describe_image('gpt-4o', photo) FROM products
  * </pre>

@@ -14,7 +14,7 @@ import java.util.Objects;
  * Immutable event representing a commit in a connector's table storage.
  *
  * <p>Carries the list of added and removed data files so that the indexing
- * module can incrementally maintain indexes.
+ * module can incrementally maintain indexes.</p>
  *
  * @param tenantId       authenticated tenant identity (must not be blank)
  * @param catalogName     catalog name (must not be blank)

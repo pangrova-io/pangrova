@@ -28,10 +28,10 @@ The SDK does not install or import PyTorch.
 the exact public version metadata even during DEFINED/PUBLISHING, FAILED
 or retirement states. It exposes the strategy, capability, schema and
 retention identity, optional manifest/generation/count, and current state.
-With servers that expose enrolled lineage, `status.source_versions` is an
-immutable tuple of qualified source IDs, storage-format names and exact snapshot
-tokens (strings, not rounded numeric values). When an older server omits
-the field, the SDK reports `None`; absence does not imply an empty source set. A multi-source
+`status.source_versions` is a required nonempty immutable tuple of qualified
+source IDs, storage-format names and exact snapshot tokens (strings, not rounded
+numeric values), including pending or retired lifecycle metadata. A missing
+source set is a protocol error, never inferred or synthesized. A multi-source
 tuple is an explicit version set, not a cross-table transaction cut or a
 promise that a public multi-source read is available. No physical URI or
 execution grant is supplied.
@@ -43,11 +43,8 @@ from pangrova.dataset_client import get_dataset_version_status
 
 with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
     status = get_dataset_version_status(client, "lake", "analytics", "samples", 1)
-    if status.source_versions is None:
-        print("Enrolled source lineage is unavailable")
-    else:
-        for source in status.source_versions:
-            print(source.source_id, source.format, source.snapshot)
+    for source in status.source_versions:
+        print(source.source_id, source.format, source.snapshot)
     print(status.state, status.retention_until)
 ```
 
@@ -191,6 +188,10 @@ output is not global delivery order. The independent high-volume real Arrow
 and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
 validates every row and exact per-range projection against the retained
 materialization; running the example alone does not qualify production.
+The SDK has component-level source and installed-wheel Arrow fixture evidence,
+but a successful independent deployed high-volume external PyTorch run has
+not yet been established. The live gate requires the exact approved Torch
+wheelhouse, retained source, published Dataset and an authenticated deployment.
 
 A direct snapshot SQL read does not promise global order or restart ordinals. Image/audio/document
 bytes should be streamed through the authorized FILE chunk reader into a

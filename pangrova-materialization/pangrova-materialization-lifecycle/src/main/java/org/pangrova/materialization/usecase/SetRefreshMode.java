@@ -12,7 +12,7 @@ import org.pangrova.materialization.api.identity.StrategyId;
  *
  * <p>The configuration and full publication advance the same head revision
  * atomically. An unchanged configuration uses a durable existing-generation
- * receipt without an attempt.
+ * receipt without an attempt.</p>
  *
  * @param object target object
  * @param requester principal issuing the command

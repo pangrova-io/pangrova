@@ -8,6 +8,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
+import org.pangrova.coordinator.indexing.ScalarSelectedSource;
 import org.pangrova.indexing.storage.IndexCache;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.parser.api.ast.statement.AlterIndexStatement;
@@ -16,7 +17,6 @@ import org.pangrova.parser.api.ast.statement.DropIndexStatement;
 import org.pangrova.parser.api.ast.statement.ShowIndexesStatement;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
-import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -457,6 +457,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
             var accessors = deps.accessorResolver().forSession(
                     SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema()));
             var source = accessors.selectScalarSource(descriptor);
+            var proof = ScalarSelectedSource.capture(descriptor, accessors, source);
             var selectedFiles = accessors.selectedScalarFiles(tableRef.catalog(), source);
             if (dataFiles.size() != selectedFiles.size()
                     || !new java.util.HashSet<>(dataFiles).equals(new java.util.HashSet<>(selectedFiles))) {
@@ -465,7 +466,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
             if (dataFiles.isEmpty()) {
                 // An empty generation still depends on its source snapshot. Route it
                 // through the same pin-and-publication barrier as a nonempty build.
-                registerBuildCompletionHandler(descriptor, source, dataFiles.size(),
+                registerBuildCompletionHandler(descriptor, proof, dataFiles.size(),
                         deps.buildServices().dataSkipping().submitBuildTask(
                                 descriptor, dataFiles, null, null));
                 return;
@@ -480,7 +481,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
 
             Future<?> future = deps.buildServices().dataSkipping().submitBuildTask(
                     descriptor, dataFiles, fsAccessor, columnReader, mappingConsumer);
-            registerBuildCompletionHandler(descriptor, source, dataFiles.size(), future);
+            registerBuildCompletionHandler(descriptor, proof, dataFiles.size(), future);
         } catch (Exception e) {
             recordBuildFailure(descriptor, nativeAttempt, e);
             throw new PangrovaException(
@@ -497,13 +498,13 @@ public final class IndexDdlExecutor implements AutoCloseable {
      * state corruption in multi-coordinator deployments.
      */
     private void registerBuildCompletionHandler(IndexDescriptor descriptor,
-            ConnectorReadSelection source,
+            ScalarSelectedSource source,
             int expectedFiles, Future<?> future) {
         callbackExecutor.submit(() -> handleBuildCompletion(descriptor, source, expectedFiles, future));
     }
 
     private void handleBuildCompletion(IndexDescriptor descriptor,
-            ConnectorReadSelection source,
+            ScalarSelectedSource source,
             int expectedFiles, Future<?> future) {
         String indexId = descriptor.indexId();
         try {
@@ -523,7 +524,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
     }
 
     private void processBuildResult(IndexDescriptor building,
-            ConnectorReadSelection source,
+            ScalarSelectedSource source,
             int expectedFiles, org.pangrova.indexing.build.IndexBuildResult result) {
         String indexId = building.indexId();
         int expectedGeneration = building.generation();
@@ -544,8 +545,10 @@ public final class IndexDdlExecutor implements AutoCloseable {
         }
         IndexState newState;
         if (result.isFullySuccessful() && result.successCount() == expectedFiles) {
+            var accessors = IndexSourceAuthority.forDescriptor(
+                    deps.indexMetadataStore(), deps.buildServices(), deps.accessorResolver(), building);
             IndexGenerationPublisher.publish(
-                    deps.indexMetadataStore(), building, source, expectedFiles);
+                    deps.indexMetadataStore(), building, source, accessors, expectedFiles);
             newState = IndexState.READY;
         } else {
             newState = IndexState.STALE;

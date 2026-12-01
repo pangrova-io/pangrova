@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import jakarta.ws.rs.container.ContainerRequestContext;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageAddressingMode;
@@ -174,7 +176,7 @@ class StageImportSourceOutcomesPostgresTest {
                     target.catalogIncarnationId(), 1, 0);
             submission = new StageImportJobStore.Submission(UUID.randomUUID(), TENANT, ALICE.principal(),
                     stage.id(), stage.updatedAt(), profile.profile().name(), UUID.fromString(profile.incarnationId()),
-                    profile.revision(), destination, BACKEND,
+                    profile.revision(), destination, BACKEND, StagePublicationMode.GOVERNED_CONTENT,
                         StageSourceSelection.discoverCurrent(List.of("a source.png", "b.pdf")));
             jobs = new JdbcStageImportJobStore(db, fence);
             jobs.submit(submission, ALICE);
@@ -196,7 +198,7 @@ class StageImportSourceOutcomesPostgresTest {
                     spaces, profiles, new JdbcFileSpaceAuthority(db, tenants), access, profileAccess,
                     id -> target.tableId().equals(id) ? Optional.of(target) : Optional.empty(),
                     fixturePort(TableAccessControl.class, "checkCanInsertIntoTable", null)),
-                    db, catalogs(), BACKEND);
+                    db, catalogs(), BACKEND, StagePublicationMode.GOVERNED_CONTENT);
         }
 
         StageImportJobService service() {
@@ -205,7 +207,8 @@ class StageImportSourceOutcomesPostgresTest {
                     fixturePort(StageImportJobService.Ownership.class, "never", null), authority,
                     (intent, path, actor) -> { throw new AssertionError("Metadata observation entered discovery"); },
                     fixturePort(StageImportJobService.Preparation.class, "never", null),
-                    fixturePort(StageImportJobService.ChildWriter.class, "never", null)), 1);
+                    fixturePort(StageImportJobService.ChildWriter.class, "never", null)),
+                    1, StagePublicationMode.GOVERNED_CONTENT, null);
         }
     }
 

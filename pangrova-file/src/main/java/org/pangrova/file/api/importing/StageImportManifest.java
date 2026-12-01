@@ -2,6 +2,7 @@ package org.pangrova.file.api.importing;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.StagePublicationMode;
 import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -21,7 +22,8 @@ import java.util.UUID;
 @Experimental
 public record StageImportManifest(UUID importId, String tenantId, String principal, String executionId,
         UUID stageId, Instant stageRevision, String profileName, UUID profileIncarnation, long profileRevision,
-        String destinationTableId, String backendSha256, Instant discoveredAt, List<Source> sources) {
+        String destinationTableId, String backendSha256, StagePublicationMode publicationMode,
+        Instant discoveredAt, List<Source> sources) {
     public static final int MAX_SOURCES = StageSourceSelection.MAX_SOURCES;
     private static final int MAX_TEXT_BYTES = 4096;
 
@@ -122,6 +124,7 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
         Objects.requireNonNull(stageRevision);
         Objects.requireNonNull(profileIncarnation);
         Objects.requireNonNull(discoveredAt);
+        Objects.requireNonNull(publicationMode, "Stage publication mode");
         requireText(tenantId);
         requireText(principal);
         requireText(executionId);
@@ -145,7 +148,7 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
     /** Canonical identity of the complete immutable discovery manifest. */
     public String sha256() {
         return digest(out -> {
-            out.writeInt(1);
+            out.writeInt(2);
             text(out, importId.toString());
             text(out, tenantId);
             text(out, principal);
@@ -157,6 +160,7 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
             out.writeLong(profileRevision);
             text(out, destinationTableId);
             text(out, backendSha256);
+            text(out, publicationMode.name());
             text(out, discoveredAt.toString());
             out.writeInt(sources.size());
             for (Source source : sources) text(out, source.sha256());
@@ -198,7 +202,9 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
     }
 
     @FunctionalInterface
-    private interface Encoding { void write(DataOutputStream out) throws IOException; }
+    private interface Encoding {
+        void write(DataOutputStream out) throws IOException;
+    }
 
     private static String digest(Encoding encoding) {
         try (var bytes = new ByteArrayOutputStream(); var out = new DataOutputStream(bytes)) {

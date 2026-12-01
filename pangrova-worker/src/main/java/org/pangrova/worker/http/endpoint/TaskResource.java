@@ -264,7 +264,7 @@ public final class TaskResource implements Closeable {
                 case EXPIRED -> Response.Status.REQUEST_TIMEOUT.getStatusCode();
                 case IDENTITY_CONFLICT, SEALED -> Response.Status.CONFLICT.getStatusCode();
                 case CAPACITY, CLOSED ->
-                                Response.Status.SERVICE_UNAVAILABLE.getStatusCode();
+                    Response.Status.SERVICE_UNAVAILABLE.getStatusCode();
             };
             return rejectSubmit(status, admission.getMessage());
         }

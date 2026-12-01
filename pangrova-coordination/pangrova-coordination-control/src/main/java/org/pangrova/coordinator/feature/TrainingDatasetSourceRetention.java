@@ -4,12 +4,23 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.coordinator.feature.TrainingDatasetDefinitionValidator.SourceSelector;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.protocol.v2.DataSplit;
+import java.util.function.Consumer;
+import org.pangrova.query.api.session.QuerySession;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
@@ -23,9 +34,96 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 /** Exact connector-level holds; the caller persists the independent dataset intent before pinning. */
 final class TrainingDatasetSourceRetention {
     private final CatalogRegistry catalogs;
+    private final Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority;
 
-    TrainingDatasetSourceRetention(CatalogRegistry catalogs) {
+    TrainingDatasetSourceRetention(CatalogRegistry catalogs,
+            Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority) {
         this.catalogs = Objects.requireNonNull(catalogs);
+        this.paimonSourceAuthority = Objects.requireNonNull(paimonSourceAuthority);
+    }
+
+    record SourceContext(SourceSelector selector, ConnectorSession connector,
+            RetainedCatalogDeployment deployment, Optional<ObservedMetadata> paimon) {}
+
+    SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification) {
+        var name = selector.name();
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var deployment = qualification ? qualificationDeployment(name, connector) : deployment(name, connector, null);
+        Optional<ObservedMetadata> observed = qualification && "paimon".equals(deployment.descriptor().provider())
+                ? Optional.of(observePaimon(selector, connector, deployment)) : Optional.empty();
+        return new SourceContext(selector, connector, deployment, observed);
+    }
+
+    private ObservedMetadata observePaimon(SourceSelector selector, ConnectorSession connector,
+            RetainedCatalogDeployment deployment) {
+        var descriptor = deployment.descriptor();
+        var exact = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(), descriptor.revision());
+        String tenant = connector.getProperties().get("tenant_id");
+        var observed = requirePaimonAuthority().observe(exact, tenant, selector.name().schema(),
+                selector.name().table(), Long.parseLong(selector.snapshot()));
+        if (!exact.equals(observed.publication().root().deployment())
+                || !tenant.equals(observed.publication().root().tenant())) {
+            throw new IllegalStateException("Paimon Dataset observation belongs to another source owner");
+        }
+        deployment.verifyCurrent();
+        return observed;
+    }
+
+    Map<QualifiedTableName, ConnectorReadSelection> selectContexts(java.util.List<SourceContext> contexts) {
+        var selections = new java.util.LinkedHashMap<QualifiedTableName, ConnectorReadSelection>();
+        for (var context : contexts) {
+            var name = context.selector().name();
+            var selected = context.paimon().map(ObservedMetadata::selection)
+                    .orElseGet(() -> selectOrdinary(name, context.connector()));
+            selections.put(name, selected);
+        }
+        return Map.copyOf(selections);
+    }
+
+    Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments(java.util.List<SourceContext> contexts) {
+        var deployments = new java.util.LinkedHashMap<QualifiedTableName, SourceCatalogDeployment>();
+        for (var context : contexts) {
+            context.paimon().ifPresent(observed ->
+                    deployments.put(context.selector().name(), observed.publication().root().deployment()));
+        }
+        return Map.copyOf(deployments);
+    }
+
+    void verifySourceContext(SourceContext context) {
+        context.deployment().verifyCurrent();
+        if (context.paimon().isPresent() && !context.paimon().orElseThrow().equals(
+                observePaimon(context.selector(), context.connector(), context.deployment()))) {
+            throw new IllegalStateException("Paimon Dataset metadata changed during enrollment");
+        }
+    }
+
+    /** The private source metadata authority is selected by the current tenant-visible format. */
+    RetainedCatalogDeployment qualificationDeployment(QualifiedTableName name, ConnectorSession session) {
+        String tenant = session.getProperties().get("tenant_id");
+        var descriptor = catalogs.requireVisibleDescriptor(name.catalog(), tenant);
+        return "paimon".equals(descriptor.provider())
+                ? RetainedCatalogDeployment.openPaimonMetadata(catalogs, name.catalog(), tenant)
+                : deployment(name, session, null);
+    }
+
+    ConnectorReadSelection selectOrdinary(QualifiedTableName name, ConnectorSession session) {
+        return new org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver(catalogs, session)
+                .resolve(name.catalog(), name.schema(), name.table()).orElseThrow(
+                        () -> new IllegalStateException("Dataset exact source disappeared: " + name));
+    }
+
+    Source observePaimon(QualifiedTableName name, String snapshot, ReadStrategy strategy,
+            ObservedMetadata observation,
+            ConnectorReadSelection selected) {
+        var publication = observation.publication();
+        var root = publication.root();
+        if (strategy != ReadStrategy.SNAPSHOT || !observation.selection().equals(selected)
+                || !name.catalog().equals(root.deployment().catalog()) || !name.schema().equals(root.schema())
+                || !name.table().equals(root.table()) || !snapshot.equals(Long.toString(publication.snapshot()))) {
+            throw new IllegalStateException("Private Dataset Paimon source differs from its exact observation");
+        }
+        return new Source(name.toString(), snapshot, "PAIMON", root.tableUuid().toString(),
+                root.scope().tableRoot(), root.schemaFingerprint());
     }
 
     Source observe(QualifiedTableName name, String snapshot, ConnectorSession session,
@@ -56,6 +154,76 @@ final class TrainingDatasetSourceRetention {
         if (!"ICEBERG".equals(format) && !(strategy == ReadStrategy.SNAPSHOT && "LANCE".equals(format))) {
             throw new IllegalStateException("Dataset retained read strategy is not qualified for this source format");
         }
+    }
+
+    private TrainingDatasetStatementService.PaimonSourceAuthority requirePaimonAuthority() {
+        return paimonSourceAuthority.orElseThrow(() ->
+                new IllegalStateException("Authoritative Paimon Dataset metadata is unavailable"));
+    }
+
+    void pin(DatasetSourceHold hold, SourceContext context) {
+        if (!"PAIMON".equals(hold.source().format())) {
+            pin(hold.source(), hold.owner(), context.connector(), hold.catalogSha256());
+            return;
+        }
+        context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
+        var observation = context.paimon().orElseThrow();
+        var publication = observation.publication();
+        var actual = observePaimon(context.selector().name(), context.selector().snapshot(), ReadStrategy.SNAPSHOT,
+                observation, observation.selection());
+        if (!hold.source().equals(actual) || !hold.readIdentity().equals(publication.reference().readIdentity())) {
+            throw new IllegalStateException("Paimon retained owner differs from the compiled Dataset member");
+        }
+        var authority = requirePaimonAuthority();
+        var owner = SnapshotPinOwner.fromId(hold.owner());
+        authority.pin(publication, owner);
+        if (!publication.equals(authority.restore(publication.reference(), owner))) {
+            throw new IllegalStateException("Paimon retained publication changed after owner admission");
+        }
+        context.deployment().verifyCurrent();
+    }
+
+    void validate(Version version, SourceHoldStatus member) {
+        var hold = member.hold();
+        if ("PAIMON".equals(hold.source().format())) {
+            PaimonDatasetRetainedSource.restore(version, member, catalogs, requirePaimonAuthority()::restore);
+        } else {
+            validate(hold.source(), hold.owner(), retainedSession(version, hold.source()), hold.catalogSha256());
+        }
+    }
+
+    ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, Consumer<DataSplit> visitor) {
+        var authority = requirePaimonAuthority();
+        var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs, authority::restore);
+        var owner = SnapshotPinOwner.fromId(member.hold().owner());
+        try {
+            var selection = authority.inspect(publication.reference(), owner, file -> {
+                if (!publication.equals(file.publication())) {
+                    throw new IllegalStateException("Paimon file differs from the retained Dataset publication");
+                }
+                visitor.accept(file.candidate().descriptor());
+            });
+            validate(version, member);
+            return selection;
+        } catch (RuntimeException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new IllegalStateException("Paimon retained Dataset metadata inspection failed", failure);
+        }
+    }
+
+    boolean release(Version version, SourceReleaseClaim claim) {
+        var hold = claim.hold();
+        if ("PAIMON".equals(hold.source().format())) {
+            requirePaimonAuthority().revoke(version.definition().key().id().tenantId(), hold);
+            return true;
+        }
+        var session = retainedSession(version, hold.source());
+        if (claim.action() == ReleaseAction.REVOKE_UNCERTAIN) {
+            return revokeUnconfirmed(hold.source(), hold.owner(), session, hold.catalogSha256());
+        }
+        unpin(hold.source(), hold.owner(), session, hold.catalogSha256());
+        return true;
     }
 
     void pin(Source source, String ownerId, ConnectorSession session, String catalogSha256) {

@@ -7,7 +7,7 @@ import java.util.List;
 /**
  * Formats query results as an aligned ASCII table.
  *
- * <p>Example output:
+ * <p>Example output:</p>
  * <pre>
  * +------+--------+
  * | id   | name   |

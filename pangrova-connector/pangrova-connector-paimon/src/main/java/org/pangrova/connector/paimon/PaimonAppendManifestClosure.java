@@ -1,8 +1,10 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestEntrySerializer;
@@ -23,7 +25,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * Dependency inventory for plain append-only Paimon 1.4.1 snapshot v3. Decodes actual metadata rows, never
+ * Dependency inventory for plain append-only Paimon 2.1.1 snapshot v3. Decodes actual metadata rows, never
  * lists a warehouse or reads row payloads. A traversal by itself does NOT authenticate the FileIO's versions.
  * The caller must supply the previously admitted FileIO; the public object route must not install a current-key one.
  */
@@ -97,16 +99,26 @@ final class PaimonAppendManifestClosure {
                 || s.changelogManifestList() != null || s.changelogManifestListSize() != null
                 || s.indexManifest() != null || s.statistics() != null
                 || table.schema().id() != s.schemaId() || !ordinarySchema(table.rowType())
-                || !table.schemaManager().toSchemaPath(s.schemaId()).equals(new org.apache.paimon.schema.SchemaManager(
+                || !table.schemaManager().toSchemaPath(s.schemaId()).equals(new FileSystemSchemaManager(
                         reader, table.location(), "main").toSchemaPath(s.schemaId()))) {
             throw unsupported();
         }
-        var options = table.coreOptions();
-        if (options.dataFileExternalPaths() != null || !options.blobDescriptorField().isEmpty()
-                || !options.blobExternalStorageField().isEmpty()) throw unsupported();
+        if (!ordinaryStorage(table.coreOptions())) throw unsupported();
         schema(s.schemaId());
         readList(s.baseManifestList(), s.baseManifestListSize());
         readList(s.deltaManifestList(), s.deltaManifestListSize());
+    }
+
+    static boolean ordinaryStorage(CoreOptions options) {
+        var declarations = options.toMap();
+        // The SDK recognizes BYTES-as-BLOB and video fields separately from inline descriptors/views.
+        // These routes can depend on other objects/tables not enumerated by this append manifest walk.
+        return options.dataFileExternalPaths() == null && CoreOptions.blobField(declarations).isEmpty()
+                && options.blobInlineField().isEmpty() && !options.blobAsDescriptor()
+                && !declarations.containsKey(CoreOptions.BLOB_DESCRIPTOR_SOURCE_TABLE.key())
+                // Removed SDK options are not an ordinary physical schema or a qualified compatibility path.
+                && !declarations.containsKey("blob-external-storage-field")
+                && !declarations.containsKey("blob-external-storage-path");
     }
 
     static boolean ordinarySchema(org.apache.paimon.types.RowType rowType) {

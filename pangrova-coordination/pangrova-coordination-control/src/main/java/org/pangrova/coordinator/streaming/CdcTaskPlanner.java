@@ -64,15 +64,13 @@ public final class CdcTaskPlanner {
             }
             batchLimit = Math.min(maxRecordsPerRange, batchLimit);
         }
+        source.requireCompleteCheckpoint(committedOffsets);
         Map<TopicPartitionOffset, Long> starts = new HashMap<>();
         Map<TopicPartitionOffset, Long> admittedEnds = new HashMap<>();
         for (var observed : source.endOffsets().entrySet()) {
             TopicPartitionOffset partition = observed.getKey();
-            long start = committedOffsets.getOrDefault(partition, 0L);
+            long start = committedOffsets.get(partition);
             long logEnd = observed.getValue();
-            if (start < 0 || logEnd < start) {
-                throw new IllegalArgumentException("Invalid CDC source interval for " + partition);
-            }
             if (logEnd > start) {
                 starts.put(partition, start);
                 admittedEnds.put(partition, start + Math.min(logEnd - start, batchLimit));
@@ -123,6 +121,52 @@ public final class CdcTaskPlanner {
                 throw new IllegalStateException("CDC source end offsets differ from its partition inventory");
             }
             return observed;
+        }
+
+        /** No existing checkpoint partition may disappear from the provider's full source view. */
+        public Set<TopicPartitionOffset> uninitialized(Map<TopicPartitionOffset, Long> checkpoint) {
+            if (!endOffsets.keySet().containsAll(checkpoint.keySet())) {
+                throw new IllegalStateException("CDC source inventory lost a durable checkpoint partition");
+            }
+            var missing = new java.util.HashSet<>(endOffsets.keySet());
+            missing.removeAll(checkpoint.keySet());
+            return Set.copyOf(missing);
+        }
+
+        /** Initial positioning must not cross a known physical source change or a partition membership change. */
+        public boolean sameMembership(SourceOffsets other) {
+            return endOffsets.keySet().equals(other.endOffsets.keySet())
+                    && exactInventory.map(inventory ->
+                            other.exactInventory.filter(inventory::sameMembership).isPresent())
+                            .orElse(other.exactInventory.isEmpty());
+        }
+
+        /** One complete, valid durable next-offset vector is mandatory for both planning and idle decisions. */
+        public boolean isIdle(Map<TopicPartitionOffset, Long> checkpoint) {
+            requireCompleteCheckpoint(checkpoint);
+            return endOffsets.equals(checkpoint);
+        }
+
+        /** Requires every observed partition, with no prior partition lost or position beyond the log. */
+        public void requireCompleteCheckpoint(Map<TopicPartitionOffset, Long> checkpoint) {
+            if (!uninitialized(checkpoint).isEmpty()) {
+                throw new IllegalStateException("CDC source has an uninitialized durable checkpoint partition");
+            }
+            for (var position : checkpoint.entrySet()) {
+                long start = position.getValue();
+                long end = endOffsets.get(position.getKey());
+                if (start < 0 || end < start) {
+                    throw new IllegalArgumentException("Invalid CDC source interval for " + position.getKey());
+                }
+            }
+            if (exactInventory.isPresent()) {
+                for (var extent : exactInventory.orElseThrow().partitions()) {
+                    var key = new TopicPartitionOffset(extent.topic(), extent.partition());
+                    if (checkpoint.get(key) < extent.beginOffset()) {
+                        throw new IllegalArgumentException("CDC checkpoint history has expired for " + key);
+                    }
+                }
+            }
         }
 
         private static Map<TopicPartitionOffset, Long> inventoryEnds(CdcSourceInventory inventory) {

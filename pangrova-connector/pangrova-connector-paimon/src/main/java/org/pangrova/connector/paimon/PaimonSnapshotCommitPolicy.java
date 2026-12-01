@@ -162,8 +162,7 @@ public final class PaimonSnapshotCommitPolicy {
 
     /** Binds every typed wire field including snapshot counters and partition statistics, not just the roots. */
     public static String requestDigest(CommitTableRequest request) {
-        var digest = Sha256Digests.sha256();
-        field(digest, checkedBytes("paimon-1.4.1-catalog-request-v1"));
+        var digest = PaimonCatalogProposal.newRequestDigest();
         try (var output = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
             JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
                     .writeValue(output, request);
@@ -191,26 +190,34 @@ public final class PaimonSnapshotCommitPolicy {
 
     /** Bind metadata access by the prospective writer to the original typed handle, before any prepare exists. */
     public static void verifyPlannedAppend(JournalIntent intent, SourceCatalogDeclaration declaration,
-            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root root, long snapshot) {
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root root, UUID revision, long snapshot) {
         var handle = journalHandle(intent, declaration);
         if (!supportsJournal(intent, root.branch()) || !matchesHandle(handle, intent, root.tableUuid(),
                 root.scope().tableRoot(), root.schemaFingerprint())
-                || intent.baseSnapshotId() != (snapshot == 0 ? -1 : snapshot)) {
+                || intent.baseSnapshotId() != (snapshot == 0 ? -1 : snapshot)
+                || handle.authoritativeAppend().filter(selected -> !selected.root().equals(root)
+                        || !selected.revision().equals(revision) || selected.snapshot() != snapshot).isPresent()) {
             throw new IllegalArgumentException("Paimon append parent is not the original journaled table");
         }
     }
 
     /** Revalidates authoritative journal bytes and catalog-held schema, not a caller's reconstructed handle. */
     public static void verifyJournalTarget(JournalIntent intent, PaimonCatalogProposal proposal,
-            SourceCatalogDeclaration expected, long schemaId, String schemaFingerprint) {
+            SourceCatalogDeclaration expected, long schemaId, String schemaFingerprint,
+            java.util.Optional<org.pangrova.protocol.catalog.PaimonAcceptedRequest> originalParent) {
         var handle = journalHandle(intent, expected);
         var request = JsonSerdeUtil.fromJson(new String(proposal.requestWire(), StandardCharsets.UTF_8),
                 CommitTableRequest.class);
         var target = originalParent(proposal);
         var snapshot = Objects.requireNonNull(request.getSnapshot());
+        String expectedBase = originalParent.map(parent -> PaimonOriginalAppendParent.from(target,
+                parent.accepted().root(), schemaFingerprint, originalParent).snapshotUuid()).orElse(null);
+        requireSdkBase(target, expectedBase, request.getBaseSnapshotUuid(), snapshot);
         if (!supportsJournal(intent, target.branch()) || snapshot.commitKind() != Snapshot.CommitKind.APPEND
                 || !matchesHandle(handle, intent, target.tableId(), target.tableRoot(), schemaFingerprint)
                 || schemaId != snapshot.schemaId() || !target.tableId().toString().equals(request.getTableId())
+                || handle.authoritativeAppend().filter(selected -> !selected.revision().equals(target.revision())
+                        || selected.snapshot() != target.snapshotId()).isPresent()
                 || !proposal.requestDigest().equals(requestDigest(request))
                 || !matchesSnapshot(intent, target, proposal, snapshot)) {
             throw new IllegalArgumentException("Prepared Paimon request differs from its authoritative write target");
@@ -281,6 +288,41 @@ public final class PaimonSnapshotCommitPolicy {
         }
     }
 
+    /** A current SDK snapshot has its own generated UUID, writer identity and explicitly authored append operation. */
+    static String requireSdkIdentity(Snapshot snapshot) {
+        Objects.requireNonNull(snapshot, "Paimon SDK snapshot");
+        if (snapshot.version() != 3 || !canonicalUuid(snapshot.uuid())
+                || snapshot.operation() != Snapshot.Operation.WRITE
+                || snapshot.commitKind() != Snapshot.CommitKind.APPEND
+                || snapshot.writerVersion() == null || snapshot.writerVersion().isBlank()) {
+            throw new IllegalArgumentException("Expected a current SDK-authored ordinary append snapshot");
+        }
+        return snapshot.uuid();
+    }
+
+    static void requireParentUuid(Head planned, String expectedBase) {
+        if (planned.snapshotId() == 0 ? expectedBase != null : !canonicalUuid(expectedBase)) {
+            throw new IllegalArgumentException("Paimon original parent has no exact SDK snapshot UUID");
+        }
+    }
+
+    static void requireSdkBase(Head planned, String expectedBase, String suppliedBase, Snapshot snapshot) {
+        requireParentUuid(planned, expectedBase);
+        String created = requireSdkIdentity(snapshot);
+        if (!Objects.equals(expectedBase, suppliedBase) || created.equals(expectedBase)) {
+            throw new IllegalArgumentException("Paimon SDK base UUID differs from the original accepted parent");
+        }
+    }
+
+    private static boolean canonicalUuid(String value) {
+        if (value == null) return false;
+        try {
+            return UUID.fromString(value).toString().equals(value);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
     static void requireUnmarked(Snapshot sdk) {
         if (sdk.properties() != null && sdk.properties().keySet().stream().anyMatch(key -> key.startsWith(PREFIX))) {
             throw new IllegalArgumentException("The SDK append supplied reserved catalog ownership properties");
@@ -305,15 +347,15 @@ public final class PaimonSnapshotCommitPolicy {
 
     private static Snapshot copy(Snapshot s, Map<String, String> properties) {
         // The pinned official Snapshot v3 constructor preserves every other SDK field, including nullable counters.
-        return new Snapshot(s.version(), s.id(), s.schemaId(), s.baseManifestList(), s.baseManifestListSize(),
+        return new Snapshot(s.version(), s.uuid(), s.id(), s.schemaId(), s.baseManifestList(), s.baseManifestListSize(),
                 s.deltaManifestList(), s.deltaManifestListSize(), s.changelogManifestList(),
-                s.changelogManifestListSize(), s.indexManifest(), s.commitUser(), s.commitIdentifier(),
-                s.commitKind(), s.timeMillis(),
+                s.changelogManifestListSize(), s.indexManifest(), s.commitUser(), s.writerVersion(),
+                s.commitIdentifier(), s.commitKind(), s.timeMillis(),
                 s.totalRecordCount(), s.deltaRecordCount(), s.changelogRecordCount(), s.watermark(), s.statistics(),
-                properties, s.nextRowId());
+                properties, s.nextRowId(), s.operation());
     }
 
-    /** These properties travel inside the Paimon 1.4.1 snapshot without adding a second pointer. */
+    /** These properties travel inside the SDK snapshot without adding a second pointer. */
     public static Map<String, String> properties(Head planned, Membership members) {
         return Map.of(PARENT, planned.commitment(), MEMBERS, members.objects.digest(planned.scope()));
     }
@@ -336,6 +378,11 @@ public final class PaimonSnapshotCommitPolicy {
                 || !snapshot.properties().entrySet().containsAll(expected.entrySet())) {
             throw new IllegalStateException("Stale or unverified catalog snapshot publication");
         }
+        String created = requireSdkIdentity(snapshot);
+        requireParentUuid(current, request.getBaseSnapshotUuid());
+        if (created.equals(request.getBaseSnapshotUuid())) {
+            throw new IllegalArgumentException("Paimon SDK snapshot UUID must differ from its original parent");
+        }
     }
 
     // These are the direct links in the pinned SDK's Snapshot v3. Descendants still
@@ -345,7 +392,7 @@ public final class PaimonSnapshotCommitPolicy {
             throw new IllegalArgumentException("Unsupported Paimon snapshot metadata version");
         }
         var result = new HashMap<String, Long>();
-        String schema = new org.apache.paimon.schema.SchemaManager(null,
+        String schema = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(head.tableRoot()), head.branch()).toSchemaPath(snapshot.schemaId())
                 .toString();
         result.put(schema, -1L);

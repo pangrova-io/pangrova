@@ -2,6 +2,8 @@ package org.pangrova.metadata.api.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.table.api.ownership.TableReadAuthority;
 
@@ -15,4 +17,10 @@ public interface CatalogReadAccess {
     ConnectorMetadata metadataForQuery(String catalog, ConnectorSession session);
 
     TableReadAuthority tableControl();
+
+    /** Exact metadata-only catalog proof is a separate read scope, never an ordinary serving fallback. */
+    default TableReadAuthority retainedMetadataTableControl(QualifiedTableName table,
+            SourceCatalogDeployment deployment, String tenant) {
+        throw new IllegalStateException("Exact metadata-only table authority is unavailable: " + table);
+    }
 }

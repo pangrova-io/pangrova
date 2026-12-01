@@ -8,7 +8,7 @@ import java.util.Map;
 /**
  * Parses JDBC URLs into {@link JdbcConnectionParams}.
  * <p>
- * URL format: {@code jdbc:pangrova://<host>:<port>[/<catalog>][?key=value&key2=value2]}
+ * URL format: {@code jdbc:pangrova://<host>:<port>[/<catalog>][?key=value&key2=value2]}</p>
  */
 final class JdbcUrlParser {
 

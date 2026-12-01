@@ -16,15 +16,15 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>Maintains a per-tenant native usage ledger updated by periodic
  * {@link NativeMemoryEvent} heartbeats. Provides combined (Java + Native)
- * usage for arbitration decisions.
+ * usage for arbitration decisions.</p>
  *
  * <p>Concurrency strategy: per-tenant state uses {@link AtomicLong} for
  * allocation tracking and volatile timestamps for staleness detection.
- * No locks are held during I/O (quota push is fire-and-forget with error logging).
+ * No locks are held during I/O (quota push is fire-and-forget with error logging).</p>
  *
  * <p>Failure mode: if no heartbeat is received within {@code heartbeatTimeoutMillis},
  * the tenant's native stat is considered stale. {@link #combinedUsage} degrades
- * to Java-only view and increments the stale counter metric.
+ * to Java-only view and increments the stale counter metric.</p>
  */
 @ThreadSafe
 public final class HeartbeatCrossDomainMemoryCoordinator implements CrossDomainMemoryCoordinator {

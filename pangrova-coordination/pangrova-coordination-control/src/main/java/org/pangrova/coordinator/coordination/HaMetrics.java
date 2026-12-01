@@ -11,7 +11,7 @@ import java.util.function.Supplier;
 /**
  * Metrics instrumentation for the HA critical path.
  *
- * <p>Exposes the following instruments:
+ * <p>Exposes the following instruments:</p>
  * <ul>
  *   <li>{@code pangrova.coordinator.ha.role} — gauge: 1.0 = LEADER, 0.0 = STANDBY/STOPPED</li>
  *   <li>{@code pangrova.coordinator.ha.epoch} — gauge: current epoch value</li>

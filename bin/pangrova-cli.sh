@@ -54,14 +54,16 @@ Durable SQL Session Options:
                            Exact revision for selected SQL; requires --file, session ID and key
 
 Detached Query Job Options:
-  --query-job-action <submit|status|cancel|await>
-                           One owner-bound job operation (JSON stdout), no result fetch
+  --query-job-action <submit|status|cancel|await|consume>
+                           One owner-bound job operation (JSON stdout)
   --query-job-receipt <path>
                            Private durable submission receipt (new on submit)
   --query-job-timeout <duration>
-                           Status deadline (default: 30s); required for await
+                           Status deadline (default: 30s); required for await/consume
   --query-job-target <terminal|drained>
                            Explicit await milestone, not result consumption
+  --query-job-output <path>
+                           Consume-only dedicated new Arrow IPC result file
                            Submit uses --file and optional exact session selection
 
 Stage Import Options:
@@ -111,7 +113,7 @@ FILE Operation Options:
   --file-timeout <duration> Worker transfer deadline (default: 30s)
   --file-chunk-bytes <n>   Bounded FILE data chunk, at most 8 MiB (default: 1 MiB)
 
-Standalone lifecycle and FILE actions cannot be combined with other actions or result-channel options.
+Standalone lifecycle and FILE actions cannot be combined with unrelated actions or batch-output options.
 Detached query submit uses --file without executing the synchronous batch shell.
 All options are passed through to PangrovaCli.
 

@@ -6,8 +6,7 @@ covered by the [Code of Conduct](CODE_OF_CONDUCT.md). Report vulnerabilities usi
 
 ## Development setup
 
-Use JDK 17, Maven 3.9+, and Python 3.10+. The pinned patched Iceberg SDK also
-requires Gradle 8.14.4. Native builds require CMake, Ninja, a C++20 compiler and the
+Use JDK 17, Maven 3.9+, and Python 3.10+. Native builds require CMake, Ninja, a C++20 compiler and the
 platform prerequisites reported by the native bootstrap. Docker is required for
 container tests; a matching native bundle is required for Worker query execution.
 
@@ -15,13 +14,11 @@ container tests; a matching native bundle is required for Worker query execution
 git clone https://github.com/pangrova-io/pangrova.git
 cd pangrova
 ./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
-.pangrova/scripts/build-iceberg-sdk-candidate.sh
 ./pangrova-worker-native/bin/build-native.sh
 mvn clean install -DskipTests
 ```
 
-The Iceberg script builds checked upstream sources and patches into Maven Local.
-Set `GRADLE_BIN` to select Gradle 8.14.4. The native build includes Lance and JNI
+Maven resolves the official Iceberg 1.12.0 release. The native build includes Lance and JNI
 packaging. See the [Developer Guide](docs/contributing/developer-guide.md) for
 platform setup and the [repository guide](docs/contributing/repository-guide.md)
 for directory and script ownership.

@@ -54,7 +54,7 @@ import static org.pangrova.connector.iceberg.IcebergMaterializationPins.tagName;
  * operation or delete manifest makes the interval unprovable, and the provider
  * fails closed instead of guessing. Partitioned tables additionally support
  * partition replacement when every partition field is an identity transform:
- * the provider names the partitions with added or removed data or delete files.
+ * the provider names the partitions with added or removed data or delete files.</p>
  */
 public final class IcebergMaterializationSourceProvider implements SourceProvider {
 
@@ -546,7 +546,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
      *
      * <p>Only identity partition specs are accepted, so a partition value maps
      * directly to one source column. The result is ordered canonically so that
-     * planning and verification derive exactly the same list.
+     * planning and verification derive exactly the same list.</p>
      */
     private static List<PartitionChange> changedPartitions(
             Table table, long fromId, long toId, SourceRef source) {

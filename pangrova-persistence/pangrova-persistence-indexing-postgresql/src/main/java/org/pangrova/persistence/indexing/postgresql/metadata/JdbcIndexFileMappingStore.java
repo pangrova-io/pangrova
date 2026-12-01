@@ -208,7 +208,8 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
             List<String> distinctPaths, Map<String, Map<String, IndexFileMapping>> result) throws SQLException {
         try (var ids = JdbcArraySelection.create(connection, List.copyOf(selections.keySet()));
                 var statement = connection.prepareStatement("""
-                        SELECT m.*, g.source_snapshot, g.source_id, g.artifact_type
+                        SELECT m.*, g.source_snapshot, g.source_id, g.artifact_type,
+                               g.scalar_source_owner_identity, g.scalar_source_authority_sha256
                         FROM index_file_mappings m
                         JOIN index_generation_manifests g USING (index_id, generation)
                         WHERE g.state = 'ACTIVE' AND g.format_id COLLATE "C" = ? AND g.format_major = ?
@@ -223,12 +224,13 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
             statement.setString(4, format.schemaSha256());
             statement.setString(5, format.writerBuildId());
             statement.setArray(6, ids.array());
+            Map<String, Boolean> qualifiedHeaders = new HashMap<>();
             for (int offset = 0; offset < distinctPaths.size(); offset += BATCH_PARTITION_SIZE) {
                 int end = Math.min(offset + BATCH_PARTITION_SIZE, distinctPaths.size());
                 try (var paths = JdbcArraySelection.create(connection, distinctPaths.subList(offset, end))) {
                     statement.setArray(7, paths.array());
                     try (var rows = statement.executeQuery()) {
-                        collectArtifactResults(rows, selections, result);
+                        collectArtifactResults(rows, selections, qualifiedHeaders, result);
                     }
                 }
             }
@@ -237,7 +239,7 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
 
     private static void collectArtifactResults(
             java.sql.ResultSet rows,
-            Map<String, IndexFileSelection> selections,
+            Map<String, IndexFileSelection> selections, Map<String, Boolean> qualifiedHeaders,
             Map<String, Map<String, IndexFileMapping>> result) throws SQLException {
         while (rows.next()) {
             String indexId = rows.getString("index_id");
@@ -247,6 +249,12 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
                     rows.getString("source_id"), rows.getString("artifact_type"))) {
                 continue;
             }
+            Boolean qualified = qualifiedHeaders.get(indexId);
+            if (qualified == null) {
+                qualified = IndexMetadataMapper.qualifiesScalarAuthority(rows);
+                qualifiedHeaders.put(indexId, qualified);
+            }
+            if (!qualified) continue;
             IndexFileMapping mapping = IndexMetadataMapper.mapMapping(rows);
             result.computeIfAbsent(indexId, ignored -> new HashMap<>()).put(mapping.dataFilePath(), mapping);
         }

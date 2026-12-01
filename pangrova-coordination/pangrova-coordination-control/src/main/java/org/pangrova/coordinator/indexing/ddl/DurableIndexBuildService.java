@@ -129,14 +129,15 @@ public final class DurableIndexBuildService implements AutoCloseable {
         }
         ConnectorSession session = SessionContextConverter.toConnectorSession(
                 context, table.catalog(), table.schema());
-        return submitScoped(descriptor, table, tenantId, session, expectedAttemptId);
+        return submitScoped(descriptor, table, tenantId, session, expectedAttemptId, true);
     }
 
     /** Reauthorizes and submits the exact captured replacement reservation. */
     public String submitReplacement(IndexDescriptor previous, IndexDescriptor replacement, String expectedAttemptId) {
         Objects.requireNonNull(expectedAttemptId, "captured Native submission attempt");
         var resolved = DeferredIndexAuthorityResolver.resolve(store, indexMetadataStore, previous, replacement);
-        return submitScoped(replacement, resolved.table(), resolved.tenantId(), resolved.session(), expectedAttemptId);
+        return submitScoped(replacement, resolved.table(), resolved.tenantId(), resolved.session(),
+                expectedAttemptId, false);
     }
 
     /** Reauthorizes the durable Native submitter for connector metadata maintenance. */
@@ -145,13 +146,14 @@ public final class DurableIndexBuildService implements AutoCloseable {
     }
 
     private String submitScoped(IndexDescriptor descriptor, QualifiedTableName table,
-                                String tenantId, ConnectorSession session, String expectedAttemptId) {
+                                String tenantId, ConnectorSession session, String expectedAttemptId,
+                                boolean explicitDdl) {
         AtomicReference<String> jobId = new AtomicReference<>();
         indexMetadataStore.withIndexLifecycleLock(descriptor.indexId(), () -> {
             IndexDescriptor current = indexMetadataStore.findIndex(descriptor.indexId()).orElseThrow(() ->
                     new IllegalStateException("Native index descriptor disappeared before submission"));
             requireBuildableReservation(current, descriptor);
-            jobId.set(submitScopedLocked(descriptor, table, tenantId, session, expectedAttemptId));
+            jobId.set(submitScopedLocked(descriptor, table, tenantId, session, expectedAttemptId, explicitDdl));
         });
         return jobId.get();
     }
@@ -173,13 +175,16 @@ public final class DurableIndexBuildService implements AutoCloseable {
     }
 
     private String submitScopedLocked(IndexDescriptor descriptor, QualifiedTableName table,
-                                      String tenantId, ConnectorSession session, String expectedAttemptId) {
+                                      String tenantId, ConnectorSession session, String expectedAttemptId,
+                                      boolean explicitDdl) {
         String attempt = indexMetadataStore.findIndexGenerationSubmissionAttempt(
                 descriptor.indexId(), descriptor.generation(), descriptor.buildSnapshotId())
                 .orElseThrow(() -> new IllegalStateException("Native index submission identity is absent"));
         if (!expectedAttemptId.equals(attempt)) {
             throw new IllegalStateException("Native index submission attempt is no longer current");
         }
+        var previousSource = publicationSource()
+                .requiredPreviousSource(descriptor, indexMetadataStore, snapshotValidator, explicitDdl);
         var identity = NativeIndexArtifactLayout.attempt(tenantId, descriptor, attempt);
         String jobId = identity.jobId();
         String sourceId = String.join(".", table.catalog(), table.schema(), table.table());
@@ -207,10 +212,13 @@ public final class DurableIndexBuildService implements AutoCloseable {
             }
             return existing.jobId();
         }
+        previousSource.filter(NativeIndexReplacementSource::requiresCurrentOwner).ifPresent(previous ->
+                NativeIndexBuildSource.requireCurrentOwner(sourceCompilation, catalogRegistry,
+                        table, tenantId, session, previous));
         // The durable subject was admitted above. Use its own real metadata
         // compilation owner rather than a possibly closed client query scope.
         var compiled = sourceCompilation.execute(session,
-                scoped -> compileNativeSource(descriptor, table, scoped, intent));
+                scoped -> compileNativeSource(descriptor, table, scoped, intent, previousSource));
         var build = compiled.build();
         var splits = compiled.splits();
         GenerationPlan plan = build.plan();
@@ -243,11 +251,17 @@ public final class DurableIndexBuildService implements AutoCloseable {
 
     /** Returns only detached canonical compilation results after the exact metadata owner drains. */
     private CompiledNativeSource compileNativeSource(IndexDescriptor descriptor, QualifiedTableName table,
-            ConnectorSession session, SnapshotPinIntent intent) {
+            ConnectorSession session, SnapshotPinIntent intent, Optional<NativeIndexReplacementSource> previousSource) {
         var deployment = RetainedCatalogDeployment.open(catalogRegistry, table.catalog(), intent.tenantId());
         SnapshotPinOwner owner = new SnapshotPinOwner(
                 intent.indexId(), intent.generation(), intent.attemptId());
         boolean emptySnapshot = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(intent.sourceSnapshot());
+        if (previousSource.isPresent()) {
+            var metadata = deployment.queryCatalog(session).metadata();
+            var selectedBeforePin = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
+            NativeIndexBuildSource.requireReplacementSource(metadata, selectedBeforePin, previousSource.orElseThrow());
+            deployment.verifyCurrent();
+        }
         if (!emptySnapshot) {
             SnapshotPinProvider pinProvider = requirePinProvider(session);
             deployment.verifyCurrent();
@@ -260,6 +274,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
         deployment.verifyCurrent();
         var metadata = deployment.queryCatalog(session).metadata();
         var selected = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
+        NativeIndexBuildSource.requireReplacementSource(metadata, selected, previousSource);
         NativeBuildSpec build = prepareBuild(descriptor, table, selected);
         metadata.validateReadBinding(session, selected);
         deployment.verifyCurrent();
@@ -269,6 +284,7 @@ public final class DurableIndexBuildService implements AutoCloseable {
         List<GenerationSplit> splits = emptySnapshot ? List.of() : splitPlanner.enumerateSelected(
                 table, intent.sourceSnapshot(), session, selected, deployment);
         metadata.validateReadBinding(session, selected);
+        NativeIndexBuildSource.requireReplacementSource(metadata, selected, previousSource);
         deployment.verifyCurrent();
         return new CompiledNativeSource(build, List.copyOf(splits), selected.sourceIdentity(), deployment);
     }
@@ -359,6 +375,18 @@ public final class DurableIndexBuildService implements AutoCloseable {
     /** Read-only selected-source proof for the exact ACTIVE index publication. */
     NativeIndexPublicationSource publicationSource() {
         return new NativeIndexPublicationSource(store);
+    }
+
+    /** Reads exact immutable selected-source evidence for the observed active Native publication. */
+    public Optional<String> publishedSourceIdentity(IndexDescriptor descriptor,
+            org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest active) {
+        return publicationSource().selectedIdentity(descriptor, active);
+    }
+
+    /** Observes exact original retained physical ownership, not just snapshot-number equality. */
+    public NativeSourceOwnerObservation publishedSourceOwner(IndexDescriptor descriptor,
+            org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest active) {
+        return publicationSource().retainedOwner(descriptor, active, snapshotValidator);
     }
 
     /** Revalidates the durable and connector pin before publication can expose a generation. */
@@ -485,8 +513,14 @@ public final class DurableIndexBuildService implements AutoCloseable {
                 intent.tenantId(), intent.indexId(), intent.generation(), intent.attemptId(),
                 intent.sourceId(), intent.sourceSnapshot(), intent.authority(), intent.createdAt()));
         var resolved = DeferredIndexAuthorityResolver.resolveSubmission(intent.authority());
-        submitScopedLocked(requested, resolved.table(), intent.tenantId(), resolved.session(), intent.attemptId());
-        return true;
+        try {
+            submitScopedLocked(requested, resolved.table(), intent.tenantId(), resolved.session(),
+                    intent.attemptId(), false);
+            return true;
+        } catch (org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException unqualified) {
+            publicationSource().fenceUnqualifiedReplacement(indexMetadataStore, requested, intent.attemptId());
+            return false;
+        }
     }
 
     /** Runs bounded idempotent cleanup for ambiguous pin/job and terminal build crash windows. */

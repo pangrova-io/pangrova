@@ -163,7 +163,7 @@ class S3ExactConditionalCreateTest {
     }
 
     @Test
-    void reservedWritesFailClosedIfExplicitKmsIdentityIsNotAcknowledged() throws Exception {
+    void reservedWritesRetainOriginalReceiptBeforeExactKmsVerification() throws Exception {
         try (var fixture = new Fixture(true)) {
             String kms = "arn:aws:kms:us-east-1:111122223333:key/test-key";
             var profile = new StorageProfile("other", StorageType.S3, "bucket", "root",
@@ -172,13 +172,16 @@ class S3ExactConditionalCreateTest {
             var location = new ObjectLocation(profile, "root");
             var storage = fixture.provider.accessor(profile);
             assertThat(storage.supportsReservedPut(location)).isTrue();
-            assertThatThrownBy(() -> storage.putReservedRevision(location, "op", new ByteArrayInputStream(OLD),
-                    OLD.length, null)).hasMessageContaining("encryption");
-            fixture.acknowledgeSse = true;
-            var receipt = storage.putReservedRevision(location, "other-op",
-                    new ByteArrayInputStream(OLD), OLD.length, null);
+            var receipt = storage.putReservedRevision(location, "op", new ByteArrayInputStream(OLD),
+                    OLD.length, null);
             assertThat(receipt.versionId()).isEqualTo(VERSION);
+            assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
+            assertThatThrownBy(() -> storage.statReservedRevision(location, receipt))
+                    .hasMessageContaining("encryption");
+            fixture.acknowledgeSse = true;
             assertThat(storage.statReservedRevision(location, receipt).immutableVersionId()).isEqualTo(VERSION);
+            assertThat(fixture.calls).containsExactly("GET versioning", "PUT null", "HEAD versionId=" + VERSION,
+                    "HEAD versionId=" + VERSION);
         }
     }
 
@@ -302,7 +305,7 @@ class S3ExactConditionalCreateTest {
                 var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()), true,
                         StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret")));
                 ObjectStoreS3ClientPolicy.configure(builder);
-                builder.httpClientBuilder(software.amazon.awssdk.http.apache.ApacheHttpClient.builder()
+                builder.httpClientBuilder(software.amazon.awssdk.http.apache5.Apache5HttpClient.builder()
                         .tlsTrustManagersProvider(managers::getTrustManagers));
                 var source = new RepeatedInput(1024 * 1024 + 1);
                 try (var client = S3SdkClients.openSync(builder, profile); var input = noMark(source)) {
@@ -400,6 +403,8 @@ class S3ExactConditionalCreateTest {
         final List<String> calls = new CopyOnWriteArrayList<>();
         volatile Mode mode = Mode.SUCCESS;
         volatile boolean acknowledgeSse;
+        volatile String storedEncryption;
+        volatile String storedKmsKey;
         volatile long uploadBytes;
         volatile String uploadSha256;
 
@@ -445,6 +450,8 @@ class S3ExactConditionalCreateTest {
                 } else if ("PUT".equals(method)) {
                     calls.add("PUT " + exchange.getRequestHeaders().getFirst("If-None-Match"));
                     recordUpload(exchange);
+                    storedEncryption = exchange.getRequestHeaders().getFirst("x-amz-server-side-encryption");
+                    storedKmsKey = exchange.getRequestHeaders().getFirst("x-amz-server-side-encryption-aws-kms-key-id");
                     if (mode == Mode.CONFLICT) {
                         send(exchange, 412, "<Error><Code>PreconditionFailed</Code></Error>");
                     } else if (mode == Mode.AMBIGUOUS) {
@@ -454,17 +461,13 @@ class S3ExactConditionalCreateTest {
                             exchange.getResponseHeaders().set("x-amz-version-id", VERSION);
                         }
                         exchange.getResponseHeaders().set("ETag", "\"etag-one\"");
-                        if (acknowledgeSse) {
-                            for (String field : List.of("x-amz-server-side-encryption",
-                                    "x-amz-server-side-encryption-aws-kms-key-id")) {
-                                exchange.getResponseHeaders().set(field, exchange.getRequestHeaders().getFirst(field));
-                            }
-                        }
+                        encryptionHeaders(exchange);
                         exchange.sendResponseHeaders(200, -1);
                     }
                 } else if ("HEAD".equals(method)) {
                     calls.add("HEAD " + query);
                     metadata(exchange);
+                    encryptionHeaders(exchange);
                     if (mode == Mode.MUTABLE_HEAD) exchange.getResponseHeaders().set("x-amz-version-id", "null");
                     if (mode == Mode.MISMATCHED_HEAD) {
                         exchange.getResponseHeaders().set("x-amz-version-id", "other");
@@ -486,6 +489,14 @@ class S3ExactConditionalCreateTest {
                 } else {
                     exchange.sendResponseHeaders(405, -1);
                 }
+            }
+        }
+
+        private void encryptionHeaders(HttpExchange exchange) {
+            if (!acknowledgeSse || storedEncryption == null) return;
+            exchange.getResponseHeaders().set("x-amz-server-side-encryption", storedEncryption);
+            if (storedKmsKey != null) {
+                exchange.getResponseHeaders().set("x-amz-server-side-encryption-aws-kms-key-id", storedKmsKey);
             }
         }
 

@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -181,6 +182,7 @@ final class IcebergRetainedSnapshotClosure {
     private static void verifyManifest(IcebergRetainedFileIO io, Map<Integer, PartitionSpec> specs,
             ManifestFile manifest, Totals totals, Consumer<Required> selected,
             Consumer<Required> leaves, Consumer<ContentFile<?>> content) throws IOException {
+        IcebergManifestCompatibility.requireManifest(specs, manifest);
         boolean data = manifest.content() == ManifestContent.DATA;
         long visited = 0;
         try (var files = data ? ManifestFiles.read(manifest, io, specs)

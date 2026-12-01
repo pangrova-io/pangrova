@@ -19,7 +19,7 @@ import java.util.function.Consumer;
  * High-level facade over {@link ObjectDependencyStore} that adds policy
  * enforcement and convenient hooks for the catalog DDL paths.
  *
- * <p>Responsibilities:
+ * <p>Responsibilities:</p>
  * <ol>
  *   <li>Record dependencies on CREATE / REPLACE of a derived object
  *       (view, materialized view, dynamic table). Callers extract the
@@ -37,7 +37,7 @@ import java.util.function.Consumer;
  *
  * <p>The service is intentionally agnostic of how dependencies are extracted
  * from SQL — the parser-aware extraction lives in caller modules. This keeps
- * {@code pangrova-metadata-catalog} from depending on {@code pangrova-parser}.
+ * {@code pangrova-metadata-catalog} from depending on {@code pangrova-parser}.</p>
  */
 public final class ObjectDependencyService {
 
@@ -82,7 +82,7 @@ public final class ObjectDependencyService {
      *
      * <p>Used on CREATE VIEW / CREATE MATERIALIZED VIEW / CREATE DYNAMIC
      * TABLE. Callers should prefer {@link #replaceDependencies} for
-     * CREATE OR REPLACE semantics.
+     * CREATE OR REPLACE semantics.</p>
      */
     public void recordDependencies(ObjectRef child, Set<ObjectRef> parents) {
         Objects.requireNonNull(child, "child");
@@ -136,7 +136,7 @@ public final class ObjectDependencyService {
      * MUST be called BEFORE the parent is removed from its connector — once
      * the parent is gone, listeners can race against the now-stale graph.
      *
-     * <p>Behavior by policy:
+     * <p>Behavior by policy:</p>
      * <ul>
      *   <li>{@link CascadePolicy#RESTRICT}: if any direct dependent exists,
      *       throws {@link DependencyViolationException} listing them. Returns
@@ -155,7 +155,7 @@ public final class ObjectDependencyService {
      * removing a view/table requires going through the connector, which
      * lives outside this module. The dropper is invoked inside this method
      * so a partial CASCADE failure surfaces immediately and the parent's
-     * own drop can be aborted.
+     * own drop can be aborted.</p>
      *
      * @return list of objects the caller should consider broken / dropped
      *         (empty for RESTRICT when the parent is leaf)
@@ -177,7 +177,7 @@ public final class ObjectDependencyService {
      * connector-side drop succeeds to keep the graph consistent.
      *
      * <p>Also notifies all registered {@link MetadataMaintenanceHook}s via
-     * {@code onObjectDropped}.
+     * {@code onObjectDropped}.</p>
      *
      * @return number of edges purged
      */

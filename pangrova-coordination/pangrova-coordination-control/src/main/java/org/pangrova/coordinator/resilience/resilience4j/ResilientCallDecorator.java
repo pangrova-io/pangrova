@@ -23,7 +23,7 @@ import java.util.function.Supplier;
  * from a {@link ResilienceRegistry} and applies them to callables.
  *
  * <p>This resolves F-RESIL-06: parsed bulkhead/rate-limiter/time-limiter configurations
- * were never actually enforced. This decorator applies them in the canonical order:
+ * were never actually enforced. This decorator applies them in the canonical order:</p>
  * <ol>
  *   <li>Bulkhead — limits concurrent access</li>
  *   <li>Rate limiter — throttles request rate</li>

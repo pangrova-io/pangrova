@@ -108,15 +108,14 @@ class DatasetVersionStatus:
     schema_sha256: str
     columns: tuple[str, ...]
     retention_until_epoch_ms: int
+    source_versions: tuple[DatasetSourceVersion, ...]
     row_count: int | None = None
     order_version: str | None = None
     generation: str | None = None
     job_id: str | None = None
-    source_versions: tuple[DatasetSourceVersion, ...] | None = None
 
     def __post_init__(self) -> None:
-        if self.source_versions is not None:
-            object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
+        object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
 
     @property
     def retention_until(self) -> datetime:

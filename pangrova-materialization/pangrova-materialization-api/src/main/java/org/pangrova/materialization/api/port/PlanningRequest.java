@@ -10,7 +10,7 @@ import org.pangrova.materialization.api.domain.Principal;
  * Parses and binds a definition SQL into the materialable shape.
  *
  * <p>The adapter uses the production planner; the kernel receives only this
- * DTO and therefore never depends on Calcite or planner internals.
+ * DTO and therefore never depends on Calcite or planner internals.</p>
  *
  * @param object object being planned
  * @param kind object kind

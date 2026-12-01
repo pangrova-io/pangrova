@@ -141,6 +141,7 @@ public final class CoordinatorBootstrap {
                 source -> new org.pangrova.persistence.workflow.postgresql.security.PostgresTableReadPolicyAuthority(
                         source,
                         metadataBootstrap.catalogRegistry()::requireLocalDeployment,
+                        metadataBootstrap.catalogRegistry()::requireRetainedMetadataPolicyTarget,
                         new org.pangrova.metadata.security.MetadataTableControlPolicyProjections(),
                         org.pangrova.security.rowfilter.RowLevelSecurityFilter::renderPolicies,
                         org.pangrova.security.mask.ColumnMaskingProcessor::renderMasks));
@@ -216,12 +217,13 @@ public final class CoordinatorBootstrap {
     }
 
     private QueryBootstrap buildQueryBootstrap() {
+        var paimonSourceAuthority = paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
         return new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 security.accessControl(),
                 metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
-                secretResolver, dataCatalog.stores(), modelAuthority);
+                secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority);
     }
 
     private HttpBootstrap buildHttpBootstrap() {

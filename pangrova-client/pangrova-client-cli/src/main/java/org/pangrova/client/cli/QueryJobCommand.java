@@ -4,10 +4,12 @@ import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.http.QueryObservation;
 import org.pangrova.common.client.enums.CancelOutcome;
+import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.QueryWaitTarget;
+import org.pangrova.common.enums.ResultDisposition;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -18,13 +20,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** One explicit owner-bound query lifecycle action; no implicit execution, result fetch or cancellation. */
+/** One explicit owner-bound query lifecycle or result operation; no implicit resubmission or cancellation. */
 sealed interface QueryJobCommand {
     String ACTION = "--query-job-action";
     String RECEIPT = "--query-job-receipt";
     String TARGET = "--query-job-target";
     String TIMEOUT = "--query-job-timeout";
-    Set<String> OPTIONS = Set.of(ACTION, RECEIPT, TARGET, TIMEOUT);
+    String OUTPUT = "--query-job-output";
+    Set<String> OPTIONS = Set.of(ACTION, RECEIPT, TARGET, TIMEOUT, OUTPUT);
     int MAX_SQL_BYTES = 8 * 1024 * 1024;
     Duration DEFAULT_STATUS_TIMEOUT = Duration.ofSeconds(30);
 
@@ -65,6 +68,11 @@ sealed interface QueryJobCommand {
                     default -> throw new IllegalArgumentException("Query wait target must be terminal or drained");
                 };
                 yield new Await(receipt, target, timeout(params));
+            }
+            case "consume" -> {
+                requireOnly(params, OUTPUT, TIMEOUT);
+                Path output = LocalReceiptStore.absoluteFile(Path.of(required(params, OUTPUT)));
+                yield new Consume(receipt, output, timeout(params));
             }
             default -> throw new IllegalArgumentException("Unknown query job action");
         };
@@ -121,6 +129,21 @@ sealed interface QueryJobCommand {
             fields.put("error", null);
         }
         return fields;
+    }
+
+    private static QueryStatusResponse requireFinished(QueryStatusResponse status) {
+        if ("FINISHED".equals(status.state())) return status;
+        var error = status.error();
+        throw new PangrovaClientException(error != null && error.errorCode() != null ? error.errorCode()
+                : "CANCELLED".equals(status.state()) ? "QUERY_CANCELLED" : "QUERY_FAILED",
+                "Query did not finish successfully; no complete result is published", null);
+    }
+
+    private static QueryStatusResponse requireDrained(QueryExecution query, QueryObservation observation,
+            QueryStatusResponse terminal) {
+        var finished = requireFinished(terminal);
+        return Boolean.TRUE.equals(finished.drained()) ? finished
+                : requireFinished(observation.await(query, QueryWaitTarget.DRAINED));
     }
 
     record Submit(Path sqlFile, Path receipt, Map<String, String> properties,
@@ -186,6 +209,74 @@ sealed interface QueryJobCommand {
         public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
             var fields = statusReceipt(new QueryObservation(timeout).await(resume(client, receipt), target));
             fields.put("wait_target", target);
+            return fields;
+        }
+    }
+
+    record Consume(Path receipt, Path output, Duration timeout) implements QueryJobCommand {
+        @Override
+        public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
+            LocalReceiptStore.requireDistinct(output, receipt, LocalReceiptStore.lockPath(receipt));
+            LocalReceiptStore.requirePrivate(receipt);
+            if (LocalReceiptStore.exists(output)) throw new IOException("Query result output must be a new file");
+            try (var store = new LocalReceiptStore(receipt, QueryJobReceipt.MAX_BYTES)) {
+                var evidence = QueryJobReceipt.readEvidence(store.load());
+                evidence.requireUnclaimed();
+                var observation = new QueryObservation(timeout);
+                QueryExecution query = client.resumeQuery(evidence.submission());
+                var ready = observation.await(query, QueryWaitTarget.RESULT_OR_TERMINAL);
+                if (ready.resultDisposition() == ResultDisposition.NONE) {
+                    var terminal = requireDrained(query, observation, ready);
+                    if (terminal.resultDisposition() != ResultDisposition.NONE) throw inconsistentResult();
+                    var completed = evidence.noResult();
+                    store.persist(completed.encode());
+                    LocalReceiptStore.requirePrivate(receipt);
+                    return consumptionReceipt(terminal, completed.consumption());
+                }
+                if ("FAILED".equals(ready.state()) || "CANCELLED".equals(ready.state())) requireFinished(ready);
+                if (ready.resultDisposition() != ResultDisposition.STREAM || ready.resultEndpoint() == null) {
+                    throw new PangrovaClientException("RESULT_UNAVAILABLE",
+                            "Query has no available result stream", null);
+                }
+                return consumeStream(client, store, evidence, query, observation, ready);
+            }
+        }
+
+        private Map<String, Object> consumeStream(PangrovaRestClient client, LocalReceiptStore store,
+                QueryJobReceipt.Evidence evidence, QueryExecution query, QueryObservation observation,
+                QueryStatusResponse ready) throws IOException {
+            try (var file = new ArrowResultFile(output)) {
+                var claimed = evidence.claim(output, file.draftPath());
+                observation.checkActive();
+                store.persist(claimed.encode());
+                LocalReceiptStore.requirePrivate(receipt);
+                // From this durable intent onward, even an uncertain DoGet is never replayed.
+                long rows = client.exportArrowIpc(ready.resultEndpoint(), observation.deadlineEpochMillis(), file);
+                var terminal = requireDrained(query, observation, observation.await(query, QueryWaitTarget.TERMINAL));
+                if (terminal.resultDisposition() != ResultDisposition.STREAM
+                        && terminal.resultDisposition() != ResultDisposition.UNAVAILABLE) throw inconsistentResult();
+                var integrity = file.seal();
+                observation.checkActive();
+                file.publish();
+                var completed = claimed.complete(rows, integrity.bytes(), integrity.sha256());
+                store.persist(completed.encode());
+                LocalReceiptStore.requirePrivate(receipt);
+                return consumptionReceipt(terminal, completed.consumption());
+            }
+        }
+
+        private static PangrovaClientException inconsistentResult() {
+            return new PangrovaClientException("INVALID_QUERY_RESULT_DISPOSITION",
+                    "Query terminal result disposition contradicts the observed result", null);
+        }
+
+        private static Map<String, Object> consumptionReceipt(QueryStatusResponse status,
+                QueryJobReceipt.Consumption result) {
+            var fields = statusReceipt(status);
+            fields.put("result_consumption", result.state().name());
+            fields.put("result_rows", result.rows());
+            fields.put("result_bytes", result.bytes());
+            fields.put("result_sha256", result.sha256());
             return fields;
         }
     }

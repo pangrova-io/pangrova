@@ -7,11 +7,35 @@ import java.util.UUID;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 /** An exact accepted publication, never a path selector, latest pointer or physical deletion permit. */
 @Internal
 public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
         String fingerprint, String requestSha256, String membershipSha256, long memberCount) {
+    /** Immutable selected SDK declaration observed from this exact accepted publication. */
+    public record ObservedMetadata(PaimonRetainedPublication publication, ConnectorReadSelection selection) {
+        public ObservedMetadata {
+            Objects.requireNonNull(publication, "publication");
+            Objects.requireNonNull(selection, "selection");
+            Root root = publication.root();
+            var identity = selection.schemaIdentity().orElseThrow(() ->
+                    new IllegalArgumentException("Paimon metadata observation lacks selected schema identity"))
+                    .tableIdentity();
+            if (selection.snapshotId().orElse(-1) != publication.snapshot()
+                    || !selection.sourceIdentity().equals(publication.reference().readIdentity())
+                    || !selection.declaration().metadata().table().equals(
+                            new SchemaTableName(root.schema(), root.table()))
+                    || !"PAIMON".equals(identity.format())
+                    || !root.tableUuid().toString().equals(identity.formatTableUuid())
+                    || !root.scope().tableRoot().equals(identity.location())
+                    || !root.schemaFingerprint().equals(identity.schemaFingerprint())) {
+                throw new IllegalArgumentException("Paimon metadata observation differs from its accepted publication");
+            }
+        }
+    }
+
     /** Canonical table-root route for retained SDK and private Native file preparation. */
     public static final String REVISION_PROFILE = "paimon-retained-source-v1";
 

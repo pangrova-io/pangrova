@@ -1087,8 +1087,10 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         try (var connection = dataSource().getConnection();
                 var selection = JdbcArraySelection.create(connection, columns);
                 var statement = connection.prepareStatement("""
-                        SELECT d.*, m.artifact_type, m.format_id, m.format_major, m.format_minor,
-                               m.schema_sha256, m.writer_build_id FROM index_descriptors d
+                        SELECT d.*, m.source_id, m.source_snapshot, m.artifact_type, m.format_id,
+                               m.format_major, m.format_minor, m.schema_sha256, m.writer_build_id,
+                               m.scalar_source_owner_identity, m.scalar_source_authority_sha256
+                        FROM index_descriptors d
                         LEFT JOIN index_generation_manifests m ON m.index_id=d.index_id
                         AND m.generation=d.generation AND m.state='ACTIVE'
                         WHERE d.tenant_id=? AND d.catalog_name=? AND d.schema_name=? AND d.table_name=?
@@ -1106,7 +1108,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 while (rows.next()) {
                     var index = mapDescriptor(rows);
                     if ((index.indexType().requiresNativeArtifact()
-                            || IndexMetadataMapper.qualifiesScalarFormat(rows, index.indexType()))
+                            || IndexMetadataMapper.qualifiesScalarPublication(rows, index.indexType()))
                             && index.columnNames().stream().anyMatch(columns::contains)) {
                         indexes.add(index);
                     }

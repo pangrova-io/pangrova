@@ -16,11 +16,11 @@ import org.pangrova.observability.api.context.TaskWrapper;
  *
  * <p>Delegates all operations to the underlying service, wrapping each task with MDC
  * snapshot/restore via {@link TaskWrapper}. This ensures trace_id, queryId,
- * and taskId are available in async execution threads.
+ * and taskId are available in async execution threads.</p>
  *
  * <p>Thread safety: delegates to the underlying ExecutorService which manages its own
  * concurrency. This wrapper is stateless beyond holding references to the delegate
- * and the task wrapping instance.
+ * and the task wrapping instance.</p>
  */
 final class MdcPropagatingExecutorService implements ExecutorService {
 

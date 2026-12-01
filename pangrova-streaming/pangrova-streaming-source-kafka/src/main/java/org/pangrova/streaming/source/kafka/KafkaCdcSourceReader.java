@@ -1,11 +1,15 @@
 package org.pangrova.streaming.source.kafka;
 
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRebalanceListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
+import org.apache.kafka.clients.consumer.OffsetOutOfRangeException;
+import org.apache.kafka.clients.consumer.NoOffsetForPartitionException;
+import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
@@ -13,6 +17,8 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcSourceReader;
+import org.pangrova.streaming.api.source.CdcInitialPosition;
+import org.pangrova.streaming.api.source.CdcTraversedPosition;
 import org.pangrova.streaming.api.source.SourceRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,6 +30,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Objects;
+import java.util.Set;
 import java.util.Properties;
 
 /**
@@ -36,20 +44,61 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
 
     private static final Logger LOG = LoggerFactory.getLogger(KafkaCdcSourceReader.class);
 
-    private final KafkaConsumer<byte[], byte[]> consumer;
+    private final Consumer<byte[], byte[]> consumer;
     private final String topic;
-    // Accessed only by the consumer's pipeline thread, including rebalance callbacks.
-    private final Map<TopicPartition, Long> pendingSeekOffsets = new HashMap<>();
+    private final InitialOffsetPolicy initialPolicy;
+    // One pipeline thread owns the consumer, its explicit assignment and the next handed positions.
+    private final Map<TopicPartition, Long> explicitPositions = new HashMap<>();
+    private boolean explicitAssignment;
+    private boolean subscriptionFailed;
+    private PollTraversal pendingTraversal;
 
     /**
-     * @param bootstrapServers Kafka bootstrap servers
-     * @param topic            topic to subscribe to
-     * @param groupId          consumer group ID
-     * @param extraConfig      additional consumer configuration (may be empty)
+     * Creates one reader. Reset policy applies only to a genuine first read with no durable offset;
+     * Kafka itself is never allowed to silently reset a known position.
      */
-    KafkaCdcSourceReader(String bootstrapServers, String topic,
-                                   String groupId, Map<String, String> extraConfig) {
-        this.topic = topic;
+    KafkaCdcSourceReader(String bootstrapServers, String topic, String groupId, Map<String, String> extraConfig) {
+        this(topic, initialPolicy(extraConfig), openConsumer(bootstrapServers, topic, groupId, extraConfig));
+    }
+
+    /** Same source contract with an explicitly supplied SDK consumer, used by local deterministic tests. */
+    KafkaCdcSourceReader(String topic, InitialOffsetPolicy initialPolicy, Consumer<byte[], byte[]> consumer) {
+        this.topic = Objects.requireNonNull(topic, "topic");
+        this.initialPolicy = Objects.requireNonNull(initialPolicy, "initialPolicy");
+        this.consumer = Objects.requireNonNull(consumer, "consumer");
+        try {
+            this.consumer.subscribe(List.of(topic), new ConsumerRebalanceListener() {
+                @Override
+                public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
+                    // Publication and explicit source acknowledgement belong to the pipeline.
+                }
+
+                @Override
+                public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
+                    try {
+                        initializeSubscription(partitions);
+                        subscriptionFailed = false;
+                    } catch (RuntimeException | Error failure) {
+                        subscriptionFailed = true;
+                        throw failure;
+                    }
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            try {
+                consumer.close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            if (failure instanceof Error fatal) {
+                throw fatal;
+            }
+            throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                    "Failed to subscribe Kafka consumer for topic=" + topic, failure);
+        }
+    }
+
+    static Properties consumerProperties(String bootstrapServers, String groupId, Map<String, String> extraConfig) {
         Properties props = new Properties();
         if (extraConfig != null) {
             props.putAll(extraConfig);
@@ -59,43 +108,161 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        // The reader explicitly chooses positions. A later retention/truncation must surface as an error.
+        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
+        return props;
+    }
 
-        KafkaConsumer<byte[], byte[]> acquired = null;
+    private static Consumer<byte[], byte[]> openConsumer(String servers, String topic, String groupId,
+            Map<String, String> extraConfig) {
         try {
-            acquired = new KafkaConsumer<>(props);
-            this.consumer = acquired;
-            this.consumer.subscribe(List.of(topic), new ConsumerRebalanceListener() {
-                @Override
-                public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
-                    // Publication and explicit source acknowledgement belong to the pipeline.
-                }
-
-                @Override
-                public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
-                    applyPendingSeeks(partitions);
-                }
-            });
-        } catch (RuntimeException | Error failure) {
-            if (acquired != null) {
-                try {
-                    acquired.close();
-                } catch (RuntimeException | Error cleanup) {
-                    failure.addSuppressed(cleanup);
-                }
-            }
-            if (failure instanceof Error fatal) {
-                throw fatal;
-            }
-            throw new SourceUnavailableException(
-                    PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+            return new KafkaConsumer<>(consumerProperties(servers, groupId, extraConfig));
+        } catch (RuntimeException failure) {
+            throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
                     "Failed to create Kafka consumer for topic=" + topic, failure);
         }
     }
 
+    static InitialOffsetPolicy initialPolicy(Map<String, String> extraConfig) {
+        String value = extraConfig == null ? "latest"
+                : extraConfig.getOrDefault(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "latest");
+        return switch (value) {
+            case "earliest" -> InitialOffsetPolicy.EARLIEST;
+            case "latest" -> InitialOffsetPolicy.LATEST;
+            case "none" -> InitialOffsetPolicy.NONE;
+            default -> throw new IllegalArgumentException("Unsupported Kafka initial offset policy: " + value);
+        };
+    }
+
+    enum InitialOffsetPolicy { EARLIEST, LATEST, NONE }
+
+    private void initializeSubscription(Collection<TopicPartition> partitions) {
+        if (partitions.isEmpty() || explicitAssignment) {
+            return;
+        }
+        observeInitialPositions(Set.copyOf(partitions)).forEach(
+                (partition, position) -> consumer.seek(partition, position.nextOffset()));
+    }
+
+    @Override
+    public Map<TopicPartitionOffset, CdcInitialPosition> initialPositions(
+            Collection<TopicPartitionOffset> partitions) {
+        if (explicitAssignment) {
+            throw unavailable("Kafka initial position cannot replace an explicit checkpoint assignment");
+        }
+        var keys = new java.util.HashSet<TopicPartition>();
+        for (var partition : partitions) {
+            if (!topic.equals(partition.topic()) || !keys.add(
+                    new TopicPartition(partition.topic(), partition.partition()))) {
+                throw new IllegalArgumentException("Invalid initial partition scope for topic=" + topic);
+            }
+        }
+        if (keys.isEmpty()) {
+            return Map.of();
+        }
+        var observed = observeInitialPositions(keys);
+        var result = new HashMap<TopicPartitionOffset, CdcInitialPosition>();
+        observed.forEach((partition, position) -> result.put(
+                new TopicPartitionOffset(partition.topic(), partition.partition()), position));
+        return Map.copyOf(result);
+    }
+
+    private Map<TopicPartition, CdcInitialPosition> observeInitialPositions(Set<TopicPartition> partitions) {
+        var bounds = readBounds(partitions);
+        Map<TopicPartition, OffsetAndMetadata> committed;
+        try {
+            committed = consumer.committed(partitions);
+        } catch (KafkaException | IllegalStateException failure) {
+            throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                    "Kafka committed positions are unavailable for topic=" + topic, failure);
+        }
+        if (committed == null || !partitions.containsAll(committed.keySet())) {
+            throw unavailable("Kafka committed positions are unavailable for topic=" + topic);
+        }
+        var offsets = new HashMap<TopicPartition, Long>();
+        var origins = new HashMap<TopicPartition, CdcInitialPosition.Origin>();
+        for (var partition : partitions) {
+            var prior = committed.get(partition);
+            long start;
+            CdcInitialPosition.Origin origin;
+            if (prior != null) {
+                start = prior.offset();
+                origin = CdcInitialPosition.Origin.GROUP_COMMITTED;
+            } else {
+                switch (initialPolicy) {
+                    case EARLIEST -> {
+                        start = bounds.beginning().get(partition);
+                        origin = CdcInitialPosition.Origin.EARLIEST;
+                    }
+                    case LATEST -> {
+                        start = bounds.end().get(partition);
+                        origin = CdcInitialPosition.Origin.LATEST;
+                    }
+                    case NONE -> throw unavailable("No initial Kafka offset for " + partition);
+                    default -> throw new IllegalStateException("Unknown Kafka initial policy");
+                }
+            }
+            offsets.put(partition, start);
+            origins.put(partition, origin);
+        }
+        requireWithinBounds(offsets, bounds);
+        var selected = new HashMap<TopicPartition, CdcInitialPosition>();
+        offsets.forEach((partition, start) -> selected.put(partition, new CdcInitialPosition(
+                origins.get(partition), bounds.beginning().get(partition), bounds.end().get(partition), start)));
+        return Map.copyOf(selected);
+    }
+
+    private LogBounds readBounds(Collection<TopicPartition> partitions) {
+        var requested = Set.copyOf(partitions);
+        try {
+            var beginning = consumer.beginningOffsets(requested);
+            var end = consumer.endOffsets(requested);
+            if (!beginning.keySet().equals(requested) || !end.keySet().equals(requested)) {
+                throw unavailable("Kafka did not return all requested partition bounds");
+            }
+            for (var partition : requested) {
+                Long first = beginning.get(partition);
+                Long last = end.get(partition);
+                if (first == null || last == null || first < 0 || last < first) {
+                    throw unavailable("Kafka returned invalid bounds for " + partition);
+                }
+            }
+            return new LogBounds(Map.copyOf(beginning), Map.copyOf(end));
+        } catch (TimeoutException failure) {
+            throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                    "Kafka source bounds lookup timed out for topic=" + topic, failure);
+        } catch (KafkaException | IllegalStateException failure) {
+            throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                    "Kafka source bounds are unavailable for topic=" + topic, failure);
+        }
+    }
+
+    private void requireWithinBounds(Map<TopicPartition, Long> positions, LogBounds bounds) {
+        for (var entry : positions.entrySet()) {
+            var partition = entry.getKey();
+            long position = entry.getValue();
+            if (position < bounds.beginning().get(partition)) {
+                throw unavailable("Kafka checkpoint history has expired for " + partition + " at offset " + position);
+            }
+            if (position > bounds.end().get(partition)) {
+                throw unavailable("Kafka checkpoint is beyond the current log end for " + partition
+                        + " at offset " + position);
+            }
+        }
+    }
+
+    private SourceUnavailableException unavailable(String reason) {
+        return new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE, reason);
+    }
+
+    private record LogBounds(Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end) {}
+
     @Override
     public OptionalLong currentLag() {
         var assigned = consumer.assignment();
-        if (assigned.isEmpty()) return OptionalLong.empty();
+        if (assigned.isEmpty() || (explicitAssignment && explicitPositions.isEmpty())) {
+            return OptionalLong.empty();
+        }
         long total = 0;
         for (TopicPartition partition : assigned) {
             OptionalLong lag = consumer.currentLag(partition);
@@ -108,13 +275,41 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
 
     @Override
     public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
+        pendingTraversal = null;
         try {
+            PollTraversal acquired = null;
+            if (explicitAssignment) {
+                requireExplicitAssignment();
+                var bounds = readBounds(explicitPositions.keySet());
+                requireWithinBounds(explicitPositions, bounds);
+                acquired = new PollTraversal(Map.copyOf(explicitPositions), bounds);
+            } else if (subscriptionFailed) {
+                throw unavailable("Kafka initial subscription position was not established for topic=" + topic);
+            }
             ConsumerRecords<byte[], byte[]> records = consumer.poll(timeout);
             List<SourceRecord> result = convertRecords(records, maxRecords);
             if (result.size() < records.count()) {
                 seekBackTruncatedPartitions(records, result);
             }
+            if (acquired != null) {
+                requireExplicitAssignment();
+                for (var record : result) {
+                    var partition = new TopicPartition(record.topic(), record.partition());
+                    Long current = explicitPositions.get(partition);
+                    if (current == null || record.offset() < current) {
+                        throw unavailable("Kafka returned a record outside the exact checkpoint read position");
+                    }
+                    explicitPositions.put(partition, Math.addExact(record.offset(), 1L));
+                }
+                pendingTraversal = acquired;
+            }
             return result;
+        } catch (OffsetOutOfRangeException | NoOffsetForPartitionException failure) {
+            if (explicitAssignment) {
+                explicitPositions.clear();
+            }
+            throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                    "Kafka checkpoint no longer covers its source log for topic=" + topic, failure);
         } catch (TimeoutException e) {
             throw new SourceUnavailableException(
                     PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
@@ -123,6 +318,68 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
             throw new SourceUnavailableException(
                     PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
                     "Kafka consumer interrupted for topic=" + topic, e);
+        } catch (SourceUnavailableException failure) {
+            if (explicitAssignment) {
+                explicitPositions.clear();
+            }
+            throw failure;
+        }
+    }
+
+    @Override
+    public Map<TopicPartitionOffset, CdcTraversedPosition> traversedPositions(
+            Collection<TopicPartitionOffset> partitions) {
+        var observation = pendingTraversal;
+        pendingTraversal = null;
+        if (observation == null || partitions.isEmpty()) {
+            return Map.of();
+        }
+        try {
+            requireExplicitAssignment();
+            var positions = new HashMap<TopicPartition, Long>();
+            for (var key : partitions) {
+                var partition = new TopicPartition(key.topic(), key.partition());
+                if (!explicitPositions.containsKey(partition) || positions.containsKey(partition)) {
+                    throw unavailable("Kafka traversal request is outside the exact checkpoint assignment");
+                }
+                positions.put(partition, consumer.position(partition));
+            }
+            var after = readBounds(positions.keySet());
+            requireExplicitAssignment();
+            var result = new HashMap<TopicPartitionOffset, CdcTraversedPosition>();
+            for (var entry : positions.entrySet()) {
+                var partition = entry.getKey();
+                long from = observation.positions().get(partition);
+                long next = entry.getValue();
+                long begin = after.beginning().get(partition);
+                long end = after.end().get(partition);
+                // A lower log end/start indicates a changed source. An advanced retention
+                // floor must not cross any interval whose read completion is not yet proven.
+                if (begin < observation.bounds().beginning().get(partition)
+                        || end < observation.bounds().end().get(partition)
+                        || begin > from || next < explicitPositions.get(partition) || next > end) {
+                    throw unavailable("Kafka source bounds or read position changed during traversal of " + partition);
+                }
+                result.put(new TopicPartitionOffset(partition.topic(), partition.partition()),
+                        new CdcTraversedPosition(from, next, begin, end));
+            }
+            explicitPositions.putAll(positions);
+            return Map.copyOf(result);
+        } catch (KafkaException | IllegalStateException failure) {
+            explicitPositions.clear();
+            throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
+                    "Kafka exact traversal positions are unavailable for topic=" + topic, failure);
+        } catch (SourceUnavailableException failure) {
+            explicitPositions.clear();
+            throw failure;
+        }
+    }
+
+    private record PollTraversal(Map<TopicPartition, Long> positions, LogBounds bounds) {}
+
+    private void requireExplicitAssignment() {
+        if (explicitPositions.isEmpty() || !consumer.assignment().equals(explicitPositions.keySet())) {
+            throw unavailable("Kafka exact checkpoint assignment is not established for topic=" + topic);
         }
     }
 
@@ -198,13 +455,28 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
     }
 
     @Override
-    public Map<TopicPartitionOffset, Long> endOffsets(
-            Collection<TopicPartitionOffset> partitions) {
+    public Map<TopicPartitionOffset, Long> endOffsets(Collection<TopicPartitionOffset> partitions) {
+        var requested = partitions.stream().map(offset -> new TopicPartition(offset.topic(), offset.partition()))
+                .toList();
         try {
-            Map<TopicPartition, Long> actual = consumer.endOffsets(
-                    partitions.stream()
-                            .map(offset -> new TopicPartition(offset.topic(), offset.partition()))
-                            .toList());
+            Map<TopicPartition, Long> actual;
+            if (explicitAssignment) {
+                requireExplicitAssignment();
+                if (!explicitPositions.keySet().containsAll(requested)) {
+                    throw unavailable("Kafka end-offset request differs from the exact checkpoint assignment");
+                }
+                var bounds = readBounds(requested);
+                var active = new HashMap<TopicPartition, Long>();
+                requested.forEach(partition -> active.put(partition, explicitPositions.get(partition)));
+                requireWithinBounds(active, bounds);
+                actual = bounds.end();
+            } else {
+                actual = consumer.endOffsets(requested);
+            }
+            if (!actual.keySet().equals(Set.copyOf(requested)) || actual.values().stream().anyMatch(
+                    offset -> offset == null || offset < 0)) {
+                throw unavailable("Kafka did not return all exact end offsets");
+            }
             Map<TopicPartitionOffset, Long> result = new HashMap<>();
             actual.forEach((partition, end) -> result.put(
                     new TopicPartitionOffset(partition.topic(), partition.partition()), end));
@@ -242,20 +514,21 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
             TopicPartition tp = new TopicPartition(entry.getKey().topic(), entry.getKey().partition());
             requested.put(tp, entry.getValue());
         }
-        pendingSeekOffsets.putAll(requested);
-        // subscribe() assigns no partitions until poll(). The callback applies restart
-        // checkpoints before fetching records; already assigned partitions can seek now.
-        applyPendingSeeks(consumer.assignment());
-    }
-
-    private void applyPendingSeeks(Collection<TopicPartition> partitions) {
-        for (TopicPartition partition : partitions) {
-            Long offset = pendingSeekOffsets.get(partition);
-            if (offset != null) {
-                consumer.seek(partition, offset);
-                pendingSeekOffsets.remove(partition);
-            }
+        if (requested.isEmpty()) {
+            return;
         }
+        // Once an actual checkpoint is requested, never return to unqualified subscription startup.
+        explicitAssignment = true;
+        pendingTraversal = null;
+        explicitPositions.clear();
+        requireWithinBounds(requested, readBounds(requested.keySet()));
+        if (!consumer.subscription().isEmpty()) {
+            consumer.unsubscribe();
+        }
+        // Bounded tasks own exactly these partitions, independently of other consumers in the group.
+        consumer.assign(requested.keySet());
+        requested.forEach(consumer::seek);
+        explicitPositions.putAll(requested);
     }
 
     @Override

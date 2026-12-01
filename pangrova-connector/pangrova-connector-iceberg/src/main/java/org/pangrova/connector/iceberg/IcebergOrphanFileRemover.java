@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ReachableFileUtil;
 import org.apache.iceberg.Snapshot;
@@ -10,6 +11,8 @@ import org.apache.iceberg.io.SupportsPrefixOperations;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -127,15 +130,15 @@ final class IcebergOrphanFileRemover {
 
     private static void addManifestEntryPaths(
             Table table, ManifestFile manifest, Set<String> reachable) {
+        IcebergManifestCompatibility.requireManifest(table.specs(), manifest);
         try (org.apache.iceberg.io.CloseableIterable<String> paths =
                 org.apache.iceberg.ManifestFiles.readPaths(
                         manifest, table.io(), table.specs())) {
             for (String path : paths) {
                 reachable.add(canonicalize(path));
             }
-        } catch (Exception e) {
-            LOG.warn("event=walk_manifest_failed manifest={} error={}",
-                    manifest.path(), e.getMessage());
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Incomplete Iceberg manifest reachability: " + manifest.path(), failure);
         }
     }
 

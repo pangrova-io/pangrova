@@ -25,7 +25,7 @@ import org.slf4j.LoggerFactory;
  * expiration.
  *
  * <p>All data-plane transport uses native implementations (data exchange for
- * shuffle/exchange/results). No Java fallback.
+ * shuffle/exchange/results). No Java fallback.</p>
  */
 public final class WorkerTaskBootstrap {
     private static final int MAX_CLEANUP_INTERVAL_SECONDS = 60;
@@ -144,7 +144,7 @@ public final class WorkerTaskBootstrap {
      *
      * <p>The pool size is set to 2x the number of concurrent native task slots to allow headroom
      * for pipeline overlap without risking unbounded thread creation (which was the previous
-     * CachedThreadPool behavior).
+     * CachedThreadPool behavior).</p>
      */
     static java.util.concurrent.ExecutorService createOrchestrationExecutor(
             WorkerBootstrapConfig config) {

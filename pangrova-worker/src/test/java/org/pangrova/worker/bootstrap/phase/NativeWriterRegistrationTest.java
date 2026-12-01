@@ -4,11 +4,6 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.batch.api.page.Page;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
-import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.write.NativeWriteExecutor;
@@ -49,7 +44,7 @@ class NativeWriterRegistrationTest {
     }
 
     @Test
-    void registerNativeWriter_skipsWhenNativeUnavailable() {
+    void registerNativeWriterSkipsWhenNativeUnavailable() {
         WorkerComponentRefs refs = new WorkerComponentRefs();
         refs.setNativeAvailable(false);
         refs.setCatalogResourceResolver(buildStubResolver());
@@ -71,7 +66,7 @@ class NativeWriterRegistrationTest {
 
     @Test
     @Tag("native-required")
-    void registerNativeWriter_registersWhenNativeAvailableAndResolverPresent() {
+    void registerNativeWriterRegistersWhenNativeAvailableAndResolverPresent() {
         WorkerComponentRefs refs = initializedRefs();
         refs.setCatalogResourceResolver(buildStubResolver());
 
@@ -83,7 +78,7 @@ class NativeWriterRegistrationTest {
 
     @Test
     @Tag("native-required")
-    void nativeWriteExecutor_canBeginAndAbortWriteSession() {
+    void nativeWriteExecutorCanBeginAndAbortWriteSession() {
         WorkerComponentRefs refs = initializedRefs();
         refs.setCatalogResourceResolver(buildStubResolver());
 
@@ -108,10 +103,10 @@ class NativeWriterRegistrationTest {
 
     private static CatalogResourceResolver buildStubResolver() {
         return new org.pangrova.worker.write.TestCatalogResourceResolver((taskId) -> {
-            ConnectorMetadata metadata = new StubMetadata();
+
             ConnectorPageSinkProvider provider = (txn, session, outputHandle) -> new StubPageSink();
             ConnectorSession session = new StubSession();
-            return new CatalogResourceResolver.CatalogResources(metadata, provider, session,
+            return new CatalogResourceResolver.CatalogResources(provider, session,
                     org.pangrova.worker.write.TestOutputHandles.outputHandle(),
                     java.util.List.of("id", "name"));
         });
@@ -131,56 +126,6 @@ class NativeWriterRegistrationTest {
 
         @Override
         public void close() {}
-    }
-
-    private static final class StubMetadata implements ConnectorMetadata {
-        private static final ConnectorTableHandle TABLE_HANDLE = new ConnectorTableHandle() {};
-        private static final ConnectorOutputTableHandle OUTPUT_HANDLE = new ConnectorOutputTableHandle() {};
-
-        @Override
-        public List<String> listSchemaNames(ConnectorSession session) { return List.of(); }
-
-        @Override
-        public List<SchemaTableName> listTables(ConnectorSession session, java.util.Optional<String> schemaName) {
-            return List.of();
-        }
-
-        @Override
-        public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
-            return TABLE_HANDLE;
-        }
-
-        @Override
-        public org.pangrova.connector.api.metadata.table.ConnectorTableMetadata getTableMetadata(
-                ConnectorSession session, ConnectorTableHandle table) {
-            return null;
-        }
-
-        @Override
-        public java.util.Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(
-                ConnectorSession session, ConnectorTableHandle table) {
-            return java.util.Map.of();
-        }
-
-        @Override
-        public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-            return TableStatistics.UNKNOWN;
-        }
-
-        @Override
-        public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle tableHandle) {
-            return OUTPUT_HANDLE;
-        }
-
-        @Override
-        public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle tableHandle) {
-            return OUTPUT_HANDLE;
-        }
-
-        @Override
-        public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle tableHandle) {
-            return OUTPUT_HANDLE;
-        }
     }
 
     private static final class StubSession implements ConnectorSession {

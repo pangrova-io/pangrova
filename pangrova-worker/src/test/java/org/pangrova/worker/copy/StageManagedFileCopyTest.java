@@ -1,5 +1,7 @@
 package org.pangrova.worker.copy;
 
+import org.pangrova.common.file.StagePublicationMode;
+
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -15,7 +17,7 @@ import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -122,7 +124,7 @@ class StageManagedFileCopyTest {
             var entry = new StageImportManifest.Source("a.png", "v1", "\"old-etag\"", SOURCE.length);
             var manifest = new StageImportManifest(UUID.randomUUID(), "tenant", "alice", "execution",
                     UUID.randomUUID(), Instant.EPOCH, "profile", UUID.randomUUID(), 1, "table",
-                    managed.backendIdentitySha256(), Instant.EPOCH, List.of(entry));
+                    managed.backendIdentitySha256(), StagePublicationMode.GOVERNED_CONTENT, Instant.EPOCH, List.of(entry));
             var sink = new VersionedCopyStager.StageReceiptSink() {
                 @Override public void prepared(StageImportManifest.CopyReceipt receipt) { prepared.set(receipt); }
                 @Override public void verified(StageImportManifest.VerifiedCopy receipt) { verified.set(receipt); }
@@ -343,7 +345,7 @@ class StageManagedFileCopyTest {
                         "stage-fixture", "stage-fixture-secret")))
                 .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(true).build())
                 .overrideConfiguration(config -> config.apiCallTimeout(Duration.ofSeconds(4)))
-                .httpClientBuilder(ApacheHttpClient.builder()).build();
+                .httpClientBuilder(Apache5HttpClient.builder()).build();
     }
 
     private static CopyPreparation budget() {

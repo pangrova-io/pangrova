@@ -22,7 +22,7 @@ secret is required.
 import hashlib
 import os
 from pangrova import Client
-from pangrova.files import FileClient, FileLocation
+from pangrova.files import FileClient, FileLocation, FileRangeCheckpoint
 
 with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
     files = FileClient(client, worker_origins=["https://worker.example.test:8081"],
@@ -30,29 +30,37 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
                        chunk_bytes=1024 * 1024)
     location = FileLocation("stages", "lake", "media", "landing", "videos/inspection.mp4")
     version = files.stat(location)
+    checkpoint = FileRangeCheckpoint.begin(version)
     digest = hashlib.sha256()
-    position = 0
-    with files.open_range(version) as chunks:
-        for chunk in chunks:
-            digest.update(chunk)
-            # A real consumer writes/processes this bounded chunk before advancing.
-            position += len(chunk)
-    assert position == version.size
+    while not checkpoint.complete:
+        start, stop = checkpoint.next_window()
+        position = start
+        with files.open_checkpoint(checkpoint) as chunks:
+            for chunk in chunks:
+                digest.update(chunk)
+                position += len(chunk)
+        assert position == stop
+        # A durable consumer commits its own processed bytes before advancing.
+        checkpoint = checkpoint.advance(start, stop)
+    assert checkpoint.complete
     print(digest.hexdigest())
 ```
 
 `FileVersion` records the current provider version, object size and observed
 entity tag. A fresh read checks that version before opening; an overwrite
 rejects the old version rather than substituting newer bytes. This is not an
-arbitrary historical-version retrieval API. To resume, the caller persists
-the exact observed version and acknowledged byte offset, then calls
-`open_range(version, start=offset, stop=...)` with a fresh grant. Range
-responses must match the requested offset, length and strong entity tag
-when available. Premature EOF, failed preconditions, expired grants and
-redirects fail explicitly. No partial transfer is retried automatically.
+arbitrary historical-version retrieval API. Each checkpoint window obtains a
+fresh grant for the original version. To resume after an interruption, the
+application persists `checkpoint.to_dict()` after committing its own consumed
+bytes, restores it using `FileRangeCheckpoint.from_dict(saved)` and opens the
+remaining windows without a new stat. The example's in-memory whole-file SHA
+state is not a durable checkpoint. Range responses must match the requested
+offset, length and strong entity tag when available. Premature EOF, failed
+preconditions, expired grants and redirects fail explicitly. No partial
+transfer is retried automatically.
 
-Chunks are limited to 8 MiB (default 1 MiB); the SDK does not concatenate
-them. Keep downstream processing bounded too. Metadata projection through SQL
+Windows are limited to 64 MiB; chunks are limited to 8 MiB (default 1 MiB).
+The SDK does not concatenate them. Keep downstream processing bounded too. Metadata projection through SQL
 does not itself read media bytes. The
 bounded multipart writer described next uses the same governed FILE plane;
 the small live fixture below does not qualify arbitrary large uploads.
@@ -131,16 +139,21 @@ collecting all lines is unsupported. Consumers must also bound their own
 decoded-media buffers; the adapter cannot limit allocations made by other
 libraries or unbounded wrappers.
 
-For sequential full-object transfer, continue to use `open_range` and process
-one chunk at a time. A decoder that requires a local OS file descriptor or a
-whole large object in memory is not compatible with this adapter.
+For sequential full-object transfer, use the bounded checkpoint loop above
+with one fresh grant per window. A decoder that requires a local OS file
+descriptor or a whole large object in memory is not compatible with this
+adapter.
 
 The SDK's file-backed loopback test constructs a real sparse ZIP64 object
 larger than 100 GiB with valid PNG, PCM WAV and UTF-8 document entries beyond
 the 32-bit offset boundary. It verifies the normal Python ZIP/WAV readers,
 exact returned media content and bounded network windows. This proves
 random-access loading of a large logical object, not a full 100 GiB transfer,
-real S3/OSS deployment, or remote decoding performance.
+real S3/OSS deployment, or remote decoding performance. For an independently
+provisioned complete-object read, run the
+[100 GiB client acceptance](python-acceptance.md#full-client-read-without-a-large-local-copy)
+against an authorized exact version and independently known checksum. A
+successful full-scale provider run has not yet been established.
 
 ## Upload a large file without collecting it in memory
 
@@ -316,15 +329,17 @@ known upload or previously observed corpus, use `expected_exact` with each
 actual immutable HEAD and its size. For example:
 
 ```python
-from pangrova.files import FileLocation
+from uuid import uuid4
 from pangrova.stage import StageSource, StageImportRequest
 
-# files is an authorized FileClient. Retain the verified upload-version
-# observations, rather than silently refreshing a changed corpus.
-source = StageSource.from_entry(files.metadata(
-    FileLocation("stages", "lake", "media", "landing", "images/inspection.png")))
+# At original upload verification, uploaded is the acknowledged FileVersion
+# and files is the authorized FileClient. Require an actual immutable HEAD.
+source = StageSource.from_entry(files.metadata(uploaded.location))
+if source.immutable_version_id != uploaded.version or source.size_bytes != uploaded.size:
+    raise ValueError("Current Stage object no longer matches the original upload")
 request = StageImportRequest.expected_exact(
     str(uuid4()), stage_id, destination_table_id, (source,))
+# Persist the exact request.to_wire() in private application state before submit.
 ```
 
 `EXPECTED_EXACT` requires the current authorized immutable version and size to
@@ -334,10 +349,11 @@ A positively observed mismatch produces durable `FAILED` with
 transient or unauthorized observations do not prove a mismatch. This is a
 precondition, not arbitrary historical object access. Each successful
 discovery thereafter pins its actual immutable version for the existing copy.
-Persist the original UUID and selection for reconciliation, and compare
-published SQL metadata (MIME, size and checksum) to the report in an isolated
-empty destination. No claim of managed bytes follows from the caller's
-expectation alone.
+For later submission or reconciliation, reconstruct the original UUID and
+selection from those saved values, not a new HEAD. Compare published SQL
+metadata (MIME, size and checksum) to the report in an isolated empty
+destination. No claim of managed bytes follows from the caller's expectation
+alone.
 
 The job stores immutable source discovery and exact publication evidence. This
 cohort does not synthesize source-lineage columns in the managed table or

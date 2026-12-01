@@ -16,7 +16,7 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
  * <p>The vector is part of generation identity: incremental refresh, rewrite
  * eligibility, and reconciliation all compare it. Every snapshot must be
  * pinnable; a connector that cannot pin snapshots cannot participate in
- * materialization at all, so there is no unpinned production path.
+ * materialization at all, so there is no unpinned production path.</p>
  *
  * @param snapshots source-to-snapshot mapping
  * @param canonicalVersion monotonically increasing vector version supplied by the planner

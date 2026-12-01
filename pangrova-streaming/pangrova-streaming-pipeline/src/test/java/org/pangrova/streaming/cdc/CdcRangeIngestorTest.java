@@ -11,6 +11,7 @@ import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.exception.CdcIngestCancelledException;
 import org.pangrova.streaming.api.source.CdcSourceReader;
+import org.pangrova.streaming.api.source.CdcTraversedPosition;
 import org.pangrova.streaming.api.source.SourceRecord;
 
 import java.nio.charset.StandardCharsets;
@@ -85,7 +86,7 @@ class CdcRangeIngestorTest {
         CdcRangeIngestor ingestor = new CdcRangeIngestor(
                 spec(), reader, CONVERTER, envelopes -> {
                     written.set(true);
-                    return List.of();
+                    return List.of(new byte[]{1});
                 }, written::get);
 
         assertThatThrownBy(ingestor::ingest)
@@ -148,6 +149,104 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void positiveTraversalCompletesCompactedTailAfterStagingTheActualRows() {
+        var key = new TopicPartitionOffset("orders", 0);
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10))),
+                List.of(Map.of(key, new CdcTraversedPosition(10, 14, 0, 18))));
+        List<List<CdcEnvelope>> written = new ArrayList<>();
+        var result = new CdcRangeIngestor(oneRange(), reader, CONVERTER, envelopes -> {
+            written.add(List.copyOf(envelopes));
+            return List.of(new byte[]{1});
+        }, () -> false).ingest();
+        assertThat(written).singleElement().satisfies(rows -> assertThat(rows).hasSize(1));
+        assertThat(result.consumedRecordCount()).isEqualTo(1);
+        assertThat(result.decodedEnvelopeCount()).isEqualTo(1);
+        assertThat(result.rangeEvidence()).singleElement().satisfies(evidence -> {
+            assertThat(evidence.consumedRecords()).isEqualTo(1);
+            assertThat(evidence.earliest()).contains(Instant.EPOCH);
+        });
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1});
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void completelyInvisibleRangeFinishesOneTypedEmptyFragmentAndNoEventEvidence() {
+        var key = new TopicPartitionOffset("orders", 0);
+        var reader = new BatchReader(List.of(List.of(), List.of()),
+                List.of(Map.of(key, new CdcTraversedPosition(10, 12, 0, 18)),
+                        Map.of(key, new CdcTraversedPosition(12, 14, 0, 18))));
+        List<List<CdcEnvelope>> written = new ArrayList<>();
+        var result = new CdcRangeIngestor(oneRange(), reader, CONVERTER, envelopes -> {
+            written.add(List.copyOf(envelopes));
+            return List.of(new byte[]{1});
+        }, () -> false).ingest(true);
+        assertThat(written).singleElement().satisfies(rows -> assertThat(rows).isEmpty());
+        assertThat(result.consumedRecordCount()).isZero();
+        assertThat(result.decodedEnvelopeCount()).isZero();
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1});
+        assertThat(result.rangeEvidence()).singleElement().satisfies(evidence -> {
+            assertThat(evidence.consumedRecords()).isZero();
+            assertThat(evidence.missingEventTimes()).isZero();
+            assertThat(evidence.earliest()).isEmpty();
+            assertThat(evidence.latest()).isEmpty();
+        });
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void missingTraversalAndMissingTypedEmptyFragmentCannotSucceed() {
+        var noProof = new LogEndReader(14);
+        var spec = new CdcRangeIngestSpec("stream", "epoch",
+                List.of(new CdcTaskRange("orders", 0, 10, 14)),
+                10, Duration.ofMillis(1), Duration.ofMillis(2));
+        assertThatThrownBy(() -> new CdcRangeIngestor(spec, noProof, CONVERTER,
+                rows -> { throw new AssertionError("No positive traversal"); }, () -> false).ingest())
+                .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("idle deadline");
+        var key = new TopicPartitionOffset("orders", 0);
+        var reader = new BatchReader(List.of(List.of()),
+                List.of(Map.of(key, new CdcTraversedPosition(10, 14, 0, 18))));
+        assertThatThrownBy(() -> new CdcRangeIngestor(oneRange(), reader, CONVERTER,
+                rows -> List.of(), () -> false).ingest())
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("no typed connector commit fragment");
+    }
+
+    @Test
+    void traversalCannotSkipPriorHistoryOrClaimATruncatedRange() {
+        var key = new TopicPartitionOffset("orders", 0);
+        var gap = new BatchReader(List.of(List.of()),
+                List.of(Map.of(key, new CdcTraversedPosition(12, 14, 0, 18))));
+        assertThatThrownBy(() -> new CdcRangeIngestor(oneRange(), gap, CONVERTER,
+                rows -> { throw new AssertionError("Incomplete range"); }, () -> false).ingest())
+                .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("gap before its admitted cursor");
+        var truncated = new BatchReader(List.of(List.of()),
+                List.of(Map.of(key, new CdcTraversedPosition(10, 11, 0, 11))));
+        assertThatThrownBy(() -> new CdcRangeIngestor(oneRange(), truncated, CONVERTER,
+                rows -> { throw new AssertionError("Truncated range"); }, () -> false).ingest())
+                .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("below admitted end");
+        var other = new BatchReader(List.of(List.of()),
+                List.of(Map.of(new TopicPartitionOffset("orders", 1),
+                        new CdcTraversedPosition(10, 14, 0, 18))));
+        assertThatThrownBy(() -> new CdcRangeIngestor(oneRange(), other, CONVERTER,
+                rows -> { throw new AssertionError("Unknown partition"); }, () -> false).ingest())
+                .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("partition membership");
+    }
+
+    @Test
+    void subsequentRecordCannotAppearBehindAnAlreadyProvenExactPosition() {
+        var key = new TopicPartitionOffset("orders", 0);
+        var reader = new BatchReader(List.of(List.of(), List.of(record("orders", 0, 11))),
+                List.of(Map.of(key, new CdcTraversedPosition(10, 12, 0, 18)), Map.of()));
+        assertThatThrownBy(() -> new CdcRangeIngestor(oneRange(), reader, CONVERTER,
+                rows -> { throw new AssertionError("Contradictory source proof"); }, () -> false).ingest())
+                .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("behind its proven read position");
+    }
+
+    private static CdcRangeIngestSpec oneRange() {
+        return new CdcRangeIngestSpec("stream", "epoch", List.of(new CdcTaskRange("orders", 0, 10, 14)),
+                10, Duration.ofMillis(1), Duration.ofSeconds(1));
+    }
+
+    @Test
     void ingestsMultipleDisjointIntervalsOnOnePartition() {
         BatchReader reader = new BatchReader(List.of(List.of(
                 record("orders", 0, 10), record("orders", 0, 11),
@@ -157,7 +256,7 @@ class CdcRangeIngestorTest {
                         List.of(new CdcTaskRange("orders", 0, 10, 12),
                                 new CdcTaskRange("orders", 0, 15, 17)),
                         10, Duration.ofMillis(1), Duration.ofSeconds(1)),
-                reader, CONVERTER, envelopes -> List.of(), () -> false);
+                reader, CONVERTER, envelopes -> List.of(new byte[]{1}), () -> false);
 
         CdcRangeIngestResult result = ingestor.ingest();
 
@@ -225,12 +324,25 @@ class CdcRangeIngestorTest {
 
     private static final class BatchReader implements CdcSourceReader {
         private final List<List<SourceRecord>> batches;
+        private final List<Map<TopicPartitionOffset, CdcTraversedPosition>> traversals;
         private int nextBatch;
         private Map<TopicPartitionOffset, Long> seeks = Map.of();
         private int commits;
 
         private BatchReader(List<List<SourceRecord>> batches) {
+            this(batches, List.of());
+        }
+
+        private BatchReader(List<List<SourceRecord>> batches,
+                List<Map<TopicPartitionOffset, CdcTraversedPosition>> traversals) {
             this.batches = List.copyOf(batches);
+            this.traversals = List.copyOf(traversals);
+        }
+
+        @Override
+        public Map<TopicPartitionOffset, CdcTraversedPosition> traversedPositions(
+                java.util.Collection<TopicPartitionOffset> partitions) {
+            return traversals.isEmpty() ? Map.of() : traversals.get(nextBatch - 1);
         }
 
         @Override

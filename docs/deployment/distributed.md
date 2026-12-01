@@ -131,7 +131,7 @@ verified artifacts without publishing them; only a tag push may publish.
 
 If no compatible release archive is available, use
 [Build from Source](../getting-started/quickstart.md#build-from-source) for the
-pinned Iceberg SDK, Native runtime and Maven packages at one source revision.
+official pinned Iceberg dependency, Native runtime and Maven packages at one source revision.
 Keep the source checkout, module `target/` outputs and Maven runtime dependencies
 available to the service user. Copying just the JARs or a native library is not
 sufficient. For container-based evaluation, see

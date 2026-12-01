@@ -2,13 +2,14 @@ package org.pangrova.coordinator.indexing.lifecycle;
 
 import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
-import org.pangrova.coordinator.indexing.ScalarIndexValueContractException;
+import org.pangrova.indexing.api.exception.ScalarIndexValueContractException;
 import org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
 import org.pangrova.indexing.build.IndexBuildResult;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -48,51 +49,84 @@ final class IndexGenerationRefresher {
             throw new IllegalArgumentException("Empty scalar refresh cannot submit Native artifacts");
         }
         IndexMetadataStore store = deps.metadataStore();
-        if (!admitEmptyBase(store, descriptor, input)) return false;
+        if (!admitSourceBase(store, descriptor, input)) return false;
         if (!input.forceReplacement() && descriptor.state() == IndexState.READY
                 && isAlreadyPublished(store, descriptor, sourceSnapshot)) {
             return true;
         }
-        return isolateLegacyScalarBase(store, descriptor)
-                .map(base -> refreshAdmitted(store, base, input)).orElse(false);
+        return refreshAdmitted(store, descriptor, input);
     }
 
-    /** A source without a snapshot needs positive incarnation evidence before reserving a build. */
-    private boolean admitEmptyBase(IndexMetadataStore store, IndexDescriptor descriptor, IndexRefreshInput input) {
-        if (descriptor.indexType().requiresNativeArtifact()) return true;
+    /** Incarnation evidence is required before reserving a replacement build. */
+    private boolean admitSourceBase(IndexMetadataStore store, IndexDescriptor descriptor, IndexRefreshInput input) {
         var active = store.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
-        if (input.emptySource().isEmpty() && (active == null || !active.sourceSnapshot().isBlank())) return true;
+        if (descriptor.indexType().requiresNativeArtifact()) {
+            return admitNativeBase(store, descriptor, input, active);
+        }
+        return admitScalarBase(store, descriptor, input, active);
+    }
+
+    private boolean admitScalarBase(IndexMetadataStore store, IndexDescriptor descriptor,
+            IndexRefreshInput input, IndexGenerationManifest active) {
         var accessors = IndexSourceAuthority.forDescriptor(
                 store, deps.buildServices(), deps.connectorAccessorResolver(), descriptor);
         var selected = input.emptySource().isPresent()
                 ? ScalarPublicationSource.current(descriptor, accessors).orElse(null)
                 : accessors.selectScalarRead(
                         descriptor.withBuildSnapshotId(input.sourceSnapshot(), descriptor.updatedAt()));
-        if (input.emptySource().isPresent() && selected != null
-                && !ScalarPublicationSource.sameSelection(input.emptySource().orElseThrow(), selected)) {
-            return false; // A first write or schema change won the observation race.
+        if (selected == null || selected.schemaIdentity().isEmpty()) return false;
+        if (input.emptySource().isPresent()
+                && !IndexSourceSelection.sameSelection(input.emptySource().orElseThrow(), selected)) {
+            return false;
         }
-        if (selected == null || !ScalarPublicationSource.matchesEmptyBase(descriptor, active, accessors, selected)) {
+        if (!IndexSourceSelection.matchesDeclaration(descriptor, selected)) {
             isolate(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
             return false;
         }
-        return true;
+        var target = ScalarPublicationSource.capture(descriptor, accessors, selected);
+        var observation = ScalarPublicationSource.observe(descriptor, active, target);
+        if (!store.findActiveIndexGeneration(descriptor.indexId()).equals(Optional.ofNullable(active))
+                || !store.findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent()) return false;
+        if (observation == ScalarPublicationSource.Observation.UNQUALIFIED) {
+            isolate(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
+        }
+        return observation == ScalarPublicationSource.Observation.QUALIFIED;
     }
 
-    /** Never keep an unqualified old scalar publication READY while a replacement is built. */
-    private static Optional<IndexDescriptor> isolateLegacyScalarBase(
-            IndexMetadataStore store, IndexDescriptor descriptor) {
-        if (descriptor.state() != IndexState.READY || descriptor.indexType().requiresNativeArtifact()) {
-            return Optional.of(descriptor);
+    private boolean admitNativeBase(IndexMetadataStore store, IndexDescriptor descriptor,
+            IndexRefreshInput input, IndexGenerationManifest active) {
+        if (active == null && descriptor.lastIndexedSnapshotId() == null) return true;
+        if (NativeSourceTransition.isEmptyBase(descriptor, active) && !input.forceReplacement()) {
+            throw new IllegalArgumentException("Native first-snapshot refresh must be a full replacement");
         }
-        var active = store.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
-        if (active == null || active.format().isExactScalar(descriptor.indexType(), active.artifactType())) {
-            return Optional.of(descriptor);
+        var accessors = IndexSourceAuthority.forDescriptor(
+                store, deps.buildServices(), deps.connectorAccessorResolver(), descriptor);
+        String observedSnapshot = input.sourceSnapshot();
+        String priorSnapshot = active == null ? descriptor.lastIndexedSnapshotId() : active.sourceSnapshot();
+        if (!priorSnapshot.equals(observedSnapshot)) {
+            // Existing causal event replay may target a retained historical
+            // snapshot. Check actual current ownership now; submission will
+            // also require the exact selected target under its retained scope.
+            var metadata = accessors.resolveSnapshotAwareMetadata(
+                    descriptor.catalogName(), descriptor.schemaName(), descriptor.tableName());
+            if (metadata == null) return false;
+            observedSnapshot = metadata.currentSnapshotId().orElse(
+                    org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT);
+            if (!input.sourceSnapshot().equals(observedSnapshot)
+                    && (observedSnapshot.equals(priorSnapshot)
+                        || org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT
+                                .equals(observedSnapshot)
+                        || metadata.relation(input.sourceSnapshot(), observedSnapshot)
+                                != org.pangrova.connector.api.enums.SnapshotRelation.LEFT_ANCESTOR)) {
+                return false;
+            }
         }
-        if (active.generation() != descriptor.generation()) {
-            return Optional.empty();
+        var observation = NativeSourceTransition.observe(store, deps.buildServices(),
+                descriptor, active, accessors, observedSnapshot);
+        if (observation == NativeSourceTransition.Observation.UNQUALIFIED) {
+            isolate(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
         }
-        return isolate(store, descriptor, IndexGenerationAdmission.EXACT_SCALAR_SOURCE_REQUIRED);
+        return observation == NativeSourceTransition.Observation.QUALIFIED;
     }
 
     private static Optional<IndexDescriptor> isolate(
@@ -150,6 +184,9 @@ final class IndexGenerationRefresher {
                 return false;
             }
             return isolate(store, descriptor, IndexSchemaRebuildPolicy.VALUE_CONTRACT_UNQUALIFIED).isPresent();
+        } catch (org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException unqualified) {
+            if (!recordFailure(store, rebuilding, nativeAttempt, unqualified)) return false;
+            return isolate(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED).isPresent();
         } catch (RuntimeException failure) {
             recordFailure(store, rebuilding, nativeAttempt, failure);
             LOG.error("action=index_generation_refresh_failed indexId={} generation={} error={}",
@@ -176,7 +213,8 @@ final class IndexGenerationRefresher {
         var plan = ScalarGenerationRefreshPlan.select(store, descriptor, input, accessors);
         long reused = plan.reuse() ? store.copyIndexGenerationMappings(
                 descriptor.indexId(), descriptor.generation(), rebuilding.generation(), plan.removedFiles()) : 0;
-        long built = buildAddedFiles(store, coordinator, rebuilding, plan.buildFiles(), accessors, plan.source());
+        long built = buildAddedFiles(store, coordinator, rebuilding,
+                plan.buildFiles(), accessors, plan.target().selection());
         if (Math.addExact(reused, built) != plan.expectedObjects()) {
             throw new IllegalStateException("Scalar replacement differs from its complete selected inventory");
         }
@@ -186,12 +224,12 @@ final class IndexGenerationRefresher {
         }
         if (input.emptySource().isPresent()) {
             var selected = accessors.selectScalarSource(rebuilding);
-            if (!ScalarPublicationSource.sameSelection(plan.source(), selected)
+            if (!IndexSourceSelection.sameSelection(plan.target().selection(), selected)
                     || !accessors.selectedScalarFiles(rebuilding.catalogName(), selected).isEmpty()) {
                 throw new IllegalStateException("Selected empty source changed before publication");
             }
         }
-        IndexGenerationPublisher.publish(store, rebuilding, plan.source(), plan.expectedObjects());
+        IndexGenerationPublisher.publish(store, rebuilding, plan.target(), accessors, plan.expectedObjects());
         LOG.info("action=index_generation_refreshed indexId={} generation={} "
                         + "reused={} built={} snapshot={}",
                 descriptor.indexId(), rebuilding.generation(), reused, built,

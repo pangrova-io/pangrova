@@ -54,7 +54,7 @@ final class SubstraitExpressionTypes {
             case IF_THEN -> ifThen(expression.getIfThen(), schema);
             case SWITCH_EXPRESSION -> switchType(expression.getSwitchExpression(), schema);
             case SINGULAR_OR_LIST, MULTI_OR_LIST ->
-                    SubstraitSchemaFields.primitive("bool", Type.Nullability.NULLABILITY_NULLABLE);
+                SubstraitSchemaFields.primitive("bool", Type.Nullability.NULLABILITY_NULLABLE);
             case LAMBDA -> lambdaType(expression.getLambda(), schema);
             case LAMBDA_INVOCATION -> typeOf(expression.getLambdaInvocation().getLambda().getBody(),
                     parameterSchema(expression.getLambdaInvocation().getLambda().getParameters()));

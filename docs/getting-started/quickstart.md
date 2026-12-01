@@ -16,7 +16,6 @@ its duration and resource needs depend on the platform and available caches.
 |-------------|---------|
 | JDK | 17 for the supported build chain |
 | Maven | 3.9+ |
-| Gradle | 8.14.4 for the patched Iceberg SDK |
 | Python | 3.10+ for contract generation |
 | OS | Linux (x86_64/aarch64) or macOS (aarch64) |
 | Native toolchain | CMake, Ninja, and a C++20 compiler |
@@ -27,21 +26,19 @@ its duration and resource needs depend on the platform and available caches.
 ```bash
 git clone https://github.com/pangrova-io/pangrova.git
 cd pangrova
-.pangrova/scripts/build-iceberg-sdk-candidate.sh
 ./pangrova-worker-native/bin/build-native.sh
 mvn clean package -DskipTests
 ```
 
 The build produces JAR files in each module's `target/` directory.
 
-The Iceberg script requires JDK 17 and Gradle 8.14.4 (`GRADLE_BIN` can select its executable)
-and publishes the pinned patched SDK to Maven Local. The native build runs prerequisite
+Maven resolves the official Iceberg 1.12.0 release as a normal dependency. The native build runs prerequisite
 setup, builds Lance and packages JNI resources. If the build fails, check:
 
 | Symptom | Fix |
 |---------|-----|
 | `javac: invalid target release: 17` | Install JDK 17+ and set `JAVA_HOME` |
-| `Could not resolve dependencies` | Build the pinned Iceberg SDK first, then check network/proxy and the failing dependency |
+| `Could not resolve dependencies` | Check network/proxy, Maven repository configuration and the failing dependency |
 | Native build failure | Check the native prerequisites in the [Developer Guide](../contributing/developer-guide.md); Workers require the packaged native library |
 
 ### Verify the Build

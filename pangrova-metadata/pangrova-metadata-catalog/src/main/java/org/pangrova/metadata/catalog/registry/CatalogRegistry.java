@@ -3,6 +3,8 @@ package org.pangrova.metadata.catalog.registry;
 import org.pangrova.metadata.api.exception.CatalogAccessDeniedException;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.table.api.ownership.TableReadAuthority;
 import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -350,6 +352,38 @@ public class CatalogRegistry implements CatalogReadAccess {
     @Override
     public TableControlService tableControl() {
         return tableControl;
+    }
+
+    /** Exact private source proof is explicitly supplied by the authorized selected compiler. */
+    @Override
+    public TableReadAuthority retainedMetadataTableControl(QualifiedTableName table,
+            SourceCatalogDeployment deployment, String tenant) {
+        if (!table.catalog().equals(deployment.catalog()) || tenant == null || tenant.isBlank()) {
+            throw new CatalogAccessDeniedException("Exact metadata-only source has the wrong catalog or tenant");
+        }
+        var expected = new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision());
+        return tableControl.borrowRetainedMetadataAuthority(table, expected, () -> {
+            var descriptor = requireVisibleDescriptor(deployment.catalog(), tenant);
+            if (!"paimon".equals(descriptor.provider()) || descriptor.state() != CatalogState.ACTIVE) {
+                throw new CatalogAccessDeniedException("Exact metadata-only Paimon catalog is unavailable");
+            }
+            return new CatalogDeploymentIdentity(descriptor.incarnationId(), descriptor.revision());
+        });
+    }
+
+    /** Revalidates the policy snapshot's exact owner using the same retained metadata read authority. */
+    public void requireRetainedMetadataPolicyTarget(
+            org.pangrova.security.api.authorization.TableReadPolicySource.Target target,
+            Optional<java.util.UUID> observedTableId) {
+        var scope = target.metadataScope().orElseThrow();
+        var table = new QualifiedTableName(target.catalog(), target.schema(), target.table());
+        var authority = retainedMetadataTableControl(table, scope.deployment(), scope.tenant());
+        var current = authority.findForRead(table, "Exact metadata policy target");
+        if (!current.map(TableControlRecord::tableId).equals(observedTableId)) {
+            throw new CatalogAccessDeniedException("Exact metadata policy table owner changed");
+        }
+        current.ifPresent(owner -> authority.requireRetainedReadIdentity(
+                owner, scope.physical(), "Exact metadata policy target"));
     }
 
     /** Returns a stateless policy facade over the shared stable-identity authority. */

@@ -161,7 +161,7 @@ public final class SubmitTaskRequest {
         }
         return switch (taskRequest.getTaskKind()) {
             case TASK_KIND_READ, TASK_KIND_SHUFFLE_READ, TASK_KIND_SHUFFLE_WRITE ->
-                    "COMPUTE";
+                "COMPUTE";
             case TASK_KIND_WRITE -> "WRITE";
             case TASK_KIND_BACKGROUND_BUILD -> "BACKGROUND_BUILD";
             case TASK_KIND_BACKGROUND_VALIDATE -> "BACKGROUND_VALIDATE";

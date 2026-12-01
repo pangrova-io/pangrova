@@ -1,6 +1,7 @@
 package org.pangrova.security.api.authorization;
 
 import org.pangrova.common.api.annotation.Stable;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.mask.TableColumnMasks;
 
@@ -13,7 +14,7 @@ import java.util.Set;
  *
  * <p>Composed from focused sub-interfaces for catalog, schema, table, and column
  * access control. Consumers that only need a subset of checks can depend on the
- * narrower sub-interface instead.
+ * narrower sub-interface instead.</p>
  */
 @Stable(since = "1.0")
 public interface AccessControl
@@ -43,6 +44,15 @@ public interface AccessControl
                 return getColumnMasks(user, catalog, schema, table);
             }
         };
+    }
+
+    /** Binds exact metadata-only read scopes through the same authenticated authorization pass. */
+    default ReadAuthorization beginReadAuthorization(UserIdentity user,
+            Set<TableReadPolicySource.Target> metadataTargets) {
+        if (!metadataTargets.isEmpty()) {
+            throw new AuthorizationDeniedException("Exact metadata policy authority is unavailable");
+        }
+        return beginReadAuthorization(user);
     }
 
     /** Read privilege and policy evaluation for the same authenticated subject and plan. */

@@ -62,23 +62,19 @@ jobs:
         run: bash .pangrova/scripts/test-python-sdk.sh
 
   iceberg-sdk:
-    name: Build and test pinned Iceberg SDK
+    name: Verify official Apache Iceberg SDK
     runs-on: ubuntu-24.04
     needs: change-scope
     if: needs.change-scope.outputs.runtime == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-iceberg-sdk
-        env:
-          PANGROVA_ICEBERG_MAVEN_REPOSITORY: ${{ runner.temp }}/pangrova-iceberg-sdk
-      - name: Upload same-run Iceberg SDK
-        uses: actions/upload-artifact@v7
+      - uses: actions/setup-java@v6
         with:
-          name: pinned-iceberg-sdk
-          path: ${{ runner.temp }}/pangrova-iceberg-sdk/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Resolve and verify official Maven release
+        run: bash .pangrova/scripts/verify-iceberg-release.sh
 
   linux-native:
     name: Native Build (linux-x86_64)
@@ -153,9 +149,6 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
-
       - name: Install classifier JAR to local Maven repo
         run: |
           JAR_FILE=$(ls native-bundle-jar/pangrova-native-bundle-*-linux-x86_64.jar | head -1)
@@ -200,9 +193,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
-
       - uses: docker/setup-buildx-action@v4
 
       - name: Authenticate to the production dependency cache
@@ -220,11 +210,9 @@ jobs:
           docker buildx version
           IMAGE="$PANGROVA_E2E_IMAGE" SOURCE_COMMIT="$GITHUB_SHA" \
             docker buildx bake --load -f deploy/docker/docker-bake.hcl \
-              --allow "fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk" \
               --set native-build.args.NATIVE_BUILD_JOBS=2 \
               --set "native-build.cache-from=type=registry,ref=$PANGROVA_PRODUCTION_CACHE" \
-              --set 'pangrova.args.MAVEN_ARGS=-C --global-settings /build/.mvn/ci-settings.xml' \
-              --set "pangrova.contexts.iceberg-sdk=$RUNNER_TEMP/pangrova-iceberg-sdk" pangrova
+              --set 'pangrova.args.MAVEN_ARGS=-C --global-settings /build/.mvn/ci-settings.xml' pangrova
           image_id=$(docker image inspect --format '{{.Id}}' "$PANGROVA_E2E_IMAGE")
           [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$GITHUB_SHA" ]]
@@ -270,9 +258,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           cache: maven
-
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
 
       - name: Download the same-run production image
         uses: actions/download-artifact@v8
@@ -496,9 +481,6 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
-
       - name: Build JMH harnesses for the base and candidate
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -679,21 +661,29 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Set up JDK 17
+      # The Checkstyle engine requires Java 21; this is a build-tool runtime,
+      # not a change to the project's Java 17 source or target contract.
+      - name: Set up JDK 21 for Checkstyle
         uses: actions/setup-java@v6
         with:
-          java-version: '17'
+          java-version: '21'
           distribution: 'temurin'
           cache: maven
-
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
 
       - name: Test Checkstyle boundary enforcement
         run: python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py
 
-      - name: Static Analysis (profile gate)
-        run: mvn -B verify -Pstatic-analysis -DskipTests -pl '!pangrova-native-bundle'
+      - name: Checkstyle (source gate)
+        run: mvn -B -pl '!pangrova-native-bundle' checkstyle:check
+
+      - name: Set up JDK 17 for product verification and SpotBugs
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Static Analysis (JDK 17 verification and SpotBugs gate)
+        run: mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle'
 
   validation:
     name: Validation result

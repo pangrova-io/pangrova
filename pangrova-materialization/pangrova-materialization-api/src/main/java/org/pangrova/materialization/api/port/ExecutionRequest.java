@@ -15,7 +15,7 @@ import org.pangrova.materialization.api.domain.RefreshPlan;
  * <p>The request carries the attempt, its exact definition revision, the
  * narrow write capability, and the resolved refresh plan. It never carries row
  * data and never exposes a coordinator-side row API; the adapter maps it to the
- * canonical v2 task plan executed by workers and native operators.
+ * canonical v2 task plan executed by workers and native operators.</p>
  *
  * @param attempt reserved refresh attempt
  * @param definition definition revision being executed

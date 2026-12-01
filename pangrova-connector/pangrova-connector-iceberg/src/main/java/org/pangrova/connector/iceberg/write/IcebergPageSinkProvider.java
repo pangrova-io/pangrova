@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -17,7 +18,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
  * Creates IcebergPageSink instances for writing data to Iceberg tables.
  *
  * <p>Requires a Catalog reference to resolve live Table objects from immutable handles.
- * Optionally accepts a commit callback for notifying the indexing pipeline.
+ * Optionally accepts a commit callback for notifying the indexing pipeline.</p>
  */
 public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
 
@@ -32,11 +33,25 @@ public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
             ConnectorTransactionHandle transaction,
             ConnectorSession session,
             ConnectorOutputTableHandle outputTableHandle) {
-        IcebergOutputTableHandle handle = (IcebergOutputTableHandle) outputTableHandle;
+        return new IcebergPageSink(appendContext((IcebergOutputTableHandle) outputTableHandle));
+    }
+
+    @Override
+    public ConnectorPageSink createCdcAppendPageSink(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorOutputTableHandle outputTableHandle) {
+        var handle = (IcebergOutputTableHandle) outputTableHandle;
+        if (!IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
+            throw new IllegalArgumentException("Iceberg CDC append requires an INSERT allocation");
+        }
+        return IcebergPageSink.forCdcAppend(appendContext(handle));
+    }
+
+    private IcebergWriteContext appendContext(IcebergOutputTableHandle handle) {
         Table table = resolveTable(handle);
         Schema writeSchema = IcebergTableHandleFactory.parseSchema(handle);
-        return new IcebergPageSink(
-                new IcebergWriteContext(table, writeSchema, handle.schemaName(), handle.tableName()));
+        return new IcebergWriteContext(table, writeSchema, handle.schemaName(), handle.tableName());
     }
 
     @Override
@@ -88,6 +103,7 @@ public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
             throw new IllegalStateException(
                     "Iceberg table UUID changed since the distributed write was planned");
         }
+        IcebergManifestCompatibility.requireWrite(table, handle.baseSnapshotId());
         return table;
     }
 }

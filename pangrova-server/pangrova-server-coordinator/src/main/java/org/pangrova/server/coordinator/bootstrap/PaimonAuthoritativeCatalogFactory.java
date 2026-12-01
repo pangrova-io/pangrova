@@ -1,6 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -18,7 +22,8 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
-import org.pangrova.protocol.catalog.PaimonIssuedWrite;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.PaimonAppendSelection;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -72,6 +77,63 @@ public final class PaimonAuthoritativeCatalogFactory {
                 : Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.get(0).get()));
     }
 
+    /** Borrow the existing host authority for private Dataset qualification, not a serving catalog. */
+    public PaimonSourceAuthority datasetSourceAuthority() {
+        return new PaimonSourceAuthority() {
+            @Override public PaimonRetainedPublication.ObservedMetadata observe(SourceCatalogDeployment deployment,
+                    String tenant, String schema, String table, long snapshot) {
+                return open(deployment).observeMetadata(tenant, schema, table, snapshot);
+            }
+
+            @Override public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+                open(publication.root().deployment()).pin(publication, owner);
+            }
+
+            @Override public PaimonRetainedPublication restore(PaimonRetainedPublication.Reference reference,
+                    SnapshotPinOwner owner) {
+                return open(reference.deployment()).restore(reference, owner);
+            }
+
+            @Override public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference,
+                    SnapshotPinOwner owner, Consumer<PaimonRetainedFileRead> visitor) throws Exception {
+                return open(reference.deployment()).inspect(reference, owner, visitor);
+            }
+
+            @Override public void revoke(String tenant, DatasetSourceHold hold) {
+                revokeDatasetSource(tenant, hold);
+            }
+        };
+    }
+
+    /** Reconstruct the original V35 declaration and V180 accepted receipt; never resolve current names for release. */
+    private void revokeDatasetSource(String tenant, DatasetSourceHold hold) {
+        var source = hold.source();
+        if (!"PAIMON".equals(source.format()) || !UUID.fromString(source.uuid()).toString().equals(source.uuid())) {
+            throw new IllegalStateException("Expected an exact retained Paimon source for revocation");
+        }
+        long snapshot = Long.parseLong(source.snapshot());
+        if (!Long.toString(snapshot).equals(source.snapshot())) {
+            throw new IllegalStateException("Expected a canonical retained Paimon snapshot");
+        }
+        var accepted = retained.resolveAccepted(UUID.fromString(source.uuid()), snapshot, hold.readIdentity());
+        var root = accepted.root();
+        var original = root.deployment();
+        var historical = catalogs.findCatalogDescriptorRevision(
+                original.catalog(), original.incarnation(), original.revision())
+                .orElseThrow(() -> new IllegalStateException("Original Paimon catalog declaration is unavailable"));
+        if (!tenant.equals(root.tenant()) || !"paimon".equals(historical.provider())
+                || historical.state() != CatalogState.ACTIVE
+                || (!historical.allowedTenants().isEmpty() && !historical.allowedTenants().contains(tenant))
+                || !source.id().equals(original.catalog() + "." + root.schema() + "." + root.table())
+                || !source.location().equals(root.scope().tableRoot())
+                || !source.schemaFingerprint().equals(root.schemaFingerprint())
+                || !Sha256Digests.matchesSha256(CatalogExecutionBindingFactory.from(historical).toByteArray(),
+                        hold.catalogSha256())) {
+            throw new IllegalStateException("Paimon original accepted owner differs from the retained Dataset member");
+        }
+        retained.revoke(accepted, SnapshotPinOwner.fromId(hold.owner()));
+    }
+
     /** Select one current descriptor only; no mutable external catalog is opened. */
     public Catalog open(SourceCatalogDeployment deployment) {
         var descriptor = current(deployment);
@@ -104,33 +166,21 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     public record Created(PaimonRetainedPublication.Root root, UUID revision) {}
 
-    /** Metadata-only observation; not a retained owner, read grant, result ticket or dispatch authority. */
-    public record ObservedMetadata(PaimonRetainedPublication publication, ConnectorReadSelection selection) {}
-
     /** The immutable planner result is issued only by the actual authoritative catalog. */
     public static final class Planned {
-        private final PaimonRetainedPublication.Root root;
-        private final UUID revision;
-        private final long snapshot;
+        private final PaimonAppendSelection selection;
         private final byte[] outputWire;
-        private final PaimonInitialSchema seed;
 
-        private Planned(JdbcPaimonCatalogAuthority.PlanningInput input, byte[] outputWire) {
-            this.root = Objects.requireNonNull(input.root());
-            this.revision = Objects.requireNonNull(input.revision());
-            this.snapshot = input.snapshot();
+        private Planned(PaimonAppendSelection selection, byte[] outputWire) {
+            this.selection = Objects.requireNonNull(selection);
             this.outputWire = outputWire.clone();
-            this.seed = Objects.requireNonNull(input.seed());
-            if (!seed.fingerprint().equals(root.schemaFingerprint())) {
-                throw new IllegalArgumentException("Planned Paimon output differs from the enrolled SDK schema");
-            }
         }
 
-        public PaimonRetainedPublication.Root root() { return root; }
-        public UUID revision() { return revision; }
-        public long snapshot() { return snapshot; }
+        public PaimonRetainedPublication.Root root() { return selection.root(); }
+        public UUID revision() { return selection.revision(); }
+        public long snapshot() { return selection.snapshot(); }
         public byte[] outputWire() { return outputWire.clone(); }
-        public PaimonInitialSchema seed() { return seed; }
+        public PaimonInitialSchema seed() { return selection.seed(); }
     }
 
     /** Bound to the exact deployment; borrowed by its trusted metadata owner. */
@@ -169,17 +219,19 @@ public final class PaimonAuthoritativeCatalogFactory {
 
         /** Planning after ordinary metadata authorization; the existing journal seals these exact output bytes. */
         public Planned planAppend(String tenant, UUID table) {
-            var input = jdbc.planningInput(tenant, table);
-            if (!input.root().scope().equals(format.scope(input.declaration().properties(),
-                    input.root().scope().tableRoot()))) {
+            var input = jdbc.planAppendInput(tenant, table);
+            var selection = input.selection();
+            if (!selection.root().scope().equals(format.scope(input.declaration().properties(),
+                    selection.root().scope().tableRoot()))) {
                 throw new SecurityException("Paimon planned source differs from its immutable route");
             }
-            byte[] wire = format.planOutput(input.declaration(), input.root(), input.snapshot(), input.seed());
-            return new Planned(input, wire);
+            byte[] wire = format.planOutput(input.declaration(), selection);
+            return new Planned(selection, wire);
         }
 
         /** Private original allocation for the shared durable dispatcher, never a second latest-table selection. */
-        public PaimonIssuedWrite allocateWorker(Planned planned, org.pangrova.protocol.v2.TaskRequest request) {
+        public OriginalSdkWriteAdmission.Paimon allocateWorker(
+                Planned planned, org.pangrova.protocol.v2.TaskRequest request) {
             requireDeployment(planned.root().deployment());
             var descriptor = current(deployment);
             var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
@@ -192,8 +244,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 throw new IllegalArgumentException(
                         "Paimon Worker request differs from the authoritative planned output");
             }
-            return format.allocateWorker(request, declaration, planned.root(), planned.revision(), planned.snapshot(),
-                    planned.seed());
+            return format.allocateWorker(request, declaration, planned.selection);
         }
 
         /** Actual SDK writer with original journal authority; cannot choose its own schema or parent. */
@@ -226,7 +277,7 @@ public final class PaimonAuthoritativeCatalogFactory {
             if (!input.replay()) throw new IllegalStateException("No Paimon prepared append to replay");
             format.requireSeedOutput(input.intent(), input.seed());
             var authority = jdbc.session(owner);
-            if (!format.retry(input.plan(), authority.preparations(),
+            if (!format.retry(input.plan(), input.originalParent(), authority.preparations(),
                     request -> jdbc.publishPrepared(owner, request))) {
                 throw new IllegalStateException("Paimon original catalog parent changed");
             }
@@ -237,17 +288,17 @@ public final class PaimonAuthoritativeCatalogFactory {
          * Observe exactly one accepted version after the host caller's protected source authorization.
          * The current head locates only the enrolled root. No provider opens, file read or new owner.
          */
-        public ObservedMetadata observeMetadata(String tenant, String schema, String table, long snapshot) {
+        public PaimonRetainedPublication.ObservedMetadata observeMetadata(String tenant, String schema, String table,
+                long snapshot) {
             var observed = jdbc.observeExactMetadata(tenant, schema, table, snapshot);
             var publication = observed.publication();
             requireDeployment(publication.root().deployment());
             var selection = format.metadataSelection(publication, observed.seed());
             current(deployment);
-            if (!selection.sourceIdentity().equals(publication.reference().readIdentity())
-                    || selection.snapshotId().isEmpty() || selection.snapshotId().getAsLong() != snapshot) {
+            if (publication.snapshot() != snapshot) {
                 throw new IllegalStateException("Paimon exact metadata selection returned a different publication");
             }
-            return new ObservedMetadata(publication, selection);
+            return new PaimonRetainedPublication.ObservedMetadata(publication, selection);
         }
 
         /** Explicit durable owner admission. It grants no GC or Native execution authority. */
@@ -260,6 +311,15 @@ public final class PaimonAuthoritativeCatalogFactory {
         public void revoke(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
             requireDeployment(publication.root().deployment());
             retained.revoke(publication, owner);
+        }
+
+        private PaimonRetainedPublication restore(PaimonRetainedPublication.Reference reference,
+                SnapshotPinOwner owner) {
+            requireDeployment(reference.deployment());
+            var publication = retained.restore(reference, owner);
+            requireEnrolled(publication.root());
+            current(deployment);
+            return publication;
         }
 
         /** Reopen by the exact durable reference and existing owner, never the current same-name table. */
@@ -300,8 +360,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         }
 
         private RetainedInput retainedInput(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner) {
-            requireDeployment(reference.deployment());
-            var publication = retained.restore(reference, owner);
+            var publication = restore(reference, owner);
             var declaration = requireEnrolled(publication.root());
             if (publication.memberCount() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS) {
                 throw new IllegalStateException("Paimon retained membership exceeds SDK limits");

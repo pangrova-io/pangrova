@@ -140,20 +140,29 @@ public record ObjectLocation(StorageProfile profile, String baseKey) {
         var digest = Sha256Digests.sha256();
         var mode = profile.addressingMode();
         boolean cname = mode == StorageAddressingMode.CNAME;
-        // Existing path/virtual scopes retain every v1 byte. Only the new CNAME route uses v2.
-        for (String field : List.of(cname ? "pangrova-object-route-v2" : "pangrova-object-route-v1",
+        // Established unguarded scopes keep their exact identity. CNAME uses v2;
+        // a positively declared expected S3 account owner uses v3.
+        String expectedOwner = profile.expectedBucketOwner();
+        String domain = expectedOwner != null ? "pangrova-object-route-v3"
+                : (cname ? "pangrova-object-route-v2" : "pangrova-object-route-v1");
+        for (String field : List.of(domain,
                 profile.name(), profile.type().name(), profile.bucket(), profile.prefix(), profile.endpoint(),
                 profile.region(), baseKey, cname ? mode.literal() : Boolean.toString(mode.pathStyle()),
                 profile.options().getOrDefault("sse-type", ""),
                 profile.options().getOrDefault("sse-kms-key-id", ""))) {
-            if (field.length() > MAX_ROUTING_FIELD_LENGTH || !StandardCharsets.UTF_8.newEncoder().canEncode(field)) {
-                throw new IllegalArgumentException("Invalid exact storage routing identity");
-            }
-            byte[] utf8 = field.getBytes(StandardCharsets.UTF_8);
-            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(utf8.length).array());
-            digest.update(utf8);
+            updateRouteField(digest, field);
         }
+        if (expectedOwner != null) updateRouteField(digest, expectedOwner);
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void updateRouteField(java.security.MessageDigest digest, String field) {
+        if (field.length() > MAX_ROUTING_FIELD_LENGTH || !StandardCharsets.UTF_8.newEncoder().canEncode(field)) {
+            throw new IllegalArgumentException("Invalid exact storage routing identity");
+        }
+        byte[] utf8 = field.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(utf8.length).array());
+        digest.update(utf8);
     }
 
     private static String normalizeBase(String base, StorageProfile profile) {

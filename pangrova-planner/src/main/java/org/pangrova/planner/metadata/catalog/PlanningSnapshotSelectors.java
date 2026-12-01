@@ -2,9 +2,12 @@ package org.pangrova.planner.metadata.catalog;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.parser.api.ast.TableRef;
 
@@ -42,7 +45,7 @@ public final class PlanningSnapshotSelectors {
             }
         });
         return new SelectedSession(session.getUser(), session.getCatalog(), session.getSchema(),
-                Map.copyOf(properties), session.getQueryAuthority(), Map.copyOf(discoveries), Map.of());
+                Map.copyOf(properties), session.getQueryAuthority(), Map.copyOf(discoveries), Map.of(), Map.of());
     }
 
     /**
@@ -50,31 +53,57 @@ public final class PlanningSnapshotSelectors {
      * No undeclared source can fall back to ordinary catalog discovery.
      */
     public static ConnectorSession bindExactSources(ConnectorSession session, Map<String, Long> snapshots,
-            Map<QualifiedTableName, ConnectorReadSelection> selections) {
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
         var exact = Map.copyOf(selections);
+        var metadata = Map.copyOf(metadataOnlyDeployments);
+        if (!exact.keySet().containsAll(metadata.keySet())) {
+            throw new IllegalArgumentException("Metadata-only deployment is outside the exact selected source vector");
+        }
         var names = new java.util.HashSet<String>();
         exact.forEach((table, selection) -> {
             String key = tableKey(table.catalog(), table.schema(), table.table());
             Long snapshot = snapshots.get(key);
             if (table.table().indexOf('$') >= 0 || !names.add(key) || snapshot == null
                     || selection.snapshotId().orElse(-1) != snapshot
-                    || selection.schemaIdentity().isEmpty() || selection.handle().incrementalRange().isPresent()
+                    || selection.handle().incrementalRange().isPresent()
                     || !selection.declaration().metadata().table().equals(
                             new SchemaTableName(table.schema(), table.table()))) {
                 throw new IllegalArgumentException("Incomplete or mismatched exact selected source: " + table);
             }
             selection.declaration().requireExactDeclaration();
+            var identity = requireExactTableIdentity(selection);
+            var deployment = metadata.get(table);
+            if (deployment != null && (!table.catalog().equals(deployment.catalog())
+                    || !"PAIMON".equals(identity.format()) || selection.schemaIdentity().isEmpty())) {
+                throw new IllegalArgumentException("Metadata-only source lacks its exact physical deployment proof");
+            }
         });
         if (names.isEmpty() || !names.equals(snapshots.keySet())) {
             throw new IllegalArgumentException("Exact selections must cover the complete source snapshot vector");
         }
         var bound = (SelectedSession) bind(session, snapshots);
         return new SelectedSession(bound.user(), bound.catalog(), bound.schema(),
-                bound.properties(), bound.queryAuthority(), Map.of(), exact);
+                bound.properties(), bound.queryAuthority(), Map.of(), exact, metadata);
+    }
+
+    /** A complete selected declaration need not invent field IDs when the format has not proved them. */
+    static TableIdentity requireExactTableIdentity(ConnectorReadSelection selection) {
+        var identity = selection.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                .or(() -> selection.handle().tableIdentity()).orElseThrow(() ->
+                        new IllegalArgumentException("Exact source requires selected physical table identity"));
+        if (!identity.hasFormatUuid() || identity.location().isBlank() || identity.schemaFingerprint().isBlank()) {
+            throw new IllegalArgumentException("Exact source requires complete selected physical table identity");
+        }
+        return identity;
     }
 
     static Map<QualifiedTableName, ConnectorReadSelection> exactSelections(ConnectorSession session) {
         return session instanceof SelectedSession selected ? selected.exactSelections() : Map.of();
+    }
+
+    static Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments(ConnectorSession session) {
+        return session instanceof SelectedSession selected ? selected.metadataOnlyDeployments() : Map.of();
     }
 
     /** Only the query-local planner can consume a restricted selected source vector. */
@@ -92,7 +121,7 @@ public final class PlanningSnapshotSelectors {
         var exact = exactSelections(source);
         return selected.isEmpty() && exact.isEmpty() ? frozen : new SelectedSession(frozen.getUser(),
                 frozen.getCatalog(), frozen.getSchema(), frozen.getProperties(), frozen.getQueryAuthority(), selected,
-                exact);
+                exact, metadataOnlyDeployments(source));
     }
 
     /** Returns the snapshot pinned for a table in the session properties, if any. */
@@ -139,7 +168,8 @@ public final class PlanningSnapshotSelectors {
             Map<String, String> properties,
             Optional<ConnectorQueryAuthority> queryAuthority,
             Map<QualifiedTableName, ConnectorReadDiscovery> discoveries,
-            Map<QualifiedTableName, ConnectorReadSelection> exactSelections) implements ConnectorSession {
+            Map<QualifiedTableName, ConnectorReadSelection> exactSelections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) implements ConnectorSession {
         @Override public String getUser() { return user; }
         @Override public Optional<String> getCatalog() { return catalog; }
         @Override public Optional<String> getSchema() { return schema; }

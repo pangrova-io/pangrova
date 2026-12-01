@@ -295,6 +295,11 @@ final class PaimonDeleteGuardTable implements DataTable {
     }
 
     @Override
+    public void mergeBranch(String branch, String target) {
+        delegate.mergeBranch(branch, target);
+    }
+
+    @Override
     public ExpireSnapshots newExpireSnapshots() {
         return delegate.newExpireSnapshots();
     }

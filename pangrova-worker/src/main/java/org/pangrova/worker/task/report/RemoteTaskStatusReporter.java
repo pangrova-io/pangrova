@@ -40,13 +40,13 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Final-state reports (FAILED/FINISHED/CANCELLED) use bounded exponential backoff retry.
  * Delivery may still fail after the retry budget is exhausted; non-final-state reports (RUNNING
- * etc.) remain best-effort — loss is compensated by the next heartbeat cycle.
+ * etc.) remain best-effort — loss is compensated by the next heartbeat cycle.</p>
  *
  * <p>Each status report carries a {@code reportSequence} field that serves as an idempotency key.
- * The Coordinator deduplicates by {@code taskId + reportSequence}, making retried deliveries safe.
+ * The Coordinator deduplicates by {@code taskId + reportSequence}, making retried deliveries safe.</p>
  *
  * <p>HTTP 409 means the Coordinator has not registered this Worker. A terminal report remains
- * undelivered and is retried while registration can recover.
+ * undelivered and is retried while registration can recover.</p>
  */
 public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseable {
 

@@ -13,7 +13,7 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
  * <p>Each concrete statement type gets its own {@code MetadataTask} implementation,
  * registered with {@link MetadataExecutionFactory}. Adding a new statement type
  * requires only a new task implementation and a single registration call —
- * no new factory class.
+ * no new factory class.</p>
  *
  * @param <T> the concrete statement type this task handles
  */

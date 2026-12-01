@@ -141,7 +141,7 @@ public final class IcebergDeleteWriter {
      * <p>Uses Iceberg 1.10.x {@link BaseDVFileWriter} to write a
      * RoaringBitmap of deleted row positions into a Puffin blob.
      * The returned {@link DeleteFile} descriptors carry the Puffin
-     * file path and content type for coordinator-side commit.
+     * file path and content type for coordinator-side commit.</p>
      *
      * @param table        target Iceberg v3 table
      * @param dataFilePath path of the data file whose rows are being deleted
@@ -180,12 +180,12 @@ public final class IcebergDeleteWriter {
      * <p>In Iceberg v3, each data file has at most one active DV. When multiple
      * workers produce DV fragments for the same data file, or when a second
      * DELETE targets a data file that already has a DV, the positions must be
-     * merged (OR'd) into a single bitmap.
+     * merged (OR'd) into a single bitmap.</p>
      *
      * <p>This method combines all position sets into one {@link BaseDVFileWriter}
      * session, which accumulates them into a single RoaringBitmap per data file.
      * The caller is responsible for removing old DV files and committing the
-     * new one via {@code RowDelta}.
+     * new one via {@code RowDelta}.</p>
      *
      * @param table           target Iceberg v3 table
      * @param dataFilePath    path of the data file being deleted from

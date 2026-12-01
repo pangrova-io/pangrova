@@ -2,9 +2,12 @@
 """Stage each packaged Maven role's resolved runtime in launch order."""
 import argparse
 import filecmp
+import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import shutil
+import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 
@@ -26,6 +29,63 @@ EXCLUDED_PACKAGES = {
     "worker": ("org/pangrova/planner/", "org/pangrova/coordinator/", "org/pangrova/server/coordinator/"),
     "standalone": (),
 }
+
+
+# Every shipped role includes the Iceberg connector, which requires these
+# official artifacts. Other locked modules (for example qualification-only
+# Aliyun or test-only Data) are verified when shipped, not forced into a role.
+ICEBERG_RUNTIME_MODULES = ("api", "core", "common", "bundled-guava", "aws", "parquet", "orc")
+
+
+class IcebergRelease:
+    """Verify the Iceberg bytes actually staged using the publisher lock."""
+
+    def __init__(self, project):
+        version = ET.parse(project / "pom.xml").getroot().findtext("{*}properties/{*}iceberg.version")
+        if not version:
+            raise ValueError("Missing pinned Iceberg release in project POM")
+        self.digests = {}
+        lock = project / ".pangrova/scripts/iceberg-release.sha512"
+        for line in lock.read_text().splitlines():
+            fields = line.split()
+            if len(fields) != 2 or not re.fullmatch(r"[0-9a-f]{128}", fields[0]):
+                raise ValueError("Invalid Iceberg release checksum lock entry")
+            digest, relative = fields
+            path = PurePosixPath(relative)
+            parts = path.parts
+            if (len(parts) != 6 or parts[:3] != ("org", "apache", "iceberg")
+                    or not parts[3].startswith("iceberg-") or parts[4] != version
+                    or path.suffix not in (".jar", ".pom")
+                    or path.name != f"{parts[3]}-{version}{path.suffix}"):
+                raise ValueError("Iceberg checksum lock does not match the pinned release")
+            if path.suffix == ".jar":
+                if path.name in self.digests:
+                    raise ValueError(f"Duplicate Iceberg checksum lock artifact: {path.name}")
+                self.digests[path.name] = digest
+        self.required = {f"iceberg-{module}-{version}.jar" for module in ICEBERG_RUNTIME_MODULES}
+        if self.required - self.digests.keys():
+            raise ValueError("Iceberg checksum lock omits required runtime artifacts")
+
+    def require_runtime(self, role, names):
+        actual = {name for name in names if name.startswith("iceberg-")}
+        missing = self.required - actual
+        unexpected = actual - self.digests.keys()
+        if missing or unexpected:
+            raise ValueError(f"{role} Iceberg runtime differs from the official release: "
+                             f"missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+
+    def verify(self, role, artifact):
+        if not artifact.name.startswith("iceberg-"):
+            return
+        expected = self.digests.get(artifact.name)
+        if expected is None:
+            raise ValueError(f"Unexpected {role} Iceberg artifact: {artifact.name}")
+        digest = hashlib.sha512()
+        with artifact.open("rb") as content:
+            for chunk in iter(lambda: content.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError(f"{role} Iceberg publisher checksum mismatch: {artifact.name}")
 
 
 class RoleContents:
@@ -81,6 +141,7 @@ def check_contents(role, source, application, contents):
 
 
 def stage(project, library):
+    iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
     for role, module in ROLES.items():
         target = project / module / "target"
@@ -89,11 +150,13 @@ def stage(project, library):
                           if line and not line.startswith("#"))
         application = target / f"{properties['artifactId']}-{properties['version']}.jar"
         entries = (target / "runtime-classpath.txt").read_text().strip().split(os.pathsep)
+        dependencies = [application, *(Path(entry) for entry in entries)]
+        iceberg.require_runtime(role, [source.name for source in dependencies])
         role_dir = library / role
         role_dir.mkdir()
         names = []
         contents = RoleContents()
-        for source in [application, *(Path(entry) for entry in entries)]:
+        for source in dependencies:
             if not source.is_file() or source.suffix != ".jar":
                 raise ValueError(f"{role} runtime dependency is missing or is not a JAR: {source}")
             name = source.name
@@ -116,6 +179,11 @@ def stage(project, library):
                 os.link(flat, role_dir / name)
             else:
                 shutil.copyfile(source, role_dir / name)
+            # Check the artifact the process will actually load (and the
+            # standalone's frozen flat regression inventory).
+            iceberg.verify(role, role_dir / name)
+            if role == "standalone" and not os.path.samefile(flat, role_dir / name):
+                iceberg.verify("standalone flat", flat)
             names.append(name)
         (role_dir / "classpath.list").write_text("\n".join(names) + "\n")
 

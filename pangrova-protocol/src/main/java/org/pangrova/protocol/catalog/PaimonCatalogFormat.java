@@ -3,12 +3,16 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.types.value.TypedRow;
 
 import java.nio.file.Path;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -38,22 +42,40 @@ public interface PaimonCatalogFormat {
     CatalogObjectMembership.Scope scope(Map<String, String> catalog, String tableRoot);
 
     /** Build the existing canonical journaled output handle from an authoritative SDK seed and selected head. */
-    byte[] planOutput(SourceCatalogDeclaration declaration, PaimonRetainedPublication.Root root,
-            long snapshot, PaimonInitialSchema seed);
+    byte[] planOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection);
 
     /** The original output must describe the SDK row declaration that the authoritative seed actually contains. */
     void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed);
 
     /** Allocate the actual bound original NETWORK request against the selected authoritative parent and seed. */
-    PaimonIssuedWrite allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
-            SourceCatalogDeclaration declaration, PaimonRetainedPublication.Root root, java.util.UUID revision,
-            long snapshot, PaimonInitialSchema seed);
+    OriginalSdkWriteAdmission.Paimon allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
+            SourceCatalogDeclaration declaration, PaimonAppendSelection selection);
+
+    /** Pure recognition of the private authoritative connector handle; no mutable catalog or filesystem I/O. */
+    boolean isIssuedWorkerAppend(org.pangrova.protocol.v2.TaskRequest request);
+
+    /** Exact SDK-owned write resources for the original task, checked by the existing durable authority. */
+    record WorkerAppendResources(
+            ConnectorOutputTableHandle outputHandle,
+            List<String> columns,
+            ConnectorPageSinkProvider pageSinkProvider) {
+        public WorkerAppendResources {
+            Objects.requireNonNull(outputHandle);
+            columns = List.copyOf(columns);
+            Objects.requireNonNull(pageSinkProvider);
+        }
+    }
+
+    WorkerAppendResources workerAppendResources(org.pangrova.protocol.v2.TaskRequest request,
+            SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog,
+            ConnectorSession session, PaimonTaskReadAccess authority,
+            Path drafts, long spoolLimit);
 
     void verifyPlannedAppend(JournalIntent intent, SourceCatalogDeclaration declaration,
-            PaimonRetainedPublication.Root root, long snapshot);
+            PaimonRetainedPublication.Root root, java.util.UUID revision, long snapshot);
 
     void verifyTarget(JournalIntent intent, PaimonCatalogProposal proposal, SourceCatalogDeclaration declaration,
-            long schemaId, String schemaFingerprint);
+            long schemaId, String schemaFingerprint, java.util.Optional<PaimonAcceptedRequest> originalParent);
 
     @FunctionalInterface
     interface Publisher {
@@ -67,7 +89,8 @@ public interface PaimonCatalogFormat {
     void appendIssued(PaimonStagedObject.Plan plan, PaimonInitialSchema seed, PaimonAppendAuthority authority,
             Map<String, String> resolvedCatalog, Path drafts, Publisher publisher) throws Exception;
 
-    boolean retry(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Preparations authority, Publisher publisher)
+    boolean retry(PaimonStagedObject.Plan plan, java.util.Optional<PaimonAcceptedRequest> originalParent,
+            PaimonAppendAuthority.Preparations authority, Publisher publisher)
             throws Exception;
 
     /** Pure selected declaration from already-authorized accepted metadata, with unknown physical work statistics. */

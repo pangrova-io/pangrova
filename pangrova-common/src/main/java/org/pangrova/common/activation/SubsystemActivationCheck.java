@@ -29,15 +29,15 @@ import org.slf4j.LoggerFactory;
  * activates a subsystem registers an {@link #register(String, String, BooleanSupplier) activation
  * predicate} for its ID via {@link #register}. At bootstrap completion, {@link #runOrAbort} evaluates
  * every registered predicate; if any returns {@code false} (or throws), startup aborts listing the
- * offending IDs (design principle 4: "Fail fast and visibly").
+ * offending IDs (design principle 4: "Fail fast and visibly").</p>
  *
  * <p><b>Shim semantics (Phase P-0):</b> an inventory ID with no registered predicate is treated as a
  * not-yet-implemented shim and counted as passing, so the check is green before any remediation task
  * lands and turns progressively stricter as predicates are added. Registering a predicate for an ID
- * that is not in the inventory is rejected, to keep the inventory authoritative.
+ * that is not in the inventory is rejected, to keep the inventory authoritative.</p>
  *
  * <p>Instances are not thread-safe; register predicates during single-threaded bootstrap, then call
- * {@link #runOrAbort} once at the end.
+ * {@link #runOrAbort} once at the end.</p>
  */
 public final class SubsystemActivationCheck {
 

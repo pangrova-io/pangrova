@@ -5,7 +5,7 @@ import org.pangrova.common.api.annotation.Experimental;
 /**
  * Enumeration of grantable privileges in the Pangrova access control model.
  *
- * <p>Privilege hierarchy (highest to lowest):
+ * <p>Privilege hierarchy (highest to lowest):</p>
  * <ul>
  *   <li>{@link #OWNER} — implies all privileges on the object</li>
  *   <li>{@link #ALL} — implies all specific privileges on the object</li>

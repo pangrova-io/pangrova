@@ -4,6 +4,7 @@ import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
+import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
@@ -36,6 +37,23 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
     NativeIndexCoverageReadMetadata(QualifiedTableName name, SnapshotAwareMetadata snapshots) {
         this.name = name;
         this.snapshots = snapshots;
+    }
+
+    @Override
+    public Optional<ConnectorIndexCapabilities> getIndexSupport() {
+        return Optional.of(new ConnectorIndexCapabilities() {
+            @Override
+            public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
+                return Optional.of(snapshots);
+            }
+
+            @Override
+            public Optional<String> emptySelectedSourceIdentity(ConnectorReadSelection source) {
+                assertThat(source.handle()).isInstanceOf(Handle.class);
+                assertThat(source.sourceIdentity()).isEqualTo(((Handle) source.handle()).snapshot());
+                return Optional.of("fixture-items-owner");
+            }
+        });
     }
 
     @Override

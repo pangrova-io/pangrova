@@ -82,7 +82,8 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
         if (sizeBytes < 0 || sha256 == null || sha256.length != SHA256_BYTES) {
             throw new IllegalArgumentException("Object creation requires size and SHA-256");
         }
-        var request = PutObjectRequest.builder().bucket(bucket).key(objectKey(key))
+        var request = PutObjectRequest.builder().bucket(bucket)
+                .expectedBucketOwner(location.profile().expectedBucketOwner()).key(objectKey(key))
                 .checksumSHA256(Base64.getEncoder().encodeToString(sha256))
                 .metadata(Map.copyOf(tags)).overrideConfiguration(config -> {
                     config.putHeader("If-None-Match", "*");
@@ -111,6 +112,7 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
         if (!scopeSha256.equals(version.scopeSha256())) throw new IllegalArgumentException("Foreign namespace");
         try {
             var response = client.headObject(HeadObjectRequest.builder().bucket(bucket)
+                    .expectedBucketOwner(location.profile().expectedBucketOwner())
                     .key(objectKey(version.key())).versionId(version.versionId()).build());
             if (!version.versionId().equals(response.versionId()) || Boolean.TRUE.equals(response.deleteMarker())) {
                 throw new IllegalStateException("Provider returned metadata of a different object version");
@@ -125,7 +127,8 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
     @Override
     public InputStream open(String key, long size) {
         if (size < 0) throw new IllegalArgumentException("Object size must not be negative");
-        var response = client.getObject(GetObjectRequest.builder().bucket(bucket).key(objectKey(key)).build());
+        var response = client.getObject(GetObjectRequest.builder().bucket(bucket)
+                .expectedBucketOwner(location.profile().expectedBucketOwner()).key(objectKey(key)).build());
         if (!Long.valueOf(size).equals(response.response().contentLength())) {
             response.abort();
             throw mismatch();
@@ -141,7 +144,8 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
     @Override
     public boolean matches(String key, long sizeBytes, byte[] sha256) {
         var response = client.headObject(HeadObjectRequest.builder()
-                .bucket(bucket).key(objectKey(key)).checksumMode(ChecksumMode.ENABLED).build());
+                .bucket(bucket).expectedBucketOwner(location.profile().expectedBucketOwner())
+                .key(objectKey(key)).checksumMode(ChecksumMode.ENABLED).build());
         String expected = Base64.getEncoder().encodeToString(sha256);
         return Long.valueOf(sizeBytes).equals(response.contentLength()) && expected.equals(response.checksumSHA256());
     }
@@ -157,7 +161,8 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
         var objects = versions.stream().map(version -> ObjectIdentifier.builder()
                 .key(objectKey(version.key())).versionId(version.versionId()).build()).toList();
         var response = client.deleteObjects(DeleteObjectsRequest.builder()
-                .bucket(bucket).delete(Delete.builder().objects(objects).quiet(true).build()).build());
+                .bucket(bucket).expectedBucketOwner(location.profile().expectedBucketOwner())
+                .delete(Delete.builder().objects(objects).quiet(true).build()).build());
         if (!response.errors().isEmpty()) {
             var first = response.errors().get(0);
             throw new IllegalStateException("shuffle object cleanup failed for "
@@ -173,7 +178,8 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
         }
         String fullPrefix = directory(keyPrefix);
         var response = client.listObjectVersions(ListObjectVersionsRequest.builder()
-                .bucket(bucket).prefix(fullPrefix).maxKeys(limit).build());
+                .bucket(bucket).expectedBucketOwner(location.profile().expectedBucketOwner())
+                .prefix(fullPrefix).maxKeys(limit).build());
         List<Version> versions = new ArrayList<>();
         response.versions().forEach(version -> versions.add(storedVersion(
                 fullPrefix, version.key(), version.versionId(), false)));

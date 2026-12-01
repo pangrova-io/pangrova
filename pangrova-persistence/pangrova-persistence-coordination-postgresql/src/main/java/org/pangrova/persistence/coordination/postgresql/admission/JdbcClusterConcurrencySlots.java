@@ -13,7 +13,11 @@ public final class JdbcClusterConcurrencySlots implements ClusterConcurrencySlot
 
     private final DataSource dataSource;
 
-    /** @param dataSource shared PostgreSQL authority, whose failures never mean zero usage */
+    /**
+     * Creates the shared PostgreSQL concurrency-slot authority.
+     *
+     * @param dataSource shared PostgreSQL authority, whose failures never mean zero usage
+     */
     public JdbcClusterConcurrencySlots(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource");
         verifyAuthority(dataSource);

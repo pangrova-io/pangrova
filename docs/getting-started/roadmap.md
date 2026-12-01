@@ -55,7 +55,24 @@ Measure the actual packaged runtime using the
 | Object and file storage | Stage/Volume access, FILE references, and storage provider components | Explicit catalog/tenant storage authority; version and checksum receipts; directory metadata; resumable imports, bounded verified byte/range access, consistent S3 and OSS object-store capabilities and format qualification matrix. [File storage](../architecture/file-storage.md) |
 | Durable metadata | Publication, journal, leases, generation manifests and snapshot retention | One authoritative commit/retention decision per resource; exact owner fencing, recovery of uncertain effects, complete reachability, and version-specific reclamation. |
 | Native execution | Calcite planning, Velox Workers, canonical task protocols, Arrow Flight and distributed writes | Consistent execution/commit/drain behavior across query, indexing, ingestion, derived data and maintenance; bounded resource and failure handling. [Architecture](../architecture/overview.md) |
-| Access and governance | SQL/CLI/JDBC/REST paths and authorization components | Complete authenticated SDK streaming, cancellation, current permissions, tenant isolation, row/column policies, audit and lineage at every relevant entry point. |
+| Access and governance | SQL/CLI/JDBC/REST and installable Python SDK paths, Arrow result streaming, query lifecycle and authorization components | Qualify authenticated streaming, cancellation, current permissions, tenant isolation, row/column policies, audit and lineage across independent deployed services and every relevant entry point. |
+
+**Official format SDK interoperability:**
+
+- Use the published Apache Iceberg 1.12.0 SDK, not a Pangrova-built replacement.
+  The connector scopes JDBC bootstrap metadata to the exact physical catalog and
+  schema, including literal pattern characters and case. Local PostgreSQL and
+  real Iceberg Parquet verification cover isolated schemas and concurrent V0-to-V1
+  initialization. Independently hosted catalog startup remains a release gate.
+- Preserve standard Avro FIXED byte representation and distinguish ordinary data
+  columns from manifest partition fields. The official public Avro data codec
+  passes independent byte/projection checks. The 1.12.0 internal FIXED partition
+  manifest encoding does not pass an independent Apache Avro decoder. Block
+  affected physical partition writes and selected manifest reads; qualify them
+  only after interoperable upstream behavior is verified. Ordinary FIXED data
+  columns and non-FIXED partition results, such as bucket, remain independent.
+  Ordinary Avro data scans are a separate unsupported execution route; the
+  existing metadata Avro path is not ordinary data-file support.
 
 **Acceptance:** independently deployed Coordinator and Workers against real,
 configured storage and metadata services; reproduce exact data and metadata
@@ -76,8 +93,12 @@ not imply an exact count, stable order or resumable split cursor. The initial
 snapshot cohort covers one retained Iceberg source or accepted managed Lance
 source with a deterministic projection or filter. Managed Lance has an
 independently deployed test gate; hosted production qualification is pending.
-Paimon, multiple retained sources, stable split ordering and resumable cursors
-remain separately gated targets.
+Paimon retained-source ownership, selected SDK schema/file inspection and
+protected physical source compilation have private local verification; public
+Paimon Dataset enrollment, Native read and Flight delivery remain gated.
+Multi-source enrollment and protected compilation are also private; public
+multi-source publication and reads, stable split ordering and resumable snapshot
+cursors remain separately gated targets.
 See the [Dataset read strategy ADR](../architecture/training-dataset-read-adr.md)
 for the proposed contracts and ownership boundaries.
 
@@ -103,11 +124,14 @@ for the proposed contracts and ownership boundaries.
   count or ordering from estimates. A normal snapshot read reopens from the
   beginning; a materialized read can reopen an exact ordinal range. Reopening
   requires the same identity, active retention and current authorization.
-- **Client integration:** an installable Python SDK and Arrow interoperability
-  are the priority alongside existing clients. Supply small reference examples
-  for external PyTorch, Hugging Face or other data-loading frameworks. Those
-  frameworks own data-loader topology, shuffle, training and model checkpoint
-  semantics; Pangrova exposes the verifiable data access boundary.
+- **Client integration:** the installable Python SDK and Arrow result streaming
+  have source and installed-wheel fixture verification on Python 3.10 and 3.12,
+  alongside existing clients. The external PyTorch consumer and
+  [same-revision acceptance instructions](clients/python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
+  are available; a successful independent deployed high-volume run is still
+  required. PyTorch, Hugging Face and other external frameworks own data-loader
+  topology, shuffle, training and model checkpoint semantics; Pangrova exposes
+  the verifiable data access boundary.
 
 **Acceptance:** publish and inspect a curated dataset without unnecessary
 copies, read it through public SDK/Flight entry points, and reproduce its
