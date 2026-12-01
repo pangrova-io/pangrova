@@ -96,10 +96,57 @@ provider. `stage_url(location)` returns a stable link scoped to the configured
 Coordinator origin and current object path; access requires authorization
 again. Neither URL is an immutable historical-version receipt.
 
+## Seekable loading of large media containers
+
+For a consumer that uses random access (for example a ZIP64 reader), use the
+same authorized FILE plane without downloading the entire object:
+
+```python
+import hashlib
+import zipfile
+
+version = files.stat(location)  # current-object version, not historical access
+with files.open_seekable(version, window_bytes=256 * 1024,
+                         max_read_bytes=1024 * 1024) as source:
+    with zipfile.ZipFile(source) as corpus:
+        for entry in corpus.infolist():
+            digest = hashlib.sha256()
+            with corpus.open(entry) as media:
+                while chunk := media.read(64 * 1024):
+                    digest.update(chunk)
+            print(entry.filename, digest.hexdigest())
+```
+
+The read-only binary adapter implements seek, tell, bounded read and readinto.
+It holds one aligned local window (1 MiB default, configurable up to 8 MiB).
+A cache miss obtains a fresh signed grant and checks the original observed
+object version with the same conditional range operation. Cache hits only
+reuse previously delivered exact bytes. It never switches to a new current
+version or attempts historical access. A failed cross-window read leaves its
+cursor unchanged; discard an output buffer from a failed readinto. A read
+that could return more than the configured per-call bound (8 MiB default),
+including unbounded read/readall of a large remainder, is rejected before
+allocation or network access. readinto returns at most that bound, and
+collecting all lines is unsupported. Consumers must also bound their own
+decoded-media buffers; the adapter cannot limit allocations made by other
+libraries or unbounded wrappers.
+
+For sequential full-object transfer, continue to use `open_range` and process
+one chunk at a time. A decoder that requires a local OS file descriptor or a
+whole large object in memory is not compatible with this adapter.
+
+The SDK's file-backed loopback test constructs a real sparse ZIP64 object
+larger than 100 GiB with valid PNG, PCM WAV and UTF-8 document entries beyond
+the 32-bit offset boundary. It verifies the normal Python ZIP/WAV readers,
+exact returned media content and bounded network windows. This proves
+random-access loading of a large logical object, not a full 100 GiB transfer,
+real S3/OSS deployment, or remote decoding performance.
+
 ## Upload a large file without collecting it in memory
 
 The executable example `examples/python/stream_file.py` supports an explicit
-multipart upload of a local nonempty file and a conditional streamed download.
+multipart upload of a local nonempty file, an explicit content-bound resume,
+and a conditional streamed download.
 Its upload adapter uses the real Worker begin/part/complete/abort endpoints.
 It does not issue storage credentials, invent an upload status operation, or
 implicitly retry writes.
@@ -114,20 +161,45 @@ python examples/python/stream_file.py \
 
 The source length is known before opening the session. The Worker offers
 64 MiB parts in the current cohort; the SDK streams one part at a time using
-bounded reads (1 MiB default, at most 8 MiB), keeps only exact provider part
-metadata, and requests a fresh signed write grant before each operation.
-Part count is bounded to 10,000. The source must remain unchanged and the
-caller must preserve the receipt securely.
+bounded reads (1 MiB default, at most 8 MiB), and requests a fresh signed
+write grant before each operation. Part count is bounded to 10,000.
+
+Before sending any part, the example calls
+`files.bind_upload_source(receipt, source, save)`. This performs one bounded
+local scan, rewinds the source and persists its SHA-256 and one digest per
+part alongside the original upload token. Each subsequent PUT checks the
+digest of the actual bytes it streams before acknowledging that part.
+The manifest is a client-side source commitment, not an independently
+verified provider content digest. A bound receipt must be preserved unchanged;
+unbound receipts establish length only, not content identity.
+
+An explicitly interrupted upload may resume from its last acknowledged part
+if the original server session is still available and no part or completion
+has an uncertain outcome:
+
+```bash
+python examples/python/stream_file.py \
+  --kind stages --catalog lake --schema media --space landing \
+  --path videos/inspection.mp4 --worker-origin https://worker.example.test:8081 \
+  resume-upload --source /approved/inspection.mp4 --receipt /private/new-upload-receipt.json
+```
+
+The example restores the original manifest and seeks to the acknowledged
+offset. It never replaces the source commitment or retransmits acknowledged
+parts. It verifies each remaining part against the original digest, so a
+same-length replacement or mutation cannot be acknowledged as original
+content. This does not re-read already verified, acknowledged parts.
 
 The receipt captures acknowledged parts and records intent before every part
 and completion request. The caller saves it atomically through the provided
-callback. If a part's response is ambiguous, the receipt remains marked
-uncertain and the adapter blocks accidental repeat/complete. The caller may
+callback. If a part's response is ambiguous or streamed bytes differ from
+the bound digest, the receipt remains marked uncertain and the adapter
+blocks accidental repeat/complete. The caller may
 explicitly abort a pre-completion session. If completion was attempted but
 the response is uncertain, both repeat completion and abort are blocked:
 reconcile operator/provider evidence instead. The existing Worker protocol
 does not expose a durable upload status/list-parts operation; a local receipt
-is not proof of restart-safe resumption. A successful response is an exact
+does not establish provider- or Worker-restart recovery. A successful response is an exact
 provider version receipt, which the caller may verify using conditional read.
 
 ## Submit a managed Stage import

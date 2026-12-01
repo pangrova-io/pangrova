@@ -166,7 +166,7 @@ public final class FlightResultFetcher implements AutoCloseable {
         try {
             Location location = resolveLocation(endpoint);
             lease = lifecycle.client(poolKey(endpoint), () -> buildClient(location));
-            stream = lifecycle.stream(openStream(lease.client(), endpoint, deadlineEpochMs), batchReadExecutor);
+            stream = lifecycle.stream(lease, openStream(lease.client(), endpoint, deadlineEpochMs), batchReadExecutor);
             var cursor = new FlightCursor(endpoint, deadlineEpochMs, operation, lease, stream);
             cursor.prime();
             return cursor;

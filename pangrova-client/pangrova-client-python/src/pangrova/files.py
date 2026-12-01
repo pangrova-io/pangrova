@@ -6,7 +6,11 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+import hashlib
+import io
 import json
+from operator import index
+import re
 from typing import BinaryIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
@@ -15,6 +19,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 from http.client import HTTPException
 import ssl
 
+from ._file_identity import bounded_identity_text, file_space_name, relative_object_path
 from ._http import _NoRedirect, _read_bounded, RestTransport
 from .client import Client, _positive
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, _close_preserving
@@ -26,15 +31,8 @@ _MAX_PART_BYTES = 64 * 1024 * 1024
 _MAX_PARTS = 10_000
 _MAX_CONTROL_BYTES = 4 * 1024 * 1024
 _MAX_SINGLE_PUT_BYTES = 5 * 1024 * 1024 * 1024
-
-
-def _relative(value: str, *, allow_empty: bool = False) -> None:
-    if allow_empty and value == "":
-        return
-    if (type(value) is not str or not value or value != value.strip()
-            or any(c in "%\\?#" or ord(c) < 32 or ord(c) == 127 for c in value)
-            or any(part in ("", ".", "..") for part in value.split("/"))):
-        raise ValueError("FILE path must be a normalized relative object path")
+_MAX_CHECKPOINT_RANGE_BYTES = 64 * 1024 * 1024
+_MAX_I64 = (1 << 63) - 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +48,7 @@ class FileSpace:
         if self.kind not in ("stages", "volumes"):
             raise ValueError("File kind must be stages or volumes")
         for value in (self.catalog, self.schema, self.space):
-            if (type(value) is not str or not value.strip() or value in (".", "..")
-                    or any(c in "/\\?#" or ord(c) < 32 or ord(c) == 127 for c in value)):
+            if not file_space_name(value):
                 raise ValueError("Invalid file-space identifier")
 
     @property
@@ -68,7 +65,8 @@ class FileLocation(FileSpace):
 
     def __post_init__(self) -> None:
         FileSpace.__post_init__(self)
-        _relative(self.path)
+        if not relative_object_path(self.path):
+            raise ValueError("FILE path must be a normalized relative object path")
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,7 +75,11 @@ class _ListingPrefix(FileSpace):
 
     def __post_init__(self) -> None:
         FileSpace.__post_init__(self)
-        _relative(self.path, allow_empty=True)
+        if not relative_object_path(self.path, allow_empty=True):
+            raise ValueError("FILE prefix must be an exact normalized relative path")
+
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,20 +95,105 @@ class FileVersion:
     def __post_init__(self) -> None:
         if not isinstance(self.location, FileLocation):
             raise ValueError("File location is required")
-        if type(self.version) is not str or not self.version.strip() or self.version == "null":
+        if not bounded_identity_text(self.version) or self.version == "null":
             raise ValueError("A real provider version is required")
-        if type(self.size) is not int or self.size < 0:
-            raise ValueError("A nonnegative object size is required")
-        if any(value is not None and type(value) is not str for value in (self.etag, self.content_type)):
+        if type(self.size) is not int or not 0 <= self.size <= _MAX_I64:
+            raise ValueError("A nonnegative signed 64-bit object size is required")
+        if any(value is not None and not bounded_identity_text(value)
+               for value in (self.etag, self.content_type)):
             raise ValueError("Invalid FILE metadata representation")
-        if self.etag is not None and any(ord(c) < 32 or ord(c) == 127 for c in self.etag):
-            raise ValueError("Invalid FILE entity tag")
 
     @property
     def strong_etag(self) -> str | None:
         if self.etag is None or self.etag.startswith('W/"'):
             return None
         return self.etag if self.etag.startswith('"') else '"' + self.etag + '"'
+
+
+@dataclass(frozen=True, slots=True)
+class FileRangeCheckpoint:
+    """Application-confirmed byte progress within one observed FILE range.
+
+    Persist only after the application durably consumes the specified bytes.
+    This value is not an access grant, server receipt or proof of historical
+    retention. Resume in the original deployment and logical file space; the
+    ordinary FILE service reauthorizes and checks the saved current version
+    on each new range. Never substitute a fresh stat of a changed object.
+    """
+
+    version: FileVersion
+    start: int
+    stop: int
+    next_offset: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.version, FileVersion) or self.version.size > _MAX_I64:
+            raise ValueError("FILE checkpoint requires an observed signed 64-bit file size")
+        if (any(type(value) is not int for value in (self.start, self.stop, self.next_offset))
+                or not 0 <= self.start <= self.next_offset <= self.stop <= self.version.size):
+            raise ValueError("FILE checkpoint offset must lie within the original byte range")
+        if self.start == self.stop and self.version.size != 0:
+            raise ValueError("FILE checkpoint range must be nonempty for a nonempty object")
+
+    @classmethod
+    def begin(cls, version: FileVersion, *, start: int = 0, stop: int | None = None) -> FileRangeCheckpoint:
+        """Start at the original range's first byte, without issuing a read."""
+        if not isinstance(version, FileVersion):
+            raise ValueError("An observed FileVersion is required")
+        return cls(version, start, version.size if stop is None else stop, start)
+
+    @property
+    def complete(self) -> bool:
+        return self.next_offset == self.stop
+
+    def advance(self, start: int, stop: int) -> FileRangeCheckpoint:
+        """Return a new value for a caller-confirmed contiguous byte interval."""
+        if (type(start) is not int or type(stop) is not int
+                or start != self.next_offset or not start < stop <= self.stop):
+            raise ValueError("Confirmed bytes must advance the exact contiguous FILE checkpoint")
+        return replace(self, next_offset=stop)
+
+    def next_window(self, max_bytes: int = _MAX_CHECKPOINT_RANGE_BYTES) -> tuple[int, int] | None:
+        """Plan one bounded half-open interval; an exhausted range requires no I/O."""
+        if type(max_bytes) is not int or not 1 <= max_bytes <= _MAX_CHECKPOINT_RANGE_BYTES:
+            raise ValueError("FILE checkpoint window must be between 1 byte and 64 MiB")
+        if self.complete:
+            return None
+        return self.next_offset, min(self.stop, self.next_offset + max_bytes)
+
+    def to_dict(self) -> dict:
+        """Versioned JSON-compatible metadata, without URLs, grants or credentials."""
+        location = self.version.location
+        return {
+            "checkpoint_version": 1,
+            "file": {
+                "location": {"kind": location.kind, "catalog": location.catalog, "schema": location.schema,
+                             "space": location.space, "path": location.path},
+                "version": self.version.version, "size": self.version.size, "etag": self.version.etag,
+                "content_type": self.version.content_type,
+            },
+            "range": {"start": self.start, "stop": self.stop},
+            "next_offset": self.next_offset,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: dict) -> FileRangeCheckpoint:
+        """Restore trusted application state, rejecting malformed/unknown encodings."""
+        if (type(payload) is not dict or set(payload) != {"checkpoint_version", "file", "range", "next_offset"}
+                or type(payload["checkpoint_version"]) is not int or payload["checkpoint_version"] != 1):
+            raise ValueError("Unsupported FILE checkpoint encoding")
+        file, logical = payload["file"], payload["range"]
+        if (type(file) is not dict or set(file) != {"location", "version", "size", "etag", "content_type"}
+                or type(file["location"]) is not dict
+                or set(file["location"]) != {"kind", "catalog", "schema", "space", "path"}
+                or type(logical) is not dict or set(logical) != {"start", "stop"}):
+            raise ValueError("Malformed FILE checkpoint identity or range")
+        try:
+            version = FileVersion(FileLocation(**file["location"]), file["version"], file["size"],
+                                  file["etag"], file["content_type"])
+            return cls(version, logical["start"], logical["stop"], payload["next_offset"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Malformed FILE checkpoint") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +208,7 @@ class FileEntry:
     provider_version: str | None
     md5: str | None
     head_observed: bool = False
+    immutable_version_id: str | None = None
 
     @classmethod
     def from_wire(cls, space: FileSpace, body: dict, *, head_observed: bool = False) -> FileEntry:
@@ -131,9 +219,14 @@ class FileEntry:
             if size < 0:
                 raise ProtocolError("Invalid FILE size")
             values = [body.get(key) for key in ("etag", "contentType", "providerVersion", "md5")]
-            if any(value is not None and (type(value) is not str or not value.strip()) for value in values):
+            if any(value is not None and not bounded_identity_text(value) for value in values):
                 raise ProtocolError("Invalid FILE metadata field")
-            return cls(location, size, text(body.get("lastModified"), "FILE modification time"), *values, head_observed)
+            immutable = body.get("immutableVersionId")
+            if immutable is not None and (type(immutable) is not str or not immutable.strip()
+                                          or immutable == "null" or immutable != values[2]):
+                raise ProtocolError("Immutable FILE version differs from provider metadata")
+            return cls(location, size, text(body.get("lastModified"), "FILE modification time"), *values,
+                       head_observed, immutable)
         except ValueError as exc:
             raise ProtocolError("Invalid FILE entry identity") from exc
 
@@ -143,7 +236,7 @@ class FileEntry:
         try:
             return FileVersion(self.location, self.provider_version, self.size, self.etag, self.content_type)
         except ValueError as exc:
-            raise ProtocolError("FILE backend did not prove an immutable current version") from exc
+            raise ProtocolError("FILE backend did not prove a current conditional version") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +538,35 @@ class FileClient:
             finally:
                 stream.close()
 
+    @contextmanager
+    def open_checkpoint(self, checkpoint: FileRangeCheckpoint, *,
+                        max_bytes: int = _MAX_CHECKPOINT_RANGE_BYTES) -> Iterator[Iterator[bytes]]:
+        """Stream one bounded checkpoint window under a fresh conditional read.
+
+        Neither receiving a chunk nor reaching EOF advances the immutable
+        checkpoint. The caller confirms only its durably consumed bytes.
+        An already completed checkpoint opens no grant or Worker request.
+        """
+        if not isinstance(checkpoint, FileRangeCheckpoint):
+            raise ValueError("A FILE range checkpoint is required")
+        window = checkpoint.next_window(max_bytes)
+        if window is None:
+            yield iter(())
+            return
+        with self.open_range(checkpoint.version, start=window[0], stop=window[1]) as chunks:
+            yield chunks
+
+    def open_seekable(self, version: FileVersion, *, window_bytes: int = 1024 * 1024,
+                      max_read_bytes: int = _MAX_CHUNK_BYTES) -> SeekableFileReader:
+        """Open a bounded, read-only binary file-like adapter for range-aware consumers.
+
+        Each new window uses the existing signed version-conditional range API.
+        No URL, storage key or historical provider access is exposed. Consumers
+        must close the reader and avoid unbounded buffering outside the SDK.
+        """
+        self._client._require_open()
+        return SeekableFileReader(self, version, window_bytes, max_read_bytes)
+
     @staticmethod
     def _control_payload(grant: _Grant, body: dict) -> bytes:
         payload = {"descriptor": grant.descriptor, "signature": grant.signature} | body
@@ -496,12 +618,31 @@ class FileClient:
             # Do not use an invalid receipt for transfer or infer successful abort.
             raise ProtocolError("Invalid multipart session receipt") from exc
 
+    def bind_upload_source(self, receipt: MultipartReceipt, source: BinaryIO,
+                           persist: Callable[[MultipartReceipt], None]) -> MultipartReceipt:
+        """Freeze a caller-owned local source digest manifest before sending any part.
+
+        Reads the seekable binary source once in bounded chunks and rewinds it.
+        The callback must durably preserve this manifest with the upload token.
+        Existing size-only receipts cannot retroactively claim content evidence.
+        """
+        receipt.require_active()
+        if receipt.parts or receipt.source_manifest is not None:
+            raise ValueError("Bind the source exactly once before uploading any parts")
+        manifest = _capture_source_manifest(source, receipt.total_bytes, receipt.part_size, self._chunk_bytes)
+        receipt.require_active()
+        bound = replace(receipt, source_manifest=manifest)
+        persist(bound)
+        return bound
+
     def upload_next_part(self, receipt: MultipartReceipt, source: BinaryIO,
                          persist: Callable[[MultipartReceipt], None]) -> MultipartReceipt:
         """Send one sequential part from a seekable source, with bounded reads.
 
         The callback must durably persist intent before each request and the
-        accepted receipt before advancing. No implicit retry after ambiguity.
+        accepted receipt before advancing. A bound source manifest also checks
+        the SHA-256 of the actual streamed part before recording acceptance.
+        Unbound legacy receipts verify length only. No implicit retry after ambiguity.
         """
         receipt.require_active()
         if receipt.accepted_bytes >= receipt.total_bytes:
@@ -516,7 +657,9 @@ class FileClient:
             raise ValueError("Source size differs from the exact declared upload length")
         part_number = len(receipt.parts) + 1
         length = min(receipt.part_size, receipt.total_bytes - receipt.accepted_bytes)
-        body = _PartStream(source, length, self._chunk_bytes)
+        expected_sha256 = (None if receipt.source_manifest is None
+                           else receipt.source_manifest.part_sha256[part_number - 1])
+        body = _PartStream(source, length, self._chunk_bytes, expected_sha256)
         grant = self._grant(receipt.location, "write")
         attempted = replace(receipt, part_attempted=part_number)
         persist(attempted)
@@ -531,6 +674,8 @@ class FileClient:
                                  integer(result.get("size"), "multipart part length"))
             if part.number != part_number or part.size != length or body.remaining != 0:
                 raise ProtocolError("Multipart provider receipt differs from the exact sent part")
+            verified_sha256 = body.verify_source()
+            part = replace(part, source_sha256=verified_sha256)
             accepted = replace(receipt, parts=receipt.parts + (part,))
             persist(accepted)
             return accepted
@@ -574,6 +719,171 @@ class FileClient:
                 raise ProtocolError("Unexpected multipart abort status")
 
 
+class SeekableFileReader(io.RawIOBase):
+    """One bounded local window of previously authorized, exact-version FILE bytes.
+
+    Reads on a cache miss acquire a fresh grant and check the original current
+    object version. Already buffered bytes are local observations, not a new
+    grant or an authorization refresh. A failed read never advances position;
+    the caller must discard any partially modified readinto buffer.
+    """
+
+    def __init__(self, files: FileClient, version: FileVersion, window_bytes: int, max_read_bytes: int):
+        super().__init__()
+        if not isinstance(version, FileVersion):
+            raise TypeError("An observed FileVersion is required")
+        if any(type(bound) is not int or not 0 < bound <= _MAX_CHUNK_BYTES
+               for bound in (window_bytes, max_read_bytes)):
+            raise ValueError("FILE reader window and read bounds must be between 1 byte and 8 MiB")
+        self._files = files
+        self._version = version
+        self._window_bytes = window_bytes
+        self._max_read_bytes = max_read_bytes
+        self._position = 0
+        self._window_start = 0
+        self._window = bytearray()
+
+    def _require_open(self) -> None:
+        if self.closed:
+            raise ValueError("I/O operation on closed FILE reader")
+        self._files._client._require_open()
+
+    def readable(self) -> bool:
+        self._require_open()
+        return True
+
+    def seekable(self) -> bool:
+        self._require_open()
+        return True
+
+    def tell(self) -> int:
+        self._require_open()
+        return self._position
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        self._require_open()
+        offset = index(offset)
+        if whence == io.SEEK_SET:
+            position = offset
+        elif whence == io.SEEK_CUR:
+            position = self._position + offset
+        elif whence == io.SEEK_END:
+            position = self._version.size + offset
+        else:
+            raise ValueError("Invalid FILE seek origin")
+        if position < 0:
+            raise ValueError("Negative FILE seek position")
+        self._position = position
+        return position
+
+    def _available(self) -> int:
+        return max(0, self._version.size - self._position)
+
+    def _bounded_count(self, size: int) -> int:
+        self._require_open()
+        size = index(size)
+        available = self._available()
+        count = available if size < 0 else min(size, available)
+        if count > self._max_read_bytes:
+            raise ValueError("FILE read exceeds the configured byte bound; use bounded reads or open_range")
+        return count
+
+    def read(self, size: int = -1) -> bytes:
+        count = self._bounded_count(size)
+        output = bytearray(count)
+        with memoryview(output) as target:
+            self._copy(target)
+        return bytes(output)
+
+    def readall(self) -> bytes:
+        return self.read()
+
+    def readinto(self, buffer) -> int:
+        self._require_open()
+        with memoryview(buffer) as original:
+            if original.readonly:
+                raise TypeError("FILE readinto requires a writable buffer")
+            with original.cast("B") as target:
+                count = min(len(target), self._available(), self._max_read_bytes)
+                with target[:count] as selected:
+                    self._copy(selected)
+                return count
+
+    def readline(self, size: int = -1) -> bytes:
+        # Preserve bounded binary readline without silently accumulating an
+        # arbitrarily large line. A caller may pass an explicit maximum size.
+        count = self._bounded_count(size)
+        start = self._position
+        data = bytearray()
+        try:
+            while len(data) < count:
+                position = start + len(data)
+                self._fill_window(position)
+                offset = position - self._window_start
+                stop = min(len(self._window), offset + count - len(data))
+                newline = self._window.find(b"\n", offset, stop)
+                if newline >= 0:
+                    stop = newline + 1
+                with memoryview(self._window) as window:
+                    data.extend(window[offset:stop])
+                if newline >= 0:
+                    break
+        except BaseException:
+            self._clear_window()
+            raise
+        self._position = start + len(data)
+        return bytes(data)
+
+    def readlines(self, hint: int = -1):
+        raise io.UnsupportedOperation("Use bounded FILE reads or open_range instead of collecting lines")
+
+    def _clear_window(self) -> None:
+        self._window = bytearray()
+        self._window_start = 0
+
+    def _fill_window(self, position: int) -> None:
+        if self._window_start <= position < self._window_start + len(self._window):
+            return
+        self._clear_window()
+        start = position // self._window_bytes * self._window_bytes
+        stop = min(start + self._window_bytes, self._version.size)
+        fetched = bytearray(stop - start)
+        offset = 0
+        with self._files.open_range(self._version, start=start, stop=stop) as chunks:
+            for chunk in chunks:
+                if not chunk or len(chunk) > len(fetched) - offset:
+                    raise ProtocolError("FILE reader received bytes outside its exact window")
+                fetched[offset:offset + len(chunk)] = chunk
+                offset += len(chunk)
+        if offset != len(fetched):
+            raise ProtocolError("FILE reader did not receive its complete exact window")
+        self._window = fetched
+        self._window_start = start
+
+    def _copy(self, target: memoryview) -> None:
+        # Commit the new cursor only after all required windows have succeeded.
+        copied = 0
+        start = self._position
+        try:
+            while copied < len(target):
+                position = start + copied
+                self._fill_window(position)
+                offset = position - self._window_start
+                count = min(len(target) - copied, len(self._window) - offset)
+                with memoryview(self._window) as window:
+                    target[copied:copied + count] = window[offset:offset + count]
+                copied += count
+        except BaseException:
+            self._clear_window()
+            raise
+        self._position = start + copied
+
+    def close(self) -> None:
+        if not self.closed:
+            self._clear_window()
+        super().close()
+
+
 def _version_from_stat(location: FileLocation, body: dict) -> FileVersion:
     if body.get("path") != location.path:
         raise ProtocolError("FILE metadata path differs from authorized path")
@@ -581,7 +891,76 @@ def _version_from_stat(location: FileLocation, body: dict) -> FileVersion:
         return FileVersion(location, text(body.get("providerVersion"), "FILE provider version"),
                            integer(body.get("size"), "FILE size"), body.get("etag"), body.get("contentType"))
     except ValueError as exc:
-        raise ProtocolError("FILE backend did not prove an immutable current version") from exc
+        raise ProtocolError("FILE backend did not prove a current conditional version") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class MultipartSourceManifest:
+    """Local content commitment, independent of the provider ETag or upload acceptance."""
+
+    total_bytes: int
+    part_size: int
+    sha256: str
+    part_sha256: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if (type(self.part_size) is not int or not 0 < self.part_size <= _MAX_PART_BYTES
+                or type(self.total_bytes) is not int or not 0 < self.total_bytes <= self.part_size * _MAX_PARTS):
+            raise ValueError("Invalid multipart source manifest length")
+        if type(self.sha256) is not str or _SHA256_HEX.fullmatch(self.sha256) is None:
+            raise ValueError("Invalid multipart source SHA-256")
+        if (not isinstance(self.part_sha256, (list, tuple))
+                or len(self.part_sha256) != (self.total_bytes + self.part_size - 1) // self.part_size
+                or any(type(digest) is not str or _SHA256_HEX.fullmatch(digest) is None
+                       for digest in self.part_sha256)):
+            raise ValueError("Invalid multipart source part digests")
+        object.__setattr__(self, "part_sha256", tuple(self.part_sha256))
+
+    def to_dict(self) -> dict:
+        return {"version": 1, "totalBytes": self.total_bytes, "partSize": self.part_size,
+                "sha256": self.sha256, "partSha256": list(self.part_sha256)}
+
+    @classmethod
+    def from_dict(cls, value: dict) -> MultipartSourceManifest:
+        if (type(value) is not dict or set(value) != {"version", "totalBytes", "partSize", "sha256", "partSha256"}
+                or type(value["version"]) is not int or value["version"] != 1):
+            raise ValueError("Unsupported multipart source manifest")
+        return cls(value["totalBytes"], value["partSize"], value["sha256"], value["partSha256"])
+
+
+def _capture_source_manifest(source: BinaryIO, total: int, part_size: int, chunk_bytes: int) -> MultipartSourceManifest:
+    if not source.seekable() or source.tell() != 0:
+        raise ValueError("Multipart source must be seekable at its beginning before binding")
+    primary = None
+    try:
+        source.seek(0, 2)
+        if source.tell() != total:
+            raise ValueError("Multipart source length differs from the declared upload")
+        source.seek(0)
+        whole = hashlib.sha256()
+        parts = []
+        remaining = total
+        while remaining:
+            part = hashlib.sha256()
+            unread = min(remaining, part_size)
+            remaining -= unread
+            while unread:
+                count = min(unread, chunk_bytes)
+                data = source.read(count)
+                if not isinstance(data, bytes) or not data or len(data) > count:
+                    raise IOError("Multipart source ended or returned invalid bytes during binding")
+                whole.update(data)
+                part.update(data)
+                unread -= len(data)
+            parts.append(part.hexdigest())
+        if source.read(1) != b"":
+            raise ValueError("Multipart source length changed during binding")
+        return MultipartSourceManifest(total, part_size, whole.hexdigest(), tuple(parts))
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        _close_preserving(lambda: source.seek(0), primary)
 
 
 @dataclass(frozen=True, slots=True)
@@ -589,6 +968,7 @@ class MultipartPart:
     number: int
     etag: str
     size: int
+    source_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.number) is not int or not 1 <= self.number <= _MAX_PARTS:
@@ -597,18 +977,32 @@ class MultipartPart:
             raise ValueError("Invalid multipart part ETag")
         if type(self.size) is not int or not 0 < self.size <= _MAX_PART_BYTES:
             raise ValueError("Invalid multipart part size")
+        if self.source_sha256 is not None and (type(self.source_sha256) is not str
+                                               or _SHA256_HEX.fullmatch(self.source_sha256) is None):
+            raise ValueError("Invalid multipart acknowledged source digest")
 
     def to_wire(self) -> dict:
+        # Only the existing provider receipt is transmitted to multipart/complete.
         return {"partNumber": self.number, "etag": self.etag, "size": self.size}
+
+    def to_receipt(self) -> dict:
+        value = self.to_wire()
+        if self.source_sha256 is not None:
+            value["sourceSha256"] = self.source_sha256
+        return value
 
 
 @dataclass(frozen=True, slots=True)
 class MultipartReceipt:
     """Caller-owned upload receipt; upload ID is sensitive, not server status.
 
-    Persist securely after each accepted part. This preserves the observed
-    receipts, not proof that an unacknowledged request was absent. There is
-    no public server list/status operation for multipart reconciliation.
+    Persist securely after binding a source and after each accepted part.
+    A bound manifest commits the bytes the SDK observed locally; verified
+    per-part digests accompany the existing provider receipts. Legacy unbound
+    receipts prove only length/acknowledgement, not unchanged source content.
+    These are not proof that an unacknowledged request was absent or that
+    the provider independently checked SHA-256. There is no public server
+    list/status operation for multipart reconciliation.
     """
 
     location: FileLocation
@@ -620,6 +1014,7 @@ class MultipartReceipt:
     parts: tuple[MultipartPart, ...] = ()
     completion_attempted: bool = False
     part_attempted: int | None = None
+    source_manifest: MultipartSourceManifest | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.location, FileLocation):
@@ -635,12 +1030,20 @@ class MultipartReceipt:
         _epoch_ms(self.expires_at_epoch_ms, "multipart session expiry")
         if type(self.completion_attempted) is not bool:
             raise ValueError("Invalid multipart completion intent")
+        manifest = self.source_manifest
+        if manifest is not None and (not isinstance(manifest, MultipartSourceManifest)
+                                     or manifest.total_bytes != self.total_bytes
+                                     or manifest.part_size != self.part_size):
+            raise ValueError("Multipart source manifest differs from the session")
         parts = tuple(self.parts)
         offset = 0
         for number, part in enumerate(parts, 1):
             if (not isinstance(part, MultipartPart) or part.number != number
                     or part.size != min(self.part_size, self.total_bytes - offset)):
                 raise ValueError("Multipart receipts must cover exact contiguous parts")
+            expected = None if manifest is None else manifest.part_sha256[number - 1]
+            if part.source_sha256 != expected:
+                raise ValueError("Multipart acknowledged part differs from the bound source manifest")
             offset += part.size
         if self.completion_attempted and offset != self.total_bytes:
             raise ValueError("Completion intent requires all exact parts")
@@ -665,19 +1068,25 @@ class MultipartReceipt:
     def to_dict(self) -> dict:
         """Sensitive opaque upload token; store only in caller-approved storage."""
         location = self.location
-        return {"location": {"kind": location.kind, "catalog": location.catalog, "schema": location.schema,
+        value = {"location": {"kind": location.kind, "catalog": location.catalog, "schema": location.schema,
                              "space": location.space, "path": location.path},
                 "uploadId": self.upload_id, "totalBytes": self.total_bytes, "partSize": self.part_size,
                 "expiresAtEpochMillis": self.expires_at_epoch_ms, "contentType": self.content_type,
-                "parts": [part.to_wire() for part in self.parts],
+                "parts": [part.to_receipt() for part in self.parts],
                 "completionAttempted": self.completion_attempted, "partAttempted": self.part_attempted}
+        if self.source_manifest is not None:
+            value["sourceManifest"] = self.source_manifest.to_dict()
+        return value
 
     @classmethod
     def from_dict(cls, value: dict) -> MultipartReceipt:
+        manifest = (MultipartSourceManifest.from_dict(value["sourceManifest"])
+                    if "sourceManifest" in value else None)
         return cls(FileLocation(**value["location"]), value["uploadId"], value["totalBytes"], value["partSize"],
                    value["expiresAtEpochMillis"], value["contentType"],
-                   tuple(MultipartPart(part["partNumber"], part["etag"], part["size"]) for part in value["parts"]),
-                   value["completionAttempted"], value["partAttempted"])
+                   tuple(MultipartPart(part["partNumber"], part["etag"], part["size"], part.get("sourceSha256"))
+                         for part in value["parts"]),
+                   value["completionAttempted"], value["partAttempted"], manifest)
 
 
 class MultipartOutcomeUncertain(PangrovaError):
@@ -691,10 +1100,22 @@ class MultipartOutcomeUncertain(PangrovaError):
 class _PartStream:
     """urllib/http.client file-like input; never reads more than one bounded chunk."""
 
-    def __init__(self, source: BinaryIO, length: int, chunk_bytes: int):
+    def __init__(self, source: BinaryIO, length: int, chunk_bytes: int, expected_sha256: str | None = None):
         self.source = source
         self.remaining = length
         self.chunk_bytes = chunk_bytes
+        self._expected_sha256 = expected_sha256
+        self._digest = None if expected_sha256 is None else hashlib.sha256()
+
+    def verify_source(self) -> str | None:
+        if self.remaining:
+            raise ProtocolError("Multipart source was not completely consumed")
+        if self._digest is None:
+            return None
+        actual = self._digest.hexdigest()
+        if actual != self._expected_sha256:
+            raise ProtocolError("Multipart part bytes differ from the bound source SHA-256")
+        return actual
 
     def read(self, size: int = -1) -> bytes:
         if self.remaining == 0:
@@ -706,4 +1127,6 @@ class _PartStream:
         if not isinstance(data, bytes) or not data or len(data) > count:
             raise IOError("Multipart source ended or returned invalid bytes")
         self.remaining -= len(data)
+        if self._digest is not None:
+            self._digest.update(data)
         return data

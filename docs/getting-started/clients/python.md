@@ -250,6 +250,57 @@ is not presented as a successful execution; the receipt is written only after
 actual stream EOF, FINISHED status and successful output close. This is not a
 signed recovery receipt and contains no result ticket.
 
+## Resume a bounded FILE read
+
+For a named Stage or Volume object, save a `FileRangeCheckpoint` with the
+original `FileVersion` and the explicitly confirmed byte offset. This lets an
+external loader restart without resolving a new current version or buffering
+the full file. It is separate from a Dataset's ordered row checkpoint.
+
+```python
+from pangrova.files import FileRangeCheckpoint
+
+# files is a FileClient with the original deployment and explicit Worker origins.
+checkpoint = FileRangeCheckpoint.begin(files.stat(location), start=0)
+# Store checkpoint.to_dict() in the application's private durable state.
+# After a restart, use FileRangeCheckpoint.from_dict(saved_checkpoint).
+
+while not checkpoint.complete:
+    start, stop = checkpoint.next_window()
+    offset = start
+    with files.open_checkpoint(checkpoint) as chunks:
+        for block in chunks:
+            consume(block)  # the application's own bounded-byte processing
+            offset += len(block)
+    assert offset == stop
+    commit_consumed_bytes()  # application durability, not SDK acknowledgement
+    candidate = checkpoint.advance(start, offset)
+    save_checkpoint(candidate.to_dict())  # application-owned persistence
+    checkpoint = candidate
+```
+
+The window defaults to 64 MiB and may be reduced through the matching
+`max_bytes` parameter of `open_checkpoint` and `next_window`. Transfer
+chunks remain bounded by the configured FileClient chunk size. Each nonempty
+window obtains a fresh signed Worker grant and uses the original provider
+version and strong ETag, where available, through the ordinary conditional
+range API. Completion is local: an exhausted checkpoint opens no new request.
+A failed, expired, or changed-version read is reported; the SDK never retries,
+replaces the version, or advances progress automatically.
+
+The serialized checkpoint contains logical file metadata, not credentials,
+URLs, grants, or an upload token. Restore it only from trusted private
+application state in the same deployment and file-space identity. It is not
+a historical-version grant, a proof against catalog remapping/recreation, or
+a storage-side retention lease. The provider's existing current-version
+precondition still determines the qualified read guarantee. Receipt and
+consumption durability must be coordinated by the application (for example,
+with its own atomic commit or idempotent sink); they are not an SDK
+exactly-once transaction. The range fixture exercises restart across independent
+Python processes through real TLS and a sparse logical file over 100 GiB,
+reading only a bounded high-offset portion, not a full 100 GiB transfer or a
+cloud deployment.
+
 ## Catalog discovery
 
 Catalog discovery executes the public SQL metadata commands over the
@@ -303,7 +354,7 @@ for arbitrarily large metadata or data queries.
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
 | JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
 | CLI SQL file, output, success receipt | Executable Arrow IPC file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
-| Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, single/multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; no internal Worker RPC |
+| Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, byte checkpoints and bounded seekable reads, single/content-bound multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; no internal Worker RPC |
 | Stage imports / versioned Dataset | `StageClient`, Dataset snapshot / materialized range interfaces | Enabled same-revision cohorts and actual server connector limits |
 | Java driver-only interfaces | Not applicable | No JDBC ResultSet scrolling, callable statements, generated keys, batch execution or Java trust-store formats |
 | Unsupported server features | Not emulated | Explicit transactions, persistent SET, incomplete catalog REST CRUD, unqualified OAuth token issuance and unscoped diagnostics are not promoted into SDK APIs |

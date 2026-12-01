@@ -271,7 +271,10 @@ class FileClientTest(unittest.TestCase):
 
 
 class MultipartFixture:
-    def __init__(self):
+    def __init__(self, part_size=64 * 1024 * 1024, path="images/item.png"):
+        self.part_size = part_size
+        self.path = path
+        self.content_type = None
         self.part_sizes = []
         self.part_digests = []
         self.requests = []
@@ -301,18 +304,19 @@ class MultipartFixture:
                 body = json.loads(self.rfile.read(length))
                 owner.requests.append((self.command, self.path, body))
                 if self.path == "/v1/file-space/multipart/begin":
+                    owner.content_type = body["contentType"]
                     self.send_json({"uploadId": "signed-fixture-upload",
                                     "descriptor": body["descriptor"], "signature": body["signature"],
-                                    "partSize": 64 * 1024 * 1024,
+                                    "partSize": owner.part_size,
                                     "expiresAtEpochMillis": int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp() * 1000)})
                 elif self.path == "/v1/file-space/multipart/complete":
                     owner.completion_calls += 1
                     if owner.fail_complete:
                         self.send_json({}, 503)
                         return
-                    self.send_json({"path": "images/item.png", "size": sum(owner.part_sizes),
+                    self.send_json({"path": owner.path, "size": sum(owner.part_sizes),
                                     "providerVersion": "published-version", "etag": "completed-tag",
-                                    "contentType": "image/png"})
+                                    "contentType": owner.content_type})
                 else:
                     self.send_error(404)
 
@@ -382,6 +386,7 @@ class MultipartClientTest(unittest.TestCase):
                     persisted.append(MultipartReceipt.from_dict(json.loads(json.dumps(receipt.to_dict()))))
                 receipt = files.begin_upload(self.location, total_bytes=total, content_type="image/png")
                 save(receipt)
+                self.assertNotIn("sourceManifest", receipt.to_dict())
                 with tempfile.TemporaryFile() as source:
                     source.truncate(total)
                     tracemalloc.start()
@@ -404,6 +409,158 @@ class MultipartClientTest(unittest.TestCase):
                 self.assertEqual([r[3]["operation"] for r in coord.requests], ["write"] * 4)
                 self.assertEqual([r.part_attempted for r in persisted], [None, 1, None, 2, None, None])
                 self.assertTrue(persisted[-1].completion_attempted)
+                self.assertTrue(all(part.source_sha256 is None for part in receipt.parts))
+                self.assertNotIn("sourceManifest", receipt.to_dict())
+                self.assertTrue(all("sourceSha256" not in part for part in receipt.to_dict()["parts"]))
+
+    def test_bound_audio_file_resumes_from_serialized_receipt_with_bounded_memory(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        import wave
+        from pangrova.files import MultipartReceipt
+
+        location = FileLocation("stages", "lake", "data", "incoming", "audio/sample.wav")
+        fixture = MultipartFixture(path=location.path)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "sample.wav"
+            receipt_path = Path(temp) / "receipt.json"
+            # Genuine WAV container and PCM frames, deliberately crossing 64 MiB part boundary.
+            # Generate incrementally; no large in-memory audio allocation.
+            with wave.open(str(path), "wb") as output:
+                output.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                frames = b"\x00\x10\x00\xf0" * (16 * 1024)
+                for _ in range(1120):
+                    output.writeframesraw(frames)
+            total = path.stat().st_size
+            with wave.open(str(path), "rb") as parsed:
+                self.assertEqual(parsed.getnchannels(), 1)
+                self.assertEqual(parsed.getnframes() * 2 + 44, total)
+            expected = hashlib.sha256()
+            with path.open("rb") as source:
+                while chunk := source.read(256 * 1024):
+                    expected.update(chunk)
+
+            def save(receipt):
+                receipt_path.write_text(json.dumps(receipt.to_dict()), encoding="utf-8")
+
+            with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+                tracemalloc.start()
+                try:
+                    with Client(url, allow_insecure=True) as client, path.open("rb") as source:
+                        files = FileClient(client, worker_origins=[origin], allow_insecure=True,
+                                           chunk_bytes=256 * 1024)
+                        receipt = files.begin_upload(location, total_bytes=total, content_type="audio/wav")
+                        save(receipt)
+                        receipt = files.bind_upload_source(receipt, source, save)
+                        self.assertEqual(source.tell(), 0)
+                        self.assertEqual(receipt.source_manifest.sha256, expected.hexdigest())
+                        self.assertEqual(fixture.part_sizes, [])
+                        receipt = files.upload_next_part(receipt, source, save)
+                        self.assertEqual(receipt.accepted_bytes, fixture.part_size)
+                        self.assertEqual(receipt.parts[0].source_sha256, receipt.source_manifest.part_sha256[0])
+                    # Discard client and source handles. Restore the caller-owned durable content-bound receipt.
+                    restored = MultipartReceipt.from_dict(json.loads(receipt_path.read_text(encoding="utf-8")))
+                    self.assertEqual(restored, receipt)
+                    with Client(url, allow_insecure=True) as client, path.open("rb") as source:
+                        files = FileClient(client, worker_origins=[origin], allow_insecure=True,
+                                           chunk_bytes=256 * 1024)
+                        source.seek(restored.accepted_bytes)
+                        completed = files.upload_next_part(restored, source, save)
+                        version = files.complete_upload(completed, save)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 8 * 1024 * 1024)
+                self.assertEqual(version.size, total)
+                self.assertEqual(version.content_type, "audio/wav")
+                self.assertEqual(fixture.part_sizes, [fixture.part_size, total - fixture.part_size])
+                self.assertEqual(fixture.part_digests, list(completed.source_manifest.part_sha256))
+                self.assertEqual(tuple(p.source_sha256 for p in completed.parts),
+                                 completed.source_manifest.part_sha256)
+                # The Worker wire contract has no source-manifest fields; only local receipt carries them.
+                self.assertTrue(all("sourceSha256" not in part for part in fixture.requests[-1][2]["parts"]))
+                self.assertNotIn("sourceManifest", fixture.requests[-1][2])
+                self.assertEqual(fixture.completion_calls, 1)
+
+    def test_same_size_mutated_resume_part_cannot_be_acknowledged_or_completed(self):
+        import io
+        import json
+        from pangrova.files import MultipartOutcomeUncertain, MultipartReceipt
+
+        fixture = MultipartFixture(part_size=4)
+        with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=2)
+                original = io.BytesIO(b"abcdefgh")
+                saved = []
+                receipt = files.begin_upload(self.location, total_bytes=8, content_type="image/png")
+                receipt = files.bind_upload_source(receipt, original, saved.append)
+                receipt = files.upload_next_part(receipt, original, saved.append)
+            restored = MultipartReceipt.from_dict(json.loads(json.dumps(receipt.to_dict())))
+            mutated = io.BytesIO(b"abcdEFGH")
+            mutated.seek(restored.accepted_bytes)
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=2)
+                with self.assertRaises(MultipartOutcomeUncertain) as failure:
+                    files.upload_next_part(restored, mutated, saved.append)
+                self.assertIsInstance(failure.exception.__cause__, ProtocolError)
+                self.assertIn("bound source SHA-256", str(failure.exception.__cause__))
+                attempted = failure.exception.receipt
+                self.assertEqual(attempted, saved[-1])
+                self.assertEqual(attempted.part_attempted, 2)
+                self.assertEqual(attempted.accepted_bytes, 4)
+                self.assertEqual(attempted.source_manifest, restored.source_manifest)
+                self.assertNotEqual(fixture.part_digests[-1], attempted.source_manifest.part_sha256[1])
+                with self.assertRaisesRegex(ValueError, "outcome uncertain"):
+                    files.complete_upload(attempted, saved.append)
+                with self.assertRaisesRegex(ValueError, "outcome uncertain"):
+                    files.upload_next_part(attempted, mutated, saved.append)
+                self.assertEqual(fixture.completion_calls, 0)
+                files.abort_upload(attempted)
+                self.assertEqual(fixture.abort_calls, 1)
+
+    def test_source_binding_is_bounded_once_and_restored_parts_need_exact_evidence(self):
+        import io
+        import json
+        from pangrova.files import MultipartReceipt
+
+        fixture = MultipartFixture(part_size=4)
+        with fixture.worker() as origin, coordinator(fixture.coord(origin)) as url:
+            with Client(url, allow_insecure=True) as client:
+                files = FileClient(client, worker_origins=[origin], allow_insecure=True, chunk_bytes=2)
+                receipt = files.begin_upload(self.location, total_bytes=8, content_type="image/png")
+                saved = []
+                invalid = io.BytesIO(b"abc")
+                with self.assertRaisesRegex(ValueError, "length differs"):
+                    files.bind_upload_source(receipt, invalid, saved.append)
+                self.assertEqual(invalid.tell(), 0)
+                self.assertEqual(saved, [])
+                source = io.BytesIO(b"abcdefgh")
+                bound = files.bind_upload_source(receipt, source, saved.append)
+                self.assertEqual(saved, [bound])
+                self.assertEqual(source.tell(), 0)
+                with self.assertRaisesRegex(ValueError, "exactly once"):
+                    files.bind_upload_source(bound, source, saved.append)
+                self.assertEqual(fixture.part_sizes, [])
+                accepted = files.upload_next_part(bound, source, saved.append)
+                wire = accepted.to_dict()
+                self.assertEqual(MultipartReceipt.from_dict(json.loads(json.dumps(wire))), accepted)
+                wire["parts"][0]["sourceSha256"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "bound source manifest"):
+                    MultipartReceipt.from_dict(wire)
+                wire = accepted.to_dict()
+                del wire["sourceManifest"]
+                with self.assertRaisesRegex(ValueError, "bound source manifest"):
+                    MultipartReceipt.from_dict(wire)
+                wire = accepted.to_dict()
+                wire["parts"][0].pop("sourceSha256")
+                with self.assertRaisesRegex(ValueError, "bound source manifest"):
+                    MultipartReceipt.from_dict(wire)
+                wire = accepted.to_dict()
+                wire["sourceManifest"]["partSha256"].pop()
+                with self.assertRaisesRegex(ValueError, "part digests"):
+                    MultipartReceipt.from_dict(wire)
 
     def test_uncertain_part_blocks_retry_and_completion_but_explicit_abort(self):
         import io

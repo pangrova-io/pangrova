@@ -169,7 +169,11 @@ class FlightResultCursorTest {
 
         @Override
         public void close() throws InterruptedException {
-            writer.shutdown();
+            // Every test closes the actual server before this test-only producer.
+            // Its flow-credit waiter may still be in a five-second semaphore wait
+            // as cancellation callbacks finish. Interrupt that owned waiter rather
+            // than racing two identical five-second deadlines during teardown.
+            writer.shutdownNow();
             assertThat(writer.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
     }

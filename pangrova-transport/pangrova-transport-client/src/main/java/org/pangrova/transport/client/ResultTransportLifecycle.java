@@ -5,6 +5,8 @@ import org.pangrova.transport.client.exception.TransportConnectionException;
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightStream;
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -25,6 +27,7 @@ import java.util.function.Supplier;
 /** Owns admitted result operations, real reader jobs and shared client leases; monitors never perform I/O. */
 @ThreadSafe
 final class ResultTransportLifecycle {
+    private static final Logger LOG = LoggerFactory.getLogger(ResultTransportLifecycle.class);
     private final Map<String, CompletableFuture<ClientOwner>> cached = new HashMap<>();
     private final Map<ResultTransportClientOwner, ClientOwner> clients = new IdentityHashMap<>();
     private final Map<FlightStream, StreamOwner> streams = new IdentityHashMap<>();
@@ -89,7 +92,7 @@ final class ResultTransportLifecycle {
     }
 
     FutureTask<Boolean> read(ExecutorService executor, Callable<Boolean> action) {
-        return read(executor, action, false, null);
+        return read(executor, action, null);
     }
 
     FutureTask<Boolean> read(ExecutorService executor, FlightStream stream) {
@@ -97,20 +100,22 @@ final class ResultTransportLifecycle {
         synchronized (this) {
             owner = java.util.Objects.requireNonNull(streams.get(stream), "Unowned stream");
         }
-        return read(executor, stream::next, false, owner);
+        return read(executor, stream::next, owner);
     }
 
-    private FutureTask<Boolean> read(ExecutorService executor, Callable<Boolean> action,
-            boolean cleanup, StreamOwner owner) {
-        var task = claimRead(action, cleanup, owner);
+    private FutureTask<Boolean> read(ExecutorService executor, Callable<Boolean> action, StreamOwner owner) {
+        var task = claimRead(action, owner);
         submit(executor, task);
         return task;
     }
 
-    private ReadTask claimRead(Callable<Boolean> action, boolean cleanup, StreamOwner owner) {
+    private ReadTask claimRead(Callable<Boolean> action, StreamOwner owner) {
         synchronized (this) {
-            if (operations == 0 && !(cleanup && closing)) {
+            if (operations == 0) {
                 throw failure("Result read has no admitted stream owner", null);
+            }
+            if (owner != null && (owner.closing || streams.get(owner.stream) != owner)) {
+                throw failure("Result stream admission is closed", null);
             }
             var task = new ReadTask(action, new AtomicBoolean(), owner);
             int nextReaders = Math.incrementExact(readers);
@@ -130,9 +135,16 @@ final class ResultTransportLifecycle {
         }
     }
 
-    synchronized StreamOwner stream(FlightStream stream, ExecutorService executor) {
-        var owner = new StreamOwner(stream, executor);
+    synchronized StreamOwner stream(ClientLease lease, FlightStream stream, ExecutorService executor) {
+        var client = lease.owner;
+        if (lease.released.get() || client.closing || clients.get(client.client) != client
+                || streams.containsKey(stream)) {
+            throw failure("Result stream has no live client lease", null);
+        }
+        int nextStreams = Math.incrementExact(client.streams);
+        var owner = new StreamOwner(client, stream, executor);
         streams.put(stream, owner);
+        client.streams = nextStreams;
         return owner;
     }
 
@@ -154,48 +166,110 @@ final class ResultTransportLifecycle {
     }
 
     final class StreamOwner implements AutoCloseable {
+        private final ClientOwner client;
         private final FlightStream stream;
         private final ExecutorService executor;
         private ReadTask cleanup;
         private int readers;
+        private boolean closing;
+        private boolean cancelling;
 
-        StreamOwner(FlightStream stream, ExecutorService executor) {
+        StreamOwner(ClientOwner client, FlightStream stream, ExecutorService executor) {
+            this.client = client;
             this.stream = stream;
             this.executor = executor;
         }
 
         FlightStream stream() { return stream; }
 
+        /**
+         * Claims one cleanup job while the exact stream is still registered.
+         * The registered closing stream itself authorizes cleanup after a
+         * failed request's operation and client lease have been released.
+         * Acquires the lifecycle monitor (reentrantly during reader handoff);
+         * does not perform I/O.
+         */
+        private ReadTask prepareCleanup() {
+            synchronized (ResultTransportLifecycle.this) {
+                if (!closing || cancelling || readers != 0 || cleanup != null || streams.get(stream) != this) {
+                    return null;
+                }
+                var task = new ReadTask(() -> {
+                    stream.close();
+                    synchronized (ResultTransportLifecycle.this) {
+                        streams.remove(stream);
+                        client.streams--;
+                    }
+                    closeClient(client, true);
+                    return true;
+                }, new AtomicBoolean(), null);
+                ResultTransportLifecycle.this.readers = Math.incrementExact(ResultTransportLifecycle.this.readers);
+                cleanup = task;
+                return task;
+            }
+        }
+
         @Override public void close() {
             ReadTask selected;
-            boolean launch = false;
+            ReadTask launch;
+            boolean cancel;
             synchronized (ResultTransportLifecycle.this) {
-                if (!streams.containsKey(stream)) return;
-                if (cleanup == null && readers == 0) {
-                    cleanup = claimRead(() -> {
-                        stream.close();
-                        synchronized (ResultTransportLifecycle.this) {
-                            streams.remove(stream);
-                        }
-                        return true;
-                    }, true, null);
-                    launch = true;
-                }
+                if (streams.get(stream) != this) return;
+                closing = true;
+                launch = prepareCleanup();
                 selected = cleanup;
-            }
-            if (launch) {
-                try {
-                    submit(executor, selected);
-                } catch (RuntimeException | Error error) {
-                    resetFailedCleanup(selected);
-                    throw error;
+                cancel = selected == null && !cancelling;
+                if (cancel) {
+                    // The SDK cancel call is owned transport work too. Do not
+                    // let global shutdown slip in after the last reader exits
+                    // but before this cancellation returns and yields cleanup.
+                    ResultTransportLifecycle.this.readers = Math.incrementExact(ResultTransportLifecycle.this.readers);
+                    cancelling = true;
                 }
             }
+            if (launch != null) launchCleanup(launch);
+            if (cancel) requestCancellation();
             if (selected == null) {
-                stream.cancel("Result reader still owns the stream", null);
+                // Report the retained owner, not successful drain, even when
+                // cancellation is expected to wake the current SDK reader.
                 throw failure("Result stream reader is still owned; retry close after it exits", null);
             }
             awaitCleanup(selected);
+        }
+
+        private void requestCancellation() {
+            try {
+                stream.cancel("Result reader still owns the stream", null);
+            } finally {
+                ReadTask launch;
+                synchronized (ResultTransportLifecycle.this) {
+                    // Do not race SDK cancel with its close, even when the
+                    // last actual reader returns during cancellation.
+                    cancelling = false;
+                    ResultTransportLifecycle.this.readers--;
+                    launch = prepareCleanup();
+                }
+                if (launch != null) launchDeferredCleanup(launch);
+            }
+        }
+
+        private void launchCleanup(ReadTask task) {
+            try {
+                submit(executor, task);
+            } catch (RuntimeException | Error error) {
+                resetFailedCleanup(task);
+                throw error;
+            }
+        }
+
+        private void launchDeferredCleanup(ReadTask task) {
+            try {
+                launchCleanup(task);
+            } catch (RuntimeException failure) {
+                // Keep the closing stream and client owner for explicit
+                // retry; scheduling failure must not replace the read result.
+                LOG.warn("Deferred result stream cleanup was not admitted; ownership retained", failure);
+            }
         }
 
         private void awaitCleanup(ReadTask selected) {
@@ -240,7 +314,7 @@ final class ResultTransportLifecycle {
         TransportConnectionException failure = null;
         for (ClientOwner owner : snapshot) {
             try {
-                closeClient(owner);
+                closeClient(owner, false);
             } catch (TransportConnectionException cleanupFailure) {
                 if (failure == null) failure = cleanupFailure;
                 else failure.addSuppressed(cleanupFailure);
@@ -255,20 +329,33 @@ final class ResultTransportLifecycle {
         if (succeeded) cached.clear();
     }
 
-    private void closeClient(ClientOwner owner) {
+    /**
+     * Claims the exact owner before I/O. One retired channel must not wait for
+     * an unrelated active stream or close another channel sharing its pool key.
+     */
+    private void closeClient(ClientOwner owner, boolean retiredOnly) {
         synchronized (this) {
-            if (!streams.isEmpty()) throw failure("Result streams are still owned; client ownership is retained", null);
+            if (clients.get(owner.client) != owner || (retiredOnly && !owner.retired)) return;
+            if (owner.closing || owner.leases != 0 || owner.streams != 0) {
+                if (retiredOnly) return;
+                throw failure("Result client still has owned leases or streams; retry close", null);
+            }
+            owner.closing = true;
         }
+        boolean closedClient = false;
         try {
             owner.client.close();
+            closedClient = true;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw failure("Result client close was interrupted; ownership is retained", interrupted);
         } catch (RuntimeException error) {
             throw failure("Result client close failed; ownership is retained", error);
-        }
-        synchronized (this) {
-            clients.remove(owner.client);
+        } finally {
+            synchronized (this) {
+                if (closedClient) clients.remove(owner.client);
+                owner.closing = false;
+            }
         }
     }
 
@@ -308,19 +395,19 @@ final class ResultTransportLifecycle {
         }
         @Override public void close() {
             if (!released.compareAndSet(false, true)) return;
-            boolean retireNow;
             synchronized (ResultTransportLifecycle.this) {
                 owner.leases--;
-                retireNow = owner.retired && owner.leases == 0 && streams.isEmpty();
             }
-            if (retireNow) closeClient(owner);
+            closeClient(owner, true);
         }
     }
 
     private static final class ClientOwner {
         private final ResultTransportClientOwner client;
         private int leases;
+        private int streams;
         private boolean retired;
+        private boolean closing;
 
         ClientOwner(ResultTransportClientOwner client) { this.client = client; }
     }
@@ -359,10 +446,18 @@ final class ResultTransportLifecycle {
 
     private void readExited(AtomicBoolean returned, StreamOwner owner) {
         if (returned.compareAndSet(false, true)) {
+            ReadTask launch = null;
             synchronized (this) {
                 readers--;
-                if (owner != null) owner.readers--;
+                if (owner != null) {
+                    owner.readers--;
+                    // Atomically hand the final real reader claim to the
+                    // already-requested cleanup; global close cannot slip
+                    // between these two ownership transitions.
+                    launch = owner.prepareCleanup();
+                }
             }
+            if (launch != null) owner.launchDeferredCleanup(launch);
         }
     }
 }

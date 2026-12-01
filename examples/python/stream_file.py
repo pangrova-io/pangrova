@@ -12,7 +12,7 @@ from pathlib import Path
 import tempfile
 
 from pangrova import Client
-from pangrova.files import FileClient, FileLocation
+from pangrova.files import FileClient, FileLocation, MultipartReceipt
 
 
 def durable_receipt(path: Path, receipt):
@@ -35,6 +35,27 @@ def durable_receipt(path: Path, receipt):
             os.unlink(name)
 
 
+def upload_source(files, location, source, receipt_path: Path, *, content_type=None, resume=False):
+    """One content-bound upload using the same caller-owned durable receipt in each example."""
+    save = lambda value: durable_receipt(receipt_path, value)
+    if resume:
+        receipt = MultipartReceipt.from_dict(json.loads(receipt_path.read_text(encoding="utf-8")))
+        if receipt.location != location or receipt.source_manifest is None:
+            raise ValueError("Resume requires the original content-bound FILE receipt")
+        receipt.require_active()
+        source.seek(receipt.accepted_bytes)
+    else:
+        if receipt_path.exists():
+            raise ValueError("Choose a new receipt path; do not overwrite prior unresolved upload")
+        total = os.fstat(source.fileno()).st_size
+        receipt = files.begin_upload(location, total_bytes=total, content_type=content_type)
+        save(receipt)
+        receipt = files.bind_upload_source(receipt, source, save)
+    while receipt.accepted_bytes < receipt.total_bytes:
+        receipt = files.upload_next_part(receipt, source, save)
+    return files.complete_upload(receipt, save), receipt
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", choices=["stages", "volumes"], required=True)
@@ -49,6 +70,10 @@ def main():
     upload.add_argument("--content-type", required=True)
     upload.add_argument("--receipt", type=Path, required=True,
                         help="New private caller-owned receipt path; preserve after uncertainty")
+    resume = commands.add_parser("resume-upload")
+    resume.add_argument("--source", type=Path, required=True)
+    resume.add_argument("--receipt", type=Path, required=True,
+                        help="Original content-bound private receipt without an uncertain attempt")
     download = commands.add_parser("download")
     download.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -58,19 +83,12 @@ def main():
                 ca_file=os.environ.get("PANGROVA_REST_CA")) as client:
         files = FileClient(client, worker_origins=args.worker_origin,
                            ca_file=os.environ.get("PANGROVA_FILE_CA"))
-        if args.mode == "upload":
-            if args.receipt.exists():
-                raise ValueError("Choose a new receipt path; do not overwrite prior unresolved upload")
+        if args.mode in ("upload", "resume-upload"):
             with args.source.open("rb") as source:
-                total = os.fstat(source.fileno()).st_size
-                receipt = files.begin_upload(location, total_bytes=total,
-                                             content_type=args.content_type)
-                save = lambda value: durable_receipt(args.receipt, value)
-                save(receipt)
-                while receipt.accepted_bytes < total:
-                    receipt = files.upload_next_part(receipt, source, save)
-                version = files.complete_upload(receipt, save)
-            print(f"Uploaded {version.size} bytes; current version {version.version}")
+                version, receipt = upload_source(files, location, source, args.receipt,
+                        content_type=getattr(args, "content_type", None), resume=args.mode == "resume-upload")
+            print(f"Uploaded {version.size} bytes; current version {version.version}; "
+                  f"client source SHA256 {receipt.source_manifest.sha256}")
             # Keep the attempted-completion receipt for reconciliation/audit.
             # Save version separately in the application's own state.
         else:
