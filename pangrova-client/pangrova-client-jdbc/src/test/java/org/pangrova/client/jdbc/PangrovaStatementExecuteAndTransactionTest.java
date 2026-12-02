@@ -17,6 +17,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLTimeoutException;
+import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
@@ -246,9 +247,16 @@ class PangrovaStatementExecuteAndTransactionTest {
                  Statement stmt = conn.createStatement()) {
                 int count = stmt.executeUpdate("DROP TABLE IF EXISTS t");
                 assertThat(count).isEqualTo(0);
-                assertThatObject(stmt.getWarnings()).isNotNull();
-                assertThat(stmt.getWarnings().getSQLState()).isEqualTo("01000");
-                assertThat(stmt.getWarnings().getMessage()).contains("did not report an affected-row count");
+                SQLWarning first = stmt.getWarnings();
+                assertThatObject(first).isNotNull();
+                assertThat(first.getSQLState()).isEqualTo("01000");
+                assertThat(first.getMessage()).contains("did not report an affected-row count");
+                first.setNextWarning(new SQLWarning("Caller-side warning", "01000"));
+                SQLWarning next = stmt.getWarnings();
+                assertThatObject(next).isNotSameAs(first);
+                assertThat(next.getSQLState()).isEqualTo(first.getSQLState());
+                assertThat(next.getMessage()).isEqualTo(first.getMessage());
+                assertThatObject(next.getNextWarning()).isNull();
                 stmt.clearWarnings();
                 assertThatObject(stmt.getWarnings()).isNull();
             }
@@ -506,8 +514,14 @@ class PangrovaStatementExecuteAndTransactionTest {
             try (PangrovaConnection conn = createConnection();
                  var prepared = conn.prepareStatement("UPDATE t SET n = 1")) {
                 assertThat(prepared.executeUpdate()).isZero();
-                assertThatObject(prepared.getWarnings()).isNotNull();
-                assertThat(prepared.getWarnings().getSQLState()).isEqualTo("01000");
+                SQLWarning first = prepared.getWarnings();
+                assertThatObject(first).isNotNull();
+                assertThat(first.getSQLState()).isEqualTo("01000");
+                first.setNextWarning(new SQLWarning("Caller-side warning", "01000"));
+                SQLWarning next = prepared.getWarnings();
+                assertThatObject(next).isNotSameAs(first);
+                assertThat(next.getMessage()).isEqualTo(first.getMessage());
+                assertThatObject(next.getNextWarning()).isNull();
                 assertThat(prepared.executeUpdate()).isZero();
                 assertThatObject(prepared.getWarnings()).isNull();
             }
