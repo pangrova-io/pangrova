@@ -269,9 +269,14 @@ During MAINTENANCE staging, each poll and private-file batch checks interruption
 deadline, and the locally observed maintenance term. The runtime rechecks PostgreSQL ownership
 and stream revision before accepting the staged fragments into the journal, again before catalog
 publication, and before acknowledging offsets.
-COMBINED also binds the selected Worker incarnation before dispatch. Dispatch, publication, and
-acknowledgement check the active control and maintenance terms against the
-same stream revision. Pending publication records block another batch for
+COMBINED also binds the selected Worker incarnation before dispatch. A local
+terminal-report waiter is registered before dispatch and detached when the
+batch stops waiting, including on timeout or interruption. A later validated
+terminal report still records the exact execution drain through the task lifecycle,
+but does not retain a new local waiter or authorize batch publication. Detaching
+the waiter is not proof that the issued task has drained or may be retired.
+Dispatch, publication, and acknowledgement check the active control and maintenance
+terms against the same stream revision. Pending publication records block another batch for
 that checkpoint generation. Once publication is durably confirmed, restart
 can restore missing offsets from the exact ranges in the write receipt, including after
 redo retirement. A pending receipt blocks a new batch until its publication resolves.

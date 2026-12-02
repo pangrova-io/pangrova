@@ -7,10 +7,12 @@ import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskReport;
 
+import java.time.Duration;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CdcTaskCompletionRegistryTest {
 
@@ -32,16 +34,22 @@ class CdcTaskCompletionRegistryTest {
                 report.taskType(), report.workerId(), "RUNNING", null, null, null, 1, 1, null, null,
                 report.attempt(), null);
 
-        assertThat(registry.accept(expected, running, Optional.empty())).isTrue();
-        assertThat(registry.accept(expected, report, Optional.empty())).isFalse();
-        assertThat(registry.await(taskId)).isNotDone();
-        assertThat(registry.accept(expected, report, canonical(expected))).isTrue();
+        try (var waiter = registry.registerWaiter(taskId)) {
+            assertThat(registry.activeWaiterCount()).isOne();
+            assertThatThrownBy(() -> registry.registerWaiter(taskId))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("already has a local waiter");
+            assertThat(registry.accept(expected, running, Optional.empty())).isTrue();
+            assertThat(registry.accept(expected, report, Optional.empty())).isFalse();
+            assertThatThrownBy(() -> waiter.await(Duration.ZERO)).isInstanceOf(TimeoutException.class);
+            assertThat(registry.accept(expected, report, canonical(expected))).isTrue();
 
-        assertThat(registry.await(taskId).get(1, TimeUnit.SECONDS))
-                .isEqualTo(new CdcTaskCompletionRegistry.CompletedTask(expected, report));
-        assertThat(tracker.getTaskState(queryId, taskId).name()).isEqualTo("FINISHED");
-        assertThat(registry.remove(taskId)).contains(
-                new CdcTaskCompletionRegistry.CompletedTask(expected, report));
+            var completed = waiter.await(Duration.ofSeconds(1));
+            assertThat(completed).isEqualTo(new CdcTaskCompletionRegistry.CompletedTask(expected, report));
+            assertThat(tracker.getTaskState(queryId, taskId).name()).isEqualTo("FINISHED");
+            completed.requirePlannedTask(expected.taskRequest());
+            waiter.retireCompletedTask(completed);
+        }
+        assertThat(registry.activeWaiterCount()).isZero();
         assertThat(tracker.isRetiredDrainedAttempt(queryId, taskId, report.attempt())).isTrue();
         assertThat(tracker.acknowledgesExecutionDrain(report)).isTrue();
     }

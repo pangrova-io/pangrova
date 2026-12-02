@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -7,22 +8,26 @@ import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 
+import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
- * Stores terminal Worker reports for CDC tasks after the normal report validation.
+ * Delivers validated terminal CDC Worker reports to currently registered local waiters.
  *
  * <p>It updates only the coordinator task state machine. It never enters SQL
- * query completion, DML commit, or artifact publication paths.</p>
+ * query completion, DML commit, or artifact publication paths. A local waiter
+ * does not own durable issuance or execution-drain evidence.</p>
  */
+@ThreadSafe
 public final class CdcTaskCompletionRegistry {
 
     private final CoordinatorTaskTracker tracker;
-    private final ConcurrentHashMap<String, CompletedTask> terminals = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, CompletableFuture<CompletedTask>> waiters =
-            new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Waiter> waiters = new ConcurrentHashMap<>();
 
     public CdcTaskCompletionRegistry(CoordinatorTaskTracker tracker) {
         this.tracker = java.util.Objects.requireNonNull(tracker, "tracker");
@@ -54,28 +59,57 @@ public final class CdcTaskCompletionRegistry {
                 publication.accepted();
             }
         }
-        var completed = new CompletedTask(expected, report);
-        CompletedTask existing = terminals.putIfAbsent(taskId, completed);
-        waiters.computeIfAbsent(taskId, ignored -> new CompletableFuture<>())
-                .complete(existing == null ? completed : existing);
+        // Retain and publish the exact drain above even if the batch no longer waits.
+        // A terminal report must never create or reattach an abandoned local mailbox.
+        Waiter waiter = waiters.get(taskId);
+        if (waiter != null) {
+            waiter.terminal.complete(new CompletedTask(expected, report));
+        }
         return true;
     }
 
-    /** Waits for the exact terminal report; a report that arrived earlier is returned immediately. */
-    public CompletableFuture<CompletedTask> await(String taskId) {
-        CompletedTask existing = terminals.get(taskId);
-        if (existing != null) {
-            return CompletableFuture.completedFuture(existing);
+    /** Registers the sole local waiter before dispatch can produce a terminal report. */
+    public Waiter registerWaiter(String taskId) {
+        var waiter = new Waiter(taskId);
+        if (waiters.putIfAbsent(taskId, waiter) != null) {
+            throw new IllegalStateException("CDC task already has a local waiter: " + taskId);
         }
-        return waiters.computeIfAbsent(taskId, ignored -> new CompletableFuture<>());
+        return waiter;
     }
 
-    /** Removes retained terminal state after the caller has consumed the result. */
-    public Optional<CompletedTask> remove(String taskId) {
-        waiters.remove(taskId);
-        CompletedTask completed = terminals.remove(taskId);
-        if (completed != null) tracker.unregisterRecordedDrainedTask(taskId);
-        return Optional.ofNullable(completed);
+    int activeWaiterCount() {
+        return waiters.size();
+    }
+
+    /** Closing the local waiter never retires the issued execution or its drain evidence. */
+    @ThreadSafe
+    public final class Waiter implements AutoCloseable {
+        private final String taskId;
+        private final CompletableFuture<CompletedTask> terminal = new CompletableFuture<>();
+
+        private Waiter(String taskId) {
+            this.taskId = java.util.Objects.requireNonNull(taskId, "taskId");
+        }
+
+        /** Waits at most the supplied duration for this task's terminal report. */
+        public CompletedTask await(Duration timeout)
+                throws InterruptedException, ExecutionException, TimeoutException {
+            return terminal.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+        }
+
+        /** Retires only an actual terminal consumed and checked by the batch owner. */
+        void retireCompletedTask(CompletedTask consumed) {
+            if (consumed == null || terminal.getNow(null) != consumed) {
+                throw new IllegalArgumentException("CDC waiter did not deliver the consumed terminal");
+            }
+            tracker.unregisterRecordedDrainedTask(taskId);
+        }
+
+        @Override
+        public void close() {
+            waiters.remove(taskId, this);
+            terminal.cancel(false);
+        }
     }
 
     /** The canonical issued request stays attached to its validated immutable terminal report. */

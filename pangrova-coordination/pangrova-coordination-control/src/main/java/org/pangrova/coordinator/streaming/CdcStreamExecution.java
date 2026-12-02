@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
@@ -75,11 +74,15 @@ public final class CdcStreamExecution {
         List<byte[]> fragments = new ArrayList<>();
         var eventTimes = new ArrayList<RangeEvidence>();
         for (TaskRequest task : plan.tasks()) {
-            dispatcher.dispatch(task);
-            var completed = await(task.getAttempt().getTaskId());
-            completed.requirePlannedTask(task);
+            CdcTaskCompletionRegistry.CompletedTask completed;
+            String taskId = task.getAttempt().getTaskId();
+            try (var waiter = completions.registerWaiter(taskId)) {
+                dispatcher.dispatch(task);
+                completed = await(waiter, taskId);
+                completed.requirePlannedTask(task);
+                waiter.retireCompletedTask(completed);
+            }
             TaskStatusReport report = completed.report();
-            completions.remove(task.getAttempt().getTaskId());
             if (!"FINISHED".equals(report.state())) {
                 throw new IllegalStateException(
                         "CDC task did not finish: task=" + task.getAttempt().getTaskId()
@@ -112,9 +115,10 @@ public final class CdcStreamExecution {
         return intent;
     }
 
-    private CdcTaskCompletionRegistry.CompletedTask await(String taskId) {
+    private CdcTaskCompletionRegistry.CompletedTask await(
+            CdcTaskCompletionRegistry.Waiter waiter, String taskId) {
         try {
-            return completions.await(taskId).get(taskTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            return waiter.await(taskTimeout);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while awaiting CDC task " + taskId, interrupted);
