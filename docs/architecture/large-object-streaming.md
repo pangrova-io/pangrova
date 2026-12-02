@@ -373,7 +373,10 @@ removed, not retained as a second transport. The private OSS implementation
 does not link into the default Worker. The shared scoped source factory now
 selects the validated original provider before constructing any Rust S3
 context; OSS requires an explicitly supplied, process-local qualified reader
-capability, with no default or S3 fallback. The pinned
+capability, with no default or S3 fallback. In the OSS component, overlapping
+readers share one SDK initialization. The last reader releases the SDK after
+destroying its signer. A reader refuses to take ownership of an SDK already
+initialized by another component. The pinned
 [OSS C++ SDK lifecycle](https://github.com/aliyun/aliyun-oss-cpp-sdk/blob/1.10.1/sdk/src/OssClient.cc)
 and [libcurl global lifecycle](https://curl.se/libcurl/c/curl_global_cleanup.html)
 must be qualified together with Native so no provider cleanup can outlive or

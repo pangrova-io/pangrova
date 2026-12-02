@@ -85,6 +85,12 @@ to the pinned SDK's deprecated libcurl calls, not first-party sources.
 
 ## Production gates and dependency compatibility
 
+The TLS fixture opens overlapping readers on separate threads and destroys
+them in a different order over two SDK lifetimes. It checks the official SDK
+initialization state after each release, exercises rejection of an externally
+owned SDK, and completes a verified TLS connection on an independently owned
+libcurl handle after the readers close.
+
 The default Native C++ engine source group compiles `.cpp` files; this
 private `.cc` provider is explicitly compiled only by the qualification
 script. The shared SPI is the same one used by the private S3 reader;
