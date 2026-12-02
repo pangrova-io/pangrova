@@ -20,6 +20,9 @@ a group has been printed, treat the displayed rows as partial results.
 
 ### Launch
 
+The executable CLI JAR includes the Arrow Flight client and IPC decoder
+used to fetch query results.
+
 Start a [configured local standalone instance](../quickstart.md) first. For a
 trusted, isolated development instance using the NOOP authenticator:
 
