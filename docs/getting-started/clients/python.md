@@ -123,6 +123,15 @@ uncertain submission, supply the same explicit `idempotency_key` and identical
 SQL/session properties, within the server's acceptance window. See the
 [REST API](rest-api.md) for receipt expiry and recovery semantics.
 
+A managed `Query` context closes its local result and requests logical
+cancellation if the query is not known terminal. If cancellation was not
+confirmed, `close()` raises; while the owning Client is open, explicitly call
+`close()` again on that same Query to retry the existing cancellation. The
+handle stays locally closed, never resubmits SQL, and does not prove physical
+drain. An earlier observed stream cleanup failure remains visible rather than
+being cleared by logical cancellation. After the Client closes, reconcile
+through the saved receipt with a fresh authorized Client.
+
 For streaming queries, `batches()` waits for a readable result or terminal
 outcome, **not** terminal completion before opening the reader. It yields one
 Arrow batch at a time and then confirms terminal success after actual EOF;
@@ -175,10 +184,11 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
     print(affected)
 ```
 
-Only server-supported session properties have an effect. `SET` is not an
-implemented persistent server session. The engine uses auto-commit semantics;
-the SDK does not simulate transactions, savepoints, rollback or batch
-transactionality.
+Only server-supported session properties have an effect. Stateless `SET` is
+unsupported; use request defaults or an explicitly selected durable SQL session
+when the Coordinator has all required session prerequisites. The engine uses
+auto-commit semantics; the SDK does not simulate transactions, savepoints,
+rollback or batch transactionality.
 
 A successfully observed terminal `USE BRANCH` applies the exact
 `branch_selection` returned by the server to subsequent statements on that
@@ -232,6 +242,41 @@ mutation requests are never automatically replayed. After a validated
 alternate status, explicit query cancel/profile operations use that selected
 ingress once. Owner-unavailable receipt recovery polling is bounded to the
 remaining query deadline and at most 60 seconds per wait.
+
+### Explicit durable SQL sessions
+
+On a Coordinator with the [durable session prerequisites](../../sql-reference/session.md),
+open a session with `open_sql_session`, submit with an exact `SqlSessionRevision.selection`,
+and retain explicit idempotency keys for each logical operation. For example,
+using an authorized Client and application-persisted keys:
+
+```python
+opened = client.open_sql_session(
+    {"catalog": "lake", "schema": "analytics"}, 300_000,
+    idempotency_key=os.environ["PANGROVA_SESSION_OPEN_KEY"],
+)
+with client.submit(
+    "SET schema = ?", ["sales"], sql_session=opened.selection,
+    idempotency_key=os.environ["PANGROVA_SESSION_SET_KEY"],
+) as change:
+    with change.batches() as batches:
+        for batch in batches:
+            print(batch)
+        assert batches.terminal_status.state == "FINISHED"
+    assigned = client.get_sql_session_receipt(opened.session_id, change.query_id)
+    print(assigned.revision, assigned.properties)
+# When the application intends to end the durable session:
+client.close_sql_session(opened.session_id)
+```
+
+The selected query uses the persisted revision and explicit request overrides,
+not the legacy Client defaults or branch routes. `get_sql_session` reads the
+active head; `get_sql_session_receipt` reads the exact accepted assignment.
+An uncertain assignment is reconciled with its original receipt/key, not a
+new SET or a speculative latest revision. Closing a Client does not close
+the durable session. The current local session/SET evidence is separate from
+selected Native data-execution and independent-host recovery qualification;
+see [Session](../../sql-reference/session.md).
 
 ## Execute a SQL file
 
@@ -393,7 +438,7 @@ physical drain is confirmed.
 | --- | --- | --- |
 | Authenticated SQL, DDL, DML, value parameters | `submit`, `execute_update` | One server-parsed statement; parameters encoded as typed SQL literals, not server prepared state |
 | Forward-only results and resultless completion | Arrow `batches`, `update_count` | Actual terminal success; affected rows unknown unless reported |
-| Default context, USE BRANCH | Constructor/per-request properties, confirmed branch routes | No persistent SET or explicit transactions |
+| Default context, USE BRANCH, explicit durable sessions | Constructor/per-request properties, confirmed branch routes, session lifecycle and exact revision selection | Stateless SET and explicit transactions unsupported; selected Native execution requires qualification |
 | Query control, timeout, cancel, receipt | Query managed context, bounded version observation, wait/status/cancel/recover | No retries of uncertain submission or consumed tickets; owner-aware signed receipt |
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
 | JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
@@ -401,7 +446,7 @@ physical drain is confirmed.
 | Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, explicit byte checkpoint and seekable reads, single/content-bound multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; bounded binary loader, no internal Worker RPC or historical provider access |
 | Stage imports / versioned Dataset | `StageClient`, Dataset snapshot / materialized range interfaces | Enabled same-revision cohorts and actual server connector limits |
 | Java driver-only interfaces | Not applicable | No JDBC ResultSet scrolling, callable statements, generated keys, batch execution or Java trust-store formats |
-| Unsupported server features | Not emulated | Explicit transactions, persistent SET, incomplete catalog REST CRUD, unqualified OAuth token issuance and unscoped diagnostics are not promoted into SDK APIs |
+| Unsupported server features | Not emulated | Explicit transactions, stateless SET, incomplete catalog REST CRUD, unqualified OAuth token issuance and unscoped diagnostics are not promoted into SDK APIs |
 
 ## Client/server compatibility
 

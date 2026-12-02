@@ -26,7 +26,10 @@ lexer and typed literals. It does **not** create a server-side prepared
 statement. A result stream can only be opened once; successfully reaching
 Flight EOF is followed by a Coordinator terminal check. An abandoned iterator
 does not claim a query succeeded. Use `query.cancel()` then
-`query.wait("DRAINED")` when physical release evidence is needed.
+`query.wait("DRAINED")` when physical release evidence is needed. A managed
+Query's `close()` raises if logical cancellation is unconfirmed; a later
+explicit close on that same handle can retry cancellation while the Client
+remains open. It does not replay SQL or establish physical drain.
 
 See the repository's [Python SDK guide](../../docs/getting-started/clients/python.md)
 for authentication, SQL/session/query-control, client parity and local validation.
