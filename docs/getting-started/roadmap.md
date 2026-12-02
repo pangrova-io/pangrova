@@ -135,6 +135,13 @@ retained readers through mutation and cleanup.
 
 #### 3. Retrieval and incremental computation
 
+BM25, HNSW, IVF-PQ and DiskANN retrieval can share one candidate set across
+disjoint byte ranges of the same source object. Native tests compare the
+physical row positions and BM25 scores with a whole-object scan. Parquet
+row-group tests verify the selected rows across splits. Public SQL tests
+compare published DiskANN results with an independent recall calculation
+and exercise filtering and duplicate physical rows.
+
 Qualify incremental index publication, coverage, freshness, and supported
 scalar/vector/text/hybrid plans. Reuse durable versioned publication for
 continuous queries, generated values, dynamic tables and materialized views
@@ -165,7 +172,7 @@ alongside each supported workflow.
 |---|---|
 | Continuous queries | Interval and constrained Iceberg CDC paths have implementations; affected-key and exact acquisition/drain/release cohorts have focused private evidence. Public runtime dispatch/publication, watermark and cross-source ordering still need qualification; see [streaming](../architecture/streaming.md). |
 | Model metadata | Durable dependency reservations and lifecycle reconciliation for configured models |
-| Paimon catalog and system tables | Typed metadata queries and local historical SDK checks have evidence; authoritative catalog updates, metadata/provider coverage and public Native reads still need qualification. |
+| Paimon catalog and system tables | Public SQL reads all 12 partition statistics columns for current and historical filesystem snapshots. Deletion-vector indexes, mixed bucket counts, additional partition key encodings and external catalog partition properties need qualification. |
 | Session and catalog | PostgreSQL startup seeds and durable session revisions exist; complete receipt compaction, independent-host recovery and supported Native execution remain open. See [sessions](../sql-reference/session.md). |
 | Partition-scoped reclustering | Iceberg v2 admits constrained identity and aligned year/month/day DATE or microsecond TIMESTAMP ranges; local staging/publication/journal coverage does not prove independent-host or mixed-version rollout. See [maintenance](../sql-reference/maintenance.md#recluster-table). |
 | Iceberg CDC | Bounded stable identity partition mutations have qualified local cohorts; transformed/evolved partitions and further source ordering require independent evidence. |
