@@ -80,10 +80,29 @@ artifacts:
       - org.pangrova.ai.api.reranking
     providers:
       {}
+  pangrova-ai-config:
+    path: pangrova-ai/pangrova-ai-config
+    mainPackages:
+      - org.pangrova.ai.config
+    pomDependencies:
+      pangrova-ai-api: compile
+      pangrova-ai-openai: test
+      pangrova-ai-qwen: test
+      pangrova-common: compile
+    imports:
+      main:
+        - pangrova-ai-api
+        - pangrova-common
+      test:
+        - pangrova-ai-api
+        - pangrova-common
+    exportedPackages:
+      - org.pangrova.ai.config
+    providers:
+      {}
   pangrova-ai-control:
     path: pangrova-ai/pangrova-ai-control
     mainPackages:
-      - org.pangrova.ai.control.config
       - org.pangrova.ai.control.embedding
       - org.pangrova.ai.control.enums
       - org.pangrova.ai.control.evaluation
@@ -92,8 +111,6 @@ artifacts:
       - org.pangrova.ai.control.model
     pomDependencies:
       pangrova-ai-api: compile
-      pangrova-ai-openai: test
-      pangrova-ai-qwen: test
       pangrova-common: compile
       pangrova-generation-api: compile
       pangrova-protocol: compile
@@ -111,7 +128,6 @@ artifacts:
         - pangrova-protocol
         - pangrova-security-api
     exportedPackages:
-      - org.pangrova.ai.control.config
       - org.pangrova.ai.control.embedding
       - org.pangrova.ai.control.enums
       - org.pangrova.ai.control.evaluation
@@ -198,7 +214,7 @@ artifacts:
       - org.pangrova.ai.worker.text
     pomDependencies:
       pangrova-ai-api: compile
-      pangrova-ai-control: compile
+      pangrova-ai-config: compile
       pangrova-ai-http: test
       pangrova-ai-openai: test
       pangrova-ai-qwen: test
@@ -218,7 +234,7 @@ artifacts:
     imports:
       main:
         - pangrova-ai-api
-        - pangrova-ai-control
+        - pangrova-ai-config
         - pangrova-common
         - pangrova-filesystem-api
         - pangrova-function-api
@@ -5491,7 +5507,7 @@ artifacts:
       - org.pangrova.worker.write
     pomDependencies:
       pangrova-ai-api: compile
-      pangrova-ai-control: test
+      pangrova-ai-config: test
       pangrova-ai-openai: test
       pangrova-ai-qwen: test
       pangrova-batch: compile
@@ -5549,7 +5565,7 @@ artifacts:
         - pangrova-types
       test:
         - pangrova-ai-api
-        - pangrova-ai-control
+        - pangrova-ai-config
         - pangrova-batch
         - pangrova-common
         - pangrova-config

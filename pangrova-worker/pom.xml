@@ -39,7 +39,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-flight</artifactId><scope>test</scope></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-ai-control</artifactId>
+            <artifactId>pangrova-ai-config</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>

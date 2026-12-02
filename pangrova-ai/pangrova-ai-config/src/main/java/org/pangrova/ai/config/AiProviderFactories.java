@@ -1,4 +1,4 @@
-package org.pangrova.ai.control.config;
+package org.pangrova.ai.config;
 
 import java.util.HashMap;
 import java.util.Map;

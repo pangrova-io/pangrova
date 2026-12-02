@@ -1,4 +1,4 @@
-package org.pangrova.ai.control.config;
+package org.pangrova.ai.config;
 
 import org.pangrova.ai.api.model.AiModelDescriptor;
 import org.pangrova.common.api.annotation.Experimental;

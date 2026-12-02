@@ -188,8 +188,10 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
 
 - **Metadata/Semantic/AI.** `metadata-catalog` owns technical identity, schema,
   version, binding and statistics; business concepts and Semantic Views belong to
-  `pangrova-semantic`; grounding/evaluation state to `ai-control`. Metadata imports
-  neither. Graph and RDF/OWL types stay in semantic adapter packages. Projections and
+  `pangrova-semantic`; grounding/evaluation state to `ai-control`. AI model
+  configuration and installed provider discovery belong to `ai-config`, which
+  depends only on AI API and Common. Worker AI runtime uses this boundary, not
+  AI control implementation. Metadata imports neither state domain. Graph and RDF/OWL types stay in semantic adapter packages. Projections and
   indexes are rebuildable, never authority. AI-produced SQL or actions pass grounding,
   semantic compilation, Planner validation and a Security decision; LLM output never
   authorizes execution.

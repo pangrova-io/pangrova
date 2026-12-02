@@ -147,6 +147,11 @@ in `pangrova-indexing-api`, AI in `pangrova-ai-api`, and admission/placement in
 `pangrova-scheduler-api`'s `.api` packages. Production callers and bootstrap wiring
 determine which providers are active. Not every contract is discovered through
 `ServiceLoader`; `.pangrova/modules.yaml` records the registered providers.
+AI model configuration and installed provider discovery live in
+`pangrova-ai-config`, separate from the pure API and control-plane data
+catalogue. The Worker consumes that configuration boundary without importing
+the AI control implementation; installed provider factories remain optional
+runtime plugins.
 
 The former central `pangrova-spi` artifact and namespace have been removed.
 Indexing API owns both calling contracts and extension interfaces. Descriptor

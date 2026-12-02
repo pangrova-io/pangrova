@@ -220,6 +220,22 @@ class ModuleDependencyPropertyTest {
         assertProductionClosureExcludes("pangrova-server-worker", forbidden);
     }
 
+    @Test
+    void aiConfigurationAndWorkerRolesExcludeAiControlState() {
+        assertThat(MODEL.pomDependencies("pangrova-ai-config").entrySet().stream()
+                .filter(dependency -> !dependency.getValue().equals("test"))
+                .map(Map.Entry::getKey).toList())
+                .containsExactlyInAnyOrder("pangrova-ai-api", "pangrova-common");
+        assertProductionClosureExcludes("pangrova-ai-config", Set.of("pangrova-ai-control",
+                "pangrova-persistence-ai-postgresql", "pangrova-protocol", "pangrova-ai-worker",
+                "pangrova-worker", "pangrova-ai-http", "pangrova-ai-openai", "pangrova-ai-qwen"));
+
+        Set<String> stateArtifacts = Set.of("pangrova-ai-control", "pangrova-persistence-ai-postgresql");
+        for (String role : List.of("pangrova-worker", "pangrova-ai-worker", "pangrova-server-worker")) {
+            assertProductionClosureExcludes(role, stateArtifacts);
+        }
+    }
+
     private static void assertProductionClosureExcludes(String root, Set<String> forbidden) {
         var pending = new ArrayDeque<List<String>>();
         var visited = new HashSet<String>();

@@ -329,13 +329,22 @@ artifacts:
       org.pangrova.ai.api.provider.AiProviderFactory:
         - org.pangrova.ai.qwen.QwenProviderFactory
 
+  pangrova-ai-config:
+    path: pangrova-ai/pangrova-ai-config
+    moduleName: org.pangrova.ai.config
+    packageRoots: [org.pangrova.ai.config]
+    exports: [org.pangrova.ai.config]
+    allowedImports: [pangrova-ai-api, pangrova-common]
+    forbiddenImports: [pangrova-protocol, pangrova-ai-control, pangrova-ai-http, pangrova-ai-openai, pangrova-ai-qwen, pangrova-ai-worker, pangrova-worker, pangrova-persistence-ai-postgresql]
+    providers: {}
+
   pangrova-ai-worker:
     path: pangrova-ai/pangrova-ai-worker
     moduleName: org.pangrova.ai.worker
     packageRoots: [org.pangrova.ai.worker]
     exports: [org.pangrova.ai.worker]
-    allowedImports: [pangrova-common, pangrova-protocol, pangrova-filesystem-api, pangrova-worker, pangrova-types, pangrova-function-api, pangrova-ai-api, pangrova-ai-control, pangrova-persistence-ai-postgresql, pangrova-security-api, pangrova-security-secrets]
-    forbiddenImports: [pangrova-ai-openai, pangrova-ai-qwen, pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner]
+    allowedImports: [pangrova-common, pangrova-protocol, pangrova-filesystem-api, pangrova-worker, pangrova-types, pangrova-function-api, pangrova-ai-api, pangrova-ai-config, pangrova-security-api, pangrova-security-secrets]
+    forbiddenImports: [pangrova-ai-control, pangrova-persistence-ai-postgresql, pangrova-ai-openai, pangrova-ai-qwen, pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner]
     friendExports:
       pangrova-worker: [org.pangrova.worker.jni]
     providers:
@@ -787,7 +796,7 @@ artifacts:
     packageRoots: [org.pangrova.ai.api]
     exports: [org.pangrova.ai.api]
     allowedImports: [pangrova-common]
-    forbiddenImports: [pangrova-protocol, pangrova-ai-control, pangrova-persistence-ai-postgresql, pangrova-ai-worker, pangrova-worker]
+    forbiddenImports: [pangrova-protocol, pangrova-ai-config, pangrova-ai-control, pangrova-persistence-ai-postgresql, pangrova-ai-worker, pangrova-worker]
     providers: {}
 
   pangrova-server-bootstrap:

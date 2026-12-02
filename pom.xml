@@ -507,6 +507,11 @@
             </dependency>
             <dependency>
                 <groupId>org.pangrova</groupId>
+                <artifactId>pangrova-ai-config</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.pangrova</groupId>
                 <artifactId>pangrova-coordination-api</artifactId>
                 <version>${project.version}</version>
             </dependency>
