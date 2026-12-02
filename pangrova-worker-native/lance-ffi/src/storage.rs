@@ -7,6 +7,19 @@ use crate::canonical::pangrova::protocol::v2::{
     CatalogExecutionBinding, ObjectStoreExecutionBinding as Binding,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishedFormat { Iceberg, Paimon }
+
+impl PublishedFormat {
+    pub(crate) fn connector(self) -> &'static str {
+        match self { Self::Iceberg => "iceberg", Self::Paimon => "paimon" }
+    }
+
+    fn revision_profile(self) -> &'static str {
+        match self { Self::Iceberg => "iceberg-warehouse", Self::Paimon => "paimon-retained-source-v1" }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StorageContext {
     catalog: CatalogExecutionBinding,
@@ -131,7 +144,7 @@ impl StorageContext {
     // The profile and its root are fixed by the original receipt authority.
     // Initially qualify only literal path-style S3 origins. The custom SDK's
     // virtual-host endpoint semantics and Native OSS need independent proof.
-    pub(crate) fn require_file_revision_scope(&self, uri: &str, scope: &[u8], table_root: Option<&str>)
+    pub(crate) fn require_file_revision_scope(&self, uri: &str, scope: &[u8], publication: Option<(PublishedFormat, &str)>)
             -> Result<(), String> {
         self.require_uri(uri, None)?;
         if scope.len() != 32 || uri.contains('%') || !uri.starts_with("s3://")
@@ -145,14 +158,14 @@ impl StorageContext {
             || origin.query().is_some() || origin.fragment().is_some() {
             return Err("Ordinary exact read requires a literal S3 origin".into());
         }
-        match table_root {
-            Some(root) => {
+        match publication {
+            Some((format, root)) => {
                 self.require_uri(root, None)?;
                 if root.ends_with('/') || !uri.strip_prefix(root).is_some_and(|suffix|
                     suffix.starts_with('/') && suffix.len() > 1 && !suffix.contains("//")) {
-                    return Err("File is outside its original Iceberg publication root".into());
+                    return Err("File is outside its original publication root".into());
                 }
-                self.require_exact_scope("iceberg-warehouse", root, scope)
+                self.require_exact_scope(format.revision_profile(), root, scope)
             }
             None => self.require_exact_scope("ordinary-source-file-v1", &self.warehouse, scope),
         }

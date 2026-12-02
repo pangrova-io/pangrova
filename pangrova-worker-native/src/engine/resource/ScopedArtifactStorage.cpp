@@ -130,10 +130,12 @@ std::unique_ptr<ScopedObjectVersionReader> ScopedArtifactStorage::openSourceRead
   ScopedArtifactStorage authority(storage.SerializeAsString());
   const auto* scope = reinterpret_cast<const uint8_t*>(source.scope_sha256.data());
   const auto* catalog = reinterpret_cast<const uint8_t*>(source.catalog.data());
+  const auto openPublished = source.paimon ? lance_ffi_paimon_source_version_reader_open
+                                          : lance_ffi_iceberg_source_version_reader_open;
   auto* handle = source.table_root.empty()
       ? lance_ffi_source_version_reader_open(authority.impl_->storage.get(), source.uri.c_str(),
           source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str())
-      : lance_ffi_iceberg_source_version_reader_open(authority.impl_->storage.get(), source.uri.c_str(),
+      : openPublished(authority.impl_->storage.get(), source.uri.c_str(),
           source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str(),
           source.table_root.c_str());
   SourceReaderHandle reader(handle, lance_ffi_version_reader_close);

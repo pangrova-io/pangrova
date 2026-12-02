@@ -38,7 +38,7 @@ typedef struct LanceCVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 16u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 17u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {
@@ -195,6 +195,10 @@ LanceCVersionReader* lance_ffi_source_version_reader_open(const LanceCStorage* s
     const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant);
 // Uses the original Iceberg publication namespace at the exact table root.
 LanceCVersionReader* lance_ffi_iceberg_source_version_reader_open(const LanceCStorage* storage,
+    const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
+    const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant, const char* table_root);
+// Uses the accepted Paimon publication namespace at the exact table root.
+LanceCVersionReader* lance_ffi_paimon_source_version_reader_open(const LanceCStorage* storage,
     const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
     const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant, const char* table_root);
 int32_t lance_ffi_version_reader_read(const LanceCVersionReader* reader,
