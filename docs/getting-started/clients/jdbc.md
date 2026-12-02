@@ -151,14 +151,26 @@ handling as plain statements. Missing parameters fail before a new query is
 submitted. `executeUpdate()` waits for terminal success of resultless
 operations. When the server supplies actual affected-row statistics, JDBC returns
 that count if it fits its integer contract. The current status response omits
-those statistics, so the driver returns `0`; this fallback does not prove that
-no rows changed. `execute()` returns whether a result stream is available. The vendor prepared statement's explicit selected session query,
+those statistics, so the driver returns `0` with a `SQLWarning` (SQLState
+`01000`); this fallback does not prove that no rows changed. Inspect
+`Statement.getWarnings()` before the next execution, which clears the warning.
+`execute()` returns whether a result stream is available. The vendor prepared
+statement's explicit selected session query,
 update, and generic execution methods use the chosen durable revision and
 caller-retained key, not connection-local defaults.
 
 This is client-side parameterization. It does not add server-side prepared
 statements, expand supported connector DML, implement batching or unsupported
 typed conversions, or qualify new connector write paths.
+
+Both plain and prepared statements support forward-only, read-only results with
+`CLOSE_CURSORS_AT_COMMIT` holdability. Generated-key requests, additional open
+results, nonzero JDBC row/field-size limits, and automatic statement close on
+completion are unsupported and throw `SQLFeatureNotSupportedException` rather
+than silently accepting an option. Use explicit SQL `LIMIT` for row limits and
+try-with-resources to close statements and results. Query timeout and fetch-size
+values must be non-negative; fetch size is a hint, not an Arrow batch-size or
+memory bound.
 
 ### UUID Result Values
 
