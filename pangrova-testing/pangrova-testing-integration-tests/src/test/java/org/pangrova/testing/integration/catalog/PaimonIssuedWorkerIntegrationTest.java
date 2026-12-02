@@ -746,11 +746,8 @@ class PaimonIssuedWorkerIntegrationTest {
     static List<Published> publishForSql(DataSource db, SourceCatalogDeclaration declaration, String tenant,
             Path drafts) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
-        try (var c = db.getConnection(); var sql = c.prepareStatement(
-                "INSERT INTO tenant_user_memberships(user_principal,tenant_id) VALUES('alice',?) ON CONFLICT DO NOTHING")) {
-            sql.setString(1, tenant);
-            sql.executeUpdate();
-        }
+        new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(db)
+                .addUserToTenant(tenant, "alice", org.pangrova.security.api.enums.TenantRole.MEMBER);
         PaimonInitialRegistrationFixture.grantCreate(db);
         var catalog = discover(db).open(declaration.deployment());
         var created = PaimonInitialRegistrationFixture.create(db, catalog, tenant,

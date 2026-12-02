@@ -118,8 +118,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                             catalogBinding.getCatalogName(),
                             request.getExecutionOptions().getSessionPropertiesMap());
             SerializedConnectorOutputHandle serialized = WorkerWriteOutputs.outputHandle(output);
-            ConnectorOutputTableHandle outputHandle = decodeHandle(runtime.codec(), serialized);
-            if (!runtime.codec()
+            var codec = runtime.connector().getOutputHandleCodec();
+            ConnectorOutputTableHandle outputHandle = decodeHandle(codec, serialized);
+            if (!codec
                     .writeColumnNames(outputHandle)
                     .equals(requireWriteColumns(serialized))) {
                 throw new IllegalArgumentException(
@@ -302,8 +303,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             throw new IllegalArgumentException("Publication requires a Native output binding");
         }
         var serialized = WorkerWriteOutputs.outputHandle(binding);
-        var handle = decodeHandle(runtime.codec(), serialized);
-        if (!runtime.codec().writeColumnNames(handle).equals(requireWriteColumns(serialized))) {
+        var codec = runtime.connector().getOutputHandleCodec();
+        var handle = decodeHandle(codec, serialized);
+        if (!codec.writeColumnNames(handle).equals(requireWriteColumns(serialized))) {
             throw new IllegalArgumentException("Output handle columns differ from pinned columns");
         }
         if (binding.hasPhysical()) {
