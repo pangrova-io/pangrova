@@ -74,6 +74,29 @@ class StageImportManifestTest {
                 source.sha256(), object, "d".repeat(64), "image/png"))).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void indexedReceiptUsesTheSameExactSourceTenantBackendAndLengthContract() {
+        var source = new StageImportManifest.Source("asset.png", "v1", "etag", 5);
+        var manifest = manifest(List.of(source));
+        var index = manifest.indexSources();
+        var object = new BlobObjectId(Sha256Digests.sha256Hex("tenant"), "c".repeat(64), 5);
+        var valid = new StageImportManifest.CopyReceipt(source.sha256(), object, BACKEND, "image/png");
+        index.requireReceipt(valid);
+
+        var outside = new StageImportManifest.Source("asset.png", "v2", "etag", 5);
+        var mismatches = List.of(
+                new StageImportManifest.CopyReceipt(outside.sha256(), object, BACKEND, "image/png"),
+                new StageImportManifest.CopyReceipt(source.sha256(), object, "d".repeat(64), "image/png"),
+                new StageImportManifest.CopyReceipt(source.sha256(),
+                        new BlobObjectId(Sha256Digests.sha256Hex("other"), object.checksum(), 5), BACKEND, "image/png"),
+                new StageImportManifest.CopyReceipt(source.sha256(),
+                        new BlobObjectId(object.tenantScope(), object.checksum(), 6), BACKEND, "image/png"));
+        for (var mismatch : mismatches) {
+            assertThatThrownBy(() -> manifest.requireReceipt(mismatch)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> index.requireReceipt(mismatch)).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
     private static StageImportManifest manifest(List<StageImportManifest.Source> sources) {
         return manifest(StagePublicationMode.GOVERNED_CONTENT, sources);
     }

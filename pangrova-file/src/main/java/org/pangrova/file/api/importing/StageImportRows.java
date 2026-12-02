@@ -119,9 +119,10 @@ public final class StageImportRows {
     public static Plan plan(StageImportManifest manifest, List<StageImportManifest.VerifiedCopy> verified,
                             Set<String> joinedSources, Target target) {
         requireMode(manifest, StagePublicationMode.GOVERNED_CONTENT);
+        var sourceIndex = manifest.indexSources();
         var bySource = new HashMap<String, FileRow>();
         for (var copy : verified) {
-            manifest.requireReceipt(copy.receipt());
+            sourceIndex.requireReceipt(copy.receipt());
             var row = FileRow.from(copy.receipt(), copy.governedFileUri(), manifest.discoveredAt());
             if (bySource.putIfAbsent(row.sourceSha256(), row) != null) {
                 throw new IllegalArgumentException("Duplicate Stage receipt");
@@ -138,9 +139,10 @@ public final class StageImportRows {
             ManagedFileCapabilityKeyring keys, Target target) {
         requireMode(manifest, StagePublicationMode.EXACT_VERSIONED);
         Objects.requireNonNull(keys);
+        var sourceIndex = manifest.indexSources();
         var bySource = new HashMap<String, FileRow>();
         for (var copy : joined) {
-            manifest.requireReceipt(copy.receipt());
+            sourceIndex.requireReceipt(copy.receipt());
             var reference = keys.exactReference(copy.revision());
             var row = FileRow.from(copy.receipt(), reference.uri(), manifest.discoveredAt());
             if (bySource.putIfAbsent(row.sourceSha256(), row) != null) {
@@ -168,20 +170,23 @@ public final class StageImportRows {
     public static Plan replayExactPlan(StageImportManifest manifest, List<StageImportManifest.JoinedExactCopy> joined,
             FrozenExactRows frozen, ManagedFileCapabilityKeyring keys, Target target) {
         requireMode(manifest, StagePublicationMode.EXACT_VERSIONED);
+        var sourceIndex = manifest.indexSources();
         var copies = new HashMap<String, StageImportManifest.JoinedExactCopy>();
         for (var copy : joined) {
-            manifest.requireReceipt(copy.receipt());
+            sourceIndex.requireReceipt(copy.receipt());
             if (copies.putIfAbsent(copy.receipt().sourceSha256(), copy) != null) {
                 throw new IllegalArgumentException("Duplicate Stage exact joined source");
             }
         }
-        if (copies.size() != manifest.sources().size() || frozen.locators().size() != manifest.sources().size()) {
+        var sources = manifest.sources();
+        var locators = frozen.locators();
+        if (copies.size() != sources.size() || locators.size() != sources.size()) {
             throw new IllegalArgumentException("Stage exact row freeze requires every joined source");
         }
         var bySource = new HashMap<String, FileRow>();
-        for (int index = 0; index < manifest.sources().size(); index++) {
-            String source = manifest.sources().get(index).sha256();
-            var locator = frozen.locators().get(index);
+        for (int index = 0; index < sources.size(); index++) {
+            String source = sources.get(index).sha256();
+            var locator = locators.get(index);
             var copy = copies.get(source);
             if (!Sha256Digests.equalSha256(source, locator.sourceSha256()) || copy == null) {
                 throw new IllegalArgumentException("Stage exact row freeze differs from immutable source order");

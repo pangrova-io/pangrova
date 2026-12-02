@@ -14,8 +14,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -196,12 +198,44 @@ public record StageImportManifest(UUID importId, String tenantId, String princip
 
     /** Builds only the exact source projection admitted to a Worker. */
     public CopyScope copyScope(String sourceSha256) {
-        return new CopyScope(tenantId, profileName, backendSha256, requireSource(sourceSha256));
+        return copyScope(requireSource(sourceSha256));
+    }
+
+    private CopyScope copyScope(Source source) {
+        return new CopyScope(tenantId, profileName, backendSha256, source);
     }
 
     /** Checks exact source length, tenant and approved managed backend. */
     public void requireReceipt(CopyReceipt receipt) {
         copyScope(receipt.sourceSha256()).requireReceipt(receipt);
+    }
+
+    /** One immutable digest lookup for a batch of receipt validations, without changing the sealed manifest. */
+    SourceIndex indexSources() {
+        return new SourceIndex(this);
+    }
+
+    static final class SourceIndex {
+        private final StageImportManifest manifest;
+        private final Map<String, Source> byDigest;
+
+        private SourceIndex(StageImportManifest manifest) {
+            this.manifest = manifest;
+            var sources = new HashMap<String, Source>();
+            for (Source source : manifest.sources) {
+                if (sources.putIfAbsent(source.sha256(), source) != null) {
+                    throw new IllegalArgumentException("Stage import requires distinct source identities");
+                }
+            }
+            byDigest = Map.copyOf(sources);
+        }
+
+        void requireReceipt(CopyReceipt receipt) {
+            requireHash(receipt.sourceSha256());
+            Source source = byDigest.get(receipt.sourceSha256());
+            if (source == null) throw new IllegalArgumentException("Source is outside exact Stage manifest");
+            manifest.copyScope(source).requireReceipt(receipt);
+        }
     }
 
     private static void requireText(String value) {
