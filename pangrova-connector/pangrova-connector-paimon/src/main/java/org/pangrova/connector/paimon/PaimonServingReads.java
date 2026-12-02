@@ -140,10 +140,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
         var chosen = selected(session, table);
-        var schema = chosen.schema();
-        return new ConnectorReadSelection(chosen, schema.declaration(), schema.statistics(), schema.state(),
-                schema.snapshotId(), schema.sourceIdentity(), schema.schemaIdentity(), schema.statisticsVersion(),
-                schema.physicalOwner());
+        return chosen.schema().withHandle(chosen);
     }
 
     @Override public void validateReadBinding(ConnectorSession session, ConnectorReadSelection binding) {

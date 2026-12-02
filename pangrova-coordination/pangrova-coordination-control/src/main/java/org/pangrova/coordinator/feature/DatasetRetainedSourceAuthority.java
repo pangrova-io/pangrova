@@ -421,14 +421,12 @@ public final class DatasetRetainedSourceAuthority {
     private static CandidatePlan inspectLocked(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
             QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs,
             TrainingDatasetSourceRetention retention) {
-        var statuses = new HashMap<DatasetSourceHold, SourceHoldStatus>();
         receipt.members().forEach(member -> {
-            statuses.put(member.hold(), member);
             if (!"PAIMON".equals(member.hold().source().format())) {
                 TrainingDatasetSourceRetention.requireSupported(ReadStrategy.SNAPSHOT, member.hold().source().format());
             }
         });
-        Consumer<DatasetSourceHold> validateOwner = hold -> retention.validate(receipt.version(), statuses.get(hold));
+        var validateOwner = retention.ownerValidator(receipt.version(), receipt.members());
         verifyPlanningSchemas(receipt, relation);
         var fence = pinnedFence(receipt.version(), receipt.logical(), receipt.members(), relation, validateOwner);
         var selectors = new HashMap<String, Long>();

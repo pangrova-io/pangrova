@@ -92,6 +92,12 @@ public record ConnectorReadSelection(ConnectorTableHandle handle,
         }
     }
 
+    /** Preserve the complete selected source evidence when the connector wraps its execution handle. */
+    public ConnectorReadSelection withHandle(ConnectorTableHandle selected) {
+        return new ConnectorReadSelection(selected, declaration, statistics, state, snapshotId, sourceIdentity,
+                schemaIdentity, statisticsVersion, physicalOwner);
+    }
+
     /** A description intentionally omitting catalog properties and connector credentials. */
     @Override
     public String toString() {

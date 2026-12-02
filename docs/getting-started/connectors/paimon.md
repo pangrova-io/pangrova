@@ -63,6 +63,14 @@ even when a newer object exists at the same key. Native partitioned reads
 require non-null text partition keys. Primary keys, deletion vectors and file sidecars are outside
 this read path.
 
+A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
+snapshot from this serving catalog. Set the fully qualified table and snapshot
+ID in `source_snapshots`. Publishing acquires a durable hold on that publication.
+Opening the Dataset checks current source access and streams the selected rows
+over Flight. Later appends do not change the Dataset. Retirement releases its
+hold after retention expires and admitted readers drain. See the
+[Dataset read strategy](../../architecture/training-dataset-read-adr.md).
+
 This serving catalog has no SQL write methods. Provisioning and append CAS
 use the exclusive catalog authority. External filesystem warehouses, OSS and
 REST-vended object credentials remain outside this serving route.

@@ -20,7 +20,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 
 /** Reads the same exclusive heads, publications and owner rows used by append CAS. */
-final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
+public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     private static final String SOURCES = """
             FROM paimon_catalog_heads h JOIN table_control_name_reservation n
               ON n.catalog_name=h.catalog_name AND n.schema_name=h.schema_name AND n.table_name=h.table_name
@@ -37,7 +37,7 @@ final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     private final SourceCatalogDeployment deployment;
     private final JdbcPaimonRetainedPublications retained;
 
-    JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment) {
+    public JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment) {
         this.db = db;
         this.deployment = deployment;
         this.retained = new JdbcPaimonRetainedPublications(db);

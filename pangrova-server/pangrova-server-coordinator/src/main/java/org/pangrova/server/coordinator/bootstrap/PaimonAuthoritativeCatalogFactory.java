@@ -7,6 +7,7 @@ import org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSo
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -34,6 +35,7 @@ import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
@@ -133,35 +135,49 @@ public final class PaimonAuthoritativeCatalogFactory {
         requireStorageDescriptor(persisted);
     }
 
-    /** Borrow the existing host authority for private Dataset qualification, not a serving catalog. */
+    /** Borrow the enrolled publication authority for durable Dataset ownership. */
     public PaimonSourceAuthority datasetSourceAuthority() {
-        return new PaimonSourceAuthority() {
-            @Override public PaimonRetainedPublication.ObservedMetadata observe(SourceCatalogDeployment deployment,
-                    String tenant, String schema, String table, long snapshot) {
-                return open(deployment).observeMetadata(tenant, schema, table, snapshot);
-            }
+        return new DatasetAuthority();
+    }
 
-            @Override public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-                open(publication.root().deployment()).pin(publication, owner.requireTrainingDataset());
+    private final class DatasetAuthority implements PaimonSourceAuthority {
+        @Override public PaimonRetainedPublication.ObservedMetadata observe(SourceCatalogDeployment deployment,
+                String tenant, String schema, String table, long snapshot) {
+            var serving = servingDatasetCatalog(deployment);
+            if (serving.isPresent()) {
+                var key = new SourceTableKey(tenant, new SchemaTableName(schema, table));
+                var source = serving.orElseThrow().select(key, java.util.OptionalLong.of(snapshot)).orElseThrow(
+                        () -> new IllegalStateException("Paimon Dataset source is not an active managed table"));
+                return new PaimonRetainedPublication.ObservedMetadata(source.publication(),
+                        format.metadataSelection(source.publication(), source.seed()));
             }
+            return open(deployment).observeMetadata(tenant, schema, table, snapshot);
+        }
 
-            @Override public PaimonRetainedPublication restore(PaimonRetainedPublication.Reference reference,
-                    SnapshotPinOwner owner) {
-                return open(reference.deployment()).restore(reference, owner.requireTrainingDataset());
-            }
+        @Override public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
+            var datasetOwner = owner.requireTrainingDataset();
+            var deployment = publication.root().deployment();
+            var serving = servingDatasetCatalog(deployment);
+            if (serving.isPresent()) serving.orElseThrow().pin(publication, datasetOwner);
+            else open(deployment).pin(publication, datasetOwner);
+        }
 
-            @Override public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference,
-                    SnapshotPinOwner owner, Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor)
-                    throws Exception {
-                checkpoint.run();
-                return open(reference.deployment()).inspect(reference, owner.requireTrainingDataset(),
-                        checkpoint, visitor);
-            }
+        @Override public PaimonRetainedPublication restore(PaimonRetainedPublication.Reference reference,
+                SnapshotPinOwner owner) {
+            return open(reference.deployment()).restore(reference, owner.requireTrainingDataset());
+        }
 
-            @Override public void revoke(String tenant, DatasetSourceHold hold) {
-                revokeDatasetSource(tenant, hold);
-            }
-        };
+        @Override public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference,
+                SnapshotPinOwner owner, Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor)
+                throws Exception {
+            checkpoint.run();
+            return open(reference.deployment()).inspect(reference, owner.requireTrainingDataset(),
+                    checkpoint, visitor);
+        }
+
+        @Override public void revoke(String tenant, DatasetSourceHold hold) {
+            revokeDatasetSource(tenant, hold);
+        }
     }
 
     /** Reconstruct the original V35 declaration and V180 accepted receipt; never resolve current names for release. */
@@ -195,6 +211,14 @@ public final class PaimonAuthoritativeCatalogFactory {
             throw new IllegalStateException("Paimon original accepted owner differs from the retained Dataset member");
         }
         retained.revoke(accepted, owner);
+    }
+
+    private Optional<JdbcPaimonServingCatalog> servingDatasetCatalog(SourceCatalogDeployment deployment) {
+        var descriptor = current(deployment);
+        return descriptor.deploymentUse() == CatalogDeploymentUse.SERVING
+                && "pangrova".equals(descriptor.properties().get("metastore"))
+                && descriptor.properties().getOrDefault("warehouse", "").startsWith("s3://")
+                ? Optional.of(new JdbcPaimonServingCatalog(data, deployment)) : Optional.empty();
     }
 
     /** Select one current descriptor only; no mutable external catalog is opened. */

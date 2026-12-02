@@ -50,10 +50,12 @@ final class TrainingDatasetSourceRetention {
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
         var deployment = qualification ? qualificationDeployment(name, connector) : deployment(name, connector, null);
         boolean paimon = "paimon".equals(deployment.descriptor().provider());
-        if (paimon && !qualification) {
-            throw new IllegalStateException("Public Dataset reads are not qualified for the Paimon source format");
+        var properties = deployment.descriptor().properties();
+        if (paimon && !qualification && (!"pangrova".equals(properties.get("metastore"))
+                || !properties.getOrDefault("warehouse", "").startsWith("s3://"))) {
+            throw new IllegalStateException("Public Paimon Dataset reads require the enrolled S3 catalog");
         }
-        Optional<ObservedMetadata> observed = qualification && paimon
+        Optional<ObservedMetadata> observed = paimon
                 ? Optional.of(observePaimon(selector, connector, deployment)) : Optional.empty();
         return new SourceContext(selector, connector, deployment, observed);
     }
@@ -116,15 +118,27 @@ final class TrainingDatasetSourceRetention {
                         () -> new IllegalStateException("Dataset exact source disappeared: " + name));
     }
 
-    Source observePaimon(QualifiedTableName name, String snapshot, ReadStrategy strategy,
+    Source observe(SourceContext context, ReadStrategy strategy, ConnectorReadSelection selected) {
+        var selector = context.selector();
+        return context.paimon().isPresent()
+                ? observePaimon(selector.name(), selector.snapshot(), strategy,
+                        context.paimon().orElseThrow(), selected)
+                : observe(selector.name(), selector.snapshot(), context.connector(), strategy, selected,
+                        context.deployment().fingerprint());
+    }
+
+    private Source observePaimon(QualifiedTableName name, String snapshot, ReadStrategy strategy,
             ObservedMetadata observation,
             ConnectorReadSelection selected) {
         var publication = observation.publication();
         var root = publication.root();
-        if (strategy != ReadStrategy.SNAPSHOT || !observation.selection().equals(selected)
+        var observed = observation.selection();
+        if (strategy != ReadStrategy.SNAPSHOT
+                || !observed.handle().tableIdentity().equals(selected.handle().tableIdentity())
+                || !observed.withHandle(selected.handle()).equals(selected)
                 || !name.catalog().equals(root.deployment().catalog()) || !name.schema().equals(root.schema())
                 || !name.table().equals(root.table()) || !snapshot.equals(Long.toString(publication.snapshot()))) {
-            throw new IllegalStateException("Private Dataset Paimon source differs from its exact observation");
+            throw new IllegalStateException("Dataset Paimon source differs from its exact observation");
         }
         return new Source(name.toString(), snapshot, "PAIMON", root.tableUuid().toString(),
                 root.scope().tableRoot(), root.schemaFingerprint());
@@ -185,6 +199,12 @@ final class TrainingDatasetSourceRetention {
             throw new IllegalStateException("Paimon retained publication changed after owner admission");
         }
         context.deployment().verifyCurrent();
+    }
+
+    Consumer<DatasetSourceHold> ownerValidator(Version version, java.util.List<SourceHoldStatus> members) {
+        var statuses = new java.util.HashMap<DatasetSourceHold, SourceHoldStatus>();
+        members.forEach(member -> statuses.put(member.hold(), member));
+        return hold -> validate(version, Objects.requireNonNull(statuses.get(hold), "enrolled Dataset owner"));
     }
 
     void validate(Version version, SourceHoldStatus member) {

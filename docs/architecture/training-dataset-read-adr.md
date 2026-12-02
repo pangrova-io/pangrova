@@ -7,8 +7,9 @@ description: "Logical dataset versions, qualified streaming reads, and optional 
 
 Status: architectural direction and draft implementation, not production
 qualification. The current draft separates explicit materialized reads from
-ordinary reference snapshot SQL reads for retained Iceberg or accepted managed Lance.
-Neither an external Lance registration nor Paimon currently qualifies. The reproducible
+ordinary reference snapshot SQL reads for retained Iceberg, accepted managed Lance,
+or one accepted Paimon snapshot in a serving Pangrova catalog on versioned S3.
+External Lance registration and multi-source Paimon reads remain unqualified. The reproducible
 within-split streaming cursor below remains a target, not an enabled contract.
 This decision supersedes the requirement that every Dataset publication copy
 its projected rows into Arrow IPC.
@@ -114,11 +115,13 @@ route is installed.
 
 Actual local PostgreSQL and the official Paimon SDK verify retained historical
 data, restarted owners and descriptors across three accepted publications,
-including isolated S3 and OSS provider fixtures. Ordinary Native admission
-still rejects these exact-revision descriptors. Private metadata, SDK and
-provider-wire qualification neither enables public Paimon Dataset enrollment
-or SQL/Flight execution nor proves cloud performance, transactional
-cross-provider order, catalog-exclusive physical DROP/expiry or GC eligibility.
+including isolated S3 and OSS provider fixtures. For a public single-source
+SNAPSHOT Dataset the serving S3 catalog verifies the tenant's active managed table
+and pins the accepted publication while holding the table name and registry locks.
+The public read recompiles the historical query, checks current source permission
+and starts an ordinary Native query. Its Flight result uses the original S3 versions.
+Retiring the Dataset releases its own publication owner after retention and reader drain.
+OSS, multi-source Paimon enrollment and physical GC remain outside this public contract.
 
 ### Shared member lifecycle
 
@@ -366,8 +369,9 @@ only intent; callers do not receive a premature physical-drain guarantee.
 
 1. **Read strategies:** the single definition/catalog owner separates logical
    read-manifest identity from actual MATERIALIZED artifact identity. Retained
-   Iceberg and accepted managed Lance qualify for the ordinary single-source
-   snapshot path without an export, generation or fake empty artifact.
+   Iceberg, accepted managed Lance and accepted versioned-S3 Paimon qualify for
+   the ordinary single-source snapshot path. All three stream the selected rows
+   without creating an export or generation.
    Materialized shape checks remain independent.
 2. **Stable splits:** require a proven retained Native/Flight query, canonical
    split plan and ordered within-split replay before enabling a versioned

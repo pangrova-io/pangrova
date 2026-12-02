@@ -80,7 +80,7 @@ public final class TrainingDatasetStatementService {
         org.pangrova.protocol.v2.ArtifactStorageAuthority requireCurrent(Version version);
     }
 
-    /** Borrowed sole V215/V180 authority for private protected metadata qualification; no serving connector. */
+    /** Borrowed V215/V180 authority for accepted Paimon metadata and durable Dataset owners. */
     @org.pangrova.common.api.annotation.Internal
     public interface PaimonSourceAuthority {
         PaimonRetainedPublication.ObservedMetadata observe(
@@ -213,11 +213,7 @@ public final class TrainingDatasetStatementService {
             var scan = exactScan(compiled, selector);
             var selection = scan.readBinding().orElseThrow();
             String deployment = context.deployment().fingerprint();
-            Source source = context.paimon().isPresent()
-                    ? retention.observePaimon(selector.name(), selector.snapshot(), strategy,
-                            context.paimon().orElseThrow(), selection)
-                    : retention.observe(selector.name(), selector.snapshot(), context.connector(), strategy,
-                            selection, deployment);
+            Source source = retention.observe(context, strategy, selection);
             String owner = members.isEmpty() ? versionOwner : SnapshotPinOwner.forTrainingDataset(
                     DatasetSourceHold.ownerDigest(versionOwner, source.id())).id();
             var member = new DatasetSourceHold(source, deployment, selection.sourceIdentity(), owner);
@@ -264,15 +260,15 @@ public final class TrainingDatasetStatementService {
                     vectorFingerprint(version.definition(), candidate, intent, publication.members()),
                     publication.members().get(0).readIdentity(), clock.instant()), intent, clock.instant());
         }
-        if (!version.definition().source().equals(retention.observe(definition.primary().name(),
-                definition.primary().snapshot(), connector, definition.strategy(), selectedAtPublication,
-                version.definition().sourceCatalogSha256()))) {
+        var primary = publication.contexts().get(0);
+        retention.verifySourceContext(primary);
+        if (!version.definition().source().equals(retention.observe(primary, definition.strategy(),
+                selectedAtPublication))) {
             throw invalid("Dataset selected physical source differs from definition");
         }
         ProtectedSourceSchemaVerifier.verifySelected(definition.primary().name(), selectedAtPublication, compiled);
         requireSourceDeployment(version);
-        retention.validate(version.definition().source(), version.definition().pinOwner(), connector,
-                version.definition().sourceCatalogSha256());
+        validateRetainedSource(version);
         if (definition.strategy() == ReadStrategy.SNAPSHOT) {
             String sourceReadIdentity = selectedAtPublication.sourceIdentity();
             return lifecycle.markSnapshotPublished(key,
@@ -635,10 +631,9 @@ public final class TrainingDatasetStatementService {
             members.forEach(member -> retention.validate(version, member));
             return;
         }
-        var hold = DatasetRetainedSourceAuthority.requireSinglePinned(
-                version, lifecycle.sourceHolds(version.definition().key()));
-        retention.validate(hold.source(), hold.owner(),
-                TrainingDatasetSourceRetention.retainedSession(version, hold.source()), hold.catalogSha256());
+        var members = lifecycle.sourceHolds(version.definition().key());
+        DatasetRetainedSourceAuthority.requireSinglePinned(version, members);
+        retention.validate(version, members.get(0));
     }
 
     private void requireSourceDeployment(Version version) {
@@ -674,8 +669,7 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
-                hold -> retention.validate(hold.source(), hold.owner(),
-                        TrainingDatasetSourceRetention.retainedSession(version, hold.source()), hold.catalogSha256()));
+                retention.ownerValidator(version, members));
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
                 compiled.definition().query(), intent);
     }
