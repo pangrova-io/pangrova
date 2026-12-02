@@ -404,6 +404,83 @@ class ClientTest(unittest.TestCase):
                 with client.submit("SELECT 1"):
                     pass
 
+    def test_repeated_explicit_close_reconciles_unconfirmed_logical_cancellation(self):
+        fixture = CoordinatorFixture()
+        fixture.cancel_outcome = (404, False, "NOT_FOUND")
+        original = fixture.receipt
+        fixture.receipt = lambda body: {k: v for k, v in original(body).items() if k != "owner_endpoint"}
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            query = client.submit("SELECT 1")
+            with self.assertRaisesRegex(PangrovaError, "cancellation was not confirmed"):
+                query.close()
+            with self.assertRaisesRegex(PangrovaError, "handle is closed"):
+                query.batches()
+            self.assertEqual(len(fixture.requests), 2)
+            fixture.cancel_outcome = (202, True, "CANCEL_ACCEPTED")
+            query.close()
+            self.assertEqual(len(fixture.requests), 3)
+            query.close()
+            self.assertEqual(len(fixture.requests), 3)
+        self.assertEqual([(method, path) for method, path, _, _ in fixture.requests], [
+            ("POST", "/v1/query/submit"),
+            ("POST", "/v1/query/query-123/cancel"),
+            ("POST", "/v1/query/query-123/cancel"),
+        ])
+
+    def test_explicit_close_after_service_failure_keeps_the_same_accepted_query_receipt(self):
+        fixture = CoordinatorFixture()
+        attempts = []
+
+        def respond(method, path, body):
+            if path == "/v1/query/submit":
+                return 200, fixture.receipt(body)
+            self.assertEqual(path, "/v1/query/query-123/cancel")
+            attempts.append(path)
+            if len(attempts) == 1:
+                return 503, {"error_code": "TEMPORARY_UNAVAILABLE", "message": "fixture temporarily unavailable"}
+            return 202, {"query_id": fixture.query_id, "cancelled": True, "outcome": "CANCEL_ACCEPTED"}
+
+        fixture.override = respond
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            query = client.submit("SELECT 1")
+            receipt = query.receipt
+            with self.assertRaises(RequestError) as failure:
+                query.close()
+            self.assertEqual(failure.exception.status, 503)
+            self.assertEqual(len(attempts), 1)
+            query.close()
+            query.close()
+            self.assertEqual(query.receipt, receipt)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(len(fixture.requests), 3)
+        for method, path, headers, _ in fixture.requests[1:]:
+            self.assertEqual((method, path), ("POST", "/v1/query/query-123/cancel"))
+            self.assertEqual(headers["X-Pangrova-Query-Route"], "test-route")
+
+    def test_logical_cancel_reconciliation_does_not_clear_an_observed_stream_cleanup_failure(self):
+        # Exercise the Query owner's local failure handling separately from
+        # the real Arrow Flight tests. This callback is not a Flight fixture.
+        class FailedCleanup:
+            calls = 0
+
+            def close(self):
+                self.calls += 1
+                raise RuntimeError("result cleanup incomplete")
+
+        fixture = CoordinatorFixture()
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            query = client.submit("SELECT 1")
+            cleanup = FailedCleanup()
+            query._batch_stream = cleanup
+            with self.assertRaisesRegex(RuntimeError, "result cleanup incomplete"):
+                query.close()
+            self.assertEqual(cleanup.calls, 1)
+            self.assertEqual(len(fixture.requests), 2)
+            with self.assertRaisesRegex(PangrovaError, "physical release is unconfirmed"):
+                query.close()
+            self.assertEqual(cleanup.calls, 1)
+            self.assertEqual(len(fixture.requests), 2)
+
     def test_flight_wire_cap_matches_canonical_ceiling(self):
         from pangrova._flight import MAXIMUM_FLIGHT_MESSAGE_BYTES, DEFAULT_FLIGHT_MESSAGE_BYTES
         with Client("https://localhost:1") as client:

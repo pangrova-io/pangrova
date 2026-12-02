@@ -207,8 +207,8 @@ FROM prod.analytics.events;
 
 ## Notes
 
-- All aggregate functions ignore NULL values (except `COUNT(*)`)
-- Aggregates can be used with `GROUP BY`, `HAVING`, or as window functions with `OVER()`
-- `DISTINCT` modifier supported: `SUM(DISTINCT amount)`, `AVG(DISTINCT price)`
+- NULL handling is function-specific. MAX_BY can retain a selected NULL value.
+- Aggregates can be used with GROUP BY and HAVING in eligible shapes. Window aggregation has separate function and frame support; see [Window Functions](window.md).
+- The documented DISTINCT aggregate forms do not imply blanket DISTINCT window support.
 
 **See Also:** [Window Functions](window.md), [Queries](../queries.md)

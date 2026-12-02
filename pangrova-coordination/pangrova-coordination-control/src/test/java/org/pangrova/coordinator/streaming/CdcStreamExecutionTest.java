@@ -81,6 +81,7 @@ class CdcStreamExecutionTest {
         assertThat(journal.isCommitted(intent.queryId())).isTrue();
         assertThat(acked).containsExactly(intent.cdcSource());
         assertThat(acknowledgements).containsExactly(intent.commitFingerprint());
+        assertThat(completions.activeWaiterCount()).isZero();
         plan.requireCommittedSource(intent.cdcSource());
         assertThat(intent.cdcSource().eventTimeEvidence().orElseThrow().ranges()).singleElement().satisfies(range -> {
             assertThat(range.range()).isEqualTo(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 0, 10));
@@ -118,6 +119,82 @@ class CdcStreamExecutionTest {
         assertThatThrownBy(() -> execution.execute(plan, writePlan(), stream(), new Session(),
                 42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("no typed connector commit fragment");
+        assertThat(journal.getEntry("query")).isEmpty();
+        assertThat(completions.activeWaiterCount()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void abandonedLocalWaitRetainsIssuedTaskAndRecordsLateDrain(boolean interrupt) {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var observed = new CdcTaskPlanner.SourceOffsets(inventory());
+        var plan = CdcTaskPlanner.plan(stream(), observed, writePlan(),
+                Map.of(new TopicPartitionOffset("orders", 0), 0L), 100L, 100L, 1,
+                attempt(), security(), grant(), 4_102_444_800_000L, "uuid", 42L);
+        var task = plan.tasks().get(0);
+        var submitted = SubmitTaskRequest.from(task);
+        var taskId = task.getAttempt().getTaskId();
+        var queryId = task.getAttempt().getQueryOrJobId();
+        var execution = new CdcStreamExecution(request -> {
+            assertThat(completions.activeWaiterCount()).isOne();
+            tracker.registerTask(queryId, taskId);
+            tracker.registerTaskRequest(taskId, submitted);
+            tracker.bindDispatchTarget(submitted, org.pangrova.coordinator.worker.TestWorkerInfoBuilder
+                    .active("worker-1", "worker-host", 8080, 9090));
+            tracker.enterTaskDispatch(submitted);
+            tracker.markScheduled(queryId, taskId);
+            if (interrupt) {
+                Thread.currentThread().interrupt();
+            }
+        }, completions, journal,
+                intent -> { throw new AssertionError("Abandoned wait cannot publish"); },
+                (source, fingerprint) -> { throw new AssertionError("Abandoned wait cannot acknowledge"); },
+                Duration.ofMillis(1), Optional.empty());
+        try {
+            assertThatThrownBy(() -> execution.execute(plan, writePlan(), stream(), new Session(),
+                    42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasCauseInstanceOf(interrupt ? InterruptedException.class
+                            : java.util.concurrent.TimeoutException.class);
+            assertThat(Thread.currentThread().isInterrupted()).isEqualTo(interrupt);
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertThat(completions.activeWaiterCount()).isZero();
+        assertThat(tracker.getTaskRequest(taskId)).isEqualTo(submitted);
+        assertThat(tracker.executionDrainReceipt(taskId)).isEmpty();
+        var report = report(task);
+        assertThat(completions.accept(submitted, report, canonical(task))).isTrue();
+        assertThat(completions.activeWaiterCount()).isZero();
+        assertThat(tracker.getTaskState(queryId, taskId).name()).isEqualTo("FINISHED");
+        assertThat(tracker.executionDrainReceipt(taskId)).contains(canonical(task));
+        assertThat(tracker.getTaskRequest(taskId)).isEqualTo(submitted);
+        assertThat(journal.getEntry(queryId)).isEmpty();
+    }
+
+    @Test
+    void dispatchFailureClosesWaiterWithoutRetiringTheExecution() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var observed = new CdcTaskPlanner.SourceOffsets(inventory());
+        var plan = CdcTaskPlanner.plan(stream(), observed, writePlan(),
+                Map.of(new TopicPartitionOffset("orders", 0), 0L), 100L, 100L, 1,
+                attempt(), security(), grant(), 4_102_444_800_000L, "uuid", 42L);
+        var execution = new CdcStreamExecution(task -> {
+            assertThat(completions.activeWaiterCount()).isOne();
+            throw new IllegalStateException("Dispatch failed");
+        }, completions, journal,
+                intent -> { throw new AssertionError("Failed dispatch cannot publish"); },
+                (source, fingerprint) -> { throw new AssertionError("Failed dispatch cannot acknowledge"); },
+                Duration.ofSeconds(1), Optional.empty());
+        assertThatThrownBy(() -> execution.execute(plan, writePlan(), stream(), new Session(),
+                42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Dispatch failed");
+        assertThat(completions.activeWaiterCount()).isZero();
         assertThat(journal.getEntry("query")).isEmpty();
     }
 

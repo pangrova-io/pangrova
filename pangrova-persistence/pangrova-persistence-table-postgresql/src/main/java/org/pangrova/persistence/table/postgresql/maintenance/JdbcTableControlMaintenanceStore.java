@@ -7,6 +7,7 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 
@@ -55,19 +56,32 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
                     + "require_stable_external_version=EXCLUDED.require_stable_external_version, "
                     + "updated_by=EXCLUDED.updated_by, updated_at=EXCLUDED.updated_at";
 
-    private static final String UPSERT_RUN =
+    private static final String INSERT_RUN =
             "INSERT INTO table_control_maintenance_run (run_id, table_id, operation, mode, "
                     + "state, version_before, version_after, details, actor, started_at, "
-                    + "finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
-                    + "ON CONFLICT (run_id) DO UPDATE SET "
-                    + "state=EXCLUDED.state, version_after=EXCLUDED.version_after, "
-                    + "details=EXCLUDED.details, finished_at=EXCLUDED.finished_at";
+                    + "finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (run_id) DO NOTHING";
+
+    private static final String SETTLE_RUN = """
+            UPDATE table_control_maintenance_run
+            SET state=?, version_after=?, details=?, finished_at=?
+            WHERE run_id=? AND table_id=? AND operation=? AND mode=? AND state='RUNNING'
+              AND version_before IS NOT DISTINCT FROM ? AND version_after IS NOT DISTINCT FROM ?
+              AND details=? AND actor=? AND started_at=? AND finished_at IS NULL
+            RETURNING run_id, table_id, operation, mode, state, version_before, version_after,
+                      details, actor, started_at, finished_at
+            """;
+
+    private static final String FIND_RUN = """
+            SELECT run_id, table_id, operation, mode, state, version_before, version_after,
+                   details, actor, started_at, finished_at
+            FROM table_control_maintenance_run WHERE run_id=?
+            """;
 
     private static final String LIST_RUNS =
             "SELECT run_id, table_id, operation, mode, state, version_before, version_after, "
                     + "details, actor, started_at, finished_at "
                     + "FROM table_control_maintenance_run WHERE table_id=? "
-                    + "ORDER BY started_at DESC LIMIT ?";
+                    + "ORDER BY started_at DESC, run_id DESC LIMIT ?";
 
     private static final String LATEST_OPERATION_RUN = """
             SELECT run_id, table_id, operation, mode, state, version_before, version_after,
@@ -116,26 +130,123 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
     }
 
     @Override
-    @SuppressWarnings("checkstyle:MagicNumber")
-    public void saveRun(TableMaintenanceRun run) {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(UPSERT_RUN)) {
-            ps.setObject(1, run.runId());
-            ps.setObject(2, run.tableId());
-            ps.setString(3, run.operation().name());
-            ps.setString(4, run.mode());
-            ps.setString(5, run.state().name());
-            ps.setString(6, run.versionBefore());
-            ps.setString(7, run.versionAfter());
-            setJson(ps, 8, serializeDetails(run.details()));
-            ps.setString(9, run.actor());
-            JdbcOperations.setInstant(ps, 10, run.startedAt());
-            JdbcOperations.setNullableInstant(ps, 11, run.finishedAt());
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            throw new TableControlException(
-                    "Failed to save maintenance run " + run.runId(), e);
+    public void createRun(TableMaintenanceRun run) {
+        if (run.state() != MaintenanceRunState.RUNNING) {
+            throw new IllegalArgumentException("A maintenance admission must be RUNNING");
         }
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(INSERT_RUN)) {
+            conn.setAutoCommit(false);
+            try {
+                bindRun(ps, run);
+                if (ps.executeUpdate() != 1) {
+                    throw TableControlException.staleWrite("Maintenance run already exists: " + run.runId());
+                }
+                conn.commit();
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            // An uncertain admission is not ownership to invoke the procedure.
+            throw new TableControlException("Failed to confirm maintenance admission " + run.runId(), failure);
+        }
+    }
+
+    @Override
+    public MaintenanceRunTransition.Settlement applyTerminalTransition(MaintenanceRunTransition transition) {
+        try (Connection conn = dataSource.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                Optional<TableMaintenanceRun> applied = applyTerminal(conn, transition);
+                MaintenanceRunTransition.Settlement result = applied.isPresent()
+                        ? new MaintenanceRunTransition.Settlement(MaintenanceRunTransition.Disposition.APPLIED,
+                                applied.orElseThrow())
+                        : requireTerminalReplay(conn, transition);
+                conn.commit();
+                return result;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            return reconcileUnknownSettlement(transition, failure);
+        }
+    }
+
+    private static void bindRun(PreparedStatement ps, TableMaintenanceRun run) throws SQLException {
+        int parameter = 1;
+        ps.setObject(parameter++, run.runId());
+        ps.setObject(parameter++, run.tableId());
+        ps.setString(parameter++, run.operation().name());
+        ps.setString(parameter++, run.mode());
+        ps.setString(parameter++, run.state().name());
+        ps.setString(parameter++, run.versionBefore());
+        ps.setString(parameter++, run.versionAfter());
+        setJson(ps, parameter++, serializeDetails(run.details()));
+        ps.setString(parameter++, run.actor());
+        JdbcOperations.setInstant(ps, parameter++, run.startedAt());
+        JdbcOperations.setNullableInstant(ps, parameter, run.finishedAt());
+    }
+
+    private static Optional<TableMaintenanceRun> applyTerminal(Connection conn,
+            MaintenanceRunTransition transition) throws SQLException {
+        TableMaintenanceRun expected = transition.expected();
+        TableMaintenanceRun terminal = transition.terminal();
+        try (PreparedStatement ps = conn.prepareStatement(SETTLE_RUN)) {
+            int parameter = 1;
+            ps.setString(parameter++, terminal.state().name());
+            ps.setString(parameter++, terminal.versionAfter());
+            setJson(ps, parameter++, serializeDetails(terminal.details()));
+            JdbcOperations.setInstant(ps, parameter++, terminal.finishedAt());
+            ps.setObject(parameter++, expected.runId());
+            ps.setObject(parameter++, expected.tableId());
+            ps.setString(parameter++, expected.operation().name());
+            ps.setString(parameter++, expected.mode());
+            ps.setString(parameter++, expected.versionBefore());
+            ps.setString(parameter++, expected.versionAfter());
+            setJson(ps, parameter++, serializeDetails(expected.details()));
+            ps.setString(parameter++, expected.actor());
+            JdbcOperations.setInstant(ps, parameter, expected.startedAt());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapRun(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    private static Optional<TableMaintenanceRun> findRun(Connection conn, UUID runId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(FIND_RUN)) {
+            ps.setObject(1, runId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapRun(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    private static MaintenanceRunTransition.Settlement requireTerminalReplay(Connection conn,
+            MaintenanceRunTransition transition) throws SQLException {
+        return findRun(conn, transition.expected().runId())
+                .filter(transition::matchesReplay)
+                .map(run -> new MaintenanceRunTransition.Settlement(MaintenanceRunTransition.Disposition.REPLAYED, run))
+                .orElseThrow(() -> TableControlException.staleWrite(
+                        "Maintenance run admission or terminal receipt differs: " + transition.expected().runId()));
+    }
+
+    /** Read-only confirmation after an uncertain database acknowledgement; never issue another write. */
+    private MaintenanceRunTransition.Settlement reconcileUnknownSettlement(MaintenanceRunTransition transition,
+            SQLException failure) {
+        var unavailable = new TableControlException(
+                "Failed to confirm maintenance terminal receipt " + transition.expected().runId(), failure);
+        try (Connection conn = dataSource.getConnection()) {
+            Optional<TableMaintenanceRun> observed = findRun(conn, transition.expected().runId());
+            if (observed.filter(transition::matchesReplay).isPresent()) {
+                return new MaintenanceRunTransition.Settlement(MaintenanceRunTransition.Disposition.REPLAYED,
+                        observed.orElseThrow());
+            }
+        } catch (SQLException | RuntimeException observationFailure) {
+            unavailable.addSuppressed(observationFailure);
+        }
+        throw unavailable;
     }
 
     @Override

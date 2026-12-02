@@ -76,31 +76,19 @@ management, durable execution wiring or candidate-write validation.
 
 ### 2.2 Schema Evolution SQL
 
+Schema changes are connector-dependent. The recognized scalar SQL shapes
+include:
+
 ```sql
--- Add columns
-ALTER TABLE orders ADD COLUMN shipping_address STRING AFTER customer_id;
-ALTER TABLE orders ADD COLUMN metadata STRUCT<created_by: STRING, updated_at: TIMESTAMP>;
-
--- Drop a column
+ALTER TABLE orders ADD COLUMN shipping_address VARCHAR(500);
 ALTER TABLE orders DROP COLUMN deprecated_field;
-
--- Rename a column
 ALTER TABLE orders RENAME COLUMN old_name TO new_name;
-
--- Change type (only compatible promotions supported)
 ALTER TABLE orders ALTER COLUMN amount TYPE DECIMAL(20, 4);
-
--- Modify comment
-ALTER TABLE orders ALTER COLUMN amount COMMENT 'Order amount in USD';
-
--- Nested struct changes
-ALTER TABLE orders ALTER COLUMN metadata ADD FIELD version INT;
-ALTER TABLE orders ALTER COLUMN metadata DROP FIELD deprecated;
-
--- View Schema history
-SELECT * FROM iceberg.db.orders$history;
-SELECT * FROM iceberg.db.orders$snapshots;
 ```
+
+Check the [DDL reference](../sql-reference/ddl.md) and connector limits.
+Column AFTER, COMMENT and nested ADD/DROP FIELD examples are not current
+public grammar contracts.
 
 ### 2.3 Schema Compatibility Check
 

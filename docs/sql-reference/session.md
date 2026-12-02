@@ -135,6 +135,6 @@ continues using request-scoped properties.
 ## Supplying Context
 
 See the [REST API](../getting-started/clients/rest-api.md) for query request properties
-and the [JDBC driver](../getting-started/clients/jdbc.md) for connection configuration.
+the [JDBC driver](../getting-started/clients/jdbc.md) for connection configuration, and [CLI](../getting-started/clients/cli.md#command-line-options) for catalog and schema options.
 Only properties consumed by the relevant planner or connector have an effect; a
 property being passed through is not evidence that it is implemented.

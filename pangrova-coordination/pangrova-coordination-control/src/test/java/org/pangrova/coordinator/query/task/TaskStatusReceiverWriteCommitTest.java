@@ -268,9 +268,10 @@ class TaskStatusReceiverWriteCommitTest {
                 sequenceCounter++, System.currentTimeMillis(), null, null,
                 TaskAttemptDescriptor.from(attempt), canonical.toByteArray());
 
-        assertThat(receiver.onTaskStatus(report)).isTrue();
-        assertThat(completions.await("t-cdc").get(1, java.util.concurrent.TimeUnit.SECONDS).report())
-                .isSameAs(report);
+        try (var waiter = completions.registerWaiter("t-cdc")) {
+            assertThat(receiver.onTaskStatus(report)).isTrue();
+            assertThat(waiter.await(java.time.Duration.ofSeconds(1)).report()).isSameAs(report);
+        }
         assertThat(recordingMetadata.finishCalls).isEmpty();
     }
 

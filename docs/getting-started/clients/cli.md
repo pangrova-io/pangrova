@@ -6,7 +6,7 @@ description: "Interactive SQL shell and script mode"
 # CLI
 
 Use the Pangrova CLI for interactive queries and scripted SQL execution.
-Watch the [CLI workflow demo](./cli-demo.mdx) for a complete catalog, table, write,
+Watch the [CLI Demo](./cli-demo.mdx) for a complete catalog, table, write,
 and query example.
 
 
@@ -20,9 +20,16 @@ a group has been printed, treat the displayed rows as partial results.
 
 ### Launch
 
+Start a [configured local standalone instance](../quickstart.md) first. For a
+trusted, isolated development instance using the NOOP authenticator:
+
 ```bash
 bin/pangrova-cli.sh --host localhost --port 8080
 ```
+
+For a credential-bearing connection, use the service's real authentication
+method and TLS options below. Do not disable authentication or endpoint
+verification to connect a client.
 
 ### Command-Line Options
 

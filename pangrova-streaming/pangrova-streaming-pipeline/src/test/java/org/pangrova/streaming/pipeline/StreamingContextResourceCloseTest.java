@@ -36,22 +36,22 @@ class StreamingContextResourceCloseTest {
     static final class NoOpSpi implements TableMaintenance {
         @Override
         public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(new CompactionResult(t, 0, 0, 0));
+            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0));
         }
 
         @Override
         public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(new OrphanCleanupResult(t, 0, 0));
+            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0));
         }
 
         @Override
         public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(new SnapshotExpirationResult(t, 0));
+            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
         }
 
         @Override
         public MaintenanceStatus getMaintenanceStatus(String t) {
-            return new MaintenanceStatus(t, 0, 0, 0, 0, 0, 0, 0, null, null, null);
+            return MaintenanceStatus.unavailable(t);
         }
     }
 

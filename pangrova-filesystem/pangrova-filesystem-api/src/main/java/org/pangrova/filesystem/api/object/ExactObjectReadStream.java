@@ -4,6 +4,9 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.pangrova.common.api.annotation.Internal;
@@ -15,14 +18,17 @@ import org.pangrova.common.concurrency.NotThreadSafe;
  * abandoned content or probes beyond the declared length.
  *
  * <p>Only one thread may read or skip. Another thread may close to cancel that
- * read, and exactly one terminal action will be invoked on the underlying response.</p>
+ * read. Exactly one terminal action will be invoked on the underlying response; close
+ * succeeds only once that action has actually completed successfully. A failed or
+ * interrupted termination is not evidence of release.</p>
  */
 @Internal
 @NotThreadSafe
 public final class ExactObjectReadStream extends InputStream {
     private final InputStream body;
     private final Runnable abort;
-    private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean closing = new AtomicBoolean();
+    private final CompletableFuture<Void> release = new CompletableFuture<>();
     private volatile long remaining;
 
     /** Takes ownership of the admitted response and its abort action on successful construction. */
@@ -79,16 +85,18 @@ public final class ExactObjectReadStream extends InputStream {
     }
 
     private void abortOnFailure(Throwable failure) {
-        if (!closed.compareAndSet(false, true)) return;
+        if (!closing.compareAndSet(false, true)) return;
         try {
             abort.run();
+            release.complete(null);
         } catch (RuntimeException | Error cleanup) {
+            release.completeExceptionally(cleanup);
             if (cleanup != failure) failure.addSuppressed(cleanup);
         }
     }
 
     private void requireOpen() throws IOException {
-        if (closed.get()) throw new IOException("Exact object read is closed");
+        if (closing.get()) throw new IOException("Exact object read is closed");
     }
 
     @Override
@@ -100,8 +108,35 @@ public final class ExactObjectReadStream extends InputStream {
 
     @Override
     public void close() throws IOException {
-        if (!closed.compareAndSet(false, true)) return;
-        if (remaining == 0) body.close();
-        else abort.run();
+        if (!closing.compareAndSet(false, true)) {
+            // Another thread owns termination, or previously failed to establish it.
+            // A second close must not turn either condition into a release receipt.
+            awaitRelease();
+            return;
+        }
+        try {
+            if (remaining == 0) body.close();
+            else abort.run();
+            release.complete(null);
+        } catch (IOException | RuntimeException | Error failure) {
+            release.completeExceptionally(failure);
+            throw failure;
+        }
+    }
+
+    private void awaitRelease() throws IOException {
+        try {
+            release.get();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Interrupted while awaiting exact object release", interrupted);
+        } catch (ExecutionException failure) {
+            // Use a fresh exception so try-with-resources cannot suppress a read or
+            // close failure onto itself. The underlying action is never repeated.
+            throw new IOException("Exact object release failed", failure.getCause());
+        } catch (CancellationException failure) {
+            // Completion with an SDK cancellation exception is also an unproven release.
+            throw new IOException("Exact object release failed", failure);
+        }
     }
 }

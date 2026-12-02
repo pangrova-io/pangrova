@@ -16,7 +16,8 @@ C++20 Velox runtime through JNI and exchange Arrow data over Flight.
 | `pangrova-worker-native/` | C++20 native runtime (CMake), JNI bridge and GoogleTest suites |
 | `pangrova-protocol/` | Protobuf execution boundary shared by Java and C++ |
 | `pangrova-testing/` | Test kit, integration/E2E/smoke suites and JMH benchmarks |
-| `docs/`, `website/` | Published documentation and the Docusaurus site |
+| `docs/`, `website/` | Formal published documentation and the Docusaurus site |
+| `engineering-records/` | Repository-only historical evidence and engineering records, outside site publication |
 | `.pangrova/` | Canonical rules, module manifest and executable repository gates |
 
 `.pangrova/modules.yaml` records each artifact's owner and allowed dependencies.
@@ -76,8 +77,12 @@ implementation, wiring, and tests.
 5. For every new or changed feature, check and update the affected documentation
    under `docs/` in the same change: user workflows, SQL/API contracts,
    configuration, architecture, and operations. Do not leave a feature
-   undocumented. Update `.pangrova/rules/` only when architecture constraints or
-   repository policy change.
+   undocumented. Admit each formal page explicitly through `website/docs-publication.json`
+   (reader audience and purpose) and one owner in `website/sidebars.ts`; check content
+   against code and real evidence. Run the website publication and link gates. Keep
+   temporary notes, drafts, internal evidence, and arbitrary auxiliary files outside
+   `docs/`; only the existing declared recovery measurement tool is an exception.
+   Update `.pangrova/rules/` only when architecture constraints or repository policy change.
 6. Before ending a session, run `.pangrova/scripts/clean-dev-artifacts.sh` and
    confirm `.pangrova/scripts/check-dev-artifacts.sh` passes.
 

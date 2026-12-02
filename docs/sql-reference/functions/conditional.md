@@ -1,6 +1,6 @@
 ---
 title: "Conditional"
-description: "CASE, COALESCE, NULLIF, null and Boolean truth tests, BETWEEN, IN, LIKE"
+description: "CASE, COALESCE, null and Boolean truth tests, BETWEEN, IN, LIKE"
 ---
 
 # Conditional Functions
@@ -116,7 +116,9 @@ SELECT * FROM events WHERE event_time BETWEEN TIMESTAMP '2024-01-01' AND TIMESTA
 
 ## IN / NOT IN
 
-![expr IN (value1, value2, ...)     → BOOLEAN](../../../website/static/img/diagrams/generated/conditional-10-b1b4ed4920.svg)
+```text
+expr [NOT] IN (value1, value2, ...) → BOOLEAN
+```
 
 ```sql
 SELECT * FROM orders WHERE status IN ('pending', 'processing');

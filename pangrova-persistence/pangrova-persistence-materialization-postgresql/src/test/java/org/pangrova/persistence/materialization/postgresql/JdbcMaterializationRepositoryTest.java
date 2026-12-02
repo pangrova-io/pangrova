@@ -64,6 +64,9 @@ import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.domain.Schedule;
+import org.pangrova.materialization.api.domain.ScheduleSettlement;
+import org.pangrova.materialization.api.enums.ScheduleState;
+import org.pangrova.materialization.api.port.SchedulingPauseCommand;
 import org.pangrova.materialization.api.enums.SecurityMode;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.SourceVector;
@@ -129,6 +132,54 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     void reservesCommitsAndPublishesExactlyOnceWithIdempotentReplay(
             Throwable failure, SQLException rollbackFailure) throws Exception {
         exercisePublicationLifecycle(MigratedPostgres.create(), failure, rollbackFailure);
+    }
+
+    @Test
+    void explicitPauseFencesOldClaimSettlementAcrossRepositories() throws Exception {
+        var dataSource = MigratedPostgres.create();
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var peer = new JdbcMaterializationRepository(dataSource);
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var object = objectId(uniqueTenant());
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var snapshot = new SourceSnapshotRef("iceberg", "snap-1", "b".repeat(64), "c".repeat(64), now, true);
+        var vector = new SourceVector(Map.of(source, snapshot), 1);
+        var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var definition = definition(object, source, principal, now);
+        var schedule = Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)), now);
+        var command = CommandId.random();
+        repository.createObject(header, definition, schedule, command, definitionIntent(header, definition, schedule),
+                event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+        var first = reserveRetentionAttempt(dataSource, repository, header, definition, vector,
+                command, TriggerKind.CREATION, now);
+        publishRetentionAttempt(dataSource, repository, first, now);
+        var original = repository.claimDueSchedule("scheduler-1", Duration.ofMinutes(1)).orElseThrow();
+
+        peer.controlSchedule(new SchedulingPauseCommand(object, header.incarnation(),
+                SchedulingPauseCommand.Action.SUSPEND, principal, CommandId.random()));
+
+        var paused = peer.findSchedule(object).orElseThrow();
+        assertThat(paused.state()).isEqualTo(ScheduleState.SUSPENDED);
+        assertThat(paused.lease()).isEmpty();
+        assertThat(repository.settleScheduleClaim(original, new ScheduleSettlement.Success())).isFalse();
+        assertThat(repository.settleScheduleClaim(original,
+                new ScheduleSettlement.Failure(Duration.ofSeconds(10), 3))).isFalse();
+        assertThat(repository.settleScheduleClaim(original,
+                new ScheduleSettlement.Deferred(Duration.ofSeconds(10)))).isFalse();
+        assertThat(peer.findSchedule(object)).contains(paused);
+
+        peer.controlSchedule(new SchedulingPauseCommand(object, header.incarnation(),
+                SchedulingPauseCommand.Action.RESUME, principal, CommandId.random()));
+        var current = peer.claimDueSchedule("scheduler-2", Duration.ofMinutes(1)).orElseThrow();
+        assertThat(repository.settleScheduleClaim(current,
+                new ScheduleSettlement.Deferred(Duration.ofSeconds(10)))).isTrue();
+        assertThat(peer.findSchedule(object)).get().satisfies(stored -> {
+            assertThat(stored.version()).isEqualTo(current.schedule().version() + 1);
+            assertThat(stored.lease()).isEmpty();
+            assertThat(stored.consecutiveFailures()).isZero();
+        });
     }
 
     @Test

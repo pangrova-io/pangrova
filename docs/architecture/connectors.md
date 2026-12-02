@@ -205,10 +205,9 @@ Pangrova's read protocol is split into two layers:
 Conversion flow:
 ![PangrovaReadExtension (table-level, Planner phase)](../../website/static/img/diagrams/generated/connectors-07-599361ec6d.svg)
 
-PangrovaReadExtension is an intermediate Planner representation and is not
+The following PangrovaReadExtension sketch illustrates an intermediate Planner representation and is not
 passed directly to Native. Native receives only canonical `DataSplit` values;
-Iceberg/Paimon read fields live in the typed `FileSplitDetail` packed into
-`connector_detail`.
+Iceberg/Paimon split fields use the canonical typed DataSplit.file_detail (FileSplitDetail); connector_detail is reserved. The following planner message is conceptual, not the canonical wire schema.
 
 The Coordinator prepares one catalog deployment fingerprint per Paimon or Lance
 split enumeration. Each split checks that the deployment is still active

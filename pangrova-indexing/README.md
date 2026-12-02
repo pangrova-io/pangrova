@@ -1,6 +1,6 @@
 # Indexing Module Boundaries
 
-The target design is defined in `docs/architecture/domain-modularization-adr.md`.
+The target design is defined in `engineering-records/architecture/domain-modularization-adr.md`.
 Four real artifacts exist today:
 
 | Artifact | Current ownership |

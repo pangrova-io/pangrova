@@ -53,17 +53,17 @@ execution are independently qualified; object-storage REST-vended credentials
 are a separate capability.
 
 For a Paimon REST catalog, set `metastore=rest`, `uri`, `warehouse`, and the
-Paimon 1.4 authentication options (`token.provider` and its credentials) in the
+pinned Paimon 2.1.1 SDK's supported authentication options (`token.provider` and its credentials) in the
 catalog configuration. Keep credentials in the deployment's secret store. The
 connector sends JSON request bodies with `Content-Type: application/json`
 unless that header is explicitly configured. The REST service must return its
-resource `prefix` in `/v1/config`; the Paimon 1.4 client requires it when
+resource `prefix` in `/v1/config`; the client uses it when
 resolving table resources. Validate that the chosen service supports the
 snapshot and commit endpoints before enabling writes. The Apache
 `paimon-rust` filesystem-backed REST server is useful for local integration
 tests, but its current commit path does not enforce table-UUID concurrency
 fencing and is not a production write catalog. See the
-[Paimon REST catalog specification](https://paimon.apache.org/docs/1.4/concepts/rest/overview/)
+[historical Paimon 1.4 REST specification](https://paimon.apache.org/docs/1.4/concepts/rest/overview/) (not 2.1.1 qualification evidence)
 and the [Apache test server](https://github.com/apache/paimon-rust/blob/v0.4.0/crates/paimon-rest-server/README.md).
 
 ### Incremental snapshot validation
@@ -91,7 +91,13 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
-The public `$snapshots`, `$tags`, `$schemas`, and `$options` metadata selectors
+The public Native metadata routes include `$files`, `$branches`, `$snapshots`,
+`$tags`, `$schemas`, and `$options`; `$branches` requires the official local
+filesystem branch manager and local file URIs. The `$snapshots` output still
+uses the earlier 1.4-era layout, not the complete 2.1.1 SDK schema. See the
+[metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
+
+The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors
 retain exact raw document identities before dispatch. History selection bounds
 Coordinator-owned work to 32,768 documents, 64 MiB for each document, 256 MiB
 of aggregate encoded documents and 16 MiB of object-path/tag identity bytes.

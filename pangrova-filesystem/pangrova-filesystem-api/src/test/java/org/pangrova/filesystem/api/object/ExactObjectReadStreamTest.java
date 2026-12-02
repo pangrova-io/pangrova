@@ -6,9 +6,11 @@ import java.io.ByteArrayInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,15 +103,16 @@ class ExactObjectReadStreamTest {
         var aborts = new AtomicInteger();
         var interrupted = new IOException("transport interrupted");
         var cleanup = new IllegalStateException("transport cleanup failed");
-        try (var input = new ExactObjectReadStream(new InputStream() {
+        var input = new ExactObjectReadStream(new InputStream() {
             @Override public int read() throws IOException { throw interrupted; }
         }, () -> {
             aborts.incrementAndGet();
             throw cleanup;
-        }, 1)) {
-            assertThatThrownBy(input::read).isSameAs(interrupted);
-            assertThat(interrupted.getSuppressed()).containsExactly(cleanup);
-        }
+        }, 1);
+        assertThatThrownBy(input::read).isSameAs(interrupted);
+        assertThat(interrupted.getSuppressed()).containsExactly(cleanup);
+        assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasCauseReference(cleanup);
+        assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasCauseReference(cleanup);
         assertThat(aborts).hasValue(1);
     }
 
@@ -117,17 +120,97 @@ class ExactObjectReadStreamTest {
     void gracefulCloseFailureIsReportedWithoutRepeatingTerminalAction() throws IOException {
         var closes = new AtomicInteger();
         var aborts = new AtomicInteger();
+        var closeFailure = new IOException("close failed");
         var input = new ExactObjectReadStream(new ByteArrayInputStream(new byte[]{1}) {
             @Override public void close() throws IOException {
                 closes.incrementAndGet();
-                throw new IOException("close failed");
+                throw closeFailure;
             }
         }, aborts::incrementAndGet, 1);
         assertThat(input.read()).isEqualTo(1);
-        assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasMessage("close failed");
-        input.close();
+        assertThatThrownBy(input::close).isSameAs(closeFailure);
+        assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasCauseReference(closeFailure);
         assertThat(closes).hasValue(1);
         assertThat(aborts).hasValue(0);
+    }
+
+    @Test
+    void partialAbortFailureRetainsTheUnprovenReleaseResult() throws IOException {
+        var aborts = new AtomicInteger();
+        var abortFailure = new IllegalStateException("abort failed");
+        var input = new ExactObjectReadStream(new ByteArrayInputStream(new byte[]{1, 2}), () -> {
+            aborts.incrementAndGet();
+            throw abortFailure;
+        }, 2);
+        assertThat(input.read()).isEqualTo(1);
+        assertThatThrownBy(input::close).isSameAs(abortFailure);
+        assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasCauseReference(abortFailure);
+        assertThat(aborts).hasValue(1);
+    }
+
+    @Test
+    void cancellationExceptionFromTheTerminalActionIsNotReleaseProof() {
+        var cancelled = new CancellationException("transport cancellation did not complete");
+        var input = new ExactObjectReadStream(new ByteArrayInputStream(new byte[]{1}), () -> {
+            throw cancelled;
+        }, 1);
+        assertThatThrownBy(input::close).isSameAs(cancelled);
+        assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasCauseReference(cancelled);
+    }
+
+    @Test
+    void tryWithResourcesKeepsTheReadFailurePrimaryWhenTerminationFails() {
+        var interrupted = new IOException("transport interrupted");
+        var cleanup = new IllegalStateException("abort failed");
+        assertThatThrownBy(() -> {
+            try (var input = new ExactObjectReadStream(new InputStream() {
+                @Override public int read() throws IOException { throw interrupted; }
+            }, () -> { throw cleanup; }, 1)) {
+                input.read();
+            }
+        }).isSameAs(interrupted);
+        assertThat(interrupted.getSuppressed()).hasSize(2);
+        assertThat(interrupted.getSuppressed()[0]).isSameAs(cleanup);
+        assertThat(interrupted.getSuppressed()[1]).isInstanceOf(IOException.class).hasCauseReference(cleanup);
+    }
+
+    @Test
+    void concurrentCloseCannotReportReleaseWhileTheTerminalActionIsStillRunning() throws Exception {
+        var abortStarted = new CountDownLatch(1);
+        var finishAbort = new CountDownLatch(1);
+        var repeatedCloseStarted = new CountDownLatch(1);
+        var aborts = new AtomicInteger();
+        var cleanup = new IllegalStateException("abort failed");
+        var input = new ExactObjectReadStream(new ByteArrayInputStream(new byte[]{1}), () -> {
+            aborts.incrementAndGet();
+            abortStarted.countDown();
+            try {
+                if (!finishAbort.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("abort did not finish");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+            }
+            throw cleanup;
+        }, 1);
+        var worker = Executors.newFixedThreadPool(2);
+        try {
+            var closing = worker.submit(() -> assertThatThrownBy(input::close).isSameAs(cleanup));
+            assertThat(abortStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            var repeatedClose = worker.submit(() -> {
+                repeatedCloseStarted.countDown();
+                assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasCauseReference(cleanup);
+            });
+            assertThat(repeatedCloseStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> repeatedClose.get(100, TimeUnit.MILLISECONDS))
+                    .isInstanceOf(TimeoutException.class);
+            finishAbort.countDown();
+            closing.get(5, TimeUnit.SECONDS);
+            repeatedClose.get(5, TimeUnit.SECONDS);
+            assertThat(aborts).hasValue(1);
+        } finally {
+            finishAbort.countDown();
+            worker.shutdownNow();
+        }
     }
 
     @Test

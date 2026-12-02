@@ -12,6 +12,8 @@ import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.materialization.kernel.InMemoryMaterializationRepository;
 import org.pangrova.materialization.kernel.MaterializationTestFixtures;
 import org.pangrova.materialization.api.port.AttemptCommandIntent;
@@ -37,6 +39,7 @@ import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.Clock;
 import org.pangrova.materialization.usecase.MaterializationScheduler;
+import org.pangrova.materialization.usecase.MaterializationScheduler.SettlementStatus;
 import org.pangrova.materialization.usecase.ScheduledRefresh;
 
 class MaterializationSchedulerTest {
@@ -58,7 +61,11 @@ class MaterializationSchedulerTest {
                 .publish(org.pangrova.materialization.api.domain.GenerationId.random(), 0, NOW));
         refresher = new RecordingRefresh(repository, clock);
         repository.putDefinition(MaterializationTestFixtures.definition(OBJECT, 1, "SELECT id, name FROM orders"));
-        scheduler = new MaterializationScheduler(repository, refresher,
+        scheduler = schedulerWith(refresher);
+    }
+
+    private MaterializationScheduler schedulerWith(ScheduledRefresh refresh) {
+        return new MaterializationScheduler(repository, refresh,
                 new MaterializationScheduler.Settings("scheduler-a", Duration.ofMinutes(2),
                         Duration.ofSeconds(10), Duration.ofHours(1), 3));
     }
@@ -70,6 +77,7 @@ class MaterializationSchedulerTest {
         MaterializationScheduler.Run run = scheduler.runOnce().orElseThrow();
 
         assertThat(run.succeeded()).isTrue();
+        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
         assertThat(run.failure()).isNull();
         assertThat(refresher.calls).hasSize(1);
         assertThat(refresher.calls.get(0).object()).isEqualTo(OBJECT);
@@ -111,6 +119,7 @@ class MaterializationSchedulerTest {
         MaterializationScheduler.Run run = scheduler.runOnce().orElseThrow();
 
         assertThat(run.succeeded()).isFalse();
+        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
         assertThat(run.failure()).isSameAs(failure);
         Schedule stored = repository.findSchedule(OBJECT).orElseThrow();
         assertThat(stored.consecutiveFailures()).isEqualTo(1);
@@ -132,12 +141,65 @@ class MaterializationSchedulerTest {
 
         assertThat(run.succeeded()).isFalse();
         assertThat(run.deferred()).isTrue();
+        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
         assertThat(run.failure()).isSameAs(refresher.failure);
         Schedule stored = repository.findSchedule(OBJECT).orElseThrow();
         assertThat(stored.consecutiveFailures()).isZero();
         assertThat(stored.lease()).isEmpty();
         assertThat(stored.version()).isEqualTo(2);
         assertThat(stored.nextDueAt()).contains(NOW.plusSeconds(10));
+    }
+
+    @Test
+    void successfulCallbackWithExpiredClaimReportsLossAndReplaysPublication() {
+        Instant due = NOW.minusSeconds(5);
+        repository.putSchedule(Schedule.scheduled(OBJECT, LAG, due));
+        var expiring = schedulerWith(claim -> {
+            refresher.refresh(claim);
+            clock.advance(Duration.ofMinutes(2));
+        });
+
+        var lost = expiring.runOnce().orElseThrow();
+
+        assertThat(lost.succeeded()).isTrue();
+        assertThat(lost.deferred()).isFalse();
+        assertThat(lost.failure()).isNull();
+        assertThat(lost.settlementStatus()).isEqualTo(SettlementStatus.CLAIM_LOST);
+        assertThat(repository.findSchedule(OBJECT)).contains(lost.claimed().schedule());
+        var published = repository.findObject(OBJECT).orElseThrow().publishedGeneration();
+
+        var replay = scheduler.runOnce().orElseThrow();
+
+        assertThat(replay.succeeded()).isTrue();
+        assertThat(replay.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
+        assertThat(replay.claimed().commandId()).isEqualTo(lost.claimed().commandId());
+        assertThat(repository.findObject(OBJECT).orElseThrow().publishedGeneration()).isEqualTo(published);
+        var schedule = repository.findSchedule(OBJECT).orElseThrow();
+        assertThat(schedule.lastSuccessAt()).contains(NOW);
+        assertThat(schedule.nextDueAt()).contains(NOW.plusSeconds(30));
+        assertThat(schedule.lease()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void unsuccessfulCallbackWithExpiredClaimDoesNotSettle(boolean deferred) {
+        Instant due = NOW.minusSeconds(5);
+        repository.putSchedule(Schedule.scheduled(OBJECT, LAG, due));
+        RuntimeException failure = deferred
+                ? MaterializationException.concurrentPublication("another refresh holds the object")
+                : new IllegalStateException("native execution failed");
+        var expiring = schedulerWith(claim -> {
+            clock.advance(Duration.ofMinutes(2));
+            throw failure;
+        });
+
+        var run = expiring.runOnce().orElseThrow();
+
+        assertThat(run.succeeded()).isFalse();
+        assertThat(run.deferred()).isEqualTo(deferred);
+        assertThat(run.failure()).isSameAs(failure);
+        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.CLAIM_LOST);
+        assertThat(repository.findSchedule(OBJECT)).contains(run.claimed().schedule());
     }
 
     @Test

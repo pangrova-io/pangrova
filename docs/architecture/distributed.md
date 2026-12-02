@@ -169,7 +169,7 @@ Query Core depends on the Connector contract to manage the issued query scope; i
 has no Coordinator, Worker, Planner, Connector Runtime or persistence-provider dependency.
 Core lifecycle implementation classes are internal engine collaborators, not additional
 public API/SPI artifacts. Final target structure and outstanding work are tracked in the
-[modularization ADR](domain-modularization-adr.md) and its implementation ledger.
+[modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/architecture/domain-modularization-adr.md) and its implementation ledger.
 
 ---
 
@@ -435,11 +435,11 @@ The Pangrova Coordinator cluster uses a **Full Multi-Active** model: all Coordin
 
 
 
-**DDL Request Routing Strategy**: When a client sends a DDL request to a non-Leader Coordinator via the Load Balancer, the non-Leader transparently forwards the request to the current Leader. The forwarding is invisible to the client. If the Leader is unavailable (e.g., during leader election), the non-Leader returns `SERVICE_UNAVAILABLE` (HTTP 503) with a `Retry-After` header. The client should retry after the specified interval. During leader election (timeout: 30s, aligned with ZK session timeout), all DDL operations return `LEADER_NOT_AVAILABLE` error code. In-flight DDL operations that were submitted but not yet committed are recovered by the new Leader from the PostgreSQL DDL job state table (`ddl_jobs`).
+**Current DDL request routing:** The optional coordinator.ha.ddl-leader-routing policy is disabled by default. When enabled a nonleader rejects the request with the current leader endpoint; it does not transparently forward DDL. Recovery and replay depend on each operation's durable publication evidence, not a universal election deadline.
 
 #### 3.5.2 Query Ownership Migration Flow
 
-When a Coordinator crashes, the in-flight queries it owns must be taken over by other Coordinators. The migration flow is auto-detected via ZooKeeper ephemeral nodes and requires no Leader coordination.
+Query owner loss requires reconciliation of the exact durable owner and result status. The following migration flow is a target sketch, not a guarantee of transparent continuation of an in-flight Flight stream.
 
 ![Query Ownership Migration Flow](../../website/static/img/diagrams/generated/distributed-15-1ea1964d9d.svg)
 

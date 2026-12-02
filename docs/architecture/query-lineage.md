@@ -75,7 +75,7 @@ derivation categories, and independent listener owners.
 
 On ARM64 Docker hosts, the upstream Marquez 0.50.0 AMD64 image runs under
 emulation. Its request latency can exceed the integration tests' HTTP budgets.
-Prepare a native Java 17 image before running these tests:
+Prepare the native Java 17 image and set MARQUEZ_IMAGE to the exact tag reported by that preparation before running the Maven command:
 
 ```bash
 python3.12 .pangrova/scripts/prepare-lineage-test-image.py \
@@ -83,7 +83,7 @@ python3.12 .pangrova/scripts/prepare-lineage-test-image.py \
 mvn -pl :pangrova-metadata-catalog -am \
   -Dtest=QueryLineageHttpRecoveryIntegrationTest \
   -Dsurefire.failIfNoSpecifiedTests=false \
-  -Dpangrova.test.marquez.image=<image-tag-from-preparation> test
+  -Dpangrova.test.marquez.image="$MARQUEZ_IMAGE" test
 ```
 
 Use a digest-qualified Java 17 runtime image for repeatable preparation. The

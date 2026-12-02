@@ -2089,34 +2089,15 @@ Step 3: The Native layer reads based on the snapshot
 
 ### 8.1 Time Travel Queries
 
-```sql
--- Query by timestamp
-SELECT * FROM orders FOR SYSTEM_TIME AS OF '2024-01-01'
-
--- Query by version number
-SELECT * FROM orders FOR VERSION AS OF 12345
-```
+Select an exact supported positive snapshot ID using
+[Versioning](../sql-reference/versioning.md). SYSTEM_TIME currently takes a
+numeric snapshot, not a timestamp.
 
 ### 8.2 Table Maintenance Statements
 
-```sql
--- Table optimization (small file compaction)
-OPTIMIZE TABLE orders WHERE date < '2024-01-01' REWRITE DATA
-
--- Data compaction
-ALTER TABLE orders COMPACT PARTITION (date='2024-01-01')
-
--- Clean up expired data
-VACUUM TABLE orders RETAIN 168 HOURS
-
--- Snapshot management
-ALTER TABLE orders CREATE SNAPSHOT
-ALTER TABLE orders ROLLBACK TO SNAPSHOT 12345
-
--- Branch management (Iceberg)
-ALTER TABLE orders CREATE BRANCH dev AS OF 12345
-ALTER TABLE orders DROP BRANCH dev
-```
+Use the connector-specific [maintenance](../sql-reference/maintenance.md)
+and [versioning](../sql-reference/versioning.md) contracts. Do not infer
+snapshot mutations, scoped rewrite or rollback support from a design sketch.
 
 An authorized Iceberg JDBC query with an exact table name resolves its branch or
 tag on the same metadata observation that supplies the historical read binding.
@@ -2313,21 +2294,9 @@ certified; see the [Roadmap](../getting-started/roadmap.md).
 
 ### 12.4 Time Travel Queries
 
-```sql
--- Query historical data by timestamp
-SELECT * FROM catalog.db.orders FOR SYSTEM_TIME AS OF 123456789;
-
--- Query by snapshot ID (Iceberg)
-SELECT * FROM catalog.db.orders FOR VERSION AS OF 1234567890;
-
--- Query by tag (Iceberg)
-SELECT * FROM catalog.db.orders FOR VERSION AS OF 'release-v1.0';
-
--- Incremental query (changes between two snapshots)
-SELECT * FROM catalog.db.orders
-    FOR SYSTEM_TIME BETWEEN TIMESTAMP '2024-01-01' AND TIMESTAMP '2024-01-02';
-```
-
+The [versioning reference](../sql-reference/versioning.md) documents numeric
+snapshot selection, eligible TAG references and append-only CHANGES interval
+reads. Timestamp-based time travel is not available through this syntax.
 
 ### 12.5 Table Maintenance Syntax
 
@@ -2356,14 +2325,17 @@ SELECT * FROM catalog.db.orders
 
 
 
-The authoritative `TableMaintenance` interface is defined in [streaming.md §2.9](./streaming.md). All maintenance operations are **async and non-blocking**, returning `CompletableFuture<*Result>`. The interface provides:
+The authoritative `TableMaintenance` interface is defined in [streaming.md §2.9](./streaming.md). The interface returns futures, but the current Coordinator adapter executes connector
+procedures synchronously before completing them. Physical cancellation and recovery
+require independent qualification. The interface provides:
 
 | Method | Return Type | Description |
 |--------|-------------|-------------|
 | `compactAsync(tableName)` | `CompletableFuture<CompactionResult>` | Merge small files and equality delete files |
 | `cleanOrphansAsync(tableName, olderThan)` | `CompletableFuture<OrphanCleanupResult>` | Remove files not referenced by any snapshot |
 | `expireSnapshotsAsync(tableName, olderThan)` | `CompletableFuture<SnapshotExpirationResult>` | Expire old snapshots |
-| `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get current maintenance status (synchronous) |
+| `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get explicitly available maintenance metrics and terminal attempt history (synchronous) |
+| `runScheduledMaintenanceAsync(tableName)` | `CompletableFuture<ScheduledMaintenanceOutcome>` | Distinguish compaction completion, other completed operations and a skipped cycle |
 
 The coordinator receives a `TableMaintenance` from the streaming-module wiring;
 `MaintenanceExecutor` invokes it without depending on a connector-specific provider
@@ -2371,14 +2343,20 @@ type. Connector maintenance procedures remain format-specific.
 
 ### 13.3 Request/Result Data Model
 
-Each maintenance operation corresponds to a group of Request/Result DTOs:
+The current scheduler result contract distinguishes procedure completion from a
+skipped operation and exposes only independently reported non-negative integral
+metrics. These internal result objects are separate from format-specific public
+SQL procedure rows.
 
-| Operation | Request key fields | Result key fields |
-|------|-----------------|----------------|
-| Compaction | `table, partitionFilter?, targetFileSizeBytes, minFilesToCompact, maxFilesToCompact, dryRun` | `inputFilesCount, outputFilesCount, inputBytesTotal, outputBytesTotal, duration` |
-| OrphanCleanup | `table, retentionPeriod, location?, dryRun, maxFilesToDelete` | `orphanFilesFound, orphanFilesDeleted, bytesReclaimed` |
-| SnapshotExpire | `table, retentionPeriod, retainCount` | `expiredCount, reclaimedBytes` |
-| DataRewrite | `table, sortOrder, partitionFilter?` | `rewrittenFilesCount, duration` |
+| Operation | Current SPI request | Result fields |
+|---|---|---|
+| Compaction | Table name; existing controlled-table policy | `outcome`, optional `filesCompacted`, `filesProduced`, `bytesRewritten` |
+| Orphan cleanup | Table name and age; controlled-table policy remains authoritative | `outcome`, optional `filesRemoved`, `bytesReclaimed` |
+| Snapshot expiration | Table name and age; format-specific retained history policy | `outcome`, optional `snapshotsExpired` |
+
+Missing metrics are unknown, not zero. A normal procedure result is not
+independent proof of exact physical reclamation. SQL RECLUSTER has its own
+durable publication and result contract.
 
 ### 13.4 Connector Implementation Differences
 
@@ -2410,19 +2388,11 @@ Maintenance metrics are exposed via Prometheus: `compaction_tasks_total`, `compa
 
 ## 14. Version Compatibility Matrix
 
-### 14.1 Java/Native Version Compatibility
-
-![Java/Native Version Compatibility Matrix](../../website/static/img/diagrams/generated/query-execution-69-7b3be80655.svg)
-
-### 14.2 Protocol Version Change Log
-
-| Protocol | Change | Java Version | Native Version |
-|----------|----------|-----------|-------------|
-| v1 | Initial protocol | 1.0.0+ | 1.0.0+ |
-| v2 | Added Dynamic Filter support | 1.2.0+ | 1.2.0+ |
-| v3 | Refactored Shuffle protocol | 2.0.0+ | 2.0.0+ |
-
----
+Java and Native use one canonical v2 execution descriptor cohort. Both
+generators consume the same protocol sources; Workers must advertise the exact
+required capability and format. Use a matching build and explicit rollout
+qualification. There is no v1/v3 fallback or automatic mixed-version guarantee.
+See [JNI Runtime](jni-runtime.md) for the actual contract.
 
 ## 15. Dynamic Filter Degradation Strategy
 
@@ -2546,7 +2516,7 @@ IDs. Each input binding carries its own allocation epoch, publication proofs,
 and read access. A live retry uses the frozen mapping for that stage. Durable
 replay uses the original persisted partition allocation.
 
-The [execution evidence](../development/execution-backlog.md#implementation-evidence)
+The [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/development/execution-backlog.md#implementation-evidence)
 records the measured partition split, deployed resource limits, and physical
 release for a skewed remote Shuffle query under mixed load.
 

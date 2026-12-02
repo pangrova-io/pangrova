@@ -35,6 +35,7 @@ import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.api.enums.TableControlProvenance;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -121,7 +122,7 @@ class ReclusterTransformedJournalIntegrationTest extends ContainerTestBase {
             var store = new JdbcTableControlMaintenanceStore(db);
             var run = TableMaintenanceRun.running(record, MaintenanceOperation.RECLUSTER, "MANUAL",
                     Long.toString(before), SESSION.getUser(), Instant.now(), Map.of(REVISION, token));
-            store.saveRun(run);
+            store.createRun(run);
             var restartedStore = new JdbcTableControlMaintenanceStore(db);
             var recovered = restartedStore.listRuns(record.tableId(), 10).get(0);
             assertThat(recovered.details()).containsEntry(REVISION, token);
@@ -157,8 +158,8 @@ class ReclusterTransformedJournalIntegrationTest extends ContainerTestBase {
                     authority::incrementAndGet);
             assertThat(confirmation.snapshot()).hasValue(selected);
             assertThat(confirmation.aborted()).isFalse();
-            restartedStore.saveRun(recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
-                    Map.of("published", "true"), Instant.now()));
+            restartedStore.applyTerminalTransition(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
+                    Map.of("published", "true"), Instant.now())));
             assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0).state())
                     .isEqualTo(MaintenanceRunState.SUCCEEDED);
 
@@ -176,7 +177,7 @@ class ReclusterTransformedJournalIntegrationTest extends ContainerTestBase {
             var unpublished = TableMaintenanceRun.running(record, MaintenanceOperation.RECLUSTER, "MANUAL",
                     Long.toString(selected), SESSION.getUser(), Instant.now(),
                     Map.of(REVISION, fresh.partitionRevision(terms(RANGE))));
-            restartedStore.saveRun(unpublished);
+            restartedStore.createRun(unpublished);
             var loaded = new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0);
             assertThat(maintenance(coordinatorCatalog).reconcile(loaded.runId(), loaded.details().get(REVISION),
                     authority::incrementAndGet).aborted()).isTrue();
@@ -236,7 +237,7 @@ class ReclusterTransformedJournalIntegrationTest extends ContainerTestBase {
             var store = new JdbcTableControlMaintenanceStore(db);
             var run = TableMaintenanceRun.running(record, MaintenanceOperation.RECLUSTER, "MANUAL",
                     Long.toString(before), SESSION.getUser(), Instant.now(), Map.of(REVISION, token));
-            store.saveRun(run);
+            store.createRun(run);
             var restartedStore = new JdbcTableControlMaintenanceStore(db);
             var recovered = restartedStore.listRuns(record.tableId(), 10).get(0);
             assertThat(recovered.details()).containsEntry(REVISION, token);
@@ -266,14 +267,14 @@ class ReclusterTransformedJournalIntegrationTest extends ContainerTestBase {
             var fresh = maintenance(coordinatorCatalog);
             assertThat(fresh.reconcile(run.runId(), recovered.details().get(REVISION),
                     authority::incrementAndGet).snapshot()).hasValue(selected);
-            restartedStore.saveRun(recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
-                    Map.of("published", "true"), Instant.now()));
+            restartedStore.applyTerminalTransition(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
+                    Map.of("published", "true"), Instant.now())));
             assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0).state())
                     .isEqualTo(MaintenanceRunState.SUCCEEDED);
             var unpublished = TableMaintenanceRun.running(record, MaintenanceOperation.RECLUSTER, "MANUAL",
                     Long.toString(selected), SESSION.getUser(), Instant.now(),
                     Map.of(REVISION, fresh.partitionRevision(terms(predicate))));
-            restartedStore.saveRun(unpublished);
+            restartedStore.createRun(unpublished);
             var loaded = new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0);
             assertThat(maintenance(coordinatorCatalog).reconcile(loaded.runId(), loaded.details().get(REVISION),
                     authority::incrementAndGet).aborted()).isTrue();

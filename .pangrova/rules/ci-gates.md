@@ -41,6 +41,7 @@ artifact names distinct from validation artifacts.
 | SPI annotations | `check-spi-annotations.sh`; baseline entries only shrink | Lint |
 | E2E pattern sanity | `check-e2e-truthfulness.sh` (heuristic) | Lint |
 | Documentation class references | `check-doc-class-refs.sh` (heuristic) | Lint |
+| Public documentation publication | `website/docs-publication.json`, `pnpm run check:docs`, strict Docusaurus build/link and image checks; semantic content still requires review | Website build |
 | Dev artifact hygiene | `check-dev-artifacts.sh`; rejects caches and a recreated `docs/internal/` | Lint |
 | Contributor paths | `check-environment-specific-info.sh` | Lint |
 | Instruction layout | `.pangrova/setup.sh --check` | Lint |

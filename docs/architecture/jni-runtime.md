@@ -203,9 +203,7 @@ task members so reverse member destruction releases the plan before its pools.
 
 ### 3.5 Library Load Crash — Protobuf Version Conflict (RC2, fixed)
 
-**Root cause**: System protoc v33+ generates code incompatible with Velox-bundled protobuf 3.21.x.
-
-**Fix**: Prefer bundled protoc from `_deps/protobuf-build/protoc`.
+**Historical RC2 record:** This was a version-cohort mismatch, not current build instructions. Use the current pinned Protobuf/compiler cohort and repository build rule; do not reuse the old bundled-version workaround.
 
 ### 3.6 Library Load Crash — gflags Dual Registration (RC3, fixed)
 
@@ -239,7 +237,7 @@ The single-path kernel decision assigns one responsibility to each layer:
 
 | Layer | Owns | Prohibited |
 |---|---|---|
-| Calcite | Dialect parser, validation, type inference, relational optimization; internal SqlNode/RexNode/RelNode | A second SQL parser or a coordinator-side relational interpreter |
+| SQL planner | ANTLR parses Pangrova SQL; Calcite validates, infers types and optimizes relational trees | A second SQL parser or a coordinator-side relational interpreter |
 | Substrait | The only optimizer-to-Native IR; type/function semantics, extension relations, split boundaries | JSON/session-private plans, feature-specific protobuf, switching IR after failure |
 | Velox | Task-local operators, expressions, vector encoding, memory pools, spill, async I/O, cancellation | A second execution engine, pre-execution retrieval materialization, rebuilding a plan because an encoding is unsupported |
 | Arrow | The only data interoperability/network contract; in-process C Data, cross-process typed IPC/Flight | Hiding another business page encoding inside Flight binary columns, or a scalar/batch fallback for the same function |

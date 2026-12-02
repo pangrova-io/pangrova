@@ -78,9 +78,10 @@ the committed receipt are the sole position mutation contracts; stream deletion
 removes its offsets through the state foreign key. There is no standalone offset
 setter or reset operation.
 
-Worker terminal receipts do not yet carry these observations; absent evidence remains
-unknown. An accepted range alone is not a partition-complete watermark. A private
-qualified policy enrolls a checkpoint with its complete original zero-position
+Successful CDC Worker-JVM terminal receipts carry staged source observations
+for the admitted ranges, as described below; absent or unqualified evidence
+remains unknown. An accepted range alone is not a partition-complete watermark.
+A private qualified policy enrolls a checkpoint with its complete original zero-position
 vector, no prior admitted receipt, and an explicit finite lateness bound. Its
 provider-attested physical source incarnation and complete partition membership
 must match the original checkpoint. The original typed policy
@@ -269,9 +270,14 @@ During MAINTENANCE staging, each poll and private-file batch checks interruption
 deadline, and the locally observed maintenance term. The runtime rechecks PostgreSQL ownership
 and stream revision before accepting the staged fragments into the journal, again before catalog
 publication, and before acknowledging offsets.
-COMBINED also binds the selected Worker incarnation before dispatch. Dispatch, publication, and
-acknowledgement check the active control and maintenance terms against the
-same stream revision. Pending publication records block another batch for
+COMBINED also binds the selected Worker incarnation before dispatch. A local
+terminal-report waiter is registered before dispatch and detached when the
+batch stops waiting, including on timeout or interruption. A later validated
+terminal report still records the exact execution drain through the task lifecycle,
+but does not retain a new local waiter or authorize batch publication. Detaching
+the waiter is not proof that the issued task has drained or may be retired.
+Dispatch, publication, and acknowledgement check the active control and maintenance
+terms against the same stream revision. Pending publication records block another batch for
 that checkpoint generation. Once publication is durably confirmed, restart
 can restore missing offsets from the exact ranges in the write receipt, including after
 redo retirement. A pending receipt blocks a new batch until its publication resolves.
@@ -314,7 +320,7 @@ Independent process tests exercise Kafka offsets with Paimon and Iceberg,
 including Worker loss after staging, a MAINTENANCE Coordinator restart after
 catalog publication, and acknowledgement after snapshot visibility. See
 [distributed writes](distributed-writes.md#worker-cdc-publication-and-recovery)
-and the [execution evidence](../development/execution-backlog.md#implementation-evidence).
+and the [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/development/execution-backlog.md#implementation-evidence).
 
 The elected Coordinator reconciles running stream definitions every five seconds.
 CREATE writes a complete running definition in one insert. ALTER and DROP advance
@@ -365,8 +371,8 @@ A unified table maintenance interface supporting compaction, orphan cleanup, and
 ```java
 /**
  * Table Maintenance SPI - unified interface for table maintenance operations.
- * All operations are async and non-blocking.
- * Triggered by MaintenanceScheduler based on time interval (not threshold).
+ * Future-based operation results; the current Coordinator adapter performs
+ * connector procedures synchronously before returning the future.
  */
 public interface TableMaintenance {
 
@@ -391,6 +397,8 @@ public interface TableMaintenance {
      * Get current maintenance status for a table.
      */
     MaintenanceStatus getMaintenanceStatus(String tableName);
+
+    CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName);
 }
 
 
@@ -398,18 +406,31 @@ public interface TableMaintenance {
 
 public record MaintenanceStatus(
     String tableName,
-    int smallFilesCount,
-    int totalFilesCount,
-    long totalSizeBytes,
-    int snapshotCount,
-    int equalityDeleteFiles,
-    long equalityDeleteBytes,
-    long orphanFilesEstimate,
-    Instant lastCompactionTime,
-    Instant lastOrphanCleanupTime,
-    Instant lastSnapshotExpireTime
+    OptionalLong smallFilesCount,
+    OptionalLong totalFilesCount,
+    OptionalLong totalSizeBytes,
+    OptionalLong snapshotCount,
+    OptionalLong equalityDeleteFiles,
+    OptionalLong equalityDeleteBytes,
+    OptionalLong orphanFilesEstimate,
+    Instant lastCompactionAttemptTime,
+    Instant lastOrphanCleanupAttemptTime,
+    Instant lastSnapshotExpireAttemptTime
 ) {}
 ```
+
+A missing observation is not zero. Counts and byte sizes use optional non-negative
+integral metrics; the reported table data size may be a connector estimate.
+Connector scan work-unit estimates are not physical file counts. Each procedure reports whether it completed or was skipped; a completed
+procedure may have no reported work counters (for example, a connector compact
+procedure that reports only its duration). A skipped operation has no work metrics.
+Terminal attempt times describe history, not proof of physical compaction.
+The scheduled cycle distinguishes compaction completion, other completed
+operations, and no invocation. Only completed compaction advances the local
+compaction cooldown. A failed or uncertain issued operation remains a failure;
+it is not reported as a successful or skipped zero. These are reporting
+contracts, not claims of independently qualified reclamation or asynchronous
+physical cancellation.
 
 ### 2.10 Maintenance Scheduler (Unified Maintenance Scheduling)
 
@@ -424,9 +445,9 @@ The three trigger mechanisms are ranked by priority from high to low. When multi
 
 | Priority | Trigger Type | Source | Condition | Behavior |
 |---|---|---|---|---|
-| **1 (Highest)** | Threshold Trigger | Scan-discovered | `equalityDeleteFiles >= maxEqualityDeleteFiles` | Trigger immediately, bypass interval check |
-| **2** | Interval Trigger | Write signal | Time since last maintenance `>= compactionInterval` | Trigger on next write completion |
-| **3 (Lowest)** | Scheduled Scan Trigger | Periodic scan | `smallFilesCount >= minFilesToCompact` AND time since last `>= compactionInterval` | Trigger during periodic scan cycle |
+| **1 (Highest)** | Threshold Trigger | Scan-discovered | Known `equalityDeleteFiles >= maxEqualityDeleteFiles` | Trigger immediately, bypass interval check |
+| **2** | Interval Trigger | Write signal | Time since last completed compaction `>= compactionInterval` | Trigger on next write completion |
+| **3 (Lowest)** | Scheduled Scan Trigger | Periodic scan | Known `smallFilesCount >= minFilesToCompact` and compaction scan cooldown elapsed, or a policy operation is due | Trigger during periodic scan cycle |
 
 **Precedence Rules**:
 - **Threshold > Interval**: Threshold trigger fires immediately regardless of interval timer. If a threshold trigger and an interval trigger both qualify for the same table, only the threshold-triggered task executes (higher priority subsumes lower).
@@ -451,6 +472,16 @@ retention cycle. Every automatic run persists `mode = AUTOMATIC` and actor
 other failures surface to the scheduler instead of being reported as success.
 Format-specific `expire_snapshots` arguments are selected from the control
 record's format.
+
+The maintenance history records a RUNNING admission before procedure execution.
+Its terminal receipt is an exact, single compare-and-set transition; a matching
+replay preserves the original completion instant and admission evidence, and a
+conflicting terminal result is rejected. A successful terminal receipt is not
+reversed by an audit, version-observation or lease-release failure. If persistence
+acknowledgement is uncertain, the coordinator does not write an opposite
+terminal result or rerun the physical procedure. This history contract does not
+by itself establish provider-level physical completion, recovery of an
+unsettled run, or safe reclamation of external files.
 
 ### Concurrency Control and Backpressure
 
@@ -478,27 +509,17 @@ record's format.
 
 ### 3.2 Incremental Query SQL
 
+For a retained eligible append-only source, the current SQL uses:
+
 ```sql
--- Iceberg incremental query (snapshot-based)
 SELECT * FROM iceberg.db.orders
-FOR SYSTEM_VERSION BETWEEN 100 AND 105;
-
--- Iceberg incremental query (time-based)
-SELECT * FROM iceberg.db.orders
-FOR SYSTEM_TIME BETWEEN '2024-01-01 00:00:00' AND '2024-01-02 00:00:00';
-
--- Paimon Changelog read
-SELECT * FROM paimon.db.orders$changelog
-WHERE _commit_time > '2024-01-01 00:00:00';
-
--- Incremental read (read only newly added data)
-SELECT * FROM iceberg.db.orders
-INCREMENTAL SINCE SNAPSHOT 100;
-
--- Streaming consumption (continuous read)
-SELECT * FROM iceberg.db.orders
-STREAMING START FROM SNAPSHOT 100;
+CHANGES BETWEEN SNAPSHOT 100 AND 105;
 ```
+
+Replace sample numbers with actual retained snapshots. Iceberg and Paimon
+have distinct eligible commit/ancestry constraints; this is not arbitrary
+change-log or continuous-read SQL. See [Versioning](../sql-reference/versioning.md).
+The following incremental planning sketches do not expand the public contract.
 
 ### 3.3 Incremental Query Implementation
 

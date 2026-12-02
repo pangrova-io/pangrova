@@ -57,9 +57,10 @@ itself authorization to access a catalog or tenant's objects.
 ### Alibaba Cloud OSS
 
 S3 and OSS are equal-priority storage providers, with different URI, request
-signing, endpoint, credential and immutable version contracts. The dedicated
-OSS file/object provider is independent of Native table execution. An AWS S3
-endpoint or a rewritten `s3://` URI is never proof of OSS support.
+signing, endpoint, credential and immutable version contracts. SDK configuration,
+Native filesystem providers and governed FILE/object storage are distinct. An
+AWS S3 endpoint or a rewritten `s3://` URI is never proof of OSS support.
+Qualify the actual format, provider and operation; see [File Storage](../architecture/file-storage.md).
 
 ### Object-storage and table-format qualification matrix
 
@@ -213,12 +214,20 @@ These describe upstream mechanisms, not Pangrova release evidence.
 
 ### Google Cloud Storage (GCS)
 
+These are upstream SDK configuration references, not an approved Pangrova
+provider-format route. The shared governed object SPI currently provides local,
+S3 and OSS implementations; optional Native filesystem components alone do
+not establish end-to-end GCS support.
+
 | Variable / Property | Type | Required | Description |
 |---------------------|------|----------|-------------|
 | `GOOGLE_APPLICATION_CREDENTIALS` | string | Yes | Path to GCP service account JSON key file |
 | `gcs.project-id` | string | No | GCP project ID (auto-detected from credentials if omitted) |
 
 ### Azure ADLS Gen2
+
+These upstream configuration references do not establish a Pangrova-qualified
+ADLS table or governed FILE route.
 
 | Variable / Property | Type | Required | Description |
 |---------------------|------|----------|-------------|
@@ -230,7 +239,7 @@ These describe upstream mechanisms, not Pangrova release evidence.
 
 ---
 
-## Catalog Configuration (`catalog/<name>.yml`)
+## Catalog Configuration (`catalog/<name>.yml`) {#catalog-configuration-catalognameyml}
 
 Reference files may be kept in `${PANGROVA_CONF_DIR}/catalog/`. Register the desired SQL name with `CREATE CATALOG`; the default startup path does not derive a registered catalog from the filename.
 

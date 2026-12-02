@@ -1,5 +1,6 @@
 package org.pangrova.indexing.strategies.test.property.engine.prefix;
 
+import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.constraints.AlphaChars;
@@ -74,6 +75,15 @@ class PrefixBinarySearchPropertyTest {
         int target = rowCount / 2;
         var like = new LikePattern("col", "item_" + String.format("%04d", target) + "%");
         assertThat(provider.evaluate(indexData, like)).isEqualTo(IndexEvalResult.KEEP);
+    }
+
+    @Example
+    void wildcardAndEscapesAreNotLiteralPrefixCharacters() {
+        var data = provider.build(List.<List<Comparable<?>>>of(List.of("abc")).iterator(), Map.of());
+        assertThat(provider.evaluate(data, new LikePattern("col", "a_%"))).isEqualTo(IndexEvalResult.KEEP);
+        assertThat(provider.evaluate(data, new LikePattern("col", "z_%"))).isEqualTo(IndexEvalResult.SKIP);
+        assertThat(provider.evaluate(data, new LikePattern("col", "_bc%"))).isEqualTo(IndexEvalResult.UNKNOWN);
+        assertThat(provider.evaluate(data, new LikePattern("col", "a\\\\_%"))).isEqualTo(IndexEvalResult.UNKNOWN);
     }
 
     @Property(tries = 10)

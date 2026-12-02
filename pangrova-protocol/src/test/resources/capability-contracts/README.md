@@ -38,15 +38,55 @@ The normalized Java and Native descriptor SHA-256 is
 | Linux aarch64 function exporter | 409598720 | `77e97ac74d262db38c3e2c9d23ee79133e3da7a4e92d035db39b089ef3d7c286` |
 | Checked-in function exporter catalogue (both Linux platforms) | 784269 | `3416592406aaeb431ba38faa17f62368570b58a5c225f32a6fc1f0f46057dc4b` |
 
-**Packaged Worker qualification is pending.** CI 729 failed to build its
-canonical production image and did not run the independent packaged Worker
-handshake. The checked-in Worker inventory
-(`7ab0c7b1b3ddb5f14a4b497cad9ab34162b16088cc9c183943ca67eee2e178c3`)
-remains the historical capture below, not a current-source Worker receipt.
-A successful same-source production image and actual packaged Worker handshake
-must supply its replacement and provenance. No comparison or regression gate
-is relaxed, and the current function catalogue alone does not qualify the
-production Worker or establish production readiness.
+**Packaged Worker qualification in CI 729 was pending.** That run did not
+complete the production image or independently capture the Worker. CI 730
+subsequently produced the complete current-source Worker publication below.
+
+## Independent packaged Worker capture (CI 730)
+
+On 2026-12-02, [CI 730, run 46811231531](https://github.com/pangrova-io/pangrova/actions/runs/46811231531)
+attempt 1 verified the canonical Linux x86_64 production image and ran the
+actual `NativeCapabilityHandshakeE2ETest` before the full regression suite.
+The capture records checkout `939521f3a3ddd12fd210af63f00fc14243659446`,
+whose tree `993ae4e7bcbecafd72116bf212b92033a3ed018f` is identical to PR #129
+head `80af97c7cbf009d1513f7c6fdc13f4499173e044`. The handshake receipt
+reports one passing test, no failures, errors or skips. It identifies the
+production image, packaged Native library, classifier and runtime manifest.
+It compares the complete Native inventory with the Worker publication and
+independently checks both configured models.
+
+| Capture | GitHub artifact ID | Archive SHA-256 |
+| --- | ---: | --- |
+| Linux x86_64 packaged Worker | 15585728754 | `ade9c016ab5b239d248c96f3f5fdb4d1f88ced03fa52e7729d43bfa800cd4b56` |
+| Linux x86_64 function exporter (unchanged catalogue) | 15578743728 | `5bdd06dcf617748c1f8bd04a0338f1c3f8633ce9c80805d6b7a7cb103c6a8fb3` |
+
+| Packaged Worker evidence | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Production Native library | 378201232 | `b33ee70fa8958472c5053b0a71586a69362673eceadc8ab1294add17dbd4b67b` |
+| Runtime manifest | 134541 | `f43dd676fbeb1e816545ef8dea6e68cd9eeddf24c59b9ad2cb737be8729f5e13` |
+| Image provenance | 399 | `51de4fdbbca1ba5482462349c7300bb89d5c8e448d5795e34ef56dcc85278eb7` |
+| Handshake test report | 208732 | `f514e9534d324020e478b773cd25b1217d44ae696ad537c8e567283d1e5ea0a3` |
+| Capture receipt | 1613 | `12884cc9f3f957a39a0bcc4e4d5220f0dfc8bd4f62f3027bd9bc4b58dab58bc5` |
+| Checked-in Worker inventory | 796919 | `61bef88407af2c3162417a8b748d0b7800aad5b1903354110255aa70db1516e0` |
+
+The receipt binds the production image
+`sha256:44f5580612fedd5f7da6062701bda5cc49309fcad10b2f2b7bfc0d679cdabef6`
+and Linux x86_64 classifier bundle SHA-256
+`f3a755070d7a23ccfc8d1c15e03008c80d9d727f9aa6a4aa7277189f9c8c66ec`.
+The inventory independently decodes with the canonical normalized descriptor
+SHA-256 `48a718bb167b6fd7120a73f1f773c30cc6f3e67fd6ab25263806fa90bd231dc1`
+and includes 19 capabilities, 108 functions, both configured model
+declarations, and an immutable artifact cache capacity of 268435456 bytes.
+The current-source Linux function-exporter capture was independently verified
+byte-identical to the existing catalogue (9 capabilities, 92 functions, no
+models and cache disabled); its raw fixture remains unchanged.
+
+The complete Worker fixture is the original, unmodified artifact payload,
+including the actual model identities and provenance. CI 730's full regression
+still encountered the old checked-in Worker fixture. The successful independent
+handshake qualifies this capture; it is not a claim of full-regression success
+or production readiness. All ordinary comparison and regression gates remain
+in force against the updated fixtures.
 
 ## November 29 Lance sidecar version capture
 

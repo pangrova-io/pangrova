@@ -45,11 +45,12 @@ SELECT ST_GEOGRAPHYFROMTEXT('POLYGON ((30 10, 40 40, 20 40, 10 20, 30 10))') AS 
 ST_INTERSECTS(geom1, geom2) → BOOLEAN
 ```
 
-Returns TRUE if the two geometries share any spatial area (have at least one point in common).
+The Native predicate requires exactly one POINT and one POLYGON in either order. A point on the boundary or in the interior intersects the polygon; other pairings are rejected.
 
 ```sql
-SELECT * FROM buildings
-WHERE ST_INTERSECTS(footprint, search_area);
+-- location contains POINT values; search_area contains POLYGON values
+SELECT * FROM stores
+WHERE ST_INTERSECTS(location, search_area);
 ```
 
 ---
@@ -60,7 +61,7 @@ WHERE ST_INTERSECTS(footprint, search_area);
 ST_WITHIN(geom1, geom2) → BOOLEAN
 ```
 
-Returns TRUE if `geom1` is completely inside `geom2`.
+Requires a POINT first and POLYGON second; TRUE only in the polygon interior.
 
 ```sql
 -- Find all stores within a city boundary
@@ -76,7 +77,7 @@ WHERE ST_WITHIN(location, city_boundary);
 ST_CONTAINS(geom1, geom2) → BOOLEAN
 ```
 
-Returns TRUE if `geom1` completely contains `geom2`. Inverse of ST_WITHIN.
+Requires POLYGON first and POINT second; TRUE for a point in the polygon interior.
 
 ```sql
 -- Find regions that contain a specific point
@@ -90,7 +91,7 @@ WHERE ST_CONTAINS(boundary, query_point);
 
 - GEOMETRY uses planar (Cartesian) coordinate math
 - GEOGRAPHY currently uses the same planar coordinate evaluation; geodesic (spherical) math on WGS 84 is not implemented
-- `ST_WITHIN`, `ST_INTERSECTS`, and `ST_CONTAINS` support POINT and POLYGON operands; other geometry kinds are rejected with an explicit error
+- These predicates require a POINT/POLYGON pair as specified above; POINT/POINT, POLYGON/POLYGON and other pairs are rejected.
 - Both types are stored as WKB binary (reuses VARBINARY column reader)
 - Iceberg format-version 3 is required for GEOMETRY/GEOGRAPHY columns
 - CRS metadata (default CRS:84) is preserved through Iceberg table properties

@@ -110,4 +110,4 @@ Pangrova uses a Connector SPI for pluggable data source integration. Each connec
 | `validateConfiguration(properties)` | Checks connector-owned settings before opening backend resources |
 | `create(catalogName, properties, context)` | Creates a connector instance with the given properties |
 
-Each installed connector validates its own properties. A file in the reference example directory is not a registered catalog.
+Catalog YAML is a reference and utility input, not automatic catalog registration. Register catalogs via SQL and validate the actual factory's accepted properties and runtime support. The utility's list/show/test operations do not qualify arbitrary SDK properties or perform registration.

@@ -13,7 +13,7 @@ import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRep
  *
  * <p>Each tick claims at most one due schedule with a database lease, invokes
  * the refresh callback under a command id derived from the due deadline, and
- * settles the schedule with success or bounded exponential backoff. Deriving
+ * attempts to settle the schedule with success or bounded exponential backoff. Deriving
  * the id from the incarnation and deadline makes a lease-expiry re-claim of the same window
  * replay the recorded command instead of refreshing twice.</p>
  */
@@ -64,16 +64,20 @@ public final class MaterializationScheduler {
             refresher.refresh(claim);
         } catch (RuntimeException failure) {
             if (isConcurrentPublication(failure)) {
-                repository.settleScheduleClaim(claim, new ScheduleSettlement.Deferred(settings.baseBackoff()));
-                return Optional.of(new Run(claim, false, true, failure));
+                return Optional.of(settle(claim, new ScheduleSettlement.Deferred(settings.baseBackoff()), failure));
             }
             int failures = Math.addExact(claim.schedule().consecutiveFailures(), 1);
-            repository.settleScheduleClaim(claim, new ScheduleSettlement.Failure(
-                    backoff(claim.object(), failures), settings.maxConsecutiveFailures()));
-            return Optional.of(new Run(claim, false, false, failure));
+            return Optional.of(settle(claim, new ScheduleSettlement.Failure(
+                    backoff(claim.object(), failures), settings.maxConsecutiveFailures()), failure));
         }
-        repository.settleScheduleClaim(claim, new ScheduleSettlement.Success());
-        return Optional.of(new Run(claim, true, false, null));
+        return Optional.of(settle(claim, new ScheduleSettlement.Success(), null));
+    }
+
+    private Run settle(ScheduleClaim claim, ScheduleSettlement settlement, RuntimeException failure) {
+        SettlementStatus status = repository.settleScheduleClaim(claim, settlement)
+                ? SettlementStatus.SETTLED : SettlementStatus.CLAIM_LOST;
+        return new Run(claim, settlement instanceof ScheduleSettlement.Success,
+                settlement instanceof ScheduleSettlement.Deferred, failure, status);
     }
 
     private static boolean isConcurrentPublication(RuntimeException failure) {
@@ -142,15 +146,23 @@ public final class MaterializationScheduler {
     }
 
     /**
-     * Outcome of one claimed schedule.
+     * Outcome of one claimed schedule. Callback completion does not establish
+     * that the original claim was still current when the schedule was settled.
      *
      * @param claimed claimed schedule
      * @param succeeded whether the refresh callback completed
      * @param deferred whether the refresh was skipped because another refresh
      *                 of the same object already held the execution slot
      * @param failure callback failure when unsuccessful
+     * @param settlementStatus whether the requested schedule transition was durably applied
      */
     public record Run(ScheduleClaim claimed, boolean succeeded, boolean deferred,
-            RuntimeException failure) {
+            RuntimeException failure, SettlementStatus settlementStatus) {
+    }
+
+    /** Outcome of the repository's conditional schedule transition. */
+    public enum SettlementStatus {
+        SETTLED,
+        CLAIM_LOST
     }
 }

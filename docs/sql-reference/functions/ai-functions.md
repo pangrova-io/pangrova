@@ -93,8 +93,8 @@ FROM support_tickets;
 ```
 
 **Notes:**
-- The model is instructed to respond with exactly one of the provided labels
-- Supports batch execution for throughput optimization
+- Labels constrain the prompt, not the returned domain. Validate provider text in the application.
+- Batching depends on the configured execution path.
 
 **See Also:** [AI_FILTER](#ai_filter), [AI_GUARD](#ai_guard)
 
@@ -158,15 +158,15 @@ AI_FILTER(model VARCHAR, text VARCHAR, criteria VARCHAR) → BOOLEAN
 SELECT * FROM reviews
 WHERE AI_FILTER('llama3', review_text, 'mentions product quality or durability');
 
--- Content moderation
-DELETE FROM comments
+-- Preview for application review rather than deleting from model output alone
+SELECT comment_id, content FROM comments
 WHERE AI_FILTER('llama3', content, 'contains hate speech or harassment');
 ```
 
 **Notes:**
 - Returns a BOOLEAN value (not VARCHAR)
 - Does not support batch execution (evaluated per-row)
-- Uses deterministic generation parameters for consistent results
+- Generation parameters do not guarantee deterministic provider output; the function recognizes normalized true/yes/1 tokens as true.
 
 **See Also:** [AI_GUARD](#ai_guard), [AI_CLASSIFY](#ai_classify)
 
@@ -248,9 +248,8 @@ WHERE AI_GUARD('llama3', content, 'appropriate for all ages') = 'PASS';
 ```
 
 **Notes:**
-- Returns `'PASS'` or `'FAIL: <explanation>'`
-- Uses deterministic generation parameters
-- Supports batch execution
+- Returns the provider's text; the requested PASS/FAIL format and policy outcome are not locally enforced.
+- Evaluates per row. The application owns validation and decisions based on results.
 
 **See Also:** [AI_FILTER](#ai_filter), [AI_CLASSIFY](#ai_classify)
 
@@ -283,8 +282,8 @@ FROM customers;
 ```
 
 **Notes:**
-- Supports batch execution
-- Feature format depends on the target model's requirements
+- Evaluates per row.
+- Feature format depends on the target model's requirements.
 
 **See Also:** [AI_CLASSIFY](#ai_classify), [AI_COMPLETE](#ai_complete)
 
@@ -319,8 +318,8 @@ WHERE locale = 'zh-CN';
 ```
 
 **Notes:**
-- Supports batch execution
-- Target language is specified in natural language
+- Evaluates per row.
+- Target language is specified in natural language.
 
 **See Also:** [AI_SUMMARIZE](#ai_summarize), [AI_COMPLETE](#ai_complete)
 
@@ -358,7 +357,7 @@ SELECT id, title, content,
 FROM raw_articles;
 
 -- Binary embedding requires a provider that explicitly advertises IMAGE.
-SELECT AI_EMBED('clip_vit',
+SELECT AI_EMBED('configured_binary_embedding',
        FILE_FROM_URL('https://media.example/image.jpg')) AS image_embedding;
 ```
 
@@ -789,12 +788,12 @@ Native component tests alone do not establish end-to-end NULL support.
 **Example:**
 
 ```sql
--- Supported mode
+-- ASYNC lifecycle syntax; public result visibility is not yet end-to-end qualified
 CREATE TABLE products (
     id BIGINT,
     description VARCHAR,
     image_vec VECTOR(512) GENERATED ALWAYS AS (
-        ai_embed('clip_vit', description)
+        ai_embed('configured_text_embedding', description)
     ) EMBEDDING MODE ASYNC
 );
 ```
@@ -827,94 +826,21 @@ CREATE TABLE products (
 
 ## Backfill Operations
 
-**Availability:** Not wired in the current Coordinator. The parser recognizes
-the three statements below, but there are no production statement handlers for
-start, cancel, or status. They are reserved syntax and must not be treated as a
-durable backfill service. Existing generated-value work is triggered from the
-connector commit/materialization path described above.
+The parser reserves the following forms, but the current Coordinator does not dispatch them. Do not execute them as a backfill workflow or assume any status/result schema. Generated-value materialization is currently driven by the connector commit lifecycle described above.
 
 ### ALTER TABLE BACKFILL COLUMN
 
-**Synopsis:**
-
-```sql
-ALTER TABLE table_name BACKFILL COLUMN column_name
-    [WHERE condition]
-    [BATCH_SIZE batch_size]
-    [CONCURRENCY concurrency];
-```
-
-**Description:** Reserved syntax; not executable in the current runtime.
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `WHERE` | Expression | All NULL rows | Filter condition for rows to backfill |
-| `BATCH_SIZE` | INTEGER | 1000 | Number of rows per Worker batch |
-| `CONCURRENCY` | INTEGER | Config default | Number of parallel Worker tasks |
-
-**Example:**
-
-```sql
--- Backfill all NULL embeddings
-ALTER TABLE articles BACKFILL COLUMN embedding;
-
--- Backfill with filter and tuning
-ALTER TABLE articles BACKFILL COLUMN embedding
-WHERE embedding IS NULL AND category = 'tech'
-BATCH_SIZE 500
-CONCURRENCY 8;
-```
-
----
+Reserved statement: `ALTER TABLE table_name BACKFILL COLUMN column_name` (with optional filter and batch/concurrency syntax).
 
 ### CANCEL BACKFILL
 
-**Synopsis:**
-
-```sql
-CANCEL BACKFILL ON table_name COLUMN column_name;
-```
-
-**Description:** Reserved syntax; not executable in the current runtime.
-
-**Example:**
-
-```sql
-CANCEL BACKFILL ON articles COLUMN embedding;
-```
-
----
+Reserved statement: `CANCEL BACKFILL ON table_name COLUMN column_name`.
 
 ### SHOW BACKFILL STATUS
 
-**Synopsis:**
+Reserved statement: `SHOW BACKFILL STATUS ON table_name`.
 
-```sql
-SHOW BACKFILL STATUS ON table_name;
-```
-
-**Description:** Reserved syntax; not executable in the current runtime.
-
-**Example:**
-
-```sql
-SHOW BACKFILL STATUS ON articles;
--- Returns: column_name, state, total_rows, processed_rows, failed_rows, start_time
-```
-
-**Target state vocabulary (not a current result contract):**
-
-| State | Description |
-|-------|-------------|
-| `SCANNING` | Scanning rows and partitioning work |
-| `RUNNING` | Dispatching partitions to Workers |
-| `CANCELLING` | Cancellation requested; draining in-flight tasks |
-| `COMPLETED` | All partitions processed |
-| `FAILED` | Unrecoverable error occurred |
-
-**See Also:** [Auto-Embedding](#auto-embedding-generated-columns), [AI_EMBED](#ai_embed)
+For current boundaries, see [Auto-Embedding](#auto-embedding-generated-columns) and [AI_EMBED](#ai_embed).
 
 ---
 
@@ -952,8 +878,7 @@ producer/query provenance.
 ### FILE Storage Configuration
 
 `FILE_FROM_BYTES` and `FILE_FROM_URL` publish through the governed Worker FILE
-runtime. Production Workers must explicitly configure the shared S3-compatible
-backend, local staging directory, external capability-key secret reference,
+runtime. Configure a supported governed FILE backend (local, S3, or OSS as documented for this runtime), local staging directory, external capability-key secret reference,
 encryption policy, byte limits and MIME allowlist. `FILE_FROM_URL` accepts HTTPS
 only and also requires an exact host allowlist; internal storage URLs are never
 returned or accepted as SQL values. SQL sees only checksum-bound opaque
@@ -967,6 +892,6 @@ returned or accepted as SQL values. SQL sees only checksum-bound opaque
 | Topic | Guide |
 |-------|-------|
 | Vector distance functions & search | [Vector Search](vector-search.md) |
-| Data types (VECTOR, FILE) | [VECTOR & FILE types](../../data-types/ai-native/vector.md) |
+| Data types (VECTOR, FILE) | [VECTOR](../../data-types/ai-native/vector.md) · [FILE](../../data-types/ai-native/file.md) |
 | SQL DDL for tables with vector columns | [DDL](../ddl.md) |
 | Client connectivity | [REST API](../../getting-started/clients/rest-api.md) |

@@ -20,7 +20,7 @@ import java.util.Optional;
 /** PostgreSQL-backed implementation of the durable artifact-build state machine. */
 final class PostgresGenerationJobReader extends PostgresGenerationJobStoreTransitions {
 
-    private static final int OUTPUT_LOOKUP_BATCH_SIZE = 500;
+    private static final int TRAINING_OUTPUT_FETCH_ROWS = 256;
 
     PostgresGenerationJobReader(DataSource dataSource) {
         super(dataSource);
@@ -95,6 +95,9 @@ final class PostgresGenerationJobReader extends PostgresGenerationJobStoreTransi
                 boolean training = org.pangrova.generation.codec.format.TabularOutputCohortContract
                         .isTrainingArtifact(job.artifactId());
                 if (training) {
+                    // The enclosing transaction owns autoCommit=false and this is a
+                    // forward-only query. Bound pgJDBC's fetch window, not the manifest.
+                    statement.setFetchSize(TRAINING_OUTPUT_FETCH_ROWS);
                     statement.setMaxRows(org.pangrova.generation.codec.format.TabularOutputCohortContract
                             .MAX_MANIFEST_OBJECTS + 1);
                 }

@@ -316,6 +316,14 @@ same transaction. Registration compensates a handle creation failure only after
 the database acknowledged the save, using that same compare-and-delete operation.
 An unconfirmed save leaves durable state for reconciliation. Reconciliation
 replaces a local handle when the stored incarnation or revision changes.
+An acknowledged ALTER or DROP is not rolled back or reported as failed because
+the obsolete provider cannot close. Queries retain the exact obsolete handle
+until their last lease ends; an unleased handle transfers to a local retirement
+queue keyed by object identity, not catalog name. The coordinator's health
+scheduler retries a bounded FIFO batch, independently of leadership, until
+shutdown succeeds. Provider retirement failures identify the exact incarnation
+and revision in logs; they never re-admit an obsolete handle or change durable
+catalog state.
 
 
 
@@ -1280,7 +1288,7 @@ pangrova-schema-migrations/  # sole canonical initialization resource bundle
 
 This is the currently implemented ownership, not a claim that all Metadata adapters,
 graph providers or Coordinator assembly have reached their final locations. The
-[modularization ADR](domain-modularization-adr.md) defines the complete target and the
+[modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/architecture/domain-modularization-adr.md) defines the complete target and the
 current tests and `.pangrova/modules.yaml` record the verified state.
 
 ## 12. Observability Integration

@@ -21,6 +21,10 @@ import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.table.api.ownership.TableControlStore;
+import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
+import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.config.TableControlSettings;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
@@ -47,6 +51,9 @@ import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -75,6 +82,9 @@ class ControlledTableMaintenanceTest {
     private TestLease lease;
     private ControlledTableMaintenance maintenance;
     private AuditEventEmitter auditEmitter;
+    private boolean failObservation;
+    private boolean failAfterSettlement;
+    private boolean mismatchedReceipt;
 
     @BeforeEach
     void setUp() {
@@ -88,10 +98,10 @@ class ControlledTableMaintenanceTest {
                 "test_cat", CatalogType.CONNECTOR, "test",
                 CatalogState.ACTIVE, Map.of(), "", Set.of()));
         registry.setTableControlService(new TableControlService(
-                new InMemoryTableControlStore(), registry::requireCurrentCatalogIdentity,
+                observationStore(new InMemoryTableControlStore()), registry::requireCurrentCatalogIdentity,
                 new TableControlSettings(true, true, Set.of())));
         policies = new TableControlMaintenanceService(
-                new InMemoryTableControlMaintenanceStore(), CLOCK);
+                settlementStore(new InMemoryTableControlMaintenanceStore()), CLOCK);
         lease = new TestLease();
         maintenance = new ControlledTableMaintenance(
                 registry, policies, lease, "coordinator-1", Duration.ofMinutes(5), CLOCK, new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
@@ -348,6 +358,158 @@ class ControlledTableMaintenanceTest {
                         + NOW.minus(Duration.ofDays(3)).toEpochMilli());
     }
 
+    @Test
+    void confirmedSuccessSurvivesVersionObservationFailure() {
+        var record = registerManagedOrders();
+        metadata.onExecute = () -> {
+            metadata.version = () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v2"));
+            failObservation = true;
+        };
+
+        assertThatThrownBy(this::compactOrders)
+                .isInstanceOfSatisfying(MaintenancePostSettlementException.class, failure -> {
+                    assertThat(failure.terminalState()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+                    assertThat(failure.runId()).isEqualTo(policies.listRuns(record.tableId(), 10).get(0).runId());
+                    assertThat(failure).hasMessageContaining("table version observation");
+                });
+
+        assertConfirmedSuccess(record);
+        assertThat(lease.released).isTrue();
+    }
+
+    @Test
+    void synchronousAuditObserverFailureDoesNotReverseSuccess() {
+        var record = registerManagedOrders();
+        auditEmitter = new AuditEventEmitter(new RecordingAuditWriter()) {
+            @Override
+            public void emit(AuditEvent event) {
+                throw new IllegalStateException("controlled audit observer failure");
+            }
+        };
+        maintenance.setTableControlAudit(new TableControlAuditEmitter(auditEmitter));
+
+        assertThat(compactOrders()).hasSize(1);
+
+        assertConfirmedSuccess(record);
+    }
+
+    @Test
+    void confirmedSuccessSurvivesLeaseReleaseFailure() {
+        var record = registerManagedOrders();
+        lease.failRelease = true;
+
+        assertThatThrownBy(this::compactOrders)
+                .isInstanceOfSatisfying(MaintenancePostSettlementException.class, failure -> {
+                    assertThat(failure.terminalState()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+                    assertThat(failure).hasMessageContaining("lease release");
+                });
+
+        assertConfirmedSuccess(record);
+    }
+
+    @Test
+    void unknownTerminalAcknowledgementNeverCausesAnOppositeSettlement() {
+        var record = registerManagedOrders();
+        failAfterSettlement = true;
+
+        assertThatThrownBy(this::compactOrders)
+                .isInstanceOf(TableControlException.class)
+                .hasMessageContaining("controlled terminal acknowledgement failure");
+
+        assertConfirmedSuccess(record);
+        assertThat(lease.released).isTrue();
+    }
+
+    @Test
+    void mismatchedTerminalAcknowledgementCannotReverseConfirmedRun() {
+        var record = registerManagedOrders();
+        mismatchedReceipt = true;
+
+        assertThatThrownBy(this::compactOrders)
+                .isInstanceOf(TableControlException.class)
+                .hasMessageContaining("does not match transition");
+
+        assertConfirmedSuccess(record);
+        assertThat(lease.released).isTrue();
+    }
+
+    @Test
+    void cleanupFailureDoesNotReplaceTheOriginalExecutionFailure() {
+        var record = registerManagedOrders();
+        lease.failRelease = true;
+        metadata.onExecute = () -> {
+            throw new IllegalStateException("controlled procedure failure");
+        };
+
+        assertThatThrownBy(this::compactOrders)
+                .isInstanceOfSatisfying(IllegalStateException.class, failure -> {
+                    assertThat(failure).hasMessage("controlled procedure failure");
+                    assertThat(failure.getSuppressed()).singleElement()
+                            .satisfies(cleanup -> assertThat(cleanup).hasMessage("controlled lease release failure"));
+                });
+
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
+    }
+
+    private TableControlRecord registerManagedOrders() {
+        return registry.tableControl().registrations().registerCreated(
+                "test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version())).orElseThrow();
+    }
+
+    private List<TypedRow> compactOrders() {
+        return maintenance.execute(MaintenanceOperation.COMPACT,
+                Identifier.of("test_cat", "default", "orders"), context());
+    }
+
+    private void assertConfirmedSuccess(TableControlRecord record) {
+        assertThat(metadata.procedureCalls).containsExactly("compact|default.orders");
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.SUCCEEDED));
+    }
+
+    private TableControlStore observationStore(TableControlStore store) {
+        return (TableControlStore) Proxy.newProxyInstance(TableControlStore.class.getClassLoader(),
+                new Class<?>[]{TableControlStore.class}, (proxy, method, arguments) -> {
+                    if (method.getName().equals("saveWithObservation") && failObservation) {
+                        throw new TableControlException("controlled version observation failure");
+                    }
+                    return invoke(store, method, arguments);
+                });
+    }
+
+    private TableControlMaintenanceStore settlementStore(TableControlMaintenanceStore store) {
+        return (TableControlMaintenanceStore) Proxy.newProxyInstance(
+                TableControlMaintenanceStore.class.getClassLoader(),
+                new Class<?>[]{TableControlMaintenanceStore.class}, (proxy, method, arguments) -> {
+                    Object result = invoke(store, method, arguments);
+                    if (method.getName().equals("applyTerminalTransition")
+                            && arguments[0] instanceof MaintenanceRunTransition transition
+                            && transition.terminal().state() == MaintenanceRunState.SUCCEEDED) {
+                        if (failAfterSettlement) {
+                            throw new TableControlException("controlled terminal acknowledgement failure");
+                        }
+                        if (mismatchedReceipt) {
+                            TableMaintenanceRun terminal = transition.terminal();
+                            TableMaintenanceRun mismatch = transition.expected().finished(terminal.state(),
+                                    terminal.versionAfter(), terminal.details(), terminal.finishedAt().plusSeconds(1));
+                            return new MaintenanceRunTransition.Settlement(
+                                    MaintenanceRunTransition.Disposition.APPLIED, mismatch);
+                        }
+                    }
+                    return result;
+                });
+    }
+
+    private static Object invoke(Object target, Method method, Object[] arguments) throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
+    }
+
     private TableControlRecord adopt(String table) {
         return registry.tableControl().registrations().adopt("test_cat", "default", table, "alice",
                 Optional.of(identity(table)), Optional.of(version()));
@@ -476,6 +638,7 @@ class ControlledTableMaintenanceTest {
         private volatile boolean renewalAllowed = true;
         private boolean busy;
         private boolean released;
+        private boolean failRelease;
         private long epoch = 1;
 
         @Override
@@ -497,6 +660,9 @@ class ControlledTableMaintenanceTest {
 
         @Override
         public boolean release(String leaseKey, String holderId, long epoch) {
+            if (failRelease) {
+                throw new IllegalStateException("controlled lease release failure");
+            }
             LeaseEntry entry = active.remove(leaseKey);
             released = entry != null;
             return released;

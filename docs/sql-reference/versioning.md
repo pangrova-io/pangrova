@@ -144,13 +144,29 @@ supported by this connector.
 
 ## Metadata Queries
 
+Metadata relations are read-only, connector-specific SQL surfaces. A recognized
+suffix or an upstream SDK system table is not evidence that all columns or
+storage providers are supported.
+
+| Connector | Public metadata read routes | Current limits |
+|---|---|---|
+| [Iceberg](../getting-started/connectors/iceberg.md) | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, `$files`, `$entries` | Files/entries support selected projections; `SHOW BRANCHES` and `SHOW TAGS` are filtered `$refs` listings. Public `$history.made_current_at` currently exposes epoch milliseconds as `BIGINT`; full Iceberg 1.12.0 schema parity remains open. |
+| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; snapshot output retains the earlier 1.4-era layout despite the 2.1.1 SDK pin. Private accepted-catalog manifests/partitions and other upstream tables are not public Native metadata routes. |
+| [Lance](../getting-started/connectors/lance.md) | Use its documented managed-dataset and version access routes | The shared Iceberg/Paimon metadata-table listings are not advertised for Lance. |
+
+The routes still require a configured and authorized connector and supported
+provider, schema and Native execution path. Full SDK-schema, provider, and
+distributed qualification is not implied.
+
 ### SHOW SNAPSHOTS
 
 ```sql
 SHOW SNAPSHOTS FROM table_name;
 ```
 
-Returns snapshot history including snapshot_id, timestamp, operation, and summary.
+Returns retained snapshot metadata in the connector's schema. Iceberg exposes
+`snapshot_id`, `committed_at`, `operation` and `summary`; Paimon exposes
+`snapshot_id`, `commit_time`, `commit_kind`, manifest locations and record counts.
 
 ### SHOW FILES
 
@@ -158,7 +174,9 @@ Returns snapshot history including snapshot_id, timestamp, operation, and summar
 SHOW FILES FROM table_name;
 ```
 
-Returns data files in the current snapshot including path, size, record_count, and partition.
+Returns the connector's file metadata for the selected snapshot. Column names,
+formats and supported projections differ; these rows do not by themselves
+prove that a file is safe to reclaim.
 
 ### SHOW MANIFESTS
 
@@ -166,7 +184,9 @@ Returns data files in the current snapshot including path, size, record_count, a
 SHOW MANIFESTS FROM table_name;
 ```
 
-Returns manifest files in the current snapshot.
+Returns the current Iceberg snapshot's manifest list. Paimon accepted-catalog
+manifest inspection is private and does not establish a public
+`SHOW MANIFESTS` route.
 
 ### SHOW PARTITIONS
 
@@ -174,7 +194,8 @@ Returns manifest files in the current snapshot.
 SHOW PARTITIONS FROM table_name;
 ```
 
-Returns partition information for the table.
+Returns supported Iceberg partition statistics for the selected table version.
+Paimon accepted-catalog partition inspection is a private qualification path.
 
 `SHOW PARTITIONS` is rewritten to the authorized `$partitions` system-table scan.
 `SHOW SNAPSHOTS`, `SHOW FILES`, and `SHOW MANIFESTS` use the authorized
@@ -194,7 +215,7 @@ SHOW FILES FROM prod.analytics.orders;
 
 ## Incremental Read
 
-Read only the changes between two snapshots.
+Read appended rows over an eligible retained snapshot interval, not a complete change log of arbitrary updates and deletes.
 
 ### Syntax
 
@@ -209,7 +230,7 @@ CHANGES BETWEEN SNAPSHOT from_snapshot AND to_snapshot
 **Example:**
 
 ```sql
--- Read changes between two snapshots
+-- Read appended rows between retained snapshots
 SELECT event_id, event_type, amount
 FROM prod.analytics.events
 CHANGES BETWEEN SNAPSHOT 100 AND 200

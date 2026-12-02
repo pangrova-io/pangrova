@@ -745,6 +745,7 @@ class Query:
         self._branch_applied = False
         self._batch_stream: QueryBatchStream | None = None
         self._closed = False
+        self._stream_cleanup_failed = False
 
     def __enter__(self) -> Query:
         if self._closed:
@@ -758,17 +759,25 @@ class Query:
         """Close this managed handle and request cancel if not terminal.
 
         Closing a Client alone does not implicitly cancel detached submitted
-        queries. A managed Query context opts into abandonment cleanup.
+        queries. A managed Query context opts into abandonment cleanup. If
+        cancellation was not confirmed, an explicit later close can try that
+        same logical cancellation again while the owning Client is open. It
+        never resubmits SQL or establishes physical drain.
         """
-        if self._closed:
-            return
-        self._closed = True
         primary = None
-        try:
-            if self._batch_stream is not None:
-                self._batch_stream.close()
-        except BaseException as failure:
-            primary = failure
+        if not self._closed:
+            self._closed = True
+            try:
+                if self._batch_stream is not None:
+                    self._batch_stream.close()
+            except BaseException as failure:
+                self._stream_cleanup_failed = True
+                primary = failure
+        elif self._stream_cleanup_failed:
+            # A locally closed stream cannot prove that its earlier failed
+            # native cleanup succeeded. Preserve that distinction if the
+            # caller explicitly reconciles the outstanding cancellation.
+            primary = PangrovaError("Previous result stream cleanup failed; physical release is unconfirmed")
         if not self._terminal_observed and not self._cancel_requested:
             def cancel_abandoned():
                 if self.cancel() == "NOT_FOUND":

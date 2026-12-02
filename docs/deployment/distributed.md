@@ -153,11 +153,8 @@ Pangrova requires PostgreSQL for HA leader election and metadata storage.
 
 ```sql
 -- Connect as superuser
-CREATE DATABASE pangrova_meta;
-
-CREATE USER pangrova WITH PASSWORD '<strong-password>';
-GRANT CONNECT ON DATABASE pangrova_meta TO pangrova;
-GRANT CREATE ON DATABASE pangrova_meta TO pangrova;
+CREATE ROLE pangrova LOGIN PASSWORD '<strong-password>';
+CREATE DATABASE pangrova_meta OWNER pangrova;
 ```
 
 ### 2.2 Verify Connectivity
@@ -309,7 +306,7 @@ export PANGROVA_DB_PASSWORD="<inject-from-secrets-manager>"
 
 # Security
 export PANGROVA_INTERNAL_AUTH_SECRET="<openssl rand -base64 48>"
-# export PANGROVA_OAUTH2_ISSUER_URI="https://idp.internal/realms/pangrova"
+export PANGROVA_OAUTH2_ISSUER_URI="https://idp.internal/realms/pangrova"
 
 # Storage (choose one — see Step 3)
 export AWS_REGION="us-east-1"
@@ -335,8 +332,12 @@ coordinator:
   host: "0.0.0.0"
   port: 8080
 
-  ha:
-    enabled: true   # declared in options; the current bootstrap always uses the metadata JDBC lease
+  admission:
+    state-directory: "/var/lib/pangrova/coordinator-admission" # durable, exclusive to this process
+
+  transport:
+    advertised-host: "<routable-coordinator-address>"
+    port: 9090
 
   query:
     timeout: "10m"
@@ -354,15 +355,22 @@ metadata:
   jdbc-url: "jdbc:postgresql://${PANGROVA_DB_HOST}:${PANGROVA_DB_PORT:-5432}/pangrova_meta"
 
 security:
-  enabled: false    # Set to true and configure auth.type for production
+  enabled: true
+  auth:
+    type: OAUTH2
+    properties:
+      issuer-uri: "${PANGROVA_OAUTH2_ISSUER_URI}"
+
+tenant:
+  enabled: true
 
 observability:
-  enabled: true
+  enabled: false # Enable with a configured OTLP endpoint and service name
 ```
 
 > The bundled template supplies `metadata.jdbc-username` and
 > `metadata.jdbc-password` from `PANGROVA_DB_USERNAME` / `PANGROVA_DB_PASSWORD`;
-> configure both (or an equivalent credential provider) before startup.
+> configure both (or an equivalent credential provider) before startup. Provision actual tenant membership and role grants for the authenticated identities. Use TLS for client and internal transport in production. The snippets below show settings to merge into the complete role templates, not standalone production-ready files. An isolated development profile may use authenticated internal service communication with `NOOP` and `tenant.enabled: false`; it is not a production security configuration. Metadata JDBC grants, not a separate HA flag, govern control leadership.
 
 For SDK clients sharing a single HTTP ingress, enable query peer routing with
 `coordinator.query-peer-key: "${PANGROVA_QUERY_PEER_KEY}"` on every query-serving
@@ -400,7 +408,6 @@ Environment="PANGROVA_HOME=/opt/pangrova"
 Environment="PANGROVA_CONF_DIR=/etc/pangrova"
 Environment="PANGROVA_LOG_DIR=/var/log/pangrova"
 ExecStart=/opt/pangrova/bin/pangrova-coordinator.sh --config /etc/pangrova/coordinator.yml
-ExecStop=/opt/pangrova/bin/pangrova-stop.sh --coordinator
 Restart=on-failure
 RestartSec=10
 LimitNOFILE=1048576
@@ -430,7 +437,7 @@ Same as Coordinator (Step 4.1), but on Worker nodes you can skip OAuth2 settings
 cp /opt/pangrova/etc/worker.yml /etc/pangrova/worker.yml
 ```
 
-Key settings to customize in `/etc/pangrova/worker.yml`:
+Key settings to customize in `/etc/pangrova/worker.yml`. Provision writable spill directories and a positive per-task spill budget for Native writes. Match the Coordinator and Worker shuffle modes, provision their addresses, and preserve each role's exclusive durable admission directory across its restarts. Systemd runs the role in the foreground: use the service manager's shutdown path after an orderly drain rather than a daemon PID-file script.
 
 ```yaml
 worker:
@@ -453,7 +460,13 @@ worker:
     query: 32                        # = physical CPU cores
     io: 16                           # = half of query threads
 
+  admission:
+    state-directory: "/var/lib/pangrova/worker-admission" # durable, exclusive to this Worker
+
   shuffle:
+    mode: NATIVE
+    service:
+      spill-directory: "/mnt/spill/pangrova/shuffle"
 
   spill:
     directory: "/mnt/spill/pangrova"
@@ -462,7 +475,7 @@ worker:
 
   native:
     cache:
-      enabled: true
+      enabled: false # Enable only with measured RAM/SSD budgets
       memory-bytes: 34359738368      # 32 GB
       ssd-path: "/mnt/nvme0/velox-cache"
       ssd-bytes: 214748364800        # 200 GB
@@ -473,11 +486,10 @@ worker:
     max-backoff: "60s"
 
 security:
-  enabled: false    # Match coordinator setting
+  enabled: true
 
 observability:
-  enabled: true
-  service-name: "pangrova-worker"
+  enabled: false # Set service-name and otlp-endpoint together when enabling
 ```
 
 ### 5.3 JVM Configuration
@@ -503,7 +515,6 @@ Environment="PANGROVA_HOME=/opt/pangrova"
 Environment="PANGROVA_CONF_DIR=/etc/pangrova"
 Environment="PANGROVA_LOG_DIR=/var/log/pangrova"
 ExecStart=/opt/pangrova/bin/pangrova-worker.sh --config /etc/pangrova/worker.yml
-ExecStop=/opt/pangrova/bin/pangrova-stop.sh --worker
 Restart=on-failure
 RestartSec=10
 LimitNOFILE=1048576
@@ -537,24 +548,9 @@ journalctl -u pangrova-coordinator -f | grep -m1 "event=ha_started"
 # Wait for: "event=ha_started coordinatorId=coordinator-1 role=STANDBY"
 ```
 
-### 6.2 Verify Leader Election
+### 6.2 Verify Control Leadership
 
-There is no cluster-status REST API yet (`bin/pangrova-cluster-status.sh` prints a
-notice and exits non-zero until `GET /v1/cluster/status` is implemented). Verify
-leadership from the HA lease table and per-node health instead:
-
-```bash
-/opt/pangrova/bin/pangrova-health-check.sh coordinator-0:8080
-# Output: healthy
-
-# Exactly one coordinator must hold the unexpired lease
-psql -h "${PANGROVA_DB_HOST}" -p 5432 -U pangrova -d pangrova_meta -At \
-  -c "SELECT holder_id FROM distributed_lease WHERE expires_at >= CURRENT_TIMESTAMP;"
-
-# The standby reports healthy (its /v1/health readiness depends on workers and
-# catalogs, so run this after Step 6.3)
-curl -s http://coordinator-1:8080/v1/health | python3 -m json.tool
-```
+Check each Coordinator's liveness first (`GET /health/live`). Readiness depends on Worker registration and a usable catalog, which are verified below. Confirm exactly one current holder and epoch for the named JDBC control lease `coordinator_leader` against the metadata database's clock. Historical role logs are not proof of current leadership. Other Coordinators can own their own query executions; the control lease does not serialize all query admission.
 
 ### 6.3 Start Workers
 
@@ -567,17 +563,7 @@ Install the packaged Worker role directory as a unit. Its `classpath.list` selec
 
 ### 6.4 Verify Cluster Health
 
-```bash
-# pangrova-cluster-status.sh requires the not-yet-implemented GET /v1/cluster/status;
-# use the coordinator's worker API and health checks instead
-
-curl -s http://coordinator-0:8080/api/workers | python3 -m json.tool
-# Expected: every entry shows "healthState": "ACTIVE", e.g.
-#   {"workerId": "worker-0", "host": "worker-0", "healthState": "ACTIVE", ...}
-
-/opt/pangrova/bin/pangrova-health-check.sh coordinator-0:8080
-# Output: healthy
-```
+Use the authenticated Coordinator Worker API (`GET /api/workers`) and confirm the intended registered Workers report `ACTIVE`. Confirm each intended advertised data endpoint is reachable in the qualified deployment network.
 
 ---
 
@@ -585,38 +571,26 @@ curl -s http://coordinator-0:8080/api/workers | python3 -m json.tool
 
 ### 7.1 Run a Test Query
 
-```bash
-/opt/pangrova/bin/pangrova-cli.sh --host coordinator-0 --port 8080
-```
+Use an authenticated CLI or other supported client. Register a dedicated, qualified warehouse catalog first; see the [Catalog management guide](../getting-started/catalogs/catalog-management.md). A catalog YAML example alone is not a registration. For a shared-local development fixture, every node must see the same mounted path. For external object storage, verify the specific provider, table format and read/write path.
+
+After registering the isolated validation catalog `lakehouse`:
 
 ```sql
--- Basic connectivity test
 SELECT 1 + 1 AS result;
-
--- List available catalogs
 SHOW CATALOGS;
-
--- Create a test table on object storage
-CREATE SCHEMA lakehouse.test;
-CREATE TABLE lakehouse.test.hello (id BIGINT, name VARCHAR);
-INSERT INTO lakehouse.test.hello VALUES (1, 'Pangrova');
-SELECT * FROM lakehouse.test.hello;
-
--- Cleanup
-DROP TABLE lakehouse.test.hello;
-DROP SCHEMA lakehouse.test;
+CREATE SCHEMA lakehouse.acceptance;
+CREATE TABLE lakehouse.acceptance.hello (id BIGINT, name VARCHAR);
+INSERT INTO lakehouse.acceptance.hello VALUES (1, 'Pangrova');
+SELECT id, name FROM lakehouse.acceptance.hello;
 ```
+
+The final query must finish with exactly one row: `1, Pangrova`. Check completed query status and the actual result, not only the HTTP submission response. Once Workers and the catalog are ready, verify the Coordinator readiness endpoint.
 
 ### 7.2 Verify Object Storage Writes
 
-```bash
-# Check that files were created in the object store
-# AWS S3:
-aws s3 ls s3://my-lakehouse-bucket/warehouse/test/hello/ --recursive
+Before cleanup, record the committed table snapshot/manifest, actual object paths and the matching read result. Verify that the mutation is durable across a fresh authenticated query and that the chosen backend owns the referenced objects. Do not infer correctness from a guessed directory listing or from successful table creation alone.
 
-# MinIO:
-mc ls myminio/pangrova-data/warehouse/test/hello/
-```
+Drop only the isolated acceptance table and schema after preserving the evidence.
 
 ---
 
@@ -662,20 +636,11 @@ backend pangrova_coordinators
 
 # Individual node health check
 /opt/pangrova/bin/pangrova-health-check.sh <host>:<port>
-
-# Cluster status
-/opt/pangrova/bin/pangrova-cluster-status.sh --coordinator-url http://coordinator-0:8080
 ```
 
 ### Rolling Upgrade
 
-```bash
-/opt/pangrova/bin/pangrova-rolling-upgrade.sh \
-  --new-version-dir /opt/pangrova-1.1.0 \
-  --workers worker-0:8081,worker-1:8081,worker-2:8081 \
-  --coordinators coordinator-0:8080,coordinator-1:8080 \
-  --coordinator-url http://coordinator-0:8080
-```
+The repository includes a rolling-upgrade helper for process lifecycle, library backup and readiness checks. Treat it as a limited operational mechanism, not a verified production recovery or version compatibility guarantee. Qualify the intended version pair, persistent metadata, execution drain, and rollback on an isolated copy of the deployment before use. Preserve durable identities and committed data; confirm completed SQL reads and writes against the same durable state after the upgrade.
 
 ### Add a New Worker
 

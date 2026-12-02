@@ -10,6 +10,8 @@ import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
+import org.pangrova.table.api.exception.TableControlException;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.security.api.exception.AccessDeniedException;
@@ -21,6 +23,9 @@ import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -135,6 +140,111 @@ class TableControlMaintenanceServiceTest {
         assertThat(reloaded.versionBefore()).isEqualTo("v1");
         assertThat(reloaded.details()).containsEntry("reason", "external writer");
         assertThat(reloaded.finishedAt()).isEqualTo(NOW);
+    }
+
+    @Test
+    void firstTerminalReceiptSurvivesReplayAndConflictingSettlement() {
+        TableControlRecord table = record(OwnershipMode.MANAGED);
+        TableMaintenanceRun run = service.beginRun(table, MaintenanceOperation.COMPACT,
+                "MANUAL", "v1", "alice", Map.of("admission", "original"));
+        var terminal = run.finished(MaintenanceRunState.SUCCEEDED, "v2", Map.of("rows", "1"), NOW.plusSeconds(1));
+        var applied = store.applyTerminalTransition(new MaintenanceRunTransition(run, terminal));
+        assertThat(applied.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.APPLIED);
+        assertThat(applied.run().details()).containsEntry("admission", "original");
+        assertThatThrownBy(() -> store.createRun(run)).isInstanceOf(TableControlException.class);
+
+        var replay = store.applyTerminalTransition(new MaintenanceRunTransition(run,
+                run.finished(MaintenanceRunState.SUCCEEDED, "v2", Map.of("rows", "1"), NOW.plusSeconds(2))));
+        assertThat(replay.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.REPLAYED);
+        assertThat(replay.run()).isEqualTo(terminal);
+        assertThatThrownBy(() -> service.finishRun(run, MaintenanceRunState.FAILED, "", Map.of("reason", "later")))
+                .isInstanceOf(TableControlException.class);
+        assertThat(service.listRuns(table.tableId(), 10)).containsExactly(terminal);
+        assertThatThrownBy(() -> terminal.finished(MaintenanceRunState.FAILED, "", Map.of(), NOW.plusSeconds(3)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void exactAdmissionDetailsAndTerminalEvidenceCannotBeReplaced() {
+        TableControlRecord table = record(OwnershipMode.MANAGED);
+        TableMaintenanceRun run = service.beginRun(table, MaintenanceOperation.COMPACT,
+                "MANUAL", "v1", "alice", Map.of("admission", "original"));
+        assertThatThrownBy(() -> run.finished(MaintenanceRunState.SUCCEEDED, "v2",
+                Map.of("admission", "different"), NOW.plusSeconds(1))).isInstanceOf(IllegalArgumentException.class);
+        var other = new TableMaintenanceRun(run.runId(), run.tableId(), run.operation(), run.mode(),
+                MaintenanceRunState.RUNNING, run.versionBefore(), "", Map.of("admission", "different"),
+                run.actor(), run.startedAt(), null);
+        assertThatThrownBy(() -> store.applyTerminalTransition(new MaintenanceRunTransition(other,
+                other.finished(MaintenanceRunState.SUCCEEDED, "v2", Map.of(), NOW.plusSeconds(1)))))
+                .isInstanceOf(TableControlException.class);
+        assertThat(service.listRuns(table.tableId(), 10)).containsExactly(run);
+    }
+
+    @Test
+    void concurrentMemorySettlementHasExactlyOneTerminalWriter() throws Exception {
+        TableControlRecord table = record(OwnershipMode.MANAGED);
+        TableMaintenanceRun run = service.beginRun(table, MaintenanceOperation.COMPACT, "MANUAL", "v1", "alice");
+        var first = new MaintenanceRunTransition(run, run.finished(MaintenanceRunState.SUCCEEDED, "v2",
+                Map.of("rows", "1"), NOW.plusSeconds(1)));
+        var second = new MaintenanceRunTransition(run, run.finished(MaintenanceRunState.FAILED, "",
+                Map.of("reason", "failure"), NOW.plusSeconds(2)));
+        CountDownLatch start = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var left = executor.submit(() -> settleAfter(start, first));
+            var right = executor.submit(() -> settleAfter(start, second));
+            start.countDown();
+            var leftApplied = left.get(5, TimeUnit.SECONDS);
+            var rightApplied = right.get(5, TimeUnit.SECONDS);
+            assertThat(leftApplied ^ rightApplied).isTrue();
+            assertThat(service.listRuns(table.tableId(), 10))
+                    .containsExactly(leftApplied ? first.terminal() : second.terminal());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void acknowledgedTransitionMustMatchExactAppliedReceipt() {
+        TableMaintenanceRun run = service.beginRun(record(OwnershipMode.MANAGED),
+                MaintenanceOperation.COMPACT, "MANUAL", "v1", "alice");
+        var earlier = run.finished(MaintenanceRunState.SUCCEEDED, "v2",
+                Map.of("rows", "1"), NOW.plusSeconds(1));
+        var proposal = new MaintenanceRunTransition(run, run.finished(MaintenanceRunState.SUCCEEDED,
+                "v2", Map.of("rows", "1"), NOW.plusSeconds(2)));
+
+        assertThat(proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
+                MaintenanceRunTransition.Disposition.APPLIED, proposal.terminal())))
+                .isEqualTo(proposal.terminal());
+        assertThatThrownBy(() -> proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
+                MaintenanceRunTransition.Disposition.APPLIED, earlier)))
+                .isInstanceOf(TableControlException.class).hasMessageContaining("does not match transition");
+        assertThat(proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
+                MaintenanceRunTransition.Disposition.REPLAYED, earlier))).isEqualTo(earlier);
+    }
+
+    @Test
+    void acknowledgedReplayMustMatchTerminalEvidence() {
+        TableMaintenanceRun run = service.beginRun(record(OwnershipMode.MANAGED),
+                MaintenanceOperation.COMPACT, "MANUAL", "v1", "alice");
+        var proposal = new MaintenanceRunTransition(run, run.finished(MaintenanceRunState.SUCCEEDED,
+                "v2", Map.of("rows", "1"), NOW.plusSeconds(2)));
+        var differentEvidence = run.finished(MaintenanceRunState.SUCCEEDED,
+                "v2", Map.of("rows", "2"), NOW.plusSeconds(1));
+        assertThatThrownBy(() -> proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
+                MaintenanceRunTransition.Disposition.REPLAYED, differentEvidence)))
+                .isInstanceOf(TableControlException.class).hasMessageContaining("does not match transition");
+        assertThatThrownBy(() -> proposal.requireConfirmedReceipt(null))
+                .isInstanceOf(TableControlException.class).hasMessageContaining("does not match transition");
+    }
+
+    private boolean settleAfter(CountDownLatch start, MaintenanceRunTransition transition) throws Exception {
+        if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Test start was not signalled");
+        try {
+            return store.applyTerminalTransition(transition).disposition() == MaintenanceRunTransition.Disposition.APPLIED;
+        } catch (TableControlException rejected) {
+            return false;
+        }
     }
 
     private static TableControlRecord record(OwnershipMode mode) {

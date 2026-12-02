@@ -25,14 +25,14 @@ compatibility and real verification.
 |---|---|
 | `.pangrova/modules.yaml` | Artifact paths, package roots, exports, allowed/forbidden imports, providers |
 | `.pangrova/module-baseline.yaml` | Generated facts; regenerate with `.pangrova/scripts/generate-module-baseline.py` |
-| [Domain modularization ADR](../../docs/architecture/domain-modularization-adr.md) | Contract/implementation/assembly decisions and cycle handling |
+| [Domain modularization ADR](../../engineering-records/architecture/domain-modularization-adr.md) | Contract/implementation/assembly decisions and cycle handling |
 | `docs/architecture/` | Subsystem design and current capability limits |
 
 Do not restate the manifest's per-artifact matrix in rules or docs. When a boundary
 changes, update source, manifest, wiring and the ADR in the same change.
 
 Before merging or splitting modules, follow
-[Determining and Handling Cycles](../../docs/architecture/domain-modularization-adr.md#determining-and-handling-cycles):
+[Determining and Handling Cycles](../../engineering-records/architecture/domain-modularization-adr.md#determining-and-handling-cycles):
 check artifact, production package, native component and runtime wait relationships
 separately, including indirect paths through third-party artifacts. Contract all
 candidate groups of one batch in a single precheck, and state the cut edges, the

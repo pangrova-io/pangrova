@@ -10,7 +10,7 @@ native or connector execution path. The pages below document the intended SQL co
 runtime-dependent functions call out their provider or index requirements. Treat an
 unqualified function as end-to-end supported only when its mapping and execution tests exist.
 
-Pangrova provides a comprehensive set of built-in functions organized by category.
+The reference groups registered functions by category and distinguishes their execution requirements.
 
 ## Function Categories
 
@@ -29,12 +29,12 @@ Pangrova provides a comprehensive set of built-in functions organized by categor
 | [Spatial](spatial.md) | Geospatial operations | `ST_INTERSECTS`, `ST_WITHIN`, `ST_CONTAINS` |
 | [Vector](vector.md) | Embedding similarity | `L2_DISTANCE`, `COSINE_DISTANCE`, `INNER_PRODUCT` |
 | [Vector Search](vector-search.md) | ANN search end-to-end | distance functions in `ORDER BY ... LIMIT`, `RERANK BY`, hybrid search |
-| [AI Functions](ai-functions.md) | AI/ML integration | `AI_COMPLETE`, `AI_CLASSIFY`, `AI_EMBED`, multimodal functions, model DDL |
+| [AI Functions](ai-functions.md) | Configured external provider and governed data contracts | `AI_COMPLETE`, `AI_CLASSIFY`, `AI_EMBED`, multimodal functions, model DDL |
 
 ## Function Naming Conventions
 
 - Functions are **case-insensitive**: `count(*)` = `COUNT(*)` = `Count(*)`
-- Qualified names supported: `catalog.schema.function_name(...)`
+- Use registered canonical function names; arbitrary qualified external functions are not a portable execution contract.
 - AI functions use the `AI_` prefix
 - Spatial functions use the `ST_` prefix
 - Vector distance functions use descriptive names (no prefix)

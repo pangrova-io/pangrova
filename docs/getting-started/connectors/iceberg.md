@@ -66,7 +66,7 @@ S3 bucket and exact creation receipt.
 | `hadoop` | File-system based catalog (default) | `warehouse` |
 | `hive` | Hive Metastore backed catalog | `warehouse`, `uri` |
 | `rest` | REST catalog (e.g., Polaris, Unity) | `uri` |
-| `jdbc` | JDBC backed catalog | `uri`, `jdbc.user`, `jdbc.password` |
+| `jdbc` | JDBC backed catalog | `warehouse`, `uri`, `jdbc.user`, `jdbc.password` |
 
 For a PostgreSQL-backed JDBC catalog, a query that names a table using its exact catalog spelling can resolve it without enumerating the namespace. The planner still binds the selected snapshot and authorizes the source. Case-insensitive aliases use the catalog spelling.
 
@@ -99,10 +99,10 @@ Parquet rows. This does not qualify distributed catalog startup or cloud paths.
 | Time travel | Supported | FOR SYSTEM_TIME AS OF / FOR SYSTEM_VERSION AS OF |
 | MERGE INTO | Supported | Row-level deletes via position delete files |
 | INSERT OVERWRITE | Supported | Dynamic and static overwrite |
-| COMPACT / OPTIMIZE | Connector procedures and standalone statement | `CALL catalog.compact(...)` performs compaction; the standalone SQL statement uses the controlled maintenance backend |
+| COMPACT / OPTIMIZE | Connector procedures and standalone statement | `CALL catalog.compact(...)` performs compaction; the standalone SQL statement uses the controlled maintenance backend. Qualified delete modes and distributed rewrite acceptance remain scoped. |
 | Clustering | Native sort declaration or interleaved keys | [Bounded Iceberg v2 rewrite](../../sql-reference/maintenance.md#clustering) with Worker staging and fenced Coordinator publication |
 | CDC | Append and bounded row mutations | [CDC SQL](../../sql-reference/streaming.md) lists the table, source partition, and row-image requirements |
-| VACUUM | Connector procedures only by default | Standalone `VACUUM` invokes orphan cleanup with a 24-hour cutoff, not snapshot expiration; use `CALL ...remove_orphan_files` / `expire_snapshots` |
+| VACUUM | Controlled statement and procedure; physical reclamation unqualified | Standalone VACUUM uses the controlled table's orphan-cleanup policy age (connector minimum 24 hours), not snapshot expiration. The current cleanup path is not qualified for exact physical reclamation; procedure execution and reported counts do not prove complete deletion. |
 | Hidden partitioning | Supported | year/month/day/hour/bucket/truncate transforms |
 | Metadata tables | Partially supported | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, and supported projections of `$files`/`$entries`. |
 
@@ -152,7 +152,7 @@ Expired snapshots are absent; an empty table returns no rows.
 
 | Column | Type | Meaning |
 |--------|------|---------|
-| `committed_at` | `TIMESTAMP WITH TIME ZONE` | Commit instant, with microsecond precision |
+| `committed_at` | `TIMESTAMP WITH TIME ZONE` | Commit instant, preserving the SDK's source milliseconds exactly |
 | `snapshot_id` | `BIGINT` | Snapshot identifier |
 | `parent_id` | `BIGINT` | Parent snapshot, or NULL |
 | `operation` | `VARCHAR` | Commit operation |
@@ -167,7 +167,9 @@ ORDER BY committed_at DESC, snapshot_id DESC;
 
 A missing or empty JSON summary produces NULL. A summary containing only an
 operation produces an empty map. Snapshot timestamps are read as exact instants,
-without floating-point conversion.
+without floating-point conversion or invented sub-millisecond precision. See the
+[metadata query support matrix](../../sql-reference/versioning.md#metadata-queries)
+for the other public selectors and remaining SDK-schema parity limits.
 
 
 ### Partition statistics

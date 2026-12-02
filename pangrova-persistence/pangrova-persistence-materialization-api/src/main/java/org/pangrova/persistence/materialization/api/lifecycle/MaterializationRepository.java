@@ -477,7 +477,12 @@ public interface MaterializationRepository {
      */
     Optional<ScheduleClaim> claimDueSchedule(String owner, Duration leaseDuration);
 
-    /** Applies a scheduled result only while its original exact lease and incarnation are still current. */
+    /**
+     * Applies a scheduled result only while its original exact lease and incarnation are still current.
+     *
+     * @return true if the transition was durably applied, false if the claim no longer matched
+     *         (without changing the schedule); repository failure throws instead of returning false
+     */
     boolean settleScheduleClaim(ScheduleClaim claim, ScheduleSettlement settlement);
 
     /**

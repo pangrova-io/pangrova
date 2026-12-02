@@ -11,7 +11,14 @@ rewrite are documented in
 [Query optimization §2](query-optimization.md#2-materialized-view); this page
 only restates the Dynamic Table-specific SQL and scheduling surface.
 
-## Production path
+## Implemented execution path {#production-path}
+
+The execution path is implemented, but independent Native and distributed
+qualification remains open. Exact retained-source execution currently requires
+the constrained original FULL path: one Iceberg source, no base generation,
+and matching requester and definer. Ordinary held source pins without complete
+physical acquisition and execution-drain evidence remain retained; an
+unavailable release proof is not a physical-cleanup receipt.
 
 ![Dynamic table refresh: trigger, plan, execute, publish, and record with explicit attempt state](../../website/static/img/diagrams/refresh-flow.svg)
 
@@ -124,6 +131,11 @@ sweeping, and GC in that order. The ordinary sweeper has no eligible holds
 without positive original authority; the private retained-release lifecycle
 remains distinct and exact. Recovery resumes from the published head rather
 than treating a process timeout as a release receipt.
+A refresh callback can complete after its schedule lease expires or is revoked.
+The scheduler distinguishes that callback outcome from durable schedule
+settlement and reports a lost claim without recording success, backoff or
+deferral for the stale lease. Reclaiming the same due window reuses its command
+identity and reconciles any already-published generation.
 The reconciliation scan reads each attempt together with its persisted commit
 evidence. Attempts without evidence remain eligible for reconciliation; an
 expired execution lease does not discard evidence already recorded by a writer.

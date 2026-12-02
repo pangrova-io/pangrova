@@ -6,8 +6,7 @@ description: "N-gram bloom filter index for substring (LIKE) pattern matching"
 # NGRAM_BLOOM_FILTER Index
 
 An n-gram bloom filter index indexes fixed-length character n-grams of each value in
-a bloom filter. It enables data skipping for substring predicates such as
-`LIKE '%pattern%'` that cannot use min/max statistics.
+a Bloom filter. It is an artifact strategy for substring membership; the current Native hint path does not consume NGRAM_BLOOM_FILTER.
 
 ## When to Use
 
@@ -32,17 +31,16 @@ WITH (
 | Option | Default | Description |
 |--------|---------|-------------|
 | `ngram.size` | `3` | N-gram length extracted from each value |
-| `ngram.expected_entries` | `50000` | Expected distinct n-grams per index block |
+| `ngram.expected_entries` | `50000` | Expected distinct n-grams in the artifact |
 | `ngram.fpp` | `0.01` | Target false-positive probability |
 
 ## Query Behavior
 
 ```sql
--- Skips blocks that cannot contain the substring
+-- Ordinary substring predicate; a published artifact does not prove acceleration
 SELECT * FROM prod.analytics.events WHERE payload LIKE '%timeout%';
 ```
 
-Patterns shorter than `ngram.size` cannot be answered by the index and fall back to
-a regular scan.
+Patterns shorter than `ngram.size` provide no qualifying n-gram. Verify the actual plan.
 
 **See Also:** [Index DDL](../index-ddl.md), [BLOOM_FILTER](bloom-filter.md) for equality predicates
