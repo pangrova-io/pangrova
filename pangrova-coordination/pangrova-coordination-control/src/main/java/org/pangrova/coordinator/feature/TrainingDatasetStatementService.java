@@ -241,7 +241,7 @@ public final class TrainingDatasetStatementService {
         if (version.state() != State.DEFINED && version.state() != State.PUBLISHING) {
             throw invalid("Training Dataset version cannot enter publication from " + version.state());
         }
-        var publication = compilePublication(candidate, version, stored, session);
+        var publication = compileVersion(candidate, version, stored, session);
         var definition = publication.definition();
         var connector = publication.contexts().get(0).connector();
         var compiled = publication.relation();
@@ -282,7 +282,7 @@ public final class TrainingDatasetStatementService {
         var version = requireVersion(key);
         var members = authorizeQualification(version, candidate, session);
         try (var operation = session.queryAuthority().orElseThrow().enterOperation()) {
-            var publication = compilePublication(candidate, version, members, session);
+            var publication = compileVersion(candidate, version, members, session);
             DatasetRetainedSourceAuthority.requireCandidateCaller(key, publication.intent(), session);
             if (session.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset qualification query closed during compilation");
@@ -305,7 +305,7 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset qualification read requires a pending qualified publication");
         }
         try (var operation = session.queryAuthority().orElseThrow().enterOperation()) {
-            var publication = compilePublication(candidate, version, members, session);
+            var publication = compileVersion(candidate, version, members, session);
             DatasetRetainedSourceAuthority.requireCandidateCaller(key, publication.intent(), session);
             if (!version.intent().orElseThrow().equals(publication.intent())) {
                 throw invalid("Dataset qualification authorization differs from its immutable publication");
@@ -328,13 +328,13 @@ public final class TrainingDatasetStatementService {
         return members;
     }
 
-    private record CompiledPublication(TrainingDatasetDefinitionValidator.Definition definition,
-            List<SourceContext> contexts, AuthorizedRelation relation,
+    private record CompiledVersion(TrainingDatasetDefinitionValidator.Definition definition,
+            QuerySession selectedSession, List<SourceContext> contexts, AuthorizedRelation relation,
             DurableTabularExportPlanner.ExportDefinition exportDefinition, Intent intent,
             List<DatasetSourceHold> members) {}
 
-    /** All formats and strategies share the same exact definition, compiled selection and member authority. */
-    private CompiledPublication compilePublication(TrainingDatasetVersion candidate, Version version,
+    /** Publication and read preparation share the exact immutable definition, compilation and source vector. */
+    private CompiledVersion compileVersion(TrainingDatasetVersion candidate, Version version,
             List<SourceHoldStatus> stored, QuerySession session) {
         var definition = validator.validate(candidate.definitionJson());
         requirePersistedDefinition(candidate, version, definition);
@@ -367,7 +367,7 @@ public final class TrainingDatasetStatementService {
                 definition.sha256(), "training-dataset/" + keyDigest(key));
         var intent = new Intent(principal(session),
                 DurableTabularExportPlanner.authorizationScope(exportDefinition, compiled));
-        return new CompiledPublication(definition, contexts, compiled, exportDefinition, intent, members);
+        return new CompiledVersion(definition, selectedSession, contexts, compiled, exportDefinition, intent, members);
     }
 
     /** Public lineage metadata deliberately excludes physical URI, owner, credentials and execution identity. */
@@ -547,7 +547,7 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    private Version confirmPublicationHolds(Version version, CompiledPublication publication) {
+    private Version confirmPublicationHolds(Version version, CompiledVersion publication) {
         var key = version.definition().key();
         var intent = publication.intent();
         if (!publication.members().equals(lifecycle.sourceHolds(key).stream().map(SourceHoldStatus::hold).toList())) {
@@ -640,36 +640,22 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset snapshot publication is not readable");
         }
         validateRetainedSource(version);
-        var definition = validator.validate(candidate.definitionJson());
-        if (definition.strategy() != ReadStrategy.SNAPSHOT
-                || !definition.sha256().equals(candidate.definitionSha256())
-                || !definition.primary().name().toString().equals(version.definition().source().id())
-                || !definition.primary().snapshot().equals(version.definition().source().snapshot())) {
-            throw invalid("Dataset persisted logical definition differs");
-        }
-        var pinnedSession = sourceSession(caller, definition);
-        var compiled = compiler.compile(definition.query(), pinnedSession);
-        var output = validator.verifyCompiled(definition, compiled);
-        if (!output.sha256().equals(version.definition().outputSchemaSha256())
-                || !compiled.outputNames().equals(version.definition().columns())
-                || !Sha256Digests.sha256Hex(compiled.planBytes()).equals(candidate.normalizedPlanSha256())) {
-            throw invalid("Dataset snapshot definition or current policy changed");
-        }
-        var target = new DurableTabularExportPlanner.ExportDefinition(key.id().tenantId(),
-                CatalogExportKind.TRAINING_DATASET, key.id().catalogName(), key.id().schemaName(),
-                key.id().datasetName(), key.version(), version.definition().source().id(),
-                definition.sha256(), "training-dataset/" + keyDigest(key));
-        var intent = new Intent(principal(caller), DurableTabularExportPlanner.authorizationScope(target, compiled));
-        String sourceIdentity = exactSelection(compiled, definition.primary()).sourceIdentity();
-        if (!version.snapshot().orElseThrow().sourceReadIdentity().equals(sourceIdentity)
+        var compiled = compileVersion(candidate, version, members, caller);
+        var intent = compiled.intent();
+        // Public snapshot publication is still scalar. Retain that persisted
+        // identity while sharing complete member-vector compilation with qualification.
+        String sourceIdentity = compiled.members().get(0).readIdentity();
+        if (!version.intent().orElseThrow().equals(intent)
+                || !version.snapshot().orElseThrow().sourceReadIdentity().equals(sourceIdentity)
                 || !Sha256Digests.equalSha256(manifestSha256,
                         snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
-        var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled,
+        var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
                 hold -> retention.validate(hold.source(), hold.owner(),
                         TrainingDatasetSourceRetention.retainedSession(version, hold.source()), hold.catalogSha256()));
-        return new SnapshotRead(version, pinnedSession.withSnapshotReadFence(fence), definition.query(), intent);
+        return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
+                compiled.definition().query(), intent);
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

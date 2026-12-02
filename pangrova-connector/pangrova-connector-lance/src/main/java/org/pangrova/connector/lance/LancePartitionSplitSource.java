@@ -25,6 +25,7 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
     private volatile boolean finished;
     private volatile boolean failed;
     private OptionalLong after = OptionalLong.empty();
+    private NativeDatasetScanPage firstPage;
     private byte[] catalogIdentity;
     private long totalPartitions;
     private long enumeratedPartitions;
@@ -36,14 +37,28 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
         this(table, session, control, snapshot, null, -1);
     }
 
+    LancePartitionSplitSource(LanceSnapshotResolver.Selection selection, ConnectorSession session,
+            Optional<NativeDatasetControlPlane> control, SplitPlanningBudget budget) {
+        this(selection.table(), session, control, selection.publication().orElse(null), budget,
+                selection.workUnits(), selection.firstPage().orElse(null));
+    }
+
     LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
             long expectedWorkUnits) {
+        this(table, session, control, snapshot, budget, expectedWorkUnits, null);
+    }
+
+    private LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
+            Optional<NativeDatasetControlPlane> control,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
+            long expectedWorkUnits, NativeDatasetScanPage firstPage) {
         this.table = table;
         this.snapshot = snapshot;
         this.budget = budget;
         this.expectedWorkUnits = expectedWorkUnits;
+        this.firstPage = firstPage;
         if ((table.version() == 0) != (snapshot == null) || (table.version() == 0 && table.rowCount() != 0)) {
             throw new IllegalArgumentException("Scan membership is required");
         }
@@ -69,7 +84,12 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
                 budget.check(enumeratedPartitions);
                 limit = (int) Math.min(limit, budget.remainingSplits() - enumeratedPartitions + 1);
             }
-            var page = control.orElseThrow().scanPartitions(session, snapshot, after, limit);
+            // The resolver's one-descriptor probe is already the first page
+            // of this accepted snapshot. Consume it under the same source
+            // cursor, current budget and identity checks as every other page.
+            var page = firstPage == null
+                    ? control.orElseThrow().scanPartitions(session, snapshot, after, limit)
+                    : firstPage;
             Progress progress = validate(page, limit);
             if (budget != null) budget.check(page.totalPartitions());
             var splits = page.partitions().stream().<ConnectorSplit>map(partition -> new LanceDataSplit(
@@ -81,6 +101,7 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
                 catalogIdentity = page.serializedCatalogBinding();
                 totalPartitions = page.totalPartitions();
             }
+            firstPage = null;
             enumeratedPartitions = progress.partitions();
             enumeratedRows = progress.rows();
             after = page.nextAfter();

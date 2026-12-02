@@ -53,6 +53,7 @@ import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.query.api.session.QuerySession;
@@ -105,12 +106,30 @@ final class DatasetServerEnrollmentFixture {
             DatasetRetainedSourceAuthorityIntegrationTest.Selected first,
             DatasetRetainedSourceAuthorityIntegrationTest.Selected second,
             String query, HadoopCatalog sdk) throws Exception {
+        withServices(db, registry, caller, first.source().id(),
+                (fixture, session, tracker) -> verifyEnrollment(fixture, session, first, second, query, sdk, tracker));
+    }
+
+    /** Exercise the same real protected compiler and durable services for a normal public snapshot. */
+    static void verifyPublicSnapshot(DataSource db, CatalogRegistry registry, QuerySession caller,
+            DatasetRetainedSourceAuthorityIntegrationTest.Selected source, HadoopCatalog sdk) throws Exception {
+        withServices(db, registry, caller, source.source().id(),
+                (fixture, session, tracker) -> verifyPublicSnapshotPreparation(fixture, session, source, sdk, tracker));
+    }
+
+    @FunctionalInterface
+    private interface EnrollmentCheck {
+        void verify(EnrollmentServices fixture, QuerySession session, CoordinatorTaskTracker tracker) throws Exception;
+    }
+
+    private static void withServices(DataSource db, CatalogRegistry registry, QuerySession caller,
+            String sourceId, EnrollmentCheck check) throws Exception {
         var roles = new JdbcRoleStore(db);
         roles.createRole(Role.of(ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(caller.userIdentity().principal(), ROLE));
         var grants = new JdbcGrantStore(db);
         grants.addGrant(PrivilegeGrant.of(ROLE, Privilege.ALL, "SCHEMA", "lake", "ml", null, null));
-        grantSource(grants, first.source().id());
+        grantSource(grants, sourceId);
         var policies = new JdbcRowPolicyStore(db);
         var access = new DynamicRbacAccessControl(grants, roles,
                 new RowLevelSecurityFilter(policies), new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
@@ -159,7 +178,7 @@ final class DatasetServerEnrollmentFixture {
             try {
                 var fixture = new EnrollmentServices(registry, persisted, grants, policies,
                         compiled, compileCount, expectedIntent);
-                verifyEnrollment(fixture, session, first, second, query, sdk, tracker);
+                check.verify(fixture, session, tracker);
             } finally {
                 state.tryTransition(org.pangrova.query.api.enums.QueryState.CANCELLED);
                 tracker.sealQueryIssuance(queryId);
@@ -177,6 +196,89 @@ final class DatasetServerEnrollmentFixture {
     private record EnrollmentServices(CatalogRegistry registry, EnrollmentPersistence persistence,
             JdbcGrantStore grants, JdbcRowPolicyStore policies, AtomicReference<AuthorizedRelation> compiled,
             AtomicInteger compileCount, AtomicReference<Intent> expectedIntent) {}
+
+    private static void verifyPublicSnapshotPreparation(EnrollmentServices fixture, QuerySession caller,
+            DatasetRetainedSourceAuthorityIntegrationTest.Selected source, HadoopCatalog sdk,
+            CoordinatorTaskTracker tracker) throws Exception {
+        var persistence = fixture.persistence();
+        var service = persistence.service();
+        var store = persistence.store();
+        Identifier name = Identifier.of("lake", "ml", "public_snapshot");
+        Key key = TrainingDatasetStatementService.key(name, 1, caller);
+        String sql = "SELECT id FROM " + source.source().id();
+        var raw = definition(sql, Map.of(source.source().id(), source.source().snapshot()),
+                Map.of("id", "BIGINT"), Instant.now().plusSeconds(180));
+        var created = service.create(new CreateTrainingDatasetStatement(name, 1, false, raw), caller);
+        assertThat(created.state()).isEqualTo(State.DEFINED);
+        var enrolled = store.sourceHolds(key);
+        assertThat(enrolled).extracting(member -> member.hold().source()).containsExactly(source.source());
+        fixture.expectedIntent().set(intent(key, caller, fixture.compiled().get()));
+        var published = service.publish(new PublishTrainingDatasetStatement(name, 1), caller);
+        assertThat(published.state()).isEqualTo(State.PUBLISHED);
+        assertThat(published.pinState()).isEqualTo(PinState.PINNED);
+        assertThat(published.export()).isEmpty();
+        verifySqlDescription(service, caller, published, List.of(source.source()));
+        var hold = store.sourceHolds(key).get(0).hold();
+        assertThat(hold).isEqualTo(enrolled.get(0).hold());
+        String manifest = published.readManifestSha256().orElseThrow();
+
+        // Ordinary independent append: the published reference must continue selecting the old snapshot.
+        long newer = DatasetRetainedSourceAuthorityIntegrationTest.append(
+                sdk.loadTable(TableIdentifier.of("raw", source.table())), "after-public-snapshot", 8L);
+        assertThat(Long.toString(newer)).isNotEqualTo(source.source().snapshot());
+
+        var restarted = persistence.services().apply(persistence.reopened());
+        var anchors = new JdbcExecutionAnchorStore(persistence.db());
+        String readId = "dataset-public-snapshot-read";
+        var anchor = anchors.tryAcquireLimitedQuery(readId, "coordinator", "snapshot-read-fixture",
+                Duration.ofMinutes(2), caller.tenantId(), 4).orElseThrow().anchor();
+        var state = new QueryStateMachine();
+        var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(readId));
+        var reader = new QuerySession(readId, caller.sessionProperties(), caller.userIdentity(), caller.tenantId(),
+                Optional.empty(), caller.traceContext()).withQueryAuthority(authority);
+        var selected = TrainingDatasetSourceRetention.name(source.source());
+        String selector = PlanningSnapshotSelectors.tableKey(selected.catalog(), selected.schema(), selected.table());
+        Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
+        ReadRequest request;
+        try {
+            verifySqlDescription(restarted, reader, published, List.of(source.source()));
+            var read = restarted.snapshotRead(key, reader, manifest);
+            assertThat(read.version()).isEqualTo(published);
+            assertThat(read.sql()).isEqualTo(sql);
+            assertThat(read.intent()).isEqualTo(published.intent().orElseThrow());
+            assertThat(read.session().sourceSnapshots())
+                    .containsExactlyEntriesOf(Map.of(selector, Long.parseLong(source.source().snapshot())));
+            var fence = read.session().snapshotReadFence().orElseThrow();
+            assertThat(fence.sourceCount()).isOne();
+            assertThat(fence.requireSource(selector).sourceIdentity()).isEqualTo(hold.readIdentity());
+            assertThat(fence.requireSource(selector).catalogSha256()).isEqualTo(hold.catalogSha256());
+            assertThat(fence.planSha256()).isEqualTo(
+                    persistence.catalog().findTrainingDataset(key.id(), key.version()).orElseThrow()
+                            .normalizedPlanSha256());
+            request = ReadRequest.snapshot(key, manifest, reader.userIdentity().principal(), readId,
+                    published.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(),
+                    anchor.fencingToken(), now.plusSeconds(60));
+            var lease = persistence.reopened().prepareRead(request, read.intent(), now);
+            assertThat(lease.state()).isEqualTo(ReadState.PREPARING);
+            assertThat(lease.request()).isEqualTo(request);
+            assertThat(persistence.reopened().findRead(caller.tenantId(), readId)).contains(lease);
+            assertThat(persistence.reopened().prepareRead(request, read.intent(), now)).isEqualTo(lease);
+            // This test owns only metadata preparation: no Worker task or data ticket is issued.
+            assertThat(persistence.reopened().requestClose(caller.tenantId(), readId,
+                    reader.userIdentity().principal(), now).orElseThrow().state()).isEqualTo(ReadState.CLOSING);
+        } finally {
+            state.tryTransition(org.pangrova.query.api.enums.QueryState.CANCELLED);
+            tracker.sealQueryIssuance(readId);
+            authority.cleanupMetadata().requireSuccess();
+            tracker.retireQueryIssuance(readId);
+            assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+        }
+        assertThat(persistence.reopened().reconcileSnapshotRead(request, now.plusSeconds(1))).isTrue();
+        assertThat(persistence.reopened().findRead(caller.tenantId(), readId).orElseThrow().state())
+                .isEqualTo(ReadState.DRAINED);
+        assertThat(store.find(key)).contains(published);
+        assertThat(store.sourceHolds(key).get(0).state()).isEqualTo(PinState.PINNED);
+    }
 
     private static void verifyEnrollment(EnrollmentServices fixture,
             QuerySession caller, DatasetRetainedSourceAuthorityIntegrationTest.Selected first,

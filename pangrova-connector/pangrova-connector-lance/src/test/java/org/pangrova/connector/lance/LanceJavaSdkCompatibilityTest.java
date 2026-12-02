@@ -206,6 +206,7 @@ class LanceJavaSdkCompatibilityTest {
                 try (var historical = Dataset.open(allocator, uri, new ReadOptions.Builder().setVersion(1).build())) {
                     assertThat(blobDescriptors(historical)).isEqualTo(initial);
                     verifyStableBlob(historical, stableId, large);
+                    verifyIndependentSnapshotRanges(sdk, historical, stableId, large);
                 }
             }
         }
@@ -247,6 +248,66 @@ class LanceJavaSdkCompatibilityTest {
         } finally {
             closeBlobs(handles);
         }
+    }
+
+    private static void verifyIndependentSnapshotRanges(Dataset current, Dataset historical,
+            long stableId, byte[] expected) throws Exception {
+        // The SDK selects the logical stable ID, not the physical address or
+        // ordinal. Each historic/current BlobFile must own its independent cursor.
+        var historicalHandles = historical.takeBlobs(List.of(stableId), BLOB);
+        try {
+            assertThat(historicalHandles).hasSize(1);
+            var historic = historicalHandles.get(0);
+            assertThat(historic).isNotNull();
+            assertThat(historic.size()).isEqualTo(expected.length);
+            var currentHandles = current.takeBlobs(List.of(stableId), BLOB);
+            try {
+                assertThat(currentHandles).hasSize(1);
+                var live = currentHandles.get(0);
+                assertThat(live).isNotNull();
+                assertThat(live.size()).isEqualTo(expected.length);
+
+                int middle = CHUNK_BYTES + 13;
+                live.seek(middle);
+                historic.seek(expected.length - 7L);
+                assertThat(live.readUpTo(19)).containsExactly(Arrays.copyOfRange(expected, middle, middle + 19));
+                assertThat(historic.tell()).isEqualTo(expected.length - 7L);
+                assertThat(historic.readUpTo(7)).containsExactly(
+                        Arrays.copyOfRange(expected, expected.length - 7, expected.length));
+                assertThat(live.tell()).isEqualTo(middle + 19L);
+
+                verifyRangeDigest(live, expected, middle, 2 * CHUNK_BYTES + 11);
+                verifyRangeDigest(historic, expected, 1, CHUNK_BYTES + 3);
+                assertThat(live.tell()).isEqualTo(middle + 2L * CHUNK_BYTES + 11);
+                assertThat(historic.tell()).isEqualTo(CHUNK_BYTES + 4L);
+            } finally {
+                closeBlobs(currentHandles);
+            }
+            // Closing the newer snapshot's handle must not close the older
+            // snapshot's handle. An exact end-position has no remaining bytes.
+            verifyRangeDigest(historic, expected, expected.length - 63, 63);
+            assertThat(historic.readUpTo(1)).isEmpty();
+            verifyRangeDigest(historic, expected, 0, 31);
+        } finally {
+            closeBlobs(historicalHandles);
+        }
+    }
+
+    private static void verifyRangeDigest(BlobFile blob, byte[] expected, int offset, int length) throws IOException {
+        blob.seek(offset);
+        var actualDigest = Sha256Digests.sha256();
+        var expectedDigest = Sha256Digests.sha256();
+        expectedDigest.update(expected, offset, length);
+        int remaining = length;
+        while (remaining > 0) {
+            int request = Math.min(CHUNK_BYTES, remaining);
+            byte[] chunk = blob.readUpTo(request);
+            assertThat(chunk.length).isPositive().isLessThanOrEqualTo(request);
+            remaining -= chunk.length;
+            actualDigest.update(chunk);
+        }
+        assertThat(blob.tell()).isEqualTo((long) offset + length);
+        assertThat(actualDigest.digest()).containsExactly(expectedDigest.digest());
     }
 
     private static void verifyBlob(BlobFile blob, byte[] expected) throws Exception {

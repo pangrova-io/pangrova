@@ -31,8 +31,7 @@ public final class LanceSplitManager implements ConnectorSplitManager {
     @Override public ConnectorSplitSource getSplits(ConnectorTransactionHandle transaction,
             ConnectorSession session, ConnectorTableHandle table, DynamicFilter dynamicFilter, Constraint constraint) {
         var selected = snapshots.select(session, requireTable(session, table));
-        return new LancePartitionSplitSource(selected.table(), session, controlPlane,
-                selected.publication().orElse(null), null, selected.workUnits());
+        return new LancePartitionSplitSource(selected, session, controlPlane, null);
     }
 
     /** Validate and enumerate one authoritative observation, never two independent manifest probes. */
@@ -51,8 +50,7 @@ public final class LanceSplitManager implements ConnectorSplitManager {
         var selected = snapshots.select(session, handle);
         LanceReadSelection.requireSame(selected, binding);
         budget.check(selected.workUnits());
-        return new LancePartitionSplitSource(selected.table(), session, controlPlane,
-                selected.publication().orElseThrow(), budget, selected.workUnits());
+        return new LancePartitionSplitSource(selected, session, controlPlane, budget);
     }
 
     private static LanceTableHandle requireTable(ConnectorSession session, ConnectorTableHandle table) {
