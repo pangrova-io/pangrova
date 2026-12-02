@@ -23,7 +23,7 @@ void releaseStorage(Vector& values) {
   values.swap(empty);
 }
 
-void appendLength(std::string& output, size_t length) {
+void appendLength(retrieval::CandidateString& output, size_t length) {
   uint64_t value = static_cast<uint64_t>(length);
   // Stable keys participate in the final score tie-break.  Never append the
   // host representation here: a little-endian producer and a big-endian
@@ -49,6 +49,7 @@ RetrievalMergeOperator::RetrievalMergeOperator(
       memory_(pool()),
       input_batches_(&memory_),
       row_references_(&memory_),
+      candidates_(&memory_),
       selected_(&memory_) {}
 
 void RetrievalMergeOperator::checkpoint() const {
@@ -73,15 +74,17 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
       config_.max_candidate_rows -
           std::min<uint64_t>(config_.max_candidate_rows, candidates_.size()),
       "RetrievalMerge candidate row limit exceeded");
-  uint64_t batch_bytes = input->estimateFlatSize();
+  facebook::velox::LazyVector::ensureLoadedRows(
+      input, facebook::velox::SelectivityVector(input->size()));
+  // A short dictionary can hold a much larger base vector. An unloaded
+  // lazy child can report zero bytes until the selected rows are loaded.
+  const auto batch_bytes = std::max(input->estimateFlatSize(), input->retainedSize());
   VELOX_USER_CHECK_LE(
       batch_bytes,
       config_.max_candidate_bytes -
           std::min(config_.max_candidate_bytes, candidate_bytes_),
       "RetrievalMerge candidate byte limit exceeded");
 
-  facebook::velox::LazyVector::ensureLoadedRows(
-      input, facebook::velox::SelectivityVector(input->size()));
   facebook::velox::DecodedVector scores(*input->childAt(config_.score_channel));
   facebook::velox::DecodedVector sources(
       *input->childAt(config_.source_id_channel));
@@ -97,25 +100,23 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
     VELOX_USER_CHECK(
         std::isfinite(score) && !source_view.empty(),
         "RetrievalMerge candidate value violates the canonical contract");
-    size_t ordinal = row_references_.size();
     row_references_.push_back(RowReference{batch_index, row});
-    candidates_.push_back(pangrova::retrieval::Candidate{
+    candidates_.push_back(retrieval::PooledCandidate{
         encodeStableKey(input, row),
-        std::string(source_view.data(), source_view.size()),
-        score,
-        ordinal});
+        retrieval::CandidateString(source_view.data(), source_view.size(), &memory_),
+        score});
   }
   candidate_bytes_ += batch_bytes;
   input_batches_.push_back(std::move(input));
 }
 
-std::string RetrievalMergeOperator::encodeStableKey(
+retrieval::CandidateString RetrievalMergeOperator::encodeStableKey(
     const facebook::velox::RowVectorPtr& input,
-    facebook::velox::vector_size_t row) const {
+    facebook::velox::vector_size_t row) {
   if (config_.physical_identity) {
     VELOX_USER_CHECK_EQ(config_.stable_key_channels.size(), 4,
                        "Physical retrieval identity requires four channels");
-    PhysicalRowKeyEncoder key;
+    PhysicalRowKeyEncoder<retrieval::CandidateString> key{&memory_};
     uint64_t row_position = 0;
     for (size_t ordinal = 0; ordinal < 4; ++ordinal) {
       facebook::velox::DecodedVector value(*input->childAt(config_.stable_key_channels[ordinal]));
@@ -132,7 +133,7 @@ std::string RetrievalMergeOperator::encodeStableKey(
     }
     return std::move(key).finish(row_position);
   }
-  std::string result;
+  retrieval::CandidateString result(&memory_);
   for (size_t channel : config_.stable_key_channels) {
     const auto& value = input->childAt(channel);
     if (value->isNullAt(row)) {
@@ -156,26 +157,17 @@ void RetrievalMergeOperator::materializeFusion() {
   if (fusion_materialized_) {
     return;
   }
-  std::vector<pangrova::retrieval::FusedCandidate> fused;
-  if (config_.kind == RetrievalMergeKind::kRrf) {
-    fused = pangrova::retrieval::RetrievalFusion::rrf(
-        candidates_, config_.sources, config_.rrf_k,
-        static_cast<size_t>(config_.output_limit),
-        static_cast<size_t>(config_.max_candidate_rows),
-        static_cast<size_t>(config_.max_fan_in), memory_, [this] { checkpoint(); });
-  } else {
-    fused = pangrova::retrieval::RetrievalFusion::linear(
-        candidates_, config_.sources,
-        static_cast<size_t>(config_.output_limit),
-        static_cast<size_t>(config_.max_candidate_rows),
-        static_cast<size_t>(config_.max_fan_in), memory_, [this] { checkpoint(); });
-  }
+  const retrieval::FusionOptions options{
+      config_.kind == RetrievalMergeKind::kRrf ? std::optional<uint64_t>(config_.rrf_k) : std::nullopt,
+      config_.output_limit, config_.max_candidate_rows, config_.max_fan_in};
+  const auto fused = retrieval::RetrievalFusion::rank(
+      candidates_, config_.sources, options, memory_, [this] { checkpoint(); });
   selected_.reserve(fused.size());
   for (const auto& row : fused) {
     if (selected_.size() % 256 == 0) checkpoint();
-    VELOX_CHECK_LT(row.representative_ordinal, row_references_.size());
-    const auto& reference = row_references_[row.representative_ordinal];
-    selected_.push_back({input_batches_[reference.batch], reference.row, row.fused_score});
+    VELOX_CHECK_LT(row.candidate_index, row_references_.size());
+    const auto& reference = row_references_[row.candidate_index];
+    selected_.push_back({input_batches_[reference.batch], reference.row, row.score});
   }
   releaseStorage(candidates_);
   releaseStorage(row_references_);

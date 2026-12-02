@@ -114,9 +114,9 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
     double score;
   };
 
-  std::string encodeStableKey(
+  retrieval::CandidateString encodeStableKey(
       const facebook::velox::RowVectorPtr& input,
-      facebook::velox::vector_size_t row) const;
+      facebook::velox::vector_size_t row);
   void checkpoint() const;
   void materializeFusion();
   facebook::velox::RowVectorPtr buildOutputBatch(size_t begin, size_t count);
@@ -125,7 +125,7 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
   OperatorMemoryResource memory_;
   resource::OwnerVector<facebook::velox::RowVectorPtr> input_batches_;
   resource::OwnerVector<RowReference> row_references_;
-  std::vector<pangrova::retrieval::Candidate> candidates_;
+  resource::OwnerVector<retrieval::PooledCandidate> candidates_;
   resource::OwnerVector<SelectedRow> selected_;
   uint64_t candidate_bytes_{0};
   size_t output_offset_{0};

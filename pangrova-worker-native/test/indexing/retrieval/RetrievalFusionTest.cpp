@@ -160,6 +160,34 @@ TEST(RetrievalFusionTest, ScratchAllocationsDrainOnSuccessCancellationAndBudgetF
   }
 }
 
+TEST(RetrievalFusionTest, PooledRankingChargesLongKeysAndReturnsOnlyTheWinningPositions) {
+  velox::ArtifactInputMemory memory(resource::standaloneHeapResource(), 1 << 20);
+  const std::vector<SourceConfig> sources{{"text", ScoreDirection::kHigherIsBetter}};
+  const std::string prefix(4096, 'x');
+  {
+    resource::OwnerVector<PooledCandidate> rows(&memory);
+    const auto add = [&](const char suffix, double score) {
+      CandidateString key(prefix.data(), prefix.size(), &memory);
+      key.push_back(suffix);
+      rows.push_back({std::move(key), CandidateString("text", &memory), score});
+    };
+    add('z', 2);
+    add('a', 2);
+    add('b', 0);
+    const auto retained = memory.liveBytes();
+    ASSERT_GE(retained, 3 * prefix.size() + rows.capacity() * sizeof(PooledCandidate));
+    for (const auto k : {std::optional<uint64_t>(60), std::optional<uint64_t>()}) {
+      const auto result = RetrievalFusion::rank(rows, sources, {k, 2, rows.size(), 1}, memory, {});
+      ASSERT_EQ(result.size(), 2);
+      EXPECT_EQ(result[0].candidate_index, 1);
+      EXPECT_EQ(result[1].candidate_index, 0);
+      EXPECT_EQ(memory.liveBytes() - retained, result.capacity() * sizeof(RankedRow));
+    }
+    EXPECT_EQ(memory.liveBytes(), retained);
+  }
+  EXPECT_EQ(memory.liveBytes(), 0);
+}
+
 TEST(RetrievalFusionTest, EmbeddedNulCannotAliasAnotherSourceKeyPair) {
   std::string nested_source("a\0b", 3);
   std::string nested_key("b\0c", 3);

@@ -353,8 +353,11 @@ typed operators. Score direction is never inferred from a field called
 `distance`. Tie ordering is deterministic from stable keys.
 
 During global RRF and linear fusion, the Velox operator's memory pool owns the
-source rank lists, aggregation hash table, rank-selection workspace and input row
-references. The operator checks task cancellation during input, sorting, fusion
+encoded candidate keys and source IDs, candidate and input row arrays, source
+rank lists, aggregation hash table, and rank-selection workspace. The selected
+positions and scores refer back to their input rows. The input byte limit
+covers the larger of each loaded batch's flat estimate and retained buffer
+size, including backing buffers held by dictionary vectors. The operator checks task cancellation during input, sorting, fusion
 and output. After ranking it releases batches with no selected rows. It releases
 the remaining input references as their rows are copied into output batches.
 Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.

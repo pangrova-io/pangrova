@@ -15,7 +15,7 @@ constexpr size_t kUnseenSource = std::numeric_limits<size_t>::max();
 
 struct Aggregate {
   double score{0.0};
-  size_t representative_ordinal{0};
+  size_t representative_index{0};
   uint64_t representative_rank{std::numeric_limits<uint64_t>::max()};
   size_t last_source{kUnseenSource};
 };
@@ -48,8 +48,9 @@ struct FusionWork {
   }
 };
 
+template <typename Row>
 SourceMap validateInputs(
-    const std::vector<Candidate>& candidates,
+    std::span<const Row> candidates,
     const std::vector<SourceConfig>& sources,
     size_t output_limit,
     size_t max_candidate_rows,
@@ -92,7 +93,7 @@ SourceMap validateInputs(
     auto source = source_map.find(candidate.source_id);
     if (source == source_map.end()) {
       throw std::invalid_argument(
-          "candidate references undeclared source: " + candidate.source_id);
+          "candidate references undeclared source: " + std::string(candidate.source_id));
     }
     source->second.ordinals.push_back(i);
     source->second.min_score =
@@ -112,9 +113,9 @@ SourceMap validateInputs(
   return source_map;
 }
 
-template <typename Contribution>
+template <typename Row, typename Contribution>
 AggregateMap accumulate(
-    const std::vector<Candidate>& candidates,
+    std::span<const Row> candidates,
     const SourceMap& sources,
     FusionWork& work,
     Contribution contribution) {
@@ -141,7 +142,7 @@ AggregateMap accumulate(
       // not the first worker batch to arrive.
       if (first || rank < aggregate.representative_rank) {
         aggregate.representative_rank = rank;
-        aggregate.representative_ordinal = row.input_ordinal;
+        aggregate.representative_index = index;
       }
     }
     ++source_ordinal;
@@ -149,7 +150,7 @@ AggregateMap accumulate(
   return aggregates;
 }
 
-std::vector<FusedCandidate> finish(
+resource::OwnerVector<RankedRow> finish(
     const AggregateMap& aggregates,
     size_t output_limit,
     FusionWork& work) {
@@ -179,16 +180,11 @@ std::vector<FusedCandidate> finish(
   }
   std::sort(ranked.begin(), ranked.end(), better);
 
-  // Neither map-entry nor input-vector views escape the call. In particular,
-  // callers may release their entire candidate batch as soon as fusion returns.
-  std::vector<FusedCandidate> result;
+  resource::OwnerVector<RankedRow> result(&work.memory);
   result.reserve(ranked.size());
   for (const auto* entry : ranked) {
     work.poll();
-    result.push_back(FusedCandidate{
-        std::string(entry->first),
-        entry->second.score,
-        entry->second.representative_ordinal});
+    result.push_back({entry->second.score, entry->second.representative_index});
   }
   return result;
 }
@@ -220,41 +216,25 @@ double normalizedScore(double score, const SourceStats& source) {
   return normalized;
 }
 
-}  // namespace
-
-std::vector<FusedCandidate> RetrievalFusion::rrf(
-    const std::vector<Candidate>& candidates,
+template <typename Row>
+resource::OwnerVector<RankedRow> rankRows(
+    std::span<const Row> candidates,
     const std::vector<SourceConfig>& sources,
-    uint64_t rrf_k,
-    size_t output_limit,
-    size_t max_candidate_rows,
-    size_t max_fan_in,
-    resource::OwnerMemoryResource& memory,
-    const std::function<void()>& checkpoint) {
-  FusionWork work{memory, checkpoint};
-  SourceMap source_map = validateInputs(
-      candidates, sources, output_limit, max_candidate_rows, max_fan_in, work);
-  if (rrf_k == 0) {
-    throw std::invalid_argument("RRF k must be positive");
+    const FusionOptions& options,
+    FusionWork& work) {
+  auto source_map = validateInputs(candidates, sources, options.output_limit,
+      options.max_candidate_rows, options.max_fan_in, work);
+  if (options.rrf_k) {
+    const auto k = *options.rrf_k;
+    if (k == 0) {
+      throw std::invalid_argument("RRF k must be positive");
+    }
+
+    auto aggregates = accumulate(candidates, source_map, work, [k](const SourceStats&, double, uint64_t rank) {
+      return static_cast<double>(1.0L / (static_cast<long double>(k) + static_cast<long double>(rank)));
+    });
+    return finish(aggregates, options.output_limit, work);
   }
-
-  auto aggregates = accumulate(candidates, source_map, work, [rrf_k](const SourceStats&, double, uint64_t rank) {
-    return static_cast<double>(1.0L / (static_cast<long double>(rrf_k) + static_cast<long double>(rank)));
-  });
-  return finish(aggregates, output_limit, work);
-}
-
-std::vector<FusedCandidate> RetrievalFusion::linear(
-    const std::vector<Candidate>& candidates,
-    const std::vector<SourceConfig>& sources,
-    size_t output_limit,
-    size_t max_candidate_rows,
-    size_t max_fan_in,
-    resource::OwnerMemoryResource& memory,
-    const std::function<void()>& checkpoint) {
-  FusionWork work{memory, checkpoint};
-  SourceMap source_map = validateInputs(
-      candidates, sources, output_limit, max_candidate_rows, max_fan_in, work);
   double max_weight = 0.0;
   for (const auto& [source_id, source] : source_map) {
     work.poll();
@@ -277,7 +257,44 @@ std::vector<FusedCandidate> RetrievalFusion::linear(
   auto aggregates = accumulate(candidates, source_map, work, [&](const SourceStats& source, double value, uint64_t) {
     return ((source.weight / max_weight) / total_scaled_weight) * normalizedScore(value, source);
   });
-  return finish(aggregates, output_limit, work);
+  return finish(aggregates, options.output_limit, work);
+}
+
+std::vector<FusedCandidate> materialize(std::span<const Candidate> candidates,
+    const std::vector<SourceConfig>& sources, const FusionOptions& options,
+    resource::OwnerMemoryResource& memory, const std::function<void()>& checkpoint) {
+  FusionWork work{memory, checkpoint};
+  const auto ranked = rankRows(candidates, sources, options, work);
+  std::vector<FusedCandidate> result;
+  result.reserve(ranked.size());
+  for (const auto& row : ranked) {
+    work.poll();
+    const auto& input = candidates[row.candidate_index];
+    result.push_back({input.stable_key, row.score, input.input_ordinal});
+  }
+  return result;
+}
+
+}  // namespace
+
+resource::OwnerVector<RankedRow> RetrievalFusion::rank(std::span<const PooledCandidate> candidates,
+    const std::vector<SourceConfig>& sources, const FusionOptions& options,
+    resource::OwnerMemoryResource& memory, const std::function<void()>& checkpoint) {
+  FusionWork work{memory, checkpoint};
+  return rankRows(candidates, sources, options, work);
+}
+
+std::vector<FusedCandidate> RetrievalFusion::rrf(const std::vector<Candidate>& candidates,
+    const std::vector<SourceConfig>& sources, uint64_t rrf_k, size_t output_limit, size_t max_candidate_rows,
+    size_t max_fan_in, resource::OwnerMemoryResource& memory, const std::function<void()>& checkpoint) {
+  return materialize(candidates, sources, {rrf_k, output_limit, max_candidate_rows, max_fan_in}, memory, checkpoint);
+}
+
+std::vector<FusedCandidate> RetrievalFusion::linear(const std::vector<Candidate>& candidates,
+    const std::vector<SourceConfig>& sources, size_t output_limit, size_t max_candidate_rows,
+    size_t max_fan_in, resource::OwnerMemoryResource& memory, const std::function<void()>& checkpoint) {
+  return materialize(candidates, sources, {std::nullopt, output_limit, max_candidate_rows, max_fan_in},
+      memory, checkpoint);
 }
 
 }  // namespace pangrova::retrieval

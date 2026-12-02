@@ -120,6 +120,16 @@ class RetrievalMergeExecutionTest : public ::testing::Test {
     return rows;
   }
 
+  static std::shared_ptr<facebook::velox::exec::Task> componentTask(
+      const std::shared_ptr<const RetrievalMergeNode>& node) {
+    namespace fv = facebook::velox;
+    auto query = fv::core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
+        fv::core::QueryConfig({{"require_function_registry_snapshot", "true"}, {"preferred_output_batch_rows", "1"}},
+            fv::exec::FunctionRegistrySnapshot::capture()));
+    return fv::exec::Task::create(node->id(), fv::core::PlanFragment{node}, 0,
+        std::move(query), fv::exec::Task::ExecutionMode::kParallel, fv::exec::Consumer{});
+  }
+
   static std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
 };
 
@@ -139,11 +149,7 @@ TEST_F(RetrievalMergeExecutionTest, LosingBatchesDrainAtFusionAndCancellationRel
   RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
       {{"text", retrieval::ScoreDirection::kHigherIsBetter}}, 2, 100, 1024 * 1024, 1, 60};
   auto node = std::make_shared<RetrievalMergeNode>("retained-batches", config, values);
-  auto query = fv::core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
-      fv::core::QueryConfig({{"require_function_registry_snapshot", "true"}, {"preferred_output_batch_rows", "1"}},
-          fv::exec::FunctionRegistrySnapshot::capture()));
-  auto task = fv::exec::Task::create("retained-batches", fv::core::PlanFragment{node}, 0,
-      std::move(query), fv::exec::Task::ExecutionMode::kParallel, fv::exec::Consumer{});
+  auto task = componentTask(node);
   fv::exec::DriverCtx context(task, 0, 0, 0, 0);
   RetrievalMergeOperator op(0, &context, node);
   auto add = [&](std::string key, double score) {
@@ -172,6 +178,30 @@ TEST_F(RetrievalMergeExecutionTest, LosingBatchesDrainAtFusionAndCancellationRel
   EXPECT_THROW(op.getOutput(), std::runtime_error);
   op.close();
   EXPECT_TRUE(second.expired());
+  EXPECT_EQ(op.pool()->usedBytes(), 0);
+}
+
+TEST_F(RetrievalMergeExecutionTest, RejectsSmallDictionaryRetainingAnOversizePayload) {
+  namespace fv = facebook::velox;
+  fv::test::VectorMaker maker(pool_.get());
+  auto backing = maker.flatVector<int64_t>(std::vector<int64_t>(8192, 123));
+  auto indices = fv::allocateIndices(1, pool_.get());
+  indices->asMutable<fv::vector_size_t>()[0] = 4096;
+  auto batch = maker.rowVector({"stable_key", "score", "source_id", "payload"},
+      {maker.flatVector<std::string>({"key"}), maker.flatVector<double>({1}),
+       maker.flatVector<std::string>({"text"}), fv::BaseVector::wrapInDictionary(nullptr, indices, 1, backing)});
+  const auto byteLimit = batch->estimateFlatSize();
+  ASSERT_GT(batch->retainedSize(), byteLimit);
+  auto values = std::make_shared<fv::core::ValuesNode>(
+      "input", std::vector<RowVectorPtr>{batch}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter}}, 1, 100, byteLimit, 1, 60};
+  auto node = std::make_shared<RetrievalMergeNode>("dictionary-budget", config, values);
+  auto task = componentTask(node);
+  fv::exec::DriverCtx context(task, 0, 0, 0, 0);
+  RetrievalMergeOperator op(0, &context, node);
+  EXPECT_THROW(op.addInput(batch), fv::VeloxUserError);
+  op.close();
   EXPECT_EQ(op.pool()->usedBytes(), 0);
 }
 
