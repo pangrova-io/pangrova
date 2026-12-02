@@ -55,6 +55,14 @@ ordinary append-only Parquet files and the catalog’s original object version
 receipts. The query holds its publication until Worker tasks drain. See the
 [object storage configuration](../../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
 
+PostgreSQL and versioned MinIO tests compare the SQL rows with an independent
+Paimon 2.1.1 SDK scan after replacing every current metadata and data object.
+Both the historical snapshot and the current snapshot reopen their original
+file versions. If a selected file version has been deleted, the query fails
+even when a newer object exists at the same key. Native partitioned reads
+require non-null text partition keys. Primary keys, deletion vectors and file sidecars are outside
+this read path.
+
 This serving catalog has no SQL write methods. Provisioning and append CAS
 use the exclusive catalog authority. External filesystem warehouses, OSS and
 REST-vended object credentials remain outside this serving route.

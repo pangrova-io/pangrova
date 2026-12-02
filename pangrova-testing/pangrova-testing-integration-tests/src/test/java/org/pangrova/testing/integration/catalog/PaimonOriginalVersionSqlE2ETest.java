@@ -63,7 +63,10 @@ class PaimonOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                 String newQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF "
                         + snapshots.get(1).publication().snapshot() + " ORDER BY id";
                 assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
-                var a = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.get(0).key())).asByteArray();
+                var firstFile = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.get(0).key()));
+                String originalVersion = firstFile.response().versionId();
+                assertThat(originalVersion).isNotBlank();
+                var a = firstFile.asByteArray();
                 var b = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.get(1).key())).asByteArray();
                 assertThat(a).hasSameSizeAs(b).isNotEqualTo(b);
                 var originals = objects.listObjectsV2(r -> r.bucket(BUCKET)).contents();
@@ -90,6 +93,12 @@ class PaimonOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                         .extracting(r -> r.getLong("id")).containsExactlyElementsOf(currentRows);
                 assertThat(sqlRunner.executeExpectingError("SELECT id FROM lake.db.docs FOR VERSION AS OF 999")
                         .message()).contains("No exact accepted Paimon snapshot");
+                var deleted = objects.deleteObject(r -> r.bucket(BUCKET).key(snapshots.get(0).key())
+                        .versionId(originalVersion));
+                assertThat(deleted.versionId()).isEqualTo(originalVersion);
+                assertThat(objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.get(0).key())).asByteArray())
+                        .containsExactly(b);
+                assertThat(sqlRunner.executeExpectingError(oldQuery).errorType()).isEqualTo("RUNTIME");
                 org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(20)).untilAsserted(() -> {
                     try (var c = db.getConnection(); var sql = c.prepareStatement(
                             "SELECT count(*),count(revoked_at) FROM paimon_retained_publication_owners WHERE tenant_id=?"
@@ -97,7 +106,7 @@ class PaimonOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                         sql.setString(1, e2eTenantId());
                         try (var rows = sql.executeQuery()) {
                             assertThat(rows.next()).isTrue();
-                            assertThat(rows.getLong(1)).isGreaterThanOrEqualTo(4L).isEqualTo(rows.getLong(2));
+                            assertThat(rows.getLong(1)).isGreaterThanOrEqualTo(5L).isEqualTo(rows.getLong(2));
                         }
                     }
                 });
