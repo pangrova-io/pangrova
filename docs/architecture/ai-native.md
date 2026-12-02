@@ -346,7 +346,8 @@ source shards
 Candidate rows carry stable row identity, score value, score direction, source
 identity, rank, snapshot, generation, and coverage metadata. `source_id` is an
 opaque identity; semantic type comes from the exact capability, not a string
-prefix.
+prefix. Value-field fusion compares the underlying text or binary bytes across
+flat, dictionary and constant inputs, including embedded zero bytes.
 
 RRF, calibrated linear fusion, cross-encoder reranking, and cascades are explicit
 typed operators. Score direction is never inferred from a field called

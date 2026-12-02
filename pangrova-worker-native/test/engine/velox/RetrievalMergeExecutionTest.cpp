@@ -271,6 +271,33 @@ TEST_F(RetrievalMergeExecutionTest, ConcurrentTasksKeepFusionScratchAndCancellat
   EXPECT_EQ(tight.pool()->usedBytes(), 0);
 }
 
+TEST_F(RetrievalMergeExecutionTest, ValueIdentityFusesFlatAndDictionaryKeysWithEmbeddedNul) {
+  namespace fv = facebook::velox;
+  fv::test::VectorMaker maker(pool_.get());
+  auto one = [&](fv::VectorPtr key, std::string source) {
+    return maker.rowVector({"stable_key", "score", "source_id", "payload"},
+        {std::move(key), maker.flatVector<double>({1}),
+         maker.flatVector<std::string>({source}), maker.flatVector<std::string>({"payload"})});
+  };
+  const std::string key("foo\0bar", 7);
+  auto indices = fv::allocateIndices(1, pool_.get());
+  indices->asMutable<fv::vector_size_t>()[0] = 1;
+  auto dictionary = fv::BaseVector::wrapInDictionary(nullptr, indices, 1,
+      maker.flatVector<std::string>({"foo", key}));
+  auto values = std::make_shared<fv::core::ValuesNode>("inputs",
+      std::vector<RowVectorPtr>{one(maker.flatVector<std::string>({key}), "text"),
+          one(dictionary, "vector"), one(maker.flatVector<std::string>({"foo"}), "third")}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter},
+       {"vector", retrieval::ScoreDirection::kHigherIsBetter},
+       {"third", retrieval::ScoreDirection::kHigherIsBetter}}, 3, 3, 1 << 20, 3, 60};
+  const auto rows = execute(std::make_shared<RetrievalMergeNode>("mixed-encodings", config, values));
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_EQ(rows[0].key, key);
+  EXPECT_DOUBLE_EQ(rows[0].score, 2.0 / 61);
+  EXPECT_EQ(rows[1].key, "foo");
+}
+
 TEST_F(RetrievalMergeExecutionTest, RrfRunsAsARealVeloxOperator) {
   auto values = std::make_shared<facebook::velox::core::ValuesNode>(
       "candidate-values", std::vector<RowVectorPtr>{candidates()}, true);

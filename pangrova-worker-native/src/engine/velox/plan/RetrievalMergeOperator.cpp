@@ -137,9 +137,20 @@ retrieval::CandidateString RetrievalMergeOperator::encodeStableKey(
       continue;
     }
     result.push_back('\1');
-    std::string encoded = value->toString(row);
-    appendLength(result, encoded.size());
-    result.append(encoded);
+    const auto* base = value->wrappedVector();
+    const auto index = value->wrappedIndex(row);
+    if (base->typeKind() == facebook::velox::TypeKind::VARCHAR ||
+        base->typeKind() == facebook::velox::TypeKind::VARBINARY) {
+      // A dictionary's display string includes its row index. Identity uses
+      // the underlying bytes, including embedded NULs, for every encoding.
+      const auto text = base->as<facebook::velox::SimpleVector<facebook::velox::StringView>>()->valueAt(index);
+      appendLength(result, text.size());
+      result.append(text.data(), text.size());
+    } else {
+      const auto encoded = base->toString(index);
+      appendLength(result, encoded.size());
+      result.append(encoded);
+    }
   }
   return result;
 }
