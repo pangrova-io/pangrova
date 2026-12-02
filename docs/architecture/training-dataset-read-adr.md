@@ -132,9 +132,14 @@ its exact owner tombstone, including late acquire.
 
 Multi-member preparation validates the persisted catalog/source map, each
 member's current SELECT policy, exact owner, compiled selection and coverage
-after compilation. A stale SQL confirmation is not a physical pin. Incomplete,
-ambiguous or unpinned membership cannot fall back to the primary source.
-The internal candidate read fence is not public publication or read admission.
+after compilation. The existing public scalar snapshot preparation uses the
+same immutable version compilation and complete enrolled-member comparison
+as private qualification; it rechecks the published manifest and authorization
+before admitting its ordinary read fence. A stale SQL confirmation is not a
+physical pin. Incomplete, ambiguous or unpinned membership cannot fall back to
+the primary source. The internal candidate read fence is not public publication
+or read admission; public multi-source publication and ordered split reads
+remain unqualified.
 
 The version vector is explicit per-source, for example `A@old` and `B@new`.
 Independent later commits and mutable tags cannot replace either retained
