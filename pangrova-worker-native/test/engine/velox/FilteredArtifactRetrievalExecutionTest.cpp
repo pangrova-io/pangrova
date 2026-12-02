@@ -348,10 +348,10 @@ class FilteredArtifactRetrievalExecutionTest : public ::testing::Test {
       deleted.wait();
     });
     auto config = sourceSplit();
-    config.row_position_filter_enabled = true;
-    config.row_position_allowlist = {0, 3};
-    config.materialized_retrieval_score_enabled = materialized_score;
-    if (materialized_score) config.materialized_retrieval_scores = {{0, 1.25}, {3, 9.5}};
+    std::optional<split::RetrievalCandidateRows::Scores> scores;
+    if (materialized_score) scores = {{0, 1.25}, {3, 9.5}};
+    config.retrieval_candidates = std::make_shared<const split::RetrievalCandidateRows>(
+        std::vector<uint64_t>{0, 3}, std::move(scores));
     task->addSplit("candidate-scan", sdk::exec::Split{
         std::make_shared<PangrovaConnectorSplit>(PangrovaVeloxConnector::kConnectorId, std::move(config))});
     task->noMoreSplits("candidate-scan");

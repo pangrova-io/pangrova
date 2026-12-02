@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/split/RetrievalCandidateRows.h"
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -218,16 +220,9 @@ struct SplitConfig {
   std::unordered_map<std::string, std::vector<std::string>> required_subfields;
 
   // Native retrieval may bind a source-object-scoped set of physical row
-  // positions. The separate enabled bit distinguishes an empty ANN result
+  // positions. A non-null selection distinguishes an empty ANN result
   // (scan no rows) from an ordinary exact scan (no filter).
-  bool row_position_filter_enabled = false;
-  std::vector<uint64_t> row_position_allowlist;
-  // Some retrieval capabilities (for example BM25) materialize their exact
-  // score while searching the immutable artifact. The scan injects this
-  // bounded source-object map into a reserved DOUBLE column; it is never
-  // serialized across the Coordinator control plane.
-  bool materialized_retrieval_score_enabled = false;
-  std::unordered_map<uint64_t, double> materialized_retrieval_scores;
+  std::shared_ptr<const RetrievalCandidateRows> retrieval_candidates;
 };
 
 }  // namespace pangrova::split

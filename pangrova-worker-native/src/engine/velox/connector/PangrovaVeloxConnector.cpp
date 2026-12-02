@@ -229,7 +229,7 @@ void PangrovaVeloxDataSource::addSplit(
       output_type_->containsChild(kPhysicalRowPositionColumnName) ||
       output_type_->containsChild(kSourceObjectIdColumnName);
 
-  if ((splitConfig.row_position_filter_enabled || physical_identity_requested) &&
+  if ((splitConfig.retrieval_candidates || physical_identity_requested) &&
       splitConfig.paimon.has_value() && splitConfig.paimon->needs_merge) {
     throw std::runtime_error(
         "Physical source identity cannot follow a merge of distinct physical objects");
@@ -401,37 +401,7 @@ void PangrovaVeloxDataSource::prepareSplitState(
   // the SplitInfo proto SchemaEvolution message on the Java side.
   current_column_mappings_ = config.column_mappings;
   current_type_promotions_ = config.type_promotions;
-  artifact_candidate_filter_enabled_ = config.row_position_filter_enabled;
-  artifact_candidate_positions_.clear();
-  artifact_candidate_positions_.insert(
-      config.row_position_allowlist.begin(),
-      config.row_position_allowlist.end());
-  if (artifact_candidate_positions_.size() !=
-      config.row_position_allowlist.size()) {
-    throw std::runtime_error(
-        "Artifact retrieval row-position allowlist contains duplicates");
-  }
-  materialized_retrieval_score_enabled_ =
-      config.materialized_retrieval_score_enabled;
-  materialized_retrieval_scores_ = config.materialized_retrieval_scores;
-  if (materialized_retrieval_score_enabled_) {
-    if (!artifact_candidate_filter_enabled_ ||
-        materialized_retrieval_scores_.size() !=
-            artifact_candidate_positions_.size()) {
-      throw std::runtime_error(
-          "Materialized retrieval scores differ from the candidate allowlist");
-    }
-    for (const auto& [position, score] : materialized_retrieval_scores_) {
-      if (!artifact_candidate_positions_.contains(position) ||
-          !std::isfinite(score)) {
-        throw std::runtime_error(
-            "Materialized retrieval score is non-finite or has no candidate");
-      }
-    }
-  } else if (!materialized_retrieval_scores_.empty()) {
-    throw std::runtime_error(
-        "Materialized retrieval scores require an enabled score contract");
-  }
+  retrieval_candidates_ = config.retrieval_candidates;
 
   prepareSplitDeletes(config);
   // Paimon changelog mode: when changelog_mode=true, the split's
@@ -725,14 +695,14 @@ void PangrovaVeloxDataSource::createReaderPair(
   if (!requestedType) {
     file_evolution_output_type_ = facebook::velox::ROW(target_type->names(), std::move(evolved_types));
   }
-  if (score_column_requested != materialized_retrieval_score_enabled_) {
+  if (score_column_requested != (retrieval_candidates_ && retrieval_candidates_->scores)) {
     throw std::runtime_error(
         "Query plan and split disagree on materialized retrieval scoring");
   }
   auto readerType = facebook::velox::ROW(
       std::move(reader_names), std::move(reader_types));
 
-  if (artifact_candidate_filter_enabled_ &&
+  if (retrieval_candidates_ &&
       !readerType->containsChild(kPhysicalRowPositionColumnName)) {
     auto reader_names = readerType->names();
     auto reader_types = readerType->children();
@@ -1009,7 +979,7 @@ void PangrovaVeloxDataSource::openLanceReader(
     physicalTypes.push_back(sourceType);
   }
   if (!split.physical_lance_file &&
-      (output_type_->containsChild(kPhysicalRowPositionColumnName) || artifact_candidate_filter_enabled_)) {
+      (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_)) {
     physicalNames.emplace_back(kPhysicalRowPositionColumnName);
     physicalTypes.push_back(facebook::velox::BIGINT());
   }
@@ -1322,7 +1292,7 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       0,
       pool_);
   // Positional deletes use the file-global row where this unfiltered batch begins.
-  const bool applyDeletes = !delete_filters_.empty() && !artifact_candidate_filter_enabled_;
+  const bool applyDeletes = !delete_filters_.empty() && !retrieval_candidates_;
   const auto firstPhysicalRow = applyDeletes ? velox_row_reader_->nextRowNumber() : 0;
   uint64_t rowsRead = velox_row_reader_->next(batchSize, result);
   checkCancelled();
@@ -1366,13 +1336,13 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
   if (source_object_identity_requested_) {
     auto requested_reader_names = output_type_->names();
     auto requested_reader_types = output_type_->children();
-    if (materialized_retrieval_score_enabled_) {
+    if (retrieval_candidates_ && retrieval_candidates_->scores) {
       const auto score_channel = output_type_->getChildIdx(
           kMaterializedRetrievalScoreColumnName);
       requested_reader_names.erase(requested_reader_names.begin() + score_channel);
       requested_reader_types.erase(requested_reader_types.begin() + score_channel);
     }
-    if (artifact_candidate_filter_enabled_ &&
+    if (retrieval_candidates_ &&
         !output_type_->containsChild(kPhysicalRowPositionColumnName)) {
       requested_reader_names.emplace_back(kPhysicalRowPositionColumnName);
       requested_reader_types.push_back(facebook::velox::BIGINT());
@@ -1408,7 +1378,7 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
   batch_sizer_.adjustForIOLatency(io_elapsed_ms);
 
   // Apply deletion on the raw output before filtering evolved logical columns.
-  if (artifact_candidate_filter_enabled_) {
+  if (retrieval_candidates_) {
     // The immutable index was built from the exact serialized split (including
     // delete metadata) and contains only live row locators. Reapplying a
     // position-delete filter after candidate compaction would use local batch
@@ -1462,7 +1432,7 @@ facebook::velox::RowVectorPtr PangrovaVeloxDataSource::restoreParquetReaderProje
 facebook::velox::RowVectorPtr
 PangrovaVeloxDataSource::applyArtifactCandidateFilter(
     facebook::velox::RowVectorPtr rowVector) {
-  if (!artifact_candidate_filter_enabled_ || !rowVector) {
+  if (!retrieval_candidates_ || !rowVector) {
     return rowVector;
   }
   auto reader_type = std::dynamic_pointer_cast<const facebook::velox::RowType>(
@@ -1473,7 +1443,7 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
   // already be a requested output field; only an internal-only position adds
   // a trailing reader column.
   const size_t expected_reader_size = output_type_->size() -
-      (materialized_retrieval_score_enabled_ ? 1 : 0) +
+      (retrieval_candidates_->scores ? 1 : 0) +
       (output_has_position ? 0 : 1);
   if (!reader_type || reader_type->size() != expected_reader_size ||
       std::count(reader_type->names().begin(), reader_type->names().end(),
@@ -1501,7 +1471,7 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
       throw std::runtime_error(
           "Artifact retrieval physical row position must not be negative");
     }
-    if (artifact_candidate_positions_.contains(static_cast<uint64_t>(value))) {
+    if (retrieval_candidates_->contains(static_cast<uint64_t>(value))) {
       selected.setValid(row, true);
     }
   }
@@ -1528,8 +1498,8 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
         auto input_row = raw_indices[output_row];
         const auto position = static_cast<uint64_t>(
             positions.valueAt<int64_t>(input_row));
-        auto score = materialized_retrieval_scores_.find(position);
-        if (score == materialized_retrieval_scores_.end()) {
+        auto score = retrieval_candidates_->scores->find(position);
+        if (score == retrieval_candidates_->scores->end()) {
           throw std::runtime_error(
               "Selected artifact candidate has no materialized score");
         }
@@ -1584,7 +1554,7 @@ facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyPostProcessing(
 facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyLanceIdentity(
     facebook::velox::RowVectorPtr rows, facebook::velox::VectorPtr positions) {
   if (!physical_lance_file_ && !source_object_identity_requested_ &&
-      !output_type_->containsChild(kPhysicalRowPositionColumnName) && !artifact_candidate_filter_enabled_) {
+      !output_type_->containsChild(kPhysicalRowPositionColumnName) && !retrieval_candidates_) {
     return rows;
   }
   const auto size = rows->size();
@@ -1619,7 +1589,7 @@ facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyLanceIdentity(
     children[channel] = rows->childAt(*inputChannel);
   }
   auto positionChannel = output_type_->getChildIdxIfExists(kPhysicalRowPositionColumnName);
-  if (positionChannel || artifact_candidate_filter_enabled_) {
+  if (positionChannel || retrieval_candidates_) {
     if (!positions || positions->size() != size ||
         positions->typeKind() != facebook::velox::TypeKind::BIGINT ||
         (positionChannel && types[*positionChannel]->kind() != facebook::velox::TypeKind::BIGINT)) {
@@ -1645,7 +1615,7 @@ facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyLanceIdentity(
   }
   rows = std::make_shared<facebook::velox::RowVector>(pool_, facebook::velox::ROW(names, types),
       nullptr, size, std::move(children));
-  if (artifact_candidate_filter_enabled_) return applyArtifactCandidateFilter(std::move(rows));
+  if (retrieval_candidates_) return applyArtifactCandidateFilter(std::move(rows));
   return physical_lance_file_ ? applyDeleteFilter(std::move(rows), firstPhysicalRow) : rows;
 }
 
@@ -1802,7 +1772,7 @@ void PangrovaVeloxDataSource::beginReaderDynamicFilters(
     const facebook::velox::RowTypePtr& readerType,
     const facebook::velox::RowTypePtr& fileType) {
 #if PANGROVA_HAS_VELOX_DWIO
-  if (artifact_candidate_filter_enabled_ || source_object_identity_requested_ ||
+  if (retrieval_candidates_ || source_object_identity_requested_ ||
       output_type_->containsChild(kPhysicalRowPositionColumnName) ||
       changelog_mode_ || !delete_filters_.empty() ||
       !current_partition_values_.empty() || !current_column_mappings_.empty() ||

@@ -46,7 +46,7 @@ void FilteredArtifactRetrievalOperator::loadSources() {
         split.source_snapshot != config_.artifact.source_snapshot() ||
         split.data_object_id.empty() || split.source_snapshot.empty() ||
         (split.file_format != split::FileFormatType::PARQUET &&
-         split.file_format != split::FileFormatType::ORC) || split.row_position_filter_enabled ||
+         split.file_format != split::FileFormatType::ORC) || split.retrieval_candidates ||
         (split.paimon && split.paimon->needs_merge)) {
       throw std::runtime_error("Filtered ANN split differs from its physical snapshot binding");
     }
@@ -129,11 +129,11 @@ void FilteredArtifactRetrievalOperator::searchSources() {
     auto positions = source->search(config_.query,
         {config_.output_limit, next_ceiling, config_.max_work}, usage_,
         [this] { checkpoint(); });
-    std::sort(positions.begin(), positions.end());
+    auto selected = std::make_shared<const split::RetrievalCandidateRows>(
+        std::vector<uint64_t>(positions.begin(), positions.end()));
     for (auto& split : selected_splits_) {
       if (split.data_object_id == source->sourceObjectId()) {
-        split.row_position_filter_enabled = true;
-        split.row_position_allowlist.assign(positions.begin(), positions.end());
+        split.retrieval_candidates = selected;
       }
     }
   }
@@ -150,7 +150,7 @@ bool FilteredArtifactRetrievalOperator::openNextSplit() {
   while (split_offset_ < selected_splits_.size()) {
     checkpoint();
     const auto& split = selected_splits_[split_offset_++];
-    if (split.row_position_allowlist.empty()) {
+    if (!split.retrieval_candidates || split.retrieval_candidates->positions.empty()) {
       continue;
     }
     if (!reader_) {

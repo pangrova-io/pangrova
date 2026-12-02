@@ -356,6 +356,52 @@ Bm25Artifacts buildBm25Artifacts(
 }
 
 
+// Group only the exact source bound to this retrieval node. Other join leaves
+// keep their own scans. Validate every range before materializing any object.
+std::vector<std::vector<size_t>> sourceRanges(const std::vector<split::SplitConfig>& splits) {
+  std::unordered_map<std::string, size_t> byObject;
+  std::vector<std::vector<size_t>> groups;
+  for (size_t i = 0; i < splits.size(); ++i) {
+    const auto& split = splits[i];
+    if (split.data_object_id.empty() || split.start_offset < 0 || split.length < 0 ||
+        (split.length == 0 && split.start_offset != 0) || split.start_offset > INT64_MAX - split.length) {
+      throw std::runtime_error("Invalid artifact source object or byte range");
+    }
+    auto [group, inserted] = byObject.emplace(split.data_object_id, groups.size());
+    if (inserted) groups.emplace_back();
+    groups[group->second].push_back(i);
+  }
+  for (auto& ranges : groups) {
+    if (ranges.size() < 2) continue;
+    std::sort(ranges.begin(), ranges.end(), [&](size_t a, size_t b) {
+      return splits[a].start_offset < splits[b].start_offset;
+    });
+    const auto& first = splits[ranges.front()];
+    int64_t end = 0;
+    const auto fileSize = first.iceberg ? first.iceberg->data_file_size_bytes : 0;
+    std::unordered_set<std::string> splitIds;
+    for (auto i : ranges) {
+      const auto& row = splits[i];
+      const auto rowSize = row.iceberg ? row.iceberg->data_file_size_bytes : 0;
+      if (row.split_id.empty() || !splitIds.emplace(row.split_id).second ||
+          rowSize != fileSize || (fileSize > 0 && row.start_offset + row.length > fileSize) ||
+          row.length == 0 || row.start_offset < end || row.file_format != split::FileFormatType::PARQUET ||
+          row.file_path.empty() || row.file_path != first.file_path || row.connector_id != first.connector_id) {
+        throw std::runtime_error("Repeated artifact source requires disjoint ranges of one Parquet object");
+      }
+      end = row.start_offset + row.length;
+    }
+  }
+  return groups;
+}
+
+void shareCandidates(std::vector<split::SplitConfig>& splits, const std::vector<size_t>& ranges,
+    std::vector<uint64_t> positions, std::optional<split::RetrievalCandidateRows::Scores> scores = std::nullopt) {
+  auto selected = std::make_shared<const split::RetrievalCandidateRows>(std::move(positions), std::move(scores));
+  for (auto index : ranges) splits[index].retrieval_candidates = selected;
+}
+
+
 }  // namespace
 
 std::shared_ptr<ArtifactRetrievalPreparation>
@@ -460,7 +506,13 @@ ArtifactRetrievalPlanner::prepare(
       // and hydration. Early unfiltered pruning would change SQL semantics.
       continue;
     }
-    auto node_splits = splits;
+    std::vector<split::SplitConfig> node_splits;
+    for (const auto& split : splits) {
+      if (split.table_name == artifact.source_id() && split.source_snapshot == artifact.source_snapshot()) {
+        node_splits.push_back(split);
+      }
+    }
+    const auto groups = sourceRanges(node_splits);
 
     if (bm25) {
       if (detail.invocation().options_size() != 4 ||
@@ -490,11 +542,8 @@ ArtifactRetrievalPlanner::prepare(
         prepared_query.emplace(text::bm25::Bm25PreparedQuery::prepare(
             query.tokens, query.k1, query.b, corpus_stats));
       }
-      for (auto& split : node_splits) {
-        if (split.table_name != artifact.source_id() ||
-            split.source_snapshot != artifact.source_snapshot()) {
-          continue;
-        }
+      for (const auto& ranges : groups) {
+        const auto& split = node_splits[ranges.front()];
         auto bundle_it = bundles.find(split.data_object_id);
         if (bundle_it == bundles.end()) {
           throw std::runtime_error(
@@ -526,26 +575,17 @@ ArtifactRetrievalPlanner::prepare(
             : segment->searchPhysicalRows(
                 query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
                 *corpus_stats, row_positions);
-        split.row_position_filter_enabled = true;
-        split.materialized_retrieval_score_enabled = true;
-        split.row_position_allowlist.clear();
-        split.materialized_retrieval_scores.clear();
-        split.row_position_allowlist.reserve(candidates.size());
-        split.materialized_retrieval_scores.reserve(candidates.size());
+        std::vector<uint64_t> positions;
+        split::RetrievalCandidateRows::Scores scores;
+        positions.reserve(candidates.size());
+        scores.reserve(candidates.size());
         for (const auto& candidate : candidates) {
-          if (candidate.document >= row_positions.size()) {
-            throw std::runtime_error("BM25 candidate has no row locator");
-          }
-          uint64_t position = row_positions[candidate.document];
-          split.row_position_allowlist.push_back(position);
-          if (!split.materialized_retrieval_scores.emplace(
-                  position, candidate.score).second) {
-            throw std::runtime_error("BM25 candidate row locator is duplicated");
-          }
+          if (candidate.document >= row_positions.size()) throw std::runtime_error("BM25 candidate has no row locator");
+          auto position = row_positions[candidate.document];
+          positions.push_back(position);
+          scores.emplace(position, candidate.score);
         }
-        std::sort(
-            split.row_position_allowlist.begin(),
-            split.row_position_allowlist.end());
+        shareCandidates(node_splits, ranges, std::move(positions), std::move(scores));
         preparation->leases.push_back(std::move(postings));
         preparation->leases.push_back(std::move(locators));
         bundles.erase(bundle_it);
@@ -591,25 +631,8 @@ ArtifactRetrievalPlanner::prepare(
         : requireArtifactMetric(artifact, detail.invocation());
     auto bundles = buildVectorBundles(artifact, index_role);
 
-    // node_splits does not grow or move during this loop. Repeated ranges
-    // can borrow the first range's chosen positions instead of retaining a
-    // second full allowlist solely for deduplication.
-    std::unordered_map<std::string, const std::vector<uint64_t>*> diskann_positions;
-    for (auto& split : node_splits) {
-      if (split.table_name != artifact.source_id() ||
-          split.source_snapshot != artifact.source_snapshot()) {
-        continue;
-      }
-      if (diskann) {
-        auto previous = diskann_positions.find(split.data_object_id);
-        if (previous != diskann_positions.end()) {
-          // Multiple non-overlapping source ranges share one physical graph,
-          // raw object and locator domain; do not materialize/search it twice.
-          split.row_position_filter_enabled = true;
-          split.row_position_allowlist = *previous->second;
-          continue;
-        }
-      }
+    for (const auto& ranges : groups) {
+      const auto& split = node_splits[ranges.front()];
       auto bundle_it = bundles.find(split.data_object_id);
       if (bundle_it == bundles.end()) {
         throw std::runtime_error(
@@ -628,14 +651,11 @@ ArtifactRetrievalPlanner::prepare(
             scratchOwner(), checkpoint, task_budget, ArtifactVectorSearch::LocatorMode::UNFILTERED);
         auto positions = owner.searchUnfiltered(query, detail.candidate_limit(),
             detail.exact_rescore_limit(), search_parameter, checkpoint);
-        split.row_position_filter_enabled = true;
-        split.row_position_allowlist.assign(positions.begin(), positions.end());
-        std::sort(split.row_position_allowlist.begin(), split.row_position_allowlist.end());
+        shareCandidates(node_splits, ranges, std::vector<uint64_t>(positions.begin(), positions.end()));
         preparation->downloaded_bytes += owner.downloadedBytes();
         for (const auto& lease : owner.materializedObjects()) {
           preparation->leases.push_back(lease);  // The same real cache pin, not another download.
         }
-        diskann_positions.emplace(split.data_object_id, &split.row_position_allowlist);
         // The leases retain only immutable cache files. Do not export search
         // scratch or pin a parsed graph across the execution lifetime.
         bundles.erase(bundle_it);
@@ -701,15 +721,10 @@ ArtifactRetrievalPlanner::prepare(
           vectors.local_path, locators.local_path, static_cast<uint64_t>(node_count),
           vectors.size_bytes, candidate_nodes, query, metric, detail.exact_rescore_limit(),
           scratchOwner(), checkpoint);
-      split.row_position_filter_enabled = true;
-      split.row_position_allowlist.clear();
-      split.row_position_allowlist.reserve(candidates.size());
-      for (const auto& candidate : candidates) {
-        split.row_position_allowlist.push_back(static_cast<uint64_t>(candidate.rowId));
-      }
-      std::sort(
-          split.row_position_allowlist.begin(),
-          split.row_position_allowlist.end());
+      std::vector<uint64_t> positions;
+      positions.reserve(candidates.size());
+      for (const auto& candidate : candidates) positions.push_back(static_cast<uint64_t>(candidate.rowId));
+      shareCandidates(node_splits, ranges, std::move(positions));
       preparation->leases.push_back(std::move(graph));
       preparation->leases.push_back(std::move(vectors));
       preparation->leases.push_back(std::move(locators));
