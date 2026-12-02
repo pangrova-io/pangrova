@@ -250,8 +250,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return nodeName + "-process-coordinator";
     }
 
-    void allowCatalog(String catalog) {
-        security.allowCatalog(catalog);
+    void allowCatalog(String catalog, String... additionalSchemas) {
+        security.allowCatalog(catalog, additionalSchemas);
     }
 
     void configureStageStorage(IndependentStageStorage storage) {

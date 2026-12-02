@@ -113,7 +113,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real JVM Worker Arrow SDK receipt, original V156 issuance and existing authoritative Paimon CAS, on OSS TLS. */
 @Isolated
-class PaimonIssuedWorkerIntegrationTest {
+public class PaimonIssuedWorkerIntegrationTest {
     private static final String HASH = "a".repeat(64);
     private static final String WORKER = "worker-1";
     @TempDir Path directory;
@@ -727,8 +727,8 @@ class PaimonIssuedWorkerIntegrationTest {
                 owner.fencingToken(), null, null, null));
     }
 
-    record Published(PaimonRetainedPublication publication, String key) {
-        List<Long> sdkRows(DataSource db) throws Exception {
+    public record Published(PaimonRetainedPublication publication, String key) {
+        public List<Long> sdkRows(DataSource db) throws Exception {
             var catalog = discover(db).open(publication.root().deployment());
             var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sql-sdk-comparison");
             catalog.pin(publication, owner);
@@ -743,7 +743,7 @@ class PaimonIssuedWorkerIntegrationTest {
     }
 
     /** Original JVM Worker Arrow/file acknowledgement through catalog adoption for a serving SQL reader. */
-    static List<Published> publishForSql(DataSource db, SourceCatalogDeclaration declaration, String tenant,
+    public static List<Published> publishForSql(DataSource db, SourceCatalogDeclaration declaration, String tenant,
             Path drafts) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(db)

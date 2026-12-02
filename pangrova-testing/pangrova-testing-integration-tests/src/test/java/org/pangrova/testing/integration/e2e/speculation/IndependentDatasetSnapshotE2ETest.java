@@ -222,11 +222,11 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    private static final class Api {
+    static final class Api {
         private final IndependentLocalProcesses processes;
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
-        private Api(IndependentLocalProcesses processes) { this.processes = processes; }
+        Api(IndependentLocalProcesses processes) { this.processes = processes; }
 
         HttpResponse<String> request(String method, String path, JsonNode body) throws Exception {
             var auth = ClientAuthentication.basic(ProcessSecurityAuthority.USER, ProcessSecurityAuthority.PASSWORD);
