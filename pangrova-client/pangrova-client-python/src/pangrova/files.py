@@ -917,9 +917,11 @@ class SeekableFileReader(io.RawIOBase):
                 return count
 
     def readline(self, size: int = -1) -> bytes:
-        # Preserve bounded binary readline without silently accumulating an
-        # arbitrarily large line. A caller may pass an explicit maximum size.
-        count = self._bounded_count(size)
+        # A default line read is bounded by the line, not the remainder of
+        # the object. Explicit sizes retain the same bound as read(size).
+        self._require_open()
+        size = index(size)
+        count = self._bounded_count(self._max_read_bytes if size < 0 else size)
         start = self._position
         data = bytearray()
         try:
@@ -935,6 +937,8 @@ class SeekableFileReader(io.RawIOBase):
                     data.extend(window[offset:stop])
                 if newline >= 0:
                     break
+            if size < 0 and len(data) < self._available() and not data.endswith(b"\n"):
+                raise ValueError("FILE line exceeds the configured byte bound; use bounded readline(size)")
         except BaseException:
             self._clear_window()
             raise

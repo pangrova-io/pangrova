@@ -244,6 +244,55 @@ class SeekableFileTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "closed"):
                         stream.read(1)
 
+    def test_default_line_iteration_is_bounded_by_each_line_not_the_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "lines.txt"
+            path.write_bytes(b"a\nbcd\n12345\nABCDEFG\nz")
+            fixture = SparseRangeFixture(path, self.location)
+            with fixture.worker() as worker, coordinator(fixture.coordinator(worker)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[worker], allow_insecure=True, chunk_bytes=2)
+                    with files.open_seekable(files.stat(self.location), window_bytes=4, max_read_bytes=6) as stream:
+                        self.assertEqual(next(stream), b"a\n")
+                        self.assertEqual(fixture.ranges, [(0, 4)])
+                        self.assertEqual(stream.readline(), b"bcd\n")
+                        self.assertEqual(next(stream), b"12345\n")
+                        self.assertEqual(stream.tell(), 12)
+                        with self.assertRaisesRegex(ValueError, "line exceeds the configured byte bound"):
+                            next(stream)
+                        self.assertEqual(stream.tell(), 12)
+                        self.assertEqual(fixture.ranges, [(0, 4), (4, 8), (8, 12), (12, 16), (16, 20)])
+                        self.assertEqual(stream.readline(6), b"ABCDEF")
+                        self.assertEqual(stream.readline(), b"G\n")
+                        self.assertEqual(next(stream), b"z")
+                        self.assertEqual(stream.readline(), b"")
+                        with self.assertRaises(StopIteration):
+                            next(stream)
+                        self.assertEqual(stream.tell(), fixture.size)
+                        stream.seek(fixture.size - 6)
+                        self.assertEqual(stream.readline(0), b"")
+                        self.assertEqual(stream.tell(), fixture.size - 6)
+                        self.assertTrue(all(stop - start <= 4 for start, stop in fixture.ranges))
+
+    def test_default_line_read_requires_unchanged_version_across_windows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "lines.txt"
+            path.write_bytes(b"abcde\nz")
+            fixture = SparseRangeFixture(path, self.location)
+            fixture.replace_after = 1
+            with fixture.worker() as worker, coordinator(fixture.coordinator(worker)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[worker], allow_insecure=True, chunk_bytes=2)
+                    with files.open_seekable(files.stat(self.location), window_bytes=4, max_read_bytes=6) as stream:
+                        with self.assertRaises(RequestError) as failure:
+                            stream.readline()
+                        self.assertEqual(failure.exception.status, 412)
+                        self.assertEqual(stream.tell(), 0)
+                        self.assertEqual(fixture.ranges, [(0, 4)])
+                        with self.assertRaises(RequestError):
+                            stream.readline(1)
+                        self.assertEqual(stream.tell(), 0)
+
     def test_version_change_in_second_window_never_advances_or_reopens_latest(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "file.bin"
