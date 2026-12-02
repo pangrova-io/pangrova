@@ -47,6 +47,11 @@ import java.util.UUID;
  * <p>Supports configurable retry with exponential backoff via {@link RetryPolicy}
  * and multi-endpoint failover via {@link ConnectionPoolConfig}.</p>
  *
+ * <p>Ordinary Coordinator control responses are limited to 16 MiB of received body bytes.
+ * Responses exceeding this limit fail with {@code CONTROL_RESPONSE_LIMIT_EXCEEDED};
+ * they are not retried as connection failures. FILE, Dataset and diagnostic transfers retain
+ * their dedicated limits and streaming contracts.</p>
+ *
  * <p>Construct with {@link #builder()} and close the client when its queries are complete.</p>
  */
 public final class PangrovaRestClient implements QueryClient, AutoCloseable {
