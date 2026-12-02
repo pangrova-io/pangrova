@@ -320,6 +320,16 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
   source pins and accepted execution roots remain binding until their own
   conditions converge. Snapshot mode has no output objects to reclaim.
 
+Complete materialized-output inspection still checks the entire admitted
+manifest (up to 65,536 descriptors, including zero-row schema-bearing objects).
+Its PostgreSQL metadata query uses a 256-row driver fetch window inside the
+existing transaction; the complete bounded descriptor list is still retained.
+Verification sorts once in the canonical Java order and computes counters and
+receipt transcript from that same order. This does not skip the complete
+manifest proof, change any reclaim authority, or establish an overall heap
+bound. Repeated retirement batches still revalidate the whole manifest;
+a durable all-output seal and fair bounded recovery remain separate work.
+
 ### Recovery of public snapshot read receipts
 
 A Coordinator's local read map is a cancellation aid, not the durable read

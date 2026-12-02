@@ -2,6 +2,7 @@ package org.pangrova.generation.codec.format;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
@@ -12,7 +13,11 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.publication.GenerationManifest;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -112,6 +117,53 @@ class TabularExportManifestCodecTest {
     }
 
     @Test
+    void mixedReceiptDomainsPreserveTheExactUnicodeOrderedTranscript() {
+        var versioned = new GenerationOutput(A.objectId(), A.opaqueUri(), A.objectRole(), A.sourceObjectId(),
+                A.ordinal(), A.scope(), A.sizeBytes(), A.rowCount(), A.checksumSha256(),
+                A.encryptionKeyRef(), "version-one").withExactRevision(
+                        new ExactObjectRevision(StorageType.S3, "8".repeat(64), "a", "version-one", A.sizeBytes()));
+        var zeroVersion = new GenerationOutput(ZERO.objectId(), ZERO.opaqueUri(), ZERO.objectRole(), ZERO.sourceObjectId(),
+                ZERO.ordinal(), ZERO.scope(), ZERO.sizeBytes(), ZERO.rowCount(), ZERO.checksumSha256(),
+                ZERO.encryptionKeyRef(), "zero-version");
+        var summary = TabularExportManifestCodec.summarize(IDENTITY, List.of(B, versioned, zeroVersion));
+        // Independently encoded the established length-prefixed v1 and v2 receipt transcripts.
+        assertThat(summary.manifestSha256())
+                .isEqualTo("27318321dfdf011a0c88e3ede114681f36f53616b9fbd0c47b61dc13655715f4");
+        assertThat(TabularExportManifestCodec.verifyAndOrder(manifest(summary), List.of(versioned, B, zeroVersion)))
+                .containsExactly(zeroVersion, versioned, B);
+        // The generic published-value caller still accepts an unordered list.
+        var appendix = Sha256Digests.sha256();
+        GenerationRevisionDigest.updateManifest(appendix, List.of(versioned, B, zeroVersion));
+        assertThat(HexFormat.of().formatHex(appendix.digest()))
+                .isEqualTo("11e0fc997bd3e0fc89757eaedcb7cca2e15354db48a78cebe37171b94e89775f");
+    }
+
+    @Test
+    void verifiesTheEntireMaximumTrainingManifestIncludingZeroRowObjects() {
+        var training = new TabularExportManifestCodec.Identity(IDENTITY.tenantId(),
+                "training-dataset/" + "a".repeat(64), IDENTITY.artifactType(), IDENTITY.generation(),
+                IDENTITY.sourceId(), IDENTITY.sourceSnapshot(), IDENTITY.executionKind(), IDENTITY.dependencySet(),
+                IDENTITY.emptyPartitionPolicy(), IDENTITY.formatId(), IDENTITY.formatMajor(), IDENTITY.formatMinor(),
+                IDENTITY.schemaSha256(), IDENTITY.writerBuildId());
+        int count = TabularOutputCohortContract.MAX_MANIFEST_OBJECTS;
+        var ordered = IntStream.range(0, count).mapToObj(i -> new GenerationOutput(
+                "object-" + i, "s3://fixture/object-" + i, "TABULAR_DATA", "page-" + (100_000 + i), 0,
+                GenerationOutputScope.WORK_UNIT, 16, i % 2, "a".repeat(64), "", "version-" + i)).toList();
+        var reversed = new ArrayList<>(ordered);
+        Collections.reverse(reversed);
+        var summary = TabularExportManifestCodec.summarize(training, reversed);
+        var manifest = manifest(training, summary);
+        assertThat(summary.objectCount()).isEqualTo(count);
+        assertThat(summary.rowCount()).isEqualTo(count / 2L);
+        assertThat(summary.totalBytes()).isEqualTo(count * 16L);
+        assertThat(TabularExportManifestCodec.verifyAndOrder(manifest, reversed)).isEqualTo(ordered);
+        var oversized = new ArrayList<>(reversed);
+        oversized.add(A);
+        assertThatThrownBy(() -> TabularExportManifestCodec.verifyAndOrder(manifest, oversized))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("bounded manifest object cohort");
+    }
+
+    @Test
     void emptyAndZeroRowGenerationsHaveNoReadableRanges() {
         var empty = manifest(TabularExportManifestCodec.summarize(IDENTITY, List.of()));
         assertThat(TabularExportManifestCodec.planRange(empty, List.of(), 0, 0)).isEmpty();
@@ -203,10 +255,15 @@ class TabularExportManifestCodecTest {
     }
 
     private static GenerationManifest manifest(TabularExportManifestCodec.Summary summary) {
-        return new GenerationManifest(IDENTITY.tenantId(), "job", IDENTITY.artifactId(), IDENTITY.artifactType(),
-                IDENTITY.generation(), IDENTITY.sourceId(), IDENTITY.sourceSnapshot(), IDENTITY.executionKind(),
-                IDENTITY.dependencySet(), IDENTITY.emptyPartitionPolicy(), IDENTITY.formatId(),
-                IDENTITY.formatMajor(), IDENTITY.formatMinor(), IDENTITY.schemaSha256(), IDENTITY.writerBuildId(),
+        return manifest(IDENTITY, summary);
+    }
+
+    private static GenerationManifest manifest(TabularExportManifestCodec.Identity identity,
+            TabularExportManifestCodec.Summary summary) {
+        return new GenerationManifest(identity.tenantId(), "job", identity.artifactId(), identity.artifactType(),
+                identity.generation(), identity.sourceId(), identity.sourceSnapshot(), identity.executionKind(),
+                identity.dependencySet(), identity.emptyPartitionPolicy(), identity.formatId(),
+                identity.formatMajor(), identity.formatMinor(), identity.schemaSha256(), identity.writerBuildId(),
                 summary.manifestUri(), summary.manifestSha256(), summary.objectCount(), summary.rowCount(),
                 summary.totalBytes(), Instant.EPOCH);
     }

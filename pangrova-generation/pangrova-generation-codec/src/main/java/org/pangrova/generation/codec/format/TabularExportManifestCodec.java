@@ -15,7 +15,6 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -30,10 +29,6 @@ import java.util.Set;
 @Internal
 public final class TabularExportManifestCodec {
     private static final String MANIFEST_PREFIX = "metadata://artifact-generation/";
-    private static final Comparator<GenerationOutput> ORDER = Comparator
-            .comparing(GenerationOutput::sourceObjectId)
-            .thenComparingInt(GenerationOutput::ordinal)
-            .thenComparing(GenerationOutput::objectId);
 
     private TabularExportManifestCodec() {}
 
@@ -62,12 +57,7 @@ public final class TabularExportManifestCodec {
 
     /** Sums physical chunk rows and binds the exact ordinal order, preserving historical singleton digests. */
     public static Summary summarize(Identity identity, List<GenerationOutput> outputs) {
-        long bytes = outputs.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
-        // Each independently decodable chunk contributes its own rows. Legacy
-        // singleton work units produce the exact same historical counters.
-        long rows = outputs.stream().filter(output -> output.scope() == GenerationOutputScope.WORK_UNIT)
-                .mapToLong(GenerationOutput::rowCount).reduce(0L, Math::addExact);
-        return new Summary(outputs.size(), rows, bytes, digest(identity, outputs));
+        return summarizeOrdered(identity, GenerationRevisionDigest.canonicalOrder(outputs));
     }
 
     /**
@@ -81,9 +71,9 @@ public final class TabularExportManifestCodec {
                        || outputs.size() > TabularOutputCohortContract.MAX_MANIFEST_OBJECTS)) {
             throw new IllegalStateException("Training Dataset exceeds its bounded manifest object cohort");
         }
-        List<GenerationOutput> ordered = outputs.stream().sorted(ORDER).toList();
+        List<GenerationOutput> ordered = GenerationRevisionDigest.canonicalOrder(outputs);
         requireExactWorkUnitOutputs(ordered);
-        Summary actual = summarize(Identity.of(manifest), ordered);
+        Summary actual = summarizeOrdered(Identity.of(manifest), ordered);
         if (actual.objectCount() != manifest.objectCount()
                 || actual.rowCount() != manifest.rowCount()
                 || actual.totalBytes() != manifest.totalBytes()
@@ -227,7 +217,14 @@ public final class TabularExportManifestCodec {
         }
     }
 
-    private static String digest(Identity identity, List<GenerationOutput> outputs) {
+    private static Summary summarizeOrdered(Identity identity, List<GenerationOutput> ordered) {
+        long bytes = ordered.stream().mapToLong(GenerationOutput::sizeBytes).reduce(0L, Math::addExact);
+        long rows = ordered.stream().filter(output -> output.scope() == GenerationOutputScope.WORK_UNIT)
+                .mapToLong(GenerationOutput::rowCount).reduce(0L, Math::addExact);
+        return new Summary(ordered.size(), rows, bytes, digestOrdered(identity, ordered));
+    }
+
+    private static String digestOrdered(Identity identity, List<GenerationOutput> ordered) {
         MessageDigest digest = Sha256Digests.sha256();
         update(digest, identity.tenantId());
         update(digest, identity.artifactId());
@@ -243,7 +240,9 @@ public final class TabularExportManifestCodec {
         update(digest, Integer.toString(identity.formatMinor()));
         update(digest, identity.schemaSha256().toLowerCase(Locale.ROOT));
         update(digest, identity.writerBuildId());
-        outputs.stream().sorted(ORDER).forEach(output -> {
+        // Preserve the established digest transcript and its small per-output
+        // callback while reusing the one canonical sort.
+        ordered.forEach(output -> {
             update(digest, output.sourceObjectId());
             update(digest, output.objectRole());
             update(digest, output.objectId());
@@ -254,9 +253,9 @@ public final class TabularExportManifestCodec {
             update(digest, Integer.toString(output.ordinal()));
             update(digest, output.scope().name());
         });
-        // Old manifests remain byte-identical, while receipt-bearing manifests additionally
-        // commit to the authoritative backend version. Receipt removal or substitution changes identity.
-        GenerationRevisionDigest.updateManifest(digest, outputs);
+        // Append the same receipt domains in the same order without sorting the complete
+        // manifest again. The full proof still covers every immutable output descriptor.
+        GenerationRevisionDigest.updateOrderedManifest(digest, ordered);
         return HexFormat.of().formatHex(digest.digest());
     }
 
