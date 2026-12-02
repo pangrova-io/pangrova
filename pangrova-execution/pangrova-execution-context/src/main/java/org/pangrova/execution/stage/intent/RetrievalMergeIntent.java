@@ -1,4 +1,4 @@
-package org.pangrova.execution.stage.binding;
+package org.pangrova.execution.stage.intent;
 
 import org.pangrova.execution.api.enums.RetrievalMergeStrategy;
 

@@ -8,7 +8,7 @@ import org.pangrova.execution.deadline.TaskLeaseDeadlines;
 
 import org.pangrova.generation.execution.binding.GenerationPartitionBinder;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
-import org.pangrova.execution.binding.TaskRequestFactory;
+import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PreparedPartition;
 import org.pangrova.protocol.rest.config.ShuffleConfig;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;

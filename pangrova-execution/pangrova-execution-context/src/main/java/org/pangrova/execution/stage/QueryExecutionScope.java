@@ -5,9 +5,9 @@ import java.util.Map;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.execution.authority.StageExecutionContext;
-import org.pangrova.execution.stage.binding.RerankIntent;
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
-import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
+import org.pangrova.execution.stage.intent.RerankIntent;
+import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
+import org.pangrova.execution.stage.intent.RetrievalMergeIntent;
 
 /**
  * Carries query-level context from the dispatch entry point through the DAG engine.

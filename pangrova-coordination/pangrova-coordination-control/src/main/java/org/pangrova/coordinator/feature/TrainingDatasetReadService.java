@@ -21,7 +21,7 @@ import org.pangrova.execution.api.deadline.StageTaskDeadline;
 import org.pangrova.execution.api.enums.TaskPurpose;
 import org.pangrova.execution.api.stage.TaskStage;
 import org.pangrova.execution.authority.StageExecutionContext;
-import org.pangrova.execution.binding.TaskRequestFactory;
+import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.task.CanonicalTaskRequests;

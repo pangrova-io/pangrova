@@ -1,4 +1,4 @@
-package org.pangrova.execution.stage.binding;
+package org.pangrova.execution.stage.intent;
 
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;

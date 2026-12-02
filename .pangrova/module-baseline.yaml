@@ -906,7 +906,7 @@ artifacts:
       pangrova-connector-runtime: compile
       pangrova-coordination-api: compile
       pangrova-execution-api: compile
-      pangrova-execution-binding: compile
+      pangrova-execution-context: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
       pangrova-generation-api: compile
@@ -998,7 +998,7 @@ artifacts:
         - pangrova-connector-runtime
         - pangrova-coordination-api
         - pangrova-execution-api
-        - pangrova-execution-binding
+        - pangrova-execution-context
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
@@ -1056,7 +1056,7 @@ artifacts:
         - pangrova-connector-runtime
         - pangrova-coordination-api
         - pangrova-execution-api
-        - pangrova-execution-binding
+        - pangrova-execution-context
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
@@ -1237,17 +1237,17 @@ artifacts:
       - org.pangrova.execution.api.stage
     providers:
       {}
-  pangrova-execution-binding:
-    path: pangrova-execution/pangrova-execution-binding
+  pangrova-execution-context:
+    path: pangrova-execution/pangrova-execution-context
     mainPackages:
       - org.pangrova.execution.authority
-      - org.pangrova.execution.binding
+      - org.pangrova.execution.context
       - org.pangrova.execution.deadline
       - org.pangrova.execution.identity
       - org.pangrova.execution.split
       - org.pangrova.execution.stage
-      - org.pangrova.execution.stage.binding
       - org.pangrova.execution.stage.enums
+      - org.pangrova.execution.stage.intent
       - org.pangrova.execution.task
       - org.pangrova.execution.write
     pomDependencies:
@@ -1285,12 +1285,12 @@ artifacts:
         - pangrova-security-api
     exportedPackages:
       - org.pangrova.execution.authority
-      - org.pangrova.execution.binding
+      - org.pangrova.execution.context
       - org.pangrova.execution.deadline
       - org.pangrova.execution.split
       - org.pangrova.execution.stage
-      - org.pangrova.execution.stage.binding
       - org.pangrova.execution.stage.enums
+      - org.pangrova.execution.stage.intent
       - org.pangrova.execution.task
       - org.pangrova.execution.write
     providers:
@@ -5072,7 +5072,7 @@ artifacts:
       pangrova-coordination-api: test
       pangrova-coordination-control: test
       pangrova-execution-api: test
-      pangrova-execution-binding: test
+      pangrova-execution-context: test
       pangrova-file: compile
       pangrova-filesystem-api: test
       pangrova-filesystem-local: test
@@ -5185,7 +5185,7 @@ artifacts:
         - pangrova-coordination-api
         - pangrova-coordination-control
         - pangrova-execution-api
-        - pangrova-execution-binding
+        - pangrova-execution-context
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-local

@@ -649,7 +649,7 @@ the existence of a class or interface must not be used to claim support.
 ## Implemented Execution Base and Shared Encoding Boundaries
 
 `pangrova-execution-api` owns SDK-free task stage/purpose/deadline;
-`pangrova-execution-binding` owns canonical request/option/split binding,
+`pangrova-execution-context` owns canonical request/option/split construction,
 authority context, and exact lease identity. Inputs no longer depend on Planner
 StageNode, and Core does not depend on Coordinator, Worker, or PostgreSQL
 implementations. This boundary does not take over scheduling, authority

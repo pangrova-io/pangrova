@@ -1,4 +1,4 @@
-package org.pangrova.execution.stage.binding;
+package org.pangrova.execution.stage.intent;
 
 /** Query-scoped control-plane metadata for one bounded Native rerank stage. */
 public record RerankIntent(

@@ -8,7 +8,7 @@ import java.util.Map;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.query.execution.DispatchQueryContext;
-import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
+import org.pangrova.execution.stage.intent.RetrievalMergeIntent;
 import org.pangrova.planner.rerank.FullTextScoringNode;
 import org.pangrova.planner.rerank.RerankerPlanNode;
 import org.pangrova.indexing.planner.vector.VectorSearchNode;
