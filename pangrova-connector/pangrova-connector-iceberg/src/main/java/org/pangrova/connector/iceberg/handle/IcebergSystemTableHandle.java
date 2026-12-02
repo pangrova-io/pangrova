@@ -6,6 +6,7 @@ import java.util.OptionalInt;
 
 import org.pangrova.connector.iceberg.enums.IcebergSystemTableKind;
 import org.pangrova.types.MapType;
+import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.primitive.VarcharType;
 import org.pangrova.types.primitive.temporal.TimestampType;
 import org.pangrova.types.enums.PangrovaType;
@@ -45,25 +46,29 @@ public record IcebergSystemTableHandle(
             case SNAPSHOTS -> List.of(
                     new ConnectorTableMetadata.Column("committed_at", PangrovaType.TIMESTAMP_TZ,
                             OptionalInt.of(1), TimestampType.WITH_TIMEZONE),
-                    new ConnectorTableMetadata.Column("snapshot_id", PangrovaType.BIGINT, OptionalInt.of(2)),
-                    new ConnectorTableMetadata.Column("parent_id", PangrovaType.BIGINT, OptionalInt.of(3)),
-                    new ConnectorTableMetadata.Column("operation", PangrovaType.VARCHAR, OptionalInt.of(4)),
-                    new ConnectorTableMetadata.Column("manifest_list", PangrovaType.VARCHAR, OptionalInt.of(5)),
+                    column("snapshot_id", PangrovaType.BIGINT, 2),
+                    column("parent_id", PangrovaType.BIGINT, 3),
+                    column("operation", PangrovaType.VARCHAR, 4),
+                    column("manifest_list", PangrovaType.VARCHAR, 5),
                     new ConnectorTableMetadata.Column("summary", PangrovaType.MAP, OptionalInt.of(6),
                             new MapType(VarcharType.UNBOUNDED, VarcharType.UNBOUNDED)));
             case REFS -> List.of(
-                    new ConnectorTableMetadata.Column("name", PangrovaType.VARCHAR),
-                    new ConnectorTableMetadata.Column("type", PangrovaType.VARCHAR),
-                    new ConnectorTableMetadata.Column("snapshot_id", PangrovaType.BIGINT),
-                    new ConnectorTableMetadata.Column("max_reference_age_in_ms", PangrovaType.BIGINT),
-                    new ConnectorTableMetadata.Column("min_snapshots_to_keep", PangrovaType.INTEGER),
-                    new ConnectorTableMetadata.Column("max_snapshot_age_in_ms", PangrovaType.BIGINT));
+                    column("name", PangrovaType.VARCHAR, 1),
+                    column("type", PangrovaType.VARCHAR, 2),
+                    column("snapshot_id", PangrovaType.BIGINT, 3),
+                    column("max_reference_age_in_ms", PangrovaType.BIGINT, 4),
+                    column("min_snapshots_to_keep", PangrovaType.INTEGER, 5),
+                    column("max_snapshot_age_in_ms", PangrovaType.BIGINT, 6));
             case HISTORY -> List.of(
                     new ConnectorTableMetadata.Column("made_current_at", PangrovaType.TIMESTAMP_TZ,
                             OptionalInt.of(1), TimestampType.WITH_TIMEZONE),
-                    new ConnectorTableMetadata.Column("snapshot_id", PangrovaType.BIGINT, OptionalInt.of(2)),
-                    new ConnectorTableMetadata.Column("parent_id", PangrovaType.BIGINT, OptionalInt.of(3)),
-                    new ConnectorTableMetadata.Column("is_current_ancestor", PangrovaType.BOOLEAN, OptionalInt.of(4)));
+                    column("snapshot_id", PangrovaType.BIGINT, 2),
+                    column("parent_id", PangrovaType.BIGINT, 3),
+                    column("is_current_ancestor", PangrovaType.BOOLEAN, 4));
         };
+    }
+
+    private static ConnectorTableMetadata.Column column(String name, PangrovaType type, int fieldId) {
+        return new ConnectorTableMetadata.Column(name, type, OptionalInt.of(fieldId), PangrovaTypeConverter.toType(type));
     }
 }
