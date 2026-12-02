@@ -123,6 +123,7 @@ class ProtoMessageFieldGoldenPropertyTest {
         DATA_SPLIT_GOLDEN.put(12, "FileSplitDetail");
         DATA_SPLIT_GOLDEN.put(13, "ExactObjectRevisionRef");
         DATA_SPLIT_GOLDEN.put(14, "optional string");
+        DATA_SPLIT_GOLDEN.put(15, "optional string");
     }
 
     // ── Canonical golden snapshot checks ──
@@ -195,6 +196,11 @@ class ProtoMessageFieldGoldenPropertyTest {
         assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 14)
                 .singleElement().satisfies(field -> {
                     assertThat(field.getName()).isEqualTo("iceberg_exact_table_root");
+                    assertThat(field.getProto3Optional()).isTrue();
+                });
+        assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 15)
+                .singleElement().satisfies(field -> {
+                    assertThat(field.getName()).isEqualTo("paimon_exact_table_root");
                     assertThat(field.getProto3Optional()).isTrue();
                 });
     }
