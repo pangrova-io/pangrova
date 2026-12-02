@@ -85,7 +85,11 @@ independently retained sources. Each SQL read starts from the beginning,
 recompiles the published selection and verifies the original references, plan,
 manifest and current authorization. PostgreSQL integration tests commit new
 snapshots to two Iceberg tables, reopen the Dataset service and verify that
-both members still select their published snapshots. Explicit `MATERIALIZED`
+both members still select their published snapshots. An independent CLI,
+Coordinator and two Workers queried a published two-source join over REST and
+Arrow Flight after both Iceberg tables advanced. The join returned the historical
+rows. After the query drained and retention elapsed, both source tags were released.
+Explicit `MATERIALIZED`
 exports support immutable ordinal range reads. Public Paimon Dataset enrollment
 and Flight delivery, exact snapshot row counts, stable ordering and resumable
 snapshot cursors remain open. See the
@@ -137,8 +141,7 @@ Lance Blob, including values packed at a nonzero offset in a shared sidecar.
 Four official 14.0.3 SDK snapshots cover this behavior in the adapter tests.
 Public Blob v2 reads still require the upgraded Native SDK, Worker ownership
 and accepted object inventory. Stable row identity through mutation, external
-import, supported writes, schema/version changes and maintenance remain open. Extend multi-source versioned datasets and test
-retained readers through mutation and cleanup.
+import, supported writes, schema/version changes and maintenance remain open. Qualify Paimon and external Lance dataset references through mutation and cleanup.
 
 #### 3. Retrieval and incremental computation
 
