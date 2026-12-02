@@ -199,13 +199,13 @@ final class IcebergReadBinder {
             throw new IllegalStateException("Selected table or snapshot identity changed");
         }
         String observed = identity(selectedMetadata, snapshot);
-        if (binding.physicalOwner().filter(owner -> !owner.identity().equals(identity(selectedMetadata, null)))
-                .isPresent()) {
-            throw new IllegalStateException("Selected physical source owner changed");
-        }
         String selected = handle.properties().get(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY);
         if (!binding.sourceIdentity().equals(observed) || (selected != null && !selected.equals(observed))) {
             throw new IllegalStateException("Selected table or snapshot identity changed");
+        }
+        if (binding.physicalOwner().filter(owner -> !owner.identity().equals(identity(selectedMetadata, null)))
+                .isPresent()) {
+            throw new IllegalStateException("Selected physical source owner changed");
         }
     }
 
