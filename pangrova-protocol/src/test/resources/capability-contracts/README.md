@@ -8,7 +8,47 @@ the generated-values materializer, whose availability depends on the actual
 immutable-cache readiness gate. It is distinct from the cache-disabled function
 exporter catalogue used by function-contract tests.
 
-## Current capture
+## Current function catalogue capture (CI 729)
+
+On 2026-12-01, [CI 729, run 46734999200](https://github.com/pangrova-io/pangrova/actions/runs/46734999200)
+attempt 1 built and captured the function-exporter catalogue independently on
+Linux x86_64 and aarch64. Both captures identify checkout
+`0082507993fc5f3cb23cd4f8f6e1db7cde613ff2`, whose tree is identical to PR #129
+head `da71b766d3eaefd25f75f5846cecece2797c3710`. Their artifact manifests and
+original inventory bytes were verified against the published SHA-256 digests.
+The two Linux payloads are byte-identical, and both Native test jobs and their
+required gates passed.
+
+The normalized Java and Native descriptor SHA-256 is
+`48a718bb167b6fd7120a73f1f773c30cc6f3e67fd6ab25263806fa90bd231dc1`
+(20 descriptors, 120963 bytes). The unchanged actual exporter payload has
+9 capabilities, 92 functions, no configured models, 978 registered functions,
+111 definitions and one vector companion.
+
+| Capture | GitHub artifact ID | Archive SHA-256 |
+| --- | ---: | --- |
+| Linux x86_64 | 15547599273 | `ce3274a8bc81c56176667c0bd122fb0ae25513c11e0f07ec8719a6bc65dfbf9e` |
+| Linux aarch64 | 15551037663 | `46df34bf8c21de475935737192df19c2aff5436b9cfbfad641fe408a80414130` |
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Linux x86_64 Native library | 412526744 | `4e810765b9b36358a13b82054844bdfe7b06e9c772284464543fc2bc3fc1a307` |
+| Linux x86_64 function exporter | 413240080 | `b5f9f289523b4e5977000ba874cb6b0952829a8db8cd987935664d9f949c8a05` |
+| Linux aarch64 Native library | 408972216 | `8afc15196705bac002c2c9e2d7126430db804285bb975f7f0aa852dad1db2170` |
+| Linux aarch64 function exporter | 409598720 | `77e97ac74d262db38c3e2c9d23ee79133e3da7a4e92d035db39b089ef3d7c286` |
+| Checked-in function exporter catalogue (both Linux platforms) | 784269 | `3416592406aaeb431ba38faa17f62368570b58a5c225f32a6fc1f0f46057dc4b` |
+
+**Packaged Worker qualification is pending.** CI 729 failed to build its
+canonical production image and did not run the independent packaged Worker
+handshake. The checked-in Worker inventory
+(`7ab0c7b1b3ddb5f14a4b497cad9ab34162b16088cc9c183943ca67eee2e178c3`)
+remains the historical capture below, not a current-source Worker receipt.
+A successful same-source production image and actual packaged Worker handshake
+must supply its replacement and provenance. No comparison or regression gate
+is relaxed, and the current function catalogue alone does not qualify the
+production Worker or establish production readiness.
+
+## November 29 Lance sidecar version capture
 
 On 2026-11-29 the macOS arm64 capture used the Lance sidecar version protocol
 at `ce361ffa4`. The current protobuf descriptors, capability handlers, JNI entry
