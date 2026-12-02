@@ -73,8 +73,10 @@ class IcebergPartitionMetadataTest extends SqlE2ETestBase {
         for (var row : rows) {
             assertThat(row.columnNames()).containsExactly(
                     "content", "file_path", "file_format", "spec_id", "partition",
-                    "record_count", "file_size_in_bytes", "column_sizes", "split_offsets",
-                    "equality_ids", "sort_order_id");
+                    "record_count", "file_size_in_bytes", "column_sizes", "value_counts", "null_value_counts",
+                    "nan_value_counts", "lower_bounds", "upper_bounds", "key_metadata", "split_offsets",
+                    "equality_ids", "sort_order_id", "first_row_id", "referenced_data_file",
+                    "content_offset", "content_size_in_bytes");
             assertThat(row.getRaw("partition")).isInstanceOf(java.util.Map.class);
             var partition = (java.util.Map<?, ?>) row.getRaw("partition");
             assertThat(partition.size()).isEqualTo(1);
@@ -122,16 +124,22 @@ class IcebergPartitionMetadataTest extends SqlE2ETestBase {
         }
         var equality = org.apache.iceberg.FileMetadata.deleteFileBuilder(iceberg.spec()).ofEqualityDeletes(1)
                 .withPath(iceberg.location() + "/data/equality-delete.parquet").withFileSizeInBytes(44)
-                .withRecordCount(2).withPartitionPath("region=emea").build();
+                .withRecordCount(2).withPartitionPath("region=emea")
+                .withEncryptionKeyMetadata(java.nio.ByteBuffer.wrap(new byte[]{0, -1, 7}))
+                .withMetrics(new org.apache.iceberg.Metrics(2L,
+                        java.util.Map.of(1, 22L), java.util.Map.of(1, 2L), java.util.Map.of(1, 1L),
+                        java.util.Map.of(), java.util.Map.of(1, longBound(-7)), java.util.Map.of(1, longBound(99))))
+                .build();
         iceberg.newRowDelta().addDeletes(position.build()).addDeletes(equality).commit();
-        var sdk = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(iceberg,
-                org.apache.iceberg.MetadataTableType.ENTRIES);
-        var columns = new java.util.ArrayList<>(List.of(
-                "status", "snapshot_id", "sequence_number", "file_sequence_number"));
-        for (String name : List.of("content", "file_path", "file_format", "spec_id", "partition", "record_count",
-                "file_size_in_bytes", "column_sizes", "split_offsets", "equality_ids", "sort_order_id", "first_row_id")) {
-            columns.add("data_file." + name);
-        }
+        assertFileRows(iceberg, org.apache.iceberg.MetadataTableType.ENTRIES);
+        assertFileRows(iceberg, org.apache.iceberg.MetadataTableType.FILES);
+    }
+
+    private void assertFileRows(org.apache.iceberg.Table iceberg,
+            org.apache.iceberg.MetadataTableType metadataType) throws Exception {
+        var sdk = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(iceberg, metadataType);
+        var columns = sdk.schema().columns().stream().map(org.apache.iceberg.types.Types.NestedField::name)
+                .filter(name -> !name.equals("readable_metrics")).toList();
         var schema = sdk.schema().select(columns);
         var expected = new java.util.HashMap<String, Object>();
         try (var tasks = sdk.newScan().select(columns).planFiles()) {
@@ -139,24 +147,41 @@ class IcebergPartitionMetadataTest extends SqlE2ETestBase {
                 try (var values = ((org.apache.iceberg.DataTask) task).rows()) {
                     for (var value : values) {
                         var row = (java.util.Map<?, ?>) sdkValue(schema.asStruct(), value);
-                        var file = (java.util.Map<?, ?>) row.get("data_file");
+                        var file = metadataType == org.apache.iceberg.MetadataTableType.ENTRIES
+                                ? (java.util.Map<?, ?>) row.get("data_file") : row;
                         expected.put(file.get("file_path").toString(), row);
                     }
                 }
             }
         }
-        var actual = sqlRunner.execute("SELECT * FROM " + table() + "$entries");
+        var actual = sqlRunner.execute("SELECT * FROM " + table() + "$"
+                + metadataType.name().toLowerCase(java.util.Locale.ROOT));
         assertThat(actual).hasSize(5);
         var contents = new java.util.HashSet<Object>();
         for (var row : actual) {
-            var file = (java.util.Map<?, ?>) row.getRaw("data_file");
-            contents.add(file.get("content"));
             var fields = new java.util.LinkedHashMap<String, Object>();
-            row.columnNames().forEach(name -> fields.put(name, row.getRaw(name)));
+            row.columnNames().forEach(name -> fields.put(name, normalizeBinary(row.getRaw(name))));
+            var file = metadataType == org.apache.iceberg.MetadataTableType.ENTRIES
+                    ? (java.util.Map<?, ?>) fields.get("data_file") : fields;
+            contents.add(file.get("content"));
             assertThat(fields).isEqualTo(expected.remove(file.get("file_path").toString()));
         }
         assertThat(contents).containsExactlyInAnyOrder(0, 1, 2);
         assertThat(expected).isEmpty();
+    }
+
+    private static java.nio.ByteBuffer longBound(long value) {
+        return org.apache.iceberg.types.Conversions.toByteBuffer(org.apache.iceberg.types.Types.LongType.get(), value);
+    }
+
+    private static Object normalizeBinary(Object value) {
+        if (value instanceof byte[] bytes) return java.nio.ByteBuffer.wrap(bytes);
+        if (value instanceof java.util.Map<?, ?> map) {
+            var copy = new java.util.LinkedHashMap<Object, Object>();
+            map.forEach((key, item) -> copy.put(key, normalizeBinary(item)));
+            return copy;
+        }
+        return value;
     }
 
     private static Object sdkValue(org.apache.iceberg.types.Type type, Object value) {

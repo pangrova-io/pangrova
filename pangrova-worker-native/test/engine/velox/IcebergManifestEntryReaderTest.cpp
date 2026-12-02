@@ -685,10 +685,11 @@ TEST(IcebergManifestEntryReaderTest, RejectsUnsupportedNestedProjection) {
   EXPECT_THROW(IcebergManifestEntryReader(IcebergManifestEntryReadUnit{{child.path(), childBytes.size(), digest(childBytes)}, {list.path(), listBytes.size(), digest(listBytes)}, 7, 1, 2, 0, 0, false, {}},
       wrongElementType,
       pool.get()), std::runtime_error);
-  auto entryOnlyField = facebook::velox::ROW({"first_row_id"}, {facebook::velox::BIGINT()});
-  EXPECT_THROW(IcebergManifestEntryReader(IcebergManifestEntryReadUnit{{child.path(), childBytes.size(), digest(childBytes)}, {list.path(), listBytes.size(), digest(listBytes)}, 7, 1, 2, 0, 0, false, {}},
-      entryOnlyField,
-      pool.get()), std::runtime_error);
+  auto rowId = facebook::velox::ROW({"first_row_id"}, {facebook::velox::BIGINT()});
+  IcebergManifestEntryReader reader(IcebergManifestEntryReadUnit{
+      {child.path(), childBytes.size(), digest(childBytes)},
+      {list.path(), listBytes.size(), digest(listBytes)}, 7, 1, 2, 0, 0, false, {}}, rowId, pool.get());
+  EXPECT_TRUE(reader.next(1)->childAt(0)->isNullAt(0));
 }
 
 TEST(IcebergManifestEntryReaderTest, ReadsPositionDeleteManifest) {

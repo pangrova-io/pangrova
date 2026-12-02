@@ -194,6 +194,20 @@ without floating-point conversion or invented sub-millisecond precision. See the
 for the other public selectors and remaining SDK-schema parity limits.
 
 
+### File and manifest-entry metadata
+
+For Iceberg v2/v3 tables, `$files` exposes live data and delete files.
+`$entries` also includes deleted entries and reports the same physical fields
+inside `data_file`, alongside entry status and snapshot and sequence numbers.
+Both expose the original field-ID maps for `column_sizes`, `value_counts`,
+`null_value_counts`, and `nan_value_counts` as `MAP<INTEGER, BIGINT>`.
+`lower_bounds` and `upper_bounds` carry the SDK's binary encodings as
+`MAP<INTEGER, VARBINARY>`. A missing metric map yields SQL NULL and an empty
+map remains empty. The two selectors also expose encryption key metadata,
+split offsets, equality and sort-order IDs, first row IDs, and any referenced
+data file, content offset, and size for delete vectors. The computed
+`readable_metrics` struct is outside this projection.
+
 ### Partition statistics
 
 `SELECT * FROM catalog.schema.table$partitions` and

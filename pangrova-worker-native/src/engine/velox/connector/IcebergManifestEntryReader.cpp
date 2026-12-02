@@ -116,43 +116,42 @@ const folly::dynamic& nonNullAvroSchema(const folly::dynamic& schema) {
   throw std::runtime_error("Unsupported Iceberg $files Avro union");
 }
 
-void validateColumnSizesSchema(const folly::dynamic& writerSchema) {
+struct MetricMapField {
+  const char* name;
+  int fieldId;
+  int keyId;
+  int valueId;
+  bool binary;
+};
+
+constexpr MetricMapField kMetricMaps[] = {
+    {"column_sizes", 108, 117, 118, false},
+    {"value_counts", 109, 119, 120, false},
+    {"null_value_counts", 110, 121, 122, false},
+    {"nan_value_counts", 137, 138, 139, false},
+    {"lower_bounds", 125, 126, 127, true},
+    {"upper_bounds", 128, 129, 130, true}};
+
+const MetricMapField* metricMapField(std::string_view name) {
+  for (const auto& field : kMetricMaps) {
+    if (name == field.name) return &field;
+  }
+  return nullptr;
+}
+
+void validateMetricMapSchema(const folly::dynamic& writerSchema, const MetricMapField& field) {
   const auto& dataFile = nonNullAvroSchema(avroField(writerSchema, "data_file", 2));
-  const auto& map = nonNullAvroSchema(avroField(dataFile, "column_sizes", 108));
+  const auto& map = nonNullAvroSchema(avroField(dataFile, field.name, field.fieldId));
   if (!avroKind(map, "array") || !map.count("logicalType") ||
       !map["logicalType"].isString() || map["logicalType"].asString() != "map" ||
       !map.count("items")) {
-    throw std::runtime_error("Unsupported Iceberg column_sizes Avro logical map");
+    throw std::runtime_error(std::string("Unsupported Iceberg logical map: ") + field.name);
   }
   const auto& item = map["items"];
-  if (!avroKind(avroField(item, "key", 117), "int") ||
-      !avroKind(avroField(item, "value", 118), "long")) {
-    throw std::runtime_error("Unsupported Iceberg column_sizes Avro key/value type");
+  if (!avroKind(avroField(item, "key", field.keyId), "int") ||
+      !avroKind(avroField(item, "value", field.valueId), field.binary ? "bytes" : "long")) {
+    throw std::runtime_error(std::string("Unsupported Iceberg map key/value type: ") + field.name);
   }
-}
-
-using MetricMap = std::vector<std::pair<int32_t, int64_t>>;
-
-std::optional<MetricMap> optionalColumnSizes(const folly::dynamic& file) {
-  if (!file.count("column_sizes") || file["column_sizes"].isNull()) {
-    return std::nullopt;
-  }
-  const auto& encoded = file["column_sizes"];
-  if (!encoded.isArray() || encoded.size() > kMaxBatchArrayElements) {
-    throw std::runtime_error("Invalid Iceberg column_sizes logical map");
-  }
-  MetricMap values;
-  std::unordered_set<int32_t> keys;
-  values.reserve(encoded.size());
-  for (const auto& entry : encoded) {
-    const auto key = requiredInt(entry, "key");
-    const auto value = requiredLong(entry, "value");
-    if (key <= 0 || value < 0 || !keys.insert(key).second) {
-      throw std::runtime_error("Invalid Iceberg column_sizes key/value");
-    }
-    values.emplace_back(key, value);
-  }
-  return values;
 }
 
 template <typename T>
@@ -243,7 +242,6 @@ struct FileRow {
   int32_t specId;
   int64_t recordCount;
   int64_t fileSize;
-  std::optional<MetricMap> columnSizes;
   std::optional<std::vector<int64_t>> splitOffsets;
   std::optional<std::vector<int32_t>> equalityIds;
   std::optional<int32_t> sortOrderId;
@@ -252,7 +250,7 @@ struct FileRow {
   int64_t fileSequenceNumber = 0;
   int32_t status = 0;
   std::optional<int64_t> firstRowId;
-  folly::dynamic partition{nullptr};
+  folly::dynamic dataFile{nullptr};
 };
 
 template <typename T>
@@ -292,42 +290,57 @@ facebook::velox::VectorPtr arrayColumn(const std::vector<FileRow>& rows,
 }
 
 facebook::velox::VectorPtr mapColumn(const std::vector<FileRow>& rows,
-    const facebook::velox::TypePtr& type,
+    const facebook::velox::TypePtr& type, const MetricMapField& field,
     facebook::velox::memory::MemoryPool* pool) {
   using namespace facebook::velox;
   auto offsets = AlignedBuffer::allocate<vector_size_t>(rows.size(), pool);
   auto sizes = AlignedBuffer::allocate<vector_size_t>(rows.size(), pool);
   auto nulls = AlignedBuffer::allocate<bool>(rows.size(), pool, bits::kNotNull);
-  auto* rawOffsets = offsets->asMutable<vector_size_t>();
-  auto* rawSizes = sizes->asMutable<vector_size_t>();
-  auto* rawNulls = nulls->asMutable<uint64_t>();
-  MetricMap flat;
+  vector_size_t count = 0;
   for (size_t row = 0; row < rows.size(); ++row) {
-    rawOffsets[row] = flat.size();
-    const auto& values = rows[row].columnSizes;
-    if (!values) {
-      bits::setNull(rawNulls, row, true);
-      rawSizes[row] = 0;
+    offsets->asMutable<vector_size_t>()[row] = count;
+    const auto* map = rows[row].dataFile.get_ptr(field.name);
+    if (!map || map->isNull()) {
+      bits::setNull(nulls->asMutable<uint64_t>(), row, true);
+      sizes->asMutable<vector_size_t>()[row] = 0;
       continue;
     }
-    if (values->size() > kMaxBatchArrayElements - flat.size()) {
-      throw std::runtime_error("Iceberg column_sizes exceeds batch element limit");
+    if (!map->isArray() || map->size() > kMaxBatchArrayElements - count) {
+      throw std::runtime_error(std::string("Invalid Iceberg metric map size: ") + field.name);
     }
-    rawSizes[row] = values->size();
-    flat.insert(flat.end(), values->begin(), values->end());
+    sizes->asMutable<vector_size_t>()[row] = map->size();
+    count += map->size();
   }
-  auto keys = BaseVector::create(type->asMap().keyType(), flat.size(), pool);
-  auto values = BaseVector::create(type->asMap().valueType(), flat.size(), pool);
-  for (size_t index = 0; index < flat.size(); ++index) {
-    keys->asFlatVector<int32_t>()->set(index, flat[index].first);
-    values->asFlatVector<int64_t>()->set(index, flat[index].second);
+  auto keys = BaseVector::create(type->asMap().keyType(), count, pool);
+  auto values = BaseVector::create(type->asMap().valueType(), count, pool);
+  vector_size_t index = 0;
+  for (const auto& row : rows) {
+    const auto* map = row.dataFile.get_ptr(field.name);
+    if (!map || map->isNull()) continue;
+    std::unordered_set<int32_t> seen;
+    for (const auto& entry : *map) {
+      const int32_t key = requiredInt(entry, "key");
+      if (key <= 0 || !seen.insert(key).second) {
+        throw std::runtime_error(std::string("Invalid Iceberg metric map key: ") + field.name);
+      }
+      keys->asFlatVector<int32_t>()->set(index, key);
+      if (field.binary) {
+        const auto* value = entry.get_ptr("value");
+        if (!value || !value->isString()) throw std::runtime_error("Invalid Iceberg binary bound");
+        values->asFlatVector<StringView>()->set(index, StringView(value->getString().data(), value->getString().size()));
+      } else {
+        const int64_t value = requiredLong(entry, "value");
+        if (value < 0) throw std::runtime_error("Negative Iceberg file metric");
+        values->asFlatVector<int64_t>()->set(index, value);
+      }
+      ++index;
+    }
   }
-  return std::make_shared<MapVector>(pool, type, nulls, rows.size(),
-      offsets, sizes, keys, values);
+  return std::make_shared<MapVector>(pool, type, nulls, rows.size(), offsets, sizes, keys, values);
 }
 
 FileRow decodeLiveEntry(const folly::dynamic& entry,
-    int32_t specId, int32_t manifestContent, bool readPartition) {
+    int32_t specId, int32_t manifestContent) {
   if (!entry.isObject() || !entry.count("data_file") ||
       !entry["data_file"].isObject()) {
     throw std::runtime_error("Invalid Iceberg manifest entry");
@@ -358,10 +371,9 @@ FileRow decodeLiveEntry(const folly::dynamic& entry,
   }
   FileRow result{content, requiredText(file, "file_path"),
       requiredText(file, "file_format"), specId, recordCount, fileSize,
-      optionalColumnSizes(file), std::move(splitOffsets),
+      std::move(splitOffsets),
       std::move(equalityIds), optionalSortOrderId(file),
       0, 0, 0, 0, std::nullopt};
-  if (readPartition && file.count("partition")) result.partition = file["partition"];
   return result;
 }
 
@@ -377,7 +389,11 @@ facebook::velox::RowVectorPtr projectFileRows(const std::vector<FileRow>& rows,
     if (name == "partition") {
       std::vector<const folly::dynamic*> partitions;
       partitions.reserve(rows.size());
-      for (const auto& row : rows) partitions.push_back(&row.partition);
+      const folly::dynamic absent(nullptr);
+      for (const auto& row : rows) {
+        const auto* partition = row.dataFile.get_ptr("partition");
+        partitions.push_back(partition ? partition : &absent);
+      }
       columns.push_back(partitionProjection->project(partitions, pool));
       continue;
     }
@@ -385,8 +401,8 @@ facebook::velox::RowVectorPtr projectFileRows(const std::vector<FileRow>& rows,
       columns.push_back(arrayColumn(rows, type, &FileRow::splitOffsets, pool));
       continue;
     }
-    if (name == "column_sizes") {
-      columns.push_back(mapColumn(rows, type, pool));
+    if (const auto* metric = metricMapField(name)) {
+      columns.push_back(mapColumn(rows, type, *metric, pool));
       continue;
     }
     if (name == "equality_ids") {
@@ -397,7 +413,26 @@ facebook::velox::RowVectorPtr projectFileRows(const std::vector<FileRow>& rows,
         type, rows.size(), pool);
     for (size_t row = 0; row < rows.size(); ++row) {
       const auto& file = rows[row];
-      if (name == "first_row_id") {
+      if (name == "key_metadata" || name == "referenced_data_file") {
+        const auto* value = file.dataFile.get_ptr(name);
+        if (!value || value->isNull()) {
+          vector->setNull(row, true);
+        } else {
+          if (!value->isString()) throw std::runtime_error("Invalid Iceberg file field: " + name);
+          vector->asFlatVector<facebook::velox::StringView>()->set(
+              row, facebook::velox::StringView(value->getString().data(), value->getString().size()));
+        }
+      } else if (name == "content_offset" || name == "content_size_in_bytes") {
+        const auto* value = file.dataFile.get_ptr(name);
+        if (!value || value->isNull()) {
+          vector->setNull(row, true);
+        } else {
+          if (!value->isInt() || value->asInt() < 0) {
+            throw std::runtime_error("Invalid Iceberg delete vector extent: " + name);
+          }
+          vector->asFlatVector<int64_t>()->set(row, value->asInt());
+        }
+      } else if (name == "first_row_id") {
         if (file.firstRowId) vector->asFlatVector<int64_t>()->set(row, *file.firstRowId);
         else vector->setNull(row, true);
       } else if (name == "sort_order_id") {
@@ -430,19 +465,23 @@ void validateFileOutput(const facebook::velox::RowTypePtr& outputType,
   std::unordered_set<std::string> names;
   for (size_t index = 0; index < outputType->size(); ++index) {
     const auto& name = outputType->nameOf(index);
+    const auto* metric = metricMapField(name);
     const auto expected = name == "partition" ? TypeKind::ROW
-        : name == "column_sizes" ? TypeKind::MAP
+        : metric ? TypeKind::MAP
         : name == "split_offsets" || name == "equality_ids"
         ? TypeKind::ARRAY : name == "content" || name == "spec_id" ||
             name == "sort_order_id"
         ? TypeKind::INTEGER
-        : name == "file_path" || name == "file_format"
+        : name == "key_metadata" ? TypeKind::VARBINARY
+        : name == "file_path" || name == "file_format" || name == "referenced_data_file"
             ? TypeKind::VARCHAR : TypeKind::BIGINT;
     if ((name != "content" && name != "file_path" &&
             name != "file_format" && name != "spec_id" &&
             name != "record_count" && name != "file_size_in_bytes" &&
-            name != "column_sizes" && name != "split_offsets" && name != "equality_ids" &&
-            name != "sort_order_id" && name != "partition" && name != "first_row_id") ||
+            !metric && name != "split_offsets" && name != "equality_ids" &&
+            name != "sort_order_id" && name != "partition" && name != "first_row_id" &&
+            name != "key_metadata" && name != "referenced_data_file" &&
+            name != "content_offset" && name != "content_size_in_bytes") ||
         !names.insert(name).second || outputType->childAt(index)->kind() != expected) {
       throw std::runtime_error("Unsupported Iceberg $files output column: " + name);
     }
@@ -451,14 +490,14 @@ void validateFileOutput(const facebook::velox::RowTypePtr& outputType,
                 ? TypeKind::BIGINT : TypeKind::INTEGER)) {
       throw std::runtime_error("Unsupported Iceberg $files array element type: " + name);
     }
-    if (expected == TypeKind::MAP &&
-        (outputType->childAt(index)->asMap().keyType()->kind() != TypeKind::INTEGER ||
-         outputType->childAt(index)->asMap().valueType()->kind() != TypeKind::BIGINT)) {
-      throw std::runtime_error("Unsupported Iceberg $files map key/value type: " + name);
+    if (metric) {
+      const auto& map = outputType->childAt(index)->asMap();
+      if (map.keyType()->kind() != TypeKind::INTEGER ||
+          map.valueType()->kind() != (metric->binary ? TypeKind::VARBINARY : TypeKind::BIGINT)) {
+        throw std::runtime_error("Unsupported Iceberg $files map key/value type: " + name);
+      }
+      validateMetricMapSchema(writerSchema, *metric);
     }
-  }
-  if (names.contains("column_sizes")) {
-    validateColumnSizesSchema(writerSchema);
   }
 }
 
@@ -492,7 +531,8 @@ IcebergManifestEntryReader::IcebergManifestEntryReader(const IcebergManifestEntr
   }
   auto list = openPinned(unit.list, reads);
   const auto parent = verifyParentMembership(*list, childUri, childLength,
-      snapshotId, sequenceNumber, formatVersion, specId, manifestContent, entries_);
+      snapshotId, sequenceNumber, formatVersion, specId, manifestContent,
+      entries_ || (formatVersion == 3 && output_type_->containsChild("first_row_id")));
   inherited_snapshot_id_ = parent.addedSnapshotId;
   inherited_sequence_number_ = parent.sequenceNumber;
   inherited_first_row_id_ = parent.firstRowId;
@@ -522,9 +562,6 @@ IcebergManifestEntryReader::~IcebergManifestEntryReader() = default;
 
 void IcebergManifestEntryReader::validateOutputSchema() const {
   if (!entries_) {
-    if (output_type_->containsChild("first_row_id")) {
-      throw std::runtime_error("Iceberg $files does not declare first_row_id");
-    }
     validateFileOutput(output_type_, child_->writerSchema());
     return;
   }
@@ -559,7 +596,7 @@ facebook::velox::RowVectorPtr IcebergManifestEntryReader::next(uint64_t maxRows)
       throw std::runtime_error("Invalid Iceberg manifest entry status");
     }
     if (status != 2 || entries_) {
-      auto file = decodeLiveEntry(*record, spec_id_, manifest_content_, partition_projection_ != nullptr);
+      auto file = decodeLiveEntry(*record, spec_id_, manifest_content_);
       if (entries_) {
         file.status = status;
         if (!record->count("snapshot_id") || !record->count("sequence_number") ||
@@ -589,26 +626,25 @@ facebook::velox::RowVectorPtr IcebergManifestEntryReader::next(uint64_t maxRows)
             file.fileSequenceNumber > snapshot_sequence_number_) {
           throw std::runtime_error("Invalid Iceberg manifest entry lineage value");
         }
-        if (format_version_ == 3) {
-          const auto& dataFile = (*record)["data_file"];
-          if (dataFile.count("first_row_id") && !dataFile["first_row_id"].isNull()) {
-            const auto first = requiredLong(dataFile, "first_row_id");
-            if (first < 0 || file.content != 0) {
-              throw std::runtime_error("Invalid Iceberg data file first row ID");
-            }
-            file.firstRowId = first;
-          } else if (file.content == 0 && inherited_first_row_id_) {
-            if (*inherited_first_row_id_ >
-                    std::numeric_limits<int64_t>::max() - inherited_row_offset_ ||
-                file.recordCount >
-                    std::numeric_limits<int64_t>::max() - inherited_row_offset_) {
-              throw std::runtime_error("Iceberg inherited first row ID overflow");
-            }
-            file.firstRowId = *inherited_first_row_id_ + inherited_row_offset_;
-            inherited_row_offset_ += file.recordCount;
+      }
+      if (format_version_ == 3 && inherited_first_row_id_) {
+        const auto& dataFile = (*record)["data_file"];
+        if (dataFile.count("first_row_id") && !dataFile["first_row_id"].isNull()) {
+          const auto first = requiredLong(dataFile, "first_row_id");
+          if (first < 0 || file.content != 0) {
+            throw std::runtime_error("Invalid Iceberg data file first row ID");
           }
+          file.firstRowId = first;
+        } else if (file.content == 0 && status != 2) {
+          const auto remaining = std::numeric_limits<int64_t>::max() - *inherited_first_row_id_;
+          if (inherited_row_offset_ > remaining || file.recordCount > remaining - inherited_row_offset_) {
+            throw std::runtime_error("Iceberg inherited first row ID overflow");
+          }
+          file.firstRowId = *inherited_first_row_id_ + inherited_row_offset_;
+          inherited_row_offset_ += file.recordCount;
         }
       }
+      file.dataFile = std::move((*record)["data_file"]);
       rows.push_back(std::move(file));
     }
   }
