@@ -67,7 +67,7 @@ Roadmap material lives in the [public roadmap](../getting-started/roadmap.md).
 |---|---|
 | [Resource Management](./resource-management.md) | Unified memory arbitration across JVM + native, spill, resource queues |
 | [Resilience](./resilience.md) | Error-code taxonomy, circuit breakers, degradation, retry policy |
-| [Cache Layer](./caching.md) | Multi-tier (RAM/SSD) cache, smart prefetch, Cache SPI |
+| [Caching (target architecture)](./caching.md) | Current Native cache and proposed multi-tier cache/prefetch |
 | [Observability](./observability.md) | OpenTelemetry + Prometheus instrumentation |
 | [Security](./security.md) | Authentication, authorization, row/column-level access, masking, audit |
 | [Multi-Tenancy](./multi-tenancy.md) | Tenant model, resource isolation, quota management |
@@ -77,14 +77,14 @@ Roadmap material lives in the [public roadmap](../getting-started/roadmap.md).
 ### AI-Native
 | Document | Scope |
 |---|---|
-| [AI-Native Architecture](./ai-native.md) | Vector search, AI functions, semantic cache, intelligent optimization |
+| [AI-Native Architecture](./ai-native.md) | Bounded vector/text retrieval, governed data and external-provider contracts; target limits are explicit |
 
 ### Internals & Reference
 | Document | Scope |
 |---|---|
 | [JNI Runtime](./jni-runtime.md) | Protocol boundary contract, memory ownership, known issues |
 | [Dynamic Filter Lifecycle](./dynamic-filtering.md) | Dynamic filter state machine and lifecycle |
-| [Domain Modularization ADR](./domain-modularization-adr.md) | Accepted domain contract, implementation, and assembly decisions |
+| [Domain Modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/architecture/domain-modularization-adr.md) | Accepted domain contract, implementation, and assembly decisions |
 | [Configuration Reference](../configuration/reference.md) | Full configuration-key reference |
 
 ### Operations & Contributing
@@ -143,5 +143,4 @@ For the complete, authoritative protocol-mapping table, see the
 
 - **Java:** 17+
 - **C++ standard:** C++20
-- **Core dependencies:** Calcite 1.42.0, Arrow 19.0.0, Velox (repository-pinned revision), Iceberg 1.11.0-pangrova-schema-candidate4,
-  Paimon 1.4.1, Substrait 0.95.0, Hadoop 3.3.6
+- **Core dependencies:** consult the [parent POM](https://github.com/pangrova-io/pangrova/blob/main/pom.xml) and Native dependency build for the pinned Calcite, Arrow, Velox, Iceberg, Paimon, Substrait, Protobuf and Hadoop revisions.

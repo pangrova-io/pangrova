@@ -274,7 +274,7 @@ request, returns structured HTTP 413 rather than HTTP 500.
 
 ## Example
 
-Production-oriented `coordinator.yml` (only real keys; provision the issuer and privileges before deployment):
+Starter coordinator.yml fragment. Provision the issuer, database and privileges; it is not a production qualification profile. Enable indexes only with an explicitly authorized shared artifact root and Worker cache. Native writes require an explicitly provisioned positive spill budget.
 
 ```yaml
 coordinator:
@@ -282,9 +282,7 @@ coordinator:
   host: "0.0.0.0"
   port: 8080
   internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
-  ha:
-    enabled: true
-    # Leader election uses the metadata DataSource; no separate HA database.
+  # Coordination uses the metadata DataSource.
   query:
     timeout: "10m"
     max-concurrent: 200
@@ -311,7 +309,7 @@ streaming:
 tenant:
   enabled: false
 indexing:
-  enabled: true
+  enabled: false
 operations:
   enabled: true
 observability:

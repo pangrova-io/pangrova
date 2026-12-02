@@ -5,21 +5,18 @@ description: "Variable-length UTF-8 string: length rules, operators, mappings, a
 
 # VARCHAR
 
-`VARCHAR` is a variable-length UTF-8 string. `VARCHAR(n)` declares a maximum length in
-characters; `VARCHAR` without a parameter is unbounded. `STRING` is accepted as an alias.
+`VARCHAR` is a variable-length UTF-8 string. `VARCHAR(n)` syntax is accepted in DDL, but the current SQL declaration builder does not preserve n as an enforced logical length. `VARCHAR` is unbounded. `STRING` is accepted as an alias.
 
 | Property | Value |
 |----------|-------|
 | Storage | Variable-length UTF-8 string |
-| Length | `VARCHAR(n)` declares `1 <= n` characters; unbounded when omitted |
+| Length | DDL parameter accepted; length is not preserved/enforced by the current SQL DDL path |
 | Alias | `STRING` |
 | Null | Supported; empty string and `NULL` are distinct |
 
 ## Length semantics
 
-The declared length is part of the logical type. Iceberg stores `VARCHAR` as unbounded
-`STRING`, and Paimon writes it as `VarChar(MAX_LENGTH)`; those connectors do not enforce a
-smaller `VARCHAR(n)` limit at write time. Enforce application-level limits when a maximum is
+The SQL declaration path does not retain the requested n. Iceberg stores unbounded STRING and Paimon writes VarChar(MAX_LENGTH); externally observed Paimon metadata can carry length. Do not infer application length enforcement. Enforce application-level limits when a maximum is
 a correctness requirement, and validate the behavior of the selected connector.
 
 ## Literals and operators
@@ -52,7 +49,7 @@ the documented literal formats.
 |-----------|---------------|--------------|
 | Apache Iceberg | `STRING` | `STRING` → `VARCHAR` (unbounded) |
 | Apache Paimon | `VarChar(MAX_LENGTH)` | `VARCHAR` |
-| Lance | Arrow UTF-8 string | Declared `VARCHAR` signature retained in managed catalog metadata |
+| Lance | Arrow UTF-8 string | String logical type retained; DDL length is not a verified constraint |
 
 ## Example
 

@@ -11,15 +11,15 @@ artifact to skip whole data files before scan.
 
 ## When to Use
 
-- Range queries (`BETWEEN`, `<`, `>`), ordered scans, and equality lookups
-- Columns frequently used in `ORDER BY` with filters
+- Range, equality and eligible IN predicates on supported scalar columns
+- Whole-file pruning, not index-ordered SQL scans
 - General-purpose indexing when no specialized type fits
 
 ## Syntax
 
 ```sql
-CREATE INDEX idx_orders_date
-ON prod.analytics.orders (order_date)
+CREATE INDEX idx_orders_id
+ON prod.analytics.orders (order_id)
 USING BTREE
 FORCE;
 ```
@@ -50,7 +50,7 @@ A skipped split is reported through `NativeTaskStats.index_splits_skipped`.
 
 ```sql
 SELECT * FROM prod.analytics.orders
-WHERE order_date BETWEEN DATE '2025-01-01' AND DATE '2025-03-31';
+WHERE order_id BETWEEN 1000 AND 1999;
 
 SELECT * FROM prod.analytics.orders WHERE order_id = 1042;
 ```

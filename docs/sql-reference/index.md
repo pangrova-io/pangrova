@@ -34,6 +34,7 @@ that the tested path passed for its platform, dependencies, and revision.
 | [Streaming](streaming.md) | Stream wiring, CDC limitations, and dynamic-table registration limits |
 | [Versioning](versioning.md) | Snapshot, branch, tag, and incremental-read behavior |
 | [Session](session.md) | Request context and current non-persisting SET behavior |
+| [Feature Views](feature-views.md) | Source-bound definition and snapshot export limits |
 | [Functions](functions/index.md) | Scalar, aggregate, window, table, spatial, vector, and AI functions |
 
 Connector-specific behavior takes precedence over generic examples. When adding a statement,

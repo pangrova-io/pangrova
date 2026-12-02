@@ -5,14 +5,12 @@ description: "Open-addressing hash index for fast equality lookups"
 
 # HASH Index
 
-A hash index maps values to row positions through an open-addressing hash table,
-giving constant-time equality lookups. It does not support range predicates or
-ordered iteration.
+The JVM HASH artifact uses an open-addressing hash table for equality membership. It is not a constant-time SQL latency or direct-row access guarantee; the current Native hint path does not consume HASH.
 
 ## When to Use
 
 - Equality-only workloads (`=`, `IN (...)`) on high-cardinality columns
-- Point lookups where the lowest lookup latency matters
+- Equality-oriented artifact evaluation, without a query latency guarantee
 - Columns never used in range predicates or sorting
 
 ## Syntax

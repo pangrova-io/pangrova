@@ -5,24 +5,15 @@ description: "R-Tree index for bounding-box and geospatial predicates"
 
 # Spatial (R_TREE) Index
 
-An R-Tree index organizes geometry bounding boxes into a balanced hierarchy of
-minimum bounding rectangles. Spatial predicates prune candidate rows by
-bounding-box overlap before exact geometry evaluation.
+The R_TREE JVM strategy stores numeric-coordinate bounding-box evidence. It is not a qualified Native single-GEOMETRY-column index; exact spatial SQL evaluation is a separate path.
 
-## When to Use
+## Current boundary
 
-- `ST_INTERSECTS`, `ST_WITHIN`, `ST_CONTAINS`, and other spatial predicates over
-  `GEOMETRY` / `GEOGRAPHY` columns
-- Geofencing, map viewport queries, and proximity filters
-- Large tables where brute-force geometry evaluation dominates query time
+The builder consumes numeric coordinates, not a single GEOMETRY argument. A qualified bound Native R_TREE scan is not available for the documented two-operand spatial SQL predicates.
 
 ## Syntax
 
-```sql
-CREATE INDEX idx_stores_location
-ON prod.analytics.stores (location)
-USING R_TREE;
-```
+The type is recognized by Index DDL. No qualified public geometry-index creation and retrieval example is available for this path.
 
 ## Query Behavior
 
@@ -32,7 +23,6 @@ FROM prod.analytics.stores
 WHERE ST_INTERSECTS(location, ST_GEOMFROMTEXT('POLYGON((-122.4 37.7, -122.3 37.7, -122.3 37.8, -122.4 37.8, -122.4 37.7))'));
 ```
 
-The R-Tree answers with candidate rows whose bounding boxes intersect the query
-window; the exact spatial predicate is re-evaluated on candidates.
+The SQL example requires POINT values in location and evaluates the supported POINT/POLYGON predicate; it is not evidence of R_TREE acceleration.
 
 **See Also:** [Index DDL](index-ddl.md), [Spatial Functions](../sql-reference/functions/spatial.md), [GEOMETRY](../data-types/spatial/geometry.md)

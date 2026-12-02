@@ -1,0 +1,686 @@
+{
+  "schemaVersion": 1,
+  "pages": [
+    {
+      "path": "architecture/ai-native.md",
+      "audience": "architecture-readers",
+      "purpose": "AI execution contracts, governance, and current implementation limits"
+    },
+    {
+      "path": "architecture/caching.md",
+      "audience": "architecture-readers",
+      "purpose": "Target caching architecture plus the implemented metadata cache providers and configuration"
+    },
+    {
+      "path": "architecture/connectors.md",
+      "audience": "architecture-readers",
+      "purpose": "Connector SPI, plugin isolation, Substrait mapping, and Iceberg/Paimon/Lance boundaries"
+    },
+    {
+      "path": "architecture/data-governance.md",
+      "audience": "architecture-readers",
+      "purpose": "Schema evolution, lineage, quality rules, classification, and enforcement boundaries"
+    },
+    {
+      "path": "architecture/distributed-writes.md",
+      "audience": "architecture-readers",
+      "purpose": "Distributed write publication, recovery ambiguity, and current CDC gaps"
+    },
+    {
+      "path": "architecture/distributed.md",
+      "audience": "architecture-readers",
+      "purpose": "Coordinator high availability, Worker architecture, fault tolerance, and service discovery"
+    },
+    {
+      "path": "architecture/dynamic-filtering.md",
+      "audience": "architecture-readers",
+      "purpose": "Static and runtime join filters, published-build behavior, and remaining cross-stage design"
+    },
+    {
+      "path": "architecture/dynamic-table-manual-full-refresh.md",
+      "audience": "architecture-readers",
+      "purpose": "Dynamic Table SQL and scheduling behavior on the shared materialization kernel"
+    },
+    {
+      "path": "architecture/file-storage.md",
+      "audience": "architecture-readers",
+      "purpose": "Filesystem artifact ownership, blob transfer, and file-plane status"
+    },
+    {
+      "path": "architecture/index.md",
+      "audience": "architecture-readers",
+      "purpose": "Engine ownership, design constraints, and subsystem implementation references"
+    },
+    {
+      "path": "architecture/indexing.md",
+      "audience": "architecture-readers",
+      "purpose": "Index contracts, build and maintenance paths, and pruning boundaries"
+    },
+    {
+      "path": "architecture/jni-runtime.md",
+      "audience": "architecture-readers",
+      "purpose": "Canonical Java and Native execution protocol and ownership contracts"
+    },
+    {
+      "path": "architecture/metadata.md",
+      "audience": "architecture-readers",
+      "purpose": "Catalog federation, tiered cache, metadata model, persistence, and event flows"
+    },
+    {
+      "path": "architecture/multi-tenancy.md",
+      "audience": "architecture-readers",
+      "purpose": "Tenant model, resource isolation, quota management, and admission boundaries"
+    },
+    {
+      "path": "architecture/native-execution.md",
+      "audience": "architecture-readers",
+      "purpose": "Native operators, exchange, Worker callbacks, and execution boundaries"
+    },
+    {
+      "path": "architecture/observability.md",
+      "audience": "architecture-readers",
+      "purpose": "OpenTelemetry metrics, tracing, logging, and Native-layer instrumentation"
+    },
+    {
+      "path": "architecture/overview.md",
+      "audience": "architecture-readers",
+      "purpose": "Current component ownership, execution boundaries, and protocol mapping"
+    },
+    {
+      "path": "architecture/query-execution.md",
+      "audience": "architecture-readers",
+      "purpose": "End-to-end query flow, Calcite integration, exchange protocol, and write path"
+    },
+    {
+      "path": "architecture/query-lineage.md",
+      "audience": "architecture-readers",
+      "purpose": "Logical query START and terminal publication with ownership boundaries"
+    },
+    {
+      "path": "architecture/query-optimization.md",
+      "audience": "architecture-readers",
+      "purpose": "Materialized views, caches, throttling, routing, statistics, and runtime filters"
+    },
+    {
+      "path": "architecture/resilience.md",
+      "audience": "architecture-readers",
+      "purpose": "Error taxonomy, circuit breakers, degradation, retries, and client error mapping"
+    },
+    {
+      "path": "architecture/resource-management.md",
+      "audience": "architecture-readers",
+      "purpose": "Unified memory arbitration, spilling, resource queues, and quota enforcement"
+    },
+    {
+      "path": "architecture/security.md",
+      "audience": "architecture-readers",
+      "purpose": "Authentication, authorization, row/column policies, masking, audit, and encryption"
+    },
+    {
+      "path": "architecture/streaming.md",
+      "audience": "architecture-readers",
+      "purpose": "Current CDC wiring and incomplete streaming and refresh lifecycles"
+    },
+    {
+      "path": "configuration/connectors.md",
+      "audience": "operators",
+      "purpose": "Iceberg, Paimon, S3, storage backend, and catalog file configuration"
+    },
+    {
+      "path": "configuration/coordinator.md",
+      "audience": "operators",
+      "purpose": "Coordinator configuration keys and JVM system properties"
+    },
+    {
+      "path": "configuration/index.md",
+      "audience": "operators",
+      "purpose": "Configuration syntax, priority, environment variables, and validation"
+    },
+    {
+      "path": "configuration/observability.md",
+      "audience": "operators",
+      "purpose": "OpenTelemetry configuration keys"
+    },
+    {
+      "path": "configuration/operations.md",
+      "audience": "operators",
+      "purpose": "Operations module flag and maintenance execution model"
+    },
+    {
+      "path": "configuration/reference.md",
+      "audience": "operators",
+      "purpose": "Condensed reference of all verified configuration keys, system properties, and environment variables"
+    },
+    {
+      "path": "configuration/resources.md",
+      "audience": "operators",
+      "purpose": "Admission control, rate limiting, and worker memory management configuration"
+    },
+    {
+      "path": "configuration/security.md",
+      "audience": "operators",
+      "purpose": "Authentication and internal authentication secret configuration"
+    },
+    {
+      "path": "configuration/shuffle-service.md",
+      "audience": "operators",
+      "purpose": "Strict YAML configuration for the durable REMOTE shuffle service"
+    },
+    {
+      "path": "configuration/worker.md",
+      "audience": "operators",
+      "purpose": "Worker core, memory, shuffle, native cache, and JVM configuration"
+    },
+    {
+      "path": "contributing/developer-guide.md",
+      "audience": "contributors",
+      "purpose": "Prepare the required contributor environment, extend a connector, and validate changes using repository policy"
+    },
+    {
+      "path": "contributing/documentation.md",
+      "audience": "contributors",
+      "purpose": "Structure, naming, accuracy, and validation rules for Pangrova documentation"
+    },
+    {
+      "path": "contributing/repository-guide.md",
+      "audience": "contributors",
+      "purpose": "Directory ownership, script entry points, and maintenance decisions"
+    },
+    {
+      "path": "contributing/testing.md",
+      "audience": "contributors",
+      "purpose": "Select real validation layers, run reproducible checks, and report the actual acceptance scope"
+    },
+    {
+      "path": "data-types/ai-native/file.md",
+      "audience": "data-users",
+      "purpose": "Governed multimodal file references and HTTPS import requirements"
+    },
+    {
+      "path": "data-types/ai-native/vector.md",
+      "audience": "data-users",
+      "purpose": "Fixed-dimension embedding vector type"
+    },
+    {
+      "path": "data-types/binary.md",
+      "audience": "data-users",
+      "purpose": "BLOB / VARBINARY / FIXED binary types and UUID"
+    },
+    {
+      "path": "data-types/complex/array.md",
+      "audience": "data-users",
+      "purpose": "Ordered collection type"
+    },
+    {
+      "path": "data-types/complex/map.md",
+      "audience": "data-users",
+      "purpose": "Key-value mapping type: declaration, access, nulls, and connector mappings"
+    },
+    {
+      "path": "data-types/complex/struct.md",
+      "audience": "data-users",
+      "purpose": "Named-field composite type: declaration, access, nulls, and connector mappings"
+    },
+    {
+      "path": "data-types/date-time/date.md",
+      "audience": "data-users",
+      "purpose": "Calendar date type: storage, literals, casting, mappings, and timezone rules"
+    },
+    {
+      "path": "data-types/date-time/literal-only-types.md",
+      "audience": "data-users",
+      "purpose": "TIME, TIMESTAMP WITH TIME ZONE, and INTERVAL literal types"
+    },
+    {
+      "path": "data-types/date-time/timestamp-ns.md",
+      "audience": "data-users",
+      "purpose": "Timestamp with nanosecond precision"
+    },
+    {
+      "path": "data-types/date-time/timestamp.md",
+      "audience": "data-users",
+      "purpose": "Timestamp with microsecond precision"
+    },
+    {
+      "path": "data-types/index.md",
+      "audience": "data-users",
+      "purpose": "Supported SQL types, groups, casting, nullability, and connector mapping caveats"
+    },
+    {
+      "path": "data-types/numeric/bigint.md",
+      "audience": "data-users",
+      "purpose": "64-bit signed integer: range, casts, connector mappings, and limits"
+    },
+    {
+      "path": "data-types/numeric/boolean.md",
+      "audience": "data-users",
+      "purpose": "Three-valued logical type: literals, predicates, connector mappings, and null semantics"
+    },
+    {
+      "path": "data-types/numeric/decimal.md",
+      "audience": "data-users",
+      "purpose": "Fixed-point decimal with up to 38 digits"
+    },
+    {
+      "path": "data-types/numeric/double.md",
+      "audience": "data-users",
+      "purpose": "64-bit IEEE 754 floating point: range, precision, mappings, and limits"
+    },
+    {
+      "path": "data-types/numeric/float.md",
+      "audience": "data-users",
+      "purpose": "32-bit IEEE 754 floating point: range, precision, mappings, and limits"
+    },
+    {
+      "path": "data-types/numeric/integer.md",
+      "audience": "data-users",
+      "purpose": "32-bit signed integer: range, casts, connector mappings, and limits"
+    },
+    {
+      "path": "data-types/numeric/smallint.md",
+      "audience": "data-users",
+      "purpose": "16-bit signed integer: range, casts, connector mappings, and limits"
+    },
+    {
+      "path": "data-types/numeric/tinyint.md",
+      "audience": "data-users",
+      "purpose": "8-bit signed integer: range, casts, connector mappings, and limits"
+    },
+    {
+      "path": "data-types/semi-structured/variant.md",
+      "audience": "data-users",
+      "purpose": "Semi-structured JSON access with explicit path expressions"
+    },
+    {
+      "path": "data-types/spatial/geography.md",
+      "audience": "data-users",
+      "purpose": "WGS 84-tagged geospatial type: WKB storage, planar evaluation, and limits"
+    },
+    {
+      "path": "data-types/spatial/geometry.md",
+      "audience": "data-users",
+      "purpose": "Planar geospatial type: WKB storage, CRS metadata, mappings, and limits"
+    },
+    {
+      "path": "data-types/string/varchar.md",
+      "audience": "data-users",
+      "purpose": "Variable-length UTF-8 string: length rules, operators, mappings, and limits"
+    },
+    {
+      "path": "data-types/type-casting.md",
+      "audience": "data-users",
+      "purpose": "CAST syntax and the type compatibility matrix"
+    },
+    {
+      "path": "deployment/distributed.md",
+      "audience": "operators",
+      "purpose": "Distributed cluster setup and deployment qualification requirements"
+    },
+    {
+      "path": "deployment/docker.md",
+      "audience": "operators",
+      "purpose": "Docker Compose single-node and cluster deployment, image builds, health checks"
+    },
+    {
+      "path": "deployment/helm-kubernetes.md",
+      "audience": "operators",
+      "purpose": "Helm chart installation, production values, scaling, multi-tenancy, troubleshooting"
+    },
+    {
+      "path": "deployment/index.md",
+      "audience": "operators",
+      "purpose": "Choose a deployment model and follow the production acceptance path"
+    },
+    {
+      "path": "deployment/planning.md",
+      "audience": "operators",
+      "purpose": "Deployment topology selection, sizing guidance, and prerequisites"
+    },
+    {
+      "path": "deployment/production-checklist.md",
+      "audience": "operators",
+      "purpose": "Infrastructure, security, storage, observability, and acceptance checks before production"
+    },
+    {
+      "path": "getting-started/catalogs/catalog-management.md",
+      "audience": "data-users",
+      "purpose": "Register, inspect, and drop catalogs via SQL, files, and the CLI utility"
+    },
+    {
+      "path": "getting-started/catalogs/multi-catalog-example.md",
+      "audience": "data-users",
+      "purpose": "End-to-end multi-catalog analytics walkthrough"
+    },
+    {
+      "path": "getting-started/catalogs/storage-backends.md",
+      "audience": "data-users",
+      "purpose": "Choose S3-compatible, HDFS, or local warehouse storage according to connector and runtime support."
+    },
+    {
+      "path": "getting-started/catalogs/volumes-stages-files.md",
+      "audience": "data-users",
+      "purpose": "Volume, stage, and governed FILE operations with current qualification limits"
+    },
+    {
+      "path": "getting-started/clients/cli-demo.mdx",
+      "audience": "application-developers",
+      "purpose": "Watch a local Pangrova walkthrough covering SQL, governed FILE data, indexes, analytics, and table maintenance"
+    },
+    {
+      "path": "getting-started/clients/cli.md",
+      "audience": "application-developers",
+      "purpose": "Interactive SQL shell and script mode"
+    },
+    {
+      "path": "getting-started/clients/jdbc.md",
+      "audience": "application-developers",
+      "purpose": "JDBC driver, connection strings, and pooling"
+    },
+    {
+      "path": "getting-started/clients/rest-api.md",
+      "audience": "application-developers",
+      "purpose": "Query submission, lifecycle, and error endpoints"
+    },
+    {
+      "path": "getting-started/clients/rest-catalog-api.md",
+      "audience": "application-developers",
+      "purpose": "Iceberg-style REST catalog endpoints served by the Coordinator"
+    },
+    {
+      "path": "getting-started/connectors/iceberg.md",
+      "audience": "data-users",
+      "purpose": "Apache Iceberg connector configuration and feature support"
+    },
+    {
+      "path": "getting-started/connectors/index.md",
+      "audience": "data-users",
+      "purpose": "Choose between Iceberg, Paimon, and Lance, and understand the shared Connector SPI"
+    },
+    {
+      "path": "getting-started/connectors/lance.md",
+      "audience": "data-users",
+      "purpose": "Managed Lance Dataset connector: warehouse configuration, reads, writes, snapshots, and limits"
+    },
+    {
+      "path": "getting-started/connectors/paimon.md",
+      "audience": "data-users",
+      "purpose": "Apache Paimon connector configuration"
+    },
+    {
+      "path": "getting-started/project-positioning.md",
+      "audience": "architecture-readers",
+      "purpose": "Understand Pangrova's purpose, open lakehouse architecture, product boundary, and current qualification limits."
+    },
+    {
+      "path": "getting-started/quickstart.md",
+      "audience": "data-users",
+      "purpose": "Build Pangrova from source and run a first query"
+    },
+    {
+      "path": "getting-started/roadmap.md",
+      "audience": "contributors",
+      "purpose": "Planned production, open-format storage, clients, versioned datasets, multimodal data, retrieval and performance work"
+    },
+    {
+      "path": "guides/analytics-and-retrieval.md",
+      "audience": "data-users",
+      "purpose": "Use relational SQL, governed FILE references, vectors, and documented retrieval paths over lakehouse data."
+    },
+    {
+      "path": "guides/data-management.md",
+      "audience": "data-users",
+      "purpose": "Choose a lakehouse format and warehouse, register tables, write data, access governed files, and manage the data lifecycle."
+    },
+    {
+      "path": "guides/performance.md",
+      "audience": "data-users",
+      "purpose": "Diagnose query execution, choose workload-appropriate indexes, configure resources, and verify performance with reproducible evidence."
+    },
+    {
+      "path": "indexing/containment.md",
+      "audience": "data-users",
+      "purpose": "GIN index for composite value containment queries"
+    },
+    {
+      "path": "indexing/data-skipping/bitmap.md",
+      "audience": "data-users",
+      "purpose": "Roaring bitmap index for low-cardinality columns"
+    },
+    {
+      "path": "indexing/data-skipping/bloom-filter.md",
+      "audience": "data-users",
+      "purpose": "Probabilistic membership index for equality predicates"
+    },
+    {
+      "path": "indexing/data-skipping/ngram-bloom-filter.md",
+      "audience": "data-users",
+      "purpose": "N-gram bloom filter index for substring (LIKE) pattern matching"
+    },
+    {
+      "path": "indexing/data-skipping/sparse.md",
+      "audience": "data-users",
+      "purpose": "Sparse sampling index for range queries"
+    },
+    {
+      "path": "indexing/full-text.md",
+      "audience": "data-users",
+      "purpose": "INVERTED index for token-based full-text search with BM25 scoring"
+    },
+    {
+      "path": "indexing/index-ddl.md",
+      "audience": "data-users",
+      "purpose": "CREATE / DROP / ALTER / SHOW INDEX statements and the index type catalog"
+    },
+    {
+      "path": "indexing/index.md",
+      "audience": "data-users",
+      "purpose": "Index families, DDL and publication lifecycle, query use, and operational limits"
+    },
+    {
+      "path": "indexing/lookup/btree.md",
+      "audience": "data-users",
+      "purpose": "Sorted B-Tree index for range and equality queries"
+    },
+    {
+      "path": "indexing/lookup/hash.md",
+      "audience": "data-users",
+      "purpose": "Open-addressing hash index for fast equality lookups"
+    },
+    {
+      "path": "indexing/lookup/prefix.md",
+      "audience": "data-users",
+      "purpose": "Prefix index for prefix-based string matching"
+    },
+    {
+      "path": "indexing/spatial.md",
+      "audience": "data-users",
+      "purpose": "R-Tree index for bounding-box and geospatial predicates"
+    },
+    {
+      "path": "indexing/vector.md",
+      "audience": "data-users",
+      "purpose": "Native durable VECTOR indexes: HNSW, IVF-PQ, and DiskANN"
+    },
+    {
+      "path": "introduction.md",
+      "audience": "data-users",
+      "purpose": "Start using Pangrova, the open-source distributed SQL engine for open lakehouses. Find deployment, connectivity, storage, analytics, reference, and operations guides."
+    },
+    {
+      "path": "operations/day-2.md",
+      "audience": "operators",
+      "purpose": "Rolling upgrade, online DDL, disaster recovery, autoscaling, and operational procedures"
+    },
+    {
+      "path": "operations/game-day/index.md",
+      "audience": "operators",
+      "purpose": "Find the recovery runbook for an observed deployment problem and understand the staging qualification boundary."
+    },
+    {
+      "path": "operations/game-day/runbooks/clock-skew-runbook.md",
+      "audience": "operators",
+      "purpose": "Diagnose and recover from coordinator or metadata clock skew"
+    },
+    {
+      "path": "operations/game-day/runbooks/coordinator-failover-runbook.md",
+      "audience": "operators",
+      "purpose": "Diagnose and recover from coordinator failover"
+    },
+    {
+      "path": "operations/game-day/runbooks/disk-full-runbook.md",
+      "audience": "operators",
+      "purpose": "Diagnose and recover from exhausted worker storage"
+    },
+    {
+      "path": "operations/game-day/runbooks/metadata-partition-runbook.md",
+      "audience": "operators",
+      "purpose": "Diagnose and recover from metadata-store network partitions"
+    },
+    {
+      "path": "operations/game-day/runbooks/network-partition-runbook.md",
+      "audience": "operators",
+      "purpose": "Diagnose and recover from cluster network partitions"
+    },
+    {
+      "path": "operations/game-day/runbooks/worker-crash-runbook.md",
+      "audience": "operators",
+      "purpose": "Diagnose and recover from worker process crashes"
+    },
+    {
+      "path": "operations/index.md",
+      "audience": "operators",
+      "purpose": "Operational entry points, day-2 tasks, and failure recovery runbooks"
+    },
+    {
+      "path": "sql-reference/ddl.md",
+      "audience": "data-users",
+      "purpose": "CREATE / ALTER / DROP statements for catalogs, schemas, tables, views, and storage profiles"
+    },
+    {
+      "path": "sql-reference/dml.md",
+      "audience": "data-users",
+      "purpose": "INSERT, UPDATE, DELETE, MERGE, and COPY INTO statements"
+    },
+    {
+      "path": "sql-reference/feature-views.md",
+      "audience": "data-users",
+      "purpose": "Feature View compilation, snapshot export, and security boundaries"
+    },
+    {
+      "path": "sql-reference/functions/aggregate.md",
+      "audience": "data-users",
+      "purpose": "COUNT, SUM, AVG, MIN, MAX, MAX_BY, MIN_BY, STDDEV, APPROX_COUNT_DISTINCT"
+    },
+    {
+      "path": "sql-reference/functions/ai-functions.md",
+      "audience": "data-users",
+      "purpose": "AI_COMPLETE, AI_CLASSIFY, AI_EMBED, multimodal functions, model DDL, and backfill"
+    },
+    {
+      "path": "sql-reference/functions/array.md",
+      "audience": "data-users",
+      "purpose": "ARRAY construction, containment predicates, and element access"
+    },
+    {
+      "path": "sql-reference/functions/conditional.md",
+      "audience": "data-users",
+      "purpose": "CASE, COALESCE, null and Boolean truth tests, BETWEEN, IN, LIKE"
+    },
+    {
+      "path": "sql-reference/functions/date-time.md",
+      "audience": "data-users",
+      "purpose": "EXTRACT, INTERVAL arithmetic, and temporal literals"
+    },
+    {
+      "path": "sql-reference/functions/index.md",
+      "audience": "data-users",
+      "purpose": "Overview of Pangrova built-in function categories"
+    },
+    {
+      "path": "sql-reference/functions/map.md",
+      "audience": "data-users",
+      "purpose": "MAP construction and key access"
+    },
+    {
+      "path": "sql-reference/functions/math.md",
+      "audience": "data-users",
+      "purpose": "Arithmetic operators and numeric functions"
+    },
+    {
+      "path": "sql-reference/functions/spatial.md",
+      "audience": "data-users",
+      "purpose": "ST_ geospatial predicates and constructor functions"
+    },
+    {
+      "path": "sql-reference/functions/string.md",
+      "audience": "data-users",
+      "purpose": "CONCAT, UPPER, LOWER, SUBSTRING, TRIM, LENGTH, and text manipulation"
+    },
+    {
+      "path": "sql-reference/functions/struct.md",
+      "audience": "data-users",
+      "purpose": "STRUCT / ROW construction and field access"
+    },
+    {
+      "path": "sql-reference/functions/table-functions.md",
+      "audience": "data-users",
+      "purpose": "UNNEST, EXPLODE, POSEXPLODE, and GENERATE_SERIES table functions"
+    },
+    {
+      "path": "sql-reference/functions/vector-search.md",
+      "audience": "data-users",
+      "purpose": "ANN similarity search: distance functions, HNSW/IVFPQ indexes, hybrid search, RERANK BY"
+    },
+    {
+      "path": "sql-reference/functions/vector.md",
+      "audience": "data-users",
+      "purpose": "L2_DISTANCE, COSINE_DISTANCE, INNER_PRODUCT similarity functions"
+    },
+    {
+      "path": "sql-reference/functions/window.md",
+      "audience": "data-users",
+      "purpose": "ROW_NUMBER, RANK, LAG, LEAD, FIRST_VALUE, LAST_VALUE"
+    },
+    {
+      "path": "sql-reference/index.md",
+      "audience": "data-users",
+      "purpose": "How to interpret Pangrova SQL support and runtime requirements"
+    },
+    {
+      "path": "sql-reference/maintenance.md",
+      "audience": "data-users",
+      "purpose": "COMPACT, OPTIMIZE, VACUUM, ANALYZE, clustering, and stored procedures"
+    },
+    {
+      "path": "sql-reference/queries.md",
+      "audience": "data-users",
+      "purpose": "SELECT syntax, joins, aggregations, subqueries, CTEs, and advanced query features"
+    },
+    {
+      "path": "sql-reference/session.md",
+      "audience": "data-users",
+      "purpose": "Current SET behavior and request-scoped session context"
+    },
+    {
+      "path": "sql-reference/streaming.md",
+      "audience": "data-users",
+      "purpose": "Stream ingestion and dynamic table SQL"
+    },
+    {
+      "path": "sql-reference/versioning.md",
+      "audience": "data-users",
+      "purpose": "Time travel, branches, tags, snapshot metadata, and incremental reads"
+    },
+    {
+      "path": "testing/tpc-benchmark-methodology.md",
+      "audience": "contributors",
+      "purpose": "TPC-derived workload generation, execution, and acceptance evidence"
+    }
+  ],
+  "nonPublishedAssets": [
+    {
+      "path": "operations/game-day/tools/measure-recovery-time.sh",
+      "purpose": "Existing repository-only recovery measurement utility referenced by the historical exercise records. It is not an online documentation page or a precedent for new tools."
+    }
+  ]
+}

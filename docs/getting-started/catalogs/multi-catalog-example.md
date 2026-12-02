@@ -10,35 +10,34 @@ A complete example registering Iceberg and Paimon catalogs and querying across t
 
 ## End-to-End Example: Multi-Catalog Analytics
 
-This configuration and SQL walkthrough illustrates a multi-catalog evaluation. It requires reachable storage/metastore services and workload validation; completing it does not qualify a production deployment.
+Run this isolated local example after the configured standalone quickstart. Use fresh catalog names and unused warehouse directories on the Worker host. Distributed or object-store deployments must separately qualify the selected format/provider route.
 
 **Step 1: Register catalogs**
 
 ```sql
--- Iceberg catalog for historical analytics (S3 + Hive Metastore)
-CREATE CATALOG prod_iceberg
+-- Iceberg catalog on a fresh local warehouse
+CREATE CATALOG demo_iceberg
 USING iceberg
 WITH (
-  'type' = 'hive',
-  'warehouse' = 's3://data-lake-prod/iceberg',
-  'uri' = 'thrift://hive-metastore:9083'
+  'type' = 'hadoop',
+  'warehouse' = 'file:///tmp/pangrova-multi-iceberg'
 );
 
 -- Paimon catalog for real-time streaming data
-CREATE CATALOG prod_paimon
+CREATE CATALOG demo_paimon
 USING paimon
 WITH (
-  'warehouse' = 's3://data-lake-prod/paimon'
+  'warehouse' = 'file:///tmp/pangrova-multi-paimon'
 );
 ```
 
 **Step 2: Create schemas and tables**
 
 ```sql
-CREATE SCHEMA prod_iceberg.analytics;
-CREATE SCHEMA prod_paimon.realtime;
+CREATE SCHEMA demo_iceberg.analytics;
+CREATE SCHEMA demo_paimon.realtime;
 
-CREATE TABLE prod_iceberg.analytics.dim_customers (
+CREATE TABLE demo_iceberg.analytics.dim_customers (
   customer_id VARCHAR,
   name VARCHAR,
   email VARCHAR,
@@ -47,7 +46,7 @@ CREATE TABLE prod_iceberg.analytics.dim_customers (
   created_at TIMESTAMP
 ) PARTITIONED BY (region);
 
-CREATE TABLE prod_paimon.realtime.live_orders (
+CREATE TABLE demo_paimon.realtime.live_orders (
   order_id BIGINT,
   customer_id VARCHAR,
   amount DECIMAL(10, 2),
@@ -56,7 +55,19 @@ CREATE TABLE prod_paimon.realtime.live_orders (
 ) PARTITIONED BY (status);
 ```
 
-**Step 3: Cross-catalog join**
+**Step 3: Insert sample rows and join**
+
+```sql
+INSERT INTO demo_iceberg.analytics.dim_customers VALUES
+  ('c1', 'Alice', 'alice@example.com', 'east', 'gold', TIMESTAMP '2024-06-01 00:00:00');
+
+INSERT INTO demo_paimon.realtime.live_orders VALUES
+  (1, 'c1', 10.00, TIMESTAMP '2024-06-02 00:00:00', 'paid'),
+  (2, 'c1', 20.00, TIMESTAMP '2024-06-03 00:00:00', 'paid');
+```
+
+The expected aggregate over these sample rows is Alice, gold, 2 orders and
+30.00 spend. Verify the returned result and actual connector deployment.
 
 ```sql
 SELECT
@@ -64,8 +75,8 @@ SELECT
   c.tier,
   COUNT(o.order_id) AS recent_orders,
   SUM(o.amount) AS recent_spend
-FROM prod_paimon.realtime.live_orders o
-JOIN prod_iceberg.analytics.dim_customers c
+FROM demo_paimon.realtime.live_orders o
+JOIN demo_iceberg.analytics.dim_customers c
   ON o.customer_id = c.customer_id
 WHERE o.order_time >= TIMESTAMP '2024-06-01 00:00:00'
 GROUP BY c.name, c.tier
@@ -73,18 +84,19 @@ ORDER BY recent_spend DESC
 LIMIT 20;
 ```
 
-**Step 4: Table maintenance**
+**Step 4: Inspect and maintain the tables**
+
+Maintenance requires the current controlled-table policy and appropriate authorization.
 
 ```sql
 -- Compact small files in the Iceberg table
-CALL prod_iceberg.compact('analytics.dim_customers');
+CALL demo_iceberg.compact('analytics.dim_customers');
 
--- Expire snapshots older than the cutoff (epoch milliseconds), retaining the last 5.
--- Choose a retention policy appropriate to readers, branches, and recovery needs.
-CALL prod_iceberg.expire_snapshots('analytics.dim_customers', 5, 1704067200000);
+-- Preview the policy-admitted expiration with a positional dry-run flag.
+CALL demo_iceberg.expire_snapshots('analytics.dim_customers', 10, 1704067200000, true);
 
 -- Check catalog status
 SHOW CATALOGS;
-DESCRIBE CATALOG prod_iceberg;
-DESCRIBE CATALOG prod_paimon;
+DESCRIBE CATALOG demo_iceberg;
+DESCRIBE CATALOG demo_paimon;
 ```

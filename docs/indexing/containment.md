@@ -5,9 +5,7 @@ description: "GIN index for composite value containment queries"
 
 # Containment (GIN) Index
 
-A GIN (Generalized Inverted Index) index maps each element of composite values —
-arrays, maps — to the rows containing it. Containment predicates resolve element
-membership through posting lists instead of scanning values.
+The JVM GIN provider extracts elements from a composite value's text representation and evaluates file-wide membership. It does not guarantee same-row co-occurrence or Native indexed scans. SQL containment semantics are independent.
 
 ## When to Use
 
@@ -28,7 +26,7 @@ WITH ('gin.store_positions' = 'false');
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `gin.store_positions` | `false` | Store posting-list positions for direct row access |
+| `gin.store_positions` | `false` | Store artifact positions; no Native direct-row lookup guarantee |
 
 ## Query Behavior
 

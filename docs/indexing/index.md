@@ -13,12 +13,14 @@ an index family and understanding the shared publication lifecycle.
 
 | Family | Types | Best for |
 |---|---|---|
-| Data skipping | [BLOOM_FILTER](data-skipping/bloom-filter.md), [NGRAM_BLOOM_FILTER](data-skipping/ngram-bloom-filter.md), [BITMAP](data-skipping/bitmap.md), [SPARSE](data-skipping/sparse.md) | Excluding files or row groups before reading payload data |
-| Lookup | [BTREE](lookup/btree.md), [HASH](lookup/hash.md), [PREFIX](lookup/prefix.md) | Equality, range, and prefix predicates with direct row access |
-| Full-text | [INVERTED](full-text.md) | Token and phrase search |
+| Data skipping | [BLOOM_FILTER](data-skipping/bloom-filter.md), [NGRAM_BLOOM_FILTER](data-skipping/ngram-bloom-filter.md), [BITMAP](data-skipping/bitmap.md), [SPARSE](data-skipping/sparse.md) | File-level membership and ordered-summary artifact families |
+| Lookup | [BTREE](lookup/btree.md), [HASH](lookup/hash.md), [PREFIX](lookup/prefix.md) | Equality, range, and prefix predicate artifact families |
+| Full-text | [INVERTED](full-text.md) | Token-based retrieval and BM25 scoring |
 | Containment | [GIN](containment.md) | Array, map, and composite-value membership |
 | Spatial | [R_TREE](spatial.md) | Bounding-box and geospatial predicates |
 | Vector | [VECTOR](vector.md) | Approximate nearest-neighbor search with a bound retrieval plan |
+
+The current Native scalar hint path consumes eligible BLOOM_FILTER and single-column BTREE artifacts to prune whole data files. Other JVM artifact strategies do not imply direct row lookup or Native scan acceleration. Native vector and full-text retrieval require distinct plan and generation bindings.
 
 The DDL surface is shared; options depend on `USING <type>`. See
 [Index DDL](index-ddl.md) for `CREATE`, `DROP`, `ALTER`, and `SHOW INDEX` syntax.
@@ -38,7 +40,7 @@ published generation, and the actual query plan.
 
 ## Query eligibility
 
-- Split pruning requires a `READY` index bound to the scan's table identity, snapshot,
+- Pangrova index-based pruning requires a `READY` index bound to the scan's table identity, snapshot,
   predicate shape and exact indexed-column schema fingerprint.
 - Missing connector schema evidence or a fingerprint mismatch excludes the index.
   A proven mismatch is durably fenced; ambiguous multi-scan schemas fail closed.

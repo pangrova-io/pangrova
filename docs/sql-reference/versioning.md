@@ -194,7 +194,7 @@ SHOW FILES FROM prod.analytics.orders;
 
 ## Incremental Read
 
-Read only the changes between two snapshots.
+Read appended rows over an eligible retained snapshot interval, not a complete change log of arbitrary updates and deletes.
 
 ### Syntax
 
@@ -209,7 +209,7 @@ CHANGES BETWEEN SNAPSHOT from_snapshot AND to_snapshot
 **Example:**
 
 ```sql
--- Read changes between two snapshots
+-- Read appended rows between retained snapshots
 SELECT event_id, event_type, amount
 FROM prod.analytics.events
 CHANGES BETWEEN SNAPSHOT 100 AND 200

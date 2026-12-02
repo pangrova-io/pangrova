@@ -15,6 +15,7 @@ Coordinator and Worker accept the same OpenTelemetry settings in their respectiv
 | `observability.enabled` | bool | `true` | Enable the observability module (feature flag, shared by coordinator and worker) |
 | `observability.service-name` | string | — | OTel service name for this process (e.g. `"pangrova-worker"`) |
 | `observability.otlp-endpoint` | string | — | OTel OTLP exporter endpoint URL (e.g. `http://otel-collector:4317`) |
+| `observability.deployment-environment` | string | `production` | Environment used for sampling defaults |
 | `observability.sampling.probability` | number | 0.01 in production, 1.0 otherwise | Fraction of traces recorded with probability sampling |
 | `observability.sampling.strategy` | string | `PROBABILITY` | `PROBABILITY` or `RATE_LIMITING` |
 | `observability.sampling.traces-per-second` | number | 1 | Positive token refill rate for rate-limited root traces |

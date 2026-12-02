@@ -5,7 +5,7 @@ description: "SELECT syntax, joins, aggregations, subqueries, CTEs, and advanced
 
 # Queries
 
-Complete reference for query statements in Pangrova, with practical examples against the sample lakehouse tables.
+Reference for Pangrova query statements and their execution boundaries. Examples assume the specified catalog, tables, and columns exist in an eligible connector.
 
 
 **Example tables used throughout this guide:**
@@ -518,12 +518,12 @@ QUALIFY window_condition;
 -- Keep only the latest order per user
 SELECT user_id, order_id, amount, order_date
 FROM prod.analytics.orders
-QUALIFY ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY order_date DESC) = 1;
+QUALIFY ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY order_date DESC, order_id DESC) = 1;
 ```
 
 ## TABLESAMPLE
 
-Return a random sample of rows from a table.
+TABLESAMPLE syntax is recognized. Existing coverage does not establish exact physical sampling distribution or repeatability across formats and executions. Do not rely on REPEATABLE as an immutable dataset membership contract.
 
 ```sql
 SELECT columns
@@ -534,11 +534,11 @@ FROM table TABLESAMPLE {BERNOULLI | SYSTEM} (percentage)
 **Example:**
 
 ```sql
--- Sample ~10% of rows (Bernoulli: row-level sampling)
+-- Request a 10 percent sample
 SELECT * FROM prod.analytics.events
 TABLESAMPLE BERNOULLI (10);
 
--- System-level sampling with reproducible seed
+-- Request SYSTEM sampling with a seed; reproducibility requires qualification
 SELECT * FROM prod.analytics.events
 TABLESAMPLE SYSTEM (5) REPEATABLE (42);
 ```
@@ -590,6 +590,8 @@ UNPIVOT (revenue FOR quarter IN (q1_revenue, q2_revenue, q3_revenue, q4_revenue)
 
 ## WITH RECURSIVE (Recursive CTE)
 
+The implementation expands one anchor evaluation and up to 15 recursive levels. It is not an unbounded fixed-point engine; deeper rows are not returned.
+
 ```sql
 WITH RECURSIVE cte_name [(columns)] AS (
     -- Anchor member
@@ -620,5 +622,5 @@ SELECT * FROM org_tree ORDER BY level, name;
 **Notes:**
 - The recursive member must be combined with the anchor by `UNION ALL`
 - Apply `ORDER BY`, `LIMIT`, and `OFFSET` in the query that consumes the recursive CTE
-- The planner resolves the fixed point into up to 16 iterations (one anchor execution and 15 recursive steps) and executes each iteration through the native engine; rows from iterations beyond that bound are not returned
+- The planner expands up to 16 levels (one anchor plus 15 recursive steps).
 - `UNION` (distinct), `SEARCH DEPTH FIRST/BREADTH FIRST`, and `CYCLE` clauses are rejected with an explicit planner error because the native execution layer has no operator for them

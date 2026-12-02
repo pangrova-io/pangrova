@@ -53,7 +53,7 @@ WITH (
 | `hadoop` | File-system based catalog (default) | `warehouse` |
 | `hive` | Hive Metastore backed catalog | `warehouse`, `uri` |
 | `rest` | REST catalog (e.g., Polaris, Unity) | `uri` |
-| `jdbc` | JDBC backed catalog | `uri`, `jdbc.user`, `jdbc.password` |
+| `jdbc` | JDBC backed catalog | `warehouse`, `uri`, `jdbc.user`, `jdbc.password` |
 
 For a PostgreSQL-backed JDBC catalog, a query that names a table using its exact catalog spelling can resolve it without enumerating the namespace. The planner still binds the selected snapshot and authorizes the source. Case-insensitive aliases use the catalog spelling.
 
@@ -79,7 +79,7 @@ current table has a different schema.
 | COMPACT / OPTIMIZE | Connector procedures and standalone statement | `CALL catalog.compact(...)` performs compaction; the standalone SQL statement uses the controlled maintenance backend |
 | Clustering | Native sort declaration or interleaved keys | [Bounded Iceberg v2 rewrite](../../sql-reference/maintenance.md#clustering) with Worker staging and fenced Coordinator publication |
 | CDC | Append and bounded row mutations | [CDC SQL](../../sql-reference/streaming.md) lists the table, source partition, and row-image requirements |
-| VACUUM | Connector procedures only by default | Standalone `VACUUM` invokes orphan cleanup with a 24-hour cutoff, not snapshot expiration; use `CALL ...remove_orphan_files` / `expire_snapshots` |
+| VACUUM | Connector procedures only by default | Standalone VACUUM uses the controlled table's orphan-cleanup policy age (connector minimum 24 hours), not snapshot expiration. Procedure execution and a reported candidate count are not proof of physical object deletion. |
 | Hidden partitioning | Supported | year/month/day/hour/bucket/truncate transforms |
 | Metadata tables | Partially supported | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, and supported projections of `$files`/`$entries`. |
 
