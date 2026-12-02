@@ -76,7 +76,7 @@ class IcebergPartitionMetadataTest extends SqlE2ETestBase {
                     "record_count", "file_size_in_bytes", "column_sizes", "value_counts", "null_value_counts",
                     "nan_value_counts", "lower_bounds", "upper_bounds", "key_metadata", "split_offsets",
                     "equality_ids", "sort_order_id", "first_row_id", "referenced_data_file",
-                    "content_offset", "content_size_in_bytes");
+                    "content_offset", "content_size_in_bytes", "readable_metrics");
             assertThat(row.getRaw("partition")).isInstanceOf(java.util.Map.class);
             var partition = (java.util.Map<?, ?>) row.getRaw("partition");
             assertThat(partition.size()).isEqualTo(1);
@@ -135,11 +135,47 @@ class IcebergPartitionMetadataTest extends SqlE2ETestBase {
         assertFileRows(iceberg, org.apache.iceberg.MetadataTableType.FILES);
     }
 
+    @Test
+    void readableMetricsUseSourceIdsAcrossRenameAndPrimitivePromotion() {
+        sqlRunner.executeDdl("CREATE TABLE " + table()
+                + " (old_id INTEGER, reading REAL) TBLPROPERTIES ('format-version' = '2')");
+        var iceberg = new HadoopTables(new Configuration()).load(
+                icebergWarehouse().resolve("default").resolve(tableName).toString());
+        var intType = org.apache.iceberg.types.Types.IntegerType.get();
+        var floatType = org.apache.iceberg.types.Types.FloatType.get();
+        var bounds = java.util.Map.of(
+                1, org.apache.iceberg.types.Conversions.toByteBuffer(intType, -7),
+                2, org.apache.iceberg.types.Conversions.toByteBuffer(floatType, 1.25f));
+        var file = org.apache.iceberg.DataFiles.builder(iceberg.spec())
+                .withPath(iceberg.location() + "/data/metrics.parquet").withFileSizeInBytes(100).withRecordCount(1)
+                .withMetrics(new org.apache.iceberg.Metrics(1L, null, java.util.Map.of(1, 1L, 2, 1L),
+                        null, null, bounds, bounds)).build();
+        iceberg.newAppend().appendFile(file).commit();
+        iceberg.updateSchema().renameColumn("old_id", "new_id")
+                .updateColumn("old_id", org.apache.iceberg.types.Types.LongType.get())
+                .updateColumn("reading", org.apache.iceberg.types.Types.DoubleType.get())
+                .addColumn("missing", org.apache.iceberg.types.Types.StringType.get()).commit();
+        for (String selector : List.of("files", "entries")) {
+            var rows = sqlRunner.execute("SELECT * FROM " + table() + "$" + selector);
+            assertThat(rows).singleElement().satisfies(row -> {
+                var metrics = (java.util.Map<?, ?>) row.getRaw("readable_metrics");
+                assertThat(metrics.containsKey("old_id")).isFalse();
+                var renamed = (java.util.Map<?, ?>) metrics.get("new_id");
+                assertThat(renamed.get("lower_bound")).isEqualTo(-7L);
+                assertThat(renamed.get("value_count")).isEqualTo(1L);
+                var reading = (java.util.Map<?, ?>) metrics.get("reading");
+                assertThat(reading.get("upper_bound")).isEqualTo(1.25d);
+                var missing = (java.util.Map<?, ?>) metrics.get("missing");
+                assertThat(missing.values()).allMatch(java.util.Objects::isNull);
+            });
+        }
+    }
+
     private void assertFileRows(org.apache.iceberg.Table iceberg,
             org.apache.iceberg.MetadataTableType metadataType) throws Exception {
         var sdk = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(iceberg, metadataType);
         var columns = sdk.schema().columns().stream().map(org.apache.iceberg.types.Types.NestedField::name)
-                .filter(name -> !name.equals("readable_metrics")).toList();
+                .toList();
         var schema = sdk.schema().select(columns);
         var expected = new java.util.HashMap<String, Object>();
         try (var tasks = sdk.newScan().select(columns).planFiles()) {

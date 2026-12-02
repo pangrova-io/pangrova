@@ -291,7 +291,7 @@ void PangrovaVeloxDataSource::addSplit(
           splitConfig.system_table_iceberg_format_version, splitConfig.system_table_iceberg_child_spec_id,
           splitConfig.system_table_iceberg_child_content,
           *splitConfig.system_table == split::SystemTableKind::ICEBERG_ENTRIES,
-          splitConfig.system_table_iceberg_partition_specs};
+          splitConfig.system_table_iceberg_partition_specs, splitConfig.system_table_iceberg_metric_fields};
       iceberg_file_reader_ = std::make_unique<IcebergManifestEntryReader>(unit, output_type_, pool_, reads);
     } else if (*splitConfig.system_table == split::SystemTableKind::PAIMON_FILES) {
       if (splitConfig.file_format != split::FileFormatType::METADATA_AVRO) {

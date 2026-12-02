@@ -749,7 +749,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         detail.system_table().iceberg_manifest_list_length() != 0 ||
         !detail.system_table().iceberg_manifest_list_sha256().empty() ||
         detail.system_table().iceberg_child_spec_id() != 0 ||
-        detail.system_table().iceberg_child_content() != 0)) {
+        detail.system_table().iceberg_child_content() != 0 ||
+        detail.system_table().iceberg_readable_metric_fields_size() != 0)) {
       throw std::runtime_error("Non-Iceberg files split has child manifest identity");
     }
     if (!paimonFiles && detail.system_table().has_paimon_files()) {
@@ -854,6 +855,16 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         config.system_table_iceberg_manifest_list_sha256 =
             system.iceberg_manifest_list_sha256();
         config.system_table_iceberg_child_spec_id = system.iceberg_child_spec_id();
+        std::unordered_set<int32_t> metricIds;
+        std::unordered_set<std::string> metricNames;
+        for (const auto& field : system.iceberg_readable_metric_fields()) {
+          if (field.source_field_id() <= 0 || field.name().empty() || field.iceberg_type().empty() ||
+              !metricIds.insert(field.source_field_id()).second || !metricNames.insert(field.name()).second) {
+            throw std::runtime_error("Invalid Iceberg readable metric source field");
+          }
+          config.system_table_iceberg_metric_fields.push_back(
+              {field.source_field_id(), field.name(), field.iceberg_type()});
+        }
         config.system_table_iceberg_child_content = system.iceberg_child_content();
         config.system_table_iceberg_partition_specs = parseManifestPartitionSpecs(system);
         if (std::none_of(config.system_table_iceberg_partition_specs.begin(),

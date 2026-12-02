@@ -326,6 +326,14 @@ message PaimonFilesReadContext {
   repeated FileSelection files = 4;
 }
 
+// Source field selected by Iceberg's readable_metrics schema. The name is the
+// SDK's full column name, including list/map and nested struct path components.
+message IcebergReadableMetricField {
+  int32 source_field_id = 1;
+  string name = 2;
+  string iceberg_type = 3;
+}
+
 message SystemTableSplitDetail {
   enum Kind {
     KIND_UNSPECIFIED = 0;
@@ -374,6 +382,7 @@ message SystemTableSplitDetail {
   int32 iceberg_child_spec_id = 17;
   int32 iceberg_child_content = 18;
   PaimonFilesReadContext paimon_files = 19;
+  repeated IcebergReadableMetricField iceberg_readable_metric_fields = 20;
 }
 
 // Immutable identity of the exact catalog deployment authorized by the

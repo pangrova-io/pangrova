@@ -284,6 +284,9 @@ final class IcebergReadBinder {
         for (var spec : files.manifestSelection().protocolPartitionSpecs()) {
             identity.append('\0').append(java.util.HexFormat.of().formatHex(spec.toByteArray()));
         }
+        for (var metric : files.metricFields()) {
+            identity.append('\0').append(java.util.HexFormat.of().formatHex(metric.toByteArray()));
+        }
         if (files.entries()) {
             identity.append("\0entries");
         }

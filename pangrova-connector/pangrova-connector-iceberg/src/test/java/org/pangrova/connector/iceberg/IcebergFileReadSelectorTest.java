@@ -67,17 +67,17 @@ class IcebergFileReadSelectorTest {
             assertThat(empty.manifests()).isEmpty();
             var files = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table,
                     org.apache.iceberg.MetadataTableType.FILES);
-            var physicalColumns = files.schema().columns().stream().map(Types.NestedField::name)
-                    .filter(column -> !column.equals("readable_metrics")).toList();
+            var sdkColumns = files.schema().columns().stream().map(Types.NestedField::name)
+                    .toList();
             assertThat(empty.typedColumns()).isEqualTo(IcebergTypeMapper.toPangrovaColumns(
-                    files.schema().select(physicalColumns)));
-            assertThat(metadata.getColumnHandles(SESSION, empty)).containsOnlyKeys(physicalColumns);
-            metadata.validateColumnAccess(SESSION, empty, physicalColumns);
+                    files.schema().select(sdkColumns)));
+            assertThat(metadata.getColumnHandles(SESSION, empty)).containsOnlyKeys(sdkColumns);
+            metadata.validateColumnAccess(SESSION, empty, sdkColumns);
             metadata.validateColumnAccess(SESSION, empty, List.of("FILE_PATH"));
             assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, empty,
-                    List.of("readable_metrics")))
+                    List.of("unknown_metrics")))
                     .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("readable_metrics");
+                    .hasMessageContaining("unknown_metrics");
 
             var emptySource = manager.getSplits(ConnectorTransactionHandle.empty(), SESSION,
                     empty, DynamicFilter.ALL, Constraint.EMPTY);
@@ -98,6 +98,12 @@ class IcebergFileReadSelectorTest {
                 var splits = source.getNextBatch(10);
                 assertThat(splits).singleElement().isInstanceOf(IcebergFileTableSplit.class);
                 DataSplit split = DataSplit.parseFrom(CanonicalConnectorSplit.from(splits.get(0)).toByteArray());
+                assertThat(DataSplitProtoCodec.fileDetail(split).getSystemTable().getIcebergReadableMetricFieldsList())
+                        .singleElement().satisfies(field -> {
+                            assertThat(field.getSourceFieldId()).isOne();
+                            assertThat(field.getName()).isEqualTo("id");
+                            assertThat(field.getIcebergType()).isEqualTo("long");
+                        });
                 assertThat(split.getSourceSnapshot())
                         .isEqualTo(selected.manifestSelection().manifestListLocation());
                 assertThat(split.getDataObjectId()).isEqualTo(selected.manifests().get(0).uri());
@@ -142,13 +148,12 @@ class IcebergFileReadSelectorTest {
             assertThat(selected.entries()).isTrue();
             assertThat(selected.typedColumns().stream().map(c -> c.name()).toList())
                     .containsExactly("status", "snapshot_id", "sequence_number",
-                            "file_sequence_number", "data_file");
+                            "file_sequence_number", "data_file", "readable_metrics");
             metadata.validateColumnAccess(SESSION, selected, List.of("DATA_FILE"));
             var entries = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table,
                     org.apache.iceberg.MetadataTableType.ENTRIES);
             assertThat(selected.typedColumns()).isEqualTo(IcebergTypeMapper.toPangrovaColumns(
-                    entries.schema().select("status", "snapshot_id", "sequence_number",
-                            "file_sequence_number", "data_file")));
+                    entries.schema()));
             assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, selected,
                     List.of("record_count"))).isInstanceOf(UnsupportedOperationException.class);
             var binding = metadata.bindRead(SESSION, selected);

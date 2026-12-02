@@ -1,7 +1,10 @@
 #include "engine/velox/connector/IcebergManifestEntryReader.h"
+#include "engine/velox/connector/IcebergMetricBounds.h"
 #include "engine/velox/connector/IcebergPartitionProjection.h"
 
 #include <algorithm>
+#include <array>
+#include <unordered_map>
 #include <charconv>
 #include <limits>
 #include <optional>
@@ -118,6 +121,7 @@ const folly::dynamic& nonNullAvroSchema(const folly::dynamic& schema) {
 
 struct MetricMapField {
   const char* name;
+  const char* readableName;
   int fieldId;
   int keyId;
   int valueId;
@@ -125,12 +129,12 @@ struct MetricMapField {
 };
 
 constexpr MetricMapField kMetricMaps[] = {
-    {"column_sizes", 108, 117, 118, false},
-    {"value_counts", 109, 119, 120, false},
-    {"null_value_counts", 110, 121, 122, false},
-    {"nan_value_counts", 137, 138, 139, false},
-    {"lower_bounds", 125, 126, 127, true},
-    {"upper_bounds", 128, 129, 130, true}};
+    {"column_sizes", "column_size", 108, 117, 118, false},
+    {"value_counts", "value_count", 109, 119, 120, false},
+    {"null_value_counts", "null_value_count", 110, 121, 122, false},
+    {"nan_value_counts", "nan_value_count", 137, 138, 139, false},
+    {"lower_bounds", "lower_bound", 125, 126, 127, true},
+    {"upper_bounds", "upper_bound", 128, 129, 130, true}};
 
 const MetricMapField* metricMapField(std::string_view name) {
   for (const auto& field : kMetricMaps) {
@@ -339,6 +343,100 @@ facebook::velox::VectorPtr mapColumn(const std::vector<FileRow>& rows,
   return std::make_shared<MapVector>(pool, type, nulls, rows.size(), offsets, sizes, keys, values);
 }
 
+size_t metricIndex(std::string_view name) {
+  for (size_t index = 0; index < std::size(kMetricMaps); ++index) {
+    if (name == kMetricMaps[index].readableName) return index;
+  }
+  throw std::runtime_error("Invalid Iceberg readable metric: " + std::string(name));
+}
+
+using MetricFieldIndex = std::unordered_map<std::string_view, const split::IcebergMetricField*>;
+
+MetricFieldIndex indexMetricFields(const std::vector<split::IcebergMetricField>& fields) {
+  MetricFieldIndex result;
+  for (const auto& field : fields) result.emplace(field.name, &field);
+  return result;
+}
+
+void validateReadableMetrics(const facebook::velox::TypePtr& type,
+    const std::vector<split::IcebergMetricField>& fields, const folly::dynamic& writerSchema) {
+  using namespace facebook::velox;
+  if (!type->isRow()) throw std::runtime_error("Invalid Iceberg readable_metrics declaration");
+  const auto& output = type->asRow();
+  const auto definitions = indexMetricFields(fields);
+  std::unordered_set<std::string> names;
+  std::array<bool, std::size(kMetricMaps)> checked{};
+  for (size_t col = 0; col < output.size(); ++col) {
+    const auto definition = definitions.find(output.nameOf(col));
+    if (definition == definitions.end() || !names.insert(output.nameOf(col)).second ||
+        !output.childAt(col)->isRow()) {
+      throw std::runtime_error("Unbound Iceberg readable_metrics source column: " + output.nameOf(col));
+    }
+    const auto& metrics = output.childAt(col)->asRow();
+    std::unordered_set<size_t> seen;
+    for (size_t index = 0; index < metrics.size(); ++index) {
+      const auto pos = metricIndex(metrics.nameOf(index));
+      if (!seen.insert(pos).second) throw std::runtime_error("Duplicate Iceberg readable metric");
+      if (!checked[pos]) {
+        validateMetricMapSchema(writerSchema, kMetricMaps[pos]);
+        checked[pos] = true;
+      }
+      if (kMetricMaps[pos].binary) validateIcebergMetricType(definition->second->type, metrics.childAt(index));
+      else if (!metrics.childAt(index)->equivalent(*BIGINT())) {
+        throw std::runtime_error("Invalid Iceberg readable metric count type");
+      }
+    }
+  }
+}
+
+facebook::velox::RowVectorPtr readableMetrics(const std::vector<FileRow>& rows,
+    const facebook::velox::RowTypePtr& type, const std::vector<split::IcebergMetricField>& fields,
+    facebook::velox::memory::MemoryPool* pool) {
+  using namespace facebook::velox;
+  const auto definitions = indexMetricFields(fields);
+  struct Destination {
+    const split::IcebergMetricField* field;
+    VectorPtr output;
+  };
+  std::array<std::unordered_map<int32_t, Destination>, std::size(kMetricMaps)> targets;
+  std::vector<VectorPtr> columns;
+  for (size_t col = 0; col < type->size(); ++col) {
+    const auto* field = definitions.at(type->nameOf(col));
+    const auto& metrics = type->childAt(col)->asRow();
+    std::vector<VectorPtr> metricColumns;
+    for (size_t index = 0; index < metrics.size(); ++index) {
+      auto output = BaseVector::create(metrics.childAt(index), rows.size(), pool);
+      output->setNulls(AlignedBuffer::allocate<bool>(rows.size(), pool, bits::kNull));
+      targets[metricIndex(metrics.nameOf(index))].emplace(field->id, Destination{field, output});
+      metricColumns.push_back(std::move(output));
+    }
+    columns.push_back(std::make_shared<RowVector>(pool, type->childAt(col), nullptr,
+        rows.size(), std::move(metricColumns)));
+  }
+  for (size_t pos = 0; pos < targets.size(); ++pos) {
+    if (targets[pos].empty()) continue;
+    const auto& metric = kMetricMaps[pos];
+    auto map = mapColumn(rows, metric.binary ? MAP(INTEGER(), VARBINARY()) : MAP(INTEGER(), BIGINT()), metric, pool);
+    const auto* values = map->as<MapVector>();
+    const auto* keys = values->mapKeys()->asFlatVector<int32_t>();
+    for (vector_size_t row = 0; row < values->size(); ++row) {
+      for (auto at = values->offsetAt(row); at < values->offsetAt(row) + values->sizeAt(row); ++at) {
+        const auto found = targets[pos].find(keys->valueAt(at));
+        if (found == targets[pos].end()) continue;
+        const auto& target = found->second;
+        if (metric.binary) {
+          const auto bytes = values->mapValues()->asFlatVector<StringView>()->valueAt(at);
+          setIcebergMetricBound(target.field->type, {bytes.data(), bytes.size()}, target.output, row);
+        } else {
+          target.output->asFlatVector<int64_t>()->set(row,
+              values->mapValues()->asFlatVector<int64_t>()->valueAt(at));
+        }
+      }
+    }
+  }
+  return std::make_shared<RowVector>(pool, type, nullptr, rows.size(), std::move(columns));
+}
+
 FileRow decodeLiveEntry(const folly::dynamic& entry,
     int32_t specId, int32_t manifestContent) {
   if (!entry.isObject() || !entry.count("data_file") ||
@@ -380,12 +478,18 @@ FileRow decodeLiveEntry(const folly::dynamic& entry,
 facebook::velox::RowVectorPtr projectFileRows(const std::vector<FileRow>& rows,
     const facebook::velox::RowTypePtr& outputType,
     facebook::velox::memory::MemoryPool* pool,
-    const IcebergPartitionProjection* partitionProjection) {
+    const IcebergPartitionProjection* partitionProjection,
+    const std::vector<split::IcebergMetricField>& fields) {
   std::vector<facebook::velox::VectorPtr> columns;
   columns.reserve(outputType->size());
   for (size_t column = 0; column < outputType->size(); ++column) {
     const auto& name = outputType->nameOf(column);
     const auto type = outputType->childAt(column);
+    if (name == "readable_metrics") {
+      columns.push_back(readableMetrics(rows,
+          std::dynamic_pointer_cast<const facebook::velox::RowType>(type), fields, pool));
+      continue;
+    }
     if (name == "partition") {
       std::vector<const folly::dynamic*> partitions;
       partitions.reserve(rows.size());
@@ -460,11 +564,16 @@ facebook::velox::RowVectorPtr projectFileRows(const std::vector<FileRow>& rows,
 }
 
 void validateFileOutput(const facebook::velox::RowTypePtr& outputType,
-    const folly::dynamic& writerSchema) {
+    const folly::dynamic& writerSchema,
+    const std::vector<split::IcebergMetricField>* fields) {
   using facebook::velox::TypeKind;
   std::unordered_set<std::string> names;
   for (size_t index = 0; index < outputType->size(); ++index) {
     const auto& name = outputType->nameOf(index);
+    if (name == "readable_metrics" && fields && names.insert(name).second) {
+      validateReadableMetrics(outputType->childAt(index), *fields, writerSchema);
+      continue;
+    }
     const auto* metric = metricMapField(name);
     const auto expected = name == "partition" ? TypeKind::ROW
         : metric ? TypeKind::MAP
@@ -509,7 +618,7 @@ IcebergManifestEntryReader::IcebergManifestEntryReader(const IcebergManifestEntr
     : spec_id_(unit.specId), manifest_content_(unit.manifestContent),
       format_version_(unit.formatVersion), entries_(unit.entries),
       snapshot_sequence_number_(static_cast<int64_t>(unit.sequenceNumber)),
-      output_type_(std::move(outputType)), pool_(pool) {
+      metric_fields_(unit.metricFields), output_type_(std::move(outputType)), pool_(pool) {
   const auto& childUri = unit.child.uri;
   const auto& listUri = unit.list.uri;
   const auto childLength = unit.child.length;
@@ -562,7 +671,7 @@ IcebergManifestEntryReader::~IcebergManifestEntryReader() = default;
 
 void IcebergManifestEntryReader::validateOutputSchema() const {
   if (!entries_) {
-    validateFileOutput(output_type_, child_->writerSchema());
+    validateFileOutput(output_type_, child_->writerSchema(), &metric_fields_);
     return;
   }
   using facebook::velox::TypeKind;
@@ -573,7 +682,9 @@ void IcebergManifestEntryReader::validateOutputSchema() const {
     if (!names.insert(name).second) throw std::runtime_error("Duplicate Iceberg entry output");
     if (name == "data_file" && type->kind() == TypeKind::ROW) {
       validateFileOutput(std::dynamic_pointer_cast<const facebook::velox::RowType>(type),
-          child_->writerSchema());
+          child_->writerSchema(), nullptr);
+    } else if (name == "readable_metrics") {
+      validateReadableMetrics(type, metric_fields_, child_->writerSchema());
     } else if ((name == "status" && type->kind() == TypeKind::INTEGER) ||
         ((name == "snapshot_id" || name == "sequence_number" || name == "file_sequence_number") &&
          type->kind() == TypeKind::BIGINT)) {
@@ -649,15 +760,20 @@ facebook::velox::RowVectorPtr IcebergManifestEntryReader::next(uint64_t maxRows)
     }
   }
   if (rows.empty()) return nullptr;
-  if (!entries_) return projectFileRows(rows, output_type_, pool_, partition_projection_.get());
+  if (!entries_) return projectFileRows(rows, output_type_, pool_, partition_projection_.get(), metric_fields_);
   std::vector<facebook::velox::VectorPtr> columns;
   for (size_t index = 0; index < output_type_->size(); ++index) {
     const auto& name = output_type_->nameOf(index);
     const auto& type = output_type_->childAt(index);
+    if (name == "readable_metrics") {
+      columns.push_back(readableMetrics(rows,
+          std::dynamic_pointer_cast<const facebook::velox::RowType>(type), metric_fields_, pool_));
+      continue;
+    }
     if (name == "data_file") {
       columns.push_back(projectFileRows(rows,
           std::dynamic_pointer_cast<const facebook::velox::RowType>(type),
-          pool_, partition_projection_.get()));
+          pool_, partition_projection_.get(), metric_fields_));
       continue;
     }
     auto vector = facebook::velox::BaseVector::create(type, rows.size(), pool_);

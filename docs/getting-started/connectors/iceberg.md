@@ -205,8 +205,13 @@ Both expose the original field-ID maps for `column_sizes`, `value_counts`,
 `MAP<INTEGER, VARBINARY>`. A missing metric map yields SQL NULL and an empty
 map remains empty. The two selectors also expose encryption key metadata,
 split offsets, equality and sort-order IDs, first row IDs, and any referenced
-data file, content offset, and size for delete vectors. The computed
-`readable_metrics` struct is outside this projection.
+data file, content offset, and size for delete vectors. The
+`readable_metrics` struct groups counts and typed bounds under the source
+column names from the selected table schema. A renamed column keeps its
+original metrics through its Iceberg field ID. An added column has NULL metrics
+in files written before that column existed. With an Iceberg UNKNOWN or
+nanosecond timestamp-with-zone source column, the selectors expose the physical
+columns only because Pangrova cannot represent those nested bound types.
 
 ### Partition statistics
 

@@ -94,6 +94,12 @@ struct IcebergManifestPartitionField {
   std::string name;
 };
 
+struct IcebergMetricField {
+  int32_t id;
+  std::string name;
+  std::string type;
+};
+
 struct IcebergManifestPartitionSpec {
   int32_t spec_id = 0;
   std::vector<IcebergManifestPartitionField> fields;
@@ -203,6 +209,7 @@ struct SplitConfig {
   int32_t system_table_iceberg_format_version = 0;
   uint64_t system_table_iceberg_snapshot_sequence_number = 0;
   std::vector<IcebergManifestPartitionSpec> system_table_iceberg_partition_specs;
+  std::vector<IcebergMetricField> system_table_iceberg_metric_fields;
   std::string system_table_iceberg_manifest_list_uri;
   uint64_t system_table_iceberg_manifest_list_length = 0;
   std::string system_table_iceberg_manifest_list_sha256;

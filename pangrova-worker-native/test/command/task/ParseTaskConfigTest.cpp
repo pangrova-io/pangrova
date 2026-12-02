@@ -1007,6 +1007,10 @@ TEST(ParseTaskConfigTest, PinsIcebergPartitionFieldIdsAndRejectsUnboundOrDuplica
   field->set_result_type("long");
   field->set_field_id(1000);
   field->set_name("renamed_id");
+  auto* metric = system->add_iceberg_readable_metric_fields();
+  metric->set_source_field_id(11);
+  metric->set_name("renamed_id");
+  metric->set_iceberg_type("long");
   *data->mutable_file_detail() = detail;
   const auto parsed = parseTaskConfig(serializeRaw(request));
   const auto& fields = parsed.splits.at(0).system_table_iceberg_partition_specs.at(0).fields;
@@ -1014,6 +1018,16 @@ TEST(ParseTaskConfigTest, PinsIcebergPartitionFieldIdsAndRejectsUnboundOrDuplica
   EXPECT_EQ(fields[0].field_id, 1000);
   EXPECT_EQ(fields[0].name, "renamed_id");
 
+  const auto& metrics = parsed.splits.front().system_table_iceberg_metric_fields;
+  ASSERT_EQ(metrics.size(), 1);
+  EXPECT_EQ(metrics.front().id, 11);
+  EXPECT_EQ(metrics.front().name, "renamed_id");
+  auto* duplicate = system->add_iceberg_readable_metric_fields();
+  *duplicate = *metric;
+  duplicate->set_source_field_id(12);
+  *data->mutable_file_detail() = detail;
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  system->mutable_iceberg_readable_metric_fields()->RemoveLast();
   field->set_field_id(0);
   *data->mutable_file_detail() = detail;
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
