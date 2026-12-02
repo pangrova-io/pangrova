@@ -395,6 +395,24 @@ platform classifier all contained the same library bytes (SHA-256
 Both inventories passed Java validation. The packaged handshake verified
 the complete Native publication and both Worker model identities before export.
 
+## Paimon publication roots and Iceberg readable metrics
+
+The macOS arm64 Worker handshake captured `DataSplit.paimon_exact_table_root`
+(field 15) and `SystemTableSplitDetail.iceberg_readable_metric_fields` (field 20).
+The canonical descriptor digest was
+`1b6385fe1cd29b88452184f19421eaf3a30866f50e32aaded2206599091a85bc`.
+The built JNI library, staged resource, installed Worker JAR and native platform
+classifier all carried library SHA-256
+`de31c6fcaffa0d0599dfbca9aad8981cf2de133f52f3cbb77cfcf6cc5e02e7bd`.
+
+| Capture | Capabilities | Functions | Models | SHA-256 |
+|---|---:|---:|---:|---|
+| Native function exporter | 9 | 92 | 0 | `4c62db6a5587d0537504a80cbd74d4dca485cc16c24574e480545c26ffa6c43c` |
+| Worker publication | 19 | 108 | 2 | `155236d13439a8c49277091e11165772043fde4b834bf03c351344c9cfe5309a` |
+
+Java validated both inventories. The packaged handshake compared the full Native
+publication and verified both deployed model identities before exporting the Worker bytes.
+
 ## CI capture retention
 
 The existing Native platform workflow retains `native-function-catalogue-<platform>-attempt-<attempt>`
