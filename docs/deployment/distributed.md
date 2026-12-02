@@ -116,6 +116,9 @@ as `/opt/pangrova` and make its log directory writable (or set
 Shuffle executables, launchers, default configuration and a source provenance
 record. No Maven repository or source checkout is required for launch.
 
+The Coordinator classpath includes the generation metadata codec for table declarations
+and the security codec for revalidating durable authorization scopes.
+
 The pipeline still runs complete reusable CI before packaging. macOS archives
 reuse the exact tested same-run Native classifier and raw library. Linux retains
 the pinned self-contained production Docker build and ABI checks rather than
