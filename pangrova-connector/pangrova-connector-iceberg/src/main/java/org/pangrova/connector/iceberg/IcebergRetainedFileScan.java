@@ -47,7 +47,9 @@ public final class IcebergRetainedFileScan {
     }
 
     @FunctionalInterface
-    interface TableRead<T> { T apply(BaseTable table) throws IOException; }
+    interface TableRead<T> {
+        T apply(BaseTable table) throws IOException;
+    }
 
     static <T> T withTable(RetainedIcebergSnapshot retained, Supplier<ObjectStoreAccessorProvider> stores,
             TableRead<T> action) throws IOException {
@@ -69,12 +71,14 @@ public final class IcebergRetainedFileScan {
         if (!Sha256Digests.equalSha256(membership.digest(scope), retained.membershipDigest())) {
             throw new IllegalArgumentException("Retained Iceberg membership differs from its original seal or root");
         }
-        try (var io = IcebergRetainedFileIO.open(scope.tableRoot(), location, stores.get(), revisions, 8 << 20, 4)) {
+        try (var io = IcebergRetainedFileIO.open(scope.tableRoot(), location, stores.get(), revisions,
+                IcebergExactInputFile.MAX_WINDOW_BYTES, 4)) {
             var metadata = IcebergPublicationMetadata.read(io, retained.metadataUri());
             if (metadata.formatVersion() != 2 || !metadata.uuid().equals(retained.tableUuid().toString())
                     || !metadata.location().equals(scope.tableRoot())
                     || !metadata.metadataFileLocation().equals(retained.metadataUri())
-                    || metadata.currentSnapshot() == null || metadata.currentSnapshot().snapshotId() != retained.snapshot()
+                    || metadata.currentSnapshot() == null
+                    || metadata.currentSnapshot().snapshotId() != retained.snapshot()
                     || metadata.currentSnapshot().sequenceNumber() != retained.sequence()) {
                 throw new IllegalStateException("Selected Iceberg metadata differs from the committed snapshot");
             }
@@ -116,7 +120,8 @@ public final class IcebergRetainedFileScan {
                 if (member == null || !paths.add(uri)) {
                     throw new IllegalStateException("Selected Iceberg data file lacks a unique original receipt");
                 }
-                var planned = converter.convert(task, source, handle == null ? "TIME_TRAVEL" : handle.readMode(), retained.snapshot(),
+                var planned = converter.convert(task, source, handle == null ? "TIME_TRAVEL" : handle.readMode(),
+                        retained.snapshot(),
                         0, 0, scan.schema(), mappings);
                 var split = planned.toDataSplit().toBuilder().setCatalog(binding).build();
                 // Map.copyOf in the ordinary split has no iteration-order guarantee.

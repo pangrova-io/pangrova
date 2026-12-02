@@ -69,6 +69,7 @@ public record IcebergSystemTableHandle(
     }
 
     private static ConnectorTableMetadata.Column column(String name, PangrovaType type, int fieldId) {
-        return new ConnectorTableMetadata.Column(name, type, OptionalInt.of(fieldId), PangrovaTypeConverter.toType(type));
+        return new ConnectorTableMetadata.Column(name, type, OptionalInt.of(fieldId),
+                PangrovaTypeConverter.toType(type));
     }
 }

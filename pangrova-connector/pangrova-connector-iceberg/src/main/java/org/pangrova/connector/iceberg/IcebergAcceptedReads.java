@@ -66,14 +66,16 @@ final class IcebergAcceptedReads {
         }
     }
 
-    ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session, RetainedIcebergSnapshot head) {
+    ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session,
+            RetainedIcebergSnapshot head) {
         var name = head.key().table();
         var handle = withTable(head, table -> IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table));
         return new ConnectorReadDiscovery(metadata, handle, (caller, selected, check) -> {
             var requested = (IcebergTableHandle) selected;
             if (!handle.schemaName().equals(requested.schemaName()) || !handle.tableName().equals(requested.tableName())
                     || !head.key().tenant().equals(caller.getProperties().get("tenant_id"))
-                    || !session.getUser().equals(caller.getUser()) || !session.getCatalog().equals(caller.getCatalog())) {
+                    || !session.getUser().equals(caller.getUser())
+                    || !session.getCatalog().equals(caller.getCatalog())) {
                 throw new SecurityException("Iceberg read discovery belongs to another table or session");
             }
             return bind(caller, head, requested, check);
@@ -95,6 +97,7 @@ final class IcebergAcceptedReads {
         if (IcebergTableHandle.READ_MODE_INCREMENTAL.equals(requested.readMode())) {
             throw new UnsupportedOperationException("Retained Iceberg publication needs one snapshot");
         }
-        return withTable(selected, table -> IcebergReadBinder.bindRetainedData(table, requested, selected.membershipDigest()));
+        return withTable(selected, table -> IcebergReadBinder.bindRetainedData(table, requested,
+                selected.membershipDigest()));
     }
 }

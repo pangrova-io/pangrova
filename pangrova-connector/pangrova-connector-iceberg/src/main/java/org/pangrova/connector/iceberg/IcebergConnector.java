@@ -72,7 +72,8 @@ public class IcebergConnector implements Connector {
     }
 
     IcebergConnector(String catalogName, Catalog catalog, FileIO fileIO,
-                     java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup, IcebergAcceptedReads reads) {
+                     java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup,
+                     IcebergAcceptedReads reads) {
         this.catalogName = catalogName;
         this.catalog = catalog;
         this.ownedFileIO = fileIO;

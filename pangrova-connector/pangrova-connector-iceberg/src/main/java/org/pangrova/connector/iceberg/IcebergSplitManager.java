@@ -135,7 +135,8 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             if (icebergTable.snapshotId().isEmpty() && snapshotRegistry != null) {
                 String queryId = session.getProperties().get("queryId");
                 var pinned = queryId == null ? java.util.Optional.<Long>empty()
-                        : snapshotRegistry.getPinnedSnapshot(queryId, icebergTable.schemaName(), icebergTable.tableName());
+                        : snapshotRegistry.getPinnedSnapshot(queryId, icebergTable.schemaName(),
+                            icebergTable.tableName());
                 if (pinned.isPresent() && pinned.get() != selected.snapshot()) {
                     icebergTable = icebergTable.withSnapshotId(pinned.get());
                     selected = acceptedReads.lookup(session, icebergTable).orElseThrow();
@@ -170,14 +171,16 @@ public class IcebergSplitManager implements ConnectorSplitManager {
     }
 
     private ConnectorSplitSource acceptedSplits(RetainedIcebergSnapshot selected,
-            IcebergTableHandle handle, ConnectorReadSelection binding, Constraint constraint, SplitPlanningBudget budget) {
+            IcebergTableHandle handle, ConnectorReadSelection binding, Constraint constraint,
+            SplitPlanningBudget budget) {
         if (IcebergTableHandle.READ_MODE_INCREMENTAL.equals(handle.readMode())) {
             throw new UnsupportedOperationException("Retained Iceberg publication needs one snapshot");
         }
         return acceptedReads.withTable(selected, table -> {
             if (binding != null) IcebergReadBinder.validate(table, handle, binding);
             else IcebergReadBinder.validateSelected(table, handle);
-            return new FixedSplitSource(List.copyOf(IcebergRetainedFileScan.plan(selected, table, handle, constraint, budget)));
+            return new FixedSplitSource(List.copyOf(
+                    IcebergRetainedFileScan.plan(selected, table, handle, constraint, budget)));
         });
     }
 

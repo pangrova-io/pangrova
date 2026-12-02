@@ -114,7 +114,8 @@ final class IcebergReadBinder {
         properties.put(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
         properties.remove(IcebergAcceptedReads.MEMBERSHIP_PROPERTY);
         if (membership != null) properties.put(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, membership);
-        var readSchema = membership == null ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
+        var readSchema = membership == null
+                ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
                 : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);
         var declaration = IcebergCatalogTables.readDeclaration(handle, readSchema);
         var schema = readSchema.schema();
@@ -127,7 +128,7 @@ final class IcebergReadBinder {
         String partitionSpecJson = discovered == null
                 ? PartitionSpecParser.toJson(capturedMetadata.spec()) : discovered.partitionSpecJson();
         var bound = new IcebergTableHandle(handle.schemaName(), handle.tableName(), capturedMetadata.location(),
-                snapshot == null ? Optional.empty() : Optional.of(snapshot.snapshotId()),
+                Optional.ofNullable(snapshot).map(Snapshot::snapshotId),
                 readSchema.schemaJson(), partitionSpecJson,
                 capturedMetadata.formatVersion(), properties, handle.readMode(), handle.fromSnapshotId(),
                 handle.toSnapshotId(), handle.pushedLimit());
