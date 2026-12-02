@@ -3,6 +3,7 @@ package org.pangrova.indexing.strategies.test.property.engine.sparse;
 import net.jqwik.api.Arbitraries;
 import net.jqwik.api.Arbitrary;
 import net.jqwik.api.Combinators;
+import net.jqwik.api.Example;
 import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.Provide;
@@ -11,6 +12,8 @@ import net.jqwik.api.constraints.IntRange;
 import org.pangrova.indexing.strategies.sparse.provider.SparseStrategyProvider;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.data.IndexData;
+import org.pangrova.indexing.api.data.spatial.SparseIndexData;
+import org.pangrova.indexing.strategies.sparse.serializer.SparseSerializer;
 import org.pangrova.connector.api.index.predicate.RangeQuery;
 
 import java.util.ArrayList;
@@ -209,6 +212,47 @@ class SparseBinarySearchPropertyTest {
         assertThat(result)
                 .as("Range [%d, %d] overlaps data [0, %d] — must be KEEP", lo, hi, rowCount - 1)
                 .isEqualTo(IndexEvalResult.KEEP);
+    }
+
+    @Example
+    void unsampledTailIsNotEvidenceOfAbsence() {
+        IndexData data = buildSparseIndex(List.of(1, 2), 1000);
+        assertThat(provider.evaluate(data, new RangeQuery("col", 2, 2, true, true)))
+                .isEqualTo(IndexEvalResult.UNKNOWN);
+    }
+
+    @Example
+    void persistedDenseIndexFindsOutOfOrderValuesAndRetainsPhysicalOffsets() {
+        var data = (SparseIndexData) buildSparseIndex(List.of(9, 1, 5), 1);
+        var serializer = new SparseSerializer();
+        var loaded = serializer.deserialize(serializer.serialize(data));
+        assertThat(loaded.entries().get(0).rowOffset()).isEqualTo(1L);
+        assertThat(provider.evaluate(loaded, new RangeQuery("col", null, 1, false, true)))
+                .isEqualTo(IndexEvalResult.KEEP);
+        assertThat(provider.evaluate(loaded, new RangeQuery("col", 1, 5, false, false)))
+                .isEqualTo(IndexEvalResult.SKIP);
+    }
+
+    @Property(tries = 100)
+    void skipNeverHidesAMatchingRow(@ForAll("unorderedValues") List<Integer> values,
+                                     @ForAll @IntRange(min = 1, max = 10) int stride,
+                                     @ForAll @IntRange(min = -4, max = 4) int lo,
+                                     @ForAll @IntRange(min = -4, max = 4) int hi,
+                                     @ForAll boolean includeLo, @ForAll boolean includeHi) {
+        boolean matches = values.stream().anyMatch(v -> (v > lo || (includeLo && v == lo))
+                && (v < hi || (includeHi && v == hi)));
+        var range = new RangeQuery("col", lo, hi, includeLo, includeHi);
+        var result = provider.evaluate(buildSparseIndex(values, stride), range);
+        if (matches) {
+            assertThat(result).isNotEqualTo(IndexEvalResult.SKIP);
+        } else if (stride == 1 && !values.isEmpty()) {
+            assertThat(result).isEqualTo(IndexEvalResult.SKIP);
+        }
+    }
+
+    @Provide
+    Arbitrary<List<Integer>> unorderedValues() {
+        return Arbitraries.integers().between(-4, 4).list().ofMaxSize(16);
     }
 
     // ---------------------------------------------------------------
