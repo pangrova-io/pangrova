@@ -328,6 +328,29 @@ TEST(IcebergManifestEntryReaderTest, PreservesNullEmptyAndPopulatedColumnSizes) 
   EXPECT_EQ(maps->mapValues()->asFlatVector<int64_t>()->valueAt(maps->offsetAt(2) + 1), 22);
 }
 
+TEST(IcebergManifestEntryReaderTest, GeospatialMetricsFailOnlyWhenMaterialized) {
+  using namespace facebook::velox;
+  filesystems::registerLocalFileSystem();
+  auto pool = pangrova::test::testLeafPool("IcebergGeospatialMetrics");
+  const auto bytes = container(kChildMapSchema,
+      {{"format-version", "2"}, {"partition-spec-id", "0"}, {"content", "data"}},
+      1, childMapRow("file:/data/geo.parquet", std::nullopt));
+  AvroFile child(bytes);
+  const auto parent = container(kListSchema,
+      {{"format-version", "2"}, {"snapshot-id", "7"}, {"sequence-number", "1"}}, 1, listRow(child, bytes.size()));
+  AvroFile list(parent);
+  IcebergManifestEntryReadUnit unit{{child.path(), bytes.size(), digest(bytes)},
+      {list.path(), parent.size(), digest(parent)}, 7, 1, 2, 0, 0, false, {},
+      {{3, "place", "geography(OGC:CRS84, spherical)"}}};
+  auto output = ROW({"file_path", "readable_metrics"},
+      {VARCHAR(), ROW({"place"}, {ROW({"column_size"}, {BIGINT()})})});
+  IcebergManifestEntryReader reader(unit, output, pool.get());
+  auto batch = reader.next(10);
+  ASSERT_NE(batch, nullptr);
+  EXPECT_EQ(batch->childAt(0)->asFlatVector<StringView>()->valueAt(0).str(), "file:/data/geo.parquet");
+  EXPECT_THROW(batch->childAt(1)->loadedVector(), std::runtime_error);
+}
+
 TEST(IcebergManifestEntryReaderTest, ReadableMetricProjectionUsesSelectedSourceIds) {
   using namespace facebook::velox;
   filesystems::registerLocalFileSystem();

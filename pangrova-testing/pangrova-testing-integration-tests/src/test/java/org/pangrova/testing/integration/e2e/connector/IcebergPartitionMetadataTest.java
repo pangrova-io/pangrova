@@ -140,7 +140,7 @@ class IcebergPartitionMetadataTest extends SqlE2ETestBase {
     @Test
     void readableMetricsUseSourceIdsAcrossRenameAndPrimitivePromotion() {
         sqlRunner.executeDdl("CREATE TABLE " + table()
-                + " (old_id INTEGER, reading REAL) TBLPROPERTIES ('format-version' = '2')");
+                + " (old_id INTEGER, reading FLOAT) TBLPROPERTIES ('format-version' = '2')");
         var iceberg = new HadoopTables(new Configuration()).load(
                 icebergWarehouse().resolve("default").resolve(tableName).toString());
         var intType = org.apache.iceberg.types.Types.IntegerType.get();
@@ -229,6 +229,8 @@ class IcebergPartitionMetadataTest extends SqlE2ETestBase {
             assertThat(row.getString("location")).isEqualTo(path);
             assertThat(row.getLong("n")).isEqualTo(7);
             assertThatThrownBy(() -> sqlRunner.execute("SELECT readable_metrics" + from))
+                    .hasStackTraceContaining("GeospatialBound");
+            assertThatThrownBy(() -> sqlRunner.execute("SELECT readable_metrics AS metrics" + from))
                     .hasStackTraceContaining("GeospatialBound");
             assertThatThrownBy(() -> sqlRunner.execute("SELECT *" + from))
                     .hasStackTraceContaining("GeospatialBound");

@@ -18,6 +18,7 @@
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
+#include "velox/vector/LazyVector.h"
 
 namespace pangrova::velox {
 namespace {
@@ -358,6 +359,19 @@ MetricFieldIndex indexMetricFields(const std::vector<split::IcebergMetricField>&
   return result;
 }
 
+bool geospatialMetric(const split::IcebergMetricField& field) {
+  return field.type.starts_with("geometry") || field.type.starts_with("geography");
+}
+
+// A scan may carry the full declared row into an outer physical-column projection.
+// Materializing this unsupported SDK struct must fail even when its file has no bounds.
+class UnsupportedGeospatialMetrics final : public facebook::velox::VectorLoader {
+  void loadInternal(facebook::velox::RowSet, facebook::velox::ValueHook*,
+      facebook::velox::vector_size_t, facebook::velox::VectorPtr*) override {
+    throw std::runtime_error("Iceberg readable_metrics cannot project GeospatialBound");
+  }
+};
+
 void validateReadableMetrics(const facebook::velox::TypePtr& type,
     const std::vector<split::IcebergMetricField>& fields, const folly::dynamic& writerSchema) {
   using namespace facebook::velox;
@@ -381,18 +395,24 @@ void validateReadableMetrics(const facebook::velox::TypePtr& type,
         validateMetricMapSchema(writerSchema, kMetricMaps[pos]);
         checked[pos] = true;
       }
-      if (kMetricMaps[pos].binary) validateIcebergMetricType(definition->second->type, metrics.childAt(index));
-      else if (!metrics.childAt(index)->equivalent(*BIGINT())) {
+      if (kMetricMaps[pos].binary) {
+        if (!geospatialMetric(*definition->second)) {
+          validateIcebergMetricType(definition->second->type, metrics.childAt(index));
+        }
+      } else if (!metrics.childAt(index)->equivalent(*BIGINT())) {
         throw std::runtime_error("Invalid Iceberg readable metric count type");
       }
     }
   }
 }
 
-facebook::velox::RowVectorPtr readableMetrics(const std::vector<FileRow>& rows,
+facebook::velox::VectorPtr readableMetrics(const std::vector<FileRow>& rows,
     const facebook::velox::RowTypePtr& type, const std::vector<split::IcebergMetricField>& fields,
     facebook::velox::memory::MemoryPool* pool) {
   using namespace facebook::velox;
+  if (std::any_of(fields.begin(), fields.end(), geospatialMetric)) {
+    return std::make_shared<LazyVector>(pool, type, rows.size(), std::make_unique<UnsupportedGeospatialMetrics>());
+  }
   const auto definitions = indexMetricFields(fields);
   struct Destination {
     const split::IcebergMetricField* field;

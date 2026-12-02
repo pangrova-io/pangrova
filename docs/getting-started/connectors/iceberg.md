@@ -211,8 +211,9 @@ column names from the selected table schema. A renamed column keeps its
 original metrics through its Iceberg field ID. An added column has NULL metrics
 in files written before that column existed. On tables containing GEOMETRY or GEOGRAPHY,
 the SDK declares `readable_metrics` and the connector rejects projections
-that request it, including `SELECT *`. Select physical fields such as
-`file_path` and `record_count` to query those files. Iceberg UNKNOWN or a
+that request it, including `SELECT *` and aliased metric projections. For
+example, `SELECT file_path AS location, record_count AS n FROM orders$files`
+reads the physical fields without materializing the geospatial metrics. Iceberg UNKNOWN or a
 nanosecond timestamp-with-zone source column currently limits the available
 schema to physical columns because Pangrova cannot express the nested bounds.
 
