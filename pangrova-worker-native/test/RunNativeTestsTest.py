@@ -24,14 +24,34 @@ class RunNativeTestsTest(unittest.TestCase):
         self.pid = self.root / "pid"
         self.child = self.root / "broker.py"
         self.child.write_text(textwrap.dedent("""
-            import json, os, signal, socket, struct, sys
+            import json, os, signal, socket, struct, sys, time
             from pathlib import Path
-            mode, pid, endpoint, ready = sys.argv[1:]
+            mode, pid, endpoint, ready, database_ready = sys.argv[1:]
             Path(pid).write_text(str(os.getpid()))
             if mode == 'exit':
                 sys.exit(17)
             if mode == 'ignore-term':
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if mode == 'slow-database':
+                time.sleep(2.25)
+            if mode == 'waiting-database':
+                while True:
+                    signal.pause()
+            if mode != 'never-database':
+                Path(database_ready).touch()
+            if mode == 'waiting-authority':
+                while True:
+                    signal.pause()
+
+            def receive_exact(connection, size):
+                data = bytearray()
+                while len(data) < size:
+                    chunk = connection.recv(size - len(data))
+                    if not chunk:
+                        raise EOFError("Fixture readiness request ended early")
+                    data.extend(chunk)
+                return bytes(data)
+
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
                 server.bind(endpoint)
                 server.listen()
@@ -40,21 +60,19 @@ class RunNativeTestsTest(unittest.TestCase):
                 while True:
                     connection, _ = server.accept()
                     with connection:
-                        size = struct.unpack('!I', connection.recv(4))[0]
-                        data = bytearray()
-                        while len(data) < size:
-                            data.extend(connection.recv(size - len(data)))
-                        request = json.loads(data)
+                        size = struct.unpack('!I', receive_exact(connection, 4))[0]
+                        request = json.loads(receive_exact(connection, size))
                         accepted = (mode != 'reject' and request['nonce'] ==
                                     os.environ['PANGROVA_LANCE_FIXTURE_NONCE'])
                         response = json.dumps({'success': accepted, 'catalog': 'fixture'}).encode()
                         connection.sendall(struct.pack('!I', len(response)) + response)
         """))
 
-    def fixture(self, mode="normal", timeout=3):
+    def fixture(self, mode="normal", database_timeout=3, authority_timeout=3):
         return RUNNER.fixture(
             [sys.executable, str(self.child), mode, str(self.pid)],
-            self.root, self.root / "broker.log", timeout=timeout, stop_timeout=0.2)
+            self.root, self.root / "broker.log", database_timeout=database_timeout,
+            authority_timeout=authority_timeout, stop_timeout=0.2)
 
     def assert_stopped(self):
         with self.assertRaises(ProcessLookupError):
@@ -83,10 +101,36 @@ class RunNativeTestsTest(unittest.TestCase):
                 self.fail("Tests admitted after rejected authority handshake")
         self.assert_stopped()
 
-    def test_readiness_timeout_stops_live_unready_fixture(self):
-        with self.assertRaisesRegex(RuntimeError, "readiness timed out"):
-            with self.fixture("never-ready", timeout=0.4):
-                self.fail("Tests admitted without fixture readiness")
+    def test_database_timeout_stops_live_fixture_without_database_ready(self):
+        with self.assertRaisesRegex(RuntimeError, "PostgreSQL startup timed out"):
+            with self.fixture("never-database", database_timeout=0.8):
+                self.fail("Tests admitted without PostgreSQL readiness")
+        self.assert_stopped()
+
+    def test_authority_timeout_stops_live_fixture_without_authority_ready(self):
+        with self.assertRaisesRegex(RuntimeError, "schema/authority initialization timed out"):
+            with self.fixture("never-ready", authority_timeout=0.8):
+                self.fail("Tests admitted without fixture authority readiness")
+        self.assert_stopped()
+
+    def test_database_and_authority_waits_before_socket_are_distinct(self):
+        phases = [
+            ("waiting-database", "PostgreSQL startup timed out", {"database_timeout": 0.8}),
+            ("waiting-authority", "schema/authority initialization timed out", {"authority_timeout": 0.8}),
+        ]
+        for mode, expected, timeouts in phases:
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    with self.fixture(mode, **timeouts):
+                        self.fail("Tests admitted before fixture startup completed")
+                self.assert_stopped()
+                self.pid.unlink()
+
+    def test_authority_budget_starts_after_database_ready(self):
+        # The delayed database takes longer than the authority's own deadline.
+        # A shared budget would reject an otherwise ready fixture.
+        with self.fixture("slow-database", database_timeout=5, authority_timeout=2) as environment:
+            self.assertTrue(Path(environment["PANGROVA_LANCE_FIXTURE_SOCKET"]).is_socket())
         self.assert_stopped()
 
     def test_image_preparation_has_its_own_command_log_and_deadline(self):
