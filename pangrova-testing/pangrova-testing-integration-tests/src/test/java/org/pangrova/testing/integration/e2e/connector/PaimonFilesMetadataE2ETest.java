@@ -166,10 +166,14 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
             nulls.setField(1, BinaryString.fromString("east"));
             write(source, scalarStatisticsRow(false), scalarStatisticsRow(true), nulls);
             var expected = sdkFiles(source);
+            PaimonFileStatisticsOracle.canonicalizeBinaryBounds(source, expected);
             assertThat(expected).isNotEmpty().allSatisfy(row -> {
                 assertThat(row).hasSize(20);
                 assertThat(row.get("null_value_counts").toString()).contains("small_decimal=1");
-                assertThat(row.get("min_value_stats").toString()).contains("min_float=");
+                assertThat(row.get("min_value_stats").toString()).startsWith("{bytes=0x00,")
+                        .contains("fixed_bytes=0x000180ff,", "min_float=");
+                assertThat(row.get("max_value_stats").toString()).startsWith("{bytes=0xff00,")
+                        .contains("fixed_bytes=0x7fff0001,");
             });
             assertThat(executeQuery("SELECT * FROM " + CATALOG + ".default." + tableName + "$files"))
                     .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(expected);
