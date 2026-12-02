@@ -126,6 +126,55 @@ class RetrievalMergeExecutionTest : public ::testing::Test {
 std::shared_ptr<facebook::velox::memory::MemoryPool>
     RetrievalMergeExecutionTest::pool_;
 
+TEST_F(RetrievalMergeExecutionTest, LosingBatchesDrainAtFusionAndCancellationReleasesPendingWinners) {
+  namespace fv = facebook::velox;
+  fv::test::VectorMaker maker(pool_.get());
+  auto one = [&](std::string key, double score) {
+    return maker.rowVector({"stable_key", "score", "source_id"},
+        {maker.flatVector<std::string>({key}), maker.flatVector<double>({score}),
+         maker.flatVector<std::string>({"text"})});
+  };
+  auto values = std::make_shared<fv::core::ValuesNode>(
+      "input-schema", std::vector<RowVectorPtr>{one("schema", 0)}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter}}, 2, 100, 1024 * 1024, 1, 60};
+  auto node = std::make_shared<RetrievalMergeNode>("retained-batches", config, values);
+  auto query = fv::core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
+      fv::core::QueryConfig({{"require_function_registry_snapshot", "true"}, {"preferred_output_batch_rows", "1"}},
+          fv::exec::FunctionRegistrySnapshot::capture()));
+  auto task = fv::exec::Task::create("retained-batches", fv::core::PlanFragment{node}, 0,
+      std::move(query), fv::exec::Task::ExecutionMode::kParallel, fv::exec::Consumer{});
+  fv::exec::DriverCtx context(task, 0, 0, 0, 0);
+  RetrievalMergeOperator op(0, &context, node);
+  auto add = [&](std::string key, double score) {
+    auto batch = one(std::move(key), score);
+    std::weak_ptr<fv::RowVector> ref(batch);
+    op.addInput(std::move(batch));
+    return ref;
+  };
+  auto loser = add("loser", 1);
+  auto first = add("first", 3);
+  auto second = add("second", 2);
+  ASSERT_FALSE(loser.expired());
+  op.noMoreInput();
+  EXPECT_TRUE(loser.expired());
+  ASSERT_FALSE(first.expired());
+  ASSERT_FALSE(second.expired());
+  {
+    auto output = op.getOutput();
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->size(), 1);
+    EXPECT_EQ(output->childAt(0)->asFlatVector<fv::StringView>()->valueAt(0).str(), "first");
+    EXPECT_TRUE(first.expired());
+  }
+  EXPECT_FALSE(second.expired());
+  task->requestCancel().wait();
+  EXPECT_THROW(op.getOutput(), std::runtime_error);
+  op.close();
+  EXPECT_TRUE(second.expired());
+  EXPECT_EQ(op.pool()->usedBytes(), 0);
+}
+
 TEST_F(RetrievalMergeExecutionTest, RrfRunsAsARealVeloxOperator) {
   auto values = std::make_shared<facebook::velox::core::ValuesNode>(
       "candidate-values", std::vector<RowVectorPtr>{candidates()}, true);

@@ -98,6 +98,7 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
   facebook::velox::RowVectorPtr getOutput() override;
   void noMoreInput() override;
   bool isFinished() override;
+  void close() override;
   facebook::velox::exec::BlockingReason isBlocked(
       facebook::velox::ContinueFuture* future) override;
 
@@ -105,6 +106,12 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
   struct RowReference {
     size_t batch;
     facebook::velox::vector_size_t row;
+  };
+
+  struct SelectedRow {
+    facebook::velox::RowVectorPtr input;
+    facebook::velox::vector_size_t row;
+    double score;
   };
 
   std::string encodeStableKey(
@@ -119,7 +126,7 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
   resource::OwnerVector<facebook::velox::RowVectorPtr> input_batches_;
   resource::OwnerVector<RowReference> row_references_;
   std::vector<pangrova::retrieval::Candidate> candidates_;
-  std::vector<pangrova::retrieval::FusedCandidate> fused_;
+  resource::OwnerVector<SelectedRow> selected_;
   uint64_t candidate_bytes_{0};
   size_t output_offset_{0};
   bool fusion_materialized_{false};

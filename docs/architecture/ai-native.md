@@ -349,7 +349,9 @@ typed operators. Score direction is never inferred from a field called
 During global RRF and linear fusion, the Velox operator's memory pool owns the
 source rank lists, aggregation hash table, rank-selection workspace and input row
 references. The operator checks task cancellation during input, sorting, fusion
-and output. Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.
+and output. After ranking it releases batches with no selected rows. It releases
+the remaining input references as their rows are copied into output batches.
+Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.
 
 Retrieval follows the same boundary. SQL semantics live in the Substrait physical
 plan; task protobuf carries control-plane bindings only and does not duplicate the

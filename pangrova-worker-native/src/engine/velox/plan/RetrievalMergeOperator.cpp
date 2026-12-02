@@ -17,6 +17,12 @@
 namespace pangrova::velox {
 namespace {
 
+template <typename Vector>
+void releaseStorage(Vector& values) {
+  Vector empty(values.get_allocator());
+  values.swap(empty);
+}
+
 void appendLength(std::string& output, size_t length) {
   uint64_t value = static_cast<uint64_t>(length);
   // Stable keys participate in the final score tie-break.  Never append the
@@ -42,7 +48,8 @@ RetrievalMergeOperator::RetrievalMergeOperator(
       config_(node->config()),
       memory_(pool()),
       input_batches_(&memory_),
-      row_references_(&memory_) {}
+      row_references_(&memory_),
+      selected_(&memory_) {}
 
 void RetrievalMergeOperator::checkpoint() const {
   if (operatorCtx_->task()->isCancelled()) {
@@ -149,36 +156,44 @@ void RetrievalMergeOperator::materializeFusion() {
   if (fusion_materialized_) {
     return;
   }
+  std::vector<pangrova::retrieval::FusedCandidate> fused;
   if (config_.kind == RetrievalMergeKind::kRrf) {
-    fused_ = pangrova::retrieval::RetrievalFusion::rrf(
+    fused = pangrova::retrieval::RetrievalFusion::rrf(
         candidates_, config_.sources, config_.rrf_k,
         static_cast<size_t>(config_.output_limit),
         static_cast<size_t>(config_.max_candidate_rows),
         static_cast<size_t>(config_.max_fan_in), memory_, [this] { checkpoint(); });
   } else {
-    fused_ = pangrova::retrieval::RetrievalFusion::linear(
+    fused = pangrova::retrieval::RetrievalFusion::linear(
         candidates_, config_.sources,
         static_cast<size_t>(config_.output_limit),
         static_cast<size_t>(config_.max_candidate_rows),
         static_cast<size_t>(config_.max_fan_in), memory_, [this] { checkpoint(); });
   }
-  candidates_.clear();
-  candidates_.shrink_to_fit();
+  selected_.reserve(fused.size());
+  for (const auto& row : fused) {
+    if (selected_.size() % 256 == 0) checkpoint();
+    VELOX_CHECK_LT(row.representative_ordinal, row_references_.size());
+    const auto& reference = row_references_[row.representative_ordinal];
+    selected_.push_back({input_batches_[reference.batch], reference.row, row.fused_score});
+  }
+  releaseStorage(candidates_);
+  releaseStorage(row_references_);
+  releaseStorage(input_batches_);
   fusion_materialized_ = true;
 }
 
 facebook::velox::RowVectorPtr RetrievalMergeOperator::getOutput() {
-  if (!noMoreInput_ || output_offset_ >= fused_.size()) {
+  if (!noMoreInput_ || output_offset_ >= selected_.size()) {
     return nullptr;
   }
   size_t count = std::min(
-      fused_.size() - output_offset_,
+      selected_.size() - output_offset_,
       static_cast<size_t>(outputBatchRows()));
   auto output = buildOutputBatch(output_offset_, count);
   output_offset_ += count;
-  if (output_offset_ == fused_.size()) {
-    input_batches_.clear();
-    row_references_.clear();
+  if (output_offset_ == selected_.size()) {
+    releaseStorage(selected_);
   }
   return output;
 }
@@ -198,28 +213,31 @@ facebook::velox::RowVectorPtr RetrievalMergeOperator::buildOutputBatch(
 
   for (size_t index = 0; index < count; ++index) {
     if (index % 256 == 0) checkpoint();
-    const auto& fused = fused_[begin + index];
-    VELOX_USER_CHECK_LT(
-        fused.representative_ordinal,
-        row_references_.size(),
-        "RetrievalMerge representative row is invalid");
-    const auto& reference = row_references_[fused.representative_ordinal];
-    const auto& input = input_batches_[reference.batch];
+    auto& selected = selected_[begin + index];
     auto output_row = static_cast<facebook::velox::vector_size_t>(index);
     for (size_t channel = 0; channel < children.size(); ++channel) {
       children[channel]->copy(
-          input->childAt(channel).get(), output_row, reference.row, 1);
+          selected.input->childAt(channel).get(), output_row, selected.row, 1);
     }
     auto* score_vector = children[config_.score_channel]->asFlatVector<double>();
-    score_vector->set(output_row, fused.fused_score);
+    score_vector->set(output_row, selected.score);
+    selected.input.reset();
   }
   return std::make_shared<facebook::velox::RowVector>(
       operatorCtx_->pool(), output_type, facebook::velox::BufferPtr(nullptr),
       output_size, std::move(children));
 }
 
+void RetrievalMergeOperator::close() {
+  releaseStorage(selected_);
+  releaseStorage(candidates_);
+  releaseStorage(row_references_);
+  releaseStorage(input_batches_);
+  Operator::close();
+}
+
 bool RetrievalMergeOperator::isFinished() {
-  return noMoreInput_ && fusion_materialized_ && output_offset_ >= fused_.size();
+  return noMoreInput_ && fusion_materialized_ && output_offset_ >= selected_.size();
 }
 
 facebook::velox::exec::BlockingReason RetrievalMergeOperator::isBlocked(
