@@ -25,7 +25,7 @@ import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

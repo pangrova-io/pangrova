@@ -1,4 +1,4 @@
-package org.pangrova.observability.sdk.tracing;
+package org.pangrova.observability.tracing;
 
 import org.pangrova.observability.api.tracing.Context;
 import org.pangrova.observability.api.tracing.Span;

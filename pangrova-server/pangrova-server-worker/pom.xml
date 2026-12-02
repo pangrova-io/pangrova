@@ -34,6 +34,7 @@
                 <exclusion><groupId>jakarta.ws.rs</groupId><artifactId>jakarta.ws.rs-api</artifactId></exclusion>
             </exclusions>
         </dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-lance</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-bootstrap</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-worker</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-streaming-worker</artifactId></dependency>

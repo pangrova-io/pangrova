@@ -40,6 +40,10 @@ unimplemented targets must not be written as current state.
   `org.pangrova.common.client` organizes shared contracts by query, result,
   metadata, session, version, and error. Result endpoints and protocol values
   belong to result, and Common does not depend on Transport.
+  The HTTP SDK owns endpoint-pool and failover configuration in
+  `org.pangrova.client.http.session.ConnectionPoolConfig`; the JDBC driver
+  consumes it through its existing HTTP SDK dependency. The REST retry policy
+  remains in Common's session package.
 - Common's `org.pangrova.common.json` exclusively owns the JSON mapper, persistence
   encoding, and pure-JDK string escaping. Jackson databind and JSR-310 are optional
   dependencies in Common; artifacts that call the mapper declare the required
@@ -155,7 +159,10 @@ unimplemented targets must not be written as current state.
   immutable tracing snapshot. Capture and activation contracts belong to
   Observability API in the same artifact, and Server injects the SDK implementation
   explicitly; Session does not select a provider implicitly, and tenant/property
-  enrichment must preserve all trusted execution fields.
+  enrichment must preserve all trusted execution fields. Provider-neutral
+  QueryTracer belongs to Observability Instrumentation, while Server still
+  selects the actual SDK provider. Coordinator Control consumes provider-neutral
+  instrumentation, not SDK implementation classes.
 - Parser API owns AST and parse/recovery diagnostic contracts; the ANTLR tree,
   mutable position registry, cache, and type-string parsing stay in Core.
   Extensions delegate through API parsers and do not receive implementation
@@ -283,7 +290,11 @@ only the split-source contract; the CUSTOM_BINARY page codec belongs to Batch.
 Iceberg and Paimon use both without a Connector Runtime dependency. Lance already
 uses the contract boundary. Plugin loading, lifecycle and shared-class policy
 remain owned by Connector Runtime; the codec implementation remains plugin-local
-while its Page and NativePage parameters preserve host class identity.
+while its Page and NativePage parameters preserve host class identity. The
+Coordinator and Worker server composition roots each explicitly install Iceberg,
+Paimon and Lance at runtime. Coordination Control and Worker Core retain only
+test-scoped format providers where their tests require them; their production
+closures do not select a concrete format.
 
 Helper code that truly serves a single implementation is maintained in the same
 package as its callers. For process artifacts that already have a set of capability

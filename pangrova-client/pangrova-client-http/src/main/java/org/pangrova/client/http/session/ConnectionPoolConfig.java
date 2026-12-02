@@ -1,4 +1,4 @@
-package org.pangrova.common.client.session;
+package org.pangrova.client.http.session;
 
 import java.time.Duration;
 import java.util.List;

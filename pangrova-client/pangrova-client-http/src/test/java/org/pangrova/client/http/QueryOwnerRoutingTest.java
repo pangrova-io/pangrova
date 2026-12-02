@@ -10,7 +10,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SubmitQueryResponse;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
 

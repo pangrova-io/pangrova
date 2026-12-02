@@ -38,6 +38,13 @@ without depending on the plugin host. `PartitionDiscoveryCache` and
 proof of a wired capability. `IndexPredicateCodec` belongs to `indexing-codec` and
 is not currently used by a production transport.
 
+Coordinator and Worker server composition roots install the bundled Iceberg,
+Paimon and Lance connector JARs as explicit runtime dependencies. Their engine
+cores host the role-scoped connector inventory but do not depend on concrete
+format providers in production. Core tests retain the necessary provider and
+test-classifier dependencies. Standalone inherits the providers from the server
+roles; separately deployed connector plugin discovery is unchanged.
+
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
 and cleanup to the same state-bound query owner. Metadata consumers require that

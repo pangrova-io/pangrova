@@ -64,6 +64,14 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void providerNeutralQueryTracingDoesNotRequireObservabilitySdkAtRuntime() {
+        String sdk = "pangrova-observability-sdk";
+        assertThat(MODEL.pomDependencies("pangrova-coordination-control")).containsEntry(sdk, "test");
+        assertProductionClosureExcludes("pangrova-coordination-control", Set.of(sdk));
+        assertProductionClosureExcludes("pangrova-observability-instrumentation", Set.of(sdk));
+    }
+
+    @Test
     void shuffleProvidersAndServiceProductionClosuresExcludeEngineCoreAndProcessAssembly() {
         Set<String> forbidden = Set.of("pangrova-shuffle-exchange", "pangrova-worker",
                 "pangrova-coordination-control", "pangrova-server-coordinator", "pangrova-testing-kit",
@@ -261,6 +269,25 @@ class ModuleDependencyPropertyTest {
         for (String role : List.of("pangrova-worker", "pangrova-ai-worker", "pangrova-server-worker")) {
             assertProductionClosureExcludes(role, stateArtifacts);
         }
+    }
+
+    @Test
+    void formatProvidersAreInstalledByServerRolesNotEngineCores() {
+        Set<String> providers = Set.of("pangrova-connector-iceberg", "pangrova-connector-paimon",
+                "pangrova-connector-lance");
+        for (String core : List.of("pangrova-coordination-control", "pangrova-worker")) {
+            assertThat(MODEL.pomDependencies(core)).containsEntry("pangrova-connector-lance", "test");
+            assertThat(MODEL.imports(core).get("main")).doesNotContainAnyElementsOf(providers);
+            assertProductionClosureExcludes(core, providers);
+        }
+        for (String role : List.of("pangrova-server-worker", "pangrova-server-coordinator")) {
+            for (String provider : providers) {
+                assertThat(MODEL.pomDependencies(role)).containsEntry(provider, "runtime");
+            }
+            assertThat(MODEL.imports(role).get("main")).doesNotContainAnyElementsOf(providers);
+            assertDeclaredClosureExcludes(role, providers, Set.of("compile", "provided"));
+        }
+        assertDeclaredClosureExcludes("pangrova-standalone", providers, Set.of("compile", "provided"));
     }
 
     @Test

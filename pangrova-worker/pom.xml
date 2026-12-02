@@ -67,7 +67,7 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-connector-lance</artifactId>
-            <scope>runtime</scope>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

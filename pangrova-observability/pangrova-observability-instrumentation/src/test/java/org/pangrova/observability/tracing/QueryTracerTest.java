@@ -1,6 +1,7 @@
-package org.pangrova.observability.sdk.tracing;
+package org.pangrova.observability.tracing;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -14,6 +15,7 @@ import org.pangrova.observability.api.enums.StatusCode;
 import org.pangrova.observability.api.tracing.TextMapGetter;
 import org.pangrova.observability.api.tracing.TextMapSetter;
 import org.pangrova.observability.api.tracing.TracingProvider;
+import org.pangrova.observability.metrics.MetricsScope;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -84,6 +86,18 @@ class QueryTracerTest {
     @Test
     void truncateSql_shortSqlUnchanged() {
         assertThat(QueryTracer.truncateSql("SELECT 1")).isEqualTo("SELECT 1");
+    }
+
+    @Test
+    void queryTracerIsOwnedByInstrumentationWithoutSdkProviderClasses() {
+        assertThat(QueryTracer.class.getProtectionDomain().getCodeSource().getLocation())
+                .isEqualTo(MetricsScope.class.getProtectionDomain().getCodeSource().getLocation());
+        ClassLoader loader = QueryTracer.class.getClassLoader();
+        assertThatThrownBy(() -> Class.forName("org.pangrova.observability.sdk.tracing.QueryTracer", false, loader))
+                .isInstanceOf(ClassNotFoundException.class);
+        assertThatThrownBy(() -> Class.forName(
+                "org.pangrova.observability.sdk.tracing.otel.OtelTracingProvider", false, loader))
+                .isInstanceOf(ClassNotFoundException.class);
     }
 
     // --- test doubles (no mock frameworks) ---

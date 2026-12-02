@@ -372,6 +372,7 @@ artifacts:
       - org.pangrova.client.http
       - org.pangrova.client.http.authentication
       - org.pangrova.client.http.enums
+      - org.pangrova.client.http.session
     pomDependencies:
       pangrova-common: compile
       pangrova-filesystem-api: compile
@@ -391,6 +392,7 @@ artifacts:
       - org.pangrova.client.http
       - org.pangrova.client.http.authentication
       - org.pangrova.client.http.enums
+      - org.pangrova.client.http.session
     providers:
       {}
   pangrova-client-jdbc:
@@ -908,7 +910,7 @@ artifacts:
       pangrova-config: compile
       pangrova-connector-api: compile
       pangrova-connector-iceberg: test
-      pangrova-connector-lance: runtime
+      pangrova-connector-lance: test
       pangrova-connector-paimon: test
       pangrova-connector-runtime: compile
       pangrova-coordination-api: compile
@@ -934,7 +936,7 @@ artifacts:
       pangrova-observability-api: compile
       pangrova-observability-instrumentation: compile
       pangrova-observability-noop: test
-      pangrova-observability-sdk: compile
+      pangrova-observability-sdk: test
       pangrova-operations: compile
       pangrova-parser: compile
       pangrova-persistence-ai-postgresql: test
@@ -1020,7 +1022,7 @@ artifacts:
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-observability-api
-        - pangrova-observability-sdk
+        - pangrova-observability-instrumentation
         - pangrova-parser
         - pangrova-persistence-catalog-api
         - pangrova-persistence-coordination-api
@@ -2252,6 +2254,7 @@ artifacts:
     mainPackages:
       - org.pangrova.observability.metrics
       - org.pangrova.observability.profiling
+      - org.pangrova.observability.tracing
     pomDependencies:
       pangrova-common: compile
       pangrova-observability-api: compile
@@ -2264,6 +2267,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.observability.metrics
       - org.pangrova.observability.profiling
+      - org.pangrova.observability.tracing
     providers:
       {}
   pangrova-observability-noop:
@@ -2296,7 +2300,6 @@ artifacts:
       - org.pangrova.observability.sdk.metrics.otel
       - org.pangrova.observability.sdk.metrics.runtime
       - org.pangrova.observability.sdk.profiling
-      - org.pangrova.observability.sdk.tracing
       - org.pangrova.observability.sdk.tracing.grpc
       - org.pangrova.observability.sdk.tracing.http
       - org.pangrova.observability.sdk.tracing.otel
@@ -2323,7 +2326,6 @@ artifacts:
       - org.pangrova.observability.sdk.metrics
       - org.pangrova.observability.sdk.metrics.otel
       - org.pangrova.observability.sdk.metrics.runtime
-      - org.pangrova.observability.sdk.tracing
       - org.pangrova.observability.sdk.tracing.grpc
       - org.pangrova.observability.sdk.tracing.http
       - org.pangrova.observability.sdk.tracing.otel
@@ -4575,6 +4577,7 @@ artifacts:
       pangrova-ai-worker: runtime
       pangrova-config: compile
       pangrova-connector-iceberg: runtime
+      pangrova-connector-lance: runtime
       pangrova-connector-paimon: runtime
       pangrova-filesystem-api: compile
       pangrova-filesystem-local: runtime
@@ -5499,7 +5502,7 @@ artifacts:
       pangrova-common: compile
       pangrova-config: compile
       pangrova-connector-api: compile
-      pangrova-connector-lance: runtime
+      pangrova-connector-lance: test
       pangrova-connector-runtime: compile
       pangrova-execution-api: compile
       pangrova-file: compile

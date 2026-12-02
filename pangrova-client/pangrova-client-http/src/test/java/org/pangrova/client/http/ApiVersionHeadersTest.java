@@ -3,7 +3,7 @@ package org.pangrova.client.http;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.exception.PangrovaClientException;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.client.constants.ApiVersion;
 
