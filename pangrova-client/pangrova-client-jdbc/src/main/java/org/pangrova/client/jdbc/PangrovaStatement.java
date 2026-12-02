@@ -46,7 +46,7 @@ public final class PangrovaStatement implements java.sql.Statement {
     private int fetchSize;
     private ResultSet currentResultSet;
     private int currentUpdateCount = -1;
-    private SQLWarning warning;
+    private boolean affectedRowCountUnknown;
     private volatile SubmitQueryResponse lastAcceptedSubmission;
 
     private final AtomicReference<QueryExecution> currentQuery = new AtomicReference<>();
@@ -98,7 +98,7 @@ public final class PangrovaStatement implements java.sql.Statement {
             String rendered = sql.render();
             closeCurrentResultSet();
             currentUpdateCount = -1;
-            warning = null;
+            affectedRowCountUnknown = false;
             return runQuery(rendered, starter, operation);
         } catch (SQLException e) {
             throw e;
@@ -381,7 +381,7 @@ public final class PangrovaStatement implements java.sql.Statement {
             return (int) affectedRows;
         }
         // JDBC requires an int; the server's absent statistic cannot prove zero affected rows.
-        warning = new SQLWarning("Server did not report an affected-row count; JDBC returned zero", "01000");
+        affectedRowCountUnknown = true;
         return 0;
     }
 
@@ -469,11 +469,14 @@ public final class PangrovaStatement implements java.sql.Statement {
     }
     @Override public SQLWarning getWarnings() throws SQLException {
         checkOpen();
-        return warning;
+        // SQLWarning is caller-mutable; expose a fresh warning from driver-owned state.
+        return affectedRowCountUnknown
+                ? new SQLWarning("Server did not report an affected-row count; JDBC returned zero", "01000")
+                : null;
     }
     @Override public void clearWarnings() throws SQLException {
         checkOpen();
-        warning = null;
+        affectedRowCountUnknown = false;
     }
     @Override public void setCursorName(String name) throws SQLException { throw unsupported(); }
     @Override public ResultSet getResultSet() throws SQLException {
