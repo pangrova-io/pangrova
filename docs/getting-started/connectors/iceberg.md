@@ -62,6 +62,15 @@ markers and retains prior object versions.
 Training Dataset artifact reclamation additionally requires an actual versioned
 S3 bucket and exact creation receipt.
 
+The managed JDBC publication ledger retains the original object versions for
+each accepted Iceberg v2 snapshot. The internal historical split planner
+reopens the selected metadata and manifests by those versions, verifies the
+table UUID, catalog deployment, sequence and membership digest, and carries
+each whole Parquet file's original version and table root into its split.
+This path currently covers plain data files. Ordinary SQL time travel still
+depends on the catalog and Worker path described above.
+
+
 ### Catalog Types
 
 | Type | Description | Required Properties |

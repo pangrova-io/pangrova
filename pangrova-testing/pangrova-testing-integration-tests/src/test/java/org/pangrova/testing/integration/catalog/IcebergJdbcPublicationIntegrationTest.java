@@ -23,6 +23,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.iceberg.IcebergWriteCandidate;
+import org.pangrova.connector.iceberg.IcebergRetainedFileScan;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcIcebergRetainedSnapshots;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -213,6 +216,10 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(journal.getReceipt(competing.plan().executionId())).isEmpty();
         assertThat(slots(db, competing)).isEqualTo(1);
         assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(2);
+        if (provider == StorageType.S3) {
+            exactHistoricalSplits(db, first, firstResult.publishedVersion(), firstData,
+                    firstInventory.get(firstData.file().location()), stores);
+        }
         rows(second, secondInventory, stores, spool, 7L, 9L);
         historicalRows(second, secondInventory, stores, spool, firstMetadata.currentSnapshot().snapshotId(), 7L);
         assertThat(write(first, baseUri, stores, spool)).isEqualTo(firstResult);
@@ -223,6 +230,61 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(pointer(db)).isEqualTo(secondUri);
         return new PublicationHistory(first, firstResult, firstMetadata, second, secondResult, secondMetadata,
                 secondInventory, root, baseUri);
+    }
+
+    private static void exactHistoricalSplits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            long snapshot, Draft data, CatalogObjectMembership.Receipt original,
+            Supplier<ObjectStoreAccessorProvider> stores) throws Exception {
+        var identity = first.plan();
+        IcebergCatalogPublication.Retained retained;
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            retained = JdbcIcebergRetainedSnapshots.load(c, first.declaration(), identity.tenant(),
+                    identity.controlTableId(), identity.tableUuid(), snapshot);
+            assertThatThrownBy(() -> JdbcIcebergRetainedSnapshots.load(c, first.declaration(), identity.tenant(),
+                    identity.controlTableId(), UUID.randomUUID(), snapshot)).hasMessageContaining("No accepted");
+            c.commit();
+        }
+        assertThat(retained.members()).hasSize(4);
+        var splits = IcebergRetainedFileScan.plan(retained, first.declaration(), stores);
+        assertThat(splits).singleElement().satisfies(split -> {
+            assertThat(split.getOpaqueLocation()).isEqualTo(data.file().location());
+            assertThat(split.getSourceSnapshot()).isEqualTo(Long.toString(snapshot));
+            assertThat(split.getSourceId()).isEqualTo("lake.db.docs");
+            assertThat(split.getCatalog().getCatalogIncarnationId()).isEqualTo(identity.deployment().incarnation());
+            assertThat(split.getIcebergExactTableRoot()).isEqualTo(identity.scope().tableRoot());
+            assertThat(ExactSourceReadContract.require(split).versionId()).isEqualTo(original.version());
+            assertThat(ExactSourceReadContract.require(split).scopeSha256()).isEqualTo(original.namespaceId());
+        });
+        var stale = new IcebergCatalogPublication.Retained(identity, retained.metadataUri(), snapshot,
+                retained.sequence() + 1, retained.digest(), retained.members());
+        assertThatThrownBy(() -> IcebergRetainedFileScan.plan(stale, first.declaration(), stores))
+                .hasMessageContaining("differs from the committed snapshot");
+    }
+
+    static void exactHistoricalSplitsAfterReplacement(DataSource db, Path spool, S3SdkWireFixture.Session wire)
+            throws Exception {
+        var history = exercise(db, StorageType.S3, wire.wire().endpoint(), wire::provider, spool, "none");
+        var first = history.first();
+        var plan = first.plan();
+        IcebergCatalogPublication.Retained retained;
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            retained = JdbcIcebergRetainedSnapshots.load(c, first.declaration(), plan.tenant(), plan.controlTableId(),
+                    plan.tableUuid(), history.firstResult().publishedVersion());
+            c.commit();
+        }
+        var before = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
+        try (var owner = wire.provider()) {
+            var store = owner.accessor(first.location().profile());
+            for (var row : retained.members().values()) {
+                byte[] other = new byte[Math.toIntExact(row.bytes())];
+                var newer = store.put(first.location(), row.uri().substring(plan.scope().tableRoot().length() + 1),
+                        new java.io.ByteArrayInputStream(other), other.length, "application/octet-stream");
+                assertThat(newer.immutableVersionId()).isNotEqualTo(row.version());
+            }
+        }
+        assertThat(IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider)).isEqualTo(before);
     }
 
     private record PublicationHistory(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,

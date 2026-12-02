@@ -31,6 +31,20 @@ public final class IcebergCatalogPublication {
         }
     }
 
+    /** Frozen original write membership reopened by the host after authorizing a historical table read. */
+    public record Retained(CatalogWriteObjectReservation.Plan plan, String metadataUri, long snapshot,
+            long sequence, String digest, java.util.Map<String, CatalogObjectMembership.Receipt> members) {
+        public Retained {
+            Objects.requireNonNull(plan);
+            Objects.requireNonNull(metadataUri);
+            members = java.util.Map.copyOf(members);
+            if (snapshot <= 0 || sequence <= 0 || !Sha256Digests.isSha256Hex(digest)
+                    || members.size() > MAX_MEMBERS || !members.containsKey(metadataUri)) {
+                throw new IllegalArgumentException("Incomplete retained Iceberg publication");
+            }
+        }
+    }
+
     /** Both locations are exact provider-version members, not names inferred from a current listing. */
     public record Request(String baseMetadataUri, String metadataUri) {
         public Request {

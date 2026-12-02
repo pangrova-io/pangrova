@@ -74,7 +74,7 @@ public final class IcebergPublicationProof {
         }
     }
 
-    private static Map<String, ExactObjectRevision> revisions(CatalogWriteObjectReservation.Plan plan,
+    static Map<String, ExactObjectRevision> revisions(CatalogWriteObjectReservation.Plan plan,
             Map<String, Receipt> admitted) {
         if (admitted.size() > IcebergCatalogPublication.MAX_MEMBERS) {
             throw new IllegalArgumentException("Iceberg publication exceeds retained inventory bounds");

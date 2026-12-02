@@ -336,7 +336,7 @@ public final class JdbcWriteCommitObjectAuthority {
         }
     }
 
-    private static void requireManagedTable(Connection c, CatalogWriteObjectReservation.Plan p) throws SQLException {
+    static void requireManagedTable(Connection c, CatalogWriteObjectReservation.Plan p) throws SQLException {
         try (var read = c.prepareStatement("SELECT * FROM table_control_registry WHERE table_id=? FOR SHARE")) {
             read.setObject(1, p.controlTableId());
             try (var row = read.executeQuery()) {

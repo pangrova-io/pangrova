@@ -30,6 +30,16 @@ class S3FormatSdkWireIntegrationTest {
 
     @Test
     @Timeout(180)
+    void exactIcebergSplitsReopenOriginalSnapshotAfterReplacingEveryMember() throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
+            IcebergJdbcPublicationIntegrationTest.exactHistoricalSplitsAfterReplacement(MigratedPostgres.create(),
+                    Files.createDirectory(directory.resolve("spool")), fixture);
+            assertExactWire(fixture.wire(), "fixture-bucket", "us-west-1");
+        });
+    }
+
+    @Test
+    @Timeout(180)
     void originalIssuedIcebergWholeOverwriteAndHistoricalRowsUseActualS3Versions() throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
             IcebergIssuedWorkerIntegrationTest.exerciseOverwrite(MigratedPostgres.create(), StorageType.S3,
