@@ -59,6 +59,55 @@ final class IcebergServingReadFixture {
         }
     }
 
+    static void verifyMaintenanceLease(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first)
+            throws java.sql.SQLException {
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(first.plan().tenant(),
+                new SchemaTableName("db", "docs"));
+        var authority = authority(db, first);
+        var run = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(first.plan().controlTableId(),
+                java.util.UUID.randomUUID(), "coordinator-maintenance", 2, "original-admission");
+        var leaseKey = "table-maintenance:" + run.tableId();
+        try (var c = db.getConnection();
+             var insert = c.prepareStatement("""
+                    INSERT INTO table_control_maintenance_run
+                    (run_id,table_id,operation,mode,state,version_before,actor,started_at,details)
+                    VALUES(?,?,'COMPACT','MANUAL','RUNNING',?,'owner',clock_timestamp(),
+                        jsonb_build_object('lease_holder',?::text,'lease_epoch',?::text,'maintenance_tenant',?::text))
+                    """);
+             var lease = c.prepareStatement("""
+                    INSERT INTO distributed_lease(lease_key,holder_id,epoch,acquired_at,expires_at)
+                    VALUES(?,?,?,clock_timestamp(),clock_timestamp()+INTERVAL '10 minutes')
+                    """)) {
+            insert.setObject(1, run.runId());
+            insert.setObject(2, run.tableId());
+            insert.setString(3, run.versionBefore());
+            insert.setString(4, run.holder());
+            insert.setString(5, Long.toString(run.epoch()));
+            insert.setString(6, key.tenant());
+            insert.executeUpdate();
+            lease.setString(1, leaseKey);
+            lease.setString(2, run.holder());
+            lease.setLong(3, run.epoch());
+            lease.executeUpdate();
+        }
+        long head = authority.retainedIcebergSnapshot(key, java.util.OptionalLong.empty()).orElseThrow().snapshot();
+        assertThat(authority.runControlledIcebergCompaction(key, "owner", run, () -> 0L,
+                selected -> selected.snapshot())).isEqualTo(head);
+        assertThatThrownBy(() -> authority.runControlledIcebergCompaction(key, "different", run, () -> 0L,
+                selected -> { throw new AssertionError("Unadmitted actor reached compaction"); }))
+                .isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> authority.runControlledIcebergCompaction(key, "owner", run, () -> 0L, selected -> {
+            try (var c = db.getConnection(); var expire = c.prepareStatement(
+                    "UPDATE distributed_lease SET expires_at=clock_timestamp() WHERE lease_key=?")) {
+                expire.setString(1, leaseKey);
+                assertThat(expire.executeUpdate()).isOne();
+            } catch (java.sql.SQLException failure) {
+                throw new AssertionError(failure);
+            }
+            return selected.snapshot();
+        })).isInstanceOf(SecurityException.class).hasMessageContaining("lease expired");
+    }
+
     static List<DataSplit> splits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             long snapshot) {
         var catalog = first.declaration();

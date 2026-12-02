@@ -308,6 +308,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         for (var member : extra) upload(third, member, history.inventory(), wire::provider, spool);
         write(third, history.secondMetadata().metadataFileLocation(), wire::provider, spool);
         var currentMetadata = pointer(db);
+        IcebergServingReadFixture.verifyMaintenanceLease(db, first);
         var before = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
         try (var owner = wire.provider()) {
             var store = owner.accessor(first.location().profile());

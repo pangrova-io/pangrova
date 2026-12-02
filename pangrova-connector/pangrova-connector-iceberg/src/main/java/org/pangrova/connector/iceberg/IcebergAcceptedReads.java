@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
@@ -46,11 +47,13 @@ final class IcebergAcceptedReads {
         });
     }
 
-    <T> T runRewrite(ConnectorSession session, SchemaTableName name, Supplier<T> rewrite,
+    <T> T runRewrite(ConnectorSession session, SchemaTableName name, ConnectorMaintenanceRun run, Supplier<T> rewrite,
             java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
         if (authority.isEmpty()) return rewrite.get();
         var owner = authority.orElseThrow();
-        return owner.runIcebergRewrite(sessionKey(session, owner, name), rewrite, enrolled);
+        var key = sessionKey(session, owner, name);
+        return run == null ? owner.runIcebergRewrite(key, rewrite, enrolled)
+                : owner.runControlledIcebergCompaction(key, session.getUser(), run, rewrite, enrolled);
     }
 
     private static SourceTableKey sessionKey(ConnectorSession session, ManagedSourceCatalog owner,

@@ -8,6 +8,7 @@ import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
@@ -543,15 +544,26 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public List<org.pangrova.types.value.TypedRow> executeProcedure(
             ConnectorSession session, String procedureName,
             Map<String, String> arguments) {
+        return executeMaintenance(session, procedureName, arguments, null);
+    }
+
+    @Override
+    public List<org.pangrova.types.value.TypedRow> executeCompaction(ConnectorSession session,
+            Map<String, String> arguments, ConnectorMaintenanceRun run) {
+        return executeMaintenance(session, "compact", arguments, java.util.Objects.requireNonNull(run));
+    }
+
+    private List<org.pangrova.types.value.TypedRow> executeMaintenance(ConnectorSession session, String procedureName,
+            Map<String, String> arguments, ConnectorMaintenanceRun run) {
         if ("compact".equalsIgnoreCase(procedureName) || "rewrite_manifests".equalsIgnoreCase(procedureName)) {
             var target = IcebergMaintenanceProcedures.requireTableName(arguments);
             var id = IcebergMaintenanceProcedures.tableIdentifier(target);
             var name = new SchemaTableName(id.namespace().toString(), id.name());
             long start = System.nanoTime();
-            return acceptedPublications.runRewrite(session, name, () -> maintenanceProcedures.execute(procedureName,
-                    arguments), snapshot -> {
+            return acceptedPublications.runRewrite(session, name, run,
+                    () -> maintenanceProcedures.execute(procedureName, arguments), snapshot -> {
                         if ("compact".equalsIgnoreCase(procedureName) && !acceptedPublications.withTable(snapshot,
-                                IcebergCompactionExecutor::requiresRewrite)) {
+                                table -> requiresCompact(table, run))) {
                             var empty = new IcebergCompactionExecutor.CompactionSummary(0, 0, 0L, 0L, 0);
                             return IcebergMaintenanceProcedures.compactResult(target, empty,
                                     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
@@ -562,4 +574,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         }
         return maintenanceProcedures.execute(procedureName, arguments);
     }
+
+    private static boolean requiresCompact(org.apache.iceberg.BaseTable table, ConnectorMaintenanceRun run) {
+        if (run != null && !run.versionBefore().equals(
+                IcebergReadBinder.currentVersion(table.operations().current()).token())) {
+            throw new IllegalStateException("Iceberg compaction parent differs from its admitted maintenance run");
+        }
+        return IcebergCompactionExecutor.requiresRewrite(table);
+    }
+
 }

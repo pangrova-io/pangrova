@@ -32,6 +32,7 @@ import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTra
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -116,12 +117,27 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite,
             Function<RetainedIcebergSnapshot, T> enrolled) {
+        return runIcebergRewrite(key, null, null, rewrite, enrolled);
+    }
+
+    @Override
+    public <T> T runControlledIcebergCompaction(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
+            java.util.function.Supplier<T> rewrite, Function<RetainedIcebergSnapshot, T> enrolled) {
+        return runIcebergRewrite(key, Objects.requireNonNull(principal), Objects.requireNonNull(run),
+                rewrite, enrolled);
+    }
+
+    private <T> T runIcebergRewrite(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
+            java.util.function.Supplier<T> rewrite, Function<RetainedIcebergSnapshot, T> enrolled) {
         return transaction(c -> {
             c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
             if (JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) {
                 var current = JdbcIcebergRetainedSnapshots.select(c, deployment, key, OptionalLong.empty())
                         .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
-                return enrolled.apply(current);
+                if (run != null) JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, false);
+                T result = enrolled.apply(current);
+                if (run != null) JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+                return result;
             }
             return rewrite.get();
         });

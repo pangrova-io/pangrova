@@ -39,6 +39,12 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Catalog cannot authorize an Iceberg SDK rewrite");
     }
 
+    /** Verifies an admitted maintenance run at the selected enrolled Iceberg pointer. */
+    default <T> T runControlledIcebergCompaction(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
+            java.util.function.Supplier<T> rewrite, java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
+        throw new UnsupportedOperationException("Catalog cannot validate an Iceberg compaction lease");
+    }
+
     void createSchema(String tenant, String schema);
     List<String> listSchemas(String tenant);
     List<SchemaTableName> listTables(String tenant);

@@ -318,7 +318,9 @@ For a managed S3 Iceberg table with a receipt-backed JDBC publication, `COMPACT`
 and `OPTIMIZE` plan compaction using the original versions of the current
 snapshot's manifests. If the official Iceberg planner finds no work, the command
 returns zero files and zero bytes rewritten. The catalog holds the selected
-pointer through this check. A compaction that requires new files or a
+pointer through this check. The maintenance run records its tenant and original
+lease holder and epoch. Before it returns a successful result, PostgreSQL
+confirms that the same actor, run, table and unexpired lease are still active. A compaction that requires new files or a
 `rewrite_manifests` call rejects the rewrite before creating files or advancing
 the catalog pointer. Published snapshots remain readable by version. Tables without a receipt-backed publication use the SDK
 rewrite procedures shown above. For data compaction, rewritten files use the
