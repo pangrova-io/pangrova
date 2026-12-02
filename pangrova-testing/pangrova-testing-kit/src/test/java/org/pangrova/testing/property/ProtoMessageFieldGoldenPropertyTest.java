@@ -121,6 +121,7 @@ class ProtoMessageFieldGoldenPropertyTest {
         DATA_SPLIT_GOLDEN.put(9, "repeated PartitionValue");
         DATA_SPLIT_GOLDEN.put(11, "CatalogExecutionBinding");
         DATA_SPLIT_GOLDEN.put(12, "FileSplitDetail");
+        DATA_SPLIT_GOLDEN.put(13, "ExactObjectRevisionRef");
     }
 
     // ── Canonical golden snapshot checks ──
@@ -185,6 +186,11 @@ class ProtoMessageFieldGoldenPropertyTest {
             assertThat(range.getEnd()).isGreaterThan(10);
         });
         assertThat(descriptor.getReservedNameList()).contains("connector_detail");
+        assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 13)
+                .singleElement().satisfies(field -> {
+                    assertThat(field.getName()).isEqualTo("exact_source_revision");
+                    assertThat(field.getTypeName()).isEqualTo(".pangrova.protocol.v2.ExactObjectRevisionRef");
+                });
     }
 
     // ── Negative self-test: the parser must actually expose a drift ──
