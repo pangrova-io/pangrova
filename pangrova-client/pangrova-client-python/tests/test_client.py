@@ -8,6 +8,7 @@ import threading
 import ssl
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError
@@ -322,6 +323,75 @@ class ClientTest(unittest.TestCase):
             fixture.override = None
             self.assertIsNone(client.execute_update("CREATE TABLE example"))
         self.assertEqual(sum(path.endswith("/cancel") for _, path, _, _ in fixture.requests), 0)
+
+    def test_execute_update_invalid_timeout_never_submits(self):
+        with Client("http://127.0.0.1:1", allow_insecure=True) as client:
+            with patch.object(client._rest, "request") as request:
+                for timeout in (False, 0, -1, float("nan"), float("inf"), "1"):
+                    with self.subTest(timeout=timeout), self.assertRaisesRegex(ValueError, "timeout"):
+                        client.execute_update("CREATE TABLE example", timeout=timeout)
+                request.assert_not_called()
+
+    def test_execute_update_accounts_for_submission_in_one_deadline(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture_time = [100.0]
+        requests = []
+
+        def request(method, path, body, timeout, headers, accepted):
+            requests.append((method, path, timeout))
+            if path == "/v1/query/submit":
+                fixture_time[0] += 6.0
+                return 200, fixture.receipt(body)
+            self.assertTrue(urlsplit(path).path.endswith("/state"))
+            return 200, fixture.status() | {"stats": {"rows_returned": 7}}
+
+        with Client("http://127.0.0.1:1", allow_insecure=True, timeout=30, query_timeout=10) as client:
+            with patch("pangrova.client.monotonic", side_effect=lambda: fixture_time[0]), \
+                    patch.object(client._rest, "request", side_effect=request):
+                self.assertEqual(client.execute_update("DELETE FROM table WHERE id = ?", [1]), 7)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(requests[0], ("POST", "/v1/query/submit", 10.0))
+        self.assertEqual(requests[1][2], 4.0)
+
+    def test_execute_update_exhausted_submit_budget_still_cancels_exact_query(self):
+        fixture = CoordinatorFixture()
+        fixture_time = [100.0]
+        requests = []
+
+        def request(method, path, body, timeout, headers, accepted):
+            requests.append((method, path, timeout))
+            if path == "/v1/query/submit":
+                fixture_time[0] += 10.0
+                return 200, fixture.receipt(body)
+            self.assertEqual(path, "/v1/query/" + fixture.query_id + "/cancel")
+            return fixture.response(method, path, body)
+
+        with Client("http://127.0.0.1:1", allow_insecure=True, timeout=30) as client:
+            with patch("pangrova.client.monotonic", side_effect=lambda: fixture_time[0]), \
+                    patch.object(client._rest, "request", side_effect=request):
+                with self.assertRaisesRegex(TimeoutError, "status deadline exceeded"):
+                    client.execute_update("CREATE TABLE example", timeout=10)
+        self.assertEqual(requests, [
+            ("POST", "/v1/query/submit", 10.0),
+            ("POST", "/v1/query/" + fixture.query_id + "/cancel", 30.0),
+        ])
+
+    def test_execute_update_exhausted_local_binding_budget_does_not_submit(self):
+        fixture_time = [100.0]
+
+        def render(*args):
+            fixture_time[0] += 10
+            return "SELECT 1"
+
+        with Client("http://127.0.0.1:1", allow_insecure=True) as client:
+            with patch("pangrova.client.monotonic", side_effect=lambda: fixture_time[0]), \
+                    patch("pangrova.client.bind_parameters", side_effect=render), \
+                    patch.object(client._rest, "request") as request:
+                with self.assertRaisesRegex(TimeoutError, "submission deadline exceeded"):
+                    client.execute_update("CREATE TABLE example", timeout=1)
+                request.assert_not_called()
 
     def test_managed_query_context_does_not_hide_unconfirmed_cancel(self):
         fixture = CoordinatorFixture()

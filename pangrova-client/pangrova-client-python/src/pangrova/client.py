@@ -358,7 +358,7 @@ class Client:
     def _submit(self, sql: str, parameters: Sequence[object] = (), *,
                 session_properties: Mapping[str, str] | None = None,
                 idempotency_key: str | None = None, sql_session: SqlSessionSelection | None = None,
-                timeout: float | None = None) -> Query:
+                deadline: float | None = None) -> Query:
         rendered = bind_parameters(sql, parameters)
         if sql_session is not None:
             if not isinstance(sql_session, SqlSessionSelection):
@@ -378,6 +378,11 @@ class Client:
         body = {"query": rendered, "session_properties": properties}
         if sql_session is not None:
             body["sql_session"] = sql_session.to_wire()
+        timeout = None
+        if deadline is not None:
+            timeout = deadline - monotonic()
+            if timeout <= 0:
+                raise TimeoutError("Query submission deadline exceeded")
         _, payload = self._request_json("POST", "/v1/query/submit", body=body, timeout=timeout,
             headers={"X-Pangrova-Request-Id": request_id, "Idempotency-Key": key})
         return self.resume_query(payload)
@@ -386,10 +391,15 @@ class Client:
                        session_properties: Mapping[str, str] | None = None,
                        idempotency_key: str | None = None, timeout: float | None = None,
                        sql_session: SqlSessionSelection | None = None) -> int | None:
-        """Execute one resultless statement; return actual affected rows if supplied."""
-        with self.submit(sql, parameters, session_properties=session_properties,
-                         idempotency_key=idempotency_key, sql_session=sql_session) as query:
-            return query.update_count(timeout=timeout)
+        """Execute one resultless statement; return actual affected rows if supplied.
+
+        The timeout budget covers submission and terminal observation. Abandonment
+        cleanup may use a separate bounded request to cancel an admitted query.
+        """
+        deadline = monotonic() + (self.query_timeout if timeout is None else _positive(timeout, "timeout"))
+        with self._submit(sql, parameters, session_properties=session_properties,
+                          idempotency_key=idempotency_key, sql_session=sql_session, deadline=deadline) as query:
+            return query._update_count_deadline(deadline)
 
     def resume_query(self, receipt: dict) -> Query:
         """Resume a saved acceptance receipt without resubmitting SQL."""
@@ -430,7 +440,7 @@ class Client:
             deadline = self._metadata_deadline(timeout)
 
         def rows():
-            query = self._submit(sql, timeout=remaining(deadline))
+            query = self._submit(sql, deadline=deadline)
             try:
                 stream = query._batches_deadline(deadline)
                 if stream.schema is None:
@@ -960,6 +970,9 @@ class Query:
     def update_count(self, *, timeout: float | None = None) -> int | None:
         """Require resultless terminal success; no reported count means unknown."""
         deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
+        return self._update_count_deadline(deadline)
+
+    def _update_count_deadline(self, deadline: float) -> int | None:
         ready = self._wait_deadline("RESULT_OR_TERMINAL", deadline)
         _require_success(ready)
         if ready.disposition != "NONE":
