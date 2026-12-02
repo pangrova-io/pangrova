@@ -427,3 +427,7 @@ Published jobs that predate V240 build this index on their first reclaim after
 validating the original manifest, including already acknowledged outputs. Partial
 indexes cover the next outstanding page, all unacknowledged objects, uncertain
 attempts, and the ordered queue of due versions.
+
+V241 records verified external Lance registration evidence and independent Dataset
+evidence owners. Existing V161 registrations retain their original metadata.
+Capturing exact provider versions requires an explicit verification after upgrading.
