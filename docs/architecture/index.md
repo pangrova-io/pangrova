@@ -84,7 +84,7 @@ Roadmap material lives in the [public roadmap](../getting-started/roadmap.md).
 |---|---|
 | [JNI Runtime](./jni-runtime.md) | Protocol boundary contract, memory ownership, known issues |
 | [Dynamic Filter Lifecycle](./dynamic-filtering.md) | Dynamic filter state machine and lifecycle |
-| [Domain Modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/docs/architecture/domain-modularization-adr.md) | Accepted domain contract, implementation, and assembly decisions |
+| [Domain Modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/architecture/domain-modularization-adr.md) | Accepted domain contract, implementation, and assembly decisions |
 | [Configuration Reference](../configuration/reference.md) | Full configuration-key reference |
 
 ### Operations & Contributing

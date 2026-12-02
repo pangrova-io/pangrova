@@ -34,5 +34,5 @@ environment with a documented scope and rollback plan. Compare real
 observations with the deployment's own recovery objectives.
 
 The [production checklist](../../deployment/production-checklist.md) describes
-the acceptance boundary. The earlier [staging exercise program](https://github.com/pangrova-io/pangrova/blob/main/docs/operations/game-day/_exercise-program-record.md)
+the acceptance boundary. The earlier [staging exercise program](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/operations/game-day/_exercise-program-record.md)
 and qualification records remain in the source repository.

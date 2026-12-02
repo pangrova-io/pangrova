@@ -9,7 +9,7 @@ description: "Diagnose and recover from coordinator failover"
 
 **Risk and recovery contract:** Control-leader reconciliation can pause; unaffected Coordinators may still own queries. In-flight execution owned by the failed process requires terminal or recovery evidence; transparent replay is not guaranteed.
 
-[Repository qualification scenario](https://github.com/pangrova-io/pangrova/blob/main/docs/operations/game-day/scenarios/gd-001-coordinator-failover.md). It is a staging exercise, not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
+[Repository qualification scenario](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/operations/game-day/scenarios/gd-001-coordinator-failover.md). It is a staging exercise, not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
 
 ## Step 1: Confirm the failure
 

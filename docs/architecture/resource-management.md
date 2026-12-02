@@ -1027,7 +1027,7 @@ memory:
 
 ## 13. Memory Overcommit Model (OPT-007)
 
-This section introduces a soft-limit / hard-limit memory model with a global overflow pool, enabling tasks to temporarily borrow idle memory from other tasks before resorting to spill. The goal is to reduce unnecessary spill I/O in mixed workloads. No percentage improvement has been established by a qualified benchmark.
+**Target design, not implemented:** A soft-limit / hard-limit model with a global overflow pool could let tasks temporarily borrow idle memory before spilling. The current `MemoryArbitrator` enforces the existing hard-limit contract; no borrowing/reclaim implementation or percentage improvement has been established.
 
 > **Relationship to §4 (MemoryArbitrator) and §12 (Java-Native Coordination):**
 > The existing MemoryArbitrator (§4) manages hard per-task quotas. The Java-Native coordination protocol (§12) uses `nativeUpdateMemoryLimit()` to set a single hard ceiling. This section extends both by splitting the single limit into a soft limit (guaranteed quota) and a hard limit (maximum borrowable), with an automated reclaim protocol.
@@ -1166,7 +1166,7 @@ class MemoryReclaimer:
 |-----------|--------|
 | `TaskRequest` Protobuf | New `soft_memory_limit` and `hard_memory_limit` fields (replacing single `max_memory_bytes`) |
 | JNI Bridge | New `nativeReclaimMemory()` and `nativeGetBorrowedMemory()` methods |
-| `MemoryArbitrator` (Java, §4) | Enhanced with `MemoryOvercommitManager` integration |
+| `MemoryArbitrator` (Java, §4) | Proposed integration with bounded overflow-pool borrowing; the current implementation enforces a single hard limit |
 | Worker heartbeat (§14) | New `borrowed_memory_bytes` field for Coordinator visibility |
 | Configuration | Proposed keys: `pangrova.memory.overcommit-ratio`, `pangrova.memory.reclaim-threshold` (not in the current typed options) |
 
@@ -1185,8 +1185,8 @@ class MemoryReclaimer:
 | Phase | Scope | Description |
 |-------|-------|-------------|
 | Phase 1 | Soft/Hard Limit Infrastructure | Add `soft_memory_limit` and `hard_memory_limit` to `TaskRequest`. Java sets both; Native respects hard limit. No borrowing yet — soft = hard initially. |
-| Phase 2 | Overflow Pool + Borrowing | Implement `MemoryOvercommitManager`. Tasks can borrow up to hard limit from overflow pool. No reclaim yet — borrowed memory is released when task completes. |
-| Phase 3 | Active Reclaim | Implement `MemoryReclaimer` with periodic rebalancing. Borrowed memory can be reclaimed via `nativeReclaimMemory()` when Worker is under pressure. |
+| Phase 2 | Overflow Pool + Borrowing | Proposed bounded overflow-pool policy. Tasks would borrow up to the hard limit and return borrowed memory on completion; this is not current behavior. |
+| Phase 3 | Active Reclaim | Proposed periodic rebalancing and reclaim operation under Worker pressure; qualify the ownership and termination semantics before exposing it. |
 | Phase 4 | Coordinator-Aware Scheduling | Coordinator considers Worker borrowed memory in scheduling decisions. Avoid scheduling memory-intensive tasks to Workers with high borrowed memory. |
 
 ---

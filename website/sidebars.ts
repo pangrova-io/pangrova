@@ -330,7 +330,7 @@ const sidebars: SidebarsConfig = {
           type: 'category',
           label: 'AI-Native',
           items: [
-            {type: 'doc', id: 'architecture/ai-native', label: 'AI-Native (Draft)'},
+            {type: 'doc', id: 'architecture/ai-native', label: 'AI-Native (Current & Target)'},
           ],
         },
         {

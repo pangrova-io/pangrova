@@ -169,7 +169,7 @@ Query Core depends on the Connector contract to manage the issued query scope; i
 has no Coordinator, Worker, Planner, Connector Runtime or persistence-provider dependency.
 Core lifecycle implementation classes are internal engine collaborators, not additional
 public API/SPI artifacts. Final target structure and outstanding work are tracked in the
-[modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/docs/architecture/domain-modularization-adr.md) and its implementation ledger.
+[modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/architecture/domain-modularization-adr.md) and its implementation ledger.
 
 ---
 

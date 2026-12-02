@@ -6,7 +6,7 @@ description: "Directory ownership, script entry points, and maintenance decision
 # Repository and Script Guide
 
 Use this guide to locate an owner before adding a file or a new command. The
-[script inventory](https://github.com/pangrova-io/pangrova/blob/main/docs/contributing/script-inventory.md) is a historical engineering maintenance record, not the current public inventory.
+[script inventory](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/contributing/script-inventory.md) is a historical engineering maintenance record, not the current public inventory.
 The root README is an introduction; development inventories belong here.
 
 ## Repository structure

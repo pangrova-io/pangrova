@@ -1,6 +1,7 @@
 import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+import publication from './docs-publication.json';
 
 const siteUrl = process.env.PANGROVA_SITE_URL ?? 'https://pangrova-io.github.io';
 const siteBaseUrl = process.env.PANGROVA_SITE_BASE_URL ?? '/pangrova/';
@@ -71,28 +72,8 @@ const config: Config = {
       {
         docs: {
           path: '../docs',
-          // Keep historical engineering evidence in the repository, not in
-          // user-facing navigation, search, or generated documentation content.
-          // Unlisted migration pages preserve the former public URLs.
-          exclude: [
-            '**/_*.{js,jsx,ts,tsx,md,mdx}',
-            '**/_*/**',
-            '**/*.test.{js,jsx,ts,tsx}',
-            '**/__tests__/**',
-            'development/execution-backlog.md',
-            'testing/shuffle-read-comparison.md',
-            'testing/dml-copy-on-write-policy.md',
-            'testing/speculative-process-e2e.md',
-            'contributing/script-inventory.md',
-            'architecture/domain-modularization-adr.md',
-            'operations/game-day/templates/post-mortem-template.md',
-            'operations/game-day/scenarios/gd-001-coordinator-failover.md',
-            'operations/game-day/scenarios/gd-002-worker-crash-shuffle.md',
-            'operations/game-day/scenarios/gd-003-metadata-partition.md',
-            'operations/game-day/scenarios/gd-004-network-partition.md',
-            'operations/game-day/scenarios/gd-005-disk-full-worker.md',
-            'operations/game-day/scenarios/gd-006-clock-skew.md',
-          ],
+          // Only intentionally registered public pages can be generated.
+          include: publication.pages.map((page) => page.path),
           sidebarPath: './sidebars.ts',
           showLastUpdateTime: true,
           showLastUpdateAuthor: true,

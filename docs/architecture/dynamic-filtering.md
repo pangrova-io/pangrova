@@ -93,4 +93,4 @@ The filter gate admits a bounded set of independent build and probe pairs.
 When candidates share a stage, the gate deterministically keeps eligible pairs
 whose stages have not already been selected. The independent Worker runs measured
 the late-filter row reduction and its effect on already issued reads.
-See the [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/docs/development/execution-backlog.md#implementation-evidence).
+See the [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/development/execution-backlog.md#implementation-evidence).
