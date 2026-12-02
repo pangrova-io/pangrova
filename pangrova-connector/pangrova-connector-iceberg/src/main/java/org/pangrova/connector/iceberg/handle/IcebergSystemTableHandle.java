@@ -59,10 +59,11 @@ public record IcebergSystemTableHandle(
                     new ConnectorTableMetadata.Column("min_snapshots_to_keep", PangrovaType.INTEGER),
                     new ConnectorTableMetadata.Column("max_snapshot_age_in_ms", PangrovaType.BIGINT));
             case HISTORY -> List.of(
-                    new ConnectorTableMetadata.Column("made_current_at", PangrovaType.BIGINT),
-                    new ConnectorTableMetadata.Column("snapshot_id", PangrovaType.BIGINT),
-                    new ConnectorTableMetadata.Column("parent_id", PangrovaType.BIGINT),
-                    new ConnectorTableMetadata.Column("is_current_ancestor", PangrovaType.BOOLEAN));
+                    new ConnectorTableMetadata.Column("made_current_at", PangrovaType.TIMESTAMP_TZ,
+                            OptionalInt.of(1), TimestampType.WITH_TIMEZONE),
+                    new ConnectorTableMetadata.Column("snapshot_id", PangrovaType.BIGINT, OptionalInt.of(2)),
+                    new ConnectorTableMetadata.Column("parent_id", PangrovaType.BIGINT, OptionalInt.of(3)),
+                    new ConnectorTableMetadata.Column("is_current_ancestor", PangrovaType.BOOLEAN, OptionalInt.of(4)));
         };
     }
 }

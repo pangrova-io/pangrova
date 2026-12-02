@@ -146,6 +146,11 @@ commit must be an append without delete manifests; an overwrite is not append-on
 even if it creates no delete manifest. These checks follow the
 [Iceberg snapshot specification](https://iceberg.apache.org/spec/#snapshots).
 
+The `$history` SQL table returns one row per snapshot-log entry. Its
+`made_current_at` column is a timestamp with time zone. A retained snapshot
+keeps its recorded `parent_id` after its parent expires. If a log entry's own
+snapshot is missing, its parent is NULL and `is_current_ancestor` is false.
+
 `SELECT * FROM catalog.schema.table$snapshots` and
 `SHOW SNAPSHOTS FROM catalog.schema.table` expose retained Iceberg snapshots.
 Expired snapshots are absent; an empty table returns no rows.
