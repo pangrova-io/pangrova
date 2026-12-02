@@ -4,6 +4,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <set>
 #include <mutex>
@@ -148,6 +149,7 @@ TEST_F(RetrievalMergeExecutionTest, LosingBatchesDrainAtFusionAndCancellationRel
       "input-schema", std::vector<RowVectorPtr>{one("schema", 0)}, false);
   RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
       {{"text", retrieval::ScoreDirection::kHigherIsBetter}}, 2, 100, 1024 * 1024, 1, 60};
+  config.task_candidate_grant = std::make_shared<RetrievalCandidateGrant>(config.max_candidate_bytes);
   auto node = std::make_shared<RetrievalMergeNode>("retained-batches", config, values);
   auto task = componentTask(node);
   fv::exec::DriverCtx context(task, 0, 0, 0, 0);
@@ -162,6 +164,7 @@ TEST_F(RetrievalMergeExecutionTest, LosingBatchesDrainAtFusionAndCancellationRel
   auto first = add("first", 3);
   auto second = add("second", 2);
   ASSERT_FALSE(loser.expired());
+  EXPECT_GT(config.task_candidate_grant->usedBytes(), op.pool()->usedBytes());
   op.noMoreInput();
   EXPECT_TRUE(loser.expired());
   ASSERT_FALSE(first.expired());
@@ -179,6 +182,7 @@ TEST_F(RetrievalMergeExecutionTest, LosingBatchesDrainAtFusionAndCancellationRel
   op.close();
   EXPECT_TRUE(second.expired());
   EXPECT_EQ(op.pool()->usedBytes(), 0);
+  EXPECT_EQ(config.task_candidate_grant->usedBytes(), 0);
 }
 
 TEST_F(RetrievalMergeExecutionTest, RejectsSmallDictionaryRetainingAnOversizePayload) {
@@ -203,6 +207,68 @@ TEST_F(RetrievalMergeExecutionTest, RejectsSmallDictionaryRetainingAnOversizePay
   EXPECT_THROW(op.addInput(batch), fv::VeloxUserError);
   op.close();
   EXPECT_EQ(op.pool()->usedBytes(), 0);
+}
+
+TEST_F(RetrievalMergeExecutionTest, OperatorsShareOneTaskLimitAcrossPoolsAndReleaseTheirCredit) {
+  const auto leaf = pangrova::test::testLeafPool("siblingMerge");
+  const auto alignment = pool_->alignment();
+  auto taskGrant = std::make_shared<RetrievalCandidateGrant>(2 * alignment);
+  RetrievalCandidateMemory left(pool_.get(), 2 * alignment, taskGrant);
+  RetrievalCandidateMemory right(leaf.get(), 2 * alignment, taskGrant);
+  resource::OwnerVector<char> rightRows(&right);
+  {
+    resource::OwnerVector<char> leftRows(&left);
+    leftRows.reserve(1);
+    rightRows.reserve(1);
+    EXPECT_EQ(taskGrant->usedBytes(), 2 * alignment);
+    EXPECT_THROW(rightRows.reserve(alignment + 1), facebook::velox::VeloxUserError);
+    EXPECT_EQ(rightRows.capacity(), 1);
+  }
+  EXPECT_EQ(taskGrant->usedBytes(), alignment);
+  resource::OwnerVector<char> next(&left);
+  next.reserve(alignment);
+  EXPECT_EQ(taskGrant->peakBytes(), 2 * alignment);
+}
+
+TEST_F(RetrievalMergeExecutionTest, ConcurrentTasksKeepFusionScratchAndCancellationIsolated) {
+  namespace fv = facebook::velox;
+  auto batch = candidates();
+  auto values = std::make_shared<fv::core::ValuesNode>("input", std::vector<RowVectorPtr>{batch}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter},
+       {"vector", retrieval::ScoreDirection::kLowerIsBetter}}, 2, 4, 1 << 20, 2, 60};
+  // Measure the exact footprint of the accepted input on this Velox build.
+  config.task_candidate_grant = std::make_shared<RetrievalCandidateGrant>(config.max_candidate_bytes);
+  auto goodNode = std::make_shared<RetrievalMergeNode>("within-grant", config, values);
+  auto goodTask = componentTask(goodNode);
+  fv::exec::DriverCtx goodCtx(goodTask, 0, 0, 0, 0);
+  RetrievalMergeOperator good(0, &goodCtx, goodNode);
+  good.addInput(batch);
+  const auto inputBytes = config.task_candidate_grant->usedBytes();
+  EXPECT_EQ(inputBytes, std::max(batch->estimateFlatSize(), batch->retainedSize()) + good.pool()->usedBytes());
+
+  config.task_candidate_grant = std::make_shared<RetrievalCandidateGrant>(config.task_candidate_grant->peakBytes());
+  auto tightNode = std::make_shared<RetrievalMergeNode>("exhausted-grant", config, values);
+  auto tightTask = componentTask(tightNode);
+  fv::exec::DriverCtx tightCtx(tightTask, 0, 0, 0, 0);
+  RetrievalMergeOperator tight(0, &tightCtx, tightNode);
+  tight.addInput(batch);
+  ASSERT_EQ(config.task_candidate_grant->usedBytes(), inputBytes);
+  auto healthy = std::async(std::launch::async, [&] {
+    good.noMoreInput();
+    size_t rows = 0;
+    while (auto output = good.getOutput()) rows += output->size();
+    return rows;
+  });
+  EXPECT_THROW(tight.noMoreInput(), fv::VeloxUserError);
+  tightTask->requestCancel().wait();
+  tight.close();
+  EXPECT_EQ(healthy.get(), 2);
+  good.close();
+  EXPECT_EQ(config.task_candidate_grant->usedBytes(), 0);
+  EXPECT_EQ(goodNode->config().task_candidate_grant->usedBytes(), 0);
+  EXPECT_EQ(good.pool()->usedBytes(), 0);
+  EXPECT_EQ(tight.pool()->usedBytes(), 0);
 }
 
 TEST_F(RetrievalMergeExecutionTest, RrfRunsAsARealVeloxOperator) {

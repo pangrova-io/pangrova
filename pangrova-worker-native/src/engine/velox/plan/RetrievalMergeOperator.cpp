@@ -46,7 +46,7 @@ RetrievalMergeOperator::RetrievalMergeOperator(
           node->id(),
           "RetrievalMerge"),
       config_(node->config()),
-      memory_(pool()),
+      memory_(pool(), config_.max_candidate_bytes, config_.task_candidate_grant),
       input_batches_(&memory_),
       row_references_(&memory_),
       candidates_(&memory_),
@@ -79,11 +79,8 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
   // A short dictionary can hold a much larger base vector. An unloaded
   // lazy child can report zero bytes until the selected rows are loaded.
   const auto batch_bytes = std::max(input->estimateFlatSize(), input->retainedSize());
-  VELOX_USER_CHECK_LE(
-      batch_bytes,
-      config_.max_candidate_bytes -
-          std::min(config_.max_candidate_bytes, candidate_bytes_),
-      "RetrievalMerge candidate byte limit exceeded");
+  auto retained = std::allocate_shared<RetainedBatch>(
+      resource::OwnerAllocator<RetainedBatch>(&memory_), input, memory_, batch_bytes);
 
   facebook::velox::DecodedVector scores(*input->childAt(config_.score_channel));
   facebook::velox::DecodedVector sources(
@@ -106,8 +103,7 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
         retrieval::CandidateString(source_view.data(), source_view.size(), &memory_),
         score});
   }
-  candidate_bytes_ += batch_bytes;
-  input_batches_.push_back(std::move(input));
+  input_batches_.push_back(std::move(retained));
 }
 
 retrieval::CandidateString RetrievalMergeOperator::encodeStableKey(
@@ -209,7 +205,7 @@ facebook::velox::RowVectorPtr RetrievalMergeOperator::buildOutputBatch(
     auto output_row = static_cast<facebook::velox::vector_size_t>(index);
     for (size_t channel = 0; channel < children.size(); ++channel) {
       children[channel]->copy(
-          selected.input->childAt(channel).get(), output_row, selected.row, 1);
+          selected.input->rows->childAt(channel).get(), output_row, selected.row, 1);
     }
     auto* score_vector = children[config_.score_channel]->asFlatVector<double>();
     score_vector->set(output_row, selected.score);

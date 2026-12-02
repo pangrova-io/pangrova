@@ -33,7 +33,7 @@ using SourceMap = std::map<std::string_view, SourceStats, std::less<>,
     resource::OwnerAllocator<std::pair<const std::string_view, SourceStats>>>;
 
 // The input candidate vector is const and outlives both aggregation and
-// selection. Borrow keys within this call; only returned rows own copies.
+// selection. The ranking result holds only scores and input positions.
 using AggregateMap = resource::OwnerUnorderedMap<std::string_view, Aggregate>;
 
 struct FusionWork {

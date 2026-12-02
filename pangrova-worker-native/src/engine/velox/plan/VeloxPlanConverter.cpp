@@ -43,8 +43,10 @@ namespace pangrova::velox {
 
 VeloxPlanConverter::VeloxPlanConverter(
     std::shared_ptr<const facebook::velox::exec::FunctionRegistrySnapshot> function_registry,
-    std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog)
-    : function_registry_(std::move(function_registry)), function_catalog_(std::move(function_catalog)) {
+    std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog,
+    std::shared_ptr<RetrievalCandidateGrant> candidate_grant)
+    : function_registry_(std::move(function_registry)), function_catalog_(std::move(function_catalog)),
+      candidate_grant_(std::move(candidate_grant)) {
   if (!function_registry_ || (function_catalog_ && function_catalog_->registry() != function_registry_)) {
     throw std::invalid_argument("Plan conversion requires its admitted function registry owner");
   }

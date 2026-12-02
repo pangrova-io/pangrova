@@ -23,6 +23,7 @@
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"
 #include "engine/velox/plan/OperatorMemoryResource.h"
+#include "engine/velox/plan/RetrievalCandidateMemory.h"
 #include "engine/velox/plan/TrainingReadTaskContext.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 
@@ -134,7 +135,9 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
         static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_object_store_read_bytes)),
         execution->artifactContext->read_budget, scratchOwner, checkpoint);
   }
-  velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog);
+  auto candidate_grant = std::make_shared<velox::RetrievalCandidateGrant>(
+      static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_candidate_bytes)));
+  velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog, std::move(candidate_grant));
   std::shared_ptr<velox::TrainingReadTaskContext> training_context;
   if (config_.training_read_admitted) {
     training_context = std::make_shared<velox::TrainingReadTaskContext>(
