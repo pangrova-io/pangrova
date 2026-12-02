@@ -113,6 +113,10 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
             while (!historicalSplits.isFinished()) {
                 var next = historicalSplits.getNextBatch(16);
                 assertThat(next).hasSizeLessThanOrEqualTo(16);
+                if (ids.isEmpty()) {
+                    assertThat(next).hasSize(1);
+                    assertThat(calls).hasValue(before + 1);
+                }
                 for (var item : next) {
                     var member = (LanceDataSplit) item;
                     assertThat(member.snapshot().membershipId()).isEqualTo(original.getMembershipId());

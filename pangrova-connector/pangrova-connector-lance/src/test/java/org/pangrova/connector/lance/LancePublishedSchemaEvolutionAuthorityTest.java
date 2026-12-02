@@ -204,7 +204,8 @@ class LancePublishedSchemaEvolutionAuthorityTest {
         verifyBoundRead(MigratedPostgres.create());
     }
 
-    private ConnectorReadSelection verifyBoundRead(DataSource source) throws Exception {
+    /** Runs the same independent SDK fixture against an already migrated test database. */
+    ConnectorReadSelection verifyBoundRead(DataSource source) throws Exception {
         var pair = testData().sdkPair(true);
         var deployment = testData().installHistoricalFixture(source, List.of(pair.before(), pair.after()));
         var fixture = authority(source, deployment);
@@ -238,7 +239,13 @@ class LancePublishedSchemaEvolutionAuthorityTest {
             try {
                 // The production connector's metadata and split manager share one exact resolver.
                 assertThat(calls).hasValue(before + 1);
-                var splits = splitSource.getNextBatch(32);
+                var firstPage = splitSource.getNextBatch(32);
+                assertThat(firstPage).hasSize(1);
+                assertThat(calls).hasValue(before + 1);
+                assertThat(splitSource.isFinished()).isFalse();
+                var remaining = splitSource.getNextBatch(32);
+                assertThat(remaining).hasSize(2);
+                var splits = java.util.stream.Stream.concat(firstPage.stream(), remaining.stream()).toList();
                 assertThat(splits).hasSize(3);
                 assertThat(splits.stream().map(item -> (LanceDataSplit) item)
                         .mapToLong(item -> item.partition().physicalRows()).sum()).isEqualTo(3);

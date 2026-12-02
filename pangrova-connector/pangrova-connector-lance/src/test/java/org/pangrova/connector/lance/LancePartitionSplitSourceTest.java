@@ -57,6 +57,87 @@ class LancePartitionSplitSourceTest {
     }
 
     @Test
+    void alreadyObservedSinglePartitionNeedsNoSecondNativeProbe() {
+        var selection = new LanceSnapshotResolver.Selection(table(5), Optional.of(SNAPSHOT),
+                Optional.of(page(1, OptionalLong.empty(), new Partition(17, 5))));
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var source = new LancePartitionSplitSource(selection, session(),
+                Optional.of(control((snapshot, after, limit) -> {
+                    calls.incrementAndGet();
+                    throw new AssertionError("The terminal first page was already observed");
+                })), org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
+        try {
+            assertThat(source.getNextBatch(256)).singleElement().satisfies(split ->
+                    assertThat(((LanceDataSplit) split).partition().id()).isEqualTo(17));
+            assertThat(source.isFinished()).isTrue();
+            assertThat(source.getNextBatch(1)).isEmpty();
+            assertThat(calls).hasValue(0);
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
+    void alreadyObservedFirstPartitionContinuesFromItsExactCursor() {
+        var selection = new LanceSnapshotResolver.Selection(table(5), Optional.of(SNAPSHOT),
+                Optional.of(page(3, OptionalLong.of(4), new Partition(4, 2))));
+        var calls = new ArrayList<OptionalLong>();
+        var source = new LancePartitionSplitSource(selection, session(),
+                Optional.of(control((snapshot, after, limit) -> {
+                    assertThat(snapshot).isSameAs(SNAPSHOT);
+                    assertThat(limit).isEqualTo(2);
+                    calls.add(after);
+                    return page(3, OptionalLong.empty(), new Partition(17, 0), new Partition(92, 3));
+                })), org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
+        try {
+            assertThat(source.getNextBatch(256)).map(split -> ((LanceDataSplit) split).partition().id())
+                    .containsExactly(4L);
+            assertThat(calls).isEmpty();
+            assertThat(source.isFinished()).isFalse();
+            assertThat(source.getNextBatch(2)).map(split -> ((LanceDataSplit) split).partition().id())
+                    .containsExactly(17L, 92L);
+            assertThat(source.isFinished()).isTrue();
+            assertThat(calls).containsExactly(OptionalLong.of(4));
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
+    void observedEmptyPublishedSnapshotDoesNotRequestAnotherPage() {
+        var selection = new LanceSnapshotResolver.Selection(table(0), Optional.of(SNAPSHOT),
+                Optional.of(page(0, OptionalLong.empty())));
+        var source = new LancePartitionSplitSource(selection, session(),
+                Optional.of(control((snapshot, after, limit) -> {
+                    throw new AssertionError("The empty accepted snapshot was already observed");
+                })), org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
+        try {
+            assertThat(source.getNextBatch(256)).isEmpty();
+            assertThat(source.isFinished()).isTrue();
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
+    void aRetainedProbeStillUsesTheCurrentPlanningBudget() {
+        var selection = new LanceSnapshotResolver.Selection(table(5), Optional.of(SNAPSHOT),
+                Optional.of(page(1, OptionalLong.empty(), new Partition(17, 5))));
+        var budget = org.pangrova.connector.api.metadata.SplitPlanningBudget.standard()
+                .forSource(0, org.pangrova.connector.api.enums.FileGranularity.WHOLE_OBJECT);
+        var source = new LancePartitionSplitSource(selection, session(),
+                Optional.of(control((snapshot, after, limit) -> {
+                    throw new AssertionError("A prefetched page needs no second Native probe");
+                })), budget);
+        try {
+            assertThatThrownBy(() -> source.getNextBatch(1)).hasMessageContaining("stage slots left");
+            assertThatThrownBy(() -> source.getNextBatch(1)).hasMessageContaining("previously failed");
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
     void finalRowsCannotBeOmittedAndFailedPageCannotBeRetriedAsSuccess() {
         var pages = new ArrayDeque<>(List.of(page(2, OptionalLong.of(4), new Partition(4, 2)),
                 page(2, OptionalLong.empty(), new Partition(17, 2)),

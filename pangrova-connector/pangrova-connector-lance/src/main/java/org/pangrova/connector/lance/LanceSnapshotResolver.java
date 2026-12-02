@@ -2,6 +2,7 @@ package org.pangrova.connector.lance;
 
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
 
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -27,10 +28,23 @@ final class LanceSnapshotResolver {
 
     record Selection(LanceTableHandle table,
             Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication,
-            long workUnits) {
+            Optional<NativeDatasetScanPage> firstPage) {
+        Selection {
+            Objects.requireNonNull(table, "table");
+            Objects.requireNonNull(publication, "publication");
+            Objects.requireNonNull(firstPage, "firstPage");
+            if (publication.isEmpty() && firstPage.isPresent()) {
+                throw new IllegalArgumentException("A first manifest page requires an accepted publication");
+            }
+        }
+
         Selection(LanceTableHandle table,
                 Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication) {
-            this(table, publication, publication.isEmpty() ? 0 : -1);
+            this(table, publication, Optional.empty());
+        }
+
+        long workUnits() {
+            return publication.isEmpty() ? 0 : firstPage.map(NativeDatasetScanPage::totalPartitions).orElse(-1L);
         }
 
         String sourceIdentity() {
@@ -71,7 +85,9 @@ final class LanceSnapshotResolver {
             throw new IllegalStateException("Lance Native manifest differs from historical publication evidence");
         }
         requireFirstPage(historical, page);
-        return new Selection(historical, selection.publication(), page.totalPartitions());
+        // The first exact immutable page is useful to split enumeration too.
+        // Keep the validated probe instead of requesting it again from the start.
+        return new Selection(historical, selection.publication(), Optional.of(page));
     }
 
     private static void requireFirstPage(LanceTableHandle table,

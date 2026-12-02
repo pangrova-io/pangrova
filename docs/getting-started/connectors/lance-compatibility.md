@@ -150,7 +150,10 @@ checks actual persisted fragments, descriptors and rows:
   Their scans expose the older two-field position/size descriptor, not the
   modern five-field descriptor. Bounded 64 KiB reads, payload SHA-256,
   exact seeks and historical stable-ID reads after local row deletion pass
-  for a 2 MiB test payload.
+  for a 2 MiB test payload. Concurrently open current and historical handles
+  for the same stable ID also preserve independent cursors and exact selected
+  range digests with bounded reads. The historical handle remains readable
+  after the current handle closes.
 - The Java BlobFile API alone conflates null and empty. The actual V2.0
   descriptor identifies null with its historical position/size sentinel;
   V2.2 legacy descriptor scans retain the outer null. The fixture validates
