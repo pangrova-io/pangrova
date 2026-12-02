@@ -58,6 +58,11 @@ public final class WorkerStorageRevisionScope {
         if (!"iceberg".equals(split.getConnectorId())) {
             throw new IllegalArgumentException("Paimon exact file requires its original retained publication route");
         }
+        if (split.hasIcebergExactTableRoot()) {
+            NativeObjectStoreBindingFactory.requireLocation(storage, split.getIcebergExactTableRoot());
+            return sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
+                    split.getIcebergExactTableRoot());
+        }
         return sourceFileLocation(split, storage, ExactSourceReadContract.REVISION_PROFILE,
                 storage.getWarehouseUri());
     }

@@ -8,6 +8,7 @@ import org.pangrova.protocol.v2.TrainingReadDetail;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
 import java.util.Optional;
@@ -21,8 +22,8 @@ public final class WorkerNativeStorageTasks {
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
-        request.getSplitsList().forEach(
-                org.pangrova.protocol.source.ExactSourceReadContract::requireOrdinaryReaderSupported);
+        request.getSplitsList().forEach(split ->
+                ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
         var trainingRead = directTrainingRead(request);
         var bindings = bindings(request, trainingRead);
         if (bindings.isEmpty()) return request;
@@ -102,6 +103,9 @@ public final class WorkerNativeStorageTasks {
                         && split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) {
                     WorkerStorageRevisionScope.requireSourceSnapshot(
                             split.getFileDetail().getScanPartition().getAcceptedSnapshot(), lease.storageBinding());
+                }
+                if (split.hasIcebergExactTableRoot()) {
+                    WorkerStorageRevisionScope.sourceFileLocation(split, lease.storageBinding());
                 }
                 requirePhysicalFiles(split, lease);
             }

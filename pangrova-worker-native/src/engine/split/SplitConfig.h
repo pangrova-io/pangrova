@@ -18,6 +18,8 @@ class IndexEvalHintDetail;
 
 namespace pangrova::split {
 
+struct ExactSourceBinding;
+
 // File format for data files. Mirrors proto FileFormat enum.
 enum class FileFormatType : uint8_t {
   PARQUET = 0,
@@ -162,6 +164,8 @@ struct SplitConfig {
   std::string table_name;    // Logical table name for split routing in multi-table joins.
   std::string source_snapshot;  // Immutable table snapshot pinned by the query.
   std::string data_object_id;   // Stable object identity within source_snapshot.
+  // Original snapshot member and the Worker-local lease chosen during admission.
+  std::shared_ptr<const ExactSourceBinding> exact_source;
   // JNI-local catalog credentials.
   std::string storage_binding;
   std::shared_ptr<const facebook::velox::config::ConfigBase> file_system_config;

@@ -19,6 +19,8 @@
 #include "capabilities/capability/LogicalTypeContract.h"
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
+#include "engine/resource/ExactSourceIdentityFixture.h"
+#include "engine/split/ExactSourceIdentity.h"
 #include "command/task/WorkerLocalCopyInput.h"
 #include "lance/LanceDatasetTestFixture.h"
 
@@ -836,6 +838,42 @@ TEST(ParseTaskConfigTest, ExactSourceReceiptAndStrippedMarkerCannotEnterOrdinary
   split->clear_exact_source_revision();
   split->set_split_id("exact-source-v1:" + std::string(64, 'a'));
   reject();
+}
+
+TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBindingForDwio) {
+  auto request = validRequest();
+  auto* input = request.add_splits();
+  *input = resource::test::fixture::qualified();
+  // Java ObjectLocation.forRoot and ExactSourceReadContract.attachIceberg golden.
+  input->set_iceberg_exact_table_root("s3://bucket/warehouse");
+  input->set_split_id("exact-source-v1:6b85cd292e83ab10ead2758f0d1daad24c30c7c4fd2a1e4f0a8d085fccea4bbf");
+  input->mutable_exact_source_revision()->set_scope_sha256(resource::test::fixture::unhex(
+      "c4fccf4bff3a6ff46b85dd5f3c38b288b35ac1eba3174b44a6ed4eb50338f069"));
+  auto* binding = request.add_worker_local_storage_bindings();
+  binding->set_tenant_id(request.security().tenant_id());
+  binding->set_warehouse_uri("s3://bucket/");
+  *binding->mutable_catalog() = input->catalog();
+  auto* settings = binding->mutable_s3();
+  settings->set_endpoint("http://127.0.0.1:9000");
+  settings->set_region("test-region");
+  settings->set_path_style_access(true);
+  settings->set_access_key("fixture");
+  settings->set_secret_key("fixture-secret");
+
+  const auto config = parseTaskConfig(serializeRaw(request));
+  ASSERT_EQ(config.splits.size(), 1U);
+  const auto& parsed = config.splits.front();
+  ASSERT_TRUE(parsed.exact_source);
+  ASSERT_TRUE(parsed.exact_source->storage);
+  EXPECT_EQ(parsed.exact_source->split.SerializeAsString(), input->SerializeAsString());
+  EXPECT_EQ(parsed.exact_source->storage->SerializeAsString(), binding->SerializeAsString());
+  EXPECT_EQ(parsed.exact_source->deadline_epoch_ms, request.deadline_epoch_ms());
+  EXPECT_FALSE(parsed.file_system_config);
+  settings->set_region("different-region");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+  settings->set_region("test-region");
+  input->mutable_file_detail()->mutable_iceberg()->set_spec_id(2);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
 TEST(ParseTaskConfigTest, RejectsDataSplitWithoutTypedFileDetail) {

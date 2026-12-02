@@ -39,7 +39,16 @@ import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Map;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,7 +65,7 @@ import static org.awaitility.Awaitility.await;
 class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
     private static final Logger LOG = LoggerFactory.getLogger(NativeS3ReadEvidenceE2ETest.class);
     private static final String BUCKET = "native-scan-evidence";
-    private static final String OBJECT = "snapshot-1/scan.parquet";
+    private static final String OBJECT = "warehouse/table/scan.parquet";
     private static final String ACCESS_KEY = "test-native-s3";
     private static final String SECRET_KEY = "test-native-s3-secret";
     private static final long MEMORY = 256L * 1024 * 1024;
@@ -71,14 +80,14 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                 .withCommand("server", "/data")) {
             minio.start();
             var endpoint = new URI("http", null, minio.getHost(), minio.getMappedPort(9000), null, null, null);
-            Path file = writeParquet();
+            Path file = writeParquet("scan", ROWS);
             try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
                     .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
                             AwsBasicCredentials.create(ACCESS_KEY, SECRET_KEY))).build()) {
                 objects.createBucket(request -> request.bucket(BUCKET));
                 objects.putObject(request -> request.bucket(BUCKET).key(OBJECT), RequestBody.fromFile(file));
             }
-            runNative(endpoint, Files.size(file));
+            runNative(endpoint, Files.size(file), "");
 
             var measured = report("unqualified");
             var pinned = report("pinned");
@@ -111,12 +120,54 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
         }
     }
 
-    private Path writeParquet() throws Exception {
-        Path file = directory.resolve("scan.parquet");
+    @Test
+    void readsOriginalTableMemberAfterEqualSizeReplacementAndWarmCurrentPathCache() throws Exception {
+        try (var minio = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", ACCESS_KEY).withEnv("MINIO_ROOT_PASSWORD", SECRET_KEY)
+                .withCommand("server", "/data")) {
+            minio.start();
+            var endpoint = new URI("http", null, minio.getHost(), minio.getMappedPort(9000), null, null, null);
+            byte[] old = Files.readAllBytes(writeParquet("original", ROWS / 2));
+            byte[] current = Files.readAllBytes(writeParquet("current", ROWS));
+            int size = Math.max(old.length, current.length);
+            String version;
+            try (var objects = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                    .region(Region.US_EAST_1).credentialsProvider(StaticCredentialsProvider.create(
+                            AwsBasicCredentials.create(ACCESS_KEY, SECRET_KEY))).build()) {
+                objects.createBucket(request -> request.bucket(BUCKET));
+                objects.putBucketVersioning(request -> request.bucket(BUCKET).versioningConfiguration(
+                        configuration -> configuration.status(BucketVersioningStatus.ENABLED)));
+                version = objects.putObject(request -> request.bucket(BUCKET).key(OBJECT),
+                        RequestBody.fromBytes(padBeforeFooter(old, size))).versionId();
+                assertThat(version).isNotBlank();
+                var replacement = objects.putObject(request -> request.bucket(BUCKET).key(OBJECT),
+                        RequestBody.fromBytes(padBeforeFooter(current, size))).versionId();
+                assertThat(replacement).isNotBlank().isNotEqualTo(version);
+            }
+            runNative(endpoint, size, version);
+            report("current", ROWS);
+            assertThat(report("original", ROWS / 2).getReturnedBytes()).isPositive();
+            var missing = TaskReport.parseFrom(Files.readAllBytes(directory.resolve("missing.report")));
+            assertThat(missing.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+        }
+    }
+
+    // Parquet data-page offsets remain unchanged when padding precedes the footer metadata.
+    private static byte[] padBeforeFooter(byte[] parquet, int length) {
+        int footerLength = ByteBuffer.wrap(parquet, parquet.length - 8, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        int footerStart = parquet.length - 8 - footerLength;
+        byte[] padded = new byte[length];
+        System.arraycopy(parquet, 0, padded, 0, footerStart);
+        System.arraycopy(parquet, footerStart, padded, length - 8 - footerLength, footerLength + 8);
+        return padded;
+    }
+
+    private Path writeParquet(String name, int rows) throws Exception {
+        Path file = directory.resolve(name + ".parquet");
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
         try (var writer = Parquet.writeData(org.apache.iceberg.Files.localOutput(file.toFile())).schema(schema)
                 .withSpec(PartitionSpec.unpartitioned()).createWriterFunc(GenericParquetWriter::create).build()) {
-            for (long id = 0; id < ROWS; id++) {
+            for (long id = 0; id < rows; id++) {
                 var row = GenericRecord.create(schema);
                 row.setField("id", id);
                 writer.write(row);
@@ -125,12 +176,12 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
         return file;
     }
 
-    private void runNative(URI endpoint, long size) throws Exception {
+    private void runNative(URI endpoint, long size, String version) throws Exception {
         var java = Path.of(System.getProperty("java.home"), "bin", "java");
         var log = directory.resolve("native-s3.log");
         var process = new ProcessBuilder(java.toString(), "-cp",
                 System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
-                NativeProbe.class.getName(), directory.toString(), endpoint.toString(), Long.toString(size))
+                NativeProbe.class.getName(), directory.toString(), endpoint.toString(), Long.toString(size), version)
                 .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertThat(process.waitFor(70, TimeUnit.SECONDS)).as("Native S3 process finished").isTrue();
@@ -144,11 +195,15 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
     }
 
     private org.pangrova.protocol.v2.NativeObjectReadStats report(String label) throws Exception {
+        return report(label, ROWS);
+    }
+
+    private org.pangrova.protocol.v2.NativeObjectReadStats report(String label, int expectedRows) throws Exception {
         var report = TaskReport.parseFrom(Files.readAllBytes(directory.resolve(label + ".report")));
         assertThat(report.getState()).as("%s", report.getError()).isEqualTo(TaskState.TASK_STATE_FINISHED);
         assertThat(report.getNativeTaskStats().getOperatorStatsList()).anySatisfy(operator -> {
             assertThat(operator.getOperatorType()).isEqualTo("TableScan");
-            assertThat(operator.getOutputRows()).isEqualTo(ROWS);
+            assertThat(operator.getOutputRows()).isEqualTo(expectedRows);
         });
         assertThat(report.hasNativeObjectReads()).isTrue();
         return report.getNativeObjectReads();
@@ -163,6 +218,18 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
             long bytes = Long.parseLong(args[2]);
             var configuration = RuntimeInitConfig.newBuilder().setMaxMemoryBytes(MEMORY).setIoThreadCount(2).build();
             try {
+                if (!args[3].isEmpty()) {
+                    startRuntime(configuration.toBuilder().setCacheEnabled(true).setRamCacheBytes(64L * 1024 * 1024)
+                            .setSsdCacheBytes(32L * 1024 * 1024)
+                            .setArtifactCachePath(directory.resolve("artifact-cache").toString())
+                            .setArtifactCacheBytes(64L * 1024 * 1024)
+                            .setArtifactIndexMemoryBytes(8L * 1024 * 1024).build());
+                    scan(directory.resolve("current.report"), bytes, bytes, args[1], ACCESS_KEY);
+                    scan(directory.resolve("original.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 1, args[3]);
+                    scan(directory.resolve("missing.report"), bytes, bytes, args[1], ACCESS_KEY, "e2e", 1,
+                            java.util.UUID.randomUUID().toString());
+                    return;
+                }
                 startRuntime(configuration);
                 assertThatThrownBy(NativeRuntime::finalizeNativeProcess)
                         .isInstanceOf(JniCallException.class).hasMessageContaining("must shut down");
@@ -205,6 +272,11 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
 
         private static void scan(Path receipt, long bytes, long pinnedBytes, String endpoint, String accessKey,
                 String tenantId, long catalogRevision) throws Exception {
+            scan(receipt, bytes, pinnedBytes, endpoint, accessKey, tenantId, catalogRevision, null);
+        }
+
+        private static void scan(Path receipt, long bytes, long pinnedBytes, String endpoint, String accessKey,
+                String tenantId, long catalogRevision, String version) throws Exception {
             var plan = Plan.newBuilder();
             org.pangrova.protocol.substrait.SubstraitProtocolVersion.stamp(plan);
             var read = plan.addRelationsBuilder().getRootBuilder().addNames("id").getInputBuilder().getReadBuilder();
@@ -221,7 +293,7 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                     .setSubstraitPlan(ByteString.copyFrom(substrait))
                     .setSubstraitPlanChecksum(ProtocolChecksums.sha256(substrait))
                     .addWorkerLocalStorageBindings(ObjectStoreExecutionBinding.newBuilder().setCatalog(catalog)
-                            .setTenantId(tenantId).setWarehouseUri("s3://" + BUCKET + "/snapshot-1")
+                            .setTenantId(tenantId).setWarehouseUri("s3://" + BUCKET + "/warehouse")
                             .setS3(S3ExecutionSettings.newBuilder().setEndpoint(endpoint).setRegion(Region.US_EAST_1.id())
                                     .setAccessKey(accessKey).setSecretKey(SECRET_KEY).setPathStyleAccess(true)))
                     .addSplits(DataSplit.newBuilder().setSplitId(receipt.getFileName().toString())
@@ -231,6 +303,15 @@ class NativeS3ReadEvidenceE2ETest extends ContainerTestBase {
                                     .setIceberg(IcebergSplitDetail.newBuilder().setSnapshotId(1)
                                             .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
                                             .setDataFileSizeBytes(pinnedBytes))));
+            if (version != null) {
+                String tableRoot = "s3://" + BUCKET + "/warehouse/table";
+                var route = ObjectLocation.forRoot(ExactSourceReadContract.ICEBERG_REVISION_PROFILE, StorageType.S3, tableRoot, endpoint,
+                        Region.US_EAST_1.id(), Map.of(), Map.of("path-style-access", "true"));
+                var ordinary = request.getSplits(0).toBuilder().setSplitId(
+                        DataSplitProtoCodec.stableSplitId("iceberg", "scan", "1", uri, uri, 0, bytes)).build();
+                request.setSplits(0, ExactSourceReadContract.attachIceberg(ordinary,
+                        route.exactRevision("scan.parquet", version, bytes), tableRoot));
+            }
             request.getSecurityBuilder().setTenantId(tenantId);
             request.getResourceGrantBuilder().setObjectStoreReadBytes(16 * bytes);
             long handle = NativeRuntime.nativeCreateTaskExecutor(request.build().toByteArray());

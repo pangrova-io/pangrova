@@ -14,7 +14,7 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 0.20.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` and the owned SDK tree |
-| Lance C ABI | 15 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 16 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 53 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.10.2 | owned `object_store-0.10.2` tree |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -737,8 +737,9 @@ release qualification.
 
 ### Private Native read contract qualification
 
-The existing Native connector remains the single production entry point and
-ABI 14 remains unchanged. The Arrow C Data batch output and forward-only
+The production Native connector uses C ABI 16. It adds an exact Iceberg
+source reader scoped to the table root recorded at publication. Existing
+reader and writer function signatures are preserved. The Arrow C Data batch output and forward-only
 progress state are shared across both SDK cohorts. A source or export failure
 is terminal for a reader handle; a later call cannot accidentally skip
 consumed rows. Output allocations remain owned by their C Data release

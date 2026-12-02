@@ -128,10 +128,11 @@ impl StorageContext {
         self.require_exact_scope("managed-source-v2", dataset_uri, scope)
     }
 
-    // Ordinary source scope is rooted at the exact warehouse, not at the file.
+    // The profile and its root are fixed by the original receipt authority.
     // Initially qualify only literal path-style S3 origins. The custom SDK's
     // virtual-host endpoint semantics and Native OSS need independent proof.
-    pub(crate) fn require_ordinary_source_scope(&self, uri: &str, scope: &[u8]) -> Result<(), String> {
+    pub(crate) fn require_file_revision_scope(&self, uri: &str, scope: &[u8], table_root: Option<&str>)
+            -> Result<(), String> {
         self.require_uri(uri, None)?;
         if scope.len() != 32 || uri.contains('%') || !uri.starts_with("s3://")
             || self.options.get("aws_virtual_hosted_style_request").map(String::as_str) != Some("false") {
@@ -144,7 +145,17 @@ impl StorageContext {
             || origin.query().is_some() || origin.fragment().is_some() {
             return Err("Ordinary exact read requires a literal S3 origin".into());
         }
-        self.require_exact_scope("ordinary-source-file-v1", &self.warehouse, scope)
+        match table_root {
+            Some(root) => {
+                self.require_uri(root, None)?;
+                if root.ends_with('/') || !uri.strip_prefix(root).is_some_and(|suffix|
+                    suffix.starts_with('/') && suffix.len() > 1 && !suffix.contains("//")) {
+                    return Err("File is outside its original Iceberg publication root".into());
+                }
+                self.require_exact_scope("iceberg-warehouse", root, scope)
+            }
+            None => self.require_exact_scope("ordinary-source-file-v1", &self.warehouse, scope),
+        }
     }
 
     fn require_exact_scope(&self, profile: &str, root_uri: &str, scope: &[u8]) -> Result<(), String> {

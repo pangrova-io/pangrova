@@ -3,6 +3,7 @@
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/split/PathUtils.h"
 #include "engine/split/ExactSourceReadGate.h"
+#include "engine/split/ExactSourceIdentity.h"
 #include "velox/common/config/Config.h"
 #include "command/task/PhysicalWriteAdmission.h"
 #include "command/task/WorkerLocalCopyInput.h"
@@ -676,7 +677,10 @@ void parseSchemaEvolution(
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request) {
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
-  if (pangrova::split::requiresExactSourceReader(split)) {
+  if (pangrova::split::requiresExactSourceReader(split) &&
+      (request.task_kind() != proto::TASK_KIND_READ || !split.has_iceberg_exact_table_root() ||
+       split.connector_id() != "iceberg" ||
+       split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3)) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
   if (split.split_id().empty() || split.connector_id().empty() ||
@@ -1971,13 +1975,25 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
   std::unordered_set<std::string> manifest_partitions;
   std::unordered_map<const proto::ObjectStoreExecutionBinding*,
       std::shared_ptr<const facebook::velox::config::ConfigBase>> s3_read_configs;
+  std::unordered_map<const proto::ObjectStoreExecutionBinding*,
+      std::shared_ptr<const proto::ObjectStoreExecutionBinding>> exact_storage;
   for (const auto& split : request.splits()) {
     if (!split_ids.emplace(split.split_id()).second) {
       throw std::runtime_error("TaskRequest contains duplicate DataSplit split_id");
     }
     auto parsed = parseSplit(split, request);
     const auto& detail = split.file_detail();
-    if (split.has_catalog() && parsed.file_format != split::FileFormatType::LANCE
+    if (split.has_iceberg_exact_table_root()) {
+      const auto source = pangrova::split::requireExactSourceIdentity(split);
+      const auto& tenant = request.security().tenant_id();
+      const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), tenant, split.iceberg_exact_table_root());
+      (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
+      auto [binding, inserted] = exact_storage.try_emplace(&storage);
+      if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);
+      parsed.exact_source = std::make_shared<const pangrova::split::ExactSourceBinding>(
+          split, binding->second, request.deadline_epoch_ms());
+    } else if (split.has_catalog() && parsed.file_format != split::FileFormatType::LANCE
         && split::normalizeToS3Uri(parsed.file_path).starts_with("s3://")) {
       const auto& storage = pangrova::resource::requireWorkerLocalStorage(
           request.worker_local_storage_bindings(), split.catalog(), request.security().tenant_id(), parsed.file_path);

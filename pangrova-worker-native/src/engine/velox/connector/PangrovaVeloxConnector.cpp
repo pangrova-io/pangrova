@@ -5,6 +5,7 @@
 // post-processing on RowVector + SelectivityVector level.
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "engine/resource/ExactSourceReadFile.h"
 
 #include <algorithm>
 #include <charconv>
@@ -509,36 +510,43 @@ void PangrovaVeloxDataSource::createReaderPair(
       split::stripFilePrefix(splitConfig.file_path));
   const auto format = resolveFileFormat(splitConfig.file_format);
 
-  if (cleanPath.starts_with("s3://") && !splitConfig.file_system_config) {
-    throw std::runtime_error("Native S3 read requires the exact Worker-local catalog");
-  }
-  const auto& fileSystemConfig = splitConfig.file_system_config ? splitConfig.file_system_config : file_system_config_;
-  auto fileSystem = facebook::velox::filesystems::getFileSystem(cleanPath, fileSystemConfig);
-  if (!fileSystem) {
-    throw std::runtime_error(
-        "No registered Velox filesystem for data object: " + cleanPath);
-  }
-  std::optional<int64_t> snapshotFileSize;
-  if (cleanPath.starts_with("s3://") && splitConfig.expected_file_sha256.empty()
-      && splitConfig.iceberg && splitConfig.iceberg->data_file_size_bytes > 0) {
-    snapshotFileSize = splitConfig.iceberg->data_file_size_bytes;
-  }
   std::shared_ptr<facebook::velox::ReadFile> readFile;
-  if (read_budget_) {
-    auto admitted = resource::TaskBudgetReadFile::open(
-        *fileSystem, cleanPath, read_budget_, cancellation_token_, snapshotFileSize,
-        pool_ ? pool_->shared_from_this() : nullptr);
-    if (!splitConfig.expected_file_sha256.empty()) {
-      admitted->verifySha256(splitConfig.expected_file_sha256, splitConfig.length);
-    }
-    readFile = std::move(admitted);
+  if (splitConfig.exact_source) {
+    const auto& exact = *splitConfig.exact_source;
+    readFile = resource::ExactSourceReadFile::open(exact.split, *exact.storage,
+        exact.storage->tenant_id(), exact.deadline_epoch_ms, read_budget_,
+        pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
   } else {
-    if (!splitConfig.expected_file_sha256.empty()) {
-      throw std::runtime_error("Qualified task input requires its admitted read owner");
+    if (cleanPath.starts_with("s3://") && !splitConfig.file_system_config) {
+      throw std::runtime_error("Native S3 read requires the exact Worker-local catalog");
     }
-    facebook::velox::filesystems::FileOptions options;
-    options.fileSize = snapshotFileSize;
-    readFile = fileSystem->openFileForRead(cleanPath, options);
+    const auto& fileSystemConfig = splitConfig.file_system_config ? splitConfig.file_system_config : file_system_config_;
+    auto fileSystem = facebook::velox::filesystems::getFileSystem(cleanPath, fileSystemConfig);
+    if (!fileSystem) {
+      throw std::runtime_error(
+          "No registered Velox filesystem for data object: " + cleanPath);
+    }
+    std::optional<int64_t> snapshotFileSize;
+    if (cleanPath.starts_with("s3://") && splitConfig.expected_file_sha256.empty()
+        && splitConfig.iceberg && splitConfig.iceberg->data_file_size_bytes > 0) {
+      snapshotFileSize = splitConfig.iceberg->data_file_size_bytes;
+    }
+    if (read_budget_) {
+      auto admitted = resource::TaskBudgetReadFile::open(
+          *fileSystem, cleanPath, read_budget_, cancellation_token_, snapshotFileSize,
+          pool_ ? pool_->shared_from_this() : nullptr);
+      if (!splitConfig.expected_file_sha256.empty()) {
+        admitted->verifySha256(splitConfig.expected_file_sha256, splitConfig.length);
+      }
+      readFile = std::move(admitted);
+    } else {
+      if (!splitConfig.expected_file_sha256.empty()) {
+        throw std::runtime_error("Qualified task input requires its admitted read owner");
+      }
+      facebook::velox::filesystems::FileOptions options;
+      options.fileSize = snapshotFileSize;
+      readFile = fileSystem->openFileForRead(cleanPath, options);
+    }
   }
   const auto fileSize = readFile->size();
   const auto start = static_cast<uint64_t>(splitConfig.start_offset);
@@ -557,8 +565,8 @@ void PangrovaVeloxDataSource::createReaderPair(
   static constexpr uint64_t kProjectedParquetFooterBytes = 64L * 1024;
   const bool sparseParquet = format == facebook::velox::dwio::common::FileFormat::PARQUET
       && target_type->size() <= scan_schema_->size() / 2;
-  if (partialRange) {
-    // Avoid preloading the data from row groups owned by neighboring splits.
+  if (partialRange || splitConfig.exact_source) {
+    // Fetch the footer separately for a bounded read or a task-owned version lease.
     readerOpts.setFilePreloadThreshold(0);
     readerOpts.setFooterSpeculativeIoSize(
         std::clamp<uint64_t>(fileSize / 4, 8, kProjectedParquetFooterBytes));
@@ -572,7 +580,7 @@ void PangrovaVeloxDataSource::createReaderPair(
   // group is prefetched in the background.
   auto ioExecutor =
       pangrova::jni::NativeEngineLifecycle::instance().ioExecutor();
-  if (ioExecutor) {
+  if (ioExecutor && !splitConfig.exact_source) {
     readerOpts.setIOExecutor(std::move(ioExecutor));
   }
 
@@ -585,13 +593,13 @@ void PangrovaVeloxDataSource::createReaderPair(
   // - maxCoalesceBytes: single coalesced read up to 8MB
   static constexpr int64_t kMaxCoalesceDistance = 512L * 1024;   // 512KB
   static constexpr int64_t kMaxCoalesceBytes = 8L * 1024 * 1024; // 8MB
-  readerOpts.setMaxCoalesceDistance(kMaxCoalesceDistance);
+  readerOpts.setMaxCoalesceDistance(splitConfig.exact_source ? 0 : kMaxCoalesceDistance);
   readerOpts.setMaxCoalesceBytes(kMaxCoalesceBytes);
 
   std::unique_ptr<facebook::velox::dwio::common::BufferedInput> input;
 #if PANGROVA_HAS_CACHED_BUFFERED_INPUT && PANGROVA_HAS_VELOX_ASYNC_CACHE
   auto* cache = facebook::velox::cache::AsyncDataCache::getInstance();
-  if (cache) {
+  if (cache && !splitConfig.exact_source) {
     // CachedBufferedInput uses these IDs as actual cache keys. Empty leases
     // carry kNoId and fail when a coalesced load retains the file reference.
     // Match Velox FileHandle's path and directory identity for the full reader

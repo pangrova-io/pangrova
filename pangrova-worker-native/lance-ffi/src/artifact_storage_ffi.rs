@@ -110,6 +110,24 @@ pub extern "C" fn lance_ffi_source_version_reader_open(
     object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
     tenant: *const c_char,
 ) -> *mut LanceCVersionReader {
+    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant, None)
+}
+
+#[no_mangle]
+pub extern "C" fn lance_ffi_iceberg_source_version_reader_open(
+    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
+    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
+    tenant: *const c_char, table_root: *const c_char,
+) -> *mut LanceCVersionReader {
+    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant,
+        Some(table_root))
+}
+
+fn source_version_reader_open(
+    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
+    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
+    tenant: *const c_char, table_root: Option<*const c_char>,
+) -> *mut LanceCVersionReader {
     ffi_guard!("source_version_reader_open", ptr::null_mut(), {
         let result = (|| -> Result<LanceCVersionReader, String> {
             if scope.is_null() || catalog.is_null() || catalog_len == 0 || catalog_len > 64 * 1024
@@ -131,7 +149,8 @@ pub extern "C" fn lance_ffi_source_version_reader_open(
             }
             let scoped = scoped_storage(storage, uri, Some(tenant))?;
             scoped.require_binding(&catalog, tenant)?;
-            scoped.require_ordinary_source_scope(uri, unsafe { std::slice::from_raw_parts(scope, 32) })?;
+            let table_root = table_root.map(|root| unsafe { text(root) }).transpose()?;
+            scoped.require_file_revision_scope(uri, unsafe { std::slice::from_raw_parts(scope, 32) }, table_root)?;
             if !valid_version(version) || version.contains(' ') {
                 return Err("Ordinary source lacks its exact original version".into());
             }
@@ -151,6 +170,16 @@ pub extern "C" fn lance_ffi_source_version_reader_open(
 pub extern "C" fn lance_ffi_version_reader_read(
     reader: *const LanceCVersionReader, offset: u64, destination: *mut u8, count: usize,
 ) -> i32 {
+    match lance_ffi_version_reader_read_with_timeout(reader, offset, destination, count, 30_000) {
+        0 => 0,
+        _ => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn lance_ffi_version_reader_read_with_timeout(
+    reader: *const LanceCVersionReader, offset: u64, destination: *mut u8, count: usize, timeout_ms: u64,
+) -> i32 {
     ffi_guard!("version_reader_read", -1, {
         if reader.is_null() || destination.is_null() || count == 0 || count > MAX_RANGE_BYTES {
             set_last_error("Invalid scoped exact source read buffer");
@@ -160,9 +189,19 @@ pub extern "C" fn lance_ffi_version_reader_read(
         // The C++ caller owns the preallocated range and discards it on error.
         let reader = unsafe { &*reader };
         let destination = unsafe { std::slice::from_raw_parts_mut(destination, count) };
-        match reader.runtime.block_on(reader.reader.read(offset, destination)) {
-            Ok(()) => 0,
-            Err(error) => { set_last_error(&error); -1 }
+        if timeout_ms == 0 {
+            set_last_error("Scoped exact read deadline expired");
+            return -2;
+        }
+        // The read future borrows the destination. Dropping it on expiration
+        // ends its access before returning the buffer to the synchronous caller.
+        let timeout = std::time::Duration::from_millis(timeout_ms.min(30_000));
+        match reader.runtime.block_on(async {
+            tokio::time::timeout(timeout, reader.reader.read(offset, destination)).await
+        }) {
+            Ok(Ok(())) => 0,
+            Ok(Err(error)) => { set_last_error(&error); -1 }
+            Err(_) => { set_last_error("Scoped exact read deadline expired"); -2 }
         }
     })
 }
@@ -377,6 +416,15 @@ mod tests {
 
     #[test]
     fn original_source_lease_fences_scope_and_tenant_then_reads_actual_original_version() {
+        verify_original_source_lease(false);
+    }
+
+    #[test]
+    fn iceberg_publication_lease_reads_original_version_only_under_its_exact_table_root() {
+        verify_original_source_lease(true);
+    }
+
+    fn verify_original_source_lease(published: bool) {
         use crate::canonical::pangrova::protocol::v2::Checksum;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -401,19 +449,40 @@ mod tests {
         };
         let storage = LanceCStorage { context: crate::StorageContext::decode(&wire.encode_to_vec()).unwrap() };
         let mut digest = Sha256::new();
-        for field in ["pangrova-object-route-v1", "ordinary-source-file-v1", "S3",
-                "test-bucket", "warehouse", &endpoint, "test-region", "warehouse", "true", "", ""] {
+        let (profile, prefix) = if published {
+            ("iceberg-warehouse", "warehouse/t")
+        } else {
+            ("ordinary-source-file-v1", "warehouse")
+        };
+        for field in ["pangrova-object-route-v1", profile, "S3",
+                "test-bucket", prefix, &endpoint, "test-region", prefix, "true", "", ""] {
             digest.update((field.len() as u32).to_be_bytes());
             digest.update(field.as_bytes());
         }
         let scope = digest.finalize();
-        let uri = CString::new("s3://test-bucket/warehouse/data.parquet").unwrap();
+        let uri = CString::new("s3://test-bucket/warehouse/t/data.parquet").unwrap();
         let version = CString::new("old").unwrap();
         let tenant = CString::new("tenant").unwrap();
         let other = CString::new("other-tenant").unwrap();
-        let open = |scope: &[u8], tenant: &CString| lance_ffi_source_version_reader_open(
-            &storage, uri.as_ptr(), version.as_ptr(), 4, scope.as_ptr(), encoded_catalog.as_ptr(),
-            encoded_catalog.len(), tenant.as_ptr());
+        let open_at = |root: *const c_char, scope: &[u8], tenant: &CString| {
+            lance_ffi_iceberg_source_version_reader_open(&storage, uri.as_ptr(), version.as_ptr(), 4,
+                scope.as_ptr(), encoded_catalog.as_ptr(), encoded_catalog.len(), tenant.as_ptr(), root)
+        };
+        let root = CString::new("s3://test-bucket/warehouse/t").unwrap();
+        let open = |scope: &[u8], tenant: &CString| {
+            if published {
+                open_at(root.as_ptr(), scope, tenant)
+            } else {
+                lance_ffi_source_version_reader_open(&storage, uri.as_ptr(), version.as_ptr(), 4,
+                    scope.as_ptr(), encoded_catalog.as_ptr(), encoded_catalog.len(), tenant.as_ptr())
+            }
+        };
+        assert!(open_at(ptr::null(), &scope, &tenant).is_null());
+        for wrong in ["s3://test-bucket/warehouse/t/", "s3://test-bucket/warehouse/other",
+                "s3://test-bucket/warehouse", "s3://test-bucket/warehouse/t/data.parquet"] {
+            let wrong = CString::new(wrong).unwrap();
+            assert!(open_at(wrong.as_ptr(), &scope, &tenant).is_null());
+        }
         assert!(open(&[0; 32], &tenant).is_null());
         assert!(open(scope.as_slice(), &other).is_null());
         let reader = open(scope.as_slice(), &tenant);
@@ -424,16 +493,25 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut head, _) = listener.accept().unwrap();
             let (header, payload) = request(&mut head);
-            assert!(header.starts_with("HEAD /test-bucket/warehouse/data.parquet?versionId=old HTTP/1.1"));
+            assert!(header.starts_with("HEAD /test-bucket/warehouse/t/data.parquet?versionId=old HTTP/1.1"));
             assert!(!header.to_ascii_lowercase().contains("\r\nrange:"));
             assert!(payload.is_empty());
             write!(head, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nx-amz-version-id: old\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"old-etag\"\r\nConnection: close\r\n\r\n").unwrap();
             drop(head);
             let (mut stream, _) = listener.accept().unwrap();
             let (header, _) = request(&mut stream);
-            assert!(header.starts_with("GET /test-bucket/warehouse/data.parquet?versionId=old HTTP/1.1"));
+            assert!(header.starts_with("GET /test-bucket/warehouse/t/data.parquet?versionId=old HTTP/1.1"));
             assert!(header.to_ascii_lowercase().contains("range: bytes=1-2"));
             write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nx-amz-version-id: old\r\nConnection: close\r\n\r\nbc").unwrap();
+            if published {
+                // Send only the first byte of a legitimate response and hold
+                // the connection past the caller's deadline.
+                let (mut stalled, _) = listener.accept().unwrap();
+                let (header, _) = request(&mut stalled);
+                assert!(header.starts_with("GET /test-bucket/warehouse/t/data.parquet?versionId=old "));
+                write!(stalled, "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nx-amz-version-id: old\r\n\r\nb").unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         });
         assert_eq!(std::mem::size_of::<LanceCObjectStat>(), 5144);
         let mut observed = LanceCObjectStat::empty();
@@ -447,6 +525,10 @@ mod tests {
         assert_eq!(lance_ffi_version_reader_read(reader, 3, bytes.as_mut_ptr(), 2), -1);
         assert_eq!(lance_ffi_version_reader_read(reader, 1, bytes.as_mut_ptr(), 2), 0);
         assert_eq!(&bytes, b"bc");
+        assert_eq!(lance_ffi_version_reader_read_with_timeout(reader, 1, bytes.as_mut_ptr(), 2, 0), -2);
+        if published {
+            assert_eq!(lance_ffi_version_reader_read_with_timeout(reader, 1, bytes.as_mut_ptr(), 2, 500), -2);
+        }
         lance_ffi_version_reader_close(reader);
         server.join().unwrap();
     }

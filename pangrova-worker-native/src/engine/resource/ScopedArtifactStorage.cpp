@@ -61,12 +61,10 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
       throw ScopedRangeReadError(RangeStatus::INVALID_RANGE);
     }
     if (context.beforeCall) context.beforeCall();
-    // The existing FFI call remains joined with its own bounded deadline.
-    // No claim that S3 can interrupt an in-flight response at a shorter time.
-    if (lance_ffi_version_reader_read(reader_.get(), offset,
-            reinterpret_cast<uint8_t*>(destination), static_cast<size_t>(count)) != 0) {
-      throw ScopedRangeReadError(RangeStatus::TRANSPORT);
-    }
+    const auto status = lance_ffi_version_reader_read_with_timeout(reader_.get(), offset,
+        reinterpret_cast<uint8_t*>(destination), static_cast<size_t>(count), remainingMillis(context));
+    if (status == LANCE_C_READ_DEADLINE) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    if (status != LANCE_C_READ_OK) throw ScopedRangeReadError(RangeStatus::TRANSPORT);
   }
 
   ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
@@ -74,14 +72,10 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
       throw ScopedRangeReadError(RangeStatus::UNSUPPORTED);
     }
     if (context.stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
-    const auto until = std::min(context.deadline, ScopedRangeReadContext::Clock::now() + std::chrono::seconds(30));
-    if (ScopedRangeReadContext::Clock::now() >= until) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    if (ScopedRangeReadContext::Clock::now() >= context.deadline) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     context.beforeCall();
-    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        until - ScopedRangeReadContext::Clock::now()).count();
-    if (remaining <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     LanceCObjectStat observed{};
-    const auto status = lance_ffi_version_reader_stat(reader_.get(), static_cast<uint64_t>(remaining), &observed);
+    const auto status = lance_ffi_version_reader_stat(reader_.get(), remainingMillis(context), &observed);
     switch (status) {
       case LANCE_C_STAT_OK: break;
       case LANCE_C_STAT_DEADLINE: throw ScopedRangeReadError(RangeStatus::DEADLINE);
@@ -102,6 +96,15 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
   }
 
  private:
+  static uint64_t remainingMillis(const ScopedRangeReadContext& context) {
+    const auto now = ScopedRangeReadContext::Clock::now();
+    if (context.deadline <= now) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    const auto until = std::min(context.deadline, now + std::chrono::seconds(30));
+    const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(until - now).count();
+    if (millis <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    return static_cast<uint64_t>(millis);
+  }
+
   const SourceReaderHandle reader_;
 };
 }  // namespace
@@ -125,11 +128,15 @@ std::unique_ptr<ScopedObjectVersionReader> ScopedArtifactStorage::openSourceRead
   // The original Rust scoped S3 reader owns its storage state; only the S3
   // branch constructs this existing FFI storage authority.
   ScopedArtifactStorage authority(storage.SerializeAsString());
-  SourceReaderHandle reader(lance_ffi_source_version_reader_open(authority.impl_->storage.get(), source.uri.c_str(),
-      source.provider_version.c_str(), source.size,
-      reinterpret_cast<const uint8_t*>(source.scope_sha256.data()),
-      reinterpret_cast<const uint8_t*>(source.catalog.data()), source.catalog.size(), tenant.c_str()),
-      lance_ffi_version_reader_close);
+  const auto* scope = reinterpret_cast<const uint8_t*>(source.scope_sha256.data());
+  const auto* catalog = reinterpret_cast<const uint8_t*>(source.catalog.data());
+  auto* handle = source.table_root.empty()
+      ? lance_ffi_source_version_reader_open(authority.impl_->storage.get(), source.uri.c_str(),
+          source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str())
+      : lance_ffi_iceberg_source_version_reader_open(authority.impl_->storage.get(), source.uri.c_str(),
+          source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str(),
+          source.table_root.c_str());
+  SourceReaderHandle reader(handle, lance_ffi_version_reader_close);
   if (!reader) {
     throw std::runtime_error("Exact source revision differs from the scoped Native authority");
   }

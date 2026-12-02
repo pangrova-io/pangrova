@@ -96,6 +96,29 @@ class ExactSourceFileReaderTest {
     }
 
     @Test
+    void retainedIcebergMemberUsesItsOriginalTableRouteWithinTheAdmittedWarehouse() throws Exception {
+        try (var fixture = new Fixture(StorageType.S3, directory)) {
+            var route = ObjectLocation.forRoot(ExactSourceReadContract.ICEBERG_REVISION_PROFILE, StorageType.S3,
+                    fixture.root, fixture.endpoint, "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+            var builder = fixture.split.toBuilder().clearExactSourceRevision();
+            builder.setSplitId(DataSplitProtoCodec.stableSplitId(builder.getConnectorId(), builder.getSourceId(),
+                    builder.getSourceSnapshot(), builder.getDataObjectId(), builder.getOpaqueLocation(), 0, SIZE));
+            var split = ExactSourceReadContract.attachIceberg(builder.build(),
+                    route.exactRevision("file.parquet", "original", SIZE), fixture.root);
+            var binding = fixture.storage.toBuilder().setWarehouseUri("s3://bucket/").build();
+            assertThat(WorkerStorageRevisionScope.sourceFileLocation(split, binding).revisionScopeSha256())
+                    .isEqualTo(route.revisionScopeSha256());
+            assertThatThrownBy(() -> WorkerStorageRevisionScope.sourceFileLocation(split,
+                    binding.toBuilder().setWarehouseUri("s3://bucket/sibling").build()))
+                    .isInstanceOf(SecurityException.class);
+            assertThatThrownBy(() -> WorkerStorageRevisionScope.sourceFileLocation(split,
+                    binding.toBuilder().setS3(binding.getS3().toBuilder().setRegion("us-west-1")).build()))
+                    .hasMessageContaining("different storage authority");
+            assertThat(fixture.calls).isEmpty();
+        }
+    }
+
+    @Test
     void sharedOssReaderUsesItsOwnV4SdkAndHistoricalRangeWithoutS3Alias() throws Exception {
         try (var fixture = new Fixture(StorageType.OSS, directory)) {
             exercise(fixture);

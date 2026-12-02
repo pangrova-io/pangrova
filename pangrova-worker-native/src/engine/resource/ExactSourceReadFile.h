@@ -14,11 +14,16 @@
 
 namespace pangrova::resource {
 
-// Private qualification candidate for DWIO. Neither the ordinary parser nor
-// path-only cache/prefetch may select it before end-to-end qualification.
+// DWIO reads an admitted immutable file through its task-owned versioned provider lease.
 class ExactSourceReadFile final : public facebook::velox::ReadFile {
  public:
   static std::shared_ptr<ExactSourceReadFile> open(const protocol::v2::TaskRequest& task, size_t splitIndex,
+      std::shared_ptr<TaskObjectReadBudget> budget,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+      const ScopedSourceReaderFactory& ossProvider = {});
+
+  static std::shared_ptr<ExactSourceReadFile> open(const protocol::v2::DataSplit& selected,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant, uint64_t deadlineEpochMs,
       std::shared_ptr<TaskObjectReadBudget> budget,
       std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
       const ScopedSourceReaderFactory& ossProvider = {});

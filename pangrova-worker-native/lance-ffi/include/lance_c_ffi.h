@@ -38,7 +38,7 @@ typedef struct LanceCVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 15u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 16u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {
@@ -193,8 +193,20 @@ int32_t lance_ffi_artifact_read_version_range(const LanceCStorage* storage,
 LanceCVersionReader* lance_ffi_source_version_reader_open(const LanceCStorage* storage,
     const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
     const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant);
+// Uses the original Iceberg publication namespace at the exact table root.
+LanceCVersionReader* lance_ffi_iceberg_source_version_reader_open(const LanceCStorage* storage,
+    const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
+    const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant, const char* table_root);
 int32_t lance_ffi_version_reader_read(const LanceCVersionReader* reader,
     uint64_t offset, uint8_t* destination, size_t count);
+// Joined GET under a remaining task deadline. Failure invalidates all output bytes.
+typedef enum LanceCReadStatus {
+  LANCE_C_READ_OK = 0,
+  LANCE_C_READ_FAILED = -1,
+  LANCE_C_READ_DEADLINE = -2
+} LanceCReadStatus;
+int32_t lance_ffi_version_reader_read_with_timeout(const LanceCVersionReader* reader,
+    uint64_t offset, uint8_t* destination, size_t count, uint64_t timeout_ms);
 // Actual positive version-bound HEAD, never inferred from an issued size.
 // Synchronous, no payload bytes or retained output allocation. On success
 // version_len > 0; etag_len == 0 means the provider supplied no ETag.
