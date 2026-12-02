@@ -43,19 +43,19 @@ final class JdbcMaintenanceRunContract {
         var wrongAdmission = new TableMaintenanceRun(run.runId(), run.tableId(), run.operation(), run.mode(),
                 MaintenanceRunState.RUNNING, run.versionBefore(), "", Map.of("admission", "changed"),
                 run.actor(), run.startedAt(), null);
-        assertThatThrownBy(() -> store.settleRun(success(wrongAdmission, NOW.plusSeconds(1))))
+        assertThatThrownBy(() -> store.applyTerminalTransition(success(wrongAdmission, NOW.plusSeconds(1))))
                 .isInstanceOf(TableControlException.class);
         assertThat(new JdbcTableControlMaintenanceStore(source).listRuns(run.tableId(), 10)).containsExactly(run);
         var intended = success(run, NOW.plusSeconds(2));
-        var applied = store.settleRun(intended);
+        var applied = store.applyTerminalTransition(intended);
         assertThat(applied.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.APPLIED);
         assertThat(applied.run()).isEqualTo(intended.terminal());
         var restarted = new JdbcTableControlMaintenanceStore(source);
-        var replay = restarted.settleRun(success(run, NOW.plusSeconds(3)));
+        var replay = restarted.applyTerminalTransition(success(run, NOW.plusSeconds(3)));
         assertThat(replay.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.REPLAYED);
         assertThat(replay.run()).isEqualTo(applied.run());
         assertThat(replay.run().details()).containsEntry("admission", "original");
-        assertThatThrownBy(() -> restarted.settleRun(failure(run))).isInstanceOf(TableControlException.class);
+        assertThatThrownBy(() -> restarted.applyTerminalTransition(failure(run))).isInstanceOf(TableControlException.class);
         assertThat(restarted.listRuns(run.tableId(), 10)).containsExactly(intended.terminal());
     }
 
@@ -89,7 +89,7 @@ final class JdbcMaintenanceRunContract {
         ordinary.createRun(run);
         var intended = success(run, NOW.plusSeconds(1));
         var uncertain = new JdbcTableControlMaintenanceStore(commitFailure(source, true));
-        var recovered = uncertain.settleRun(intended);
+        var recovered = uncertain.applyTerminalTransition(intended);
         assertThat(recovered.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.REPLAYED);
         assertThat(recovered.run()).isEqualTo(intended.terminal());
         assertThat(ordinary.listRuns(run.tableId(), 10)).containsExactly(intended.terminal());
@@ -97,7 +97,7 @@ final class JdbcMaintenanceRunContract {
         var another = admission();
         ordinary.createRun(another);
         var beforeCommit = new JdbcTableControlMaintenanceStore(commitFailure(source, false));
-        assertThatThrownBy(() -> beforeCommit.settleRun(success(another, NOW.plusSeconds(2))))
+        assertThatThrownBy(() -> beforeCommit.applyTerminalTransition(success(another, NOW.plusSeconds(2))))
                 .isInstanceOf(TableControlException.class).hasMessageContaining("confirm maintenance terminal receipt");
         assertThat(ordinary.listRuns(another.tableId(), 10)).containsExactly(another);
     }
@@ -106,7 +106,7 @@ final class JdbcMaintenanceRunContract {
             MaintenanceRunTransition transition) throws Exception {
         if (!gate.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Test start was not signalled");
         try {
-            return store.settleRun(transition).disposition() == MaintenanceRunTransition.Disposition.APPLIED;
+            return store.applyTerminalTransition(transition).disposition() == MaintenanceRunTransition.Disposition.APPLIED;
         } catch (TableControlException rejected) {
             return false;
         }

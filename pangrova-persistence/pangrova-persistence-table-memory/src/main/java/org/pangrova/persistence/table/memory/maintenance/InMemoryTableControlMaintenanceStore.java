@@ -51,7 +51,7 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     }
 
     @Override
-    public MaintenanceRunTransition.Settlement settleRun(MaintenanceRunTransition transition) {
+    public MaintenanceRunTransition.Settlement applyTerminalTransition(MaintenanceRunTransition transition) {
         AtomicReference<MaintenanceRunTransition.Disposition> disposition = new AtomicReference<>();
         TableMaintenanceRun settled = runs.compute(transition.expected().runId(), (id, current) -> {
             if (transition.expected().equals(current)) {

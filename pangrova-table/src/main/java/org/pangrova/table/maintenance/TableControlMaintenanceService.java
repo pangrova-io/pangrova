@@ -156,7 +156,8 @@ public final class TableControlMaintenanceService {
             String versionAfter, Map<String, String> details) {
         TableMaintenanceRun finished = run.finished(
                 state, versionAfter, details, clock.instant());
-        return store.settleRun(new MaintenanceRunTransition(run, finished)).run();
+        MaintenanceRunTransition transition = new MaintenanceRunTransition(run, finished);
+        return transition.requireConfirmedReceipt(store.applyTerminalTransition(transition));
     }
 
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {

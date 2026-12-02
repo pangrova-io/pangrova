@@ -84,6 +84,7 @@ class ControlledTableMaintenanceTest {
     private AuditEventEmitter auditEmitter;
     private boolean failObservation;
     private boolean failAfterSettlement;
+    private boolean mismatchedReceipt;
 
     @BeforeEach
     void setUp() {
@@ -420,6 +421,19 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void mismatchedTerminalAcknowledgementCannotReverseConfirmedRun() {
+        var record = registerManagedOrders();
+        mismatchedReceipt = true;
+
+        assertThatThrownBy(this::compactOrders)
+                .isInstanceOf(TableControlException.class)
+                .hasMessageContaining("does not match transition");
+
+        assertConfirmedSuccess(record);
+        assertThat(lease.released).isTrue();
+    }
+
+    @Test
     void cleanupFailureDoesNotReplaceTheOriginalExecutionFailure() {
         var record = registerManagedOrders();
         lease.failRelease = true;
@@ -470,10 +484,19 @@ class ControlledTableMaintenanceTest {
                 TableControlMaintenanceStore.class.getClassLoader(),
                 new Class<?>[]{TableControlMaintenanceStore.class}, (proxy, method, arguments) -> {
                     Object result = invoke(store, method, arguments);
-                    if (method.getName().equals("settleRun") && failAfterSettlement
-                            && ((MaintenanceRunTransition) arguments[0]).terminal().state()
-                                    == MaintenanceRunState.SUCCEEDED) {
-                        throw new TableControlException("controlled terminal acknowledgement failure");
+                    if (method.getName().equals("applyTerminalTransition")
+                            && arguments[0] instanceof MaintenanceRunTransition transition
+                            && transition.terminal().state() == MaintenanceRunState.SUCCEEDED) {
+                        if (failAfterSettlement) {
+                            throw new TableControlException("controlled terminal acknowledgement failure");
+                        }
+                        if (mismatchedReceipt) {
+                            TableMaintenanceRun terminal = transition.terminal();
+                            TableMaintenanceRun mismatch = transition.expected().finished(terminal.state(),
+                                    terminal.versionAfter(), terminal.details(), terminal.finishedAt().plusSeconds(1));
+                            return new MaintenanceRunTransition.Settlement(
+                                    MaintenanceRunTransition.Disposition.APPLIED, mismatch);
+                        }
                     }
                     return result;
                 });

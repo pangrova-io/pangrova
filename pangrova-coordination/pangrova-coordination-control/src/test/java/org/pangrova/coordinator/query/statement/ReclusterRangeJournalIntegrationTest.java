@@ -169,7 +169,7 @@ class ReclusterRangeJournalIntegrationTest extends ContainerTestBase {
                     authority::incrementAndGet);
             assertThat(confirmation.snapshot()).hasValue(snapshot);
             assertThat(confirmation.aborted()).isFalse();
-            restartedStore.settleRun(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(snapshot),
+            restartedStore.applyTerminalTransition(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(snapshot),
                     Map.of("published", "true"), Instant.now())));
             assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0).state())
                     .isEqualTo(MaintenanceRunState.SUCCEEDED);

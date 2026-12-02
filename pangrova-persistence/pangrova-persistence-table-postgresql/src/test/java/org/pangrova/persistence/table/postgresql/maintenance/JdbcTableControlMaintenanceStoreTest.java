@@ -95,7 +95,7 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
         store.createRun(first);
         store.createRun(second);
 
-        store.settleRun(new MaintenanceRunTransition(first, first.finished(MaintenanceRunState.SUCCEEDED, "v2",
+        store.applyTerminalTransition(new MaintenanceRunTransition(first, first.finished(MaintenanceRunState.SUCCEEDED, "v2",
                 Map.of("files", "3"), NOW.plusSeconds(30))));
 
         var runs = store.listRuns(tableId, 10);

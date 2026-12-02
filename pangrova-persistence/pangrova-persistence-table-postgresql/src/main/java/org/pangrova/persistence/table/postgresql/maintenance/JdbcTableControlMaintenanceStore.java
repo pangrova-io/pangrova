@@ -154,7 +154,7 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
     }
 
     @Override
-    public MaintenanceRunTransition.Settlement settleRun(MaintenanceRunTransition transition) {
+    public MaintenanceRunTransition.Settlement applyTerminalTransition(MaintenanceRunTransition transition) {
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try {

@@ -2,6 +2,7 @@ package org.pangrova.table.api.maintenance;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.exception.TableControlException;
 
 import java.util.Objects;
 
@@ -24,6 +25,20 @@ public record MaintenanceRunTransition(TableMaintenanceRun expected, TableMainte
                 && observed.state() == terminal.state()
                 && observed.versionAfter().equals(terminal.versionAfter())
                 && observed.details().equals(terminal.details());
+    }
+
+    /**
+     * Verifies that a store acknowledgement belongs to this exact transition.
+     * A newly applied receipt must match the proposed value, while an exact
+     * replay preserves the original completion instant.
+     */
+    public TableMaintenanceRun requireConfirmedReceipt(Settlement settlement) {
+        if (settlement == null || !(settlement.disposition() == Disposition.APPLIED
+                ? terminal.equals(settlement.run()) : matchesReplay(settlement.run()))) {
+            throw new TableControlException("Maintenance terminal acknowledgement does not match transition "
+                    + expected.runId());
+        }
+        return settlement.run();
     }
 
     private static boolean sameIdentity(TableMaintenanceRun first, TableMaintenanceRun second) {

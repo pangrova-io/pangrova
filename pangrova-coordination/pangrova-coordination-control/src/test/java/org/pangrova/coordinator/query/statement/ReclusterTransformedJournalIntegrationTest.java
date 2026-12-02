@@ -158,7 +158,7 @@ class ReclusterTransformedJournalIntegrationTest extends ContainerTestBase {
                     authority::incrementAndGet);
             assertThat(confirmation.snapshot()).hasValue(selected);
             assertThat(confirmation.aborted()).isFalse();
-            restartedStore.settleRun(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
+            restartedStore.applyTerminalTransition(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
                     Map.of("published", "true"), Instant.now())));
             assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0).state())
                     .isEqualTo(MaintenanceRunState.SUCCEEDED);
@@ -267,7 +267,7 @@ class ReclusterTransformedJournalIntegrationTest extends ContainerTestBase {
             var fresh = maintenance(coordinatorCatalog);
             assertThat(fresh.reconcile(run.runId(), recovered.details().get(REVISION),
                     authority::incrementAndGet).snapshot()).hasValue(selected);
-            restartedStore.settleRun(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
+            restartedStore.applyTerminalTransition(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(selected),
                     Map.of("published", "true"), Instant.now())));
             assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0).state())
                     .isEqualTo(MaintenanceRunState.SUCCEEDED);
