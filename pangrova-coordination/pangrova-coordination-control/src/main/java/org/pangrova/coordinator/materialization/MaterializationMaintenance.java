@@ -219,7 +219,12 @@ public final class MaterializationMaintenance implements AutoCloseable {
                         failure.getMessage(), failure);
                 return;
             }
-            if (run.deferred()) {
+            if (run.settlementStatus() == MaterializationScheduler.SettlementStatus.CLAIM_LOST) {
+                LOG.warn("event=materialization_schedule_claim_lost object={} refreshSucceeded={} "
+                        + "refreshDeferred={} error={}",
+                        run.claimed().object().canonicalName(), run.succeeded(), run.deferred(),
+                        run.failure() == null ? "none" : run.failure().getMessage());
+            } else if (run.deferred()) {
                 LOG.debug("event=materialization_schedule_deferred object={}",
                         run.claimed().object().canonicalName());
             } else if (!run.succeeded()) {

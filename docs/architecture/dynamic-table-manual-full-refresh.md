@@ -124,6 +124,11 @@ sweeping, and GC in that order. The ordinary sweeper has no eligible holds
 without positive original authority; the private retained-release lifecycle
 remains distinct and exact. Recovery resumes from the published head rather
 than treating a process timeout as a release receipt.
+A refresh callback can complete after its schedule lease expires or is revoked.
+The scheduler distinguishes that callback outcome from durable schedule
+settlement and reports a lost claim without recording success, backoff or
+deferral for the stale lease. Reclaiming the same due window reuses its command
+identity and reconciles any already-published generation.
 The reconciliation scan reads each attempt together with its persisted commit
 evidence. Attempts without evidence remain eligible for reconciliation; an
 expired execution lease does not discard evidence already recorded by a writer.
