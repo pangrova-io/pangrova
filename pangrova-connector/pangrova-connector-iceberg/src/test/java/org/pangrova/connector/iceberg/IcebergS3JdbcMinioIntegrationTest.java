@@ -162,7 +162,9 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
                 output.write("index-bytes".getBytes(StandardCharsets.UTF_8));
             }
             assertThatThrownBy(() -> accessor.openOutputStream(
-                    "s3://" + bucket + "/warehouse-sibling/sentinel")).isInstanceOf(SecurityException.class);
+                    "s3://" + bucket + "/warehouse-sibling/sentinel"))
+                    .isExactlyInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Storage location is outside its exact scoped warehouse");
             return parquetPath;
         } finally {
             connector.shutdown();
@@ -190,6 +192,11 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
                     .openInputStream(warehouse + "/index/fixture")) {
                 assertThat(input.readAllBytes()).isEqualTo("index-bytes".getBytes(StandardCharsets.UTF_8));
             }
+            var indexHistory = objects.listObjectVersions(request -> request.bucket(bucket)
+                    .prefix("warehouse/index/fixture"));
+            assertThat(indexHistory.versions()).hasSize(2);
+            assertThat(indexHistory.deleteMarkers()).singleElement()
+                    .satisfies(marker -> assertThat(marker.key()).isEqualTo("warehouse/index/fixture"));
             String key = URI.create(parquetPath).getPath().substring(1);
             assertThat(objects.listObjectVersions(request -> request.bucket(bucket).prefix(key)).versions())
                     .anySatisfy(version -> {

@@ -56,6 +56,9 @@ literals. Only credential values may use secret references. The SDK uses
 catalog-scoped sync and async S3 clients, not ambient credentials. All metadata
 and objects must remain under the configured warehouse directory. REST-vended
 S3, Hadoop S3A, OSS aliases and implicit credentials are not part of this cohort.
+For logical batch deletion the Iceberg client sends the required Content-MD5
+header to S3-compatible endpoints. In a versioned bucket this creates delete
+markers and retains prior object versions.
 Training Dataset artifact reclamation additionally requires an actual versioned
 S3 bucket and exact creation receipt.
 
