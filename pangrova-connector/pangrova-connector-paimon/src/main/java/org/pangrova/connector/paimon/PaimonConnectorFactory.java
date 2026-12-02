@@ -39,6 +39,13 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public void validateConfiguration(Map<String, String> config) {
         String warehouse = config.getOrDefault("warehouse", "");
+        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+            if (!warehouse.startsWith("s3://")) {
+                throw new IllegalArgumentException("Paimon accepted snapshot reads require an S3 warehouse");
+            }
+            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(config);
+            return;
+        }
         if (warehouse.startsWith("oss:") || warehouse.startsWith("s3:")
                 || warehouse.startsWith("s3a:") || warehouse.startsWith("s3n:")) {
             throw new IllegalArgumentException("Paimon object storage is not qualified for scoped Native execution");
@@ -66,6 +73,15 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         validateConfiguration(config);
+        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+            var host = context.managedSourceCatalog().map(source -> {
+                if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {
+                    throw new IllegalStateException("Paimon serving requires its catalog publication authority");
+                }
+                return provider.paimonServingCatalog();
+            });
+            return new PaimonServingConnector(catalogName, config, host);
+        }
         String tempDir = config.getOrDefault("temp-dir", defaultTempDir());
         Catalog catalog = buildCatalog(config);
         try {

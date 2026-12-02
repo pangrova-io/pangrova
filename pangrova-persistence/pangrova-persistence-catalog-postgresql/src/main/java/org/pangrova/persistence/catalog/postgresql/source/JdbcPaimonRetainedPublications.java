@@ -68,12 +68,16 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     /** Admit only the exact accepted physical source; a revoked owner cannot be recreated. */
     public void pin(PaimonRetainedPublication expected, SnapshotPinOwner owner) {
         transaction(c -> {
-            requireCurrent(c, expected.root());
-            requireExpected(c, expected);
-            reserveOwner(c, expected, owner, false);
-            requireOwner(c, expected, owner, false);
+            pin(c, expected, owner);
             return null;
         });
+    }
+
+    static void pin(Connection c, PaimonRetainedPublication expected, SnapshotPinOwner owner) throws SQLException {
+        requireCurrent(c, expected.root());
+        requireExpected(c, expected);
+        reserveOwner(c, expected, owner, false);
+        requireOwner(c, expected, owner, false);
     }
 
     /** Terminally revoke an uncertain owner, even after DROP/recreate. No physical deletion is granted. */

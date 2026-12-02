@@ -45,12 +45,19 @@ WITH (
 );
 ```
 
-The scoped S3 filesystem catalog candidate uses the separate native storage settings in
-[connector configuration](../../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
-Public S3/OSS object-storage admission remains gated. Do not use an OSS endpoint
-as an S3 substitution. OSS metadata and Native
-execution are independently qualified; object-storage REST-vended credentials
-are a separate capability.
+For read-only SQL over a versioned S3 warehouse enrolled in Pangrova’s
+authoritative Paimon catalog, use `metastore=pangrova`, the literal
+`s3://` warehouse, and the deployment’s `native.storage.s3.*` settings.
+Each table appears after its first accepted main-branch append. An ordinary
+`SELECT` reads the selected committed snapshot. `FOR VERSION AS OF` reads the
+original accepted snapshot for that physical table. Both routes require
+ordinary append-only Parquet files and the catalog’s original object version
+receipts. The query holds its publication until Worker tasks drain. See the
+[object storage configuration](../../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
+
+This serving catalog has no SQL write methods. Provisioning and append CAS
+use the exclusive catalog authority. External filesystem warehouses, OSS and
+REST-vended object credentials remain outside this serving route.
 
 For a Paimon REST catalog, set `metastore=rest`, `uri`, `warehouse`, and the
 pinned Paimon 2.1.1 SDK's supported authentication options (`token.provider` and its credentials) in the
@@ -221,7 +228,7 @@ write seals the whole typed SDK request, including statistics, against its
 journal fingerprint. Snapshot properties can carry the parent and membership
 commitments; properties are not conditions unless the authoritative server
 enforces them. Reject unsealed writes and alternate writers that bypass this
-condition. No public API or storage route is installed.
+condition. The coordinator uses an internal publication API.
 
 Exact object membership is shared with other formats at the level where the
 semantics really match: ordered object identity, acknowledged immutable backend
@@ -316,14 +323,13 @@ replay without further storage I/O. The test replaces current objects
 with equal-length unrelated bytes; both accepted generations retain their
 original rows, and a revoked read owner cannot admit a subsequent scan.
 This proves the private bounded path and the catalog transaction, **not**
-production cloud availability. The session is not installed on any public
-catalog route. Exclusive table provisioning and pre-prepare recovery of
-staged schema/files, multipart writes, and real S3/OSS qualification remain
-required before public activation.
+production cloud availability. The append session remains internal. Exclusive
+table provisioning, recovery of staged files before prepare, multipart writes,
+and real S3/OSS qualification remain open for public writes.
 
 This backend is not a public REST service. Do not attach it to an independently
 writable filesystem or external catalog, or treat it as a mirror. Production
-activation still needs exclusive catalog provisioning, complete independently
+write activation still needs exclusive catalog provisioning, complete independently
 derived SDK closure and retained reads on real S3 and OSS, external-client
 compatibility, and crash/upgrade testing. Branch
 writes, physical/CDC writes and retention/GC are not enabled by this increment.

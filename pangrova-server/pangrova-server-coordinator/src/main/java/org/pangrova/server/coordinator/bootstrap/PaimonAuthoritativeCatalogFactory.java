@@ -52,7 +52,6 @@ import org.pangrova.types.value.TypedRow;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.List;
@@ -510,23 +509,7 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
             checkpoint.run();
             var accepted = retained.acceptedRequest(publication, owner);
-            var members = new ArrayList<CatalogObjectMembership.Receipt>();
-            long bytes = 0;
-            while (members.size() < publication.memberCount()) {
-                checkpoint.run();
-                var page = retained.members(publication, owner, members.size(), 256);
-                checkpoint.run();
-                if (page.isEmpty()) throw new IllegalStateException("Paimon retained membership is incomplete");
-                for (var receipt : page) {
-                    checkpoint.run();
-                    bytes += PaimonRetainedPublication.sdkIdentityBytes(receipt);
-                    if (bytes > PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES) {
-                        throw new IllegalStateException("Paimon retained membership exceeds its identity budget");
-                    }
-                    members.add(receipt);
-                }
-            }
-            checkpoint.run();
+            var members = publication.sdkMembers(start -> retained.members(publication, owner, start, 256), checkpoint);
             return new RetainedInput(accepted, members, declaration,
                     resolved(current(deployment), publication.root().tenant()));
         }

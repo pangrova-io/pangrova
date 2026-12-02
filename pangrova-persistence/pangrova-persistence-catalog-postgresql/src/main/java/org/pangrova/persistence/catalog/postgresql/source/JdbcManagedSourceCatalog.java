@@ -61,7 +61,8 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
-public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority {
+public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
+        org.pangrova.protocol.catalog.PaimonServingCatalog.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -94,6 +95,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         this.currentOwner = Objects.requireNonNull(currentOwner);
         this.executionFence = Objects.requireNonNull(executionFence, "executionFence");
         this.guard = new JdbcCatalogWriteGuard(deployment, modelAuthority, writeAuthority);
+    }
+
+    @Override
+    public org.pangrova.protocol.catalog.PaimonServingCatalog paimonServingCatalog() {
+        return new JdbcPaimonServingCatalog(dataSource, deployment);
     }
 
     private void requireExecutionOwner(Connection connection, ExecutionAnchor expected) throws SQLException {

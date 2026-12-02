@@ -57,7 +57,8 @@ public final class TestCatalogRegistrar {
         }
     }
 
-    private static void register(CatalogRegistry registry, ConnectorTestConfig config) {
+    /** Registers the deployment ahead of provider-owned schema provisioning. */
+    public static void register(CatalogRegistry registry, ConnectorTestConfig config) {
         CatalogDescriptor descriptor = new CatalogDescriptor(
                 config.catalogName(),
                 CatalogType.CONNECTOR,
