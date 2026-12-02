@@ -31,7 +31,8 @@ final class JdbcCatalogWriteGuard {
         requireCatalog(connection, tenant, deployment);
     }
 
-    static void requireCatalog(Connection connection, String tenant, SourceCatalogDeployment deployment) throws SQLException {
+    static void requireCatalog(Connection connection, String tenant, SourceCatalogDeployment deployment)
+            throws SQLException {
         if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("A tenant is required");
         try (var statement = connection.prepareStatement("SELECT incarnation_id,revision,state,"
             + "(allowed_tenants IS NULL OR allowed_tenants='[]'::jsonb OR allowed_tenants ?? ?) AS allowed "

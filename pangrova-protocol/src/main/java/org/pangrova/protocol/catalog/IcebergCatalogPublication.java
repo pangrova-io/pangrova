@@ -52,8 +52,8 @@ public final class IcebergCatalogPublication {
             }
         }
 
-        public RetainedIcebergSnapshot forRead(
-                SourceCatalogDeclaration catalog) {
+        /** Reconstructs a read snapshot from the accepted members of this catalog deployment. */
+        public RetainedIcebergSnapshot forRead(SourceCatalogDeclaration catalog) {
             if (!plan.deployment().equals(catalog.deployment())) {
                 throw new IllegalArgumentException("Iceberg membership belongs to another catalog deployment");
             }

@@ -115,18 +115,7 @@ public final class ExactSourceReadContract {
     }
 
     private static void requireShape(DataSplit split, ExactObjectRevision revision) {
-        var catalog = split.getCatalog();
-        if (!split.hasCatalog() || (!"iceberg".equals(split.getConnectorId())
-                && !"paimon".equals(split.getConnectorId()))
-                || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
-                || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
-                || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
-                || catalog.getConfigurationFingerprint().getDigest().size() != 32
-                || !catalog.getConfigurationFingerprint().getUnknownFields().asMap().isEmpty()
-                || split.getSourceId().isBlank() || !split.getUnknownFields().asMap().isEmpty()
-                || !catalog.getUnknownFields().asMap().isEmpty()) {
-            throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
-        }
+        requireMatchingCatalog(split);
         var originalRoot = publicationRoot(split);
         if (originalRoot.isPresent()) {
             String root = originalRoot.get();
@@ -143,6 +132,21 @@ public final class ExactSourceReadContract {
             requireWholeParquet(split, revision);
         }
         requireCanonicalUri(split.getOpaqueLocation(), revision);
+    }
+
+    private static void requireMatchingCatalog(DataSplit split) {
+        var catalog = split.getCatalog();
+        if (!split.hasCatalog() || (!"iceberg".equals(split.getConnectorId())
+                && !"paimon".equals(split.getConnectorId()))
+                || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+                || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
+                || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || catalog.getConfigurationFingerprint().getDigest().size() != 32
+                || !catalog.getConfigurationFingerprint().getUnknownFields().asMap().isEmpty()
+                || split.getSourceId().isBlank() || !split.getUnknownFields().asMap().isEmpty()
+                || !catalog.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
+        }
     }
 
     private static void requireWholeParquet(DataSplit split, ExactObjectRevision revision) {

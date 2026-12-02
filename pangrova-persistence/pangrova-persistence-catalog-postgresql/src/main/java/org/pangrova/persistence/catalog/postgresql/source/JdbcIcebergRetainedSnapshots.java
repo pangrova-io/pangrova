@@ -25,7 +25,9 @@ public final class JdbcIcebergRetainedSnapshots {
             SourceTableKey key, OptionalLong selected) throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, deployment);
-        if (!"iceberg".equals(declaration.provider())) throw new IllegalArgumentException("Expected Iceberg deployment");
+        if (!"iceberg".equals(declaration.provider())) {
+            throw new IllegalArgumentException("Expected Iceberg deployment");
+        }
         // Legacy catalogs may use a different database or a different SDK schema. Probe only the
         // local publication tables until the exact managed table has an accepted publication here.
         UUID controlTable;
@@ -76,6 +78,7 @@ public final class JdbcIcebergRetainedSnapshots {
         return Optional.of(result.forRead(declaration));
     }
 
+    /** Loads the accepted snapshot and its versioned inventory using the caller's transaction. */
     public static IcebergCatalogPublication.Retained load(Connection c, SourceCatalogDeclaration declaration,
             String tenant, UUID controlTable, UUID tableUuid, long snapshot) throws SQLException {
         if (c.getAutoCommit() || snapshot <= 0 || !"iceberg".equals(declaration.provider())) {
