@@ -13,7 +13,7 @@ import java.util.Map;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.indexing.planner.vector.VectorSearchNode;
+import org.pangrova.planner.retrieval.vector.VectorSearchNode;
 import java.util.Optional;
 import org.pangrova.execution.stage.intent.RerankIntent;
 import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
@@ -339,7 +339,7 @@ public final class RetrievalIntentCollector {
 
     private static int vectorCandidateLimit(
             Optional<VectorSearchNode> vectorSearch, Optional<RerankerPlanNode> rerankerPlan,
-            org.pangrova.indexing.planner.vector.VectorSearchNode node) {
+            VectorSearchNode node) {
         if (rerankerPlan.isEmpty()
                 || !rerankerPlan.orElseThrow().isHybrid()) {
             return node.hybridStrategy().effectiveK();

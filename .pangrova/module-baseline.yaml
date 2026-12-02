@@ -1273,7 +1273,6 @@ artifacts:
       pangrova-generation-api: compile
       pangrova-generation-codec: compile
       pangrova-observability-api: compile
-      pangrova-persistence-generation-api: compile
       pangrova-protocol: compile
       pangrova-query: compile
       pangrova-security-api: compile
@@ -1287,7 +1286,6 @@ artifacts:
         - pangrova-generation-api
         - pangrova-generation-codec
         - pangrova-observability-api
-        - pangrova-persistence-generation-api
         - pangrova-protocol
         - pangrova-query
         - pangrova-security-api
@@ -1805,7 +1803,6 @@ artifacts:
       - org.pangrova.indexing.enums
       - org.pangrova.indexing.evaluation
       - org.pangrova.indexing.evolution
-      - org.pangrova.indexing.planner.vector
       - org.pangrova.indexing.pruning
       - org.pangrova.indexing.storage
       - org.pangrova.indexing.strategy
@@ -1828,7 +1825,6 @@ artifacts:
       pangrova-persistence-security-postgresql: test
       pangrova-persistence-workflow-api: test
       pangrova-persistence-workflow-postgresql: test
-      pangrova-planner: compile
       pangrova-protocol: compile
       pangrova-query: test
       pangrova-security-access: test
@@ -1844,7 +1840,6 @@ artifacts:
         - pangrova-indexing-codec
         - pangrova-observability-api
         - pangrova-persistence-indexing-api
-        - pangrova-planner
         - pangrova-protocol
         - pangrova-security-api
       test:
@@ -1859,7 +1854,6 @@ artifacts:
         - pangrova-persistence-indexing-api
         - pangrova-persistence-indexing-postgresql
         - pangrova-persistence-security-postgresql
-        - pangrova-planner
         - pangrova-protocol
         - pangrova-security-access
         - pangrova-security-api
@@ -1873,7 +1867,6 @@ artifacts:
       - org.pangrova.indexing.enums
       - org.pangrova.indexing.evaluation
       - org.pangrova.indexing.evolution
-      - org.pangrova.indexing.planner.vector
       - org.pangrova.indexing.pruning
       - org.pangrova.indexing.storage
       - org.pangrova.indexing.strategy
@@ -3581,6 +3574,7 @@ artifacts:
       - org.pangrova.planner.optimization
       - org.pangrova.planner.rerank
       - org.pangrova.planner.retrieval
+      - org.pangrova.planner.retrieval.vector
       - org.pangrova.planner.rewrite
       - org.pangrova.planner.rule
       - org.pangrova.planner.security
@@ -3599,6 +3593,7 @@ artifacts:
       pangrova-function-api: compile
       pangrova-generation-codec: compile
       pangrova-governance-api: compile
+      pangrova-indexing-api: compile
       pangrova-metadata-api: compile
       pangrova-parser: compile
       pangrova-persistence-security-api: test
@@ -3619,6 +3614,7 @@ artifacts:
         - pangrova-function-api
         - pangrova-generation-codec
         - pangrova-governance-api
+        - pangrova-indexing-api
         - pangrova-metadata-api
         - pangrova-parser
         - pangrova-protocol
@@ -3631,6 +3627,7 @@ artifacts:
         - pangrova-connector-api
         - pangrova-generation-codec
         - pangrova-governance-api
+        - pangrova-indexing-api
         - pangrova-parser
         - pangrova-persistence-security-api
         - pangrova-protocol
@@ -3665,6 +3662,7 @@ artifacts:
       - org.pangrova.planner.optimization
       - org.pangrova.planner.rerank
       - org.pangrova.planner.retrieval
+      - org.pangrova.planner.retrieval.vector
       - org.pangrova.planner.rewrite
       - org.pangrova.planner.security
       - org.pangrova.planner.sqlnode
@@ -4587,6 +4585,7 @@ artifacts:
       pangrova-config: compile
       pangrova-connector-iceberg: runtime
       pangrova-connector-paimon: runtime
+      pangrova-filesystem-api: compile
       pangrova-filesystem-local: runtime
       pangrova-filesystem-oss: runtime
       pangrova-filesystem-s3: runtime
@@ -4616,6 +4615,7 @@ artifacts:
         - pangrova-worker
       test:
         - pangrova-config
+        - pangrova-filesystem-api
         - pangrova-protocol
         - pangrova-server-bootstrap
         - pangrova-worker
@@ -5521,7 +5521,7 @@ artifacts:
       pangrova-filesystem-api: compile
       pangrova-filesystem-local: test
       pangrova-filesystem-oss: runtime
-      pangrova-filesystem-s3: compile
+      pangrova-filesystem-s3: runtime
       pangrova-function-api: compile
       pangrova-indexing-api: compile
       pangrova-observability-api: compile

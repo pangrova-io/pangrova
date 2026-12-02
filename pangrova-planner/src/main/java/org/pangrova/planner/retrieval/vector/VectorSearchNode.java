@@ -1,4 +1,4 @@
-package org.pangrova.indexing.planner.vector;
+package org.pangrova.planner.retrieval.vector;
 
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.indexing.api.enums.DistanceMetric;

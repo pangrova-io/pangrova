@@ -4,7 +4,7 @@ import org.pangrova.query.api.session.QuerySession;
 import java.util.Optional;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
-import org.pangrova.persistence.generation.api.execution.CurrentGenerationAuthority;
+import org.pangrova.generation.api.execution.CurrentGenerationAuthority;
 import org.pangrova.observability.api.tracing.ExecutionTraceContext;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 

@@ -1,4 +1,4 @@
-package org.pangrova.persistence.generation.api.execution;
+package org.pangrova.generation.api.execution;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;

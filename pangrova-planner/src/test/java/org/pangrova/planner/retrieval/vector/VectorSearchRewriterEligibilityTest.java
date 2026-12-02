@@ -1,4 +1,4 @@
-package org.pangrova.indexing.planner.vector;
+package org.pangrova.planner.retrieval.vector;
 
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.plan.RelOptUtil;
@@ -157,7 +157,7 @@ class VectorSearchRewriterEligibilityTest {
                 IndexType.VECTOR, properties, IndexState.READY, null, 1, "snapshot", snapshot, created, created, "tenant");
     }
 
-    private static SqlCompiler compiler() {
+    static SqlCompiler compiler() {
         CalciteSchema root = CalciteSchema.createRootSchema(false);
         var metadata = new ConnectorTableMetadata(new SchemaTableName("schema", "items"),
                 List.of("id", "embedding"), Map.of());

@@ -11,7 +11,7 @@ import org.pangrova.coordinator.query.execution.DispatchQueryContext;
 import org.pangrova.execution.stage.intent.RetrievalMergeIntent;
 import org.pangrova.planner.rerank.FullTextScoringNode;
 import org.pangrova.planner.rerank.RerankerPlanNode;
-import org.pangrova.indexing.planner.vector.VectorSearchNode;
+import org.pangrova.planner.retrieval.vector.VectorSearchNode;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.coordinator.generation.GeneratedBuildTestConnectors;
 import org.pangrova.connector.api.metadata.Constraint;

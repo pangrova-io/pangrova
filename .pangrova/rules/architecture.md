@@ -211,7 +211,9 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
   `CurrentModelAuthority`; AI Control implements it and Metadata consumes it without
   importing AI Control.
 - **Filesystem.** Filesystem API carries no provider or cloud SDK, even for tests.
-  Providers never depend on Worker, File Core or JDBC stores; callers keep
+  Worker compiles against this API; S3 and OSS are peer runtime providers and
+  their SDKs belong to the provider artifacts. Role assembly installs them through
+  runtime dependencies, not implementation imports. Providers never depend on Worker, File Core or JDBC stores; callers keep
   authorization, SQL and budgets. Publication copies and verifies staging before an
   atomic no-replace link. COPY sources require exact S3 versions; OSS implements only
   content publication. SDK clients receive non-owning credential views. Mutable-version

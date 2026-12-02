@@ -93,6 +93,12 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void executionContextProductionClosureExcludesGenerationAndQueryPersistencePorts() {
+        assertProductionClosureExcludes("pangrova-execution-context",
+                Set.of("pangrova-persistence-generation-api", "pangrova-persistence-query-api"));
+    }
+
+    @Test
     void queryProductionClosureExcludesBackendsAndProcessAssembly() {
         Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
                 "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
@@ -132,7 +138,8 @@ class ModuleDependencyPropertyTest {
     @Test
     void indexingImplementationBoundariesExcludeReverseDependencies() {
         Map<String, Set<String>> boundaries = Map.of(
-                "pangrova-indexing-lifecycle", Set.of("pangrova-indexing-strategies-builtin"),
+                "pangrova-indexing-lifecycle", Set.of("pangrova-indexing-strategies-builtin", "pangrova-planner"),
+                "pangrova-planner", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-codec", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-strategies-builtin", Set.of("pangrova-indexing-lifecycle",
                         "pangrova-planner", "pangrova-coordination-control", "pangrova-worker"));
@@ -236,7 +243,37 @@ class ModuleDependencyPropertyTest {
         }
     }
 
+    @Test
+    void workerFilesystemProvidersRemainRuntimePlugins() {
+        Set<String> providers = Set.of("pangrova-filesystem-s3", "pangrova-filesystem-oss",
+                "pangrova-filesystem-local");
+        for (String role : List.of("pangrova-worker", "pangrova-server-worker")) {
+            assertThat(MODEL.pomDependencies(role))
+                    .containsEntry("pangrova-filesystem-api", "compile")
+                    .containsEntry("pangrova-filesystem-s3", "runtime")
+                    .containsEntry("pangrova-filesystem-oss", "runtime");
+            assertThat(MODEL.imports(role).get("main")).doesNotContainAnyElementsOf(providers);
+            assertDeclaredClosureExcludes(role, providers, Set.of("compile", "provided"));
+        }
+        assertDeclaredClosureExcludes("pangrova-ai-worker", providers, Set.of("compile", "provided"));
+
+        Element workerPom = parseXml(ROOT.resolve("pangrova-worker/pom.xml")).getDocumentElement();
+        for (Element dependencies : childElements(workerPom, "dependencies")) {
+            for (Element dependency : childElements(dependencies, "dependency")) {
+                if (!"test".equals(childText(dependency, "scope"))) {
+                    assertThat(childText(dependency, "groupId"))
+                            .as("Filesystem provider SDKs belong in the installed provider artifact")
+                            .isNotIn("software.amazon.awssdk", "com.aliyun", "com.aliyun.oss");
+                }
+            }
+        }
+    }
+
     private static void assertProductionClosureExcludes(String root, Set<String> forbidden) {
+        assertDeclaredClosureExcludes(root, forbidden, Set.of("compile", "runtime"));
+    }
+
+    private static void assertDeclaredClosureExcludes(String root, Set<String> forbidden, Set<String> includedScopes) {
         var pending = new ArrayDeque<List<String>>();
         var visited = new HashSet<String>();
         pending.add(List.of(root));
@@ -246,11 +283,12 @@ class ModuleDependencyPropertyTest {
             if (!visited.add(artifact)) {
                 continue;
             }
-            assertThat(forbidden).as("Production dependency path: %s", path).doesNotContain(artifact);
+            assertThat(forbidden).as("Dependency path %s for scopes %s", path, includedScopes)
+                    .doesNotContain(artifact);
             Policy policy = MODEL.policies().get(artifact);
             assertThat(policy).as("Production artifact %s has an owner", artifact).isNotNull();
             MODEL.pomDependencies(artifact).forEach((target, scope) -> {
-                if (scope.equals("compile") || scope.equals("runtime")) {
+                if (includedScopes.contains(scope)) {
                     var next = new ArrayList<>(path);
                     next.add(target);
                     pending.addLast(next);

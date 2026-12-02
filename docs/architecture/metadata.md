@@ -183,7 +183,9 @@ Generation storage contracts and PostgreSQL implementations now belong to
 interfaces belong to `pangrova-persistence-jdbc-api`. Generation Core owns canonical
 encoding, graph construction and publication routing, with no JDBC dependency.
 The private `PostgresCurrentGenerationAuthority` is issued only by fresh provider
-resolution; its `CurrentGenerationAuthority` view is not an authorization input.
+resolution; its read-only `CurrentGenerationAuthority` view belongs to Generation API
+and is not an authorization input. Execution Context consumes only this domain view;
+the persistence provider still establishes and verifies current authority.
 This split does not complete domain publication and process-assembly migration.
 Metadata still composes real providers, and its `GenerationStores.builds()` return
 type currently exposes `PostgresGenerationJobStore`. Indexing/AI publication

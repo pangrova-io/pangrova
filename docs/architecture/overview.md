@@ -151,7 +151,10 @@ AI model configuration and installed provider discovery live in
 `pangrova-ai-config`, separate from the pure API and control-plane data
 catalogue. The Worker consumes that configuration boundary without importing
 the AI control implementation; installed provider factories remain optional
-runtime plugins.
+runtime plugins. Worker compiles against `pangrova-filesystem-api`; S3 and OSS
+are peer runtime providers discovered through the same SPI. Their SDKs are owned
+by the provider artifacts, and installed providers do not by themselves prove
+every storage operation is qualified.
 
 The former central `pangrova-spi` artifact and namespace have been removed.
 Indexing API owns both calling contracts and extension interfaces. Descriptor

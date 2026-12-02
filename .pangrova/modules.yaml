@@ -128,8 +128,8 @@ artifacts:
     packageRoots: [org.pangrova.planner.api, org.pangrova.planner.adaptivequery, org.pangrova.planner.advisor, org.pangrova.planner.analysis, org.pangrova.planner.constants, org.pangrova.planner.cost, org.pangrova.planner.declaration, org.pangrova.planner.embedding, org.pangrova.planner.enums, org.pangrova.planner.exception, org.pangrova.planner.exchange, org.pangrova.planner.extension, org.pangrova.planner.generation, org.pangrova.planner.incrementalquery, org.pangrova.planner.lineage, org.pangrova.planner.metadata, org.pangrova.planner.mv, org.pangrova.planner.optimization, org.pangrova.planner.sqlnode, org.pangrova.planner.rerank, org.pangrova.planner.retrieval, org.pangrova.planner.rewrite, org.pangrova.planner.rule, org.pangrova.planner.security, org.pangrova.planner.stability, org.pangrova.planner.statistics, org.pangrova.planner.substrait, org.pangrova.planner.throttle, org.pangrova.planner.type, org.pangrova.planner.validation]
     exports: [org.pangrova.planner.api, org.pangrova.planner.adaptivequery, org.pangrova.planner.advisor, org.pangrova.planner.analysis, org.pangrova.planner.constants, org.pangrova.planner.cost, org.pangrova.planner.declaration, org.pangrova.planner.embedding, org.pangrova.planner.enums, org.pangrova.planner.exception, org.pangrova.planner.exchange, org.pangrova.planner.extension, org.pangrova.planner.generation, org.pangrova.planner.incrementalquery, org.pangrova.planner.lineage, org.pangrova.planner.metadata, org.pangrova.planner.mv, org.pangrova.planner.optimization, org.pangrova.planner.sqlnode, org.pangrova.planner.rerank, org.pangrova.planner.retrieval, org.pangrova.planner.rewrite, org.pangrova.planner.rule, org.pangrova.planner.security, org.pangrova.planner.stability, org.pangrova.planner.statistics, org.pangrova.planner.substrait, org.pangrova.planner.throttle, org.pangrova.planner.type, org.pangrova.planner.validation]
     # Planner implementations produce the wire plan. Public planning contracts link without Protocol.
-    allowedImports: [pangrova-protocol, pangrova-governance-api, pangrova-metadata-api, pangrova-table, pangrova-shuffle-api, pangrova-common, pangrova-parser, pangrova-types, pangrova-function-api, pangrova-ai-api, pangrova-connector-api, pangrova-security-api, pangrova-generation-codec]
-    forbiddenImports: [pangrova-materialization-lifecycle, pangrova-metadata-catalog, pangrova-coordination-control]
+    allowedImports: [pangrova-protocol, pangrova-governance-api, pangrova-metadata-api, pangrova-table, pangrova-shuffle-api, pangrova-common, pangrova-parser, pangrova-types, pangrova-function-api, pangrova-ai-api, pangrova-connector-api, pangrova-security-api, pangrova-generation-codec, pangrova-indexing-api]
+    forbiddenImports: [pangrova-materialization-lifecycle, pangrova-metadata-catalog, pangrova-coordination-control, pangrova-indexing-lifecycle]
     providers: {}
 
   pangrova-observability-sdk:
@@ -495,10 +495,10 @@ artifacts:
     path: pangrova-indexing/pangrova-indexing-lifecycle
     moduleName: org.pangrova.indexing
     testPackageRoots: [org.pangrova.indexing.property]
-    packageRoots: [org.pangrova.indexing.build, org.pangrova.indexing.config, org.pangrova.indexing.descriptor, org.pangrova.indexing.enums, org.pangrova.indexing.evaluation, org.pangrova.indexing.evolution, org.pangrova.indexing.planner, org.pangrova.indexing.pruning, org.pangrova.indexing.storage, org.pangrova.indexing.strategy]
-    exports: [org.pangrova.indexing.build, org.pangrova.indexing.config, org.pangrova.indexing.descriptor, org.pangrova.indexing.enums, org.pangrova.indexing.evaluation, org.pangrova.indexing.evolution, org.pangrova.indexing.planner, org.pangrova.indexing.pruning, org.pangrova.indexing.storage, org.pangrova.indexing.strategy]
-    allowedImports: [pangrova-persistence-indexing-api, pangrova-common, pangrova-query, pangrova-generation-workflow, pangrova-observability-api, pangrova-connector-api, pangrova-security-api, pangrova-indexing-api, pangrova-indexing-codec, pangrova-planner, pangrova-protocol]
-    forbiddenImports: [pangrova-persistence-indexing-postgresql, pangrova-coordination-control, pangrova-worker]
+    packageRoots: [org.pangrova.indexing.build, org.pangrova.indexing.config, org.pangrova.indexing.descriptor, org.pangrova.indexing.enums, org.pangrova.indexing.evaluation, org.pangrova.indexing.evolution, org.pangrova.indexing.pruning, org.pangrova.indexing.storage, org.pangrova.indexing.strategy]
+    exports: [org.pangrova.indexing.build, org.pangrova.indexing.config, org.pangrova.indexing.descriptor, org.pangrova.indexing.enums, org.pangrova.indexing.evaluation, org.pangrova.indexing.evolution, org.pangrova.indexing.pruning, org.pangrova.indexing.storage, org.pangrova.indexing.strategy]
+    allowedImports: [pangrova-persistence-indexing-api, pangrova-common, pangrova-query, pangrova-generation-workflow, pangrova-observability-api, pangrova-connector-api, pangrova-security-api, pangrova-indexing-api, pangrova-indexing-codec, pangrova-protocol]
+    forbiddenImports: [pangrova-persistence-indexing-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-planner]
     providers: {}
 
   pangrova-streaming-api:
@@ -597,8 +597,8 @@ artifacts:
     packageRoots: [org.pangrova.worker]
     testPackageRoots: [org.pangrova.testing.nativefixture]
     exports: [org.pangrova.worker]
-    allowedImports: [pangrova-shuffle-native, pangrova-shuffle-api, pangrova-common, pangrova-transport-http, pangrova-transport-flight, pangrova-config, pangrova-observability-sdk, pangrova-operations, pangrova-protocol, pangrova-shuffle-exchange, pangrova-connector-runtime, pangrova-filesystem-api, pangrova-filesystem-s3, pangrova-filesystem-local, pangrova-types, pangrova-batch, pangrova-function-api, pangrova-ai-api, pangrova-observability-api, pangrova-observability-noop, pangrova-observability-instrumentation, pangrova-connector-api, pangrova-security-api, pangrova-file, pangrova-indexing-api, pangrova-security-secrets]
-    forbiddenImports: [pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner, pangrova-ai-worker, pangrova-persistence-file-postgresql, pangrova-persistence-file-api]
+    allowedImports: [pangrova-shuffle-native, pangrova-shuffle-api, pangrova-common, pangrova-transport-http, pangrova-transport-flight, pangrova-config, pangrova-observability-sdk, pangrova-operations, pangrova-protocol, pangrova-shuffle-exchange, pangrova-connector-runtime, pangrova-filesystem-api, pangrova-types, pangrova-batch, pangrova-function-api, pangrova-ai-api, pangrova-observability-api, pangrova-observability-noop, pangrova-observability-instrumentation, pangrova-connector-api, pangrova-security-api, pangrova-file, pangrova-indexing-api, pangrova-security-secrets]
+    forbiddenImports: [pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner, pangrova-ai-worker, pangrova-persistence-file-postgresql, pangrova-persistence-file-api, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local]
     providers: {}
 
   pangrova-standalone:
@@ -814,7 +814,7 @@ artifacts:
     packageRoots: [org.pangrova.server.worker]
     exports: [org.pangrova.server.worker]
     allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-streaming-worker, pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin]
-    forbiddenImports: [pangrova-coordination-control, pangrova-server-coordinator, pangrova-planner]
+    forbiddenImports: [pangrova-coordination-control, pangrova-server-coordinator, pangrova-planner, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local]
     providers: {}
 
   pangrova-server-coordinator:
@@ -1123,8 +1123,8 @@ artifacts:
     moduleName: org.pangrova.execution.context
     packageRoots: [org.pangrova.execution.authority, org.pangrova.execution.context, org.pangrova.execution.deadline, org.pangrova.execution.identity, org.pangrova.execution.split, org.pangrova.execution.stage, org.pangrova.execution.task, org.pangrova.execution.write]
     exports: [org.pangrova.execution.authority, org.pangrova.execution.context, org.pangrova.execution.deadline, org.pangrova.execution.identity, org.pangrova.execution.split, org.pangrova.execution.stage, org.pangrova.execution.task, org.pangrova.execution.write]
-    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-protocol, pangrova-query, pangrova-generation-api, pangrova-persistence-generation-api, pangrova-observability-api, pangrova-shuffle-api, pangrova-security-codec, pangrova-generation-codec, pangrova-security-api, pangrova-connector-api]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-persistence-generation-postgresql, pangrova-persistence-security-postgresql]
+    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-protocol, pangrova-query, pangrova-generation-api, pangrova-observability-api, pangrova-shuffle-api, pangrova-security-codec, pangrova-generation-codec, pangrova-security-api, pangrova-connector-api]
+    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-persistence-generation-api, pangrova-persistence-query-api, pangrova-persistence-generation-postgresql, pangrova-persistence-security-postgresql]
     providers: {}
 
 
