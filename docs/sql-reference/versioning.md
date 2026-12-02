@@ -250,9 +250,8 @@ WHERE event_type = 'purchase';
 
 A Dataset version defines a retained, reproducible SQL selection. It is not a
 training job. The legacy SQL name `TRAINING DATASET` is preserved for
-compatibility. The initial retained source is one Iceberg snapshot; use its
-actual snapshot ID from `SHOW SNAPSHOTS`. The example uses an illustrative
-ID and retention deadline.
+compatibility. Select each source snapshot explicitly using its actual ID from
+`SHOW SNAPSHOTS`. The example uses an illustrative ID and retention deadline.
 
 ```sql
 CREATE TRAINING DATASET prod.analytics.event_dataset VERSION 1 AS
@@ -268,7 +267,7 @@ ALTER TRAINING DATASET prod.analytics.event_dataset RETIRE VERSION 1;
 ```
 
 Every definition requires an explicit `read_strategy`: `SNAPSHOT` or
-`MATERIALIZED`, together with source query, exact source snapshot, declared
+`MATERIALIZED`, together with source query, exact source snapshots, declared
 output schema, lineage and retention deadline. Training labels, split
 configuration and feature overlays belong to external consumers rather than
 this immutable storage definition. Missing strategy and unsupported fields
@@ -277,12 +276,18 @@ projected schema. Client-supplied execution plans or physical object locations
 are not admitted.
 
 - `SNAPSHOT`: publishes the logical retained reference and uses ordinary SQL/
-  Native/Flight execution. The initial scope admits one deterministic
-  scan/filter/projection; no global row count, order or resume cursor is
-  advertised.
+  Native/Flight execution. One retained source supports deterministic scan,
+  filter and projection. A multi-source definition may declare two to sixteen
+  supported retained sources. List every source in both `source_snapshots`
+  and `lineage` and give joined outputs distinct names. For example,
+  `{"prod.analytics.events":"42","prod.analytics.customers":"71"}` selects
+  those two snapshots independently. Publishing and reopening check every
+  source's current SELECT permission and exact retained owner. A later commit
+  to either table leaves both published selections intact. Snapshot reads
+  provide no global row count, order or resume cursor.
 - `MATERIALIZED`: explicitly creates a reusable checksummed tabular output
   through the shared Native export path. PUBLISH may return before export
-  completion; wait for durable PUBLISHED state.
+  completion; wait for durable PUBLISHED state. This strategy requires one source.
 
 The `DESCRIBE TRAINING DATASET` result appends `source_versions_json`, a
 VARCHAR containing the canonical nonempty JSON array of authorized logical

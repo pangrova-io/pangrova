@@ -37,7 +37,8 @@ atomic cross-provider transaction or evidence of an available read route.
 |---|---|---|
 | Existing scalar version | Preserve its previous proof; never synthesize historical manifest evidence. | Unchanged. |
 | One qualified source | Record and reconfirm the exact selection; retirement releases only its own hold. | Existing single-source strategies only. |
-| Two to sixteen sources | Atomically reserve all authorized intents; confirm and retire individual owners. A lost acknowledgement stays unresolved unless the connector can terminally fence that owner. | No publication, export or read. Independent split/replay and multi-source SQL still require separate qualification. |
+| Public SNAPSHOT, two to sixteen sources | Reserve the members together, confirm every connector owner, then commit the full physical vector and its manifest in one publication transaction. | The ordinary read reopens the same compiled selection after checking every member, current authorization and owner. |
+| Private qualification, two to sixteen sources | Reserve all authorized intents and record each confirmed owner independently. | Only the private metadata qualification lease is available. |
 
 The Coordinator's internal qualification entry enrolls an explicitly declared set
 of two to sixteen exact snapshot selectors. It uses the same protected query
@@ -132,14 +133,16 @@ its exact owner tombstone, including late acquire.
 
 Multi-member preparation validates the persisted catalog/source map, each
 member's current SELECT policy, exact owner, compiled selection and coverage
-after compilation. The existing public scalar snapshot preparation uses the
-same immutable version compilation and complete enrolled-member comparison
-as private qualification; it rechecks the published manifest and authorization
-before admitting its ordinary read fence. A stale SQL confirmation is not a
+after compilation. Public snapshot preparation recompiles the immutable
+version and rechecks the published manifest and authorization before admitting
+the ordinary read fence. V239 records an explicit public mode at definition
+time. Publication stores a canonical array of all member receipts in ordinal
+order and binds their identities, schemas, catalog deployments and retention
+owners to the manifest. Existing scalar manifests and private candidates keep
+their original identities. A stale SQL confirmation is not a
 physical pin. Incomplete, ambiguous or unpinned membership cannot fall back to
-the primary source. The internal candidate read fence is not public publication
-or read admission; public multi-source publication and ordered split reads
-remain unqualified.
+the primary source. The private candidate read fence admits only its metadata qualification.
+Ordered split reads require separate execution and replay evidence.
 
 The version vector is explicit per-source, for example `A@old` and `B@new`.
 Independent later commits and mutable tags cannot replace either retained
@@ -286,8 +289,8 @@ commit. Global row count may be unknown. Do not infer it from source statistics;
 if exact count is advertised, prove it separately. The loader, not Pangrova,
 owns epoch, sampling and elastic topology semantics.
 
-Initial versioned query eligibility should be a single retained managed source
-and deterministic relational content. Resumable split eligibility additionally
+Ordinary versioned SQL can select a retained source or a published source vector.
+Resumable split eligibility additionally
 requires connector/Native semantics that prove within-split logical order. Arbitrary filtering, join/aggregate/global ordering,
 volatile expressions, unproven deletion semantics, ambiguous source membership
 and changing policy results are not automatically eligible. A deterministic
@@ -301,10 +304,10 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
 
 ## Lifetime and authorization ownership
 
-- The logical dataset version owns one durable source retention root, through
-  the connector's exact `SnapshotPinProvider`. Retention is separate from
-  temporary execution ownership. A pin is established before publishing the
-  read plan; ambiguous external effects retain their intent for reconciliation.
+- The logical dataset version owns a durable retention hold on each selected
+  source through the connector's exact `SnapshotPinProvider`. Every hold must
+  be confirmed before publication. An uncertain acquisition keeps its durable
+  intent for reconciliation.
 - Every read independently reauthorizes the current actor, source and version,
   compares the frozen policy/plan identity, and binds the exact query execution
   owner. If policy changes can alter the projected rows or ordering, reject

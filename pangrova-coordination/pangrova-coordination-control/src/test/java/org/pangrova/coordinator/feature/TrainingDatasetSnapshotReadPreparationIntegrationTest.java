@@ -22,6 +22,7 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -32,10 +33,15 @@ class TrainingDatasetSnapshotReadPreparationIntegrationTest {
 
     @Test
     void reopensTheExactPreparedReferenceAfterAnIndependentCommit() throws Exception {
-        verify(MigratedPostgres.create(), warehouse);
+        verify(MigratedPostgres.create(), warehouse, false);
     }
 
-    static void verify(DataSource db, Path warehouse) throws Exception {
+    @Test
+    void reopensEachPublicSourceAtItsOriginalVersionAfterIndependentAppends() throws Exception {
+        verify(MigratedPostgres.create(), warehouse, true);
+    }
+
+    static void verify(DataSource db, Path warehouse, boolean vector) throws Exception {
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             sdk.createNamespace(Namespace.of("raw"));
             var metadata = new IcebergMetadata(sdk, "lake");
@@ -53,7 +59,10 @@ class TrainingDatasetSnapshotReadPreparationIntegrationTest {
                             d, ignored -> metadata, manager), null, null);
             try {
                 registry.register(descriptor);
-                DatasetServerEnrollmentFixture.verifyPublicSnapshot(db, registry, caller, source, sdk);
+                var sources = vector ? List.of(source,
+                        DatasetRetainedSourceAuthorityIntegrationTest.createSource(sdk, metadata, session, "b"))
+                        : List.of(source);
+                DatasetServerEnrollmentFixture.verifyPublicSnapshot(db, registry, caller, sources, sdk);
             } finally {
                 registry.shutdown();
             }

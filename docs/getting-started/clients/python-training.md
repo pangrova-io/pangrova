@@ -14,7 +14,7 @@ The Dataset lifecycle uses the existing Training Dataset SQL and REST names.
 These development-cohort APIs require a same-revision server with the relevant
 authorities and connector configuration. They have distinct read strategies:
 
-- `SNAPSHOT`: reference a retained source and stream the defined SQL projection
+- `SNAPSHOT`: reference one or more retained sources and stream the defined SQL projection
   without duplicating data. The query must confirm terminal success after
   Flight EOF; no ordinal order, count or range resume is promised.
 - `MATERIALIZED`: explicitly export immutable, ordered artifacts; the exact
@@ -32,9 +32,11 @@ retention identity, optional manifest/generation/count, and current state.
 source IDs, storage-format names and exact snapshot tokens (strings, not rounded
 numeric values), including pending or retired lifecycle metadata. A missing
 source set is a protocol error, never inferred or synthesized. A multi-source
-tuple is an explicit version set, not a cross-table transaction cut or a
-promise that a public multi-source read is available. No physical URI or
-execution grant is supplied.
+tuple lists the independently selected snapshot of each source. For a
+published SNAPSHOT with the SNAPSHOT_SQL read capability, the SDK opens
+the retained SQL selection using the same manifest. Pending and retired
+versions retain their lineage metadata. Execution requires fresh authorization
+on every source.
 
 ```python
 import os

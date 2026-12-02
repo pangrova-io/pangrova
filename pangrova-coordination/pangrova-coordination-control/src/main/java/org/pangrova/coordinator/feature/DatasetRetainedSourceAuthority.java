@@ -73,6 +73,15 @@ public final class DatasetRetainedSourceAuthority {
         var ordered = members.stream().map(member -> bySource.get(member.source().id())).toList();
         if (version.state() == State.PUBLISHED) {
             requirePinned(version, ordered);
+            if (definition.publicSnapshotVector()) {
+                var intent = version.intent().orElseThrow();
+                String expected = TrainingDatasetLifecycleStore.publishedVectorManifest(definition, logical, intent,
+                        org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.sha256(
+                                intent.authorizationScope()), members);
+                if (!Sha256Digests.equalSha256(expected, version.readManifestSha256().orElseThrow())) {
+                    throw new IllegalStateException("Dataset publication differs from its retained source vector");
+                }
+            }
             if (definition.strategy() == ReadStrategy.SNAPSHOT && !version.snapshot().orElseThrow()
                     .sourceReadIdentity().equals(ordered.get(0).hold().readIdentity())) {
                 throw new IllegalStateException("Dataset publication differs from its retained primary identity");
@@ -564,7 +573,7 @@ public final class DatasetRetainedSourceAuthority {
         digest.update(bytes);
     }
 
-    private static void requirePinned(Version version, List<SourceHoldStatus> members) {
+    static void requirePinned(Version version, List<SourceHoldStatus> members) {
         if (version.pinState() != PinState.PINNED || version.intent().isEmpty()
                 || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
             throw new IllegalStateException("Dataset retained authority requires every source hold");

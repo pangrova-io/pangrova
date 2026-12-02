@@ -80,16 +80,15 @@ A dataset definition describes selection and publication policy; an immutable
 published version identifies exact inputs, membership or materialization,
 schema, checksummed manifest, lineage, splits and retention.
 
-The current development cohort distinguishes ordinary `SNAPSHOT` SQL over
-one retained Iceberg or accepted managed Lance source from explicit
-`MATERIALIZED` exports with verified immutable ordinal range reads. Ordinary
-snapshot SQL reopens from the beginning. Read preparation now recompiles the
-published source selection and checks the original retained reference, plan,
-manifest and current authorization. The PostgreSQL and Iceberg integration test
-appends to the source table, reopens the Dataset service against the same
-database and verifies the original snapshot selection. Public Paimon Dataset
-enrollment, its Native read and Flight delivery, multi-source publication,
-exact row counts, stable ordering and resumable snapshot cursors remain open. See the
+A published `SNAPSHOT` Dataset can select one retained source or a vector of
+independently retained sources. Each SQL read starts from the beginning,
+recompiles the published selection and verifies the original references, plan,
+manifest and current authorization. PostgreSQL integration tests commit new
+snapshots to two Iceberg tables, reopen the Dataset service and verify that
+both members still select their published snapshots. Explicit `MATERIALIZED`
+exports support immutable ordinal range reads. Public Paimon Dataset enrollment
+and Flight delivery, exact snapshot row counts, stable ordering and resumable
+snapshot cursors remain open. See the
 [Dataset read strategy](../architecture/training-dataset-read-adr.md) and
 [Python reader](clients/python-training.md) for current contracts.
 

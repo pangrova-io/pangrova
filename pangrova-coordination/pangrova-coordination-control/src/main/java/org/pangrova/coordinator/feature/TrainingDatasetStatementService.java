@@ -146,9 +146,6 @@ public final class TrainingDatasetStatementService {
         var id = key.id();
         access.checkCanCreateTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
         var definition = validator.validate(statement.definitionJson());
-        if (mode == CreationMode.PUBLIC && definition.sources().size() != 1) {
-            throw invalid("Multi-source Dataset reads are not yet qualified");
-        }
         if (mode == CreationMode.QUALIFICATION && definition.strategy() != ReadStrategy.SNAPSHOT) {
             throw invalid("Dataset qualification requires a snapshot definition");
         }
@@ -174,7 +171,7 @@ public final class TrainingDatasetStatementService {
         contexts.forEach(retention::verifySourceContext);
         var durable = new Definition(key, primary.source(), compiled.outputNames(), output.base64(), output.sha256(),
                 definition.retentionUntil(), versionOwner, definition.strategy(), primary.catalogSha256(),
-                privateSingleton);
+                privateSingleton, mode == CreationMode.PUBLIC && members.size() > 1);
         if (mode == CreationMode.QUALIFICATION && session.queryAuthority().orElseThrow().isClosed()) {
             throw invalid("Private Dataset enrollment lost its query owner");
         }
@@ -226,7 +223,7 @@ public final class TrainingDatasetStatementService {
         Key key = key(statement.datasetName(), statement.version(), session);
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
-        var stored = authorizeSingleSource(version, candidate, session);
+        var stored = authorizePublicSources(version, candidate, session);
         requireSourceDeployment(version);
         if (version.definition().strategy() == ReadStrategy.SNAPSHOT && version.state() == State.PUBLISHED) {
             // A logical publication has no physical export to refresh.
@@ -250,6 +247,12 @@ public final class TrainingDatasetStatementService {
         version = confirmPublicationHolds(version, publication);
         if (version.export().isPresent()) {
             return refresh(version);
+        }
+        if (version.definition().publicSnapshotVector()) {
+            validateRetainedSource(version);
+            return lifecycle.markSnapshotPublished(key, new SnapshotPublication(
+                    vectorFingerprint(version.definition(), candidate, intent, publication.members()),
+                    publication.members().get(0).readIdentity(), clock.instant()), intent, clock.instant());
         }
         if (!version.definition().source().equals(retention.observe(definition.primary().name(),
                 definition.primary().snapshot(), connector, definition.strategy(), selectedAtPublication,
@@ -339,7 +342,8 @@ public final class TrainingDatasetStatementService {
         var definition = validator.validate(candidate.definitionJson());
         requirePersistedDefinition(candidate, version, definition);
         var selectedSession = sourceSession(session, definition);
-        var mode = definition.sources().size() > 1 || version.definition().privateSingletonQualification()
+        var mode = (definition.sources().size() > 1 && !version.definition().publicSnapshotVector())
+                || version.definition().privateSingletonQualification()
                 ? CreationMode.QUALIFICATION : CreationMode.PUBLIC;
         var contexts = definition.sources().stream()
                 .map(selector -> retention.sourceContext(selectedSession, selector,
@@ -613,6 +617,14 @@ public final class TrainingDatasetStatementService {
     }
 
     private void validateRetainedSource(Version version) {
+        if (version.definition().publicSnapshotVector()) {
+            var key = version.definition().key();
+            var logical = catalog.findTrainingDataset(key.id(), key.version()).orElseThrow();
+            var members = DatasetRetainedSourceAuthority.validate(version, logical, lifecycle.sourceHolds(key));
+            DatasetRetainedSourceAuthority.requirePinned(version, members);
+            members.forEach(member -> retention.validate(version, member));
+            return;
+        }
         var hold = DatasetRetainedSourceAuthority.requireSinglePinned(
                 version, lifecycle.sourceHolds(version.definition().key()));
         retention.validate(hold.source(), hold.owner(),
@@ -632,7 +644,7 @@ public final class TrainingDatasetStatementService {
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
         var candidate = requireOwner(key, caller);
         var version = requireVersion(key);
-        var members = authorizeSingleSource(version, candidate, caller);
+        var members = authorizePublicSources(version, candidate, caller);
         if (version.definition().strategy() != ReadStrategy.SNAPSHOT || version.state() != State.PUBLISHED
                 || !version.definition().retentionUntil().isAfter(clock.instant())
                 || version.readManifestSha256()
@@ -642,13 +654,13 @@ public final class TrainingDatasetStatementService {
         validateRetainedSource(version);
         var compiled = compileVersion(candidate, version, members, caller);
         var intent = compiled.intent();
-        // Public snapshot publication is still scalar. Retain that persisted
-        // identity while sharing complete member-vector compilation with qualification.
         String sourceIdentity = compiled.members().get(0).readIdentity();
         if (!version.intent().orElseThrow().equals(intent)
                 || !version.snapshot().orElseThrow().sourceReadIdentity().equals(sourceIdentity)
                 || !Sha256Digests.equalSha256(manifestSha256,
-                        snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
+                        version.definition().publicSnapshotVector()
+                                ? vectorFingerprint(version.definition(), candidate, intent, compiled.members())
+                                : snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
@@ -673,6 +685,13 @@ public final class TrainingDatasetStatementService {
             throw invalid("Dataset selected connector snapshot differs from its definition");
         }
         return scan;
+    }
+
+    private static String vectorFingerprint(Definition definition, TrainingDatasetVersion catalogVersion,
+            Intent intent, List<DatasetSourceHold> members) {
+        return TrainingDatasetLifecycleStore.publishedVectorManifest(definition, catalogVersion, intent,
+                org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.sha256(
+                        intent.authorizationScope()), members);
     }
 
     private static String snapshotFingerprint(Definition definition, TrainingDatasetVersion catalogVersion,
@@ -716,14 +735,16 @@ public final class TrainingDatasetStatementService {
         access.checkCanAlterTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
     }
 
-    private List<TrainingDatasetLifecycleStore.SourceHoldStatus> authorizeSingleSource(Version version,
+    private List<TrainingDatasetLifecycleStore.SourceHoldStatus> authorizePublicSources(Version version,
             TrainingDatasetVersion logical, QuerySession session) {
         var members = authorizeSource(version, logical, session);
         authorizeTarget(version.definition().key(), session);
         if (version.definition().privateSingletonQualification()) {
             throw invalid("Private singleton Dataset qualification has no public publication or read route");
         }
-        if (members.size() > 1) throw invalid("Multi-source Dataset reads are not yet qualified");
+        if (members.size() > 1 && !version.definition().publicSnapshotVector()) {
+            throw invalid("Multi-source Dataset reads are not yet qualified for this private definition");
+        }
         return members;
     }
 

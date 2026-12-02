@@ -49,7 +49,11 @@ final class TrainingDatasetSourceRetention {
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
         var deployment = qualification ? qualificationDeployment(name, connector) : deployment(name, connector, null);
-        Optional<ObservedMetadata> observed = qualification && "paimon".equals(deployment.descriptor().provider())
+        boolean paimon = "paimon".equals(deployment.descriptor().provider());
+        if (paimon && !qualification) {
+            throw new IllegalStateException("Public Dataset reads are not qualified for the Paimon source format");
+        }
+        Optional<ObservedMetadata> observed = qualification && paimon
                 ? Optional.of(observePaimon(selector, connector, deployment)) : Optional.empty();
         return new SourceContext(selector, connector, deployment, observed);
     }

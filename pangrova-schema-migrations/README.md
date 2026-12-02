@@ -417,3 +417,7 @@ the existing refresh UUID. A complete full-scope refresh establishes the
 first generation; later scoped publications rotate it. Unknown historical
 observations remain diagnostic, and reader binding requires the exact current
 definition and generation.
+
+V239 records the public SNAPSHOT definition mode and the original physical receipts
+for every retained source at publication. Existing scalar publications and private
+qualification candidates preserve their original mode and historical evidence.

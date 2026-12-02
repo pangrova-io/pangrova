@@ -73,7 +73,15 @@ public interface TrainingDatasetLifecycleStore {
 
     record Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                       String outputSchemaSha256, Instant retentionUntil, String pinOwner,
-                      ReadStrategy strategy, String sourceCatalogSha256, boolean privateSingletonQualification) {
+                      ReadStrategy strategy, String sourceCatalogSha256, boolean privateSingletonQualification,
+                      boolean publicSnapshotVector) {
+        public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
+                String outputSchemaSha256, Instant retentionUntil, String pinOwner,
+                ReadStrategy strategy, String sourceCatalogSha256, boolean privateSingletonQualification) {
+            this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
+                    strategy, sourceCatalogSha256, privateSingletonQualification, false);
+        }
+
         /** Preserves existing ordinary and multi-member definitions without inferring a private singleton. */
         public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                 String outputSchemaSha256, Instant retentionUntil, String pinOwner,
@@ -97,6 +105,9 @@ public interface TrainingDatasetLifecycleStore {
             requireText(pinOwner, "pin owner");
             Objects.requireNonNull(strategy);
             requireDigest(sourceCatalogSha256);
+            if (publicSnapshotVector && (privateSingletonQualification || strategy != ReadStrategy.SNAPSHOT)) {
+                throw new IllegalArgumentException("Public source vectors require ordinary SNAPSHOT definitions");
+            }
             if (privateSingletonQualification && (strategy != ReadStrategy.SNAPSHOT
                     || !"PAIMON".equals(source.format()))) {
                 throw new IllegalArgumentException(
@@ -106,7 +117,8 @@ public interface TrainingDatasetLifecycleStore {
 
         /** A singleton is a qualification only with its immutable positive definition mode. */
         public boolean qualifiesMemberCount(int count) {
-            return privateSingletonQualification ? count == 1 : count >= 2 && count <= DatasetSourceHold.MAX_SOURCES;
+            return !publicSnapshotVector && (privateSingletonQualification
+                    ? count == 1 : count >= 2 && count <= DatasetSourceHold.MAX_SOURCES);
         }
     }
 
@@ -190,7 +202,24 @@ public interface TrainingDatasetLifecycleStore {
      */
     static String snapshotCandidateManifestSha256(Definition definition, TrainingDatasetVersion version,
             Intent intent, String authorizationSha256, List<DatasetSourceHold> holds) {
-        if (definition.strategy() != ReadStrategy.SNAPSHOT || !definition.qualifiesMemberCount(holds.size())
+        if (!definition.qualifiesMemberCount(holds.size())) {
+            throw new IllegalArgumentException("Private planning requires its immutable qualification cohort");
+        }
+        return memberManifest(definition, version, intent, authorizationSha256, holds);
+    }
+
+    /** Manifest identity for a public reference to a canonical set of independent retained snapshots. */
+    static String publishedVectorManifest(Definition definition, TrainingDatasetVersion version, Intent intent,
+            String authorizationSha256, List<DatasetSourceHold> holds) {
+        if (!definition.publicSnapshotVector() || holds.size() < 2 || holds.size() > DatasetSourceHold.MAX_SOURCES) {
+            throw new IllegalArgumentException("Public snapshot manifest requires a complete enrolled vector");
+        }
+        return memberManifest(definition, version, intent, authorizationSha256, holds);
+    }
+
+    private static String memberManifest(Definition definition, TrainingDatasetVersion version,
+            Intent intent, String authorizationSha256, List<DatasetSourceHold> holds) {
+        if (definition.strategy() != ReadStrategy.SNAPSHOT
                 || !definition.key().equals(new Key(version.id(), version.version()))
                 || !version.ownerPrincipal().equals(intent.principal())
                 || !Sha256Digests.matchesSha256(version.normalizedPlan(), version.normalizedPlanSha256())) {
@@ -200,7 +229,8 @@ public interface TrainingDatasetLifecycleStore {
         var ordered = DatasetSourceHold.validate(holds, definition, version.sourceSnapshots());
         DatasetSourceHold.requireAuthority(ordered, definition, intent);
         var key = definition.key();
-        String domain = definition.privateSingletonQualification()
+        String domain = definition.publicSnapshotVector() ? "snapshot-dataset-public-vector-v1"
+                : definition.privateSingletonQualification()
                 ? "snapshot-dataset-private-paimon-singleton-v1" : "snapshot-dataset-member-vector-v1";
         var fields = new java.util.ArrayList<>(List.of(domain,
                 key.id().tenantId(), key.id().catalogName(), key.id().schemaName(), key.id().datasetName(),

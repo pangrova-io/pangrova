@@ -450,9 +450,10 @@ A Dataset version is a logical retained source selection, not a training job.
 The existing SQL command name remains compatible, but new definitions choose
 an explicit read strategy. `SNAPSHOT` publishes retained logical metadata
 without an artifact warehouse or export job; ordinary authenticated query,
-Native execution and Flight deliver the selected source. The initial SNAPSHOT
-cohort is one retained Iceberg source and a proven deterministic projection or
-filter. It does not promise dense row ordinals, total rows, shuffle or resumable
+Native execution and Flight deliver the selected rows. Scalar SNAPSHOT reads
+require a proven deterministic projection or filter. Public multi-source
+SNAPSHOT definitions publish two to sixteen exact selections together and
+reopen each original source under its own retained owner. It does not promise dense row ordinals, total rows, shuffle or resumable
 split ordering. Managed Lance direct reads require the generic accepted-source
 execution-retirement proof before activation. External training/data loaders
 own their own sampling and checkpoint semantics.

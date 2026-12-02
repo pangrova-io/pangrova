@@ -120,7 +120,14 @@ final class PaimonDatasetEnrollmentTests {
             assertThat(resumedService.createQualificationCandidate(statement, resumed)).isEqualTo(created);
             assertThat(restarted.sourceHolds(key)).isEqualTo(members);
             assertThat(owners(fixture.db())).isEqualTo(owners);
-            assertThatThrownBy(() -> resumedService.create(statement, resumed)).hasMessageContaining("not yet qualified");
+            var rejected = assertThatThrownBy(() -> resumedService.create(statement, resumed));
+            if (fixture.registry().requireRetainedSourceDescriptor(sources.paimon().catalog(), actor.tenantId())
+                    .deploymentUse() == org.pangrova.metadata.api.enums.CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+                rejected.isInstanceOf(org.pangrova.metadata.api.exception.CatalogNotFoundException.class);
+            } else {
+                rejected.isInstanceOf(IllegalStateException.class).hasMessageContaining("Paimon source format");
+            }
+            assertThat(restarted.sourceHolds(key)).isEqualTo(members);
             assertThatThrownBy(() -> resumedService.publish(new PublishTrainingDatasetStatement(name, 1), resumed))
                     .hasMessageContaining("not yet qualified");
             assertThat(restarted.find(key).orElseThrow().state()).isEqualTo(State.DEFINED);

@@ -471,12 +471,13 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                     || version.pinState() != PinState.PINNED) {
                 throw new IllegalStateException("Snapshot publication requires its exact retained logical source");
             }
-            var member = JdbcDatasetSourceHolds.requireSingle(connection, version);
-            if (member.state() != PinState.PINNED
-                    || !member.hold().readIdentity().equals(publication.sourceReadIdentity())) {
+            var members = version.definition().publicSnapshotVector() ? JdbcDatasetSourceHolds.find(connection, key)
+                    : List.of(JdbcDatasetSourceHolds.requireSingle(connection, version));
+            if (members.stream().anyMatch(member -> member.state() != PinState.PINNED)
+                    || !members.get(0).hold().readIdentity().equals(publication.sourceReadIdentity())) {
                 throw new IllegalStateException("Dataset snapshot publication differs from its retained source");
             }
-            JdbcDatasetSnapshotPlanning.requireScalarManifest(connection, version, publication, intent);
+            JdbcDatasetSnapshotPlanning.requirePublishedManifest(connection, version, publication, intent, members);
             if (version.state() == State.PUBLISHED) {
                 if (!version.snapshot().orElseThrow().manifestSha256().equals(publication.manifestSha256())
                         || !version.snapshot().orElseThrow().sourceReadIdentity()
@@ -489,7 +490,9 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 throw new IllegalStateException("Snapshot publication is no longer open");
             }
             try (var statement = connection.prepareStatement("UPDATE training_dataset_lifecycle SET state='PUBLISHED',"
-                    + "snapshot_manifest_sha256=?,snapshot_source_identity=?,snapshot_published_at=?,updated_at=?"
+                    + "snapshot_manifest_sha256=?,snapshot_source_identity=?,snapshot_published_at=?,updated_at=?,"
+                    + "snapshot_member_vector=CASE WHEN public_snapshot_vector "
+                    + "THEN dataset_snapshot_member_vector(training_dataset_lifecycle) END"
                     + WHERE_KEY)) {
                 statement.setString(1, publication.manifestSha256());
                 statement.setString(2, publication.sourceReadIdentity());
@@ -641,7 +644,7 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 java.util.Base64.getEncoder().encodeToString(row.getBytes("output_schema_bytes")),
                 row.getString("output_schema_sha256"), getInstant(row, "retention_until"), row.getString("pin_owner"),
                 ReadStrategy.valueOf(row.getString("read_strategy")), row.getString("source_catalog_sha256"),
-                row.getBoolean("private_singleton_qualification"));
+                row.getBoolean("private_singleton_qualification"), row.getBoolean("public_snapshot_vector"));
         var bytes = row.getBytes("authorization_scope_bytes");
         Optional<Intent> intent = bytes == null ? Optional.empty() : Optional.of(new Intent(
                 row.getString("publication_principal"), DeferredAuthorizationScopeCodec.decode(bytes)));

@@ -112,9 +112,9 @@ final class DatasetServerEnrollmentFixture {
 
     /** Exercise the same real protected compiler and durable services for a normal public snapshot. */
     static void verifyPublicSnapshot(DataSource db, CatalogRegistry registry, QuerySession caller,
-            DatasetRetainedSourceAuthorityIntegrationTest.Selected source, HadoopCatalog sdk) throws Exception {
-        withServices(db, registry, caller, source.source().id(),
-                (fixture, session, tracker) -> verifyPublicSnapshotPreparation(fixture, session, source, sdk, tracker));
+            List<DatasetRetainedSourceAuthorityIntegrationTest.Selected> sources, HadoopCatalog sdk) throws Exception {
+        withServices(db, registry, caller, sources.get(0).source().id(),
+                (fixture, session, tracker) -> verifyPublicSnapshotPreparation(fixture, session, sources, sdk, tracker));
     }
 
     @FunctionalInterface
@@ -198,34 +198,47 @@ final class DatasetServerEnrollmentFixture {
             AtomicInteger compileCount, AtomicReference<Intent> expectedIntent) {}
 
     private static void verifyPublicSnapshotPreparation(EnrollmentServices fixture, QuerySession caller,
-            DatasetRetainedSourceAuthorityIntegrationTest.Selected source, HadoopCatalog sdk,
+            List<DatasetRetainedSourceAuthorityIntegrationTest.Selected> sources, HadoopCatalog sdk,
             CoordinatorTaskTracker tracker) throws Exception {
         var persistence = fixture.persistence();
         var service = persistence.service();
         var store = persistence.store();
         Identifier name = Identifier.of("lake", "ml", "public_snapshot");
         Key key = TrainingDatasetStatementService.key(name, 1, caller);
-        String sql = "SELECT id FROM " + source.source().id();
-        var raw = definition(sql, Map.of(source.source().id(), source.source().snapshot()),
-                Map.of("id", "BIGINT"), Instant.now().plusSeconds(180));
-        var created = service.create(new CreateTrainingDatasetStatement(name, 1, false, raw), caller);
+        var original = sources.stream().map(DatasetRetainedSourceAuthorityIntegrationTest.Selected::source).toList();
+        var snapshots = new java.util.TreeMap<String, String>();
+        original.forEach(source -> snapshots.put(source.id(), source.snapshot()));
+        boolean vector = sources.size() > 1;
+        String sql = vector ? "SELECT a.id AS left_id, b.id AS right_id FROM " + original.get(0).id()
+                + " a JOIN " + original.get(1).id() + " b ON a.id=b.id" : "SELECT id FROM " + original.get(0).id();
+        var schema = vector ? Map.of("left_id", "BIGINT", "right_id", "BIGINT") : Map.of("id", "BIGINT");
+        var raw = definition(sql, snapshots, schema, Instant.now().plus(Duration.ofMinutes(10)));
+        var statement = new CreateTrainingDatasetStatement(name, 1, false, raw);
+        if (vector) {
+            assertThatThrownBy(() -> service.create(statement, caller)).isInstanceOf(AuthorizationDeniedException.class);
+            grantSource(fixture.grants(), original.get(1).id());
+        }
+        var created = service.create(statement, caller);
         assertThat(created.state()).isEqualTo(State.DEFINED);
+        assertThat(created.definition().publicSnapshotVector()).isEqualTo(vector);
         var enrolled = store.sourceHolds(key);
-        assertThat(enrolled).extracting(member -> member.hold().source()).containsExactly(source.source());
+        assertThat(enrolled).extracting(member -> member.hold().source()).containsExactlyElementsOf(original);
         fixture.expectedIntent().set(intent(key, caller, fixture.compiled().get()));
         var published = service.publish(new PublishTrainingDatasetStatement(name, 1), caller);
         assertThat(published.state()).isEqualTo(State.PUBLISHED);
         assertThat(published.pinState()).isEqualTo(PinState.PINNED);
         assertThat(published.export()).isEmpty();
-        verifySqlDescription(service, caller, published, List.of(source.source()));
-        var hold = store.sourceHolds(key).get(0).hold();
-        assertThat(hold).isEqualTo(enrolled.get(0).hold());
+        verifySqlDescription(service, caller, published, original);
+        assertThat(store.sourceHolds(key)).extracting(member -> member.hold())
+                .containsExactlyElementsOf(enrolled.stream().map(member -> member.hold()).toList());
         String manifest = published.readManifestSha256().orElseThrow();
 
         // Ordinary independent append: the published reference must continue selecting the old snapshot.
-        long newer = DatasetRetainedSourceAuthorityIntegrationTest.append(
-                sdk.loadTable(TableIdentifier.of("raw", source.table())), "after-public-snapshot", 8L);
-        assertThat(Long.toString(newer)).isNotEqualTo(source.source().snapshot());
+        for (var source : sources) {
+            long newer = DatasetRetainedSourceAuthorityIntegrationTest.append(
+                    sdk.loadTable(TableIdentifier.of("raw", source.table())), "after-public-snapshot", 8L);
+            assertThat(Long.toString(newer)).isNotEqualTo(source.source().snapshot());
+        }
 
         var restarted = persistence.services().apply(persistence.reopened());
         var anchors = new JdbcExecutionAnchorStore(persistence.db());
@@ -236,22 +249,31 @@ final class DatasetServerEnrollmentFixture {
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(readId));
         var reader = new QuerySession(readId, caller.sessionProperties(), caller.userIdentity(), caller.tenantId(),
                 Optional.empty(), caller.traceContext()).withQueryAuthority(authority);
-        var selected = TrainingDatasetSourceRetention.name(source.source());
-        String selector = PlanningSnapshotSelectors.tableKey(selected.catalog(), selected.schema(), selected.table());
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         ReadRequest request;
         try {
-            verifySqlDescription(restarted, reader, published, List.of(source.source()));
+            verifySqlDescription(restarted, reader, published, original);
+            if (vector) {
+                var secondary = original.get(1);
+                revokeSource(fixture.grants(), TrainingDatasetSourceRetention.name(secondary));
+                assertThatThrownBy(() -> restarted.snapshotRead(key, reader, manifest))
+                        .isInstanceOf(AuthorizationDeniedException.class);
+                grantSource(fixture.grants(), secondary.id());
+            }
             var read = restarted.snapshotRead(key, reader, manifest);
             assertThat(read.version()).isEqualTo(published);
             assertThat(read.sql()).isEqualTo(sql);
             assertThat(read.intent()).isEqualTo(published.intent().orElseThrow());
-            assertThat(read.session().sourceSnapshots())
-                    .containsExactlyEntriesOf(Map.of(selector, Long.parseLong(source.source().snapshot())));
             var fence = read.session().snapshotReadFence().orElseThrow();
-            assertThat(fence.sourceCount()).isOne();
-            assertThat(fence.requireSource(selector).sourceIdentity()).isEqualTo(hold.readIdentity());
-            assertThat(fence.requireSource(selector).catalogSha256()).isEqualTo(hold.catalogSha256());
+            assertThat(fence.sourceCount()).isEqualTo(sources.size());
+            for (var row : enrolled) {
+                var hold = row.hold();
+                var selected = TrainingDatasetSourceRetention.name(hold.source());
+                String selector = PlanningSnapshotSelectors.tableKey(selected.catalog(), selected.schema(), selected.table());
+                assertThat(read.session().sourceSnapshots()).containsEntry(selector, Long.parseLong(hold.source().snapshot()));
+                assertThat(fence.requireSource(selector).sourceIdentity()).isEqualTo(hold.readIdentity());
+                assertThat(fence.requireSource(selector).catalogSha256()).isEqualTo(hold.catalogSha256());
+            }
             assertThat(fence.planSha256()).isEqualTo(
                     persistence.catalog().findTrainingDataset(key.id(), key.version()).orElseThrow()
                             .normalizedPlanSha256());
@@ -277,7 +299,33 @@ final class DatasetServerEnrollmentFixture {
         assertThat(persistence.reopened().findRead(caller.tenantId(), readId).orElseThrow().state())
                 .isEqualTo(ReadState.DRAINED);
         assertThat(store.find(key)).contains(published);
-        assertThat(store.sourceHolds(key).get(0).state()).isEqualTo(PinState.PINNED);
+        assertThat(store.sourceHolds(key)).allSatisfy(member -> assertThat(member.state()).isEqualTo(PinState.PINNED));
+        if (vector) {
+            assertThat(restarted.publish(new PublishTrainingDatasetStatement(name, 1), caller)).isEqualTo(published);
+            try (var connection = persistence.db().getConnection(); var sqlStatement = connection.createStatement()) {
+                String where = " WHERE dataset_name='public_snapshot' AND version=1";
+                try (var rows = sqlStatement.executeQuery("SELECT jsonb_array_length(snapshot_member_vector),"
+                        + " snapshot_member_vector=dataset_snapshot_member_vector(training_dataset_lifecycle)"
+                        + " FROM training_dataset_lifecycle" + where)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isEqualTo(2);
+                    assertThat(rows.getBoolean(2)).isTrue();
+                }
+                assertThatThrownBy(() -> sqlStatement.executeUpdate("UPDATE training_dataset_lifecycle "
+                        + "SET snapshot_member_vector=snapshot_member_vector-1" + where))
+                        .isInstanceOf(java.sql.SQLException.class);
+                assertThatThrownBy(() -> sqlStatement.executeUpdate("UPDATE training_dataset_lifecycle "
+                        + "SET snapshot_manifest_sha256=repeat('0',64)" + where))
+                        .isInstanceOf(java.sql.SQLException.class);
+                assertThatThrownBy(() -> sqlStatement.executeUpdate("UPDATE training_dataset_lifecycle "
+                        + "SET public_snapshot_vector=FALSE" + where)).isInstanceOf(java.sql.SQLException.class);
+            }
+            assertThat(restarted.retire(key, caller).state()).isEqualTo(State.RETIRING);
+            assertThat(store.claimSourceReleases(key, now)).isEmpty();
+            release(fixture, published, now);
+            assertThat(store.sourceHolds(key)).allSatisfy(member ->
+                    assertThat(member.state()).isEqualTo(PinState.RELEASED));
+        }
     }
 
     private static void verifyEnrollment(EnrollmentServices fixture,
@@ -295,7 +343,7 @@ final class DatasetServerEnrollmentFixture {
         var raw = definition(query, selectors, Map.of("left_id", "BIGINT", "right_id", "INTEGER"), until);
         var statement = new CreateTrainingDatasetStatement(VECTOR, 1, false, raw);
         var key = TrainingDatasetStatementService.key(VECTOR, 1, caller);
-        assertThatThrownBy(() -> service.create(statement, caller)).hasMessageContaining("not yet qualified");
+        assertThatThrownBy(() -> service.create(statement, caller)).isInstanceOf(AuthorizationDeniedException.class);
         assertThat(compileCount).hasValue(0);
         assertThat(store.find(key)).isEmpty();
         assertThatThrownBy(() -> service.createQualificationCandidate(statement, caller))
