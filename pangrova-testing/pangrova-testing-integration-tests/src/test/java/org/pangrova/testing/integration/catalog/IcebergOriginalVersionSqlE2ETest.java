@@ -69,6 +69,8 @@ class IcebergOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                 String oldQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF " + snapshots.first() + " ORDER BY id";
                 String newQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF " + snapshots.second() + " ORDER BY id";
                 assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
+                assertThatThrownBy(() -> sqlRunner.execute("SELECT file_path FROM lake.db.docs$files FOR VERSION AS OF "
+                        + snapshots.first())).hasStackTraceContaining("requires original manifest versions");
                 var versions = objects.listObjectVersions(r -> r.bucket(BUCKET)).versions();
                 // REWRITE_MANIFESTS is opt-in for managed tables; exercise the connector after policy admission.
                 try (var c = db.getConnection(); var policy = c.createStatement()) {
