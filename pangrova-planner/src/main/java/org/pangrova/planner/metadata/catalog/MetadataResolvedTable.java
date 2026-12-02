@@ -3,6 +3,7 @@ package org.pangrova.planner.metadata.catalog;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.calcite.rel.type.RelDataType;
@@ -61,26 +62,27 @@ public final class MetadataResolvedTable extends AbstractTable {
                 () -> bindings.statistics(table));
     }
 
-    /** Preserves the authenticated metadata leaf for a derived scan of that same declared relation. */
-    public java.util.Optional<MetadataResolvedTable> derivedMetadataInput(ConnectorReadSelection input) {
-        if (relationAuthority == null || relationAuthority.relation().metadataKind().isEmpty()) {
-            return java.util.Optional.empty();
-        }
-        var leaf = input.declaration().metadata().table();
-        var display = relationAuthority.display();
-        if (!display.schema().equals(leaf.schema()) || !display.table().equals(leaf.table())) {
-            return java.util.Optional.empty();
-        }
+    /** A frozen definition can select a typed metadata sibling on the same authenticated base. */
+    public java.util.Optional<MetadataResolvedTable> derivedMetadataInput(ConnectorDerivedQuery.Input input) {
+        if (relationAuthority == null) return java.util.Optional.empty();
+        var binding = input.binding();
+        var authority = relationAuthority.derivedMetadata(
+                binding.declaration().metadata().table(), input.metadataKind());
+        if (authority.isEmpty()) return java.util.Optional.empty();
+        requireDerivedMember(selectedBinding.get(), input);
         Supplier<ConnectorReadSelection> verify = () -> {
-            var owner = verifiedBinding.get();
-            if (!(owner.handle() instanceof ConnectorDerivedTableHandle derived)
-                    || derived.derivedQuery().inputs().stream().noneMatch(member -> input.equals(member.binding()))) {
-                throw new IllegalStateException("Derived metadata input differs from its authenticated owner");
-            }
-            return input;
+            requireDerivedMember(verifiedBinding.get(), input);
+            return binding;
         };
-        return java.util.Optional.of(new MetadataResolvedTable(relationAuthority, () -> input, verify,
-                input::statistics));
+        return java.util.Optional.of(new MetadataResolvedTable(authority.orElseThrow(), () -> binding, verify,
+                binding::statistics));
+    }
+
+    private static void requireDerivedMember(ConnectorReadSelection owner, ConnectorDerivedQuery.Input input) {
+        if (!(owner.handle() instanceof ConnectorDerivedTableHandle derived)
+                || !derived.derivedQuery().inputs().contains(input)) {
+            throw new IllegalStateException("Derived metadata input differs from its authenticated owner");
+        }
     }
 
     /** Query-local typed provenance; observing it performs no connector I/O. */

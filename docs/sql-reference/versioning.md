@@ -180,6 +180,11 @@ SELECT path, length
 FROM prod.analytics.orders$manifests FOR VERSION AS OF 123456789;
 ```
 
+For Iceberg `$partitions`, the planner binds the `$entries` and `$snapshots`
+inputs declared by the connector to the same physical table as the selected
+metadata relation. Each scan retains its selected connector handle and metadata
+kind through authorization and split planning.
+
 ### SHOW FILES
 
 ```sql

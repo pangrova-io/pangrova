@@ -78,7 +78,7 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         var name = PlanTable.require(scan).getQualifiedName();
         var catalogPath = name.subList(0, Math.max(0, name.size() - 2));
         for (var input : query.inputs()) {
-            root.add(input.alias(), new DerivedQueryInputTable(input.binding(), catalogPath, owner));
+            root.add(input.alias(), new DerivedQueryInputTable(input, catalogPath, owner));
         }
         // This catalog contains only the explicitly supplied immutable inputs.
         // Names in a definition cannot resolve to an ambient/live catalog relation.

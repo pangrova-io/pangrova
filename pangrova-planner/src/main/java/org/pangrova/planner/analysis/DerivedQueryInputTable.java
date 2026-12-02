@@ -15,6 +15,7 @@ import org.apache.calcite.schema.TranslatableTable;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.pangrova.planner.type.ConnectorColumnTypeMapper;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
+import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 
@@ -24,9 +25,9 @@ final class DerivedQueryInputTable extends AbstractTable implements Translatable
     private final ImmutableList<String> qualifiedName;
     private final MetadataResolvedTable metadataInput;
 
-    DerivedQueryInputTable(ConnectorReadSelection binding, List<String> catalogPath, MetadataResolvedTable owner) {
-        this.binding = binding;
-        metadataInput = owner == null ? null : owner.derivedMetadataInput(binding).orElse(null);
+    DerivedQueryInputTable(ConnectorDerivedQuery.Input input, List<String> catalogPath, MetadataResolvedTable owner) {
+        this.binding = input.binding();
+        metadataInput = owner == null ? null : owner.derivedMetadataInput(input).orElse(null);
         var name = binding.declaration().metadata().table();
         qualifiedName = ImmutableList.<String>builder().addAll(catalogPath)
                 .add(name.schema(), name.table()).build();
