@@ -104,7 +104,7 @@ public final class WorkerNativeStorageTasks {
                     WorkerStorageRevisionScope.requireSourceSnapshot(
                             split.getFileDetail().getScanPartition().getAcceptedSnapshot(), lease.storageBinding());
                 }
-                if (split.hasIcebergExactTableRoot()) {
+                if (split.hasIcebergExactTableRoot() || split.hasPaimonExactTableRoot()) {
                     WorkerStorageRevisionScope.sourceFileLocation(split, lease.storageBinding());
                 }
                 requirePhysicalFiles(split, lease);

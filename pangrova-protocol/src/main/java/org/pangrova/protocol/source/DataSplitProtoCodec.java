@@ -44,7 +44,7 @@ public final class DataSplitProtoCodec {
     /** Verifies the immutable physical range identity independently of scan-only detail. */
     public static String requireStableSplitId(DataSplit split) {
         Objects.requireNonNull(split, "split must not be null");
-        if (split.hasExactSourceRevision() || split.hasIcebergExactTableRoot()
+        if (split.hasExactSourceRevision() || ExactSourceReadContract.publicationRoot(split).isPresent()
                 || split.getSplitId().startsWith(ExactSourceReadContract.ID_PREFIX)) {
             return ExactSourceReadContract.requireIdentity(split);
         }

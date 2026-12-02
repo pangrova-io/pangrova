@@ -173,6 +173,23 @@ class ExactSourceReadContractTest {
     }
 
     @Test
+    void onlyTheOriginalPaimonPublicationRootEntersTheVersionedS3ReadRoute() {
+        var raw = paimonSplit();
+        var receipt = revision(StorageType.S3, "version-a");
+        var root = "s3://bucket/warehouse";
+        var split = ExactSourceReadContract.attachPaimon(raw, receipt, root);
+        assertThat(ExactSourceReadContract.require(split)).isEqualTo(receipt);
+        assertThatCode(() -> ExactSourceReadContract.requireTaskReaderSupported(split, TaskKind.TASK_KIND_READ))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> ExactSourceReadContract.requireTaskReaderSupported(split, TaskKind.TASK_KIND_WRITE))
+                .hasMessageContaining("qualified version-aware");
+        assertThatThrownBy(() -> ExactSourceReadContract.require(split.toBuilder().clearPaimonExactTableRoot().build()))
+                .hasMessageContaining("identity differs");
+        assertThatThrownBy(() -> ExactSourceReadContract.require(split.toBuilder().setIcebergExactTableRoot(root).build()))
+                .hasMessageContaining("conflicting");
+    }
+
+    @Test
     void rejectsUnqualifiedPaimonDependentInputsAndReadModes() {
         var legacy = paimonSplit();
         var receipt = revision(StorageType.S3, "version-a");

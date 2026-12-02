@@ -38,21 +38,30 @@ public final class ExactSourceReadContract {
 
     /** Keeps the original object namespace of an accepted Iceberg catalog publication. */
     public static DataSplit attachIceberg(DataSplit split, ExactObjectRevision revision, String tableRoot) {
+        if (!"iceberg".equals(split.getConnectorId())) throw new IllegalArgumentException("Expected Iceberg split");
+        return attach(split, revision, Optional.of(tableRoot));
+    }
+
+    /** Attaches the table-scoped namespace from an independently accepted Paimon publication. */
+    public static DataSplit attachPaimon(DataSplit split, ExactObjectRevision revision, String tableRoot) {
+        if (!"paimon".equals(split.getConnectorId())) throw new IllegalArgumentException("Expected Paimon split");
         return attach(split, revision, Optional.of(tableRoot));
     }
 
     private static DataSplit attach(DataSplit split, ExactObjectRevision revision,
             Optional<String> tableRoot) {
         if (split.hasExactSourceRevision()) {
-            if (!require(split).equals(revision) || split.hasIcebergExactTableRoot() != tableRoot.isPresent()
-                    || !split.getIcebergExactTableRoot().equals(tableRoot.orElse(""))) {
+            if (!require(split).equals(revision) || !publicationRoot(split).equals(tableRoot)) {
                 throw new IllegalArgumentException("An exact source-file receipt cannot be replaced");
             }
             return split;
         }
         DataSplitProtoCodec.requireStableSplitId(split);
         var builder = split.toBuilder().setExactSourceRevision(ObjectRevisionCodec.encode(revision));
-        tableRoot.ifPresent(builder::setIcebergExactTableRoot);
+        if (tableRoot.isPresent()) {
+            if ("paimon".equals(split.getConnectorId())) builder.setPaimonExactTableRoot(tableRoot.get());
+            else builder.setIcebergExactTableRoot(tableRoot.get());
+        }
         var candidate = builder.build();
         requireShape(candidate, revision);
         return candidate.toBuilder().setSplitId(ID_PREFIX + identity(candidate, revision)).build();
@@ -72,6 +81,15 @@ public final class ExactSourceReadContract {
         return receipt;
     }
 
+    /** Returns the original format-specific publication root carried by a serving split. */
+    public static Optional<String> publicationRoot(DataSplit split) {
+        if (split.hasIcebergExactTableRoot() && split.hasPaimonExactTableRoot()) {
+            throw new IllegalArgumentException("Exact publication has conflicting table roots");
+        }
+        if (split.hasPaimonExactTableRoot()) return Optional.of(split.getPaimonExactTableRoot());
+        return split.hasIcebergExactTableRoot() ? Optional.of(split.getIcebergExactTableRoot()) : Optional.empty();
+    }
+
     /** Existing unqualified split identities remain byte-for-byte unchanged. */
     static String requireIdentity(DataSplit split) {
         require(split);
@@ -80,7 +98,7 @@ public final class ExactSourceReadContract {
 
     /** The S3 whole-file read consumes its original Iceberg publication receipt under a local Worker lease. */
     public static void requireTaskReaderSupported(DataSplit split, TaskKind kind) {
-        if (kind == TaskKind.TASK_KIND_READ && split.hasIcebergExactTableRoot()) {
+        if (kind == TaskKind.TASK_KIND_READ && publicationRoot(split).isPresent()) {
             if (require(split).provider() == StorageType.S3) return;
         }
         requireOrdinaryReaderSupported(split);
@@ -88,7 +106,8 @@ public final class ExactSourceReadContract {
 
     /** Path-only readers, including prefetch, must never open an exact split. */
     public static void requireOrdinaryReaderSupported(DataSplit split) {
-        if (split.hasIcebergExactTableRoot() || split.hasExactSourceRevision() || split.getSplitId().startsWith(ID_PREFIX)) {
+        if (publicationRoot(split).isPresent() || split.hasExactSourceRevision()
+                || split.getSplitId().startsWith(ID_PREFIX)) {
             require(split);
             throw new IllegalArgumentException(
                     "Exact source-file revision requires a qualified version-aware Native reader");
@@ -108,10 +127,12 @@ public final class ExactSourceReadContract {
                 || !catalog.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
         }
-        if (split.hasIcebergExactTableRoot()) {
-            String root = split.getIcebergExactTableRoot();
-            if (!"iceberg".equals(split.getConnectorId()) || root.endsWith("/")) {
-                throw new IllegalArgumentException("Exact publication requires its original Iceberg table root");
+        var originalRoot = publicationRoot(split);
+        if (originalRoot.isPresent()) {
+            String root = originalRoot.get();
+            if (!split.getConnectorId().equals(split.hasPaimonExactTableRoot() ? "paimon" : "iceberg")
+                    || root.endsWith("/")) {
+                throw new IllegalArgumentException("Exact publication requires its original table root");
             }
             CatalogObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
                     split.getOpaqueLocation());
@@ -189,6 +210,10 @@ public final class ExactSourceReadContract {
         field(digest, revision.objectKey());
         field(digest, revision.versionId());
         field(digest, Long.toString(revision.sizeBytes()));
+        if (split.hasPaimonExactTableRoot()) {
+            field(digest, org.pangrova.protocol.catalog.PaimonRetainedPublication.REVISION_PROFILE);
+            field(digest, split.getPaimonExactTableRoot());
+        }
         if (split.hasIcebergExactTableRoot()) {
             field(digest, ICEBERG_REVISION_PROFILE);
             field(digest, split.getIcebergExactTableRoot());

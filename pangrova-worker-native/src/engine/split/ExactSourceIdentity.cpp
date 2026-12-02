@@ -109,6 +109,14 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
   frame(input, std::to_string(receipt.size_bytes()));
   // Iceberg v1 bytes are unchanged. The retained Paimon cohort additionally
   // commits its exact physical schema/row/partition declaration.
+  if (split.has_paimon_exact_table_root()) {
+    if (split.connector_id() != "paimon" || split.has_iceberg_exact_table_root() ||
+        split.paimon_exact_table_root().empty() || split.paimon_exact_table_root().ends_with('/')) {
+      throw std::invalid_argument("Exact Paimon publication requires its original table root");
+    }
+    frame(input, "paimon-retained-source-v1");
+    frame(input, split.paimon_exact_table_root());
+  }
   if (split.connector_id() == "paimon") {
     frame(input, "paimon-append-whole-file-v1");
     frame(input, split.file_detail().SerializeAsString());
@@ -282,6 +290,13 @@ void requirePaimonShape(const DataSplit& split, const ExactObjectRevisionRef& re
 }  // namespace
 
 ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
+  if (split.has_paimon_exact_table_root()) {
+    const auto expected = inspectPaimonExactSourceIdentity(split);
+    const auto& receipt = split.exact_source_revision();
+    return {receipt.provider(), split.opaque_location(), receipt.object_key(), receipt.version_id(),
+        receipt.scope_sha256(), split.catalog().SerializeAsString(), expected, receipt.size_bytes(),
+        split.paimon_exact_table_root(), true};
+  }
   const auto& receipt = requireSourceReceipt(split, "iceberg",
       "Exact source receipt requires its Iceberg storage deployment");
   const auto& catalog = split.catalog();
@@ -376,7 +391,7 @@ ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity
   std::string framed;
   for (const auto field : std::array<std::string_view, 11>{
       route.cname() ? "pangrova-object-route-v2" : "pangrova-object-route-v1",
-      source.table_root.empty() ? "ordinary-source-file-v1" : "iceberg-warehouse",
+      source.table_root.empty() ? "ordinary-source-file-v1" : (source.paimon ? "paimon-retained-source-v1" : "iceberg-warehouse"),
       providerName(source.provider), bucket, prefix,
       route.endpoint, route.region, prefix, route.cname() ? "cname" : (route.pathStyle() ? "true" : "false"),
       "", ""}) {

@@ -679,8 +679,7 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
   if (pangrova::split::requiresExactSourceReader(split) &&
-      (request.task_kind() != proto::TASK_KIND_READ || !split.has_iceberg_exact_table_root() ||
-       split.connector_id() != "iceberg" ||
+      (request.task_kind() != proto::TASK_KIND_READ || !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
        split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3)) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
@@ -2003,11 +2002,11 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
     }
     auto parsed = parseSplit(split, request);
     const auto& detail = split.file_detail();
-    if (split.has_iceberg_exact_table_root()) {
+    if (split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) {
       const auto source = pangrova::split::requireExactSourceIdentity(split);
       const auto& tenant = request.security().tenant_id();
       const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
-          split.catalog(), tenant, split.iceberg_exact_table_root());
+          split.catalog(), tenant, source.table_root);
       (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
       auto [binding, inserted] = exact_storage.try_emplace(&storage);
       if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);

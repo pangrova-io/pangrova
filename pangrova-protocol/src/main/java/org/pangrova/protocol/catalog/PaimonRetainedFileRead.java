@@ -46,6 +46,17 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
         }
     }
 
+    /** Promote the already certified private candidate with the original publication-scoped route. */
+    public DataSplit submissionSplit() {
+        var split = candidate.descriptor();
+        var revision = ExactSourceReadContract.require(split);
+        var ordinary = split.toBuilder().clearExactSourceRevision()
+                .setSplitId(org.pangrova.protocol.source.DataSplitProtoCodec.stableSplitId(split.getConnectorId(),
+                        split.getSourceId(), split.getSourceSnapshot(), split.getDataObjectId(),
+                        split.getOpaqueLocation(), split.getStartOffset(), split.getLength())).build();
+        return ExactSourceReadContract.attachPaimon(ordinary, revision, publication.root().scope().tableRoot());
+    }
+
     private static void requirePublication(PaimonRetainedPublication publication, Candidate candidate) {
         var root = publication.root();
         var deployment = root.deployment();

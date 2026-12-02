@@ -55,6 +55,11 @@ public final class WorkerStorageRevisionScope {
 
     /** Private source-file qualification uses the same pure route, never a new provider client or latest HEAD. */
     static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
+        if ("paimon".equals(split.getConnectorId()) && split.hasPaimonExactTableRoot()) {
+            NativeObjectStoreBindingFactory.requireLocation(storage, split.getPaimonExactTableRoot());
+            return sourceFileLocation(split, storage, PaimonRetainedPublication.REVISION_PROFILE,
+                    split.getPaimonExactTableRoot());
+        }
         if (!"iceberg".equals(split.getConnectorId())) {
             throw new IllegalArgumentException("Paimon exact file requires its original retained publication route");
         }

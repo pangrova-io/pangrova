@@ -15,7 +15,7 @@ inline bool requiresExactSourceReader(bool hasReceipt, std::string_view splitId)
 }
 
 inline bool requiresExactSourceReader(const protocol::v2::DataSplit& split) {
-  return split.has_iceberg_exact_table_root() ||
+  return split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root() ||
       requiresExactSourceReader(split.has_exact_source_revision(), split.split_id());
 }
 
