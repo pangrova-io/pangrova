@@ -40,6 +40,11 @@ atomic cross-provider transaction or evidence of an available read route.
 | Public SNAPSHOT, two to sixteen sources | Reserve the members together, confirm every connector owner, then commit the full physical vector and its manifest in one publication transaction. | The ordinary read reopens the same compiled selection after checking every member, current authorization and owner. |
 | Private qualification, two to sixteen sources | Reserve all authorized intents and record each confirmed owner independently. | Only the private metadata qualification lease is available. |
 
+For a public SNAPSHOT read, the Coordinator prepares the exact read lease before
+dispatch. When ordinary SQL publishes its Flight endpoint, the Coordinator
+activates that lease under the current execution fence before returning the endpoint.
+Whole-query retirement supplies the physical drain proof after streaming.
+
 The Coordinator's internal qualification entry enrolls an explicitly declared set
 of two to sixteen exact snapshot selectors. It uses the same protected query
 compiler and durable source-member transaction as single-source enrollment, checks

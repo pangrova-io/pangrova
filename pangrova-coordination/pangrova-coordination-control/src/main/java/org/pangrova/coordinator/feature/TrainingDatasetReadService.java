@@ -240,12 +240,15 @@ public final class TrainingDatasetReadService {
                             || result.state() == QueryState.CANCELLED) {
                         throw new IllegalStateException("Dataset snapshot did not establish an ordinary query result");
                     }
-                    var lease = lifecycle.findRead(key.id().tenantId(), readId).orElseThrow();
-                    var request = lease.request();
-                    if (lease.state() != ReadState.ACTIVE || request.strategy() != ReadStrategy.SNAPSHOT
-                            || !request.key().equals(key)
+                    // Ordinary SQL publishes its Flight endpoint before the DAG finishes. Activate
+                    // the exact prepared lease under its execution fence before returning that endpoint.
+                    var pending = localReads.get(readId);
+                    if (pending == null) throw new IllegalStateException("Dataset snapshot read is no longer local");
+                    var request = pending.request;
+                    if (request.strategy() != ReadStrategy.SNAPSHOT || !request.key().equals(key)
+                            || !request.principal().equals(caller.userIdentity().principal())
                             || !Sha256Digests.equalSha256(request.manifestSha256(), manifestSha256)
-                            || !request.expiresAt().isAfter(clock.instant())) {
+                            || !lifecycle.activateRead(request, clock.instant())) {
                         throw new IllegalStateException("Dataset snapshot read lost its exact admission");
                     }
                     return new OpenedSnapshot(manifestSha256, readId, result.resultEndpoint(),
@@ -281,13 +284,8 @@ public final class TrainingDatasetReadService {
                 throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
             }
             // Reuse normal SQL planning, scheduling, Native execution and result ownership.
-            return dispatchSnapshot.dispatch(state, read.sql(), read.session()).thenApply(outcome -> {
-                if (outcome.resultDisposition() == ResultDisposition.NONE || state.isTerminal()
-                        || !lifecycle.activateRead(request, clock.instant())) {
-                    throw new IllegalStateException("Dataset snapshot read lost its prepared authority");
-                }
-                return outcome;
-            }).whenComplete((result, failure) -> ResourceCloser.closeAll(failure, operation::close));
+            return dispatchSnapshot.dispatch(state, read.sql(), read.session())
+                    .whenComplete((result, failure) -> ResourceCloser.closeAll(failure, operation::close));
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, operation::close);
             throw failure;
