@@ -106,6 +106,16 @@ public final class TrainingDatasetStatementService {
             SnapshotGenerationSplitPlanner splitPlanner, String artifactUri, CatalogRegistry catalogs,
             org.pangrova.security.api.secret.SecretResolver secrets,
             java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority) {
+        this(catalog, lifecycle, jobs, access, compiler, splitPlanner, artifactUri, catalogs, secrets,
+                paimonSourceAuthority, Clock.systemUTC());
+    }
+
+    /** Uses the supplied lifecycle clock for publication and read admission. */
+    public TrainingDatasetStatementService(FeatureCatalogStore catalog, TrainingDatasetLifecycleStore lifecycle,
+            GenerationJobStore jobs, AccessControl access, FeatureSourceCompiler compiler,
+            SnapshotGenerationSplitPlanner splitPlanner, String artifactUri, CatalogRegistry catalogs,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            java.util.Optional<PaimonSourceAuthority> paimonSourceAuthority, Clock clock) {
         this.catalog = Objects.requireNonNull(catalog);
         this.lifecycle = Objects.requireNonNull(lifecycle);
         this.jobs = Objects.requireNonNull(jobs);
@@ -116,7 +126,7 @@ public final class TrainingDatasetStatementService {
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
         reclaimer = new TrainingDatasetArtifactReclaimer(catalogs, secrets);
-        clock = Clock.systemUTC();
+        this.clock = Objects.requireNonNull(clock);
     }
 
     /** Shared lifecycle authority used by exact fenced read dispatch. */

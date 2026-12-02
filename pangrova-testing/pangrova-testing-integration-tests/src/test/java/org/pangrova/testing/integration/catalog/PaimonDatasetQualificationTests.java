@@ -35,8 +35,10 @@ import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorTableWriteAuthority;
 
 import javax.sql.DataSource;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -49,7 +51,13 @@ import static org.awaitility.Awaitility.await;
 
 /** Real V177/V180/V193/V208 mixed qualification, not a public publication or an executed data read. */
 final class PaimonDatasetQualificationTests {
+    private static final Duration RETENTION = Duration.ofSeconds(20);
+
     private PaimonDatasetQualificationTests() {}
+
+    private static Clock qualificationClock(Instant retentionUntil) {
+        return Clock.fixed(retentionUntil.minus(RETENTION), ZoneOffset.UTC);
+    }
 
     /** A lost result happens after real PG owner effects, never a fabricated provider result. */
     static final class ObservedAuthority implements PaimonSourceAuthority {
@@ -106,11 +114,12 @@ final class PaimonDatasetQualificationTests {
             PaimonDatasetEnrollmentTests.Sources sources, ObservedAuthority authority) throws Exception {
         var name = Identifier.of(sources.paimon().catalog(), "ml", "paimon_ice_qualification");
         var key = TrainingDatasetStatementService.key(name, 1, actor);
-        var until = Instant.ofEpochMilli(System.currentTimeMillis() + 45_000);
+        var until = Instant.ofEpochMilli(System.currentTimeMillis()).plus(RETENTION);
+        var clock = qualificationClock(until);
         var statement = new CreateTrainingDatasetStatement(name, 1, false,
                 PaimonDatasetEnrollmentTests.definition(sources, until));
         var store = qualifiedStore(fixture.db());
-        var service = PaimonDatasetEnrollmentTests.service(fixture, store, authority);
+        var service = PaimonDatasetEnrollmentTests.service(fixture, store, authority, clock);
         var created = service.createQualificationCandidate(statement, actor);
         var original = store.sourceHolds(key);
         assertThat(original).hasSize(2).allMatch(member -> member.state() == PinState.ABSENT);
@@ -137,7 +146,7 @@ final class PaimonDatasetQualificationTests {
         assertThat(PaimonDatasetEnrollmentTests.owners(fixture.db())).isEqualTo(beforePins + 1);
 
         var restartedStore = qualifiedStore(fixture.db());
-        var restarted = PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority);
+        var restarted = PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority, clock);
         var receipt = restarted.qualifyPublication(key, actor);
         var pinned = restartedStore.find(key).orElseThrow();
         assertThat(pinned.state()).isEqualTo(State.PUBLISHING);
@@ -151,13 +160,13 @@ final class PaimonDatasetQualificationTests {
 
         verifyMetadataLease(fixture, actor, restartedStore, restarted, pinned, receipt, paimon,
                 Optional.of(ice), authority);
-        assertThat(restartedStore.claimSourceReleases(key, Instant.now())).isEmpty();
+        assertThat(restartedStore.claimSourceReleases(key, clock.instant())).isEmpty();
         assertThat(revoked(fixture.db(), paimon.owner())).isFalse();
         // Only an actual expired retention promise permits release. No future-time claim affects provider.
         await().pollInSameThread().pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(50))
                 .until(() -> Instant.now().isAfter(until));
         authority.loseRevoke.set(true);
-        restarted.reconcileRetention();
+        PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority).reconcileRetention();
         assertThat(restartedStore.sourceHolds(key)).extracting(member -> member.state())
                 .containsExactly(PinState.RELEASED, PinState.RELEASING);
         assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(State.RETIRING);
@@ -175,9 +184,10 @@ final class PaimonDatasetQualificationTests {
             PaimonDatasetEnrollmentTests.Sources sources, ObservedAuthority authority) throws Exception {
         var name = Identifier.of(sources.paimon().catalog(), "ml", "paimon_private_singleton");
         var key = TrainingDatasetStatementService.key(name, 1, actor);
-        var until = Instant.ofEpochMilli(System.currentTimeMillis() + 45_000);
+        var until = Instant.ofEpochMilli(System.currentTimeMillis()).plus(RETENTION);
+        var clock = qualificationClock(until);
         var store = qualifiedStore(fixture.db());
-        var service = PaimonDatasetEnrollmentTests.service(fixture, store, authority);
+        var service = PaimonDatasetEnrollmentTests.service(fixture, store, authority, clock);
         long beforePins = PaimonDatasetEnrollmentTests.owners(fixture.db());
         var ordinary = new CreateTrainingDatasetStatement(name, 1, false,
                 singletonDefinition(sources.iceberg().toString(), sources.icebergSelection(), until, false));
@@ -199,7 +209,7 @@ final class PaimonDatasetQualificationTests {
         assertThat(paimon.readIdentity()).isEqualTo(sources.paimonSelection().sourceIdentity());
         assertThat(PaimonDatasetEnrollmentTests.owners(fixture.db())).isEqualTo(beforePins);
         var restartedStore = qualifiedStore(fixture.db());
-        var restarted = PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority);
+        var restarted = PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority, clock);
         assertThat(restarted.createQualificationCandidate(statement, actor)).isEqualTo(defined);
         assertThatThrownBy(() -> restarted.publish(new PublishTrainingDatasetStatement(name, 1), actor))
                 .hasMessageContaining("Private singleton Dataset qualification");
@@ -216,11 +226,11 @@ final class PaimonDatasetQualificationTests {
         requirePrivatePublicationBarrier(fixture.db(), pinned, receipt, paimon, restartedStore, restarted, name, actor);
         verifyMetadataLease(fixture, actor, restartedStore, restarted, pinned, receipt, paimon,
                 Optional.empty(), authority);
-        assertThat(restartedStore.claimSourceReleases(key, Instant.now())).isEmpty();
+        assertThat(restartedStore.claimSourceReleases(key, clock.instant())).isEmpty();
         assertThat(revoked(fixture.db(), paimon.owner())).isFalse();
         await().pollInSameThread().pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(50))
                 .until(() -> Instant.now().isAfter(until));
-        restarted.reconcileRetention();
+        PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority).reconcileRetention();
         assertThat(restartedStore.sourceHolds(key)).extracting(member -> member.state())
                 .containsExactly(PinState.RELEASED);
         assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
@@ -410,7 +420,7 @@ final class PaimonDatasetQualificationTests {
         var now = Instant.now();
         var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
                 queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
-                now.plusSeconds(20));
+                pinned.definition().retentionUntil());
         var expired = pinned.definition().retentionUntil().plusSeconds(1);
         try {
             var plan = service.prepareQualificationRead(request, caller);
@@ -440,7 +450,8 @@ final class PaimonDatasetQualificationTests {
                 }
             }
             var reopened = PaimonDatasetEnrollmentTests.service(fixture, qualifiedStore(fixture.db()),
-                    authority).prepareQualificationRead(request, caller);
+                    authority, qualificationClock(pinned.definition().retentionUntil()))
+                    .prepareQualificationRead(request, caller);
             assertThat(reopened.page(paimon.source().id(), paimonPage.next(), 2))
                     .isEqualTo(plan.page(paimon.source().id(), paimonPage.next(), 2));
             assertThat(store.findRead(caller.tenantId(), queryId)).isEmpty();
@@ -477,7 +488,7 @@ final class PaimonDatasetQualificationTests {
                 Optional.empty(), actor.traceContext()).withQueryAuthority(owner);
         var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
                 queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
-                Instant.now().plusSeconds(20));
+                pinned.definition().retentionUntil());
         int inspected = authority.inspected.get();
         var original = store.sourceHolds(key);
         authority.beforeInspection.set(() -> {
