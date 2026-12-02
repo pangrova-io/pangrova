@@ -576,8 +576,8 @@ artifacts:
     moduleName: org.pangrova.transport.client
     packageRoots: [org.pangrova.transport.client]
     exports: [org.pangrova.transport.client]
-    allowedImports: [pangrova-common, pangrova-transport-http, pangrova-protocol, pangrova-types, pangrova-batch]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker]
+    allowedImports: [pangrova-common, pangrova-transport-http, pangrova-protocol]
+    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-batch, pangrova-types]
     providers: {}
 
   pangrova-coordination-control:
@@ -597,8 +597,8 @@ artifacts:
     packageRoots: [org.pangrova.worker]
     testPackageRoots: [org.pangrova.testing.nativefixture]
     exports: [org.pangrova.worker]
-    allowedImports: [pangrova-shuffle-native, pangrova-shuffle-api, pangrova-common, pangrova-transport-http, pangrova-transport-flight, pangrova-config, pangrova-observability-sdk, pangrova-operations, pangrova-protocol, pangrova-shuffle-exchange, pangrova-connector-runtime, pangrova-filesystem-api, pangrova-types, pangrova-batch, pangrova-function-api, pangrova-ai-api, pangrova-observability-api, pangrova-observability-noop, pangrova-observability-instrumentation, pangrova-connector-api, pangrova-security-api, pangrova-file, pangrova-indexing-api, pangrova-security-secrets]
-    forbiddenImports: [pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner, pangrova-ai-worker, pangrova-persistence-file-postgresql, pangrova-persistence-file-api, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local]
+    allowedImports: [pangrova-shuffle-native, pangrova-shuffle-api, pangrova-common, pangrova-transport-http, pangrova-transport-flight, pangrova-config, pangrova-observability-sdk, pangrova-protocol, pangrova-shuffle-exchange, pangrova-connector-runtime, pangrova-filesystem-api, pangrova-types, pangrova-batch, pangrova-function-api, pangrova-ai-api, pangrova-observability-api, pangrova-observability-noop, pangrova-observability-instrumentation, pangrova-connector-api, pangrova-security-api, pangrova-file, pangrova-indexing-api, pangrova-security-secrets]
+    forbiddenImports: [pangrova-operations, pangrova-coordination-control, pangrova-metadata-catalog, pangrova-planner, pangrova-ai-worker, pangrova-persistence-file-postgresql, pangrova-persistence-file-api, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local]
     providers: {}
 
   pangrova-standalone:
@@ -814,7 +814,7 @@ artifacts:
     packageRoots: [org.pangrova.server.worker]
     exports: [org.pangrova.server.worker]
     allowedImports: [pangrova-server-bootstrap, pangrova-worker, pangrova-config, pangrova-observability-sdk, pangrova-shuffle-api, pangrova-security-access, pangrova-protocol, pangrova-streaming-api, pangrova-streaming-pipeline, pangrova-streaming-worker, pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin]
-    forbiddenImports: [pangrova-coordination-control, pangrova-server-coordinator, pangrova-planner, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local]
+    forbiddenImports: [pangrova-operations, pangrova-coordination-control, pangrova-server-coordinator, pangrova-planner, pangrova-filesystem-s3, pangrova-filesystem-oss, pangrova-filesystem-local]
     providers: {}
 
   pangrova-server-coordinator:

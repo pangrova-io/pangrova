@@ -45,7 +45,9 @@ unimplemented targets must not be written as current state.
   dependencies in Common; artifacts that call the mapper declare the required
   dependencies explicitly, and client DTOs depend only on Jackson annotations.
   The HTTP SDK owns real REST requests, credentials, and retries; Transport Client
-  owns result transport and Arrow decoding. The CLI consumes QueryClient directly,
+  owns result transport and Arrow decoding, not engine Page serialization. It
+  does not directly depend on Batch or Types; Protocol still carries them
+  transitively. The CLI consumes QueryClient directly,
   and the HTTP classes implement that interface.
 - QueryId and ExecutionAnchor identify cross-protocol queries and cross-query/
   background-task execution ownership, respectively, and belong to Execution API.
@@ -252,7 +254,7 @@ domain.
 | Query | `api.submission/session/lifecycle/journal` describes sessions, state, and exact receipt lookup. `lifecycle/stage/dispatch/retention` execute business flows. | Query owns state transitions. The Coordinator's takeover path uses the execution lease and, for issued tasks, confirmed Worker exit facts from the persistence backend. |
 | Semantic | `api.identity/version/validation/publication` defines identity, immutable versions, validation results, and publication constraints. `validation` validates definitions. | The backend owns atomic writes of versions and published pointers, and the version contract retains CAS results. |
 | Table | `api.ownership/observation/rename/maintenance/statistics/policy` separates table identity, maintenance operations, and bindings. Implementations organize calls by same-named capability. | Backend transactions and repository selection belong to Persistence and Server. |
-| Worker | `task.state` owns task state constraints, `task.report` owns status reporting and acknowledgement, `execution` executes tasks, and `jni` manages the JNI boundary. | Bootstrap holds the production status-reporting client, and TaskManager borrows it. Failed startup and normal shutdown both release that client after task exit. |
+| Worker | `task.state` owns task state constraints, `task.report` owns status reporting and acknowledgement, `execution` executes tasks, and `jni` manages the JNI boundary. | Bootstrap holds the production status-reporting client, and TaskManager borrows it. Failed startup and normal shutdown both release that client after task exit. Coordinator recovery, scaling and upgrade policies remain with Operations, outside the Worker role dependency closure. |
 
 ## Rationale for the Seven Multi-Artifact Families
 

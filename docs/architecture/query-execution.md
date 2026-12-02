@@ -747,6 +747,10 @@ from other storage and JNI interfaces:
 | Velox operator spill | Velox-managed | — | Not an Arrow IPC shuffle persistence guarantee |
 | Shuffle remote persistence | Not a current recovery guarantee | — | Do not assume producer-loss recovery from an S3 Arrow IPC file |
 
+The client transport consumes the Arrow result wire contract and exposes
+type-erased column metadata and row values. It does not reserialize engine
+Page objects or own a second Java row-to-Arrow conversion path.
+
 
 
 The Native Flight server wraps each serialized shuffle page as the value of a

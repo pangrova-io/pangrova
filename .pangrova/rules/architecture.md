@@ -98,7 +98,9 @@ interop and wire contract. Share buffers with explicit ownership, preserve
 semantics in necessary conversions, and measure copy bytes and CPU per boundary
 before making performance claims. IPC, compression, TLS and network transport are
 not zero-copy. Private page payloads and unmeasured row upcalls are migration gaps,
-not compliant alternative paths.
+not compliant alternative paths. The client transport decodes Arrow results to
+bounded, type-erased client values and does not own engine Page serialization
+or directly import the engine Batch and Types artifacts.
 
 ### Native Targets
 

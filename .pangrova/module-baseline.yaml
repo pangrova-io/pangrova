@@ -5377,23 +5377,17 @@ artifacts:
       - org.pangrova.transport.client.exception
       - org.pangrova.transport.client.security
     pomDependencies:
-      pangrova-batch: compile
       pangrova-common: compile
       pangrova-protocol: compile
       pangrova-testing-kit: test
-      pangrova-types: compile
     imports:
       main:
-        - pangrova-batch
         - pangrova-common
         - pangrova-protocol
-        - pangrova-types
       test:
-        - pangrova-batch
         - pangrova-common
         - pangrova-protocol
         - pangrova-testing-kit
-        - pangrova-types
     exportedPackages:
       - org.pangrova.transport.client
       - org.pangrova.transport.client.exception
@@ -5528,7 +5522,6 @@ artifacts:
       pangrova-observability-instrumentation: compile
       pangrova-observability-noop: compile
       pangrova-observability-sdk: compile
-      pangrova-operations: compile
       pangrova-protocol: compile
       pangrova-security-api: compile
       pangrova-security-secrets: compile

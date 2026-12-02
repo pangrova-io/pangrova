@@ -221,8 +221,9 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
-    void workerProductionClosureExcludesCoordinatorAndPlanner() {
-        Set<String> forbidden = Set.of("pangrova-server-coordinator", "pangrova-coordination-control", "pangrova-planner");
+    void workerProductionClosureExcludesCoordinatorPlannerAndOperationalPolicies() {
+        Set<String> forbidden = Set.of("pangrova-server-coordinator", "pangrova-coordination-control",
+                "pangrova-planner", "pangrova-operations");
         assertProductionClosureExcludes("pangrova-worker", forbidden);
         assertProductionClosureExcludes("pangrova-server-worker", forbidden);
     }
@@ -294,6 +295,16 @@ class ModuleDependencyPropertyTest {
                     pending.addLast(next);
                 }
             });
+        }
+    }
+
+    @Test
+    void transportClientDoesNotDirectlyDependOnEnginePagesOrTypes() {
+        String transport = "pangrova-transport-client";
+        Set<String> engineArtifacts = Set.of("pangrova-batch", "pangrova-types");
+        assertThat(MODEL.pomDependencies(transport).keySet()).doesNotContainAnyElementsOf(engineArtifacts);
+        for (String scope : List.of("main", "test")) {
+            assertThat(MODEL.imports(transport).get(scope)).doesNotContainAnyElementsOf(engineArtifacts);
         }
     }
 

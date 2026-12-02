@@ -1,6 +1,7 @@
 package org.pangrova.planner.retrieval.vector;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.UnknownFieldSet;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.indexing.api.enums.DistanceMetric;
@@ -18,7 +19,11 @@ class VectorQueryOwnershipTest {
         filters.add("id > 0");
         var capability = CapabilityRef.newBuilder().setCapabilityId("vector.search")
                 .setSemanticVersion("2.0.0")
-                .setSignatureSha256(ByteString.copyFrom(new byte[32])).build();
+                .setSignatureSha256(ByteString.copyFrom(new byte[32]))
+                .setImplementationBuildId("native-build")
+                .setUnknownFields(UnknownFieldSet.newBuilder()
+                        .addField(1000, UnknownFieldSet.Field.newBuilder().addVarint(7).build()).build())
+                .build();
         var node = new VectorSearchNode("catalog.schema.table", "embedding", input,
                 10, DistanceMetric.COSINE, "index", capability, 100, filters,
                 null, 1, "source", "index-snapshot", 1);
@@ -32,7 +37,10 @@ class VectorQueryOwnershipTest {
         assertThat(bound.serializedPreFilters()).containsExactly("id > 0");
         assertThatThrownBy(() -> bound.serializedPreFilters().clear())
                 .isInstanceOf(UnsupportedOperationException.class);
-        assertThat(bound.retrievalCapability()).isSameAs(capability);
+        assertThat(node.retrievalCapability()).isEqualTo(capability).isNotSameAs(capability);
+        assertThat(bound.retrievalCapability()).isEqualTo(capability).isNotSameAs(capability);
+        assertThat(bound.retrievalCapability().toByteArray()).containsExactly(capability.toByteArray());
+        assertThat(bound.retrievalCapability()).isNotSameAs(bound.retrievalCapability());
         assertThat(bound.sourceSnapshot()).isEqualTo("source-2");
         assertThat(node.sourceSnapshot()).isEqualTo("source");
     }

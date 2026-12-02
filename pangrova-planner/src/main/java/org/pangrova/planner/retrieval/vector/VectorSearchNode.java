@@ -60,6 +60,8 @@ public record VectorSearchNode(
             throw new IllegalArgumentException(
                     "retrievalCapability must be a complete canonical reference");
         }
+        // Take an owned, immutable wire value, including any unknown fields.
+        retrievalCapability = retrievalCapability.toBuilder().build();
         if (searchBudget <= 0 || searchBudget > MAX_SEARCH_BUDGET) {
             throw new IllegalArgumentException("searchBudget is outside the bounded range");
         }
@@ -76,6 +78,11 @@ public record VectorSearchNode(
     @Override
     public float[] queryVector() {
         return queryVector.clone();
+    }
+
+    @Override
+    public CapabilityRef retrievalCapability() {
+        return retrievalCapability.toBuilder().build();
     }
 
     /** Returns a copy with query/index consistency metadata bound by the Coordinator. */
