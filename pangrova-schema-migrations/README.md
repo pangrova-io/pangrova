@@ -424,4 +424,6 @@ qualification candidates preserve their original mode and historical evidence.
 
 V240 records immutable membership of every verified materialized Dataset output.
 Published jobs that predate V240 build this index on their first reclaim after
-validating the original manifest, including already acknowledged outputs.
+validating the original manifest, including already acknowledged outputs. Partial
+indexes cover the next outstanding page, all unacknowledged objects, uncertain
+attempts, and the ordered queue of due versions.

@@ -55,3 +55,10 @@ CREATE TRIGGER dataset_reclaim_membership_closed AFTER INSERT ON training_datase
 CREATE INDEX dataset_unacknowledged_reclaim_page ON artifact_build_outputs(tenant_id,job_id,page_id,object_id)
     WHERE training_reclaimed_at IS NULL AND s3_version_id IS NOT NULL
         AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT';
+CREATE INDEX dataset_unacknowledged_outputs ON artifact_build_outputs(tenant_id,job_id)
+    WHERE training_reclaimed_at IS NULL;
+CREATE INDEX dataset_uncertain_reclaim_attempts ON artifact_build_pages(tenant_id,job_id)
+    WHERE attempt_id>=0 AND (state<>'SUCCEEDED' OR attempt_id>0);
+CREATE INDEX dataset_due_retention ON training_dataset_lifecycle
+    (GREATEST(retention_until,cleanup_retry_at),tenant_id,catalog_name,schema_name,dataset_name,version)
+    WHERE state<>'RETIRED';

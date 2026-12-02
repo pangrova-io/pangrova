@@ -342,12 +342,23 @@ original output in the reclaim index, including zero-row schema-bearing objects.
 Each entry binds its job, work page, object, checksum, size and backend revision.
 Foreign keys preserve the original rows and the sealed membership is immutable.
 
-The retention worker selects at most four outstanding S3 receipts per batch.
+The Coordinator selects at most 32 due versions in due-time order and four
+outstanding S3 receipts per version. After a full page with remaining work, the
+next pass runs one second later. An idle queue is checked once a minute.
+A blocked version has a durable 15-minute backoff. Restart preserves these
+deadlines and all acknowledged receipts. Publication has its own one-minute
+schedule, independent of an active reclaim backlog.
 It checks each selected row against its publication entry before the provider
 operation and checks it again when acknowledging the result. A lost response
 leaves the same original version eligible on restart. At the first reclaim of
 a historical published job, the Coordinator verifies the full original manifest
-once, including previously acknowledged rows, before creating its index.
+once, including previously acknowledged rows, before creating its index. This
+upgrade uses the original 65,536-descriptor publication limit. PostgreSQL
+returns rows in windows of 256. The Coordinator holds the descriptors for one
+canonical sort and digest, reading at most one additional descriptor to detect
+an over-limit cohort. An interrupted upgrade rolls back and retries from the
+original manifest. A committed index survives restart and subsequent batches
+verify only the selected receipts.
 For failed or cancelled exports, each selected object must match the original
 successful Worker page report. An uncertain attempt continues to hold retirement.
 

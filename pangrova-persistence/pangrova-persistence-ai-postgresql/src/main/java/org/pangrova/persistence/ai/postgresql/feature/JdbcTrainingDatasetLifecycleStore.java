@@ -168,15 +168,15 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
         return transaction(connection -> {
             try (var statement = connection.prepareStatement("""
                     SELECT tenant_id,catalog_name,schema_name,dataset_name,version
-                    FROM training_dataset_lifecycle d WHERE retention_until<=?
-                    AND state<>'RETIRED'
-                    AND (cleanup_retry_at IS NULL OR cleanup_retry_at<=?) AND
+                    FROM training_dataset_lifecycle d WHERE GREATEST(retention_until,cleanup_retry_at)<=?
+                    AND state<>'RETIRED' AND
                     """ + HAS_PRIMARY_HOLD + """
-                    ORDER BY retention_until,tenant_id,catalog_name,schema_name,dataset_name,version LIMIT ?
+                    ORDER BY GREATEST(retention_until,cleanup_retry_at),tenant_id,catalog_name,
+                        schema_name,dataset_name,version
+                    LIMIT ?
                     """)) {
                 setInstant(statement, 1, now);
-                setInstant(statement, 2, now);
-                statement.setInt(3, limit);
+                statement.setInt(2, limit);
                 var keys = new java.util.ArrayList<Key>();
                 try (var rows = statement.executeQuery()) {
                     while (rows.next()) {
@@ -211,9 +211,9 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             }
             boolean published = JdbcTrainingReclaimIndex.prepare(connection, version, publishedManifest);
             try (var statement = connection.prepareStatement("""
-                    SELECT o.*,m.receipt_sha256=dataset_reclaim_receipt(o) AS original
-                    FROM artifact_build_outputs o LEFT JOIN training_dataset_reclaim_members m
-                        USING(tenant_id,job_id,page_id,object_id)
+                    SELECT o.*,(SELECT m.receipt_sha256 FROM training_dataset_reclaim_members m
+                        WHERE (m.tenant_id,m.job_id,m.page_id,m.object_id)=(o.tenant_id,o.job_id,o.page_id,o.object_id))
+                        =dataset_reclaim_receipt(o) AS original FROM artifact_build_outputs o
                     WHERE tenant_id=? AND job_id=? AND training_reclaimed_at IS NULL
                     AND s3_version_id IS NOT NULL AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
                     ORDER BY page_id,object_id LIMIT ?

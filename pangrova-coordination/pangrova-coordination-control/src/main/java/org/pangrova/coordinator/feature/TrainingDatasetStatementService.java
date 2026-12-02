@@ -14,7 +14,6 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
@@ -60,7 +59,6 @@ import java.util.Objects;
 /** Authorized immutable Training Dataset SQL operations, backed by the shared Native export engine. */
 public final class TrainingDatasetStatementService {
     private static final long RETRY_BACKOFF_SECONDS = 900;
-    private static final long ACTIVE_RECLAIM_RETRY_SECONDS = 60;
     private static final Logger LOG = LoggerFactory.getLogger(TrainingDatasetStatementService.class);
     private final FeatureCatalogStore catalog;
     private final TrainingDatasetLifecycleStore lifecycle;
@@ -71,7 +69,7 @@ public final class TrainingDatasetStatementService {
     private final TrainingDatasetSourceRetention retention;
     private final DatasetRetainedSourceAuthority.QualificationPlanner qualification;
     private final StorageAuthorityResolver storageAuthority;
-    private final TrainingDatasetArtifactReclaimer reclaimer;
+    private final TrainingDatasetRetentionMaintenance retentionMaintenance;
     private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
     private final Clock clock;
 
@@ -125,8 +123,9 @@ public final class TrainingDatasetStatementService {
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
-        reclaimer = new TrainingDatasetArtifactReclaimer(catalogs, secrets);
         this.clock = Objects.requireNonNull(clock);
+        retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
+                this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets)::reclaim, clock);
     }
 
     /** Shared lifecycle authority used by exact fenced read dispatch. */
@@ -490,38 +489,14 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    /** Bounded maintenance; no path-based artifact deletion or TTL-based physical-drain inference. */
+    /** Runs one bounded pass of exact source release and artifact retirement. */
     public void reconcileRetention() {
-        var now = clock.instant();
-        for (Key key : lifecycle.retentionCandidates(32, now)) {
-            try {
-                Version version = lifecycle.retire(key, now);
-                version.export().ifPresent(export -> jobs.cancelJob(key.id().tenantId(), export.jobId(),
-                        "Training Dataset retention elapsed", now));
-                releaseSources(version, lifecycle.claimSourceReleases(key, now));
-                var current = requireVersion(key);
-                var publishedManifest = current.export()
-                        .filter(export -> current.pinState() == PinState.RELEASED)
-                        .map(export -> jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow())
-                        .filter(job -> job.state() == GenerationJobState.PUBLISHED)
-                        .map(job -> manifest(current));
-                var receipts = lifecycle.artifactReclaimCandidates(key, 4, clock.instant(), publishedManifest);
-                reclaimer.reclaim(current, receipts, receipt -> {
-                    if (!lifecycle.recordArtifactReclaimed(key, receipt, clock.instant())) {
-                        throw new IllegalStateException("Training Dataset reclaim lost its exact durable receipt");
-                    }
-                });
-                var completed = lifecycle.finishRetirement(key, clock.instant());
-                if (completed.state() != State.RETIRED) {
-                    lifecycle.deferRetention(key, clock.instant().plusSeconds(
-                            receipts.isEmpty() ? RETRY_BACKOFF_SECONDS : ACTIVE_RECLAIM_RETRY_SECONDS));
-                }
-            } catch (RuntimeException failure) {
-                LOG.warn("event=training_dataset_retention_retry dataset={} version={} reason={}",
-                        key.id().datasetName(), key.version(), failure.getMessage());
-                lifecycle.deferRetention(key, clock.instant().plusSeconds(RETRY_BACKOFF_SECONDS));
-            }
-        }
+        retentionMaintenance.poll();
+    }
+
+    /** Supplies the maintenance owner whose result determines the next Coordinator wakeup. */
+    public TrainingDatasetRetentionMaintenance retentionMaintenance() {
+        return retentionMaintenance;
     }
 
     private void releaseSources(Version version,

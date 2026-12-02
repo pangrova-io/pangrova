@@ -170,7 +170,12 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         }
     }
 
-    private enum Cohort { CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL }
+    private enum Cohort { CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED }
+
+    @Test
+    void scheduledReclaimChecksFourOf257OriginalsAndResumesAtDurableDueTime() throws Exception {
+        verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.BOUNDED);
+    }
 
     @Test
     void publishedZeroRowObjectHasAnExactReclaimReceipt() throws Exception {
@@ -265,7 +270,14 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     SHA, "", "version-one");
             var second = new GenerationOutput("object-terminal-1", job.stagingUri() + "/terminal-1",
                     "TABULAR_DATA", "terminal-0", 1, GenerationOutputScope.WORK_UNIT, 9, 4, SHA, "", "version-two");
-            var outputs = cohort == Cohort.ZERO_ROWS ? List.of(first) : List.of(first, second);
+            var outputs = switch (cohort) {
+                case ZERO_ROWS -> List.of(first);
+                case BOUNDED -> java.util.stream.IntStream.range(0, 257).mapToObj(i -> new GenerationOutput(
+                        "ordered-%04d".formatted(i), job.stagingUri() + "/ordered-" + i,
+                        "TABULAR_DATA", "terminal-0", i, GenerationOutputScope.WORK_UNIT, 1, 1,
+                        SHA, "", "version-" + i)).toList();
+                default -> List.of(first, second);
+            };
             byte[] report = report(job, lease, owner, outputs);
             // A validly checksummed receipt for another logical schema is still invalid.
             var wrongReport = TaskReport.parseFrom(report).toBuilder();
@@ -336,6 +348,12 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
                 var manifest = jobs.findPublishedGeneration(id.tenantId(), job.artifactId(), job.stagingGeneration(),
                         job.sourceSnapshot()).orElseThrow();
+                if (cohort == Cohort.BOUNDED) {
+                    lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
+                    executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+                    DatasetRetentionPollOracle.verify(ds, lifecycle, jobs, key, manifest, now);
+                    return;
+                }
                 if (cohort == Cohort.ZERO_ROWS) {
                     assertThat(manifest.rowCount()).isZero();
                     lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
