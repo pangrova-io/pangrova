@@ -93,8 +93,9 @@ SDK scan and its worker pool.
 
 The public Native metadata routes include `$files`, `$branches`, `$snapshots`,
 `$tags`, `$schemas`, and `$options`; `$branches` requires the official local
-filesystem branch manager and local file URIs. The `$snapshots` output still
-uses the earlier 1.4-era layout, not the complete 2.1.1 SDK schema. See the
+filesystem branch manager and local file URIs. The `$snapshots` schema follows Paimon 2.1.1. Its nullable `operation` and
+`writer_version` columns come from the selected snapshot JSON. Older snapshots
+that omit either field return NULL for that column. See the
 [metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
 
 The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors

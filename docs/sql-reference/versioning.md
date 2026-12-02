@@ -151,7 +151,7 @@ storage providers are supported.
 | Connector | Public metadata read routes | Current limits |
 |---|---|---|
 | [Iceberg](../getting-started/connectors/iceberg.md) | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, `$files`, `$entries` | Files/entries support selected projections; `SHOW BRANCHES` and `SHOW TAGS` are filtered `$refs` listings. Public `$history.made_current_at` currently exposes epoch milliseconds as `BIGINT`; full Iceberg 1.12.0 schema parity remains open. |
-| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; snapshot output retains the earlier 1.4-era layout despite the 2.1.1 SDK pin. Private accepted-catalog manifests/partitions and other upstream tables are not public Native metadata routes. |
+| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; the 2.1.1 snapshot schema includes nullable `operation` and `writer_version`. Private accepted-catalog manifests/partitions and other upstream tables are not public Native metadata routes. |
 | [Lance](../getting-started/connectors/lance.md) | Use its documented managed-dataset and version access routes | The shared Iceberg/Paimon metadata-table listings are not advertised for Lance. |
 
 The routes still require a configured and authorized connector and supported
