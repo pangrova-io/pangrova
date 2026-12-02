@@ -14,7 +14,6 @@ final class PaimonServingConnector implements Connector {
     private final Optional<PaimonServingReads> reads;
 
     PaimonServingConnector(String name, Map<String, String> config, Optional<PaimonServingCatalog> authority) {
-        PaimonObjectStoreCatalog.route(config);
         reads = authority.map(host -> new PaimonServingReads(name, config, host));
     }
 

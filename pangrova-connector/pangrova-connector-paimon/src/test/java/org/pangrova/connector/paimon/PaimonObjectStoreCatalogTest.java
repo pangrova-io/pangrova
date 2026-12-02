@@ -55,6 +55,21 @@ class PaimonObjectStoreCatalogTest {
     @TempDir java.nio.file.Path directory;
 
     @Test
+    void validatesOnlyEnrolledS3WithOneCompleteStorageAuthority() {
+        var factory = new PaimonConnectorFactory();
+        var settings = new HashMap<>(configuration("s3", "https://storage.example", StorageAddressingMode.PATH_STYLE));
+        settings.put("metastore", "pangrova");
+        factory.validateConfiguration(settings);
+        settings.put("s3.access-key", "other");
+        assertThatThrownBy(() -> factory.validateConfiguration(settings)).hasMessageContaining("native storage authority");
+        settings.remove("s3.access-key");
+        settings.remove("native.storage.s3.secret-key");
+        assertThatThrownBy(() -> factory.validateConfiguration(settings)).isInstanceOf(IllegalArgumentException.class);
+        settings.put("warehouse", "oss://fixture-bucket/root");
+        assertThatThrownBy(() -> factory.validateConfiguration(settings)).hasMessageContaining("S3 warehouse");
+    }
+
+    @Test
     void exactSharedRouteRejectsAlternativeConfigurationAndKeepsPublicGate() {
         for (String scheme : List.of("s3", "oss")) {
             var config = configuration(scheme, "https://storage.example", StorageAddressingMode.PATH_STYLE);

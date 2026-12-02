@@ -16,8 +16,7 @@ import java.util.Set;
 
 /**
  * Factory for creating Paimon connector instances with real Catalog.
- * Supports filesystem (default) and REST catalog types.
- * Delegates catalog construction to Paimon CatalogFactory.
+ * The official SDK constructs filesystem and REST catalogs. Enrolled S3 reads use the host catalog.
  */
 public class PaimonConnectorFactory implements ConnectorFactory {
 
@@ -43,7 +42,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
             if (!warehouse.startsWith("s3://")) {
                 throw new IllegalArgumentException("Paimon accepted snapshot reads require an S3 warehouse");
             }
-            org.pangrova.protocol.catalog.CatalogStorageRoutingContract.requireS3Routing(config);
+            PaimonObjectStoreCatalog.route(config);
             return;
         }
         if (warehouse.startsWith("oss:") || warehouse.startsWith("s3:")
