@@ -138,22 +138,22 @@ class CdcPipelineLoopTest {
     static class StubMaintenanceSpi implements TableMaintenance {
         @Override
         public CompletableFuture<CompactionResult> compactAsync(String tableName) {
-            return CompletableFuture.completedFuture(new CompactionResult(tableName, 0, 0, 0L));
+            return CompletableFuture.completedFuture(CompactionResult.completed(tableName, 0, 0, 0L));
         }
 
         @Override
         public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(new OrphanCleanupResult(tableName, 0, 0L));
+            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(tableName, 0, 0L));
         }
 
         @Override
         public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(new SnapshotExpirationResult(tableName, 0));
+            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(tableName, 0));
         }
 
         @Override
         public MaintenanceStatus getMaintenanceStatus(String tableName) {
-            return new MaintenanceStatus(tableName, 0, 0, 0L, 0, 0, 0L, 0, null, null, null);
+            return MaintenanceStatus.unavailable(tableName);
         }
     }
 

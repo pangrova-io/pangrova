@@ -2325,14 +2325,17 @@ reads. Timestamp-based time travel is not available through this syntax.
 
 
 
-The authoritative `TableMaintenance` interface is defined in [streaming.md §2.9](./streaming.md). All maintenance operations are **async and non-blocking**, returning `CompletableFuture<*Result>`. The interface provides:
+The authoritative `TableMaintenance` interface is defined in [streaming.md §2.9](./streaming.md). The interface returns futures, but the current Coordinator adapter executes connector
+procedures synchronously before completing them. Physical cancellation and recovery
+require independent qualification. The interface provides:
 
 | Method | Return Type | Description |
 |--------|-------------|-------------|
 | `compactAsync(tableName)` | `CompletableFuture<CompactionResult>` | Merge small files and equality delete files |
 | `cleanOrphansAsync(tableName, olderThan)` | `CompletableFuture<OrphanCleanupResult>` | Remove files not referenced by any snapshot |
 | `expireSnapshotsAsync(tableName, olderThan)` | `CompletableFuture<SnapshotExpirationResult>` | Expire old snapshots |
-| `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get current maintenance status (synchronous) |
+| `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get explicitly available maintenance metrics and terminal attempt history (synchronous) |
+| `runScheduledMaintenanceAsync(tableName)` | `CompletableFuture<ScheduledMaintenanceOutcome>` | Distinguish compaction completion, other completed operations and a skipped cycle |
 
 The coordinator receives a `TableMaintenance` from the streaming-module wiring;
 `MaintenanceExecutor` invokes it without depending on a connector-specific provider
@@ -2340,14 +2343,20 @@ type. Connector maintenance procedures remain format-specific.
 
 ### 13.3 Request/Result Data Model
 
-Each maintenance operation corresponds to a group of Request/Result DTOs:
+The current scheduler result contract distinguishes procedure completion from a
+skipped operation and exposes only independently reported non-negative integral
+metrics. These internal result objects are separate from format-specific public
+SQL procedure rows.
 
-| Operation | Request key fields | Result key fields |
-|------|-----------------|----------------|
-| Compaction | `table, partitionFilter?, targetFileSizeBytes, minFilesToCompact, maxFilesToCompact, dryRun` | `inputFilesCount, outputFilesCount, inputBytesTotal, outputBytesTotal, duration` |
-| OrphanCleanup | `table, retentionPeriod, location?, dryRun, maxFilesToDelete` | `orphanFilesFound, orphanFilesDeleted, bytesReclaimed` |
-| SnapshotExpire | `table, retentionPeriod, retainCount` | `expiredCount, reclaimedBytes` |
-| DataRewrite | `table, sortOrder, partitionFilter?` | `rewrittenFilesCount, duration` |
+| Operation | Current SPI request | Result fields |
+|---|---|---|
+| Compaction | Table name; existing controlled-table policy | `outcome`, optional `filesCompacted`, `filesProduced`, `bytesRewritten` |
+| Orphan cleanup | Table name and age; controlled-table policy remains authoritative | `outcome`, optional `filesRemoved`, `bytesReclaimed` |
+| Snapshot expiration | Table name and age; format-specific retained history policy | `outcome`, optional `snapshotsExpired` |
+
+Missing metrics are unknown, not zero. A normal procedure result is not
+independent proof of exact physical reclamation. SQL RECLUSTER has its own
+durable publication and result contract.
 
 ### 13.4 Connector Implementation Differences
 

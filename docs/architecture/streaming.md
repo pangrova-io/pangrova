@@ -371,8 +371,8 @@ A unified table maintenance interface supporting compaction, orphan cleanup, and
 ```java
 /**
  * Table Maintenance SPI - unified interface for table maintenance operations.
- * All operations are async and non-blocking.
- * Triggered by MaintenanceScheduler based on time interval (not threshold).
+ * Future-based operation results; the current Coordinator adapter performs
+ * connector procedures synchronously before returning the future.
  */
 public interface TableMaintenance {
 
@@ -397,6 +397,8 @@ public interface TableMaintenance {
      * Get current maintenance status for a table.
      */
     MaintenanceStatus getMaintenanceStatus(String tableName);
+
+    CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName);
 }
 
 
@@ -404,18 +406,31 @@ public interface TableMaintenance {
 
 public record MaintenanceStatus(
     String tableName,
-    int smallFilesCount,
-    int totalFilesCount,
-    long totalSizeBytes,
-    int snapshotCount,
-    int equalityDeleteFiles,
-    long equalityDeleteBytes,
-    long orphanFilesEstimate,
-    Instant lastCompactionTime,
-    Instant lastOrphanCleanupTime,
-    Instant lastSnapshotExpireTime
+    OptionalLong smallFilesCount,
+    OptionalLong totalFilesCount,
+    OptionalLong totalSizeBytes,
+    OptionalLong snapshotCount,
+    OptionalLong equalityDeleteFiles,
+    OptionalLong equalityDeleteBytes,
+    OptionalLong orphanFilesEstimate,
+    Instant lastCompactionAttemptTime,
+    Instant lastOrphanCleanupAttemptTime,
+    Instant lastSnapshotExpireAttemptTime
 ) {}
 ```
+
+A missing observation is not zero. Counts and byte sizes use optional non-negative
+integral metrics; the reported table data size may be a connector estimate.
+Connector scan work-unit estimates are not physical file counts. Each procedure reports whether it completed or was skipped; a completed
+procedure may have no reported work counters (for example, a connector compact
+procedure that reports only its duration). A skipped operation has no work metrics.
+Terminal attempt times describe history, not proof of physical compaction.
+The scheduled cycle distinguishes compaction completion, other completed
+operations, and no invocation. Only completed compaction advances the local
+compaction cooldown. A failed or uncertain issued operation remains a failure;
+it is not reported as a successful or skipped zero. These are reporting
+contracts, not claims of independently qualified reclamation or asynchronous
+physical cancellation.
 
 ### 2.10 Maintenance Scheduler (Unified Maintenance Scheduling)
 
@@ -430,9 +445,9 @@ The three trigger mechanisms are ranked by priority from high to low. When multi
 
 | Priority | Trigger Type | Source | Condition | Behavior |
 |---|---|---|---|---|
-| **1 (Highest)** | Threshold Trigger | Scan-discovered | `equalityDeleteFiles >= maxEqualityDeleteFiles` | Trigger immediately, bypass interval check |
-| **2** | Interval Trigger | Write signal | Time since last maintenance `>= compactionInterval` | Trigger on next write completion |
-| **3 (Lowest)** | Scheduled Scan Trigger | Periodic scan | `smallFilesCount >= minFilesToCompact` AND time since last `>= compactionInterval` | Trigger during periodic scan cycle |
+| **1 (Highest)** | Threshold Trigger | Scan-discovered | Known `equalityDeleteFiles >= maxEqualityDeleteFiles` | Trigger immediately, bypass interval check |
+| **2** | Interval Trigger | Write signal | Time since last completed compaction `>= compactionInterval` | Trigger on next write completion |
+| **3 (Lowest)** | Scheduled Scan Trigger | Periodic scan | Known `smallFilesCount >= minFilesToCompact` and compaction scan cooldown elapsed, or a policy operation is due | Trigger during periodic scan cycle |
 
 **Precedence Rules**:
 - **Threshold > Interval**: Threshold trigger fires immediately regardless of interval timer. If a threshold trigger and an interval trigger both qualify for the same table, only the threshold-triggered task executes (higher priority subsumes lower).

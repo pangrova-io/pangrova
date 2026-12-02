@@ -70,7 +70,6 @@ final class AbsentTableMaintenance implements TableMaintenance {
 
     @Override
     public MaintenanceStatus getMaintenanceStatus(String tableName) {
-        return new MaintenanceStatus(
-                tableName, 0, 0, 0L, 0, 0, 0L, 0L, null, null, null);
+        return MaintenanceStatus.unavailable(tableName);
     }
 }
