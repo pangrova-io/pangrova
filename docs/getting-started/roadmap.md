@@ -103,6 +103,12 @@ counts, stable ordering and resumable snapshot cursors remain open. See the
 [Dataset read strategy](../architecture/training-dataset-read-adr.md) and
 [Python reader](clients/python-training.md) for current contracts.
 
+External Lance registration can retain its original S3 manifest and observed file
+versions as internal evidence. PostgreSQL and MinIO tests check owner isolation and
+PyLance reads both historical versions after current objects change. Public external
+Lance Dataset reads still require complete source membership and a storage retention
+agreement. See [Lance compatibility](connectors/lance-compatibility.md#external-registration-evidence).
+
 Provide a runnable **external PyTorch loading example** using the public
 Python client. The application controls rank assignment, shuffle, batching,
 prefetch policy, training, and model checkpoints. Pangrova provides bounded

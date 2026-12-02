@@ -285,6 +285,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    /** Private read-only evidence authority bound to this catalog deployment's external registrations. */
+    public JdbcExternalLanceEvidence externalLanceEvidence() {
+        return new JdbcExternalLanceEvidence(dataSource, deployment);
+    }
+
     @Override public void registerExternal(ExternalSourceRegistration registration) {
         transaction(connection -> {
             guard.requireCatalog(connection, registration.key().tenant());

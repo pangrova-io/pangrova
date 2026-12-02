@@ -709,6 +709,37 @@ The managed SQL/JNI path remains covered by
 `LanceSqlPublicationE2ETest`, `LanceBatchReaderTest`, and
 `PaimonLanceNativeReadE2ETest`. A compatibility fixture pass does not replace those tests.
 
+## External registration evidence
+
+An internal PostgreSQL registration can preserve an observation of a specific external
+Lance version on versioned S3. It requires an active registration under the catalog's
+`external_read_root`, a separate managed warehouse, and an exact catalog deployment.
+For each supplied manifest or data file, the observer verifies the original provider
+version, size and SHA-256 against the S3 body within a caller-supplied byte budget.
+The selected manifest must match the registered version and digest.
+Admission checks the registration again after storage I/O.
+
+A Dataset evidence owner can reopen the recorded observation after the SQL name is
+unregistered or reused. Releasing one owner preserves other owners and leaves the
+external objects untouched. An availability check reads the recorded object versions.
+Deleting an original version makes that check fail even when a newer object occupies
+the same key. The external storage administrator controls object retention. The
+registration does not certify an exhaustive manifest traversal or expose a public
+Dataset SQL or Flight route.
+
+`ExternalLanceEvidenceIntegrationTest` replaces every current MinIO object and uses
+the PostgreSQL evidence to reconstruct the original files for two snapshots. The
+fixture comes from PyLance 14.0.3 and PyArrow 20.0.0. From the repository root,
+verify the SDK's historical rows (7 for version 1 and 7, 9 for version 2) with:
+
+```sh
+python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/external_observation_fixtures.py verify \
+  pangrova-testing/pangrova-testing-integration-tests/src/test/resources/lance/external-observations-14.json
+```
+
+The verifier accepts `--restored DIRECTORY` to check the two restored snapshot
+directories from a JUnit run with temporary-directory cleanup disabled.
+
 ## Production boundaries
 
 The internal materialization source-retention contract records the accepted

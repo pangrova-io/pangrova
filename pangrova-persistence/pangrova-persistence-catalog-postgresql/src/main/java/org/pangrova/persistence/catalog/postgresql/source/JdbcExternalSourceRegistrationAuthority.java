@@ -63,6 +63,23 @@ final class JdbcExternalSourceRegistrationAuthority {
         return Optional.ofNullable(current);
     }
 
+    /** Lock original ID first, in the same order as unregister, before evidence refers to its foreign key. */
+    void requireActiveRegistration(Connection connection, ExternalSourceRegistration expected) throws SQLException {
+        try (var query = connection.prepareStatement("SELECT released_at FROM external_source_registration_ids "
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND registration_id=? FOR SHARE")) {
+            bindCatalog(query, expected.key().tenant());
+            query.setString(4, expected.registrationId());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next() || rows.getTimestamp(1) != null) {
+                    throw new IllegalStateException("External Lance registration changed before evidence admission");
+                }
+            }
+        }
+        if (!expected.sameRegistration(load(connection, expected.key()).orElse(null))) {
+            throw new IllegalStateException("External Lance registration changed before evidence admission");
+        }
+    }
+
     void unregister(Connection connection, ExternalSourceRegistration expected) throws SQLException {
         if (lockExternalRegistrationId(connection, expected, true)) return;
         var current = externalRegistration(connection, expected.key(), true);
