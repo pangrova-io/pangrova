@@ -87,7 +87,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     IcebergMetadata(Catalog catalog, String catalogName, long pinTtlMs,
                     long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
                     org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup) {
-        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup);
+        this(catalog, catalogName, pinTtlMs, commitTimeoutMs, accessibleEncryptionKeys, fileIO,
+                exactTableNameLookup, IcebergAcceptedReads.NONE);
+    }
+
+    IcebergMetadata(Catalog catalog, String catalogName, long pinTtlMs,
+                    long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
+                    org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup, IcebergAcceptedReads reads) {
+        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup, reads);
         this.catalog = catalog;
         this.catalogName = catalogName;
         this.maintenanceProcedures = new IcebergMaintenanceProcedures(catalog);

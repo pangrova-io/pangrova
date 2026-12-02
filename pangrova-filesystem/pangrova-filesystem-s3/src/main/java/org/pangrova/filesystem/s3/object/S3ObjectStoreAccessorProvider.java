@@ -45,6 +45,11 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
     private final Map<StorageProfile, S3Client> conditionalCreateClients = new ConcurrentHashMap<>();
     private final Map<StorageProfile, S3Presigner> presigners = new ConcurrentHashMap<>();
 
+    /** A dedicated exact reader using only the configured catalog credentials. */
+    public static S3ObjectStoreAccessorProvider explicit(StorageProfile profile) {
+        return new S3ObjectStoreAccessorProvider(S3SdkClients.explicitCredentials(profile));
+    }
+
     /** Borrows the caller's credential provider; only this factory's clients are owned. */
     public S3ObjectStoreAccessorProvider(AwsCredentialsProvider defaultCredentials) {
         this(defaultCredentials, false);

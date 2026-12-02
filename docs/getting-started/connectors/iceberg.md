@@ -62,13 +62,18 @@ markers and retains prior object versions.
 Training Dataset artifact reclamation additionally requires an actual versioned
 S3 bucket and exact creation receipt.
 
-The managed JDBC publication ledger retains the original object versions for
-each accepted Iceberg v2 snapshot. The internal historical split planner
-reopens the selected metadata and manifests by those versions, verifies the
-table UUID, catalog deployment, sequence and membership digest, and carries
-each whole Parquet file's original version and table root into its split.
-This path currently covers plain data files. Ordinary SQL time travel still
-depends on the catalog and Worker path described above.
+For a managed Iceberg v2 table whose publications have original object receipts
+in the Coordinator’s PostgreSQL JDBC catalog, a data query such as
+`SELECT id FROM lake.db.docs FOR VERSION AS OF 12345` uses the chosen
+snapshot’s committed metadata, manifests and Parquet file versions. The catalog
+must use the same database and schema as its publication ledger. Discovery
+checks the live JDBC metadata pointer, and each file split carries its
+original S3 version and table root. A later same-key replacement can change
+the bytes returned by an ordinary S3 GET while this query still returns the
+selected snapshot’s rows. Missing receipts or a changed managed table identity
+fail the query. This read path covers whole Parquet data files without delete
+files. Incremental scans, index-assisted reads and system tables require
+separate support.
 
 
 ### Catalog Types

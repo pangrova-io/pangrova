@@ -123,7 +123,7 @@ final class IcebergCatalogTables {
                 properties.isPresent() ? TableDeclarationEvidence.EXACT : TableDeclarationEvidence.UNAVAILABLE);
     }
 
-    private static ConnectorTableMetadata declaration(
+    static ConnectorTableMetadata declaration(
             SchemaTableName name, Schema schema, Map<String, String> properties) {
         var typedColumns = IcebergTypeMapper.toPangrovaColumns(schema, properties);
         return new ConnectorTableMetadata(name,
@@ -132,7 +132,10 @@ final class IcebergCatalogTables {
 
     /** Builds column handles from the table schema for the given handle. */
     Map<String, ColumnHandle> getColumnHandles(IcebergTableHandle handle) {
-        var metadata = getTableMetadata(handle);
+        return columnHandles(getTableMetadata(handle));
+    }
+
+    static Map<String, ColumnHandle> columnHandles(ConnectorTableMetadata metadata) {
         Map<String, ColumnHandle> handles = new LinkedHashMap<>();
         for (var field : metadata.typedColumns()) {
             handles.put(field.name(), new IcebergColumnHandle(

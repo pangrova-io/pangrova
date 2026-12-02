@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.PartitionSpecParser;
@@ -262,6 +263,30 @@ public class IcebergJdbcPublicationIntegrationTest {
                 .hasMessageContaining("differs from the committed snapshot");
     }
 
+    record SqlSnapshots(long first, long second, String firstKey, String secondKey) {}
+
+    /** Publish two real Worker winner Parquet files to the catalog already owned by the SQL Coordinator. */
+    static SqlSnapshots publishForSql(DataSource db, SourceCatalogDeclaration catalog,
+            String tenant, String principal, Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
+        String root = catalog.properties().get("warehouse") + "/db/docs";
+        var a = draft(root, spool, 7L);
+        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareRegistered(db, catalog, stores, "none")
+                .record(db, List.of(a.fragment()), tenant, principal);
+        var base = initialize(db, first, stores, spool);
+        upload(first, a, base.inventory(), stores, spool);
+        var one = write(first, base.metadata().metadataFileLocation(), stores, spool);
+        var original = inventory(first, Map.of());
+        var metadata = readMetadata(first, original, stores, spool);
+        var b = draft(root, spool, 9L);
+        var second = IcebergWriteObjectAuthorityIntegrationTest.nextWrite(db, first, metadata, stores,
+                List.of(b.fragment()));
+        upload(second, b, original, stores, spool);
+        var two = write(second, metadata.metadataFileLocation(), stores, spool);
+        return new SqlSnapshots(one.publishedVersion(), two.publishedVersion(),
+                java.net.URI.create(a.file().location()).getRawPath().substring(1),
+                java.net.URI.create(b.file().location()).getRawPath().substring(1));
+    }
+
     static void exactHistoricalSplitsAfterReplacement(DataSource db, Path spool, S3SdkWireFixture.Session wire)
             throws Exception {
         var history = exercise(db, StorageType.S3, wire.wire().endpoint(), wire::provider, spool, "none");
@@ -277,14 +302,18 @@ public class IcebergJdbcPublicationIntegrationTest {
         var before = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
         try (var owner = wire.provider()) {
             var store = owner.accessor(first.location().profile());
-            for (var row : retained.members().values()) {
+            for (var row : wire.wire().currentObjects()) {
                 byte[] other = new byte[Math.toIntExact(row.bytes())];
-                var newer = store.put(first.location(), row.uri().substring(plan.scope().tableRoot().length() + 1),
+                String prefix = java.net.URI.create(plan.scope().tableRoot()).getRawPath().substring(1) + "/";
+                assertThat(row.key()).startsWith(prefix);
+                var newer = store.put(first.location(), row.key().substring(prefix.length()),
                         new java.io.ByteArrayInputStream(other), other.length, "application/octet-stream");
                 assertThat(newer.immutableVersionId()).isNotEqualTo(row.version());
             }
         }
         assertThat(IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider)).isEqualTo(before);
+        var serving = IcebergServingReadFixture.splits(db, first, retained.snapshot());
+        assertThat(serving).isEqualTo(before);
     }
 
     private record PublicationHistory(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,

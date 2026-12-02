@@ -1,5 +1,13 @@
 package org.pangrova.protocol.catalog;
 
+import java.util.Map;
+import java.util.HashMap;
+import java.net.URI;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.util.List;
@@ -33,15 +41,35 @@ public final class IcebergCatalogPublication {
 
     /** Frozen original write membership reopened by the host after authorizing a historical table read. */
     public record Retained(CatalogWriteObjectReservation.Plan plan, String metadataUri, long snapshot,
-            long sequence, String digest, java.util.Map<String, CatalogObjectMembership.Receipt> members) {
+            long sequence, String digest, Map<String, CatalogObjectMembership.Receipt> members) {
         public Retained {
             Objects.requireNonNull(plan);
             Objects.requireNonNull(metadataUri);
-            members = java.util.Map.copyOf(members);
+            members = Map.copyOf(members);
             if (snapshot <= 0 || sequence <= 0 || !Sha256Digests.isSha256Hex(digest)
                     || members.size() > MAX_MEMBERS || !members.containsKey(metadataUri)) {
                 throw new IllegalArgumentException("Incomplete retained Iceberg publication");
             }
+        }
+
+        public RetainedIcebergSnapshot forRead(
+                SourceCatalogDeclaration catalog) {
+            if (!plan.deployment().equals(catalog.deployment())) {
+                throw new IllegalArgumentException("Iceberg membership belongs to another catalog deployment");
+            }
+            var files = new HashMap<String, RetainedIcebergSnapshot.Member>();
+            members.forEach((uri, member) -> {
+                var revision = new ExactObjectRevision(plan.provider(), member.namespaceId(),
+                        URI.create(uri).getRawPath().substring(1), member.version(), member.bytes());
+                if (!uri.equals(member.uri()) || !plan.scope().namespaceId().equals(member.namespaceId())) {
+                    throw new IllegalArgumentException("Iceberg member differs from its catalog scope");
+                }
+                files.put(uri, new RetainedIcebergSnapshot.Member(revision, member.sha256()));
+            });
+            var key = new SourceTableKey(plan.tenant(),
+                    new SchemaTableName(plan.schema(), plan.table()));
+            return new RetainedIcebergSnapshot(catalog, key, plan.tableUuid(),
+                    plan.scope().tableRoot(), metadataUri, snapshot, sequence, digest, files);
         }
     }
 

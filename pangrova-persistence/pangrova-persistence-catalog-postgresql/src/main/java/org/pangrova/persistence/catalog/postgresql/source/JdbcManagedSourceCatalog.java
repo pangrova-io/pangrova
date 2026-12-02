@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import java.util.OptionalLong;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
@@ -97,6 +99,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private void requireExecutionOwner(Connection connection, ExecutionAnchor expected) throws SQLException {
         executionFence.requireCurrent(connection, expected.executionId(), expected.ownerId(),
                 expected.ownerIncarnation(), expected.fencingToken());
+    }
+
+    @Override
+    public Optional<RetainedIcebergSnapshot> retainedIcebergSnapshot(
+            SourceTableKey key, OptionalLong snapshot) {
+        return transaction(c -> JdbcIcebergRetainedSnapshots.select(c, deployment, key, snapshot));
     }
 
     @Override public SourceCatalogDeployment deployment() { return deployment; }

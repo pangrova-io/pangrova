@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import java.util.OptionalLong;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 
 import org.pangrova.common.api.annotation.Experimental;
@@ -13,6 +14,17 @@ import java.util.Optional;
 public interface ManagedSourceCatalog {
 
     SourceCatalogDeployment deployment();
+
+    /**
+     * Resolves the active managed table and original JDBC metadata pointer, optionally selecting an
+     * earlier committed snapshot of that same physical table. Empty denotes a table without an
+     * enrolled Iceberg publication. A missing snapshot of an enrolled table is an error.
+     */
+    default Optional<RetainedIcebergSnapshot> retainedIcebergSnapshot(SourceTableKey key,
+            OptionalLong snapshot) {
+        return Optional.empty();
+    }
+
     void createSchema(String tenant, String schema);
     List<String> listSchemas(String tenant);
     List<SchemaTableName> listTables(String tenant);

@@ -27,6 +27,10 @@ final class IcebergSnapshotResolver {
     static Optional<Instant> resolveTimestamp(Catalog catalog, String schemaName,
                                               String tableName, long snapshotId) {
         Table table = catalog.loadTable(TableIdentifier.of(schemaName, tableName));
+        return resolveTimestamp(table, snapshotId);
+    }
+
+    static Optional<Instant> resolveTimestamp(Table table, long snapshotId) {
         Snapshot snapshot = table.snapshot(snapshotId);
         if (snapshot == null) {
             return Optional.empty();

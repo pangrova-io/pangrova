@@ -1,0 +1,100 @@
+package org.pangrova.connector.iceberg;
+
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/** The catalog owns membership selection; each SDK operation owns and closes its exact FileIO. */
+final class IcebergAcceptedReads {
+    static final String MEMBERSHIP_PROPERTY = "pangrova.internal.iceberg-read-membership";
+    static final IcebergAcceptedReads NONE = new IcebergAcceptedReads(Optional.empty(), null);
+    private final Optional<ManagedSourceCatalog> authority;
+    private final Supplier<ObjectStoreAccessorProvider> stores;
+
+    IcebergAcceptedReads(Optional<ManagedSourceCatalog> authority, Supplier<ObjectStoreAccessorProvider> stores) {
+        this.authority = authority;
+        this.stores = stores;
+    }
+
+    Optional<RetainedIcebergSnapshot> lookup(ConnectorSession session, SchemaTableName name, OptionalLong version) {
+        return authority.flatMap(owner -> {
+            if (!session.getCatalog().equals(Optional.of(owner.deployment().catalog())) || session.getUser() == null
+                    || session.getUser().isBlank()) throw new SecurityException("Iceberg read needs a catalog session");
+            var key = new SourceTableKey(session.getProperties().get("tenant_id"), name);
+            var selected = owner.retainedIcebergSnapshot(key, version);
+            selected.ifPresent(read -> {
+                if (!read.key().equals(key) || !read.catalog().deployment().equals(owner.deployment())
+                        || (version.isPresent() && read.snapshot() != version.getAsLong())) {
+                    throw new SecurityException("Iceberg membership differs from its authorized selection");
+                }
+            });
+            return selected;
+        });
+    }
+
+    Optional<RetainedIcebergSnapshot> lookup(ConnectorSession session, IcebergTableHandle handle) {
+        var selected = lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
+                handle.snapshotId().stream().mapToLong(Long::longValue).findFirst());
+        String expected = handle.properties().get(MEMBERSHIP_PROPERTY);
+        if (expected != null && selected.filter(value -> value.membershipDigest().equals(expected)).isEmpty()) {
+            throw new IllegalStateException("Iceberg bound snapshot lost its original accepted membership");
+        }
+        return selected;
+    }
+
+    <T> T withTable(RetainedIcebergSnapshot selected, IcebergRetainedFileScan.TableRead<T> read) {
+        try {
+            return IcebergRetainedFileScan.withTable(selected, stores, read);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot read the original Iceberg publication", failure);
+        }
+    }
+
+    ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session, RetainedIcebergSnapshot head) {
+        var name = head.key().table();
+        var handle = withTable(head, table -> IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table));
+        return new ConnectorReadDiscovery(metadata, handle, (caller, selected, check) -> {
+            var requested = (IcebergTableHandle) selected;
+            if (!handle.schemaName().equals(requested.schemaName()) || !handle.tableName().equals(requested.tableName())
+                    || !head.key().tenant().equals(caller.getProperties().get("tenant_id"))
+                    || !session.getUser().equals(caller.getUser()) || !session.getCatalog().equals(caller.getCatalog())) {
+                throw new SecurityException("Iceberg read discovery belongs to another table or session");
+            }
+            return bind(caller, head, requested, check);
+        }, (kind, ref) -> withTable(head, table -> IcebergSnapshotResolver.resolveRefSnapshotId(table, kind, ref)));
+    }
+
+    ConnectorReadSelection bind(ConnectorSession session, RetainedIcebergSnapshot head, IcebergTableHandle requested,
+            Consumer<Optional<TableIdentity>> check) {
+        // Resolve table identity and the selected snapshot in the same discovered historical view.
+        long snapshot = withTable(head, table -> {
+            if (check != null) check.accept(Optional.of(IcebergReadBinder.liveIdentity(table.operations().current())));
+            return IcebergReadBinder.selectedSnapshot(table, requested).snapshotId();
+        });
+        var selected = snapshot == head.snapshot() ? head
+                : lookup(session, head.key().table(), OptionalLong.of(snapshot)).orElseThrow();
+        if (!selected.tableUuid().equals(head.tableUuid()) || !selected.tableRoot().equals(head.tableRoot())) {
+            throw new IllegalStateException("Iceberg table changed during snapshot selection");
+        }
+        if (IcebergTableHandle.READ_MODE_INCREMENTAL.equals(requested.readMode())) {
+            throw new UnsupportedOperationException("Retained Iceberg publication needs one snapshot");
+        }
+        return withTable(selected, table -> IcebergReadBinder.bindRetainedData(table, requested, selected.membershipDigest()));
+    }
+}

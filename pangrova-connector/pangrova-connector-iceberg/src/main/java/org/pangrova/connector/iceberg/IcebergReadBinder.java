@@ -86,17 +86,21 @@ final class IcebergReadBinder {
 
     static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,
             Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
-        return bindData(table, handle, beforeSnapshotBinding, null);
+        return bindData(table, handle, beforeSnapshotBinding, null, null);
     }
 
     /** Reuses the encodings produced from the same query-owned JDBC table during discovery. */
     static ConnectorReadSelection bindDiscoveredData(Table table, IcebergTableHandle discovered,
             IcebergTableHandle selected, Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
-        return bindData(table, selected, beforeSnapshotBinding, discovered);
+        return bindData(table, selected, beforeSnapshotBinding, discovered, null);
+    }
+
+    static ConnectorReadSelection bindRetainedData(Table table, IcebergTableHandle handle, String membership) {
+        return bindData(table, handle, null, null, membership);
     }
 
     private static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,
-            Consumer<Optional<TableIdentity>> beforeSnapshotBinding, IcebergTableHandle discovered) {
+            Consumer<Optional<TableIdentity>> beforeSnapshotBinding, IcebergTableHandle discovered, String membership) {
         var capturedMetadata = metadata(table);
         String currentSchemaJson = discovered == null ? null : discovered.schemaJson();
         if (beforeSnapshotBinding != null) {
@@ -108,7 +112,10 @@ final class IcebergReadBinder {
         String identity = identity(capturedMetadata, snapshot);
         var properties = new LinkedHashMap<>(table.properties());
         properties.put(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
-        var readSchema = IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson);
+        properties.remove(IcebergAcceptedReads.MEMBERSHIP_PROPERTY);
+        if (membership != null) properties.put(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, membership);
+        var readSchema = membership == null ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
+                : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);
         var declaration = IcebergCatalogTables.readDeclaration(handle, readSchema);
         var schema = readSchema.schema();
         var schemaIdentity = declaration.declarationEvidence() == TableDeclarationEvidence.EXACT

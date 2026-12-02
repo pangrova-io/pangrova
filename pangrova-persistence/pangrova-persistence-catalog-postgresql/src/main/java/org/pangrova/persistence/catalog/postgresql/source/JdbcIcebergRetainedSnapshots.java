@@ -2,6 +2,9 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
@@ -9,12 +12,69 @@ import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.UUID;
 
 /** Reopens immutable Iceberg membership inside the host's authorized read transaction. */
 @Internal
 public final class JdbcIcebergRetainedSnapshots {
     private JdbcIcebergRetainedSnapshots() {}
+
+    static Optional<RetainedIcebergSnapshot> select(Connection c, SourceCatalogDeployment deployment,
+            SourceTableKey key, OptionalLong selected) throws SQLException {
+        JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, deployment);
+        if (!"iceberg".equals(declaration.provider())) throw new IllegalArgumentException("Expected Iceberg deployment");
+        // Legacy catalogs may use a different database or a different SDK schema. Probe only the
+        // local publication tables until the exact managed table has an accepted publication here.
+        UUID controlTable;
+        UUID tableUuid;
+        try (var find = c.prepareStatement("""
+                SELECT t.table_id, t.format_table_uuid
+                FROM table_control_name_reservation n JOIN table_control_registry t ON t.table_id=n.table_id
+                WHERE n.catalog_name=? AND n.schema_name=? AND n.table_name=?
+                  AND t.catalog_incarnation_id=? AND t.catalog_revision=?
+                  AND EXISTS (SELECT 1 FROM iceberg_catalog_publications a
+                    JOIN write_commit_reserved_objects s ON s.reservation=a.metadata_slot
+                    WHERE s.control_table_id=t.table_id)
+                FOR SHARE OF t,n
+                """)) {
+            find.setString(1, deployment.catalog());
+            find.setString(2, key.table().schema());
+            find.setString(3, key.table().table());
+            find.setString(4, deployment.incarnation());
+            find.setLong(5, deployment.revision());
+            try (var rows = find.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                controlTable = rows.getObject(1, UUID.class);
+                tableUuid = UUID.fromString(rows.getString(2));
+                if (rows.next()) throw new IllegalStateException("Ambiguous Iceberg control table");
+            }
+        }
+        JdbcIcebergCatalogPublication.sameCatalog(c, declaration);
+        long head;
+        try (var read = c.prepareStatement("""
+                SELECT a.snapshot_id FROM iceberg_tables t
+                JOIN write_commit_reserved_objects s ON s.uri=t.metadata_location AND s.control_table_id=?
+                JOIN iceberg_catalog_publications a ON a.metadata_slot=s.reservation
+                WHERE t.catalog_name=? AND t.table_namespace=? AND t.table_name=?
+                  AND (t.iceberg_type='TABLE' OR t.iceberg_type IS NULL)
+                FOR SHARE OF t
+                """)) {
+            read.setObject(1, controlTable);
+            read.setString(2, deployment.catalog());
+            read.setString(3, key.table().schema());
+            read.setString(4, key.table().table());
+            try (var rows = read.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Iceberg JDBC pointer has no accepted publication");
+                head = rows.getLong(1);
+                if (rows.next()) throw new IllegalStateException("Ambiguous Iceberg JDBC pointer");
+            }
+        }
+        var result = load(c, declaration, key.tenant(), controlTable, tableUuid, selected.orElse(head));
+        return Optional.of(result.forRead(declaration));
+    }
 
     public static IcebergCatalogPublication.Retained load(Connection c, SourceCatalogDeclaration declaration,
             String tenant, UUID controlTable, UUID tableUuid, long snapshot) throws SQLException {

@@ -329,7 +329,7 @@ final class JdbcIcebergCatalogPublication {
     }
 
     /** SDK V1 same-database catalog only; arbitrary external JDBC or search-path overrides are not atomic. */
-    private static String sameCatalog(Connection c, SourceCatalogDeclaration declaration) throws SQLException {
+    static String sameCatalog(Connection c, SourceCatalogDeclaration declaration) throws SQLException {
         var properties = declaration.properties();
         String declared = properties.get("uri");
         String live = c.getMetaData().getURL();

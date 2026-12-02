@@ -1,5 +1,7 @@
 package org.pangrova.connector.iceberg;
 
+import java.util.function.Supplier;
+import java.util.Map;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
@@ -16,17 +18,17 @@ final class IcebergTableStatisticsReader {
     private IcebergTableStatisticsReader() {}
 
     /** Reads table statistics for the selected snapshot of the given table. */
-    static TableStatistics read(IcebergCatalogTables catalogTables,
+    static TableStatistics read(Supplier<Table> selected,
                                 IcebergTableHandle handle,
                                 ConnectorSession session,
                                 IcebergSnapshotPinManager pinManager,
                                 CatalogExceptionClassifier exceptionClassifier) {
         String tableId = handle.schemaName() + "." + handle.tableName();
         try {
-            Table icebergTable = catalogTables.resolveTable(handle);
+            Table icebergTable = selected.get();
             Snapshot snapshot = IcebergReadBinder.selectedSnapshot(icebergTable, handle);
             if (snapshot == null) {
-                return new TableStatistics(0, 0, 0, java.util.Map.of());
+                return new TableStatistics(0, 0, 0, Map.of());
             }
             // Pin the snapshot for the current query to ensure consistent reads
             String queryId = session.getProperties().get("queryId");

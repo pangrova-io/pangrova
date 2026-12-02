@@ -1,5 +1,7 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.common.enums.StorageType;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
 
@@ -99,7 +101,14 @@ public class IcebergConnectorFactory implements ConnectorFactory {
         try {
             boolean exactTableNameLookup = catalog.getClass() == JdbcCatalog.class
                     && properties.getOrDefault("uri", "").startsWith("jdbc:postgresql:");
-            return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys, exactTableNameLookup);
+            var accepted = IcebergAcceptedReads.NONE;
+            if (IcebergS3Storage.isS3(properties) && context != null && context.managedSourceCatalog().isPresent()) {
+                var profile = IcebergStorageProfile.from(properties.get("warehouse"),
+                        StorageType.S3, properties);
+                accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
+                        S3ObjectStoreAccessorProvider.explicit(profile));
+            }
+            return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys, exactTableNameLookup, accepted);
         } catch (RuntimeException | Error failure) {
             if (fileIO != null) ResourceCloser.closeOnFailure(failure, fileIO);
             if (catalog instanceof AutoCloseable owned) ResourceCloser.closeOnFailure(failure, owned);
