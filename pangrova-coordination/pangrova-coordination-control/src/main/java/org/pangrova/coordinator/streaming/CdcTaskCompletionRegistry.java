@@ -99,7 +99,10 @@ public final class CdcTaskCompletionRegistry {
 
         /** Retires only an actual terminal consumed and checked by the batch owner. */
         void retireCompletedTask(CompletedTask consumed) {
-            if (consumed == null || terminal.getNow(null) != consumed) {
+            // Completion is monotonic. Only a normally completed future can
+            // deliver the consumed terminal; joining it cannot block.
+            if (consumed == null || !terminal.isDone() || terminal.isCompletedExceptionally()
+                    || terminal.join() != consumed) {
                 throw new IllegalArgumentException("CDC waiter did not deliver the consumed terminal");
             }
             tracker.unregisterRecordedDrainedTask(taskId);

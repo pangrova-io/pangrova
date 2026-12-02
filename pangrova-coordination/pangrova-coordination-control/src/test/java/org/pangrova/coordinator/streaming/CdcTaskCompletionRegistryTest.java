@@ -22,20 +22,19 @@ class CdcTaskCompletionRegistryTest {
         var expected = request();
         String queryId = expected.taskRequest().getAttempt().getQueryOrJobId();
         String taskId = expected.taskRequest().getAttempt().getTaskId();
-        tracker.registerTask(queryId, taskId);
-        tracker.registerTaskRequest(taskId, expected);
-        tracker.bindDispatchTarget(expected, org.pangrova.coordinator.worker.TestWorkerInfoBuilder
-                .active("worker-1", "worker-host", 8080, 9090));
-        tracker.enterTaskDispatch(expected);
-        tracker.markScheduled(queryId, taskId);
+        registerDispatched(tracker, expected);
         var registry = new CdcTaskCompletionRegistry(tracker);
         var report = report(expected);
         var running = new TaskStatusReport(taskId, queryId, report.stageId(), report.partitionId(),
                 report.taskType(), report.workerId(), "RUNNING", null, null, null, 1, 1, null, null,
                 report.attempt(), null);
 
+        var unconsumed = new CdcTaskCompletionRegistry.CompletedTask(expected, report);
         try (var waiter = registry.registerWaiter(taskId)) {
             assertThat(registry.activeWaiterCount()).isOne();
+            assertThatThrownBy(() -> waiter.retireCompletedTask(unconsumed))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(tracker.getTaskRequest(taskId)).isEqualTo(expected);
             assertThatThrownBy(() -> registry.registerWaiter(taskId))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("already has a local waiter");
             assertThat(registry.accept(expected, running, Optional.empty())).isTrue();
@@ -47,11 +46,53 @@ class CdcTaskCompletionRegistryTest {
             assertThat(completed).isEqualTo(new CdcTaskCompletionRegistry.CompletedTask(expected, report));
             assertThat(tracker.getTaskState(queryId, taskId).name()).isEqualTo("FINISHED");
             completed.requirePlannedTask(expected.taskRequest());
+            assertThatThrownBy(() -> waiter.retireCompletedTask(unconsumed))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThat(tracker.getTaskRequest(taskId)).isEqualTo(expected);
             waiter.retireCompletedTask(completed);
         }
         assertThat(registry.activeWaiterCount()).isZero();
         assertThat(tracker.isRetiredDrainedAttempt(queryId, taskId, report.attempt())).isTrue();
         assertThat(tracker.acknowledgesExecutionDrain(report)).isTrue();
+    }
+
+    @Test
+    void cancelledWaiterCannotRetireLateDrainOwnedByTrackedExecution() {
+        var tracker = new CoordinatorTaskTracker();
+        var expected = request();
+        String queryId = expected.taskRequest().getAttempt().getQueryOrJobId();
+        String taskId = expected.taskRequest().getAttempt().getTaskId();
+        registerDispatched(tracker, expected);
+        var registry = new CdcTaskCompletionRegistry(tracker);
+        var report = report(expected);
+        var terminal = new CdcTaskCompletionRegistry.CompletedTask(expected, report);
+        var waiter = registry.registerWaiter(taskId);
+        waiter.close();
+
+        assertThat(registry.activeWaiterCount()).isZero();
+        assertThatThrownBy(() -> waiter.retireCompletedTask(terminal))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(tracker.executionDrainReceipt(taskId)).isEmpty();
+
+        assertThat(registry.accept(expected, report, canonical(expected))).isTrue();
+        assertThat(registry.activeWaiterCount()).isZero();
+        assertThat(tracker.executionDrainReceipt(taskId)).contains(canonical(expected));
+        assertThatThrownBy(() -> waiter.retireCompletedTask(terminal))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(tracker.getTaskRequest(taskId)).isEqualTo(expected);
+        assertThat(tracker.isRetiredDrainedAttempt(queryId, taskId, report.attempt())).isFalse();
+    }
+
+    private static void registerDispatched(CoordinatorTaskTracker tracker, SubmitTaskRequest expected) {
+        var attempt = expected.taskRequest().getAttempt();
+        String queryId = attempt.getQueryOrJobId();
+        String taskId = attempt.getTaskId();
+        tracker.registerTask(queryId, taskId);
+        tracker.registerTaskRequest(taskId, expected);
+        tracker.bindDispatchTarget(expected, org.pangrova.coordinator.worker.TestWorkerInfoBuilder
+                .active("worker-1", "worker-host", 8080, 9090));
+        tracker.enterTaskDispatch(expected);
+        tracker.markScheduled(queryId, taskId);
     }
 
     private static SubmitTaskRequest request() {
