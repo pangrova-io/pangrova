@@ -72,6 +72,13 @@ contracts, not bundled model services. See
 5. Retain live dependencies and reclaim exact revisions only after verified
    ownership, reachability and drain. Preserve uncertain receipts for reconciliation.
 
+Materialized Dataset reclamation now seals original export receipts, including
+zero-row files, and processes four objects per page. A PostgreSQL test retired
+257 objects in 65 pages and verified indexed lookups on the last page. After a
+restart the Coordinator honors the stored retry time. A pre-V240 publication
+requires one bounded verification of its original manifest before indexed
+reclamation. [Dataset lifecycle](../architecture/training-dataset-read-adr.md)
+
 ### Python and training contracts
 
 Expose authenticated parameterized SQL, bounded Arrow batches and file reads,
