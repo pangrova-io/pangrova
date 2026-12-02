@@ -39,6 +39,7 @@ public interface FederatedCatalog extends AutoCloseable {
         throw new UnsupportedOperationException("Catalog does not support push change notifications");
     }
 
+    /** Releases this instance's resources; a failed close must permit a sequential retry. */
     @Override
     void close();
 }

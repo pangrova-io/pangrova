@@ -65,5 +65,9 @@ public interface CatalogHandle {
 
     CatalogHealthStatus checkHealth();
 
+    /**
+     * Releases resources of this exact handle. A failed invocation retains cleanup ownership;
+     * implementations must permit a sequential retry without releasing already-closed resources again.
+     */
     void shutdown();
 }

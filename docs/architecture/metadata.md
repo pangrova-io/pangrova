@@ -316,6 +316,14 @@ same transaction. Registration compensates a handle creation failure only after
 the database acknowledged the save, using that same compare-and-delete operation.
 An unconfirmed save leaves durable state for reconciliation. Reconciliation
 replaces a local handle when the stored incarnation or revision changes.
+An acknowledged ALTER or DROP is not rolled back or reported as failed because
+the obsolete provider cannot close. Queries retain the exact obsolete handle
+until their last lease ends; an unleased handle transfers to a local retirement
+queue keyed by object identity, not catalog name. The coordinator's health
+scheduler retries a bounded FIFO batch, independently of leadership, until
+shutdown succeeds. Provider retirement failures identify the exact incarnation
+and revision in logs; they never re-admit an obsolete handle or change durable
+catalog state.
 
 
 
