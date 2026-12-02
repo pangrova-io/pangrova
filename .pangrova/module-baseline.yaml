@@ -4588,9 +4588,9 @@ artifacts:
       pangrova-shuffle-api: compile
       pangrova-shuffle-pangrova: runtime
       pangrova-streaming-api: compile
-      pangrova-streaming-formats-builtin: compile
+      pangrova-streaming-formats-builtin: runtime
       pangrova-streaming-pipeline: compile
-      pangrova-streaming-source-kafka: compile
+      pangrova-streaming-source-kafka: runtime
       pangrova-streaming-worker: compile
       pangrova-worker: compile
     imports:
@@ -4609,6 +4609,8 @@ artifacts:
         - pangrova-filesystem-api
         - pangrova-protocol
         - pangrova-server-bootstrap
+        - pangrova-streaming-api
+        - pangrova-streaming-pipeline
         - pangrova-worker
     exportedPackages:
       - org.pangrova.server.worker.embedding

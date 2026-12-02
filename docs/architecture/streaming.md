@@ -30,6 +30,13 @@ sidebar_label: "Streaming & CDC"
 > the streaming bootstrap; it does not own a second registration, scheduler or
 > offset/watermark store.
 
+Both Coordinator and Worker composition roots install the Kafka source and builtin
+Canal, Debezium, and Maxwell JSON decoders as runtime SPI providers. When CDC is
+configured for that role, startup discovers their factories through the same
+streaming registries; role compilation
+uses the streaming contracts and pipeline, not concrete source or format classes.
+This packaging boundary does not add a format or qualify a new ingestion path.
+
 The active maintenance Coordinator holds one dedicated PostgreSQL connection for
 stream definition notifications. The metadata JDBC endpoint must preserve
 PostgreSQL session semantics for this connection. The listener subscribes

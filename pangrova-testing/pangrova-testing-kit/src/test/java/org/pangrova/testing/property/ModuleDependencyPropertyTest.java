@@ -264,6 +264,20 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void cdcProvidersRemainRuntimePluginsOfServerRoles() {
+        Set<String> providers = Set.of("pangrova-streaming-source-kafka", "pangrova-streaming-formats-builtin");
+        for (String role : List.of("pangrova-server-worker", "pangrova-server-coordinator")) {
+            assertThat(MODEL.pomDependencies(role))
+                    .containsEntry("pangrova-streaming-api", "compile")
+                    .containsEntry("pangrova-streaming-source-kafka", "runtime")
+                    .containsEntry("pangrova-streaming-formats-builtin", "runtime");
+            assertThat(MODEL.imports(role).get("main")).doesNotContainAnyElementsOf(providers);
+            assertDeclaredClosureExcludes(role, providers, Set.of("compile", "provided"));
+        }
+        assertDeclaredClosureExcludes("pangrova-standalone", providers, Set.of("compile", "provided"));
+    }
+
+    @Test
     void workerFilesystemProvidersRemainRuntimePlugins() {
         Set<String> providers = Set.of("pangrova-filesystem-s3", "pangrova-filesystem-oss",
                 "pangrova-filesystem-local");
