@@ -57,11 +57,7 @@ collection still require a trusted service/descriptor authority from the securit
 assembly. An unbound accessor explicitly rejects these operations. Scheduled Native
 generation/rebuild entry points also reject missing current authorization; persisted
 DDL-era groups, bearer tokens or synthetic system principals are not a substitute.
-The Java index builder now fails the build when snapshot pinning fails, so that
-generation cannot publish READY. A durable connector pin implementation and
-persisted, currently reauthorized maintenance identity are still required before
-an index generation is durable across source snapshot expiration. Iceberg's
-query-scoped in-memory read pin is not an index-lifetime snapshot reference.
+Snapshot pinning failure blocks READY publication. The Native and scalar index paths have durable reservation, PINNED state, references and claimed release through their owner ledgers. This is distinct from query-local pins; provider retention authority and physical release still require qualification.
 Commit-triggered file statistics now propagate authorization denial so the durable
 commit-log entry remains pending instead of being acknowledged without statistics.
 When a table has no READY index, the index processor does not read connector
@@ -631,7 +627,7 @@ process tests also exercise Iceberg and Paimon recovery before Worker staging,
 after staging, during catalog publication, after publication with a PENDING
 intent, and after COMMITTED with a failed source-offset acknowledgement. The
 tests verify the original fingerprint when a durable intent exists, a single
-publication, and the exact acknowledged source offset. See [process acceptance](../testing/speculative-process-e2e.md#independent-cdc-and-cross-encoder-acceptance).
+publication, and the exact acknowledged source offset. See [process acceptance](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/testing/speculative-process-e2e.md#independent-cdc-and-cross-encoder-acceptance).
 
 One source batch must bind tenant,
 stream ID, source ownership epoch, exact topic/partition offset ranges, target table UUID,
@@ -771,10 +767,7 @@ publication is retried under the journal and deduplicated separately in `index_c
 This requires a catalog implementation that owns the atomic metadata-pointer update, such as a
 certified REST catalog service or a transactional catalog store. It cannot be implemented safely
 by adding a second control database beside an arbitrary Iceberg catalog: a fence check in one
-store and a metadata swap in another would recreate the same race. The current
-`DistributedWriteCommitContext` also lacks an owner-fence field; a future change must carry the
-existing execution-anchor epoch through the canonical v2 write contract, not introduce a
-connector-private protocol or a second write path.
+store and a metadata swap in another would recreate the same race. The current context supports a local publication claim, not the catalog-owned atomic fence described above. The missing cross-authority fence remains a separate qualification and design item.
 
 Acceptance requires real catalog-backed, two-process fault-injection tests (no mock or skipped
 commit path):
@@ -867,4 +860,4 @@ this is not an unbounded-scale recovery guarantee.
 | Commit concurrency | Add catalog-level durable per-write claim/fence that atomically prevents both an old timed-out commit and recovery from publishing, including empty overwrites; until then, do not claim exactly-once for ambiguous concurrent recovery |
 | Event delivery | Add failure-injection coverage across catalog commit, index-event persistence, journal ACK and recovery; the external catalog and metadata database do not share an atomic transaction |
 | Performance policy | Add threshold-based routing and benchmarks for coordinator-local vs distributed write choices |
-| Connector coverage | Keep Iceberg/Paimon as implemented connectors; add new connectors only with `finishDistributedWrite()` contract tests |
+| Connector coverage | Iceberg/Paimon and bounded managed Lance append/overwrite have distinct publication paths; qualify each format/operation through its actual connector commit contract |

@@ -5,13 +5,12 @@ description: "Prefix index for prefix-based string matching"
 
 # PREFIX Index
 
-A prefix index stores a fixed-length prefix of each string value, accelerating
-predicates that constrain the beginning of a string such as `LIKE 'abc%'`.
+The JVM PREFIX artifact stores fixed-length string prefixes. Its presence does not establish a Native indexed scan.
 
 ## When to Use
 
 - `LIKE 'prefix%'` anchored-prefix matching
-- Composite keys queried by their leading component
+- Single string columns; no composite leading-component guarantee
 - String columns where full values are too wide to index directly
 
 ## Syntax
@@ -32,10 +31,10 @@ WITH ('prefix.length' = '8');
 ## Query Behavior
 
 ```sql
--- Uses the prefix index
+-- Anchored-prefix SQL predicate
 SELECT * FROM prod.analytics.products WHERE product_id LIKE 'SKU-2025%';
 
--- Leading wildcard cannot use the prefix index
+-- Unanchored substring SQL predicate
 SELECT * FROM prod.analytics.products WHERE product_id LIKE '%2025';
 ```
 

@@ -262,49 +262,21 @@ public class QuotaAlertService {
 
 ## 5. Tenant Management SQL
 
+Tenant provisioning and metadata policy have their own control contracts;
+CREATE/ALTER/DROP/SHOW TENANT and the old usage-query sketches are not
+current public SQL. Membership statements use the admitted identity:
+
 ```sql
--- Create a tenant
-CREATE TENANT finance_team
-WITH (
-    max_memory = '20GB',
-    max_concurrent_queries = 20,
-    max_daily_scan_bytes = '10TB',
-    resource_pool = 'premium',
-    allowed_catalogs = ARRAY['iceberg'],
-    allowed_schemas = ARRAY['iceberg.finance.*']
-);
-
--- Modify tenant quota
-ALTER TENANT finance_team SET max_concurrent_queries = 30;
-ALTER TENANT finance_team SET resource_pool = 'default';
-
--- Suspend a tenant
-ALTER TENANT finance_team SET status = 'SUSPENDED';
-
--- Resume a tenant
-ALTER TENANT finance_team SET status = 'ACTIVE';
-
--- Delete a tenant
-DROP TENANT finance_team;
-
--- View tenants
-SHOW TENANTS;
-SHOW TENANT finance_team;
-
--- View tenant usage
-SELECT * FROM system.tenant_usage WHERE tenant_id = 'finance_team';
-
--- Add a user to a tenant
-GRANT TENANT finance_team TO USER alice WITH ROLE ADMIN;
-REVOKE TENANT finance_team FROM USER bob;
-
--- View tenant users
-SHOW USERS IN TENANT finance_team;
+GRANT TENANT finance_team TO alice;
+REVOKE TENANT finance_team FROM bob;
 ```
 
----
+Use existing provisioned tenants and identities, and follow the actual
+authorization and configuration requirements.
 
 ## 6. Configuration Summary
+
+The following YAML illustrates a target allocation model, not a runtime configuration contract. See [resource configuration](../configuration/resources.md) and [security](../configuration/security.md).
 
 ```yaml
 # multi-tenancy-config.yaml

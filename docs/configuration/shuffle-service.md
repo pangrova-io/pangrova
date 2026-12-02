@@ -313,4 +313,4 @@ releases its object pin before responding with `RESOURCE_EXHAUSTED`.
 **See also:** [Coordinator configuration](coordinator.md#coordinatorshuffle),
 [Worker configuration](worker.md#workershuffle),
 [Distributed architecture](../architecture/distributed.md),
-[Shuffle partition read measurement](../testing/shuffle-read-comparison.md)
+[Shuffle partition read measurement](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/testing/shuffle-read-comparison.md)

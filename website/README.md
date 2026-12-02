@@ -17,14 +17,12 @@ pnpm run typecheck
 pnpm run build
 ```
 
-The build first runs `pnpm run check:images`: regression tests and a scan of
+The build first runs `pnpm run check:docs`, followed by `pnpm run check:images`: regression tests and a scan of
 repository Markdown image references. Local images must exist and use relative
 paths that also resolve in GitHub previews; external image URLs are not fetched.
 Search uses a hash in the index filename rather than the query string so the
 index resolves in both GitHub Pages and `pnpm serve` under `/pangrova/`.
-Broken routes, Markdown targets and anchors fail the build. Navigation is owned
-by `sidebars.ts`; documentation format is described in
-[the documentation guide](../docs/contributing/documentation.md).
+Broken routes, Markdown targets and anchors fail the build. `docs-publication.json` is the explicit published source allowlist and editorial inventory. Each page has one audience and purpose; `sidebars.ts` owns navigation. The build rejects any unregistered, unsupported, draft, or unlisted file under `docs/`, with one explicit non-published exception for the existing recovery measurement tool. Repository-only engineering evidence belongs in `engineering-records/`, never in the public source root. Run `pnpm run check:docs` before the full build. See [the documentation guide](../docs/contributing/documentation.md) for the required semantic review checklist.
 
 `static/img/` is the shared image source for this site and the root README. The
 root README embeds `static/img/architecture-overview.png`; its editable source is

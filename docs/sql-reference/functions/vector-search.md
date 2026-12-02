@@ -146,7 +146,7 @@ CREATE INDEX [IF NOT EXISTS] index_name ON table_name(vector_column)
 
 | Property | Values | Default | Description |
 |----------|--------|---------|-------------|
-| `algorithm` | `'HNSW'`, `'IVFPQ'`, `'DISK_ANN'` | `'HNSW'` | Index algorithm |
+| `algorithm` | `'HNSW'`, `'IVF_PQ'`, `'DISK_ANN'` | `'HNSW'` | Canonical algorithms; IVFPQ is an alias |
 | `metric` | `'L2'`, `'COSINE'`, `'INNER_PRODUCT'` | `'L2'` | IVFPQ supports all three; DISK_ANN requires `L2` |
 | `max_connections` | Integer | 16 | HNSW: max edges per node |
 | `ef_construction` | Integer | 200 | HNSW: construction depth |
@@ -322,7 +322,7 @@ SELECT ... ORDER BY distance_func(...) ASC LIMIT k
 RERANK BY rerank_strategy [(ON (col1, col2, ...))];
 ```
 
-The RERANK BY clause specifies how to fuse scores from multiple retrieval sources.
+The clause describes retrieval combination or ranking. Examples below assume VECTOR(4) columns and the required source bindings. Provider-based reranking also requires an observed compatible external model.
 
 #### RRF (Reciprocal Rank Fusion)
 
@@ -334,7 +334,7 @@ Fuses candidates using the formula: `score(d) = sum(1 / (k + rank_i(d)))` where 
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(embedding, query_vec) ASC
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 20
 RERANK BY rrf(60);
 ```
@@ -350,7 +350,7 @@ Weighted linear combination of normalized scores from two sources.
 ```sql
 SELECT id FROM documents
 WHERE MATCH(content, 'search query')
-ORDER BY cosine_distance(embedding, query_vec) ASC
+ORDER BY cosine_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 20
 RERANK BY linear_combination(0.7, 0.3);
 ```
@@ -365,7 +365,7 @@ Re-scores top candidates using a cross-encoder model that jointly evaluates quer
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(embedding, query_vec) ASC
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 100
 RERANK BY cross_encoder('ms-marco-MiniLM', 20);
 ```
@@ -380,7 +380,7 @@ Applies multiple reranking strategies sequentially. Each stage refines the resul
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(embedding, query_vec) ASC
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 100
 RERANK BY cascade(rrf(60), cross_encoder('reranker-v2', 10));
 ```
@@ -392,7 +392,7 @@ The current collector rejects this multi-vector form; it is not a runnable examp
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(text_embedding, query_vec) ASC
+ORDER BY l2_distance(text_embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 20
 RERANK BY rrf(60) ON (text_embedding, image_embedding);
 ```

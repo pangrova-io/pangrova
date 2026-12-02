@@ -51,4 +51,4 @@ SELECT CAST(ARRAY[1, 2, 3] AS ARRAY(BIGINT)) FROM t;
 - "Truncate" = decimal portion is removed
 - "Parse" = string must be a valid representation of the target type
 - Invalid casts produce a runtime error
-- CAST targets: numeric types, BOOLEAN, DATE, TIMESTAMP, STRING/VARCHAR, DECIMAL/NUMERIC, UUID, and ARRAY/MAP/STRUCT. Vector and spatial types are not cast targets.
+- CAST targets include the documented numeric, BOOLEAN, DATE, TIMESTAMP, STRING/VARCHAR, DECIMAL/NUMERIC, UUID, VARBINARY and eligible ARRAY forms. TIMESTAMP_NS is not a current SQL CAST target. Parsed MAP/STRUCT type shapes do not establish supported CAST lowering. Vector and spatial types are not general cast targets.

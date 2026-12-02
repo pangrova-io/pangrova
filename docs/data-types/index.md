@@ -14,7 +14,7 @@ null semantics, connector mappings, and limits.
 | Group | Types | Notes |
 |---|---|---|
 | Numeric | [BOOLEAN](numeric/boolean.md), [TINYINT](numeric/tinyint.md), [SMALLINT](numeric/smallint.md), [INT / INTEGER](numeric/integer.md), [BIGINT](numeric/bigint.md), [FLOAT](numeric/float.md), [DOUBLE](numeric/double.md), [DECIMAL](numeric/decimal.md) | Integers have fixed widths; DECIMAL is exact up to precision 38 |
-| String | [VARCHAR](string/varchar.md) | UTF-8; `STRING` alias; `VARCHAR(n)` declares a maximum length |
+| String | [VARCHAR](string/varchar.md) | UTF-8; `STRING` alias; VARCHAR(n) syntax is accepted; SQL DDL does not preserve/enforce the length |
 | Date and time | [DATE](date-time/date.md), [TIMESTAMP](date-time/timestamp.md), [TIMESTAMP_NS](date-time/timestamp-ns.md), [literal-only types](date-time/literal-only-types.md) | TIME, TIMESTAMP WITH TIME ZONE, and INTERVAL are covered by the literal-only page |
 | Complex | [ARRAY](complex/array.md), [MAP](complex/map.md), [STRUCT](complex/struct.md) | Nested types are supported by the connectors declared on each page |
 | Binary | [Binary, FIXED, UUID](binary.md) | UUID remains distinct from VARBINARY and FIXED(16) |

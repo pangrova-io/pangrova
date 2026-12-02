@@ -5,13 +5,12 @@ description: "Key-value mapping type: declaration, access, nulls, and connector 
 
 # MAP
 
-`MAP` stores an unordered key-value mapping. Keys must be a primitive type; values may be
-any supported type, including nested ARRAY, MAP, and STRUCT values.
+MAP stores key/value mappings. Use portable non-null scalar keys; complex-key support depends on the connector and actual execution path. Values may include supported nested types.
 
 | Property | Value |
 |----------|-------|
 | Storage | Key-value mapping |
-| Key type | Primitive type only |
+| Key type | Non-null compatible keys; qualify nested key types separately |
 | Value type | Any supported type, including nested types |
 | Duplicate keys | Not representable; a mapping has at most one value per key |
 | Null values | Supported when the value type is nullable |
@@ -47,12 +46,11 @@ FROM configs
 WHERE settings['region'] = 'eu';
 ```
 
-A missing key yields `NULL`. Accessing a map that is itself `NULL` yields `NULL`. Use
-`IS NULL` when absence must be distinguished from an empty mapping.
+Missing-key access and a present NULL value both yield NULL. A NULL map is also distinct from an empty map; testing the container with IS NULL is not a membership test for a key.
 
 ## Functions and expansion
 
-Map construction, lookup, and membership helpers are listed in
+Map construction and lookup are documented in
 [Map functions](../../sql-reference/functions/map.md). `UNNEST(map)` expands entries in the
 `FROM` clause; see [table functions](../../sql-reference/functions/table-functions.md).
 

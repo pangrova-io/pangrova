@@ -314,7 +314,7 @@ Independent process tests exercise Kafka offsets with Paimon and Iceberg,
 including Worker loss after staging, a MAINTENANCE Coordinator restart after
 catalog publication, and acknowledgement after snapshot visibility. See
 [distributed writes](distributed-writes.md#worker-cdc-publication-and-recovery)
-and the [execution evidence](../development/execution-backlog.md#implementation-evidence).
+and the [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/development/execution-backlog.md#implementation-evidence).
 
 The elected Coordinator reconciles running stream definitions every five seconds.
 CREATE writes a complete running definition in one insert. ALTER and DROP advance
@@ -478,27 +478,17 @@ record's format.
 
 ### 3.2 Incremental Query SQL
 
+For a retained eligible append-only source, the current SQL uses:
+
 ```sql
--- Iceberg incremental query (snapshot-based)
 SELECT * FROM iceberg.db.orders
-FOR SYSTEM_VERSION BETWEEN 100 AND 105;
-
--- Iceberg incremental query (time-based)
-SELECT * FROM iceberg.db.orders
-FOR SYSTEM_TIME BETWEEN '2024-01-01 00:00:00' AND '2024-01-02 00:00:00';
-
--- Paimon Changelog read
-SELECT * FROM paimon.db.orders$changelog
-WHERE _commit_time > '2024-01-01 00:00:00';
-
--- Incremental read (read only newly added data)
-SELECT * FROM iceberg.db.orders
-INCREMENTAL SINCE SNAPSHOT 100;
-
--- Streaming consumption (continuous read)
-SELECT * FROM iceberg.db.orders
-STREAMING START FROM SNAPSHOT 100;
+CHANGES BETWEEN SNAPSHOT 100 AND 105;
 ```
+
+Replace sample numbers with actual retained snapshots. Iceberg and Paimon
+have distinct eligible commit/ancestry constraints; this is not arbitrary
+change-log or continuous-read SQL. See [Versioning](../sql-reference/versioning.md).
+The following incremental planning sketches do not expand the public contract.
 
 ### 3.3 Incremental Query Implementation
 

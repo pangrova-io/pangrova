@@ -6,7 +6,7 @@ sidebar_label: "Caching (Target)"
 
 # Pangrova — Caching Target Architecture
 
-> **Status.** Draft target architecture. The implementation includes Velox Native caching, Worker eviction and locality, and a separate Coordinator cache for federation metadata. The RAM/SSD manager and prefetch controller below describe the proposed Native design.
+> **Status.** Target architecture. The implementation includes Velox Native caching, Worker eviction and locality, and a separate Coordinator cache for federation metadata. The RAM/SSD manager and prefetch controller below describe the proposed Native design.
 
 > **Summary.** Target design for multi-tier caching and smart prefetch.
 
@@ -825,9 +825,9 @@ While §1–§13 cover the **data cache** (Worker-side, caching file data blocks
 
 ![Coordinator](../../website/static/img/diagrams/generated/caching-21-222deac28a.svg)
 
-**Design Rationale**: BI dashboards and reporting tools execute the same parameterized SQL patterns thousands of times per hour. Each execution pays the full 50–200ms Calcite optimization cost (ANTLR4 parsing → Calcite validation → HepPlanner → VolcanoPlanner → Substrait conversion). For queries completing in < 500ms, optimization overhead is 10–40% of total latency.
+**Design Rationale**: BI dashboards and reporting tools execute the same parameterized SQL patterns thousands of times per hour. Planning consumes resources; reducing repeated planning is a design goal. The proportion and latency require measured workloads rather than fixed claims.
 
-**Two-Level Cache**:
+**Proposed two-level cache (illustrative sizing, not measured runtime values)**:
 
 | Level | Backend | Capacity | Scope | Latency |
 |-------|---------|----------|-------|---------|

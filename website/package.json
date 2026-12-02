@@ -5,7 +5,8 @@
   "scripts": {
     "docusaurus": "docusaurus",
     "start": "docusaurus start",
-    "build": "npm run check:images && docusaurus build",
+    "build": "npm run check:docs && npm run check:images && docusaurus build",
+    "check:docs": "node --test scripts/check-doc-publication.test.mjs && node scripts/check-doc-publication.mjs",
     "check:images": "node --test scripts/check-doc-images.test.mjs && node scripts/check-doc-images.mjs",
     "swizzle": "docusaurus swizzle",
     "deploy": "docusaurus deploy",

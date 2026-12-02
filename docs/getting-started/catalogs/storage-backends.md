@@ -1,16 +1,20 @@
 ---
 title: "Storage Backends"
-description: "S3, HDFS, and local filesystem warehouse configuration"
+description: "Choose S3-compatible, HDFS, or local warehouse storage according to connector and runtime support."
 ---
 
 # Storage Backends
 
-Warehouse storage backends supported by both connectors.
-
+Warehouse support depends on the table format, SDK, Native read path, write
+path, and file/index lifecycle. Read the individual
+[Iceberg](../connectors/iceberg.md), [Paimon](../connectors/paimon.md), and
+[Lance](../connectors/lance.md) guides before selecting a warehouse.
 
 ## Storage Backends
 
-Both connectors support multiple storage backends:
+The following examples describe warehouse configuration, not blanket
+qualification for every operation. Lance documents its own S3 and local
+warehouse schemes; HDFS is not a Lance warehouse option.
 
 ### Amazon S3
 
@@ -21,6 +25,15 @@ properties:
   s3.access-key-id: "${AWS_ACCESS_KEY_ID}"
   s3.secret-access-key: "${AWS_SECRET_ACCESS_KEY}"
 ```
+
+### Alibaba Cloud OSS
+
+For deployments using the OSS S3-compatible access path, review
+[connector storage configuration](../../configuration/connectors.md#alibaba-cloud-oss).
+An S3-compatible configuration does not itself establish Native OSS parity or
+qualify index, file and snapshot cleanup. See
+[filesystem ownership](../../architecture/file-storage.md) for storage paths
+and provider boundaries.
 
 ### HDFS
 

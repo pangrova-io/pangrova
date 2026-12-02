@@ -131,7 +131,7 @@ FROM prod.analytics.orders;
 
 ## Aggregate Window Functions
 
-All aggregate functions can be used as window functions:
+Common supported aggregate window examples use SUM, AVG, and COUNT. Other shapes require a supported mapping and frame. Add a unique tie-breaker to ORDER BY for deterministic positional or ranking results:
 
 ```sql
 SELECT order_date, amount,

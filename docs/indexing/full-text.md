@@ -38,7 +38,7 @@ WITH ('analyzer' = 'standard-v1');
 
 `MATCH(column, 'query')` returns BOOLEAN and acts as a filter. Use
 `BM25_SCORE(column, 'query')` when a DOUBLE score is needed; in `SELECT` it
-exposes the relevance score for ordering.
+exposes a materialized score for an eligible bound retrieval plan. BM25_SCORE requires a compatible positive MATCH conjunct, identical literal text and a qualified index/retrieval binding.
 
 ```sql
 -- Keyword filter
@@ -57,7 +57,6 @@ LIMIT 10;
 ## Notes
 
 - The query text is tokenized with the same analyzer configured on the index.
-- `MATCH()` is recognized during planning and rewritten into a full-text scoring
-  node; multi-term queries merge posting lists before scoring.
+- Inspect actual plan and generation binding; recognized syntax or a READY descriptor alone does not prove use of the artifact.
 
 **See Also:** [Index DDL](index-ddl.md), [Vector Search](../sql-reference/functions/vector-search.md) for hybrid full-text + vector retrieval

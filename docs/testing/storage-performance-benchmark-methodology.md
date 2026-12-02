@@ -1,3 +1,8 @@
+---
+title: "Multimodal storage benchmark methodology"
+description: "Equivalent storage, bounded streaming and resource-isolation benchmarks for the packaged runtime"
+---
+
 # AI-native multimodal storage performance: real comparison protocol
 
 Scope: storage data management, scanning, projection, immutable file references, large binary/range transfer and resource isolation. No model serving, training, or synthetic inference metrics. Do not advertise industry-leading performance until a comparable workload is measured on actual packaged Native processes.

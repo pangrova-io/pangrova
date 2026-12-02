@@ -5,15 +5,14 @@ description: "Governed multimodal file references and HTTPS import requirements"
 
 # FILE
 
-`FILE` stores a governed reference to an object, rather than embedding the full
-payload in every table row.
+FILE stores object-reference metadata rather than the payload in every row. Distinguish external references from opaque governed helper outputs. DDL accepts EXTERNAL (default) and MANAGED markers with the same five fields; a managed-copy import lifecycle is not implemented in main.
 
 | Property | Value |
 |----------|-------|
 | Storage | STRUCT (claim-check pattern) |
 | Internal | `ROW<uri VARCHAR, mime_type VARCHAR, size BIGINT, checksum VARCHAR, created_at TIMESTAMP>` |
 | URI | Opaque `pangrova-blob://` reference returned by governed storage |
-| Use case | Input to a configured model capability that supports the file's modality |
+| Use case | File metadata and optional configured model-capability access, subject to the provider contract |
 
 The Worker publishes the object and receives a governed `BlobReference` before
 encoding the SQL row. Model functions decode its URI, MIME type, size, and

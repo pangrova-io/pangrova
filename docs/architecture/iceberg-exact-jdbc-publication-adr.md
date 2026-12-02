@@ -1,3 +1,8 @@
+---
+title: "Exact Iceberg JDBC Publication"
+description: "Private same-database publication cohort, transaction invariants, and current qualification limits"
+---
+
 # Private exact Iceberg JDBC publication
 
 The write commit journal remains the logical operation authority. V192 retains the original

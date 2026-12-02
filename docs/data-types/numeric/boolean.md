@@ -17,8 +17,7 @@ type of comparisons and the input type of `WHERE`, `HAVING`, and conditional exp
 
 ## Three-valued logic
 
-`NULL` is not `FALSE`. A predicate over a `NULL` operand evaluates to `NULL`, and a row is
-returned by `WHERE` only when the predicate is `TRUE`.
+NULL is not FALSE. Ordinary comparisons with NULL yield UNKNOWN, while IS NULL, IS NOT TRUE, TRUE OR NULL and FALSE AND NULL have their specific truth rules. WHERE returns rows only when its predicate is TRUE.
 
 ```sql
 SELECT id

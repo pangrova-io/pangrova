@@ -1280,7 +1280,7 @@ pangrova-schema-migrations/  # sole canonical initialization resource bundle
 
 This is the currently implemented ownership, not a claim that all Metadata adapters,
 graph providers or Coordinator assembly have reached their final locations. The
-[modularization ADR](domain-modularization-adr.md) defines the complete target and the
+[modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/architecture/domain-modularization-adr.md) defines the complete target and the
 current tests and `.pangrova/modules.yaml` record the verified state.
 
 ## 12. Observability Integration

@@ -11,6 +11,7 @@ description: "Fixed-dimension embedding vector type"
 | Storage | Fixed-dimension floating-point vector |
 | Default element | `FLOAT` (32-bit) |
 | Optional element | `DOUBLE` (64-bit) |
+| Dimension | 1–65535; actual connector and Native shape limits still apply |
 | Use case | Embedding vectors for similarity search |
 
 **Declaration:**
@@ -19,18 +20,16 @@ description: "Fixed-dimension embedding vector type"
 CREATE TABLE articles (
     id BIGINT,
     content VARCHAR,
-    embedding VECTOR(1024),         -- 1024-dim float vector
-    precise_emb VECTOR(768, DOUBLE)  -- 768-dim double vector
+    embedding VECTOR(3),
+    precise_emb VECTOR(3, DOUBLE)
 );
 ```
 
-**Construction:** the examples below use `...` to abbreviate vector coordinates.
-Replace it with actual numeric elements so the array length matches the declared
-dimension; `...` is not executable SQL.
+**Construction:** use an array with exactly three elements and explicit FLOAT typing for this vector.
 
 ```sql
 -- Vectors are constructed using ARRAY literal syntax
-INSERT INTO articles (id, embedding) VALUES (1, ARRAY[0.1, 0.2, 0.3, ...]);
+INSERT INTO articles (id, embedding) VALUES (1, CAST(ARRAY[0.1, 0.2, 0.3] AS ARRAY(FLOAT)));
 ```
 
 **Query results:** `AI_EMBED` result columns retain their selected model's
@@ -43,13 +42,13 @@ no vector extension metadata.
 **Distance Functions:**
 
 ```sql
-SELECT id, l2_distance(embedding, ARRAY[...]) AS dist
+SELECT id, l2_distance(embedding, CAST(ARRAY[0.1, 0.2, 0.3] AS ARRAY(FLOAT))) AS dist
 FROM articles
-ORDER BY l2_distance(embedding, ARRAY[...]) ASC
+ORDER BY l2_distance(embedding, CAST(ARRAY[0.1, 0.2, 0.3] AS ARRAY(FLOAT))) ASC
 LIMIT 10;
 ```
 
-**Index:**
+**Index:** Creating an index does not guarantee query acceleration; verify eligible shape, artifact generation and actual binding.
 
 ```sql
 CREATE INDEX idx_emb ON articles(embedding)
