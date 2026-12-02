@@ -152,11 +152,13 @@ row-group tests verify the selected rows across splits. Public SQL tests
 compare published DiskANN results with an independent recall calculation
 and exercise filtering and duplicate physical rows.
 
-RRF and linear fusion charge ranking scratch allocations to the Velox
-operator pool. Ranking releases input batches with no selected rows, and
-cancellation releases pending winners. Tests cover both algorithms and a
-Velox task cancelled between output batches. Full memory accounting, spill
-and multi-task resource isolation remain open.
+RRF and linear fusion charge retained input batches, encoded keys and ranking
+scratch to the operator and task candidate-byte limits. Tests cover shared
+grants across operator pools, a task cancelled between output batches and
+concurrent tasks where one exhausts its grant while another finishes. Ranking
+releases batches with no selected rows, and cancellation releases pending
+winners. Spill, end-to-end resource isolation under load and full accounting
+of transient allocations remain open.
 
 Qualify incremental index publication, coverage, freshness, and supported
 scalar/vector/text/hybrid plans. Reuse durable versioned publication for
