@@ -1,4 +1,7 @@
 #include "engine/resource/ScopedArtifactStorage.h"
+#ifdef PANGROVA_LINK_OSS_READER
+#include "engine/resource/oss/OssScopedVersionReader.h"
+#endif
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/split/ExactSourceIdentity.h"
 
@@ -115,9 +118,13 @@ std::unique_ptr<ScopedObjectVersionReader> ScopedArtifactStorage::openSourceRead
   const auto source = split::requireExactSourceIdentity(selected);
   (void)split::requireExactSourceStorageRoute(source, storage, tenant);
   if (source.provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS) {
-    // There is no Rust/S3 fallback, no artifact write capability and no
-    // default installation of this provider. The qualified owner is local.
-    if (!ossProvider) throw std::invalid_argument("Native OSS exact source provider is unavailable");
+    if (!ossProvider) {
+#ifdef PANGROVA_LINK_OSS_READER
+      return openPrivateOssSourceReader(selected, storage, tenant);
+#else
+      throw std::invalid_argument("Native OSS exact source provider is unavailable");
+#endif
+    }
     auto reader = ossProvider(selected, storage, tenant);
     if (!reader) throw std::invalid_argument("Native OSS exact source provider returned no reader");
     return reader;

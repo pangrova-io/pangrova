@@ -6,8 +6,10 @@ for [V4 signing](https://www.alibabacloud.com/help/en/oss/developer-reference/ad
 and libcurl for bounded HTTPS transport. It compiles the actual private
 `OssScopedVersionReader` provider implementation against the existing
 `ScopedObjectVersionReader` SPI and canonical DataSplit/Worker-local storage
-types. The default Worker build and public Native dispatch **do not** link or
-select this provider. No cloud credentials or cloud requests are required.
+types. The standalone fixture uses local test credentials and a local HTTPS endpoint.
+To compile the signer into the Worker, configure its normal Native build with
+`-DPANGROVA_LINK_OSS_READER=ON`. The option defaults to OFF. SQL admission
+still depends on the connector and Worker capability contract.
 
 ## Run
 
@@ -91,10 +93,10 @@ initialization state after each release, exercises rejection of an externally
 owned SDK, and completes a verified TLS connection on an independently owned
 libcurl handle after the readers close.
 
-The default Native C++ engine source group compiles `.cpp` files; this
-private `.cc` provider is explicitly compiled only by the qualification
-script. The shared SPI is the same one used by the private S3 reader;
-neither ordinary task admission nor path-only caches/prefetch have changed.
+The qualification and opt-in Worker targets compile the same provider and use
+the same pinned SDK. In the opt-in Worker, the scoped source reader factory
+opens the signer for an exact OSS split after validating the local tenant and
+route. The default Worker requires an explicitly supplied provider.
 
 The official [OSS SDK overview](https://www.alibabacloud.com/help/en/oss/developer-reference/overview-63/)
 does not list a supported Rust SDK; C++ V2 is still described as preview in

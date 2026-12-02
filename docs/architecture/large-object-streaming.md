@@ -369,8 +369,9 @@ caller/task/credential deadlines, typed failures, cumulative task-budget
 admission and drain; the provider reports actual call start once. A caller
 using this lease must not also reserve the same range through
 `ExactSourceReadFile`. The old arbitrary relative-key/version OSS reader is
-removed, not retained as a second transport. The private OSS implementation
-does not link into the default Worker. The shared scoped source factory now
+removed, not retained as a second transport. A Worker built with `-DPANGROVA_LINK_OSS_READER=ON` includes the pinned
+OSS signer and can open an admitted OSS revision using its local storage binding.
+The option defaults to off. SQL admission for OSS requires separate qualification. The shared scoped source factory now
 selects the validated original provider before constructing any Rust S3
 context; OSS requires an explicitly supplied, process-local qualified reader
 capability, with no default or S3 fallback. In the OSS component, overlapping
