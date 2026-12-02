@@ -168,6 +168,18 @@ Returns retained snapshot metadata in the connector's schema. Iceberg exposes
 `snapshot_id`, `committed_at`, `operation` and `summary`; Paimon exposes
 `snapshot_id`, `commit_time`, `commit_kind`, manifest locations and record counts.
 
+Iceberg v2/v3 manifest-backed metadata tables accept a retained numeric snapshot
+ID with `FOR VERSION AS OF`. This selects the manifest list, live files, manifest
+entries or partition aggregates from that snapshot. An unavailable snapshot
+raises an error. Receipt-backed S3 Iceberg tables currently support historical
+data queries only. Their historical manifest metadata queries require original
+manifest versions and are rejected.
+
+```sql
+SELECT path, length
+FROM prod.analytics.orders$manifests FOR VERSION AS OF 123456789;
+```
+
 ### SHOW FILES
 
 ```sql

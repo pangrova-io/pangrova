@@ -27,6 +27,7 @@ import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.pangrova.connector.api.metadata.SnapshotReference;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
+import org.pangrova.connector.api.metadata.table.RelationName;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -138,6 +139,45 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     }
 
     @Override
+    public ConnectorReadDiscovery discoverRelation(ConnectorSession session, String schema, RelationName relation) {
+        if (relation.metadataKind().isEmpty() || !usesManifestSnapshot(relation.metadataKind().orElseThrow())) {
+            return ConnectorMetadata.super.discoverRelation(session, schema, relation);
+        }
+        var kind = relation.metadataKind().orElseThrow();
+        final Table frozen;
+        try {
+            frozen = IcebergFileReadSelector.frozen(IcebergCatalogTables.resolveTable(
+                    catalog, TableIdentifier.of(schema, relation.base())));
+        } catch (NoSuchTableException absent) {
+            return null;
+        }
+        var base = IcebergTableHandleFactory.fromTable(schema, relation.base(), frozen);
+        return new ConnectorReadDiscovery(this, base, (bindingSession, selector, check) -> {
+            var selected = (IcebergTableHandle) selector;
+            requireSameTable(base, selected);
+            if (selected.snapshotId().isPresent() && acceptedReads.lookup(bindingSession,
+                    new SchemaTableName(schema, relation.base()), OptionalLong.empty()).isPresent()) {
+                throw new UnsupportedOperationException(
+                        "Historical Iceberg metadata requires original manifest versions for receipt-backed tables");
+            }
+            if (selected.incrementalRange().isPresent()) {
+                throw new UnsupportedOperationException("Iceberg metadata reads require a single snapshot");
+            }
+            if (check != null) {
+                check.accept(Optional.of(IcebergReadBinder.liveIdentity(currentMetadata(frozen))));
+            }
+            return IcebergReadBinder.bind(catalogTables, metadataHandle(kind, selected, frozen));
+        }, (type, refName) -> IcebergSnapshotResolver.resolveRefSnapshotId(frozen, type, refName));
+    }
+
+    private static boolean usesManifestSnapshot(MetadataTableKind kind) {
+        return switch (kind) {
+            case MANIFESTS, FILES, ENTRIES, PARTITIONS -> true;
+            default -> false;
+        };
+    }
+
+    @Override
     public ConnectorReadDiscovery discoverRead(ConnectorSession session, SchemaTableName name) {
         if (catalog.getClass() != JdbcCatalog.class || name.table().indexOf('$') >= 0) {
             return ConnectorMetadata.super.discoverRead(session, name);
@@ -240,6 +280,10 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
             return null;
         }
         var base = IcebergTableHandleFactory.fromTable(baseName.schema(), baseName.table(), table);
+        return metadataHandle(kind, base, table);
+    }
+
+    private ConnectorTableHandle metadataHandle(MetadataTableKind kind, IcebergTableHandle base, Table table) {
         return switch (kind) {
             case PARTITIONS -> IcebergPartitionReadSelector.select(catalogTables, base, table);
             case ENTRIES -> IcebergFileReadSelector.selectEntries(base, table);

@@ -4,6 +4,7 @@ import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -135,6 +136,36 @@ class IcebergManifestReadSelectorTest {
             assertThatThrownBy(() -> IcebergManifestReadSelector.validate(selected, table))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("bytes changed");
+        }
+    }
+
+    @Test
+    void explicitMetadataSnapshotDoesNotOpenTheCurrentManifestList() throws Exception {
+        try (var catalog = catalog()) {
+            var table = catalog.createTable(TableIdentifier.of("db", "historic"), SCHEMA,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            append(table);
+            var old = table.currentSnapshot();
+            append(table);
+            var head = table.currentSnapshot();
+            table.io().deleteFile(head.manifestListLocation());
+            var metadata = new IcebergMetadata(catalog, "catalog");
+            for (var kind : List.of(org.pangrova.connector.api.enums.MetadataTableKind.MANIFESTS,
+                    org.pangrova.connector.api.enums.MetadataTableKind.FILES,
+                    org.pangrova.connector.api.enums.MetadataTableKind.ENTRIES,
+                    org.pangrova.connector.api.enums.MetadataTableKind.PARTITIONS)) {
+                var relation = new org.pangrova.connector.api.metadata.table.RelationName(
+                        "historic", java.util.Optional.of(kind));
+                var discovery = metadata.discoverRelation(SESSION, "db", relation);
+                var selector = discovery.handle().withTimeTravelSnapshot(Long.toString(old.snapshotId()));
+                var binding = discovery.binder().bind(SESSION, selector, null);
+                assertThat(binding.snapshotId()).hasValue(old.snapshotId());
+                assertThat(binding.state()).isEqualTo(org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT);
+                metadata.validateReadBinding(SESSION, binding);
+                var missing = discovery.handle().withTimeTravelSnapshot(Long.toString(Long.MAX_VALUE));
+                assertThatThrownBy(() -> discovery.binder().bind(SESSION, missing, null))
+                        .hasMessageContaining("snapshot");
+            }
         }
     }
 

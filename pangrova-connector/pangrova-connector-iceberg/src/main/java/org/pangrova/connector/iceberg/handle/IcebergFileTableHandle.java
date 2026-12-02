@@ -48,6 +48,7 @@ public record IcebergFileTableHandle(
         }
     }
 
+    /** Checks whether the projected SDK metrics have a supported SQL bound representation. */
     public void validateReadableMetricsProjection(List<String> columns) {
         if (columns.stream().noneMatch("readable_metrics"::equalsIgnoreCase)) {
             return;
