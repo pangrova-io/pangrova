@@ -25,7 +25,7 @@ public record SparseIndexData(
         if (stride < 1) {
             throw new IllegalArgumentException("Sparse index stride must be positive");
         }
-        entries = entries == null ? List.of() : keyOrdered(entries);
+        entries = entries == null ? List.of() : List.copyOf(keyOrdered(entries));
     }
 
     private static List<SparseEntry> keyOrdered(List<SparseEntry> entries) {
@@ -36,7 +36,7 @@ public record SparseIndexData(
                 // the source file itself was clustered by the indexed column.
                 var sorted = new ArrayList<>(snapshot);
                 sorted.sort(SparseIndexData::compareKeys);
-                return List.copyOf(sorted);
+                return sorted;
             }
         }
         return snapshot;

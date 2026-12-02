@@ -11,15 +11,20 @@ import net.jqwik.api.constraints.IntRange;
 
 import org.pangrova.indexing.strategies.sparse.provider.SparseStrategyProvider;
 import org.pangrova.connector.api.enums.IndexEvalResult;
+import org.pangrova.indexing.api.data.CompositeIndexKey;
 import org.pangrova.indexing.api.data.IndexData;
+import org.pangrova.indexing.api.data.spatial.SparseEntry;
 import org.pangrova.indexing.api.data.spatial.SparseIndexData;
 import org.pangrova.indexing.strategies.sparse.serializer.SparseSerializer;
 import org.pangrova.connector.api.index.predicate.RangeQuery;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -231,6 +236,19 @@ class SparseBinarySearchPropertyTest {
                 .isEqualTo(IndexEvalResult.KEEP);
         assertThat(provider.evaluate(loaded, new RangeQuery("col", 1, 5, false, false)))
                 .isEqualTo(IndexEvalResult.SKIP);
+    }
+
+    @Example
+    void existingImmutableComparableTypesRoundTripThroughSparseCodec() {
+        List<Comparable<?>> keys = List.of("key", 1, 2L, 3.0, 4.0F, (short) 5, (byte) 6,
+                new BigDecimal("7.25"), new BigInteger("12345678901234567890"),
+                new UUID(1L, 2L), new CompositeIndexKey(List.of("key", 9L)));
+        var serializer = new SparseSerializer();
+        for (Comparable<?> key : keys) {
+            var entry = new SparseEntry(key, 17L);
+            var data = new SparseIndexData(List.of(entry), 1);
+            assertThat(serializer.deserialize(serializer.serialize(data)).entries()).containsExactly(entry);
+        }
     }
 
     @Property(tries = 100)
