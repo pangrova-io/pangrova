@@ -73,6 +73,12 @@ The shared building blocks are:
 | `ExecutionPolicy` | Completeness, retry, fallback, freshness, and approximation policy |
 | `TaskReport` | Attempt identity, output endpoint, coverage, artifacts, usage, and classified failure |
 
+For retrieval tasks, dispatch caps candidate bytes at the smaller of native
+memory and an explicit stage candidate-byte limit. If a candidate operator
+does not specify its own byte requirement, it shares that stage budget.
+Dispatch rejects combined requirements that exceed the admitted bytes or an
+explicit stage row limit.
+
 `SubmitTaskRequest` is only an encoded canonical `TaskRequest` envelope. The
 Worker validates it and forwards the exact bytes to Native. REST DTO fields do
 not mirror or reconstruct protocol state.
