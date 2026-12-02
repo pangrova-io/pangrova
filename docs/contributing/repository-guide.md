@@ -6,8 +6,7 @@ description: "Directory ownership, script entry points, and maintenance decision
 # Repository and Script Guide
 
 Use this guide to locate an owner before adding a file or a new command. The
-[script inventory](script-inventory.md) records every tracked Shell/Python file
-examined during the repository review, its consumers, and retention decision.
+[script inventory](https://github.com/pangrova-io/pangrova/blob/main/docs/contributing/script-inventory.md) is a historical engineering maintenance record, not the current public inventory.
 The root README is an introduction; development inventories belong here.
 
 ## Repository structure
@@ -36,7 +35,7 @@ The root README is an introduction; development inventories belong here.
 | `pangrova-schema-migrations` | Resource-only canonical PostgreSQL migrations; runtime bootstrap and owner test fixtures consume the same version sequence |
 | `pangrova-query` | Query runtime services and profiling/audit orchestration; JDBC/in-memory durable state lives in `pangrova-persistence/pangrova-persistence-query-*` |
 | `pangrova-coordination` | Coordination API/Core plus the optional ZooKeeper provider; PostgreSQL and Memory persistence providers live under `pangrova-persistence/pangrova-persistence-coordination-*` |
-| `pangrova-server` | Coordinator and standalone process assembly, bootstrap and HTTP entry points |
+| `pangrova-server` | Coordinator, Worker and standalone role assemblies, bootstrap and HTTP entry points |
 | `pangrova-worker` | Worker process, task lifecycle, transport and JNI native bridge |
 | `pangrova-worker-native` | C++20 execution, JNI, Velox adapters and Lance FFI |
 | `pangrova-native-bundle` | Platform-specific JNI library packaging |
@@ -71,9 +70,7 @@ The [documentation guide](documentation.md) owns the directory conventions.
 `deployment` serve users. `architecture`, `development`, `testing`, `contributing`
 and `operations` serve contributors and operators.
 
-`docs/` contains only published material. Historical audits, execution ledgers, and
-review evidence are not retained as repository documents; use git history and CI
-records when tracing a past change. Do not recreate the retired non-published documentation directory.
+`docs/` contains public guides, approved repository-only engineering records and unlisted migration pages. Preserve exact historical evidence separately from customer documentation. See [Documentation Guide](documentation.md) for publication rules.
 
 Keep lockfiles, patches, protocol descriptors, golden results and test certificates:
 they are reproducibility inputs or test fixtures. A generated-looking file can be

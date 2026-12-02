@@ -5,9 +5,7 @@ description: "Sparse sampling index for range queries"
 
 # SPARSE Index
 
-A sparse index samples every N-th row and records its value, building a lightweight
-ordered summary. Range predicates can locate candidate row ranges without reading
-full min/max footers for every block.
+The JVM sparse artifact samples rows at the configured stride. A sampled value summary does not prove that unsampled rows cannot match. The Native hint path does not currently consume SPARSE artifacts.
 
 ## When to Use
 
@@ -42,7 +40,6 @@ WHERE event_time >= TIMESTAMP '2025-06-01 00:00:00'
   AND event_time <  TIMESTAMP '2025-06-02 00:00:00';
 ```
 
-The sparse index narrows the scan to candidate ranges; effectiveness depends on how
-clustered the indexed column is within the data layout.
+The example is an ordinary SQL range predicate. Do not assume the sampled artifact safely excludes unsampled row ranges or accelerates the query.
 
 **See Also:** [Index DDL](../index-ddl.md), [BTREE](../lookup/btree.md) for precise range lookups

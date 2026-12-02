@@ -36,6 +36,4 @@ Native Worker's microsecond time storage.
 | Apache Paimon | `TimestampType` (precision default 6) | `TIMESTAMP` |
 | Lance | Canonical Arrow timestamp schema, subject to Native validation | Declared timestamp identity retained in managed catalog metadata |
 
-`TIMESTAMP WITH TIME ZONE` maps to an Iceberg timestamp with UTC adjustment and to Paimon's
-`LocalZonedTimestampType`. A `TIMESTAMP` value has no timezone; converting it to a
-zoned timestamp depends on the session timezone.
+Connector metadata can carry zoned timestamp types (Iceberg UTC-adjusted and Paimon LocalZonedTimestampType). The current public DDL/CAST grammar does not accept a TIMESTAMP WITH TIME ZONE type declaration. Zoned literals have a separate contract.

@@ -131,11 +131,13 @@ The service spill cap does not yet share a node-wide disk allocator with task sp
 
 ## worker.native
 
+The current loader extracts the matching packaged classpath Native resource, loads it and schedules the temporary file for deletion on JVM exit. The three legacy option names below do not override that path.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `worker.native.path` | string | — | Explicit path to the native library file. If unset, the library is extracted from the classpath bundle |
-| `worker.native.workdir` | string | — | Working directory for native library extraction |
-| `worker.native.delete-after-load` | bool | `true` | Delete the extracted native library temp file after loading |
+| `worker.native.path` | string | — | Declared key; not consumed by the current loader. Use the matching packaged Native classifier. |
+| `worker.native.workdir` | string | — | Declared key; extraction uses the JVM temporary directory. |
+| `worker.native.delete-after-load` | bool | `true` | Declared key; the current loader registers the extracted file for deletion on JVM exit. |
 
 ### worker.native.cache
 

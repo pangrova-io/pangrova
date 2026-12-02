@@ -1999,34 +1999,15 @@ Step 3: The Native layer reads based on the snapshot
 
 ### 8.1 Time Travel Queries
 
-```sql
--- Query by timestamp
-SELECT * FROM orders FOR SYSTEM_TIME AS OF '2024-01-01'
-
--- Query by version number
-SELECT * FROM orders FOR VERSION AS OF 12345
-```
+Select an exact supported positive snapshot ID using
+[Versioning](../sql-reference/versioning.md). SYSTEM_TIME currently takes a
+numeric snapshot, not a timestamp.
 
 ### 8.2 Table Maintenance Statements
 
-```sql
--- Table optimization (small file compaction)
-OPTIMIZE TABLE orders WHERE date < '2024-01-01' REWRITE DATA
-
--- Data compaction
-ALTER TABLE orders COMPACT PARTITION (date='2024-01-01')
-
--- Clean up expired data
-VACUUM TABLE orders RETAIN 168 HOURS
-
--- Snapshot management
-ALTER TABLE orders CREATE SNAPSHOT
-ALTER TABLE orders ROLLBACK TO SNAPSHOT 12345
-
--- Branch management (Iceberg)
-ALTER TABLE orders CREATE BRANCH dev AS OF 12345
-ALTER TABLE orders DROP BRANCH dev
-```
+Use the connector-specific [maintenance](../sql-reference/maintenance.md)
+and [versioning](../sql-reference/versioning.md) contracts. Do not infer
+snapshot mutations, scoped rewrite or rollback support from a design sketch.
 
 An authorized Iceberg JDBC query with an exact table name resolves its branch or
 tag on the same metadata observation that supplies the historical read binding.
@@ -2223,21 +2204,9 @@ certified; see the [Roadmap](../getting-started/roadmap.md).
 
 ### 12.4 Time Travel Queries
 
-```sql
--- Query historical data by timestamp
-SELECT * FROM catalog.db.orders FOR SYSTEM_TIME AS OF 123456789;
-
--- Query by snapshot ID (Iceberg)
-SELECT * FROM catalog.db.orders FOR VERSION AS OF 1234567890;
-
--- Query by tag (Iceberg)
-SELECT * FROM catalog.db.orders FOR VERSION AS OF 'release-v1.0';
-
--- Incremental query (changes between two snapshots)
-SELECT * FROM catalog.db.orders
-    FOR SYSTEM_TIME BETWEEN TIMESTAMP '2024-01-01' AND TIMESTAMP '2024-01-02';
-```
-
+The [versioning reference](../sql-reference/versioning.md) documents numeric
+snapshot selection, eligible TAG references and append-only CHANGES interval
+reads. Timestamp-based time travel is not available through this syntax.
 
 ### 12.5 Table Maintenance Syntax
 
@@ -2320,19 +2289,11 @@ Maintenance metrics are exposed via Prometheus: `compaction_tasks_total`, `compa
 
 ## 14. Version Compatibility Matrix
 
-### 14.1 Java/Native Version Compatibility
-
-![Java/Native Version Compatibility Matrix](../../website/static/img/diagrams/generated/query-execution-69-7b3be80655.svg)
-
-### 14.2 Protocol Version Change Log
-
-| Protocol | Change | Java Version | Native Version |
-|----------|----------|-----------|-------------|
-| v1 | Initial protocol | 1.0.0+ | 1.0.0+ |
-| v2 | Added Dynamic Filter support | 1.2.0+ | 1.2.0+ |
-| v3 | Refactored Shuffle protocol | 2.0.0+ | 2.0.0+ |
-
----
+Java and Native use one canonical v2 execution descriptor cohort. Both
+generators consume the same protocol sources; Workers must advertise the exact
+required capability and format. Use a matching build and explicit rollout
+qualification. There is no v1/v3 fallback or automatic mixed-version guarantee.
+See [JNI Runtime](jni-runtime.md) for the actual contract.
 
 ## 15. Dynamic Filter Degradation Strategy
 
@@ -2456,7 +2417,7 @@ IDs. Each input binding carries its own allocation epoch, publication proofs,
 and read access. A live retry uses the frozen mapping for that stage. Durable
 replay uses the original persisted partition allocation.
 
-The [execution evidence](../development/execution-backlog.md#implementation-evidence)
+The [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/docs/development/execution-backlog.md#implementation-evidence)
 records the measured partition split, deployed resource limits, and physical
 release for a skewed remote Shuffle query under mixed load.
 

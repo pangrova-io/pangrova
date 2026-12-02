@@ -5,9 +5,7 @@ description: "Probabilistic membership index for equality predicates"
 
 # BLOOM_FILTER Index
 
-A bloom filter index answers "can this data block contain value X?" with no false
-negatives and a bounded false-positive rate. Query planning uses it to skip data
-blocks that provably cannot match an equality predicate.
+A Bloom filter answers whether a physical data file may contain a value. An eligible, valid Native hint can exclude whole files for equality and IN predicates on nonempty strings, signed 32/64-bit integers and booleans. Unsupported operands retain the split. The false-positive probability is a sizing target.
 
 ## When to Use
 
@@ -31,13 +29,13 @@ WITH (
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `bloom.expected_entries` | `10000` | Expected distinct entries per index block; drives filter sizing |
+| `bloom.expected_entries` | `10000` | Expected distinct entries in the artifact; drives filter sizing |
 | `bloom.fpp` | `0.01` | Target false-positive probability (0 < fpp < 1) |
 
 ## Query Behavior
 
 ```sql
--- Skips blocks whose bloom filter cannot contain the value
+-- Eligible Bloom hint can exclude a file that cannot contain the value
 SELECT * FROM prod.analytics.events WHERE user_id = 'u-123';
 
 -- IN-lists are evaluated per value

@@ -370,8 +370,6 @@ public class SpillCandidateSelector {
 | 5 (Spilled last) | Hash Join Build | Highest Spill cost; requires rebuilding the hash table |
 
 ```cpp
-
-```cpp
 // SpillManager.h - Spill manager
 #pragma once
 
@@ -777,6 +775,8 @@ public class ResourceMonitor implements Runnable {
 
 ## 10. Resource Configuration
 
+The YAML below is a target-design sketch, not the deployed configuration schema. Use [resource configuration](../configuration/resources.md) and [Worker configuration](../configuration/worker.md) for actual runtime keys.
+
 ```yaml
 # resource-config.yaml - Resource configuration example
 
@@ -1004,7 +1004,7 @@ Worker MemoryPressure = CRITICAL (95%):
   3. Retains only pinned entries (data actively used by running queries)
 ```
 
-**Configuration example**:
+**Target-design sketch (not a runtime configuration file)**:
 
 ```yaml
 # Memory pool configuration
@@ -1027,7 +1027,7 @@ memory:
 
 ## 13. Memory Overcommit Model (OPT-007)
 
-This section introduces a soft-limit / hard-limit memory model with a global overflow pool, enabling tasks to temporarily borrow idle memory from other tasks before resorting to spill. This reduces unnecessary spill I/O by 30–50% for mixed workloads where memory-intensive and I/O-bound tasks coexist.
+This section introduces a soft-limit / hard-limit memory model with a global overflow pool, enabling tasks to temporarily borrow idle memory from other tasks before resorting to spill. The goal is to reduce unnecessary spill I/O in mixed workloads. No percentage improvement has been established by a qualified benchmark.
 
 > **Relationship to §4 (MemoryArbitrator) and §12 (Java-Native Coordination):**
 > The existing MemoryArbitrator (§4) manages hard per-task quotas. The Java-Native coordination protocol (§12) uses `nativeUpdateMemoryLimit()` to set a single hard ceiling. This section extends both by splitting the single limit into a soft limit (guaranteed quota) and a hard limit (maximum borrowable), with an automated reclaim protocol.
@@ -1282,6 +1282,8 @@ The multi-tenant resource isolation strategy works together with [multi-tenancy.
 ```
 
 ### 15.2 Tenant Quota Configuration
+
+This allocation model is illustrative, not the runtime tenant configuration contract.
 
 ```yaml
 # tenant-resource-config.yaml

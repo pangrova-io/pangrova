@@ -113,8 +113,7 @@ FOR SYSTEM_VERSION AS OF 42;
 ```
 
 The requested version must be positive and must resolve to a published manifest with the
-same table UUID, dataset URI, and schema fingerprint. Version `0` denotes a created but
-unwritten table and is a valid selected snapshot.
+same table UUID, dataset URI, and schema fingerprint. Version 0 is the internal EMPTY snapshot for a created but unwritten table; an explicit SQL time-travel version must be positive.
 
 ## Writing data
 

@@ -49,30 +49,19 @@ Typed `ConfigOption<T>` definitions live in the `pangrova-config` module
 
 ## Configuration Priority
 
-Values are resolved in the following order (highest priority first):
-
-```
-1. PANGROVA_* environment variables
-2. CLI YAML file (--config path/to/file.yml)
-3. Classpath default YAML bundled in pangrova-config (coordinator.yml / worker.yml)
-4. ConfigOption.defaultValue()
-```
+The selected YAML file supplies explicit values; omitted settings use the typed defaults. Environment references apply where the YAML declares a placeholder. Do not assume an arbitrary environment variable is translated into a hyphenated configuration key.
 
 ### PANGROVA_* Environment Variable Overrides
 
-Any environment variable starting with `PANGROVA_` overrides the matching
-configuration key:
+Use explicit placeholders such as:
 
-1. Strip the `PANGROVA_` prefix
-2. Replace `__` (double underscore) with a literal `_`
-3. Replace remaining `_` with `.`
-4. Lowercase the result
+```yaml
+coordinator:
+  port: "${PANGROVA_COORDINATOR_PORT:-8080}"
+  internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
+```
 
-Example: `PANGROVA_COORDINATOR_PORT=9090` overrides `coordinator.port`.
-This mapping does not convert underscores to hyphens. For hyphenated keys such as
-`coordinator.internal-auth-secret`, use an explicit YAML environment placeholder
-as shown in [Security configuration](security.md#internal-authentication-coordinator--worker).
-
+Validate the resolved configuration against the typed loader and avoid exposing secret values.
 ---
 
 ## Configuration Validation

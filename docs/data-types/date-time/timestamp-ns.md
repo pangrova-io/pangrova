@@ -15,7 +15,7 @@ description: "Timestamp with nanosecond precision"
 CREATE TABLE high_freq_events (id BIGINT, event_time TIMESTAMP_NS);
 ```
 
-`TIMESTAMP_NS` columns and casts use precision 9 during planning. Fractional
+TIMESTAMP_NS column declarations use precision 9 during planning; explicit TIMESTAMP_NS CAST is not accepted by the current SQL grammar. Fractional
 timestamp literals retain up to nine digits, including values before 1970;
 `INSERT VALUES`, projections and comparisons preserve this precision through the
 Native Worker. Ordinary `TIMESTAMP` and timezone timestamp columns default to

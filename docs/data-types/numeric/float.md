@@ -31,7 +31,7 @@ produce a rounded binary value. Use `DECIMAL` when equality and exact sums matte
 
 ## Comparisons and aggregation
 
-- Equality on `FLOAT` is exact binary equality, not approximate-equality semantics.
+- Equality compares numerical represented values, not bit-pattern identity or a tolerance. Signed zero and NaN require their actual SQL semantics.
 - `SUM` and `AVG` over `FLOAT` accumulate in the engine's promoted type; results may differ
   from decimal arithmetic.
 - `NaN` and infinity follow IEEE 754 in the execution layer; do not rely on ordering or

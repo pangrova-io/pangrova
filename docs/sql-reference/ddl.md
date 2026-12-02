@@ -415,8 +415,7 @@ CREATE STORAGE PROFILE s3_prod WITH (
 
 Supported properties are `type`, `bucket`, `prefix`, `endpoint`, `region`,
 `path-style-access`, and `project` for GCS. SQL profile definitions do not accept or persist credential
-values. Source reading remains unavailable until the complete COPY authorization,
-staging, and commit path is enabled.
+values. A profile alone does not authorize reading objects. Authorized Volume/Stage file access is documented below; generic file/URI COPY INTO remains unsupported.
 
 ### DROP STORAGE PROFILE
 

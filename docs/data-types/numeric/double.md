@@ -24,12 +24,11 @@ SELECT CAST(3.141592653589793 AS DOUBLE);
 SELECT CAST(1 AS DOUBLE) / CAST(3 AS DOUBLE);
 ```
 
-Casting to `FLOAT` narrows precision and range. Casting to an integer type truncates the
-fractional part; the result must still be representable in the target width.
+Casting to `FLOAT` narrows precision and range. Integer conversion requires the documented cast path and representable target range; do not rely on truncation or wrapping for invalid inputs.
 
 ## Comparisons and aggregation
 
-- Equality compares binary values; values produced by different computation paths may not
+- Equality compares the represented numerical values, not raw bit identity; values produced by different computation paths may not
   compare equal even when their decimal renderings agree.
 - Aggregations over `DOUBLE` are approximate. Use `DECIMAL` for monetary amounts and other
   exact totals.

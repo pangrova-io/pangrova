@@ -315,16 +315,9 @@ Retrieval scans may append only the four fixed physical source-row identity
 fields to the exact declared table schema, in canonical order and with required
 types; generated-value reads reject any other schema difference.
 
-The C++ Lance writer is currently a verified storage primitive, not a table-write
-claim. Canonical v2 defines the requested write format, but the public SQL write
-dispatcher currently fixes it to Parquet and the task contract does not carry the
-connector-allocated output URI, partition route, or external-file commit fragment
-needed for a Native writer followed by a metadata-only JVM commit. A directly
-submitted `FILE_FORMAT_LANCE` task therefore fails closed before a connector page
-sink opens; a table property must not be treated as proof of a Lance write.
+The managed Lance connector has bounded create, append, overwrite and snapshot-read paths through Native file allocation and fenced connector publication. See [Lance](../getting-started/connectors/lance.md) for current constraints. This is not proof of row mutations, column evolution, general external import, or production-scale qualification.
 
-JVM file-pruning indexes remain a separate family: they only evaluate small
-per-file metadata and cannot build or search ANN/BM25 retrieval artifacts.
+JVM scalar artifacts remain separate from Native ANN/BM25 retrieval. Current Native scalar hints are eligible BLOOM_FILTER and single-column BTREE; other strategy payloads are not proof of Native pruning.
 
 ## Distributed retrieval
 
@@ -350,9 +343,7 @@ RRF, calibrated linear fusion, cross-encoder reranking, and cascades are explici
 typed operators. Score direction is never inferred from a field called
 `distance`. Tie ordering is deterministic from stable keys.
 
-Reducer fan-in, candidate rows/bytes, oversampling, rescore window, provider
-tokens, memory, and spill are granted limits. Large fan-in uses a reduction tree;
-each node retains bounded state and spills sorted runs under pressure.
+Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.
 
 Retrieval follows the same boundary. SQL semantics live in the Substrait physical
 plan; task protobuf carries control-plane bindings only and does not duplicate the
@@ -395,14 +386,7 @@ address denial, bounded connect/read deadlines, content-length and streamed byte
 limits, MIME sniffing, checksum validation, encryption, audit, and orphan cleanup.
 
 `GovernedBlobStore` owns this single reference and integrity contract; durable
-storage is supplied by `BlobStorage`. Distributed production explicitly selects
-the S3-compatible backend. Object keys contain only opaque tenant scope and
-SHA-256 identity; conditional PUT provides create-if-absent publication, and
-HEAD proves size, checksum metadata, SSE mode and KMS key before a reference is
-returned. Read uses exact GET without namespace listing. A Worker-local staging
-file is forced before upload and removed on success or failure; bucket lifecycle
-policy governs immutable-object retention. The filesystem backend exists only
-for deterministic contract tests and is never selected by production config.
+storage is supplied by the configured `BlobStorage` provider (local, S3 or OSS under the documented governed FILE contract). S3-specific conditional publication, HEAD metadata and encryption evidence apply only to that provider path. Distinguish governed FILE support from Stage, generic COPY, Native scans and exact cleanup parity; see [file storage](file-storage.md).
 
 Foreground FILE callbacks consume the canonical task's media-byte grant. The
 Coordinator supplies a FILE baseline of at most 64 MiB per task, capped by

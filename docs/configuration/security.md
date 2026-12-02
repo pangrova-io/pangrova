@@ -77,14 +77,24 @@ openssl rand -base64 48
 
 ## Example
 
+Configure the real issuer, reachable metadata database and provisioned authority. These placeholders are not credentials or a production-ready deployment; review the [Coordinator configuration](coordinator.md).
+
 ```yaml
 # coordinator.yml
 coordinator:
   internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
+metadata:
+  enabled: true
+  jdbc-url: "${PANGROVA_METADATA_JDBC_URL}"
+  jdbc-username: "${PANGROVA_DB_USERNAME}"
+  jdbc-password: "${PANGROVA_DB_PASSWORD}"
 security:
   enabled: true
   auth:
     type: OAUTH2
+    properties:
+      issuer-uri: "${PANGROVA_OIDC_ISSUER}"
+      audience: "pangrova"
 ```
 
 ```yaml

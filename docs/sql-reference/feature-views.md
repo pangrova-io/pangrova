@@ -5,6 +5,22 @@ description: "Feature View compilation, snapshot export, and security boundaries
 
 # Feature View compilation and snapshot export
 
+Use a Feature View to define a governed, versioned relational export from one pinned source. This is a storage/data-delivery contract; it is not an online feature-serving or training runtime.
+
+## Define and publish
+
+The SQL reference uses the following statement shapes (replace the definition, object names, version and positive snapshot identifier with actual values from your authorized catalog):
+
+```sql
+CREATE FEATURE VIEW prod.analytics.features VERSION 1 AS '<definition-json>';
+ALTER FEATURE VIEW prod.analytics.features PUBLISH VERSION 1;
+MATERIALIZE FEATURE VIEW prod.analytics.features VERSION 1 SNAPSHOT '<positive-snapshot-id>';
+```
+
+The JSON definition supplies the logical `source_query`, exact `source_table`, `entity_keys`, `event_time`, `schema`, `transform_version`, `freshness_target_ms` and `lineage`. Use the source table's actual types and a retained snapshot. Publication and materialization require the configured governed storage and authorization path; global cross-Worker result acceptance remains a separate qualification gate.
+
+## Definition and execution boundaries
+
 Feature View definitions accept logical `source_query`, an exact
 `catalog.schema.table` source, entity keys, a TIMESTAMP event column, output
 schema, transform version, freshness target and lineage. Client execution plans

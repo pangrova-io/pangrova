@@ -183,7 +183,7 @@ table records a successful run without publishing a snapshot.
 RECLUSTER TABLE prod.analytics.events;
 ```
 
-**Planned partition filtering:**
+**Planned partition filtering (not runnable):**
 
 The task component rejects a `WHERE` predicate until it can bind and publish
 a constrained connector rewrite.
@@ -242,7 +242,7 @@ CALL prod_iceberg.compact('analytics.events');
 -- Expire snapshots within the table policy (retain at least 10 by default)
 CALL prod_iceberg.expire_snapshots('analytics.events', 10, 1704067200000);
 
--- Warm the table cache (engine-level, available for any catalog)
+-- Warm the table cache where supported by the connector
 CALL prod_iceberg.warmup_table('analytics.events');
 ```
 
@@ -283,8 +283,7 @@ Such a failure does not prove that the format commit rolled back: inspect the
 table state before retrying. External engines remain outside Pangrova's lease,
 so format-level concurrency checks and the LINKED version checks still apply.
 
-Destructive procedures are conservative by default and accept `dry_run = true`
-to report what would be removed without committing anything. Procedures that
+Where a procedure documents a positional dry_run argument, pass Boolean true in that position to request a preview. This is neither named-argument syntax nor a universal maintenance option. Procedures that
 are not implemented for a connector fail with an unsupported-operation error
 instead of reporting a no-op success; `merge_branch`, `repair`,
 `rewrite_file_index`, `reset_consumer`, and `rescale_bucket` are currently

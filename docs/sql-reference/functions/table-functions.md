@@ -40,6 +40,6 @@ UNNEST(t.items) WITH ORDINALITY AS u(value, position);
 ```
 
 `GENERATE_SERIES` arguments must be constant integers in the signed 64-bit
-range. Correlated `LATERAL` calls are not supported. The end value is included
+range. Correlated LATERAL calls to GENERATE_SERIES are not supported. The end value is included
 when reached by the step. A step of zero is an error; a step pointing away from
 the end returns no rows.

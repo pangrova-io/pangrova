@@ -5,8 +5,13 @@ description: "Build Pangrova from source and run a first query"
 
 # Quickstart
 
-This guide walks you through building Pangrova from source, launching a standalone instance, and running your first query. A first native build also compiles external dependencies;
-its duration and resource needs depend on the platform and available caches.
+Use this guide to build Pangrova from source, launch an isolated standalone
+Coordinator and Worker, and run your first SQL query. A first Native build also
+compiles external dependencies; allow time and host resources for this step.
+
+If you already have a running service, skip the build and
+[connect with a client](#run-your-first-query). For deployment choices and
+production prerequisites, start with [Deployment](../deployment/index.md).
 
 ---
 
@@ -165,6 +170,11 @@ tail -f logs/standalone.out
 
 ### Using the CLI
 
+The following plaintext, unauthenticated examples are intended only for the
+isolated development profile described above. For an authenticated deployment,
+use the configured HTTPS endpoint and the appropriate
+[CLI authentication and TLS options](clients/cli.md#command-line-options).
+
 ```bash
 bin/pangrova-cli.sh --host localhost --port 8080
 ```
@@ -183,7 +193,11 @@ curl -X POST http://localhost:8080/v1/query/submit \
   -d '{"query": "SELECT 1 + 1 AS result"}'
 ```
 
-The response includes a `query_id` and `state`. See [REST API](clients/rest-api.md) for the full REST API reference.
+The response includes a `query_id` and `state`. This is an acceptance receipt,
+not proof that the SQL has completed or that all rows have been read. Check the
+query's state and consume its result using the
+[REST API and Arrow Flight workflow](clients/rest-api.md). For an authenticated
+deployment use HTTPS, the configured trust roots, and its required credentials.
 
 ## Stop the Server
 

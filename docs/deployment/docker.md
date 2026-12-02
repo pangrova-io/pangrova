@@ -40,12 +40,7 @@ docker compose -f docker-compose-cluster.yml up -d
 docker compose -f docker-compose-cluster.yml ps
 ```
 
-This starts PostgreSQL, 2 independent non-HA Coordinators (ports 8080, 8082),
-and 3 Workers (ports 8081, 8083, 8084). The development configuration disables
-HA: Workers 1 and 2 register with Coordinator 1, Worker 3 with Coordinator 2.
-The two endpoints have separate Worker registries and do not provide failover.
-Use a shared JDBC state store and the production HA configuration before
-claiming failover behavior.
+This starts PostgreSQL, two Coordinators (8080, 8082) and three Workers (8081, 8083, 8084). The Workers have their specified initial registration targets. The Coordinators share the configured PostgreSQL authority and JDBC registry/control election; the development profile does not by itself qualify failover or automatic replay.
 Each Coordinator has a separate admission directory on the persistent
 `coordinator-data` volume so a container replacement can prove the former
 process exited.

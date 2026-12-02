@@ -5,7 +5,7 @@ description: "CREATE / DROP / ALTER / SHOW INDEX statements and the index type c
 
 # Index DDL
 
-Indexes accelerate predicate evaluation and ANN search over lakehouse tables. All
+Index artifacts can support predicate evaluation and ANN search over lakehouse tables. All
 index types share the same DDL surface; behavior differs by `USING <type>`.
 A recognized index type or successful metadata operation does not prove build,
 publication, freshness, background authorization, or query acceleration. Verify the
@@ -27,6 +27,8 @@ index artifact and actual query plan. See the
 | [`GIN`](containment.md) | Containment | Composite value containment (arrays, maps) |
 | [`R_TREE`](spatial.md) | Spatial | Bounding-box and geospatial predicates |
 | [`VECTOR`](vector.md) | Vector | Approximate nearest neighbor (ANN) search |
+
+The Native scalar hint path consumes eligible BLOOM_FILTER and BTREE whole-file hints. Other scalar families have JVM strategies; build success is not proof of Native indexed execution. Full-text and vector retrieval require separate plan and generation bindings.
 
 ## CREATE INDEX
 

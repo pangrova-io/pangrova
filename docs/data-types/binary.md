@@ -25,6 +25,8 @@ INSERT INTO binaries VALUES (1, X'DEADBEEF');
 
 ## FIXED
 
+FIXED is connector metadata, not a general public DDL or CAST target. The width cannot be chosen as an arbitrary SQL declaration.
+
 | Property | Value |
 |----------|-------|
 | Storage | Fixed-length binary data |
@@ -41,7 +43,7 @@ INSERT INTO binaries VALUES (1, X'DEADBEEF');
 | Ordering | Unsigned comparison of the canonical 16 big-endian bytes |
 | JDBC | `Types.OTHER`, returned as `java.util.UUID` |
 
-`UUID` remains distinct from `VARBINARY` and `FIXED(16)`. Casts between UUID,
+UUID remains distinct from VARBINARY and FIXED(16). Connector mappings are not interchangeable: Iceberg preserves its annotated UUID type; Paimon may map UUID to VARCHAR(36). Casts between UUID,
 VARCHAR, and VARBINARY use Native conversion semantics; a binary input must have
 exactly 16 bytes. Invalid lengths fail without truncation.
 

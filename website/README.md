@@ -23,7 +23,9 @@ paths that also resolve in GitHub previews; external image URLs are not fetched.
 Search uses a hash in the index filename rather than the query string so the
 index resolves in both GitHub Pages and `pnpm serve` under `/pangrova/`.
 Broken routes, Markdown targets and anchors fail the build. Navigation is owned
-by `sidebars.ts`; documentation format is described in
+by `sidebars.ts` (Guides, Reference, Architecture, and Contribute). Repository-only
+engineering records are excluded explicitly in `docusaurus.config.ts`; unlisted
+migration pages preserve their former website URLs. Documentation format is described in
 [the documentation guide](../docs/contributing/documentation.md).
 
 `static/img/` is the shared image source for this site and the root README. The

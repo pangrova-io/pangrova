@@ -56,7 +56,7 @@ itself authorization to access a catalog or tenant's objects.
 
 ### Alibaba Cloud OSS
 
-OSS is S3-compatible. Configure as S3 with a custom endpoint:
+This section describes an OSS S3-compatible configuration path. Native filesystem providers, governed FILE storage and table-format SDK support are distinct. Qualify the exact format, provider and operation; an SDK property is not proof of Native OSS/GCS/ADLS support. See [File Storage](../architecture/file-storage.md).
 
 | Variable / Property | Type | Required | Description |
 |---------------------|------|----------|-------------|
@@ -98,7 +98,7 @@ OSS is S3-compatible. Configure as S3 with a custom endpoint:
 
 ---
 
-## Catalog Configuration (`catalog/<name>.yml`)
+## Catalog Configuration (`catalog/<name>.yml`) {#catalog-configuration-catalognameyml}
 
 Reference files may be kept in `${PANGROVA_CONF_DIR}/catalog/`. Register the desired SQL name with `CREATE CATALOG`; the default startup path does not derive a registered catalog from the filename.
 

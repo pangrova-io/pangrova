@@ -57,7 +57,7 @@ VALUES
   (8002, 'u-3002', 'prod-200', 320.00, DATE '2024-06-15', 'completed');
 ```
 
-**With PARTITION clause:**
+**With PARTITION clause:** Requires a table actually partitioned by `status` and an eligible connector's static partition overwrite.
 
 ```sql
 INSERT OVERWRITE prod.analytics.orders (order_id, user_id, product_id, amount, order_date)
@@ -105,7 +105,7 @@ incorrect INSERT. Complete ordered-action lowering remains an open capability.
 ```sql
 MERGE INTO prod.analytics.users AS target
 USING (
-  SELECT DISTINCT user_id, 'active' AS new_status
+  SELECT DISTINCT user_id
   FROM prod.analytics.orders
   WHERE order_date >= DATE '2024-06-01'
 ) AS source
@@ -140,5 +140,8 @@ FROM (SELECT ...);
 
 ```sql
 COPY INTO prod.analytics.events
-FROM (SELECT * FROM staging.raw_events WHERE event_date = DATE '2024-06-01');
+FROM (SELECT event_id, event_type, user_id, event_time, amount, payload
+      FROM staging.raw_events
+      WHERE event_time >= TIMESTAMP '2024-06-01 00:00:00'
+        AND event_time < TIMESTAMP '2024-06-02 00:00:00');
 ```
