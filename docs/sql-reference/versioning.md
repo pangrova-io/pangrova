@@ -151,7 +151,7 @@ storage providers are supported.
 | Connector | Public metadata read routes | Current limits |
 |---|---|---|
 | [Iceberg](../getting-started/connectors/iceberg.md) | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, `$files`, `$entries` | Files/entries support selected projections; `SHOW BRANCHES` and `SHOW TAGS` are filtered `$refs` listings. The `$history.made_current_at` and `$snapshots.committed_at` columns expose timestamps with time zone. The six `$refs` columns retain their Iceberg 1.12.0 field IDs. |
-| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; the 2.1.1 snapshot schema includes nullable `operation` and `writer_version`. Private accepted-catalog manifests/partitions and other upstream tables are not public Native metadata routes. |
+| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$partitions`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; the 2.1.1 snapshot schema includes nullable `operation` and `writer_version`. Partition statistics use a selected filesystem snapshot; external catalog attributes and deletion-vector index statistics remain open. |
 | [Lance](../getting-started/connectors/lance.md) | Use its documented managed-dataset and version access routes | The shared Iceberg/Paimon metadata-table listings are not advertised for Lance. |
 
 The routes still require a configured and authorized connector and supported
@@ -194,8 +194,7 @@ manifest inspection is private and does not establish a public
 SHOW PARTITIONS FROM table_name;
 ```
 
-Returns supported Iceberg partition statistics for the selected table version.
-Paimon accepted-catalog partition inspection is a private qualification path.
+Returns supported Iceberg or Paimon partition statistics for the selected table version.
 
 `SHOW PARTITIONS` is rewritten to the authorized `$partitions` system-table scan.
 `SHOW SNAPSHOTS`, `SHOW FILES`, and `SHOW MANIFESTS` use the authorized

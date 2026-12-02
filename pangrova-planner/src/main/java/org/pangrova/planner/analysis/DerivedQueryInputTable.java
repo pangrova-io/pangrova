@@ -14,15 +14,19 @@ import org.apache.calcite.schema.Statistics;
 import org.apache.calcite.schema.TranslatableTable;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.pangrova.planner.type.ConnectorColumnTypeMapper;
+import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 
 /** A definition-local alias becomes an ordinary scan of its exact physical identity. */
 final class DerivedQueryInputTable extends AbstractTable implements TranslatableTable {
     private final ConnectorReadSelection binding;
     private final ImmutableList<String> qualifiedName;
+    private final MetadataResolvedTable metadataInput;
 
-    DerivedQueryInputTable(ConnectorReadSelection binding, List<String> catalogPath) {
+    DerivedQueryInputTable(ConnectorReadSelection binding, List<String> catalogPath, MetadataResolvedTable owner) {
         this.binding = binding;
+        metadataInput = owner == null ? null : owner.derivedMetadataInput(binding).orElse(null);
         var name = binding.declaration().metadata().table();
         qualifiedName = ImmutableList.<String>builder().addAll(catalogPath)
                 .add(name.schema(), name.table()).build();
@@ -48,6 +52,12 @@ final class DerivedQueryInputTable extends AbstractTable implements Translatable
 
     @Override
     public <T> T unwrap(Class<T> type) {
+        if (metadataInput != null) {
+            if (type == MetadataResolvedTable.class) return type.cast(metadataInput);
+            if (type == ConnectorReadSelection.class || type == ConnectorTableMetadata.class) {
+                return metadataInput.unwrap(type);
+            }
+        }
         if (type.isInstance(binding)) return type.cast(binding);
         if (type.isInstance(binding.declaration().metadata())) return type.cast(binding.declaration().metadata());
         return super.unwrap(type);

@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include <folly/json.h>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
@@ -867,7 +868,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       {
         const auto& system = detail.system_table();
         const auto& context = system.paimon_files();
-        if (split.connector_id() != "paimon" || !split.source_id().ends_with("$files") ||
+        const bool partitions = split.source_id().ends_with("$partitions");
+        if (split.connector_id() != "paimon" || (!partitions && !split.source_id().ends_with("$files")) ||
             split.data_object_id() != split.opaque_location() ||
             split.partition_values_size() != 0 || system.snapshot_id() == 0 ||
             system.snapshot_id() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -878,6 +880,13 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
             split.source_snapshot() != context.snapshot().uri() ||
             split.source_snapshot() == split.opaque_location() || context.ByteSizeLong() > 64 * 1024 * 1024) {
           throw std::runtime_error("Paimon files split identity or kind mismatch");
+        }
+        for (const auto& schema : context.schemas()) {
+          const auto declaration = folly::parseJson(schema.schema_json());
+          const auto* naming = declaration.isObject() ? declaration.get_ptr("partitionDefaultName") : nullptr;
+          if (!declaration.isObject() || (naming != nullptr) != partitions || (naming && !naming->isString())) {
+            throw std::runtime_error("Paimon manifest projection differs from its selected metadata relation");
+          }
         }
         config.system_table = split::SystemTableKind::PAIMON_FILES;
         config.system_table_snapshot_id = system.snapshot_id();

@@ -1055,6 +1055,15 @@ TEST(ParseTaskConfigTest, ParsesPinnedPaimonFileManifestAndRejectsMixedSourceKin
   selected->set_file_uri("s3://warehouse/db/orders/bucket-0/a.parquet");
   *data->mutable_file_detail() = detail;
   auto parsed = parseTaskConfig(serializeRaw(request));
+  data->set_source_id("db.orders$partitions");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  context->mutable_schemas(0)->set_schema_json(R"({"partitionDefaultName":"missing"})");
+  *data->mutable_file_detail() = detail;
+  EXPECT_EQ(parseTaskConfig(serializeRaw(request)).splits[0].system_table, split::SystemTableKind::PAIMON_FILES);
+  data->set_source_id("db.orders$files");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  context->mutable_schemas(0)->set_schema_json("{}");
+  *data->mutable_file_detail() = detail;
   ASSERT_EQ(parsed.splits.size(), 1);
   EXPECT_EQ(parsed.splits[0].system_table, split::SystemTableKind::PAIMON_FILES);
   EXPECT_EQ(parsed.splits[0].system_table_paimon_files_context, context->SerializeAsString());

@@ -55,7 +55,8 @@ class PaimonSystemTableSnapshotIntegrationTest {
             var metadata = new PaimonMetadata(catalog, "paimon", registry);
             for (var kind : List.of(org.pangrova.connector.api.enums.MetadataTableKind.TAGS,
                     org.pangrova.connector.api.enums.MetadataTableKind.BRANCHES,
-                    org.pangrova.connector.api.enums.MetadataTableKind.FILES)) {
+                    org.pangrova.connector.api.enums.MetadataTableKind.FILES,
+                    org.pangrova.connector.api.enums.MetadataTableKind.PARTITIONS)) {
                 var listing = metadata.getMetadataListing(SESSION, kind).orElseThrow();
                 assertThat(listing.source()).isEqualTo(kind);
                 assertThat(listing.equalityFilters()).isEmpty();
@@ -412,6 +413,31 @@ class PaimonSystemTableSnapshotIntegrationTest {
                         .isInstanceOf(UnsupportedOperationException.class);
             }
             assertThat(table.branchManager().branches()).doesNotContain("unsupported");
+        }
+    }
+
+    @Test
+    void partitionBindingsFreezeTheirExactInputAndKeepOrdinaryFilesSeparate() throws Exception {
+        try (var catalog = catalog(); var registry = new PaimonSplitRegistry()) {
+            createTable(catalog);
+            var table = (FileStoreTable) catalog.getTable(Identifier.create("db", "orders"));
+            var metadata = new PaimonMetadata(catalog, "paimon", registry);
+            var selector = metadata.getTableHandle(SESSION, new SchemaTableName("db", "orders$partitions"));
+            assertThat(metadata.bindRead(SESSION, selector).statistics().rowCount()).isZero();
+            writeRow(table);
+            var bound = metadata.bindRead(SESSION, selector);
+            assertThat(bound.declaration().metadata().columns()).containsExactlyElementsOf(
+                    org.apache.paimon.table.system.PartitionsTable.TABLE_TYPE.getFieldNames());
+            var derived = (PaimonPartitionReadBinder.Handle) bound.handle();
+            var input = (PaimonFilesTableHandle) derived.input().orElseThrow().handle();
+            assertThat(input.partitionEntries()).isTrue();
+            writeRow(table);
+            metadata.validateReadBinding(SESSION, bound);
+            assertThat(bound.snapshotId()).hasValue(1);
+            assertThat(metadata.bindRead(SESSION, selector).snapshotId()).hasValue(2);
+            var ordinary = new PaimonFilesTableHandle(input.baseTable(), input.manifests(), input.sourceIdentity(),
+                    input.tableUuid(), input.snapshotId(), input.snapshot());
+            assertThatThrownBy(() -> metadata.bindRead(SESSION, ordinary)).hasMessageContaining("incarnation");
         }
     }
 

@@ -91,12 +91,26 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
-The public Native metadata routes include `$files`, `$branches`, `$snapshots`,
+The public Native metadata routes include `$files`, `$partitions`, `$branches`, `$snapshots`,
 `$tags`, `$schemas`, and `$options`; `$branches` requires the official local
 filesystem branch manager and local file URIs. The `$snapshots` schema follows Paimon 2.1.1. Its nullable `operation` and
 `writer_version` columns come from the selected snapshot JSON. Older snapshots
 that omit either field return NULL for that column. See the
 [metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
+
+For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
+`SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1
+partition fields. `FOR VERSION AS OF` selects an earlier snapshot.
+Native groups the selected manifest files by their binary partition identity
+and renders labels with the table’s partition keys and default partition name.
+Distinct partitions can have the same display label, for example when one key
+is NULL and another is the literal default name. Both partitions appear in the result.
+The filesystem catalog provides no creator, updater, creation timestamp or
+partition options. Its partitions have `done = false`. Historical reads
+also use the filesystem snapshot view. A snapshot with a deletion-vector index,
+a partition spanning different bucket counts, or an unsupported partition key
+encoding fails during planning. Current external-catalog partition properties
+require a separate catalog read path.
 
 The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors
 retain exact raw document identities before dispatch. History selection bounds

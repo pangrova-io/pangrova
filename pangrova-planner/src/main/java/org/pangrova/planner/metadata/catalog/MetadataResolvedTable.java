@@ -3,6 +3,7 @@ package org.pangrova.planner.metadata.catalog;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -58,6 +59,28 @@ public final class MetadataResolvedTable extends AbstractTable {
                 () -> bindings.resolve(table, discovery)
                         .orElseThrow(() -> new IllegalStateException("Selected table disappeared")),
                 () -> bindings.statistics(table));
+    }
+
+    /** Preserves the authenticated metadata leaf for a derived scan of that same declared relation. */
+    public java.util.Optional<MetadataResolvedTable> derivedMetadataInput(ConnectorReadSelection input) {
+        if (relationAuthority == null || relationAuthority.relation().metadataKind().isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        var leaf = input.declaration().metadata().table();
+        var display = relationAuthority.display();
+        if (!display.schema().equals(leaf.schema()) || !display.table().equals(leaf.table())) {
+            return java.util.Optional.empty();
+        }
+        Supplier<ConnectorReadSelection> verify = () -> {
+            var owner = verifiedBinding.get();
+            if (!(owner.handle() instanceof ConnectorDerivedTableHandle derived)
+                    || derived.derivedQuery().inputs().stream().noneMatch(member -> input.equals(member.binding()))) {
+                throw new IllegalStateException("Derived metadata input differs from its authenticated owner");
+            }
+            return input;
+        };
+        return java.util.Optional.of(new MetadataResolvedTable(relationAuthority, () -> input, verify,
+                input::statistics));
     }
 
     /** Query-local typed provenance; observing it performs no connector I/O. */
