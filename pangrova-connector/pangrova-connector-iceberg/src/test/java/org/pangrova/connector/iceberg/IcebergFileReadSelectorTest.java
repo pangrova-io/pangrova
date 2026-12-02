@@ -125,6 +125,31 @@ class IcebergFileReadSelectorTest {
     }
 
     @Test
+    void geospatialTablesKeepTheSdkDeclarationAndRejectUnimplementedMetricReads() throws Exception {
+        var schema = new Schema(Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+                Types.NestedField.optional(2, "geog", Types.GeographyType.crs84()));
+        try (var catalog = catalog()) {
+            Table table = catalog.createTable(TableIdentifier.of("db", "shapes"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "3"));
+            var metadata = new IcebergMetadata(catalog, "bound");
+            for (var kind : List.of(org.apache.iceberg.MetadataTableType.FILES,
+                    org.apache.iceberg.MetadataTableType.ENTRIES)) {
+                var name = new SchemaTableName("db", "shapes$" + kind.name().toLowerCase(java.util.Locale.ROOT));
+                var handle = (IcebergFileTableHandle) metadata.getTableHandle(SESSION, name);
+                var sdk = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table, kind);
+                assertThat(handle.typedColumns()).isEqualTo(IcebergTypeMapper.toPangrovaColumns(sdk.schema()));
+                var column = kind == org.apache.iceberg.MetadataTableType.FILES ? "file_path" : "data_file";
+                metadata.validateColumnAccess(SESSION, handle, List.of(column));
+                assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, handle, List.of("READABLE_METRICS")))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("GeospatialBound");
+                var all = handle.typedColumns().stream().map(field -> field.name()).toList();
+                assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, handle, all))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("GeospatialBound");
+            }
+        }
+    }
+
+    @Test
     void entriesBindTheSamePinnedManifestGraphWithTheirOwnKind() throws Exception {
         try (var catalog = catalog()) {
             Table table = catalog.createTable(TableIdentifier.of("db", "lineage"), SCHEMA,

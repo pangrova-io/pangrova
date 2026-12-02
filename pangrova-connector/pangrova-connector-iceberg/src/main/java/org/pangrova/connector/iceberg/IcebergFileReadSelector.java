@@ -44,9 +44,9 @@ final class IcebergFileReadSelector {
                         .setSourceFieldId(entry.getKey()).setName(entry.getValue())
                         .setIcebergType(source.findType(entry.getKey()).toString()).build())
                 .toList();
-        // Pangrova cannot represent nested UNKNOWN or a zoned nanosecond timestamp yet.
-        if (metrics.stream().anyMatch(metric -> metric.getIcebergType().equals("unknown")
-                || metric.getIcebergType().equals("timestamptz_ns"))) {
+        // Only expose a computed struct when all of its bound types can be decoded.
+        if (metrics.stream().map(IcebergReadableMetricField::getIcebergType)
+                .anyMatch(type -> type.equals("unknown") || type.equals("timestamptz_ns"))) {
             var physical = schema.columns().stream().map(field -> field.name())
                     .filter(name -> !name.equals("readable_metrics")).toList();
             schema = schema.select(physical);

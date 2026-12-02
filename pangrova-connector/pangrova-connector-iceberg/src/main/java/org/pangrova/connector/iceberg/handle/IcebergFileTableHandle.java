@@ -48,6 +48,18 @@ public record IcebergFileTableHandle(
         }
     }
 
+    public void validateReadableMetricsProjection(List<String> columns) {
+        if (columns.stream().noneMatch("readable_metrics"::equalsIgnoreCase)) {
+            return;
+        }
+        metricFields.stream().filter(field -> field.getIcebergType().startsWith("geometry")
+                        || field.getIcebergType().startsWith("geography"))
+                .findFirst().ifPresent(field -> {
+                    throw new UnsupportedOperationException(
+                            "Iceberg readable_metrics cannot project GeospatialBound for column " + field.getName());
+                });
+    }
+
     public IcebergTableHandle baseTable() {
         return manifestSelection.baseTable();
     }

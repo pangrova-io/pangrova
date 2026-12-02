@@ -209,9 +209,12 @@ data file, content offset, and size for delete vectors. The
 `readable_metrics` struct groups counts and typed bounds under the source
 column names from the selected table schema. A renamed column keeps its
 original metrics through its Iceberg field ID. An added column has NULL metrics
-in files written before that column existed. With an Iceberg UNKNOWN or
-nanosecond timestamp-with-zone source column, the selectors expose the physical
-columns only because Pangrova cannot represent those nested bound types.
+in files written before that column existed. On tables containing GEOMETRY or GEOGRAPHY,
+the SDK declares `readable_metrics` and the connector rejects projections
+that request it, including `SELECT *`. Select physical fields such as
+`file_path` and `record_count` to query those files. Iceberg UNKNOWN or a
+nanosecond timestamp-with-zone source column currently limits the available
+schema to physical columns because Pangrova cannot express the nested bounds.
 
 ### Partition statistics
 

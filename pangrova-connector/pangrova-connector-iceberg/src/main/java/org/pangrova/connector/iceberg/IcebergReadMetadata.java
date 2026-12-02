@@ -436,6 +436,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
                                      List<String> projectedColumns) {
         if (table instanceof IcebergFileTableHandle) {
             IcebergFileTableHandle files = (IcebergFileTableHandle) table;
+            files.validateReadableMetricsProjection(projectedColumns);
             for (String column : projectedColumns) {
                 boolean supported = files.typedColumns().stream()
                         .anyMatch(typed -> typed.name().equalsIgnoreCase(column));
