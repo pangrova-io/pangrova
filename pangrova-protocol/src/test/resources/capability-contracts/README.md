@@ -378,6 +378,23 @@ The separate cache-disabled fixture is still produced by the matching
 then run the affected protocol contracts; an export is not a test result.
 
 
+## Iceberg publication-scoped split capture
+
+The macOS arm64 packaged handshake captured the descriptor set containing
+`DataSplit.iceberg_exact_table_root` (field 14). Its SHA-256 is
+`7567766ecc5c060c75087c6c4dd1a2905111fafe1b54c4d74488338cd9aeff15`.
+The built JNI library, staged resource, installed Worker JAR resource and
+platform classifier all contained the same library bytes (SHA-256
+`d8c6d4b9b5b69a93f76a3739caa5c9d16437365475e6ac72de8f59a9d575088b`).
+
+| Capture | Capabilities | Functions | Models | SHA-256 |
+|---|---:|---:|---:|---|
+| Native function exporter | 9 | 92 | 0 | `b5adc24d44d18df0fed5eecac5e52cf05b1d74634bafbb577b59cbccd08c311c` |
+| Worker publication | 19 | 108 | 2 | `3c78bf07522bde8355ee24a745545540a4509544a4a9ff68cbee8d0847119a60` |
+
+Both inventories passed Java validation. The packaged handshake verified
+the complete Native publication and both Worker model identities before export.
+
 ## CI capture retention
 
 The existing Native platform workflow retains `native-function-catalogue-<platform>-attempt-<attempt>`

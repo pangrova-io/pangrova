@@ -83,10 +83,13 @@ schema, checksummed manifest, lineage, splits and retention.
 The current development cohort distinguishes ordinary `SNAPSHOT` SQL over
 one retained Iceberg or accepted managed Lance source from explicit
 `MATERIALIZED` exports with verified immutable ordinal range reads. Ordinary
-snapshot SQL reopens from the beginning; it does not promise exact row count,
-stable ordering or a resumable split cursor. Public Paimon Dataset enrollment,
-Native read/Flight delivery, multi-source publication and resumable snapshot
-cursors remain gated despite private source qualification. See the
+snapshot SQL reopens from the beginning. Read preparation now recompiles the
+published source selection and checks the original retained reference, plan,
+manifest and current authorization. The PostgreSQL and Iceberg integration test
+appends to the source table, reopens the Dataset service against the same
+database and verifies the original snapshot selection. Public Paimon Dataset
+enrollment, its Native read and Flight delivery, multi-source publication,
+exact row counts, stable ordering and resumable snapshot cursors remain open. See the
 [Dataset read strategy](../architecture/training-dataset-read-adr.md) and
 [Python reader](clients/python-training.md) for current contracts.
 
@@ -116,9 +119,13 @@ external consumer through public interfaces using the
 
 #### 2. Open-format and multimodal lifecycle
 
-Qualify Lance Blob v2, stable row identity, external import, supported writes,
-schema/version changes and maintenance. Extend multi-source versioned datasets
-and test retained readers through mutation and cleanup.
+The Rust read adapter can stream a selected byte interval from a historical
+Lance Blob, including values packed at a nonzero offset in a shared sidecar.
+Four official 14.0.3 SDK snapshots cover this behavior in the adapter tests.
+Public Blob v2 reads still require the upgraded Native SDK, Worker ownership
+and accepted object inventory. Stable row identity through mutation, external
+import, supported writes, schema/version changes and maintenance remain open. Extend multi-source versioned datasets and test
+retained readers through mutation and cleanup.
 
 #### 3. Retrieval and incremental computation
 
