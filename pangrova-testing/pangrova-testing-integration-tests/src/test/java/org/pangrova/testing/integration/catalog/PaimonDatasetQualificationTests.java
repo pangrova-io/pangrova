@@ -20,6 +20,7 @@ import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
@@ -40,6 +41,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -533,6 +535,19 @@ final class PaimonDatasetQualificationTests {
                 Sha256Digests.sha256Hex(CatalogExecutionBindingFactory.from(original).toByteArray()),
                 publication.reference().readIdentity(), owner.id());
         authority.pin(publication, owner);
+        var queryOwner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "ordinary-query");
+        var queryHold = new DatasetSourceHold(source, hold.catalogSha256(), hold.readIdentity(), queryOwner.id());
+        var retained = new JdbcPaimonRetainedPublications(db);
+        retained.pin(publication, queryOwner);
+        assertThatThrownBy(() -> authority.pin(publication, queryOwner)).hasMessageContaining("Training Dataset");
+        assertThatThrownBy(() -> authority.restore(publication.reference(), queryOwner)).hasMessageContaining("Training Dataset");
+        assertThatThrownBy(() -> authority.inspect(publication.reference(), queryOwner, () -> {}, file -> {}))
+                .hasMessageContaining("Training Dataset");
+        assertThatThrownBy(() -> authority.revoke(root.tenant(), queryHold)).hasMessageContaining("Training Dataset");
+        var aliasedOwner = new DatasetSourceHold(source, hold.catalogSha256(), hold.readIdentity(),
+                hold.owner().replace(":generation:0:", ":generation:00:"));
+        assertThatThrownBy(() -> authority.revoke(root.tenant(), aliasedOwner)).hasMessageContaining("canonical");
+        retained.validate(publication, queryOwner);
         var next = new CatalogDescriptor(original.name(), original.type(), original.provider(), original.state(),
                 original.properties(), "new descriptor revision", original.allowedTenants(), original.incarnationId(),
                 original.revision() + 1, original.deploymentUse());
@@ -545,6 +560,9 @@ final class PaimonDatasetQualificationTests {
         authority.revoke(root.tenant(), hold);
         authority.revoke(root.tenant(), hold);
         assertThat(revoked(db, owner.id())).isTrue();
+        assertThat(revoked(db, queryOwner.id())).isFalse();
+        retained.revoke(publication, queryOwner);
+        assertThat(revoked(db, queryOwner.id())).isTrue();
         assertThat(catalogs.getCatalogDescriptor(original.name())).contains(next);
     }
 

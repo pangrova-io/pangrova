@@ -7,6 +7,8 @@ import java.util.Objects;
 /** Stable owner of one connector snapshot pin across submission and cleanup retries. */
 @Experimental
 public record SnapshotPinOwner(String indexId, int generation, String attemptId) {
+    private static final String DATASET_PREFIX = "training-dataset:";
+
     public SnapshotPinOwner {
         if (indexId == null || indexId.isBlank()) {
             throw new IllegalArgumentException("indexId must not be blank");
@@ -28,7 +30,16 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         if (versionDigest == null || !versionDigest.matches("[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Training Dataset pin identity must be a SHA-256 digest");
         }
-        return new SnapshotPinOwner("training-dataset:" + versionDigest, 0, "dataset-v1");
+        return new SnapshotPinOwner(DATASET_PREFIX + versionDigest, 0, "dataset-v1");
+    }
+
+    /** Requires the original Dataset member encoding before borrowing or releasing a retained snapshot. */
+    public SnapshotPinOwner requireTrainingDataset() {
+        if (!indexId.startsWith(DATASET_PREFIX)
+                || !equals(forTrainingDataset(indexId.substring(DATASET_PREFIX.length())))) {
+            throw new IllegalArgumentException("Expected a Training Dataset snapshot owner");
+        }
+        return this;
     }
 
     /** Returns the canonical durable identity used by the pin ledger and connector tags. */

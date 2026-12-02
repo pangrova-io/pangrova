@@ -425,6 +425,10 @@ and the protected compiled selection with current PostgreSQL authorization.
 Policy and the joined TableControl owner must agree before definition or pin.
 The accepted snapshot observation is rechecked before atomically enrolling V177
 members; a private Paimon-containing DEFINED version initially has ABSENT holds.
+SQL reads and Dataset versions can hold the same accepted Paimon publication
+independently. Dataset inspection and retirement require the canonical Dataset
+member owner. Releasing that owner preserves any active SQL query hold on the
+same provider versions.
 A retained historical Lance selection uses its exact typed physical declaration,
 not unproven format field IDs. The V193 receipt covers each selected file set;
 the PREPARING metadata lease and V208 retirement use the shared member-owned

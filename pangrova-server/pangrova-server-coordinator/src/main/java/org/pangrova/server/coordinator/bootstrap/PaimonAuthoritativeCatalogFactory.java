@@ -142,19 +142,20 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
 
             @Override public void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner) {
-                open(publication.root().deployment()).pin(publication, owner);
+                open(publication.root().deployment()).pin(publication, owner.requireTrainingDataset());
             }
 
             @Override public PaimonRetainedPublication restore(PaimonRetainedPublication.Reference reference,
                     SnapshotPinOwner owner) {
-                return open(reference.deployment()).restore(reference, owner);
+                return open(reference.deployment()).restore(reference, owner.requireTrainingDataset());
             }
 
             @Override public ConnectorReadSelection inspect(PaimonRetainedPublication.Reference reference,
                     SnapshotPinOwner owner, Runnable checkpoint, Consumer<PaimonRetainedFileRead> visitor)
                     throws Exception {
                 checkpoint.run();
-                return open(reference.deployment()).inspect(reference, owner, checkpoint, visitor);
+                return open(reference.deployment()).inspect(reference, owner.requireTrainingDataset(),
+                        checkpoint, visitor);
             }
 
             @Override public void revoke(String tenant, DatasetSourceHold hold) {
@@ -165,6 +166,10 @@ public final class PaimonAuthoritativeCatalogFactory {
 
     /** Reconstruct the original V35 declaration and V180 accepted receipt; never resolve current names for release. */
     private void revokeDatasetSource(String tenant, DatasetSourceHold hold) {
+        var owner = SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset();
+        if (!owner.id().equals(hold.owner())) {
+            throw new IllegalArgumentException("Expected a canonical Training Dataset snapshot owner");
+        }
         var source = hold.source();
         if (!"PAIMON".equals(source.format()) || !UUID.fromString(source.uuid()).toString().equals(source.uuid())) {
             throw new IllegalStateException("Expected an exact retained Paimon source for revocation");
@@ -189,7 +194,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                         hold.catalogSha256())) {
             throw new IllegalStateException("Paimon original accepted owner differs from the retained Dataset member");
         }
-        retained.revoke(accepted, SnapshotPinOwner.fromId(hold.owner()));
+        retained.revoke(accepted, owner);
     }
 
     /** Select one current descriptor only; no mutable external catalog is opened. */
