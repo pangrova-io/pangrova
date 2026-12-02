@@ -56,7 +56,6 @@ import java.util.function.Supplier;
 /** Training range admission borrows the normal query owner and exact Worker issuance/drain path. */
 @Internal
 public final class TrainingDatasetReadService {
-    private static final int MAX_RECOVERED_READS_PER_POLL = 32;
     private final TrainingDatasetStatementService statements;
     private final TrainingDatasetLifecycleStore lifecycle;
     private final ReadSubmitter submitRead;
@@ -419,38 +418,8 @@ public final class TrainingDatasetReadService {
 
     /** Observes local close intents and recovers durable retired reads after coordinator loss. */
     public void pollCloseRequests() {
-        RuntimeException localFailure = null;
-        try {
-            pollLocalCloseRequests();
-        } catch (RuntimeException failure) {
-            localFailure = failure;
-        }
-        try {
-            // Do not wait for Dataset retirement or rely on in-memory
-            // ownership reconstructed from a previous coordinator process.
-            lifecycle.reconcileRetiredSnapshotReads(MAX_RECOVERED_READS_PER_POLL, clock.instant());
-        } catch (RuntimeException failure) {
-            if (localFailure == null) throw failure;
-            localFailure.addSuppressed(failure);
-        }
-        if (localFailure != null) throw localFailure;
-    }
-
-    private void pollLocalCloseRequests() {
-        for (PendingRead pending : localReads.values()) {
-            var request = pending.request;
-            var lease = lifecycle.findRead(request.key().id().tenantId(), request.readId());
-            if (request.strategy() == ReadStrategy.SNAPSHOT && queryRetired.test(request.readId())) {
-                if (lease.isEmpty() || lifecycle.reconcileSnapshotRead(request, clock.instant())) {
-                    localReads.remove(request.readId(), pending);
-                }
-            } else if (lease.isPresent() && lease.orElseThrow().state() == ReadState.DRAINED) {
-                localReads.remove(request.readId(), pending);
-            } else if ((lease.isPresent() && lease.orElseThrow().state() == ReadState.CLOSING)
-                    || !request.expiresAt().isAfter(clock.instant())) {
-                cancelRead.accept(request.readId());
-            }
-        }
+        TrainingDatasetReadReconciler.poll(localReads, pending -> pending.request,
+                lifecycle, queryRetired, cancelRead, clock);
     }
 
     private void localDrained(TaskReport report) {
