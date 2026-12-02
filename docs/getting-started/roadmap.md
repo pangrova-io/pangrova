@@ -114,6 +114,13 @@ and data at their original keys, then queried two snapshots and verified the
 rows in each. This covers whole Parquet data files. Delete files,
 index-assisted reads and lifecycle qualification remain open.
 
+Paimon's read-only `metastore=pangrova` catalog on versioned S3 serves
+current and retained main-branch append snapshots. Public SQL returned the
+same rows as the Paimon SDK for two snapshots after every current object was
+replaced. Removing an original data version caused the historical query to
+fail. The query released its holds after drain in both cases. Public writes,
+indexes, maintenance and OSS scans remain open for this catalog.
+
 #### 1. Python, dataset delivery and managed pilot
 
 Deliver the first authenticated retained-source publication and streaming
@@ -141,6 +148,12 @@ physical row positions and BM25 scores with a whole-object scan. Parquet
 row-group tests verify the selected rows across splits. Public SQL tests
 compare published DiskANN results with an independent recall calculation
 and exercise filtering and duplicate physical rows.
+
+RRF and linear fusion charge ranking scratch allocations to the Velox
+operator pool. Ranking releases input batches with no selected rows, and
+cancellation releases pending winners. Tests cover both algorithms and a
+Velox task cancelled between output batches. Full memory accounting, spill
+and multi-task resource isolation remain open.
 
 Qualify incremental index publication, coverage, freshness, and supported
 scalar/vector/text/hybrid plans. Reuse durable versioned publication for
