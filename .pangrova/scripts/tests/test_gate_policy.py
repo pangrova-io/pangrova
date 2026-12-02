@@ -589,6 +589,7 @@ class PythonScopeTest(unittest.TestCase):
             'docs/getting-started/clients/python.md',
             'docs/getting-started/clients/python-training.md',
             '.pangrova/scripts/test-python-sdk.sh',
+            '.pangrova/scripts/run_python_sdk_contracts.py',
             '.github/workflows/ci.yml',
             'pangrova-protocol/src/main/java/example/QueryStatus.java',
             'pangrova-server/pangrova-server-coordinator/src/main/java/example/Query.java',
@@ -971,6 +972,10 @@ class RuntimeScopeTest(unittest.TestCase):
                  'pangrova-worker/src/test/resources/docs/fixture.md',
                  'pangrova-client/pangrova-client-cli/pom.xml',
                  '.pangrova/scripts/proto-descriptors/canonical-v2.descriptor',
+                 '.pangrova/scripts/proto-descriptors/canonical-v2.semantic.txt',
+                 '.pangrova/scripts/ProtoDescriptorManifest.java',
+                 '.pangrova/scripts/proto-descriptor-diff.sh',
+                 '.pangrova/scripts/tests/proto-descriptor-semantic-test.sh',
                  '.pangrova/scripts/stage-production-regression-native.sh',
                  '.pangrova/scripts/macos-native-stage.sh',
                  '.pangrova/scripts/verify-iceberg-release.sh',
@@ -1016,7 +1021,12 @@ class WorkflowPolicyTest(unittest.TestCase):
         release = (ROOT / '.github/workflows/release.yml').read_text()
         self.assertIn('workflow_call:', self.workflow)
         self.assertIn('uses: ./.github/workflows/ci.yml', release)
+        preflight = release.split('  release-version:\n', 1)[1].split('  validation:\n', 1)[0]
+        validation = release.split('  validation:\n', 1)[1].split('  native-build:\n', 1)[0]
+        self.assertIn('package-release.py version-check', preflight)
+        self.assertIn('needs: release-version', validation)
         self.assertIn('needs: [native-build, validation]', release)
+        self.assertEqual(3, release.count('mode=(--candidate)'))
         self.assertIn('name: release-dist-', release)
         self.assertIn('package-release.py collect', release)
         publish = release.split('  publish:\n', 1)[1]

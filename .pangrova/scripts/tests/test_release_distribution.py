@@ -48,6 +48,29 @@ class ReleaseDistributionTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def test_release_version_exact_non_snapshot_and_prerelease(self):
+        self.assertEqual("1.2.3", release.validate_release_version("v1.2.3", "1.2.3"))
+        self.assertEqual("1.2.3-rc1", release.validate_release_version(TAG, TAG[1:]))
+
+    def test_release_version_mismatch_and_snapshot_rejected(self):
+        for tag, maven in (("v1.2.4", "1.2.3"), ("v1.2.3-SNAPSHOT", VERSION),
+                           (TAG, VERSION), ("v1.2.3-snapshot", "1.2.3-snapshot")):
+            with self.subTest(tag=tag, maven=maven):
+                with self.assertRaisesRegex(ValueError, "non-SNAPSHOT"):
+                    release.validate_release_version(tag, maven)
+
+    def test_manual_candidate_is_explicit_and_tag_shaped(self):
+        self.assertEqual(TAG[1:], release.validate_release_version(TAG, VERSION, candidate=True))
+        with self.assertRaisesRegex(ValueError, "v-prefixed"):
+            release.validate_release_version("candidate-1", VERSION, candidate=True)
+        with self.assertRaisesRegex(ValueError, "non-SNAPSHOT"):
+            release.validate_release_version(TAG, VERSION)
+
+    def test_collect_rejects_formal_version_mismatch_before_asset_io(self):
+        with self.assertRaisesRegex(ValueError, "non-SNAPSHOT"):
+            release.collect(self.root / "missing", self.root / "output", TAG, SOURCE, 10, 2, VERSION)
+        self.assertFalse((self.root / "output").exists())
+
     def native_fixture(self, classifier, directory, qualified=False, content=None, members=None):
         directory.mkdir(parents=True, exist_ok=True)
         raw = directory / release.native_name(classifier, qualified)
@@ -152,6 +175,7 @@ class ReleaseDistributionTest(unittest.TestCase):
             name = f"pangrova-{TAG[1:]}-{classifier}"
             metadata = {
                 "sourceCommit": SOURCE, "releaseTag": TAG, "mavenVersion": VERSION,
+                "releaseMode": "candidate",
                 "classifier": classifier, "ciRunId": 10, "ciRunAttempt": 2,
                 "nativeOrigin": "same-run-ci-native" if classifier.startswith("osx-")
                 else "same-source-linux-production-build",
@@ -174,7 +198,7 @@ class ReleaseDistributionTest(unittest.TestCase):
     def test_complete_aggregate_has_unique_platform_assets_and_manifest(self):
         artifacts = self.aggregate_fixture()
         output = self.root / "output"
-        release.collect(artifacts, output, TAG, SOURCE, 10, 2, VERSION)
+        release.collect(artifacts, output, TAG, SOURCE, 10, 2, VERSION, candidate=True)
         self.assertEqual(17, len(list(output.iterdir())))
         checksums = (output / "SHA256SUMS").read_text().splitlines()
         self.assertEqual(16, len(checksums))
@@ -187,10 +211,10 @@ class ReleaseDistributionTest(unittest.TestCase):
     def test_missing_platform_and_wrong_attempt_fail_collection(self):
         artifacts = self.aggregate_fixture()
         with self.assertRaisesRegex(ValueError, "identity mismatch"):
-            release.collect(artifacts, self.root / "wrong-attempt", TAG, SOURCE, 10, 3, VERSION)
+            release.collect(artifacts, self.root / "wrong-attempt", TAG, SOURCE, 10, 3, VERSION, candidate=True)
         shutil.rmtree(artifacts / "release-dist-osx-aarch_64")
         with self.assertRaisesRegex(ValueError, "one release distribution"):
-            release.collect(artifacts, self.root / "missing-platform", TAG, SOURCE, 10, 2, VERSION)
+            release.collect(artifacts, self.root / "missing-platform", TAG, SOURCE, 10, 2, VERSION, candidate=True)
 
     def test_tampered_asset_or_inner_provenance_fails_collection(self):
         artifacts = self.aggregate_fixture()
@@ -198,7 +222,7 @@ class ReleaseDistributionTest(unittest.TestCase):
         raw = directory / release.native_name("linux-x86_64", True)
         raw.write_bytes(raw.read_bytes() + b"changed")
         with self.assertRaisesRegex(ValueError, "asset identity mismatch"):
-            release.collect(artifacts, self.root / "changed", TAG, SOURCE, 10, 2, VERSION)
+            release.collect(artifacts, self.root / "changed", TAG, SOURCE, 10, 2, VERSION, candidate=True)
         raw.write_bytes(native_header("linux-x86_64"))
         name = f"pangrova-{TAG[1:]}-linux-x86_64"
         descriptor = directory / (name + ".json")
@@ -206,7 +230,7 @@ class ReleaseDistributionTest(unittest.TestCase):
         metadata["sourceCommit"] = "d" * 40
         descriptor.write_text(json.dumps(metadata))
         with self.assertRaisesRegex(ValueError, "Internal archive provenance mismatch"):
-            release.collect(artifacts, self.root / "inner-mismatch", TAG, "d" * 40, 10, 2, VERSION)
+            release.collect(artifacts, self.root / "inner-mismatch", TAG, "d" * 40, 10, 2, VERSION, candidate=True)
 
     @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64",
                          "Compiled archive fixture targets Linux x86_64")
@@ -330,7 +354,7 @@ public class NativeLibraryLoader {
             target.mkdir(parents=True)
             jar(target / f"{artifact}-{VERSION}-exec.jar", f'fixture.{artifact.replace("-", "_")}', [main])
         output = self.root / "output"
-        release.assemble(project, TAG, commit, "linux-x86_64", native_dir, bundle_dir, output, 10, 2)
+        release.assemble(project, TAG, commit, "linux-x86_64", native_dir, bundle_dir, output, 10, 2, candidate=True)
         name = f"pangrova-{TAG[1:]}-linux-x86_64"
         metadata = json.loads((output / (name + ".json")).read_text())
         self.assertEqual({"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True},
