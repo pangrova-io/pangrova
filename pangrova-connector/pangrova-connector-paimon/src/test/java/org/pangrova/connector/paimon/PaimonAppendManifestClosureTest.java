@@ -4,12 +4,14 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.system.PartitionsTable;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -29,6 +31,55 @@ class PaimonAppendManifestClosureTest {
     @TempDir java.nio.file.Path directory;
     private final PaimonAppendManifestClosure.Budget standard =
             new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+
+    @Test
+    void matchesEverySdkPartitionAndRejectsRedistributedRowsWithUnchangedGrandTotals() throws Exception {
+        var io = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(io, new Path(directory.toString()))) {
+            catalog.createDatabase("db", true);
+            var name = Identifier.create("db", "regions");
+            catalog.createTable(name, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("region", DataTypes.STRING()).partitionKeys("region")
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("file-index.bloom-filter.columns", "id")
+                    .option("file-index.in-manifest-threshold", "0 b").build(), false);
+            var table = (FileStoreTable) catalog.getTable(name);
+            var builder = table.newBatchWriteBuilder();
+            try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
+                writer.write(GenericRow.of(1, BinaryString.fromString("east")));
+                writer.write(GenericRow.of(2, BinaryString.fromString("west")));
+                writer.write(GenericRow.of(3, BinaryString.fromString("west")));
+                writer.write(GenericRow.of(4, null));
+                commit.commit(writer.prepareCommit());
+            }
+            var inventory = PaimonAppendManifestClosure.inspectSelection(table,
+                    table.snapshotManager().latestSnapshot(), io, standard);
+            assertThat(inventory.objects()).anyMatch(member -> member.uri().endsWith(".index"));
+            assertThat(inventory.dataFiles()).hasSize(3);
+            var coverage = PaimonCatalogSystemTables.partitionCoverage(table, inventory.dataFiles().values());
+            var sdk = new PartitionsTable(table).newReadBuilder();
+            try (var input = sdk.newRead().createReader(sdk.newScan().plan()).toCloseableIterator()) {
+                int count = 0;
+                while (input.hasNext()) {
+                    var row = input.next();
+                    var total = new PaimonCatalogSystemTables.PartitionTotals(row.getString(0).toString(),
+                            row.getLong(1), row.getLong(2), row.getLong(3));
+                    if (total.label().equals("region=east")) {
+                        var swapped = new PaimonCatalogSystemTables.PartitionTotals(
+                                total.label(), 2, total.bytes(), total.files());
+                        assertThatThrownBy(() -> PaimonCatalogSystemTables.requirePartition(coverage, swapped))
+                                .hasMessageContaining("retained manifest");
+                    }
+                    PaimonCatalogSystemTables.requirePartition(coverage, total);
+                    assertThatThrownBy(() -> PaimonCatalogSystemTables.requirePartition(coverage, total))
+                            .hasMessageContaining("retained manifest");
+                    count++;
+                }
+                assertThat(count).isEqualTo(3);
+                assertThat(coverage).isEmpty();
+            }
+        }
+    }
 
     @Test
     void followsAnExactEarlierSnapshotThroughSdkManifestsWithoutListingOrNewerData() throws Exception {

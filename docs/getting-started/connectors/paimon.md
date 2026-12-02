@@ -328,8 +328,11 @@ views on the append-only subset:
   schema or current catalog options are not suitable substitutes.
 - `$manifests`, `$files`, and `$partitions` use the official SDK read
   models against that retained generation. A bounded manifest walk first
-  proves the complete sealed closure. Returned object names, sizes, and
-  aggregate file/record counts must cover it exactly. A swallowed or partial
+  proves the complete sealed closure. Manifest names and sizes must match their retained objects. Each file
+  row must match the primary data file’s path, size and row count.
+  Each partition must also match its manifest-derived row, byte and file
+  totals. Aligned sidecars remain in the retained inventory and do not
+  contribute to primary file statistics. A swallowed or partial
   SDK result cannot complete successfully. Rows are streamed, but the
   official SDK may materialize the already bounded metadata plan.
 

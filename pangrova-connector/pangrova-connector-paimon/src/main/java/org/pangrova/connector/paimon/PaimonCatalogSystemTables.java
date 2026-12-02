@@ -8,7 +8,9 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.fs.Path;
-import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.utils.InternalRowPartitionComputer;
+import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
@@ -28,7 +30,8 @@ import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.HashMap;
-import java.util.List;
+import java.util.Collection;
+import java.util.stream.Collectors;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
@@ -83,7 +86,7 @@ public final class PaimonCatalogSystemTables {
             PaimonCatalogAppendSession.AcceptedInput selected, Snapshot snapshot,
             PaimonRetainedSchema.Bound bound, Consumer<InternalRow> consumer, int maxRows) throws Exception {
         var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, selected, snapshot, bound);
-        var coverage = new Coverage(view, selected.head(), snapshot, verified.receipts());
+        var coverage = new Coverage(view, selected.head(), snapshot, verified, bound.table());
         var table = FileStoreTableFactory.create(selected.io(), new Path(selected.head().tableRoot()),
                 bound.schema(), PaimonCatalogAppendSession.environment(selected.loader(), null));
         var builder = sdkTable(view, table).newReadBuilder();
@@ -142,12 +145,54 @@ public final class PaimonCatalogSystemTables {
                 .forEach(entry -> consumer.accept(GenericRow.of(text(entry.getKey()), text(entry.getValue()))));
     }
 
+    record PartitionTotals(String label, long rows, long bytes, long files) {
+        PartitionTotals plus(PartitionTotals other) {
+            return new PartitionTotals(label, Math.addExact(rows, other.rows), Math.addExact(bytes, other.bytes),
+                    Math.addExact(files, other.files));
+        }
+    }
+
+    static Map<PartitionTotals, Integer> partitionCoverage(FileStoreTable table,
+            Collection<PaimonAppendManifestClosure.DataFile> files) {
+        // SDK groups by the typed binary identity first. Its displayed key=value strings can collide.
+        var totals = new HashMap<BinaryRow, PartitionTotals>();
+        var type = table.schema().logicalPartitionType();
+        var defaultName = table.coreOptions().partitionDefaultName();
+        var naming = table.store().pathFactory().partitionComputer();
+        var display = FileStorePathFactory.getPartitionComputer(type, defaultName, false);
+        for (var file : files) {
+            var previous = totals.get(file.partition());
+            String label;
+            if (previous == null) {
+                var spec = naming.generatePartValues(file.partition());
+                var typed = InternalRowPartitionComputer.convertSpecToInternalRow(spec, type, defaultName);
+                label = display.generatePartValues(typed).entrySet().stream()
+                        .map(entry -> entry.getKey() + "=" + entry.getValue()).collect(Collectors.joining("/"));
+            } else {
+                label = previous.label();
+            }
+            var value = new PartitionTotals(label, file.rows(), file.bytes(), 1);
+            totals.put(file.partition(), previous == null ? value : previous.plus(value));
+        }
+        var remaining = new HashMap<PartitionTotals, Integer>();
+        totals.values().forEach(total -> remaining.merge(total, 1, Math::addExact));
+        return remaining;
+    }
+
+    static void requirePartition(Map<PartitionTotals, Integer> remaining, PartitionTotals total) throws IOException {
+        Integer count = remaining.remove(total);
+        if (count == null) throw new IOException("Paimon partition row differs from its retained manifest");
+        if (count > 1) remaining.put(total, count - 1);
+    }
+
     /** A swallowed SDK metadata error or duplicate row must not yield a successful partial answer. */
     private static final class Coverage {
         private final View view;
         private final String manifestRoot;
         private final Map<String, Long> pending = new HashMap<>();
         private final long expectedRecords;
+        private final Map<PartitionTotals, Integer> partitions = new HashMap<>();
+        private final Map<String, PaimonAppendManifestClosure.DataFile> primary;
         private long expectedFiles;
         private long expectedBytes;
         private long files;
@@ -155,25 +200,26 @@ public final class PaimonCatalogSystemTables {
         private long records;
 
         private Coverage(View view, PaimonSnapshotCommitPolicy.Head head, Snapshot snapshot,
-                List<CatalogObjectMembership.Receipt> receipts) {
+                PaimonSnapshotCommitPolicy.AppendSelection verified, FileStoreTable table) {
             this.view = view;
             manifestRoot = head.tableRoot() + "/manifest/";
             expectedRecords = snapshot.totalRecordCount();
-            String schema = new FileSystemSchemaManager(null, new Path(head.tableRoot()), head.branch())
-                    .toSchemaPath(snapshot.schemaId()).toString();
-            for (var receipt : receipts) {
-                String uri = receipt.uri();
-                if (uri.equals(schema)) continue;
-                if (uri.startsWith(manifestRoot)) {
-                    if (view == View.MANIFESTS && !uri.equals(manifestRoot + snapshot.baseManifestList())
+            primary = verified.dataFiles();
+            expectedFiles = primary.size();
+            for (var file : primary.values()) {
+                expectedBytes = Math.addExact(expectedBytes, file.bytes());
+                if (view == View.FILES) pending.put(file.uri(), file.bytes());
+            }
+            if (view == View.MANIFESTS) {
+                for (var receipt : verified.receipts()) {
+                    String uri = receipt.uri();
+                    if (uri.startsWith(manifestRoot) && !uri.equals(manifestRoot + snapshot.baseManifestList())
                             && !uri.equals(manifestRoot + snapshot.deltaManifestList())) {
                         pending.put(uri, receipt.bytes());
                     }
-                } else {
-                    expectedFiles++;
-                    expectedBytes = Math.addExact(expectedBytes, receipt.bytes());
-                    if (view == View.FILES) pending.put(uri, receipt.bytes());
                 }
+            } else if (view == View.PARTITIONS) {
+                partitions.putAll(partitionCoverage(table, primary.values()));
             }
         }
 
@@ -186,7 +232,9 @@ public final class PaimonCatalogSystemTables {
                     requireObject(name, size);
                     files++;
                     bytes = Math.addExact(bytes, size);
-                    records = Math.addExact(records, nonnegative(row, type, "record_count"));
+                    long count = nonnegative(row, type, "record_count");
+                    if (count != primary.get(name).rows()) throw new IOException("Paimon file row count differs");
+                    records = Math.addExact(records, count);
                 }
                 case MANIFESTS -> {
                     String name = row.getString(type.getFieldIndex("file_name")).toString();
@@ -198,9 +246,13 @@ public final class PaimonCatalogSystemTables {
                     files = Math.addExact(files, nonnegative(row, type, "num_added_files"));
                 }
                 case PARTITIONS -> {
-                    files = Math.addExact(files, nonnegative(row, type, "file_count"));
-                    bytes = Math.addExact(bytes, nonnegative(row, type, "file_size_in_bytes"));
-                    records = Math.addExact(records, nonnegative(row, type, "record_count"));
+                    var total = new PartitionTotals(row.getString(type.getFieldIndex("partition")).toString(),
+                            nonnegative(row, type, "record_count"), nonnegative(row, type, "file_size_in_bytes"),
+                            nonnegative(row, type, "file_count"));
+                    requirePartition(partitions, total);
+                    files = Math.addExact(files, total.files());
+                    bytes = Math.addExact(bytes, total.bytes());
+                    records = Math.addExact(records, total.rows());
                 }
                 default -> throw new IllegalStateException("Unexpected manifest-derived system view");
             }
@@ -221,7 +273,7 @@ public final class PaimonCatalogSystemTables {
         }
 
         private void complete() throws IOException {
-            if (!pending.isEmpty() || files != expectedFiles
+            if (!pending.isEmpty() || !partitions.isEmpty() || files != expectedFiles
                     || (view != View.MANIFESTS && (bytes != expectedBytes || records != expectedRecords))) {
                 throw new IOException("Paimon system view does not cover the entire accepted snapshot");
             }
