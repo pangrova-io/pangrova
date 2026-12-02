@@ -36,6 +36,7 @@ import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.api.enums.TableControlProvenance;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -128,7 +129,7 @@ class ReclusterRangeJournalIntegrationTest extends ContainerTestBase {
             var store = new JdbcTableControlMaintenanceStore(db);
             var run = TableMaintenanceRun.running(record, MaintenanceOperation.RECLUSTER, "MANUAL",
                     Long.toString(before), SESSION.getUser(), Instant.now(), Map.of(REVISION, token));
-            store.saveRun(run);
+            store.createRun(run);
             var restartedStore = new JdbcTableControlMaintenanceStore(db);
             var recovered = restartedStore.listRuns(record.tableId(), 10).get(0);
             assertThat(recovered.details()).containsEntry(REVISION, token);
@@ -168,8 +169,8 @@ class ReclusterRangeJournalIntegrationTest extends ContainerTestBase {
                     authority::incrementAndGet);
             assertThat(confirmation.snapshot()).hasValue(snapshot);
             assertThat(confirmation.aborted()).isFalse();
-            restartedStore.saveRun(recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(snapshot),
-                    Map.of("published", "true"), Instant.now()));
+            restartedStore.settleRun(new MaintenanceRunTransition(recovered, recovered.finished(MaintenanceRunState.SUCCEEDED, Long.toString(snapshot),
+                    Map.of("published", "true"), Instant.now())));
             assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0).state())
                     .isEqualTo(MaintenanceRunState.SUCCEEDED);
 
@@ -190,7 +191,7 @@ class ReclusterRangeJournalIntegrationTest extends ContainerTestBase {
             var unpublished = TableMaintenanceRun.running(record, MaintenanceOperation.RECLUSTER,
                     "MANUAL", Long.toString(snapshot), SESSION.getUser(), Instant.now(),
                     Map.of(REVISION, fresh.partitionRevision(terms("id >= 0"))));
-            restartedStore.saveRun(unpublished);
+            restartedStore.createRun(unpublished);
             var loaded = new JdbcTableControlMaintenanceStore(db).listRuns(record.tableId(), 10).get(0);
             var fence = maintenance(coordinatorCatalog).reconcile(loaded.runId(), loaded.details().get(REVISION),
                     authority::incrementAndGet);

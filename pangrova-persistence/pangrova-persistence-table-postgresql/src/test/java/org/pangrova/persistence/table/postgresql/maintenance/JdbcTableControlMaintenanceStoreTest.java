@@ -8,6 +8,7 @@ import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -91,11 +92,11 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
                 MaintenanceOperation.COMPACT, "MANUAL", "v1", "alice", NOW);
         TableMaintenanceRun second = TableMaintenanceRun.running(record,
                 MaintenanceOperation.VACUUM, "MANUAL", "v2", "bob", NOW.plusSeconds(60));
-        store.saveRun(first);
-        store.saveRun(second);
+        store.createRun(first);
+        store.createRun(second);
 
-        store.saveRun(first.finished(MaintenanceRunState.SUCCEEDED, "v2",
-                Map.of("files", "3"), NOW.plusSeconds(30)));
+        store.settleRun(new MaintenanceRunTransition(first, first.finished(MaintenanceRunState.SUCCEEDED, "v2",
+                Map.of("files", "3"), NOW.plusSeconds(30))));
 
         var runs = store.listRuns(tableId, 10);
         assertThat(runs).extracting(TableMaintenanceRun::operation)
@@ -111,14 +112,29 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
     void runsAreScopedToTheirTableId() {
         UUID firstTable = UUID.randomUUID();
         UUID secondTable = UUID.randomUUID();
-        store.saveRun(TableMaintenanceRun.running(record(firstTable, "orders"),
+        store.createRun(TableMaintenanceRun.running(record(firstTable, "orders"),
                 MaintenanceOperation.COMPACT, "MANUAL", "v1", "alice", NOW));
-        store.saveRun(TableMaintenanceRun.running(record(secondTable, "customers"),
+        store.createRun(TableMaintenanceRun.running(record(secondTable, "customers"),
                 MaintenanceOperation.COMPACT, "MANUAL", "v1", "alice", NOW));
 
         assertThat(store.listRuns(firstTable, 10)).hasSize(1);
         assertThat(store.listRuns(secondTable, 10)).hasSize(1);
         assertThat(store.listRuns(UUID.randomUUID(), 10)).isEmpty();
+    }
+
+    @Test
+    void originalTerminalReceiptAndAdmissionAreImmutable() {
+        JdbcMaintenanceRunContract.exactTerminalReceipt(dataSource);
+    }
+
+    @Test
+    void independentStoresOnlySettleOneTerminalOutcome() throws Exception {
+        JdbcMaintenanceRunContract.concurrentTerminalWriter(dataSource);
+    }
+
+    @Test
+    void unknownCommitAcknowledgementUsesReadOnlyReconciliation() {
+        JdbcMaintenanceRunContract.commitAcknowledgementLoss(dataSource);
     }
 
     private static TableControlRecord record(UUID tableId, String table) {

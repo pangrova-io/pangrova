@@ -473,6 +473,16 @@ other failures surface to the scheduler instead of being reported as success.
 Format-specific `expire_snapshots` arguments are selected from the control
 record's format.
 
+The maintenance history records a RUNNING admission before procedure execution.
+Its terminal receipt is an exact, single compare-and-set transition; a matching
+replay preserves the original completion instant and admission evidence, and a
+conflicting terminal result is rejected. A successful terminal receipt is not
+reversed by an audit, version-observation or lease-release failure. If persistence
+acknowledgement is uncertain, the coordinator does not write an opposite
+terminal result or rerun the physical procedure. This history contract does not
+by itself establish provider-level physical completion, recovery of an
+unsettled run, or safe reclamation of external files.
+
 ### Concurrency Control and Backpressure
 
 | Parameter | Default | Description |
