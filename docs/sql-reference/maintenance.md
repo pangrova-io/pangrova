@@ -314,11 +314,15 @@ CALL prod_iceberg.warmup_table('analytics.events');
 | `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Candidate enumeration and existing physical cleanup path; minimum cutoff age 24 hours. Physical deletion and complete outcome reporting remain unqualified. |
 | `rewrite_manifests` | `table_name` | Compact small manifests |
 
-For a managed S3 Iceberg table with a receipt-backed JDBC publication, `COMPACT`,
-`OPTIMIZE` data compaction and `rewrite_manifests` reject the rewrite before
-creating files or moving the catalog pointer. Its published snapshots remain
-readable by version. Tables without a receipt-backed publication use the SDK
-rewrite procedures shown above.
+For a managed S3 Iceberg table with a receipt-backed JDBC publication, `COMPACT`
+and `OPTIMIZE` plan compaction using the original versions of the current
+snapshot's manifests. If the official Iceberg planner finds no work, the command
+returns zero files and zero bytes rewritten. The catalog holds the selected
+pointer through this check. A compaction that requires new files or a
+`rewrite_manifests` call rejects the rewrite before creating files or advancing
+the catalog pointer. Published snapshots remain readable by version. Tables without a receipt-backed publication use the SDK
+rewrite procedures shown above. For data compaction, rewritten files use the
+original planning snapshot's data sequence number so later delete files still apply.
 
 Iceberg expiration is metadata-only. Dry runs use the official SDK planner on
 an immutable observed metadata base, including retained tags, branches and

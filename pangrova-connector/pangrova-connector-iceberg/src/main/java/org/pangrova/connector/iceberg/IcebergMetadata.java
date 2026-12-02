@@ -6,6 +6,7 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
+import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.CommitListener;
@@ -546,8 +547,18 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             var target = IcebergMaintenanceProcedures.requireTableName(arguments);
             var id = IcebergMaintenanceProcedures.tableIdentifier(target);
             var name = new SchemaTableName(id.namespace().toString(), id.name());
+            long start = System.nanoTime();
             return acceptedPublications.runRewrite(session, name, () -> maintenanceProcedures.execute(procedureName,
-                    arguments));
+                    arguments), snapshot -> {
+                        if ("compact".equalsIgnoreCase(procedureName) && !acceptedPublications.withTable(snapshot,
+                                IcebergCompactionExecutor::requiresRewrite)) {
+                            var empty = new IcebergCompactionExecutor.CompactionSummary(0, 0, 0L, 0L, 0);
+                            return IcebergMaintenanceProcedures.compactResult(target, empty,
+                                    java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                        }
+                        throw new UnsupportedOperationException(
+                                "Iceberg rewrite requires receipt-backed publication for an accepted table");
+                    });
         }
         return maintenanceProcedures.execute(procedureName, arguments);
     }

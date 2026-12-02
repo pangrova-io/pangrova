@@ -300,6 +300,14 @@ public class IcebergJdbcPublicationIntegrationTest {
                     plan.tableUuid(), history.firstResult().publishedVersion());
             c.commit();
         }
+        // Five live files in one partition meet the official minimum for a small-file rewrite.
+        var extra = List.of(draft(history.root(), spool, 11), draft(history.root(), spool, 12),
+                draft(history.root(), spool, 13));
+        var third = IcebergWriteObjectAuthorityIntegrationTest.nextWrite(db, history.second(), history.secondMetadata(),
+                wire::provider, extra.stream().map(Draft::fragment).toList());
+        for (var member : extra) upload(third, member, history.inventory(), wire::provider, spool);
+        write(third, history.secondMetadata().metadataFileLocation(), wire::provider, spool);
+        var currentMetadata = pointer(db);
         var before = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
         try (var owner = wire.provider()) {
             var store = owner.accessor(first.location().profile());
@@ -315,6 +323,8 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider)).isEqualTo(before);
         var serving = IcebergServingReadFixture.splits(db, first, retained.snapshot());
         assertThat(serving).isEqualTo(before);
+        assertThat(pointer(db)).isEqualTo(currentMetadata);
+        assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(3);
     }
 
     private record PublicationHistory(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,

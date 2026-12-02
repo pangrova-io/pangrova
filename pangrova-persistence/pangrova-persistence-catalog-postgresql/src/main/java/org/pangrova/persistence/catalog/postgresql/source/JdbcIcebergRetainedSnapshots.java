@@ -78,7 +78,7 @@ public final class JdbcIcebergRetainedSnapshots {
         return Optional.of(result.forRead(declaration));
     }
 
-    static void requireUnpublishedForRewrite(Connection c, SourceCatalogDeployment deployment, SourceTableKey key)
+    static boolean lockForRewrite(Connection c, SourceCatalogDeployment deployment, SourceTableKey key)
             throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
         UUID controlTable;
@@ -93,7 +93,7 @@ public final class JdbcIcebergRetainedSnapshots {
             lock.setString(2, key.table().schema());
             lock.setString(3, key.table().table());
             try (var rows = lock.executeQuery()) {
-                if (!rows.next()) return;
+                if (!rows.next()) return false;
                 controlTable = rows.getObject(1, UUID.class);
             }
         }
@@ -105,10 +105,7 @@ public final class JdbcIcebergRetainedSnapshots {
                 """)) {
             read.setObject(1, controlTable);
             try (var rows = read.executeQuery()) {
-                if (rows.next()) {
-                    throw new UnsupportedOperationException(
-                            "Iceberg rewrite requires receipt-backed publication for an accepted table");
-                }
+                return rows.next();
             }
         }
     }

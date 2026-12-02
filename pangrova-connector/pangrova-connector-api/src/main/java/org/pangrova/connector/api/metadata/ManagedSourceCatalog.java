@@ -27,6 +27,15 @@ public interface ManagedSourceCatalog {
 
     /** Serializes an SDK rewrite with the first receipt-backed publication of this physical table. */
     default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
+        return runIcebergRewrite(key, rewrite, snapshot -> {
+            throw new UnsupportedOperationException(
+                    "Iceberg rewrite requires receipt-backed publication for an accepted table");
+        });
+    }
+
+    /** Runs the enrolled branch with its original snapshot while the catalog pointer remains locked. */
+    default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite,
+            java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
         throw new UnsupportedOperationException("Catalog cannot authorize an Iceberg SDK rewrite");
     }
 

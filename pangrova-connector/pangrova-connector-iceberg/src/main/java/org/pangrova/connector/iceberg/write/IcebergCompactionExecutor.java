@@ -249,11 +249,8 @@ public final class IcebergCompactionExecutor {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
 
-        var planner = new BinPackRewriteFilePlanner(table);
-        planner.init(Map.of(
-                BinPackRewriteFilePlanner.DELETE_FILE_THRESHOLD, "1"));
         List<RewriteFileGroup> groups = new ArrayList<>();
-        try (CloseableIterable<RewriteFileGroup> planned = planner.plan().groups()) {
+        try (CloseableIterable<RewriteFileGroup> planned = rewriteGroups(table, baseSnapshot.snapshotId())) {
             for (RewriteFileGroup group : planned) {
                 groups.add(group);
             }
@@ -295,7 +292,7 @@ public final class IcebergCompactionExecutor {
             }
         }
 
-        commitRewrite(table, baseSnapshot.snapshotId(), oldDataFiles, oldDeleteFiles, newDataFiles);
+        commitRewrite(table, baseSnapshot, oldDataFiles, oldDeleteFiles, newDataFiles);
 
         long totalBytesProduced = newDataFiles.stream()
                 .mapToLong(DataFile::fileSizeInBytes)
@@ -310,6 +307,25 @@ public final class IcebergCompactionExecutor {
         return new CompactionSummary(
                 oldDataFiles.size(), newDataFiles.size(),
                 totalBytesRewritten, bytesSaved, oldDeleteFiles.size());
+    }
+
+    /** Plans against the supplied immutable snapshot without reading data files or creating output. */
+    public static boolean requiresRewrite(Table table) {
+        var snapshot = table.currentSnapshot();
+        if (snapshot == null) return false;
+        try (var groups = rewriteGroups(table, snapshot.snapshotId())) {
+            return groups.iterator().hasNext();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to plan compaction groups", e);
+        }
+    }
+
+    private static CloseableIterable<RewriteFileGroup> rewriteGroups(Table table, long snapshot) {
+        var planner = new BinPackRewriteFilePlanner(table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
+                snapshot, false);
+        planner.init(Map.of(
+                BinPackRewriteFilePlanner.DELETE_FILE_THRESHOLD, "1"));
+        return planner.plan().groups();
     }
 
     private static boolean isMergeableGroup(Table table, RewriteFileGroup group) {
@@ -631,12 +647,13 @@ public final class IcebergCompactionExecutor {
 
     private static void commitRewrite(
             Table table,
-            long baseSnapshotId,
+            Snapshot base,
             Set<DataFile> oldDataFiles,
             Set<DeleteFile> oldDeleteFiles,
             Set<DataFile> newDataFiles) {
         RewriteFiles rewrite = table.newRewrite();
-        rewrite.validateFromSnapshot(baseSnapshotId);
+        // Keep deletes committed after planning applicable to rewritten rows.
+        rewrite.validateFromSnapshot(base.snapshotId()).dataSequenceNumber(base.sequenceNumber());
         rewrite.rewriteFiles(oldDataFiles, oldDeleteFiles, newDataFiles, Set.of());
         rewrite.commit();
     }

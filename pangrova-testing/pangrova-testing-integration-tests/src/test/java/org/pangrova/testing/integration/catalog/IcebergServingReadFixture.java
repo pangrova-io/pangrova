@@ -75,10 +75,10 @@ final class IcebergServingReadFixture {
             var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("reader", "lake",
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "historical-read"));
             var metadata = connector.getMetadata(session);
-            for (String procedure : List.of("compact", "rewrite_manifests")) {
-                assertThatThrownBy(() -> metadata.executeProcedure(session, procedure, Map.of("arg0", "db.docs")))
-                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
-            }
+            assertThatThrownBy(() -> metadata.executeProcedure(session, "rewrite_manifests", Map.of("arg0", "db.docs")))
+                    .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+            assertThatThrownBy(() -> metadata.executeProcedure(session, "compact", Map.of("arg0", "db.docs")))
+                    .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
             var found = metadata.discoverRead(session, new SchemaTableName("db", "docs"));
             var selector = ((IcebergTableHandle) found.handle()).withSnapshotId(snapshot);
             var bound = found.binder().bind(session, selector, identity ->

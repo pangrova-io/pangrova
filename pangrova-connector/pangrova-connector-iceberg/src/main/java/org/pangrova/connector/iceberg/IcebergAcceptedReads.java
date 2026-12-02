@@ -46,10 +46,11 @@ final class IcebergAcceptedReads {
         });
     }
 
-    <T> T runRewrite(ConnectorSession session, SchemaTableName name, Supplier<T> rewrite) {
+    <T> T runRewrite(ConnectorSession session, SchemaTableName name, Supplier<T> rewrite,
+            java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
         if (authority.isEmpty()) return rewrite.get();
         var owner = authority.orElseThrow();
-        return owner.runIcebergRewrite(sessionKey(session, owner, name), rewrite);
+        return owner.runIcebergRewrite(sessionKey(session, owner, name), rewrite, enrolled);
     }
 
     private static SourceTableKey sessionKey(ConnectorSession session, ManagedSourceCatalog owner,

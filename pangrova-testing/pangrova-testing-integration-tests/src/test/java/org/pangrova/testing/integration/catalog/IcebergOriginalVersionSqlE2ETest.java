@@ -82,13 +82,19 @@ class IcebergOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                             """)).isOne();
                 }
                 var pointer = publishedPointer(db);
-                for (String procedure : List.of("compact", "rewrite_manifests")) {
-                    assertThatThrownBy(() -> sqlRunner.execute("CALL lake." + procedure + "('db.docs')"))
-                            .hasStackTraceContaining("receipt-backed publication");
-                    assertThat(publishedPointer(db)).isEqualTo(pointer);
-                    assertThat(objects.listObjectVersions(r -> r.bucket(BUCKET)).versions()).isEqualTo(versions);
-                    assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
-                }
+                var rows = sqlRunner.execute("CALL lake.compact('db.docs')");
+                assertThat(rows).singleElement().satisfies(row -> {
+                    assertThat(row.getLong("files_compacted")).isZero();
+                    assertThat(row.getLong("files_produced")).isZero();
+                    assertThat(row.getLong("bytes_rewritten")).isZero();
+                });
+                assertThat(publishedPointer(db)).isEqualTo(pointer);
+                assertThat(objects.listObjectVersions(r -> r.bucket(BUCKET)).versions()).isEqualTo(versions);
+                assertThatThrownBy(() -> sqlRunner.execute("CALL lake.rewrite_manifests('db.docs')"))
+                        .hasStackTraceContaining("receipt-backed publication");
+                assertThat(publishedPointer(db)).isEqualTo(pointer);
+                assertThat(objects.listObjectVersions(r -> r.bucket(BUCKET)).versions()).isEqualTo(versions);
+                assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
                 var a = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.firstKey())).asByteArray();
                 var b = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.secondKey())).asByteArray();
                 assertThat(a).hasSameSizeAs(b).isNotEqualTo(b);

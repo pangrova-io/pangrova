@@ -114,10 +114,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
-    public <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
+    public <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite,
+            Function<RetainedIcebergSnapshot, T> enrolled) {
         return transaction(c -> {
             c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            JdbcIcebergRetainedSnapshots.requireUnpublishedForRewrite(c, deployment, key);
+            if (JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) {
+                var current = JdbcIcebergRetainedSnapshots.select(c, deployment, key, OptionalLong.empty())
+                        .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
+                return enrolled.apply(current);
+            }
             return rewrite.get();
         });
     }

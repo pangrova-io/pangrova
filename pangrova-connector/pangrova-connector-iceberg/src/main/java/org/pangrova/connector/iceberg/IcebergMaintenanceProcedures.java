@@ -132,20 +132,25 @@ public final class IcebergMaintenanceProcedures {
                     tableName, summary.filesCompacted(), summary.filesProduced(),
                     summary.bytesRewritten(), summary.bytesSaved(),
                     summary.deleteFilesRemoved(), durationMs);
-            return List.of(TypedRow.builder()
-                    .putString("result", "compact succeeded")
-                    .putString("table", tableName)
-                    .putLong("files_compacted", summary.filesCompacted())
-                    .putLong("files_produced", summary.filesProduced())
-                    .putLong("bytes_rewritten", summary.bytesRewritten())
-                    .putLong("bytes_saved", summary.bytesSaved())
-                    .putLong("delete_files_removed", summary.deleteFilesRemoved())
-                    .putLong("duration_ms", durationMs)
-                    .build());
+            return compactResult(tableName, summary, durationMs);
         } catch (Exception e) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "compact failed for table: " + tableName + " — " + e.getMessage(), e);
         }
+    }
+
+    static List<TypedRow> compactResult(String tableName, IcebergCompactionExecutor.CompactionSummary summary,
+            long durationMs) {
+        return List.of(TypedRow.builder()
+                .putString("result", "compact succeeded")
+                .putString("table", tableName)
+                .putLong("files_compacted", summary.filesCompacted())
+                .putLong("files_produced", summary.filesProduced())
+                .putLong("bytes_rewritten", summary.bytesRewritten())
+                .putLong("bytes_saved", summary.bytesSaved())
+                .putLong("delete_files_removed", summary.deleteFilesRemoved())
+                .putLong("duration_ms", durationMs)
+                .build());
     }
 
     // -- expire_snapshots ------------------------------------------------------

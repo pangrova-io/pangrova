@@ -477,6 +477,7 @@ class IcebergCompactionExecutorTest {
         assertThat(countDeleteFiles(table)).isEqualTo(2);
 
         // Run compaction
+        var parent = table.currentSnapshot();
         var summary = IcebergCompactionExecutor.compact(table);
 
         // Verify metrics: bin-pack merges both tiny files into one target-sized
@@ -490,6 +491,14 @@ class IcebergCompactionExecutorTest {
         // Verify no delete files remain
         table.refresh();
         assertThat(countDeleteFiles(table)).isZero();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(parent.snapshotId());
+        assertThat(table.currentSnapshot().sequenceNumber()).isEqualTo(parent.sequenceNumber() + 1);
+        try (var files = table.newScan().planFiles()) {
+            assertThat(files).allSatisfy(task -> assertThat(task.file().dataSequenceNumber())
+                    .isEqualTo(parent.sequenceNumber()));
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
 
         // Verify data correctness: file1 lost 3 rows, file2 lost 4 rows
         List<Record> rows = readAllRows(table);
