@@ -4307,7 +4307,7 @@ artifacts:
       pangrova-filesystem-oss: runtime
       pangrova-filesystem-s3: runtime
       pangrova-generation-api: compile
-      pangrova-generation-codec: test
+      pangrova-generation-codec: runtime
       pangrova-generation-workflow: compile
       pangrova-governance-api: compile
       pangrova-governance-lineage-log: runtime
@@ -4370,7 +4370,7 @@ artifacts:
       pangrova-security-auth-builtin: runtime
       pangrova-security-auth-ldap: runtime
       pangrova-security-auth-oauth2: runtime
-      pangrova-security-codec: test
+      pangrova-security-codec: runtime
       pangrova-security-policy-builtin: compile
       pangrova-security-secret-env: runtime
       pangrova-security-secret-file: runtime
