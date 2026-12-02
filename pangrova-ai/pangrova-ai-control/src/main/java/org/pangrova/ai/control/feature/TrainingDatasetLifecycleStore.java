@@ -456,8 +456,12 @@ public interface TrainingDatasetLifecycleStore {
         }
     }
 
-    /** Bounded exact receipt cohort; only after both source and execution lifetimes have drained. */
-    List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now);
+    /**
+     * Reads a bounded set of original receipts after source and execution drain. A published manifest
+     * supplies the full authentication evidence for initial indexing of a historical export.
+     */
+    List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now,
+            Optional<GenerationManifest> publishedManifest);
 
     /** Records only the exact verified deleted version; idempotent after transport uncertainty. */
     boolean recordArtifactReclaimed(Key key, ArtifactReclaim receipt, Instant now);

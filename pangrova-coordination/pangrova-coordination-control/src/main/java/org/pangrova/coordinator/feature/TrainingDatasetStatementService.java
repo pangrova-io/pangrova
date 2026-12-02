@@ -14,6 +14,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
@@ -40,7 +41,6 @@ import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.pangrova.generation.api.publication.GenerationManifest;
-import org.pangrova.generation.codec.format.TabularExportManifestCodec;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.parser.api.ast.Identifier;
@@ -500,15 +500,12 @@ public final class TrainingDatasetStatementService {
                         "Training Dataset retention elapsed", now));
                 releaseSources(version, lifecycle.claimSourceReleases(key, now));
                 var current = requireVersion(key);
-                var receipts = lifecycle.artifactReclaimCandidates(key, 4, clock.instant());
-                if (!receipts.isEmpty() && current.export().isPresent()) {
-                    var job = jobs.findJob(key.id().tenantId(), current.export().orElseThrow().jobId()).orElseThrow();
-                    if (job.state() == GenerationJobState.PUBLISHED) {
-                        var manifest = manifest(current);
-                        TabularExportManifestCodec.verifyAndOrder(manifest,
-                                jobs.loadCompleteOutputs(key.id().tenantId(), manifest.jobId()));
-                    }
-                }
+                var publishedManifest = current.export()
+                        .filter(export -> current.pinState() == PinState.RELEASED)
+                        .map(export -> jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow())
+                        .filter(job -> job.state() == GenerationJobState.PUBLISHED)
+                        .map(job -> manifest(current));
+                var receipts = lifecycle.artifactReclaimCandidates(key, 4, clock.instant(), publishedManifest);
                 reclaimer.reclaim(current, receipts, receipt -> {
                     if (!lifecycle.recordArtifactReclaimed(key, receipt, clock.instant())) {
                         throw new IllegalStateException("Training Dataset reclaim lost its exact durable receipt");

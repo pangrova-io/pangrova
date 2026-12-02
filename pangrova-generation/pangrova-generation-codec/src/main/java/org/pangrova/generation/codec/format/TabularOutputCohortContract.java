@@ -213,6 +213,15 @@ public final class TabularOutputCohortContract {
         return reported.stream().map(this::persistedReceipt).toList();
     }
 
+    /** Verifies a restored output against the exact storage authority originally persisted for the export. */
+    public static void requirePersistedRevision(byte[] storedAuthority, GenerationOutput output) {
+        try {
+            requirePersistedRevision(ArtifactStorageAuthority.parseFrom(storedAuthority), output);
+        } catch (com.google.protobuf.InvalidProtocolBufferException invalidAuthority) {
+            throw new IllegalArgumentException("Invalid persisted tabular storage authority", invalidAuthority);
+        }
+    }
+
     /** The current read projection is still S3-only; verify the durably scoped receipt first. */
     public static void requirePersistedRevision(ArtifactStorageAuthority authority, GenerationOutput output) {
         ArtifactStorageAuthorityContract.validate(authority);

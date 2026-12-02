@@ -75,6 +75,7 @@ import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -169,15 +170,40 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         }
     }
 
+    private enum Cohort { CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL }
+
+    @Test
+    void publishedZeroRowObjectHasAnExactReclaimReceipt() throws Exception {
+        verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.ZERO_ROWS);
+    }
+
+    @Test
+    void cancelledPublicationKeepsOriginalReceiptsWithoutInventingAManifest() throws Exception {
+        verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.UNPUBLISHED);
+    }
+
+    @Test
+    void failedPageWithoutAReceiptKeepsRetirementOpenAfterOriginalObjectsAreReclaimed() throws Exception {
+        verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.FAILED_PAGE);
+    }
+
+    @Test
+    void historicalPartiallyReclaimedPublicationVerifiesOriginalCohortOnce() throws Exception {
+        var source = org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource();
+        org.flywaydb.core.Flyway.configure().dataSource(source).locations("classpath:db/migration")
+                .target("239").load().migrate();
+        verifyPublicationLifecycle(source, true, Cohort.HISTORICAL);
+    }
+
     static void verifyPublicationLifecycle(DataSource ds) throws Exception {
-        verifyPublicationLifecycle(ds, false);
+        verifyPublicationLifecycle(ds, false, Cohort.CURRENT);
     }
 
     static void verifyExactRevisionLifecycle(DataSource ds) throws Exception {
-        verifyPublicationLifecycle(ds, true);
+        verifyPublicationLifecycle(ds, true, Cohort.CURRENT);
     }
 
-    private static void verifyPublicationLifecycle(DataSource ds, boolean typed) throws Exception {
+    private static void verifyPublicationLifecycle(DataSource ds, boolean typed, Cohort cohort) throws Exception {
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         var id = new TrainingDatasetId("training-tenant", "lake", "ml", "dataset");
         var key = new Key(id, 1);
@@ -206,12 +232,13 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 definition, List.of(hold), false, now);
         lifecycle.reservePublication(key, intent, now);
         lifecycle.confirmSourceHold(key, intent, hold, ignored -> {}, now);
-        var job = job(id, now);
+        int partitions = cohort == Cohort.FAILED_PAGE ? 2 : 1;
+        var job = job(id, now, partitions);
         var binding = binding(job, typed);
         var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
                 .setOutputArtifact(binding).setResources(OperatorResourceRequirement.newBuilder()
                         .setObjectStoreWriteBytes(4096))).build();
-        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+        var stage = GenerationStageGraph.StagePlan.of(0, partitions, GenerationPageKind.RELATIONAL_PARTITION,
                 new byte[]{1}, GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
                 List.of(), List.of(), true);
         var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
@@ -223,7 +250,9 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 job.dependencySet().sha256(), "alice", now);
         var page = new GenerationPage(job.jobId(), "terminal-0", 0, 0, 0, GenerationPageKind.RELATIONAL_PARTITION,
                 List.of(), List.of(), 3);
-        assertThat(lifecycle.bindExport(key, request, job, dispatch, List.of(page),
+        var pages = partitions == 1 ? List.of(page) : List.of(page, new GenerationPage(job.jobId(), "terminal-1",
+                0, 1, 1, GenerationPageKind.RELATIONAL_PARTITION, List.of(), List.of(), 1));
+        assertThat(lifecycle.bindExport(key, request, job, dispatch, pages,
                 Base64.getEncoder().encodeToString(binding.getStorageAuthority().toByteArray()), now).state())
                 .isEqualTo(State.PUBLISHING);
         try (var executions = new CoordinatorGenerationExecutionFixtures(ds)) {
@@ -232,10 +261,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     Duration.ofSeconds(30), now).orElseThrow();
             var owner = executions.reportedOwner(job.tenantId(), job.jobId(), 1);
             var first = new GenerationOutput("object-terminal-0", job.stagingUri() + "/terminal-0",
-                    "TABULAR_DATA", "terminal-0", 0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "version-one");
+                    "TABULAR_DATA", "terminal-0", 0, GenerationOutputScope.WORK_UNIT, 7, cohort == Cohort.ZERO_ROWS ? 0 : 3,
+                    SHA, "", "version-one");
             var second = new GenerationOutput("object-terminal-1", job.stagingUri() + "/terminal-1",
                     "TABULAR_DATA", "terminal-0", 1, GenerationOutputScope.WORK_UNIT, 9, 4, SHA, "", "version-two");
-            var outputs = List.of(first, second);
+            var outputs = cohort == Cohort.ZERO_ROWS ? List.of(first) : List.of(first, second);
             byte[] report = report(job, lease, owner, outputs);
             // A validly checksummed receipt for another logical schema is still invalid.
             var wrongReport = TaskReport.parseFrom(report).toBuilder();
@@ -250,7 +280,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             // The original complete evidence cannot be made into an accepted prefix.
             assertThatThrownBy(() -> jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
                     lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
-                    List.of(first), Instant.now(), owner))).hasMessageContaining("cohort differs");
+                    List.of(second), Instant.now(), owner))).hasMessageContaining("cohort differs");
             assertThat(jobs.findJob(job.tenantId(), job.jobId()).orElseThrow().completedPages()).isZero();
             assertThat(jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(), lease.pageId(),
                     lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
@@ -258,10 +288,69 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             var expected = typed ? outputs.stream().map(output -> output.withExactRevision(
                     new ExactObjectRevision(StorageType.S3, SHA, java.net.URI.create(output.opaqueUri())
                             .getRawPath().substring(1), output.s3VersionId(), output.sizeBytes()))).toList() : outputs;
+            if (cohort == Cohort.FAILED_PAGE) {
+                var failed = jobs.claimNextPage(id.tenantId(), job.jobId(), anchor, 1,
+                        Duration.ofSeconds(30), Instant.now()).orElseThrow();
+                assertThat(jobs.failPage(failed, "second Worker failed before reporting output", Instant.now())).isTrue();
+                assertThat(jobs.findJob(id.tenantId(), job.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.FAILED);
+                lifecycle.retire(key, now);
+                executions.ownership("dispatcher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+                var release = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
+                lifecycle.acknowledgeSourceRelease(release, now.plusSeconds(61));
+                var receipts = lifecycle.artifactReclaimCandidates(key, 2, now.plusSeconds(61), Optional.empty());
+                assertThat(receipts).extracting(ArtifactReclaim::exactRevision)
+                        .containsExactly(expected.get(0).exactRevision(), expected.get(1).exactRevision());
+                changeRevisionScope(ds, "b".repeat(64));
+                assertThatThrownBy(() -> lifecycle.artifactReclaimCandidates(key, 2, now.plusSeconds(61), Optional.empty()))
+                        .hasMessageContaining("immutable authority");
+                changeRevisionScope(ds, SHA);
+                changeSecondRows(ds, 5);
+                assertThatThrownBy(() -> lifecycle.artifactReclaimCandidates(key, 2, now.plusSeconds(61), Optional.empty()))
+                        .hasMessageContaining("original Worker object");
+                changeSecondRows(ds, 4);
+                for (var receipt : receipts) {
+                    assertThat(lifecycle.recordArtifactReclaimed(key, receipt, now.plusSeconds(61))).isTrue();
+                }
+                assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRING);
+                return;
+            }
             assertThat(jobs.loadCompleteOutputs(job.tenantId(), job.jobId())).containsExactlyElementsOf(expected);
             var publisher = executions.takeOwnership(id.tenantId(), job.jobId(), "publisher", 2);
             var claim = jobs.claimReadyForPublication(id.tenantId(), job.jobId(), publisher, 2,
                     Duration.ofSeconds(30), Instant.now()).orElseThrow();
+            if (cohort == Cohort.UNPUBLISHED) {
+                assertThat(jobs.cancelPublicationClaim(claim, "publisher", 2, "cancel pending publish", now)).isTrue();
+                assertThat(jobs.findJob(id.tenantId(), job.jobId()).orElseThrow().state())
+                        .isEqualTo(GenerationJobState.CANCELLED);
+                retireCohort(lifecycle, key, job, executions, now);
+                var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
+                assertThat(receipts).singleElement().satisfies(receipt ->
+                        assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
+                assertThat(lifecycle.recordArtifactReclaimed(key, receipts.get(0), now.plusSeconds(61))).isTrue();
+                assertThat(lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty()))
+                        .singleElement().satisfies(receipt ->
+                                assertThat(receipt.exactRevision()).isEqualTo(expected.get(1).exactRevision()));
+                return;
+            }
+            if (cohort != Cohort.CURRENT) {
+                artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
+                var manifest = jobs.findPublishedGeneration(id.tenantId(), job.artifactId(), job.stagingGeneration(),
+                        job.sourceSnapshot()).orElseThrow();
+                if (cohort == Cohort.ZERO_ROWS) {
+                    assertThat(manifest.rowCount()).isZero();
+                    lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
+                    retireCohort(lifecycle, key, job, executions, now);
+                    var receipts = lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty());
+                    assertThat(receipts).singleElement().satisfies(receipt ->
+                            assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
+                    assertThat(lifecycle.recordArtifactReclaimed(key, receipts.get(0), now.plusSeconds(61))).isTrue();
+                    assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
+                } else {
+                    retireCohort(lifecycle, key, job, executions, now);
+                    verifyHistoricalReclaim(ds, lifecycle, key, manifest, now.plusSeconds(61));
+                }
+                return;
+            }
             // Publication independently validates the original accepted report, not only cached output rows.
             changeSecondRows(ds, 5);
             assertThatThrownBy(() -> artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now()))
@@ -337,10 +426,25 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getString(1)).isEqualTo("RETIRED");
             }
-            assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61))).isEmpty();
+            assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61), Optional.empty())).isEmpty();
             lifecycle.acknowledgeSourceRelease(released, now.plusSeconds(61));
-            var reclaims = lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61));
+            var reclaims = lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61), Optional.empty());
             assertThat(reclaims).hasSize(2);
+            changeSecondRows(ds, 5);
+            assertThat(lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), Optional.empty()))
+                    .containsExactly(reclaims.get(0));
+            assertThatThrownBy(() -> lifecycle.artifactReclaimCandidates(key, 2, now.plusSeconds(61), Optional.empty()))
+                    .hasMessageContaining("differs from its publication");
+            assertThat(lifecycle.recordArtifactReclaimed(key, reclaims.get(1), now.plusSeconds(61))).isFalse();
+            changeSecondRows(ds, 4);
+            try (var c = ds.getConnection(); var statement = c.createStatement()) {
+                assertThatThrownBy(() -> statement.executeUpdate(
+                        "DELETE FROM training_dataset_reclaim_members WHERE tenant_id='training-tenant'"))
+                        .hasMessageContaining("reclaim index is immutable");
+                assertThatThrownBy(() -> statement.executeUpdate("""
+                        DELETE FROM artifact_build_outputs WHERE tenant_id='training-tenant' AND object_ordinal=1
+                        """)).isInstanceOf(java.sql.SQLException.class);
+            }
             var output = reclaims.get(0);
             assertThat(output.s3VersionId()).isEqualTo("version-one");
             assertThat(output.exactRevision()).isEqualTo(expected.get(0).exactRevision());
@@ -358,8 +462,45 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRING);
             assertThat(lifecycle.recordArtifactReclaimed(key, reclaims.get(1), now.plusSeconds(61))).isTrue();
             assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
-            assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61))).isEmpty();
+            assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61), Optional.empty())).isEmpty();
         }
+    }
+
+    private static void retireCohort(TrainingDatasetLifecycleStore lifecycle, Key key, GenerationJob job,
+            CoordinatorGenerationExecutionFixtures executions, Instant now) {
+        lifecycle.retire(key, now);
+        executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
+        var claim = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
+        lifecycle.acknowledgeSourceRelease(claim, now.plusSeconds(61));
+    }
+
+    private static void verifyHistoricalReclaim(DataSource ds, TrainingDatasetLifecycleStore lifecycle,
+            Key key, GenerationManifest manifest, Instant expired) throws Exception {
+        // At V239 an acknowledged object keeps all original metadata, including its S3 revision.
+        try (var c = ds.getConnection(); var update = c.prepareStatement("""
+                UPDATE artifact_build_outputs SET training_reclaimed_at=?
+                WHERE tenant_id='training-tenant' AND object_ordinal=1
+                """)) {
+            update.setTimestamp(1, java.sql.Timestamp.from(expired));
+            assertThat(update.executeUpdate()).isOne();
+        }
+        org.flywaydb.core.Flyway.configure().dataSource(ds).locations("classpath:db/migration").load().migrate();
+        assertThatThrownBy(() -> lifecycle.artifactReclaimCandidates(key, 1, expired, Optional.empty()))
+                .hasMessageContaining("needs its manifest");
+        changeSecondRows(ds, 5);
+        assertThatThrownBy(() -> lifecycle.artifactReclaimCandidates(key, 1, expired, Optional.of(manifest)))
+                .hasMessageContaining("differs from published metadata");
+        changeSecondRows(ds, 4);
+        var page = lifecycle.artifactReclaimCandidates(key, 1, expired, Optional.of(manifest));
+        assertThat(page).singleElement().satisfies(receipt -> assertThat(receipt.s3VersionId()).isEqualTo("version-one"));
+        // Lost delete reply: reopening the database returns the same bounded page without rebuilding the seal.
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var restarted = AiInfrastructureStores.trainingDatasets(ds, artifacts.builds(ds), artifacts.authority(),
+                new JdbcExecutionTransactionFence());
+        assertThat(restarted.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEqualTo(page);
+        assertThat(restarted.recordArtifactReclaimed(key, page.get(0), expired)).isTrue();
+        assertThat(restarted.recordArtifactReclaimed(key, page.get(0), expired)).isTrue();
+        assertThat(restarted.finishRetirement(key, expired).state()).isEqualTo(State.RETIRED);
     }
 
     private static TrainingDatasetLifecycleStore.Version publishWithConcurrentMetadataPolls(
@@ -530,7 +671,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .build();
     }
 
-    private static GenerationJob job(TrainingDatasetId id, Instant now) {
+    private static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages) {
         return new GenerationJob(id.tenantId(), "training-export-job", "training-dataset/" + SHA,
                 GenerationOutputTypeIds.TABULAR_EXPORT, "generation", "lake.raw.source", "42",
                 GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshotWithOutputSchema("lake.raw.source", "42",
@@ -540,6 +681,6 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                         org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportFormat()
                                 .getSchemaSha256().toByteArray()),
                 "native-build", "", "training-export-job",
-                1, 0, GenerationJobState.QUEUED, 0, now, now, now);
+                expectedPages, 0, GenerationJobState.QUEUED, 0, now, now, now);
     }
 }

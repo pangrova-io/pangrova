@@ -336,15 +336,20 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
   source pins and accepted execution roots remain binding until their own
   conditions converge. Snapshot mode has no output objects to reclaim.
 
-Complete materialized-output inspection still checks the entire admitted
-manifest (up to 65,536 descriptors, including zero-row schema-bearing objects).
-Its PostgreSQL metadata query uses a 256-row driver fetch window inside the
-existing transaction; the complete bounded descriptor list is still retained.
-Verification sorts once in the canonical Java order and computes counters and
-receipt transcript from that same order. This does not skip the complete
-manifest proof, change any reclaim authority, or establish an overall heap
-bound. Repeated retirement batches still revalidate the whole manifest;
-a durable all-output seal and fair bounded recovery remain separate work.
+Materialized publication validates the complete manifest, up to 65,536 output
+descriptors. After verification, the same PostgreSQL transaction seals every
+original output in the reclaim index, including zero-row schema-bearing objects.
+Each entry binds its job, work page, object, checksum, size and backend revision.
+Foreign keys preserve the original rows and the sealed membership is immutable.
+
+The retention worker selects at most four outstanding S3 receipts per batch.
+It checks each selected row against its publication entry before the provider
+operation and checks it again when acknowledging the result. A lost response
+leaves the same original version eligible on restart. At the first reclaim of
+a historical published job, the Coordinator verifies the full original manifest
+once, including previously acknowledged rows, before creating its index.
+For failed or cancelled exports, each selected object must match the original
+successful Worker page report. An uncertain attempt continues to hold retirement.
 
 ### Recovery of public snapshot read receipts
 

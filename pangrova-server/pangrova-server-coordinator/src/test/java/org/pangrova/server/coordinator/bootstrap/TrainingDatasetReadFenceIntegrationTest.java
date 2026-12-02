@@ -245,7 +245,7 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         var release = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
         assertThat(lifecycle.acknowledgeSourceRelease(release, now.plusSeconds(61)).state().name())
                 .isEqualTo("RETIRED");
-        assertThat(lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61))).isEmpty();
+        assertThat(lifecycle.artifactReclaimCandidates(key, 1, now.plusSeconds(61), java.util.Optional.empty())).isEmpty();
     }
 
     private static ReadRequest read(Key key, String id, String ownerIncarnation, long fence, Instant now) {

@@ -199,7 +199,8 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
     }
 
     @Override
-    public List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now) {
+    public List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now,
+            Optional<GenerationManifest> publishedManifest) {
         if (limit <= 0 || limit > 256) {
             throw new IllegalArgumentException("Training Dataset artifact reclaim batch must be bounded");
         }
@@ -208,10 +209,11 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             if (!canReclaim(connection, version, now)) {
                 return List.of();
             }
+            boolean published = JdbcTrainingReclaimIndex.prepare(connection, version, publishedManifest);
             try (var statement = connection.prepareStatement("""
-                    SELECT job_id,page_id,object_id,opaque_uri,size_bytes,checksum_sha256,s3_version_id,
-                        exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version
-                    FROM artifact_build_outputs
+                    SELECT o.*,m.receipt_sha256=dataset_reclaim_receipt(o) AS original
+                    FROM artifact_build_outputs o LEFT JOIN training_dataset_reclaim_members m
+                        USING(tenant_id,job_id,page_id,object_id)
                     WHERE tenant_id=? AND job_id=? AND training_reclaimed_at IS NULL
                     AND s3_version_id IS NOT NULL AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
                     ORDER BY page_id,object_id LIMIT ?
@@ -219,9 +221,17 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 statement.setString(1, key.id().tenantId());
                 statement.setString(2, version.export().orElseThrow().jobId());
                 statement.setInt(3, limit);
+                var unpublished = new JdbcDatasetUnpublishedReclaim(connection, version);
                 var objects = new java.util.ArrayList<ArtifactReclaim>();
                 try (var rows = statement.executeQuery()) {
                     while (rows.next()) {
+                        if (published && !rows.getBoolean("original")) {
+                            throw new IllegalStateException("Dataset reclaim receipt differs from its publication");
+                        }
+                        if (!published) {
+                            unpublished.requireOriginal(rows.getString("page_id"),
+                                    JdbcTrainingReadIndex.originalOutput(rows));
+                        }
                         objects.add(new ArtifactReclaim(rows.getString("job_id"), rows.getString("page_id"),
                                 rows.getString("object_id"), rows.getString("opaque_uri"), rows.getLong("size_bytes"),
                                 rows.getString("checksum_sha256"), rows.getString("s3_version_id"),
@@ -245,7 +255,7 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 return false;
             }
             try (var statement = connection.prepareStatement("""
-                    UPDATE artifact_build_outputs SET training_reclaimed_at=COALESCE(training_reclaimed_at,?)
+                    UPDATE artifact_build_outputs o SET training_reclaimed_at=COALESCE(training_reclaimed_at,?)
                     WHERE tenant_id=? AND job_id=? AND page_id=? AND object_id=? AND opaque_uri=?
                     AND size_bytes=? AND checksum_sha256=? AND s3_version_id=?
                     AND exact_revision_provider IS NOT DISTINCT FROM ?
@@ -253,6 +263,14 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                     AND exact_revision_key IS NOT DISTINCT FROM ?
                     AND exact_revision_version IS NOT DISTINCT FROM ?
                     AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
+                    AND (EXISTS (SELECT 1 FROM artifact_build_jobs j WHERE j.tenant_id=o.tenant_id
+                             AND j.job_id=o.job_id AND j.state IN ('FAILED','CANCELLED'))
+                        OR EXISTS (SELECT 1 FROM training_dataset_reclaim_members m
+                             WHERE (m.tenant_id,m.job_id,m.page_id,m.object_id)
+                                 =(o.tenant_id,o.job_id,o.page_id,o.object_id)
+                             AND m.receipt_sha256=dataset_reclaim_receipt(o)))
+                    RETURNING o.*,(SELECT j.state FROM artifact_build_jobs j
+                        WHERE j.tenant_id=o.tenant_id AND j.job_id=o.job_id) AS export_state
                     """)) {
                 int parameter = 1;
                 setInstant(statement, parameter++, now);
@@ -269,7 +287,14 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
                 statement.setString(parameter++, revision.map(ExactObjectRevision::scopeSha256).orElse(null));
                 statement.setString(parameter++, revision.map(ExactObjectRevision::objectKey).orElse(null));
                 statement.setString(parameter, revision.map(ExactObjectRevision::versionId).orElse(null));
-                return statement.executeUpdate() == 1;
+                try (var rows = statement.executeQuery()) {
+                    if (!rows.next()) return false;
+                    if (!"PUBLISHED".equals(rows.getString("export_state"))) {
+                        new JdbcDatasetUnpublishedReclaim(connection, version).requireOriginal(receipt.pageId(),
+                                JdbcTrainingReadIndex.originalOutput(rows));
+                    }
+                    return true;
+                }
             }
         });
     }
@@ -286,6 +311,11 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             try (var statement = connection.prepareStatement("""
                     UPDATE training_dataset_lifecycle d SET state='RETIRED',updated_at=?
                     """ + WHERE_KEY + """
+                     AND NOT EXISTS (SELECT 1 FROM artifact_build_jobs j
+                        WHERE j.tenant_id=d.tenant_id AND j.job_id=d.job_id AND j.state='PUBLISHED'
+                        AND NOT EXISTS (SELECT 1 FROM training_dataset_reclaim_headers h
+                            WHERE h.tenant_id=j.tenant_id AND h.job_id=j.job_id
+                            AND h.manifest_sha256=j.manifest_sha256))
                      AND NOT EXISTS (SELECT 1 FROM artifact_build_outputs o
                         WHERE o.tenant_id=d.tenant_id AND o.job_id=d.job_id AND o.training_reclaimed_at IS NULL)
                      AND NOT EXISTS (SELECT 1 FROM artifact_build_pages p

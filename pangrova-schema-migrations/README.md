@@ -421,3 +421,7 @@ definition and generation.
 V239 records the public SNAPSHOT definition mode and the original physical receipts
 for every retained source at publication. Existing scalar publications and private
 qualification candidates preserve their original mode and historical evidence.
+
+V240 records immutable membership of every verified materialized Dataset output.
+Published jobs that predate V240 build this index on their first reclaim after
+validating the original manifest, including already acknowledged outputs.
