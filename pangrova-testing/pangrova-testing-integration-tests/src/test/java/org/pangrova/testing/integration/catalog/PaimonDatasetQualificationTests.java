@@ -277,9 +277,10 @@ final class PaimonDatasetQualificationTests {
         var key = pinned.definition().key();
         assertThatThrownBy(() -> service.publish(new PublishTrainingDatasetStatement(name, 1), actor))
                 .hasMessageContaining("Private singleton Dataset qualification");
+        var now = qualificationClock(pinned.definition().retentionUntil()).instant();
         var proposed = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication(
-                receipt.manifestSha256(), paimon.readIdentity(), Instant.now());
-        assertThatThrownBy(() -> store.markSnapshotPublished(key, proposed, pinned.intent().orElseThrow(), Instant.now()))
+                receipt.manifestSha256(), paimon.readIdentity(), now);
+        assertThatThrownBy(() -> store.markSnapshotPublished(key, proposed, pinned.intent().orElseThrow(), now))
                 .hasStackTraceContaining("Private singleton qualification is not a public retained source");
         try (var c = db.getConnection(); var update = c.prepareStatement("""
                 UPDATE training_dataset_lifecycle SET private_singleton_qualification=FALSE
@@ -419,7 +420,7 @@ final class PaimonDatasetQualificationTests {
         var owner = state.bindConnectorAuthority(fixture.tracker().openQueryIssuance(queryId));
         var caller = new QuerySession(queryId, actor.sessionProperties(), actor.userIdentity(), actor.tenantId(),
                 Optional.empty(), actor.traceContext()).withQueryAuthority(owner);
-        var now = Instant.now();
+        var now = qualificationClock(pinned.definition().retentionUntil()).instant();
         var request = ReadRequest.snapshot(key, receipt.manifestSha256(), pinned.intent().orElseThrow().principal(),
                 queryId, pinned.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
                 pinned.definition().retentionUntil());
