@@ -124,6 +124,15 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void tableAndStreamingProductionClosuresKeepMaintenanceOwnershipSeparate() {
+        assertProductionClosureExcludes("pangrova-table",
+                Set.of("pangrova-streaming-api", "pangrova-streaming-pipeline", "pangrova-streaming-worker"));
+        for (String artifact : List.of("pangrova-streaming-pipeline", "pangrova-streaming-worker")) {
+            assertProductionClosureExcludes(artifact, Set.of("pangrova-table"));
+        }
+    }
+
+    @Test
     void indexingApiProductionClosureExcludesImplementations() {
         Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
                 "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
@@ -218,6 +227,16 @@ class ModuleDependencyPropertyTest {
                 .as("Actual production source references for %s", artifact)
                 .isNotEmpty().doesNotContainAnyElementsOf(forbidden);
         assertProductionClosureExcludes(artifact, forbidden);
+    }
+
+    @Test
+    void formatProvidersExcludeConnectorPluginRuntime() {
+        Set<String> forbidden = Set.of("pangrova-connector-runtime");
+        for (String format : List.of("pangrova-connector-iceberg", "pangrova-connector-paimon",
+                "pangrova-connector-lance")) {
+            assertThat(MODEL.imports(format).get("main")).doesNotContainAnyElementsOf(forbidden);
+            assertProductionClosureExcludes(format, forbidden);
+        }
     }
 
     @Test

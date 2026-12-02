@@ -18,6 +18,7 @@ import org.pangrova.streaming.cdc.CdcPipelineConfig;
 import org.pangrova.streaming.cdc.CdcPipelineListener;
 import org.pangrova.streaming.cdc.CdcPipelineLoop;
 import org.pangrova.streaming.cdc.CdcPipelineLoopContext;
+import org.pangrova.streaming.cdc.CdcWriteCompletionListener;
 import org.pangrova.streaming.cdc.CdcPipelineRuntimeHooks;
 import org.pangrova.streaming.cdc.CdcQuotaEnforcer;
 import org.pangrova.streaming.commit.CdcCommitCoordinator;
@@ -28,13 +29,6 @@ import org.pangrova.streaming.api.commit.CdcBatchCheckpoint;
 import org.pangrova.streaming.api.commit.PrepareToken;
 import org.pangrova.streaming.api.commit.SourceId;
 import org.pangrova.streaming.commit.TwoPhaseCommitCoordinator;
-import org.pangrova.streaming.maintenance.CompactionResult;
-import org.pangrova.streaming.maintenance.MaintenanceConfig;
-import org.pangrova.streaming.maintenance.MaintenanceScheduler;
-import org.pangrova.streaming.maintenance.MaintenanceStatus;
-import org.pangrova.streaming.maintenance.OrphanCleanupResult;
-import org.pangrova.streaming.maintenance.SnapshotExpirationResult;
-import org.pangrova.streaming.maintenance.TableMaintenance;
 import org.pangrova.streaming.watermark.WatermarkTracker;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.parallel.Execution;
@@ -52,7 +46,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -178,38 +171,23 @@ class CdcPipelineExactlyOnceTest extends org.pangrova.testing.testkit.ContainerT
         public Optional<Instant> load(String tableName) { return Optional.empty(); }
     }
 
-    static class StubMaintenanceSpi implements TableMaintenance {
-        @Override
-        public CompletableFuture<CompactionResult> compactAsync(String tableName) {
-            return CompletableFuture.completedFuture(CompactionResult.completed(tableName, 0, 0, 0L));
-        }
-
-        @Override
-        public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(tableName, 0, 0L));
-        }
-
-        @Override
-        public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(tableName, 0));
-        }
-
-        @Override
-        public MaintenanceStatus getMaintenanceStatus(String tableName) {
-            return MaintenanceStatus.unavailable(tableName);
-        }
+    private CdcPipelineLoopContext buildDeps(FakeSourceReader reader, FakeWriteSink writeSink,
+                                              CdcPipelineListener listener,
+                                              CdcCommitCoordinator commitCoordinator) {
+        return buildDeps(reader, writeSink, listener, commitCoordinator, (tableName, result) -> {});
     }
 
     private CdcPipelineLoopContext buildDeps(FakeSourceReader reader, FakeWriteSink writeSink,
                                               CdcPipelineListener listener,
-                                              CdcCommitCoordinator commitCoordinator) {
+                                              CdcCommitCoordinator commitCoordinator,
+                                              CdcWriteCompletionListener completionListener) {
         return new CdcPipelineLoopContext(
             reader,
             new FakeConverter(),
             writeSink,
             new CdcQuotaEnforcer(10, 1_000_000),
             new WatermarkTracker(new FakeWatermarkStore()),
-            new MaintenanceScheduler(new StubMaintenanceSpi(), MaintenanceConfig.defaults()),
+            completionListener,
             new CdcPipelineRuntimeHooks(TestObservability.METRICS, listener, BackoffStrategy.retry(10, 100), commitCoordinator));
     }
 
@@ -222,14 +200,37 @@ class CdcPipelineExactlyOnceTest extends org.pangrova.testing.testkit.ContainerT
 
     @Test
     void exactlyOnceCycleWritesAndCommitsWithCoordinator() throws Exception {
-        FakeSourceReader reader = new FakeSourceReader();
+        List<String> order = new CopyOnWriteArrayList<>();
+        FakeSourceReader reader = new FakeSourceReader() {
+            @Override
+            public void commitOffsets(Map<TopicPartitionOffset, Long> offsets) {
+                order.add("acknowledge");
+                super.commitOffsets(offsets);
+            }
+        };
         reader.addBatch(List.of(record("t", 0, 0), record("t", 0, 1)));
 
-        FakeWriteSink writeSink = new FakeWriteSink();
+        FakeWriteSink writeSink = new FakeWriteSink() {
+            @Override
+            public CdcWriteResult publish(StagedWrite staged) {
+                CdcWriteResult result = super.publish(staged);
+                order.add("publish");
+                return result;
+            }
+        };
 
         CdcPipelineLoop loop = new CdcPipelineLoop(
             defaultConfig(),
-            buildDeps(reader, writeSink, e -> {}, coordinator));
+            buildDeps(reader, writeSink, e -> {}, coordinator, (tableName, result) -> {
+                assertEquals(TARGET_TABLE, tableName);
+                assertEquals(TARGET_TABLE, result.tableName());
+                assertEquals(2L, result.recordCount());
+                assertEquals(1, result.dataFilesWritten());
+                assertEquals(0, result.positionDeleteFiles());
+                assertEquals(0, result.equalityDeleteFiles());
+                assertNotNull(result.commitTime());
+                order.add("writeComplete");
+            }));
 
         Thread t = new Thread(loop);
         t.start();
@@ -239,6 +240,7 @@ class CdcPipelineExactlyOnceTest extends org.pangrova.testing.testkit.ContainerT
 
         // Write should have happened once
         assertEquals(1, writeSink.writeCount.get(), "should write one batch");
+        assertEquals(List.of("publish", "writeComplete", "acknowledge"), order);
         // Offsets should be committed (by OffsetCommitParticipant or dedup path)
         assertFalse(reader.committedOffsets.isEmpty(), "offsets should be committed");
 
@@ -382,7 +384,7 @@ class CdcPipelineExactlyOnceTest extends org.pangrova.testing.testkit.ContainerT
             writeSink,
             new CdcQuotaEnforcer(10, 1_000_000),
             new WatermarkTracker(new FakeWatermarkStore()),
-            new MaintenanceScheduler(new StubMaintenanceSpi(), MaintenanceConfig.defaults()),
+            (tableName, result) -> {},
             new CdcPipelineRuntimeHooks(TestObservability.METRICS, e -> {}, BackoffStrategy.retry(10, 100), null));
 
         assertNull(deps.commitCoordinator(),

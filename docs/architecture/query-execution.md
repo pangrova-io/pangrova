@@ -2329,7 +2329,7 @@ reads. Timestamp-based time travel is not available through this syntax.
 
 
 
-The authoritative `TableMaintenance` interface is defined in [streaming.md §2.9](./streaming.md). The interface returns futures, but the current Coordinator adapter executes connector
+The authoritative internal `TableMaintenance` contract belongs to Table; [streaming.md §2.9](./streaming.md) describes it. The interface returns futures, but the current Coordinator adapter executes connector
 procedures synchronously before completing them. Physical cancellation and recovery
 require independent qualification. The interface provides:
 
@@ -2341,9 +2341,10 @@ require independent qualification. The interface provides:
 | `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get explicitly available maintenance metrics and terminal attempt history (synchronous) |
 | `runScheduledMaintenanceAsync(tableName)` | `CompletableFuture<ScheduledMaintenanceOutcome>` | Distinguish compaction completion, other completed operations and a skipped cycle |
 
-The coordinator receives a `TableMaintenance` from the streaming-module wiring;
-`MaintenanceExecutor` invokes it without depending on a connector-specific provider
-type. Connector maintenance procedures remain format-specific.
+Coordinator composition supplies `CoordinatorTableMaintenance` to the Table-owned
+`MaintenanceScheduler`; SQL maintenance continues through the existing
+`MaintenanceExecutor` and controlled-table policy and lease checks. Connector
+maintenance procedures remain format-specific.
 
 ### 13.3 Request/Result Data Model
 

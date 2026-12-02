@@ -181,8 +181,11 @@ unimplemented targets must not be written as current state.
   test quota fakes do not become production providers.
 - Metadata owns Catalog deployment, parsing, projection, synchronization, and
   invalidation; Table owns engine table identity, ownership, observation,
-  registration, rename, maintenance, and statistics. External catalogs still own
-  external table facts.
+  registration, rename, maintenance, and statistics. Table owns maintenance policy
+  scheduling, task priorities and result contracts; Streaming only reports completed
+  generic CDC writes through a borrowed typed notification, with unchanged order
+  relative to checkpoint and acknowledgement. Coordinator still owns assembly and
+  leader-gated maintenance scheduling. External catalogs still own external table facts.
 - One fact, state machine, and resource have exactly one authoritative owner.
   Copying state, weakening CAS, fencing, authority checks, atomic commit, or
   failure handling on the grounds of module splitting is forbidden.
@@ -248,7 +251,7 @@ domain.
 | Artifact | Responsibilities within the same JAR | Calls across the boundary |
 |---|---|---|
 | Parser | `api.ast` is organized by expression, statement family, and type. `parse/build/format/diagnostic` consume these types. | Callers depend on parse results and AST; ANTLR tree construction details stay inside the implementation. |
-| Batch | `api.block/page/reader` describes data access. `arrow` owns the Arrow representation, stream validation, and value conversion after detaching from buffers. | Callers that only read generic interfaces can load the contracts in an independent classloader. |
+| Batch | `api.block/page/reader` describes data access. `arrow` owns the Arrow representation, stream validation, and value conversion after detaching from buffers. `codec` owns the existing Arrow-free CUSTOM_BINARY page representation. | Callers that only read generic interfaces can load the contracts in an independent classloader. |
 | File | `api.space/profile/authority` describes the read operations required for access. `access/directory` performs authorization and directory management, and `worker` implements delegated access. | PostgreSQL may load the same File JAR, but its source may reference only File's `.api`. Server injects the repository. |
 | Planner | `api.fragment/metadata/statistics` exposes planning inputs and outputs. `analysis/validation/optimization/cost/substrait` analyze, validate, optimize, estimate, and serialize. | Coordinator borrows Planner to prepare plans. Workers read the protocol and need not load Planner. |
 | Query | `api.submission/session/lifecycle/journal` describes sessions, state, and exact receipt lookup. `lifecycle/stage/dispatch/retention` execute business flows. | Query owns state transitions. The Coordinator's takeover path uses the execution lease and, for issued tasks, confirmed Worker exit facts from the persistence backend. |
@@ -273,6 +276,14 @@ dependencies are all considered.
 | Indexing | Index contracts, build and lifecycle, query predicate encoding, builtin strategies | `indexing-lifecycle → persistence-indexing-api → indexing-api`. Iceberg and Protocol use the contracts. The build flow owns attempts, and neither strategy factories nor encoders need to create a build coordinator; the builtin artifact registers nine `IndexStrategyProvider` implementations. Calcite vector recognition and retrieval-plan selection live in Planner, which consumes Indexing API; Indexing Lifecycle excludes Planner from its production dependency closure. |
 | Generation | Generation identity and values, shared encoding, commit and publication flow | `generation-workflow → persistence-generation-api → generation-api`. Iceberg, Paimon, Planner, and PostgreSQL all use the encoding directly. The commit and publication flow selects existing generations, binds inputs, and validates commit results. The process-local `CurrentGenerationAuthority` read view belongs to Generation API; Execution Context consumes it without depending on Generation or Query Persistence ports. PostgreSQL still establishes and verifies the current authority. |
 | Execution | Execution identity and deadlines, pre-submission task binding | `execution-binding → generation-api → execution-api`, with another path returning identity contracts through Protocol. Query, persistence, and wire can load identity contracts separately. The other artifact is responsible only for pre-submission task requests, options, splits, authority, and lease binding. |
+
+Format providers depend on Connector API and the applicable shared data contracts,
+not the plugin host. The fixed split factory belongs to Connector API and exposes
+only the split-source contract; the CUSTOM_BINARY page codec belongs to Batch.
+Iceberg and Paimon use both without a Connector Runtime dependency. Lance already
+uses the contract boundary. Plugin loading, lifecycle and shared-class policy
+remain owned by Connector Runtime; the codec implementation remains plugin-local
+while its Page and NativePage parameters preserve host class identity.
 
 Helper code that truly serves a single implementation is maintained in the same
 package as its callers. For process artifacts that already have a set of capability

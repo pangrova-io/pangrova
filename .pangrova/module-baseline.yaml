@@ -276,6 +276,7 @@ artifacts:
       - org.pangrova.batch.api.page
       - org.pangrova.batch.api.reader
       - org.pangrova.batch.arrow
+      - org.pangrova.batch.codec
     pomDependencies:
       pangrova-common: compile
       pangrova-types: compile
@@ -292,6 +293,7 @@ artifacts:
       - org.pangrova.batch.api.page
       - org.pangrova.batch.api.reader
       - org.pangrova.batch.arrow
+      - org.pangrova.batch.codec
     providers:
       {}
   pangrova-cache-api:
@@ -592,7 +594,6 @@ artifacts:
       pangrova-batch: compile
       pangrova-common: compile
       pangrova-connector-api: compile
-      pangrova-connector-runtime: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-oss: compile
       pangrova-filesystem-s3: compile
@@ -608,7 +609,6 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-connector-runtime
         - pangrova-filesystem-api
         - pangrova-filesystem-oss
         - pangrova-filesystem-s3
@@ -621,7 +621,6 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-connector-runtime
         - pangrova-filesystem-api
         - pangrova-filesystem-oss
         - pangrova-generation-codec
@@ -714,7 +713,6 @@ artifacts:
       pangrova-batch: compile
       pangrova-common: compile
       pangrova-connector-api: compile
-      pangrova-connector-runtime: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-oss: test
       pangrova-filesystem-s3: test
@@ -728,7 +726,6 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-connector-runtime
         - pangrova-filesystem-api
         - pangrova-generation-codec
         - pangrova-persistence-query-api
@@ -762,12 +759,10 @@ artifacts:
     mainPackages:
       - org.pangrova.connector.runtime.cache
       - org.pangrova.connector.runtime.classloader
-      - org.pangrova.connector.runtime.codec
       - org.pangrova.connector.runtime.discovery
       - org.pangrova.connector.runtime.enums
       - org.pangrova.connector.runtime.error
       - org.pangrova.connector.runtime.lifecycle
-      - org.pangrova.connector.runtime.scan
     pomDependencies:
       pangrova-ai-api: test
       pangrova-batch: compile
@@ -786,10 +781,8 @@ artifacts:
       pangrova-types: compile
     imports:
       main:
-        - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-types
       test:
         - pangrova-ai-api
         - pangrova-batch
@@ -807,10 +800,8 @@ artifacts:
         - pangrova-streaming-api
         - pangrova-types
     exportedPackages:
-      - org.pangrova.connector.runtime.codec
       - org.pangrova.connector.runtime.discovery
       - org.pangrova.connector.runtime.lifecycle
-      - org.pangrova.connector.runtime.scan
     providers:
       {}
   pangrova-coordination-api:
@@ -4884,8 +4875,6 @@ artifacts:
       - org.pangrova.streaming.coordinator
       - org.pangrova.streaming.enums
       - org.pangrova.streaming.exception
-      - org.pangrova.streaming.maintenance
-      - org.pangrova.streaming.pipeline
       - org.pangrova.streaming.watermark
     pomDependencies:
       pangrova-batch: compile
@@ -4912,7 +4901,6 @@ artifacts:
         - pangrova-connector-api
         - pangrova-observability-api
         - pangrova-observability-noop
-        - pangrova-persistence-streaming-memory
         - pangrova-streaming-api
         - pangrova-types
     exportedPackages:
@@ -4921,7 +4909,6 @@ artifacts:
       - org.pangrova.streaming.coordinator
       - org.pangrova.streaming.enums
       - org.pangrova.streaming.exception
-      - org.pangrova.streaming.maintenance
       - org.pangrova.streaming.watermark
     providers:
       {}
@@ -5005,7 +4992,9 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-security-api
-      test: []
+      test:
+        - pangrova-common
+        - pangrova-connector-api
     exportedPackages:
       - org.pangrova.table.api.enums
       - org.pangrova.table.api.exception

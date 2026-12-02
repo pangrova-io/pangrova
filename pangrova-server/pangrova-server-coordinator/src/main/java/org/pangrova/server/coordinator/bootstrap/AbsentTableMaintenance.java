@@ -1,12 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.streaming.maintenance.CompactionResult;
-import org.pangrova.streaming.maintenance.MaintenanceConfig;
-import org.pangrova.streaming.maintenance.MaintenanceScheduler;
-import org.pangrova.streaming.maintenance.MaintenanceStatus;
-import org.pangrova.streaming.maintenance.OrphanCleanupResult;
-import org.pangrova.streaming.maintenance.SnapshotExpirationResult;
-import org.pangrova.streaming.maintenance.TableMaintenance;
+import org.pangrova.table.api.maintenance.CompactionResult;
+import org.pangrova.table.maintenance.MaintenanceConfig;
+import org.pangrova.table.maintenance.MaintenanceScheduler;
+import org.pangrova.table.api.maintenance.MaintenanceStatus;
+import org.pangrova.table.api.maintenance.OrphanCleanupResult;
+import org.pangrova.table.api.maintenance.SnapshotExpirationResult;
+import org.pangrova.table.api.maintenance.TableMaintenance;
 
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;

@@ -39,10 +39,10 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
-import org.pangrova.streaming.maintenance.CompactionResult;
-import org.pangrova.streaming.maintenance.MaintenanceConfig;
-import org.pangrova.streaming.maintenance.MaintenanceOutcome;
-import org.pangrova.streaming.maintenance.ScheduledMaintenanceOutcome;
+import org.pangrova.table.api.maintenance.CompactionResult;
+import org.pangrova.table.maintenance.MaintenanceConfig;
+import org.pangrova.table.api.maintenance.MaintenanceOutcome;
+import org.pangrova.table.api.maintenance.ScheduledMaintenanceOutcome;
 
 import java.time.Clock;
 import java.time.Duration;

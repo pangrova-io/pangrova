@@ -19,7 +19,6 @@ import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
-import org.pangrova.connector.runtime.scan.FixedSplitSource;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -110,17 +109,17 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             Constraint constraint) {
         if (table instanceof IcebergFileTableHandle files) {
             IcebergFileReadSelector.validate(files, resolveTable(files.baseTable()));
-            return new FixedSplitSource(files.manifests().stream()
+            return ConnectorSplitSource.fixed(files.manifests().stream()
                     .map(manifest -> (ConnectorSplit) new IcebergFileTableSplit(files, manifest))
                     .toList());
         }
         if (table instanceof IcebergManifestTableHandle manifests) {
             IcebergManifestReadSelector.validate(manifests, resolveTable(manifests.baseTable()));
-            return new FixedSplitSource(manifests.empty() ? List.of()
+            return ConnectorSplitSource.fixed(manifests.empty() ? List.of()
                     : List.of(new IcebergManifestTableSplit(manifests)));
         }
         if (table instanceof IcebergSystemTableHandle system) {
-            return new FixedSplitSource(List.of(new IcebergSystemTableSplit(
+            return ConnectorSplitSource.fixed(List.of(new IcebergSystemTableSplit(
                     system.tableName(), system.kind(), system.metadataLocation(),
                     system.metadataLength())));
         }
@@ -182,7 +181,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             Table table, IcebergTableHandle handle, Constraint constraint,
             ConnectorSession session, SplitPlanningBudget budget) {
         Snapshot snapshot = resolveSnapshotWithPin(table, handle, session);
-        if (snapshot == null) return new FixedSplitSource(List.of());
+        if (snapshot == null) return ConnectorSplitSource.fixed(List.of());
         IcebergManifestCompatibility.requireSelected(table, snapshot);
         long snapshotId = snapshot.snapshotId();
         boolean cacheable = constraint == null || constraint == Constraint.EMPTY || constraint.getDomains().isEmpty();
@@ -199,7 +198,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                 if (budget != null) budget.check(cached.size());
                 LOG.debug("event=manifest_cache_hit table={} snapshot={} splits={}",
                         tableName, snapshotId, cached.size());
-                return new FixedSplitSource(cached);
+                return ConnectorSplitSource.fixed(cached);
             }
         }
         TableScan scan = applyConstraintFilter(table.newScan().useSnapshot(snapshotId).project(readSchema), constraint);
@@ -295,7 +294,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
         long toSnapshot = handle.toSnapshotId();
         Snapshot target = table.snapshot(toSnapshot);
         Snapshot base = requireAppendChain(table, target, fromSnapshot);
-        if (fromSnapshot == toSnapshot) return new FixedSplitSource(List.of());
+        if (fromSnapshot == toSnapshot) return ConnectorSplitSource.fixed(List.of());
         pinIfQueryPresent(session, handle, target);
         String tableName = sourceId(handle);
         LOG.debug("event=incremental_scan_start table={}.{} from_snapshot={} to_snapshot={}",

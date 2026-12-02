@@ -183,7 +183,7 @@ artifacts:
     packageRoots: [org.pangrova.table.api, org.pangrova.table.config, org.pangrova.table.identity, org.pangrova.table.maintenance, org.pangrova.table.observation, org.pangrova.table.ownership, org.pangrova.table.policy, org.pangrova.table.registration, org.pangrova.table.rename, org.pangrova.table.statistics]
     exports: [org.pangrova.table.api, org.pangrova.table.config, org.pangrova.table.identity, org.pangrova.table.maintenance, org.pangrova.table.observation, org.pangrova.table.ownership, org.pangrova.table.policy, org.pangrova.table.registration, org.pangrova.table.rename, org.pangrova.table.statistics]
     allowedImports: [pangrova-common, pangrova-connector-api, pangrova-security-api]
-    forbiddenImports: [pangrova-persistence-generation-postgresql, pangrova-security-access, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-scheduler-policy, pangrova-persistence-table-postgresql, pangrova-persistence-table-memory, pangrova-persistence-file-postgresql]
+    forbiddenImports: [pangrova-persistence-generation-postgresql, pangrova-security-access, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-scheduler-policy, pangrova-persistence-table-postgresql, pangrova-persistence-table-memory, pangrova-persistence-file-postgresql, pangrova-streaming-pipeline, pangrova-streaming-worker]
     providers: {}
 
   pangrova-file:
@@ -513,11 +513,11 @@ artifacts:
   pangrova-streaming-pipeline:
     path: pangrova-streaming/pangrova-streaming-pipeline
     moduleName: org.pangrova.streaming.pipeline
-    packageRoots: [org.pangrova.streaming.enums, org.pangrova.streaming.exception, org.pangrova.streaming.aggregation, org.pangrova.streaming.cdc, org.pangrova.streaming.commit, org.pangrova.streaming.coordinator, org.pangrova.streaming.maintenance, org.pangrova.streaming.pipeline, org.pangrova.streaming.watermark]
+    packageRoots: [org.pangrova.streaming.enums, org.pangrova.streaming.exception, org.pangrova.streaming.aggregation, org.pangrova.streaming.cdc, org.pangrova.streaming.commit, org.pangrova.streaming.coordinator, org.pangrova.streaming.watermark]
     testPackageRoots: [org.pangrova.streaming.property]
-    exports: [org.pangrova.streaming.enums, org.pangrova.streaming.exception, org.pangrova.streaming.aggregation, org.pangrova.streaming.cdc, org.pangrova.streaming.commit, org.pangrova.streaming.coordinator, org.pangrova.streaming.maintenance, org.pangrova.streaming.pipeline, org.pangrova.streaming.watermark]
+    exports: [org.pangrova.streaming.enums, org.pangrova.streaming.exception, org.pangrova.streaming.aggregation, org.pangrova.streaming.cdc, org.pangrova.streaming.commit, org.pangrova.streaming.coordinator, org.pangrova.streaming.watermark]
     allowedImports: [pangrova-streaming-api, pangrova-common, pangrova-types, pangrova-batch, pangrova-parser, pangrova-observability-api, pangrova-connector-api]
-    forbiddenImports: [pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-persistence-streaming-postgresql, pangrova-coordination-control, pangrova-worker]
+    forbiddenImports: [pangrova-streaming-source-kafka, pangrova-streaming-formats-builtin, pangrova-persistence-streaming-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-table]
     providers: {}
 
   pangrova-streaming-source-kafka:
@@ -624,8 +624,8 @@ artifacts:
     moduleName: org.pangrova.connector.iceberg
     packageRoots: [org.pangrova.connector.iceberg]
     exports: [org.pangrova.connector.iceberg]
-    allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-persistence-query-api, pangrova-connector-runtime, pangrova-indexing-api, pangrova-generation-codec, pangrova-filesystem-api, pangrova-filesystem-s3, pangrova-filesystem-oss]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
+    allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-persistence-query-api, pangrova-indexing-api, pangrova-generation-codec, pangrova-filesystem-api, pangrova-filesystem-s3, pangrova-filesystem-oss]
+    forbiddenImports: [pangrova-connector-runtime, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
     providers:
       org.pangrova.connector.api.plugin.ConnectorFactory:
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
@@ -636,7 +636,7 @@ artifacts:
     packageRoots: [org.pangrova.connector.lance]
     exports: [org.pangrova.connector.lance]
     allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-connector-api]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
+    forbiddenImports: [pangrova-connector-runtime, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
     providers:
       org.pangrova.connector.api.plugin.ConnectorFactory:
         - org.pangrova.connector.lance.LanceConnectorFactory
@@ -647,8 +647,8 @@ artifacts:
     packageRoots: [org.pangrova.connector.paimon]
     testPackageRoots: [org.pangrova.testfixtures.tableformat]
     exports: [org.pangrova.connector.paimon]
-    allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-persistence-query-api, pangrova-connector-runtime, pangrova-generation-codec, pangrova-filesystem-api]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
+    allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-persistence-query-api, pangrova-generation-codec, pangrova-filesystem-api]
+    forbiddenImports: [pangrova-connector-runtime, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
     providers:
       org.pangrova.connector.api.plugin.ConnectorFactory:
         - org.pangrova.connector.paimon.PaimonConnectorFactory
@@ -757,8 +757,8 @@ artifacts:
   pangrova-batch:
     path: pangrova-batch
     moduleName: org.pangrova.batch
-    packageRoots: [org.pangrova.batch.api, org.pangrova.batch.arrow]
-    exports: [org.pangrova.batch.api, org.pangrova.batch.arrow]
+    packageRoots: [org.pangrova.batch.api, org.pangrova.batch.arrow, org.pangrova.batch.codec]
+    exports: [org.pangrova.batch.api, org.pangrova.batch.arrow, org.pangrova.batch.codec]
     allowedImports: [pangrova-common, pangrova-types]
     forbiddenImports: [pangrova-protocol, pangrova-connector-runtime, pangrova-worker]
     providers: {}

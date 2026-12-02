@@ -29,10 +29,12 @@ The old `org.pangrova.spi.connector` classes are removed, without forwarding wra
 
 The API artifact depends only on Common, Types and Batch API. Engine types and scalar
 values belong to `org.pangrova.types`; pages, blocks and `RowPageConverter` belong to
-`org.pangrova.batch.api`. SDK types and complex codecs do not enter the contract closure.
-`FixedSplitSource`, `PartitionDiscoveryCache`, `ConnectorExceptionTranslator` and
-`ConnectorBinaryPageCodec` belong to Connector Runtime. Only fixed splits and the
-binary codec currently have production callers; the cache/error helpers are not
+`org.pangrova.batch.api`. SDK types and complex codecs do not enter the contract signatures.
+`ConnectorSplitSource.fixed(splits)` is a JDK-only convenience factory in Connector
+API. `ConnectorBinaryPageCodec` lives in Batch (`org.pangrova.batch.codec`), with
+no Connector Runtime or Arrow SDK dependency. Iceberg and Paimon use these helpers
+without depending on the plugin host. `PartitionDiscoveryCache` and
+`ConnectorExceptionTranslator` remain in Connector Runtime; these helpers are not
 proof of a wired capability. `IndexPredicateCodec` belongs to `indexing-codec` and
 is not currently used by a production transport.
 
@@ -51,7 +53,7 @@ and `JournalWriteException` belong to `persistence-query-api`. The same-connecti
 are standalone API values; the `ManagedSourceCatalog` extension consumes them.
 This split preserves the original validation, authority checks and SQL transaction owners.
 
-`FixedSplitSource` snapshots its input, returns at most the positive requested batch
+`ConnectorSplitSource.fixed(splits)` snapshots its input, returns at most the positive requested batch
 size, and supports idempotent close. `ConnectorBinaryPageCodec` uses **CUSTOM_BINARY**,
 not Arrow IPC. It supports null/string/int/long/double/boolean; unsupported values
 fail explicitly instead of becoming strings. Decoding rejects wrong format, dimensions,
@@ -315,7 +317,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                     task.file().format(), task.residual(), task.deletes()));
             }
         }
-        return new FixedSplitSource(splits);
+        return ConnectorSplitSource.fixed(splits);
     }
 }
 ```
@@ -347,7 +349,7 @@ not declared. Configuration and the full capability matrix are in
 | Storage Adapter (Java) | pangrova-connector-{format}/ | Maps storage-specific metadata to PangrovaReadExtension | Implement the StorageAdapter interface |
 | File Format Reader (C++) | pangrova-worker-native/src/engine/ | Reads Parquet and Lance data files and Iceberg Avro manifests | Implement the format-specific Native reader |
 | Delete Handler (C++) | pangrova-worker-native/src/engine/delete/ | Handles different types of delete files | Implement the DeleteHandler interface |
-| TableMaintenance (Java) | pangrova-connector-{format}/ | Async compaction, orphan cleanup, snapshot expiration | Implement TableMaintenance interface, see [streaming.md §2.9](./streaming.md) (authoritative) |
+| TableMaintenance (Java, internal) | pangrova-table / Coordinator | Async compaction, orphan cleanup, snapshot expiration | Coordinator adapts the existing connector maintenance procedures; see [streaming.md §2.9](./streaming.md) |
 | Properties Handler | properties map in protocol | Passes format-specific metadata | Convention-based key prefix |
 
 **Write SPI boundary.**
