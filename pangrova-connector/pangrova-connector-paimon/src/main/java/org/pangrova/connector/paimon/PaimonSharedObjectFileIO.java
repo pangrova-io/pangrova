@@ -587,7 +587,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
             if (window != null) {
                 try {
                     window.close();
-                } catch (IOException | RuntimeException failure) {
+                } catch (IOException | RuntimeException | Error failure) {
                     // Do not lose the handle or grant retirement after unproven close.
                     streamClosed = true;
                     throw failure;

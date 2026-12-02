@@ -9,6 +9,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
@@ -20,6 +21,7 @@ import org.pangrova.filesystem.api.profile.StorageProfile;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.NotSerializableException;
@@ -86,6 +88,67 @@ class PaimonSharedObjectFileIOTest {
         read.close();
         io.close();
         assertThat(owner.closes).isEqualTo(1);
+    }
+
+    @Test
+    void failedExactResponseCloseCannotReleaseThePaimonLeaseOnRetry() throws Exception {
+        for (var type : List.of(StorageType.S3, StorageType.OSS)) {
+            var owner = new Owner(type, type == StorageType.S3);
+            owner.store.replace("schema", "first", new byte[]{1});
+            owner.store.useExactResponse = true;
+            owner.store.failCloseOnce = true;
+            var io = fileIO(owner, 8);
+            var read = io.newInputStream(path(owner, "schema"));
+            // Consuming the last byte attempts the actual response's graceful close.
+            assertThatThrownBy(read::read).hasMessageContaining("uncertain close");
+            assertThatThrownBy(io::close).hasMessageContaining("active streams");
+            assertThatThrownBy(read::close).isInstanceOf(IOException.class).hasMessageContaining("release failed");
+            assertThatThrownBy(io::close).hasMessageContaining("active streams");
+            assertThatThrownBy(() -> io.newInputStream(path(owner, "schema"))).hasMessageContaining("draining");
+            assertThat(owner.store.responseCloses).isEqualTo(1);
+            assertThat(owner.store.responseAborts).isZero();
+            assertThat(owner.closes).isZero();
+        }
+    }
+
+    @Test
+    void failedExactResponseAbortCannotReleaseThePaimonLeaseOnRetry() throws Exception {
+        for (var type : List.of(StorageType.S3, StorageType.OSS)) {
+            var owner = new Owner(type, type == StorageType.S3);
+            owner.store.replace("schema", "first", new byte[]{1, 2});
+            owner.store.useExactResponse = true;
+            owner.store.failAbort = true;
+            var io = fileIO(owner, 8);
+            var read = io.newInputStream(path(owner, "schema"));
+            assertThat(read.read()).isEqualTo(1);
+            assertThatThrownBy(read::close).hasMessageContaining("uncertain abort");
+            assertThatThrownBy(read::close).isInstanceOf(IOException.class).hasMessageContaining("release failed");
+            assertThatThrownBy(io::close).hasMessageContaining("active streams");
+            assertThat(owner.store.responseAborts).isEqualTo(1);
+            assertThat(owner.store.responseCloses).isZero();
+            assertThat(owner.closes).isZero();
+        }
+    }
+
+    @Test
+    void readFailureFollowedByConfirmedAbortCanReleaseThePaimonLease() throws Exception {
+        for (var type : List.of(StorageType.S3, StorageType.OSS)) {
+            var owner = new Owner(type, type == StorageType.S3);
+            owner.store.replace("schema", "first", new byte[]{1, 2});
+            owner.store.useExactResponse = true;
+            owner.store.failReadOnce = true;
+            var io = fileIO(owner, 8);
+            var read = io.newInputStream(path(owner, "schema"));
+            assertThatThrownBy(read::read).hasMessageContaining("ordinary read failure");
+            assertThat(owner.store.responseAborts).isEqualTo(1);
+            assertThatThrownBy(io::close).hasMessageContaining("active streams");
+            read.close(); // Checks the actual successful terminal action, not a retry of the SDK abort.
+            io.close();
+            io.close();
+            assertThat(owner.store.responseAborts).isEqualTo(1);
+            assertThat(owner.store.responseCloses).isZero();
+            assertThat(owner.closes).isEqualTo(1);
+        }
     }
 
     @Test
@@ -623,6 +686,11 @@ class PaimonSharedObjectFileIOTest {
         boolean reservedPutSupported = true;
         boolean losePutReply;
         private boolean failCloseOnce;
+        private boolean useExactResponse;
+        private boolean failAbort;
+        private boolean failReadOnce;
+        private int responseCloses;
+        private int responseAborts;
 
         private Store(StorageType type, boolean conditional) {
             this.type = type;
@@ -689,8 +757,10 @@ class PaimonSharedObjectFileIOTest {
             location.requireRevisionPath(storageType(), admitted);
             String version = admitted.versionId();
             ranges.add(version + ":" + offset + ":" + length);
-            return new ByteArrayInputStream(versions.get(version), Math.toIntExact(offset), Math.toIntExact(length)) {
+            var body = new ByteArrayInputStream(
+                    versions.get(version), Math.toIntExact(offset), Math.toIntExact(length)) {
                 @Override public void close() throws IOException {
+                    responseCloses++;
                     if (failCloseOnce) {
                         failCloseOnce = false;
                         throw new IOException("uncertain close");
@@ -698,6 +768,21 @@ class PaimonSharedObjectFileIOTest {
                     super.close();
                 }
             };
+            if (!useExactResponse) return body;
+            // Both real providers supply this exact shared wrapper. Only the transport action is simulated.
+            var response = new FilterInputStream(body) {
+                @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                    if (failReadOnce) {
+                        failReadOnce = false;
+                        throw new IOException("ordinary read failure");
+                    }
+                    return super.read(buffer, offset, length);
+                }
+            };
+            return new ExactObjectReadStream(response, () -> {
+                responseAborts++;
+                if (failAbort) throw new IllegalStateException("uncertain abort");
+            }, length);
         }
         @Override public boolean supportsExactConditionalCreate(ObjectLocation location) { return conditional; }
         @Override public Optional<FileStat> createIfAbsent(ObjectLocation location, String path, InputStream data,
