@@ -108,6 +108,13 @@ required.
 Qualify the execution foundation, official SDK/Native boundary, provider ×
 format × operation matrix, and exact object and snapshot lifecycle.
 
+Public `FOR VERSION AS OF` queries over managed Iceberg v2 on S3 now
+carry the committed object versions through split planning to the Velox
+Parquet reader. A PostgreSQL and versioned MinIO test replaced the metadata
+and data at their original keys, then queried two snapshots and verified the
+rows in each. This covers whole Parquet data files. Delete files,
+index-assisted reads and lifecycle qualification remain open.
+
 #### 1. Python, dataset delivery and managed pilot
 
 Deliver the first authenticated retained-source publication and streaming
