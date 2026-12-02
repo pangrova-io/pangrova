@@ -2,7 +2,6 @@ package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.CatalogProperties;
 import org.pangrova.common.api.annotation.Internal;
-import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.PositionOutputStream;
@@ -39,7 +38,7 @@ import java.util.Set;
  * current-key discovery, rename, overwrite or physical cleanup authority.
  */
 @Internal
-public final class IcebergReservedFileIO implements FileIO, IcebergExactInputFile.LeaseSource {
+public final class IcebergReservedFileIO implements IcebergOriginalFileIO, IcebergExactInputFile.LeaseSource {
     @Serial
     private static final long serialVersionUID = 1L;
     private static final long MAX_SPOOL = 1024L * 1024 * 1024;
@@ -370,6 +369,16 @@ public final class IcebergReservedFileIO implements FileIO, IcebergExactInputFil
         if (failure instanceof IOException io) throw new UncheckedIOException(io);
         if (failure instanceof RuntimeException runtime) throw runtime;
         if (failure instanceof Error error) throw error;
+    }
+
+    synchronized boolean belongsTo(CatalogWriteObjectReservation.Plan plan) {
+        requireOpen();
+        return writer instanceof IcebergReservedObjectWriter reserved && reserved.belongsTo(plan);
+    }
+
+    synchronized boolean hasVerified(String uri) {
+        requireOpen();
+        return members.containsKey(uri);
     }
 
     /** A verified inventory, not an accepted catalog pointer or format closure. */

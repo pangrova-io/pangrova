@@ -143,6 +143,10 @@ final class IcebergReservedObjectWriter implements IcebergOriginalObjectTransfer
         return verify(slot, ledger.acknowledged(slot));
     }
 
+    boolean belongsTo(CatalogWriteObjectReservation.Plan plan) {
+        return execution.equals(plan.executionId()) && scope.equals(plan.scope());
+    }
+
     private void requireAuthority(Slot slot) throws IOException {
         if (!execution.equals(slot.execution()) || !scope.equals(slot.scope())) {
             throw new IOException("Iceberg reservation belongs to another original execution");

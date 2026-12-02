@@ -322,7 +322,10 @@ pointer through this check. The maintenance run records its tenant and original
 lease holder and epoch. Before it returns a successful result, PostgreSQL
 confirms that the same actor, run, table and unexpired lease are still active. A compaction that requires new files or a
 `rewrite_manifests` call rejects the rewrite before creating files or advancing
-the catalog pointer. Published snapshots remain readable by version. Tables without a receipt-backed publication use the SDK
+the catalog pointer. Published snapshots remain readable by version. A private
+SDK compaction stage can author replacement data, manifests and metadata under
+original object-version receipts. Public SQL requires a separate atomic
+maintenance publication before it can expose those replacements. Tables without a receipt-backed publication use the SDK
 rewrite procedures shown above. For data compaction, rewritten files use the
 original planning snapshot's data sequence number so later delete files still apply.
 
