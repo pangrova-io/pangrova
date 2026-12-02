@@ -4,6 +4,7 @@
 //! C symbols and creates no provider, catalog membership, write or GC route.
 use std::{
     collections::{HashMap, HashSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -398,15 +399,16 @@ pub(crate) struct BlobRead<'a> {
 
 impl BlobRead<'_> {
     pub(crate) fn size(&self) -> u64 {
-        self.blob.range.end - self.blob.range.start
+        self.blob.size()
     }
 
-    pub(crate) async fn stream(
+    pub(crate) async fn stream_range(
         &self,
+        relative: Range<u64>,
         chunk_size: usize,
     ) -> Result<futures::stream::BoxStream<'_, object_store::Result<bytes::Bytes>>> {
         self.session.manifest_object.verify().await?;
-        self.blob.stream(chunk_size).await
+        self.blob.stream_range(relative, chunk_size).await
     }
 }
 

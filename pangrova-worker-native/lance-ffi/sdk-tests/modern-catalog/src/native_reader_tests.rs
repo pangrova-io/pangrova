@@ -278,6 +278,7 @@ fn native_private_blob_contract_streams_actual_historical_managed_ranges_and_ref
                 .unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
         let mut owned = 0;
+        let mut saw_packed_offset = false;
         for fixture in doc.as_array().unwrap() {
             let session = open(input(&root, fixture, &store).await).await.unwrap();
             // A modern semantic schema is not silently converted to the old
@@ -293,7 +294,7 @@ fn native_private_blob_contract_streams_actual_historical_managed_ranges_and_ref
                 } else {
                     let blob = result.unwrap().unwrap();
                     assert_eq!(blob.size(), number(&row["size"]));
-                    let mut stream = blob.stream(17).await.unwrap();
+                    let mut stream = blob.stream_range(0..blob.size(), 17).await.unwrap();
                     let mut bytes = 0;
                     let mut digest = Sha256::new();
                     while let Some(chunk) = stream.try_next().await.unwrap() {
@@ -303,11 +304,29 @@ fn native_private_blob_contract_streams_actual_historical_managed_ranges_and_ref
                     }
                     assert_eq!(bytes, number(&row["size"]));
                     assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&row["sha256"]));
+                    let start = number(&row["sample_start"]);
+                    let sample: Vec<u8> = serde_json::from_value(row["sample"].clone()).unwrap();
+                    let end = start + sample.len() as u64;
+                    let mut selected = blob.stream_range(start..end, 5).await.unwrap();
+                    let mut actual = Vec::new();
+                    while let Some(bytes) = selected.try_next().await.unwrap() {
+                        assert!(!bytes.is_empty() && bytes.len() <= 5);
+                        actual.extend_from_slice(&bytes);
+                    }
+                    assert_eq!(actual, sample);
+                    let size = blob.size();
+                    let mut eof = blob.stream_range(size..size, 5).await.unwrap();
+                    assert!(eof.try_next().await.unwrap().is_none());
+                    assert!(blob.stream_range(size..u64::MAX, 5).await.is_err());
+                    assert!(blob.stream_range((size + 1)..size, 5).await.is_err());
+                    saw_packed_offset |= number(&row["descriptor"]["kind"]) == 1
+                        && number(&row["descriptor"]["position"]) > 0;
                     owned += 1;
                 }
             }
         }
-        assert_eq!(owned, 16);
+        assert_eq!(owned, 20);
+        assert!(saw_packed_offset);
     });
 }
 

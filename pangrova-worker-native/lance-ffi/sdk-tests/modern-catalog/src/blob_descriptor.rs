@@ -160,14 +160,22 @@ pub(crate) struct ResolvedBlob {
 }
 
 impl ResolvedBlob {
-    pub(crate) async fn stream(
+    pub(crate) fn size(&self) -> u64 {
+        self.range.end - self.range.start
+    }
+
+    pub(crate) async fn stream_range(
         &self,
+        relative: Range<u64>,
         chunk_size: usize,
     ) -> Result<BoxStream<'static, object_store::Result<Bytes>>> {
-        Ok(self
-            .object
-            .stream_range(self.range.clone(), chunk_size)
-            .await?)
+        if relative.start > relative.end || relative.end > self.size() {
+            return Err(invalid("Requested bytes exceed the selected Blob descriptor"));
+        }
+        // Both sums fit within the admitted descriptor's absolute end.
+        let start = self.range.start + relative.start;
+        let end = self.range.start + relative.end;
+        Ok(self.object.stream_range(start..end, chunk_size).await?)
     }
 }
 

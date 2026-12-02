@@ -751,9 +751,12 @@ read, bounded batch requests and EOF. Actual SDK historical fixtures are
 admitted only in the test graph. Their deletion holes remain original
 partition-local physical positions, and ordinary projection uses accepted
 field IDs rather than historical names. Managed Blob fixture reads resolve
-one exact stable visible row and descriptor to a bounded byte stream; null
-and empty values are distinct, and external references are not implicitly
-authorized. No raw object capability or provider selector is returned.
+one exact stable visible row and descriptor. Consumers can stream any half-open
+byte range within that Blob, including an empty range at EOF. Offsets are
+relative to the selected value, including for sidecars shared by multiple
+rows. The adapter validates the bounds before reading payload bytes and
+fetches only the selected interval in bounded chunks. Null and empty values
+are distinct, and external references require separate authorization. No raw object capability or provider selector is returned.
 
 Ordinary reads admit exact manifest metadata once, then resolve only the
 selected fragment's deletion receipt and physical visibility. A partition

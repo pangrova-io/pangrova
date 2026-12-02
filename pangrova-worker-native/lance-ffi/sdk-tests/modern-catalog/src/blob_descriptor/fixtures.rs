@@ -284,7 +284,7 @@ fn actual_sdk_blob_descriptors_resolve_exact_owned_payloads_and_stable_rows_use_
                                         .unwrap();
                                     let mut digest = Sha256::new();
                                     let mut bytes = 0_u64;
-                                    let mut chunks = resolved.stream(32).await.unwrap();
+                                    let mut chunks = resolved.stream_range(0..resolved.size(), 32).await.unwrap();
                                     while let Some(chunk) = chunks.try_next().await.unwrap() {
                                         assert!(chunk.len() <= 32);
                                         bytes += chunk.len() as u64;
