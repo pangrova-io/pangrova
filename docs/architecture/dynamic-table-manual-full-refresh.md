@@ -11,7 +11,14 @@ rewrite are documented in
 [Query optimization §2](query-optimization.md#2-materialized-view); this page
 only restates the Dynamic Table-specific SQL and scheduling surface.
 
-## Production path
+## Implemented execution path {#production-path}
+
+The execution path is implemented, but independent Native and distributed
+qualification remains open. Exact retained-source execution currently requires
+the constrained original FULL path: one Iceberg source, no base generation,
+and matching requester and definer. Ordinary held source pins without complete
+physical acquisition and execution-drain evidence remain retained; an
+unavailable release proof is not a physical-cleanup receipt.
 
 ![Dynamic table refresh: trigger, plan, execute, publish, and record with explicit attempt state](../../website/static/img/diagrams/refresh-flow.svg)
 

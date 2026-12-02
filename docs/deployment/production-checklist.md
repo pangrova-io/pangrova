@@ -133,7 +133,7 @@ Coordinator port into a TLS endpoint.
     openssl rand -base64 48
     ```
   - [ ] IdP client credentials (OAuth2 client ID/secret or LDAP bind DN) if `security.auth.type` is enabled
-  - [ ] Object store credentials injected as environment variables (`AWS_*`, `ALIBABA_CLOUD_*`, `MINIO_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_*` — per your storage)
+  - [ ] Object store credentials injected through the selected qualified provider's documented secret contract (S3 or OSS, including separately qualified S3-compatible endpoints). Other SDK credential variables alone do not establish a supported deployment.
 - [ ] Secrets injected as environment variables at runtime (not written to `/etc/pangrova/pangrova-env.sh` in cleartext)
 - [ ] `pangrova-env.sh` file permissions set to restrict reads:
   ```bash

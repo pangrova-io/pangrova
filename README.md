@@ -54,7 +54,7 @@ and replay instructions.
 - **Open SQL clients:** Connect through JDBC, REST, the CLI, or the
   [Python SDK](docs/getting-started/clients/python.md) for authenticated SQL,
   streaming results and interactive data exploration. See the
-  [Roadmap](docs/getting-started/roadmap.md#release-qualification) for production
+  [Roadmap](docs/getting-started/roadmap.md#qualification-goals) for production
   qualification boundaries.
 
 ## Architecture

@@ -417,7 +417,14 @@ ConnectorOutputTableHandle deserialize(int codecVersion, byte[] payload);
 
 ### Orphaned File Cleanup
 
-When writes fail after file materialization but before commit, data files remain unreferenced. Periodic cleanup scans for orphaned files older than retention period (24h default). Iceberg provides `RemoveOrphanFilesAction`; Paimon has `ExpireSnapshotsAction`.
+A failed or ambiguous write may leave staged data objects. Keep the original
+receipts while publication is uncertain. Age and a path listing cannot establish
+safe reclamation: the exact object revision, complete retained reachability,
+current authority and physical reader/writer drain must be proven before a
+production collector may release bytes. The current Iceberg and Paimon local
+cleanup paths do not establish that full contract. Iceberg snapshot expiration
+is metadata-only and is not authorization to delete referenced files. See
+[maintenance](../sql-reference/maintenance.md) for the current limits.
 
 ### Write Transaction Journal
 

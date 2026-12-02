@@ -214,12 +214,20 @@ These describe upstream mechanisms, not Pangrova release evidence.
 
 ### Google Cloud Storage (GCS)
 
+These are upstream SDK configuration references, not an approved Pangrova
+provider-format route. The shared governed object SPI currently provides local,
+S3 and OSS implementations; optional Native filesystem components alone do
+not establish end-to-end GCS support.
+
 | Variable / Property | Type | Required | Description |
 |---------------------|------|----------|-------------|
 | `GOOGLE_APPLICATION_CREDENTIALS` | string | Yes | Path to GCP service account JSON key file |
 | `gcs.project-id` | string | No | GCP project ID (auto-detected from credentials if omitted) |
 
 ### Azure ADLS Gen2
+
+These upstream configuration references do not establish a Pangrova-qualified
+ADLS table or governed FILE route.
 
 | Variable / Property | Type | Required | Description |
 |---------------------|------|----------|-------------|

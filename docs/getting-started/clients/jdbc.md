@@ -148,9 +148,11 @@ a closed statement, as required by the
 Prepared `executeQuery()`, `executeUpdate()`, and `execute()` use the same
 typed literal renderer, query receipt, cancellation, timeout, and result-kind
 handling as plain statements. Missing parameters fail before a new query is
-submitted. `executeUpdate()` returns the existing Coordinator's affected-row
-count for resultless operations; `execute()` returns whether a result stream
-is available. The vendor prepared statement's explicit selected session query,
+submitted. `executeUpdate()` waits for terminal success of resultless
+operations. When the server supplies actual affected-row statistics, JDBC returns
+that count if it fits its integer contract. The current status response omits
+those statistics, so the driver returns `0`; this fallback does not prove that
+no rows changed. `execute()` returns whether a result stream is available. The vendor prepared statement's explicit selected session query,
 update, and generic execution methods use the chosen durable revision and
 caller-retained key, not connection-local defaults.
 

@@ -91,7 +91,13 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
-The public `$snapshots`, `$tags`, `$schemas`, and `$options` metadata selectors
+The public Native metadata routes include `$files`, `$branches`, `$snapshots`,
+`$tags`, `$schemas`, and `$options`; `$branches` requires the official local
+filesystem branch manager and local file URIs. The `$snapshots` output still
+uses the earlier 1.4-era layout, not the complete 2.1.1 SDK schema. See the
+[metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
+
+The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors
 retain exact raw document identities before dispatch. History selection bounds
 Coordinator-owned work to 32,768 documents, 64 MiB for each document, 256 MiB
 of aggregate encoded documents and 16 MiB of object-path/tag identity bytes.

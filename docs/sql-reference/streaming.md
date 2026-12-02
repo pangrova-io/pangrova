@@ -373,9 +373,14 @@ claim cannot start a new attempt, even after resumption. Completion only
 updates the exact still-current lease; reclaiming the same due window
 reuses its command identity. Each attempt durably records that original
 command. Recovery publishes under it rather than issuing a new command;
-an admitted command is not a completed result. Scheduler success requires
-the exact positive published attempt and generation receipt, and uses
-the actual publication instant rather than a later retry timestamp.
+an admitted command is not a completed result. Durable publication requires
+the exact positive published attempt and generation receipt and uses the actual
+publication instant rather than a later retry timestamp. The scheduler reports
+refresh callback completion separately from durable settlement of the exact
+claim. A `CLAIM_LOST` settlement is logged as a lost claim, not as schedule
+success, failure backoff or deferral. In that case, inspect the published
+receipt and current schedule record independently. This distinction is implemented;
+independent distributed recovery qualification remains open.
 Commands admitted to build a generation also retain the original requested
 intent: canonical parsed definition and options, refresh trigger and exact
 scheduled due, or requested refresh configuration. Reusing an admitted key

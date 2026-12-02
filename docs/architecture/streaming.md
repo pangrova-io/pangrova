@@ -78,9 +78,10 @@ the committed receipt are the sole position mutation contracts; stream deletion
 removes its offsets through the state foreign key. There is no standalone offset
 setter or reset operation.
 
-Worker terminal receipts do not yet carry these observations; absent evidence remains
-unknown. An accepted range alone is not a partition-complete watermark. A private
-qualified policy enrolls a checkpoint with its complete original zero-position
+Successful CDC Worker-JVM terminal receipts carry staged source observations
+for the admitted ranges, as described below; absent or unqualified evidence
+remains unknown. An accepted range alone is not a partition-complete watermark.
+A private qualified policy enrolls a checkpoint with its complete original zero-position
 vector, no prior admitted receipt, and an explicit finite lateness bound. Its
 provider-attested physical source incarnation and complete partition membership
 must match the original checkpoint. The original typed policy
