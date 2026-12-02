@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/velox/plan/ArtifactInputMemory.h"
 #include "indexing/retrieval/RetrievalFusion.h"
 
 namespace pangrova::retrieval::test {
@@ -122,6 +123,40 @@ TEST(RetrievalFusionTest, IndependentRankingAndRepresentativeSurviveRepartition)
       EXPECT_EQ(rows.at(rrf[i].representative_ordinal).source_id, "image");
       EXPECT_EQ(rows.at(linear[i].representative_ordinal).source_id, "image");
     }
+  }
+}
+
+TEST(RetrievalFusionTest, ScratchAllocationsDrainOnSuccessCancellationAndBudgetFailure) {
+  std::vector<Candidate> rows;
+  const auto sources = twoSources();
+  for (size_t i = 0; i < 2048; ++i) {
+    rows.push_back({std::to_string(i), sources[i % 2].source_id, double(i % 31), i});
+  }
+  for (const bool linear : {false, true}) {
+    auto run = [&](resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) {
+      return linear
+          ? RetrievalFusion::linear(rows, sources, 100, rows.size(), 2, owner, checkpoint)
+          : RetrievalFusion::rrf(rows, sources, 60, 100, rows.size(), 2, owner, checkpoint);
+    };
+    velox::ArtifactInputMemory memory(resource::standaloneHeapResource(), 2 * 1024 * 1024);
+    size_t checkpoints = 0;
+    ASSERT_EQ(run(memory, [&] { ++checkpoints; }).size(), 100);
+    EXPECT_GT(memory.peakBytes(), rows.size() * sizeof(size_t));
+    EXPECT_EQ(memory.liveBytes(), 0);
+    ASSERT_GT(checkpoints, 8);
+    struct Cancelled {};
+    for (const auto stop : {size_t{1}, checkpoints / 2, checkpoints}) {
+      size_t observed = 0;
+      EXPECT_THROW(run(memory, [&] {
+        if (++observed == stop) throw Cancelled{};
+      }), Cancelled);
+      EXPECT_EQ(observed, stop);
+      EXPECT_EQ(memory.liveBytes(), 0);
+    }
+    velox::ArtifactInputMemory tiny(resource::standaloneHeapResource(), 2048);
+    EXPECT_THROW(run(tiny, {}), std::runtime_error);
+    EXPECT_GT(tiny.peakBytes(), 0);
+    EXPECT_EQ(tiny.liveBytes(), 0);
   }
 }
 

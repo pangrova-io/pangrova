@@ -23,24 +23,39 @@ struct Aggregate {
 struct SourceStats {
   ScoreDirection direction;
   double weight;
-  std::vector<size_t> ordinals;
+  resource::OwnerVector<size_t> ordinals;
   double min_score{std::numeric_limits<double>::infinity()};
   double max_score{-std::numeric_limits<double>::infinity()};
 };
 
 // Lexicographic source order fixes floating-point addition and equal-rank payload selection.
-using SourceMap = std::map<std::string, SourceStats>;
+using SourceMap = std::map<std::string_view, SourceStats, std::less<>,
+    resource::OwnerAllocator<std::pair<const std::string_view, SourceStats>>>;
 
 // The input candidate vector is const and outlives both aggregation and
 // selection. Borrow keys within this call; only returned rows own copies.
-using AggregateMap = std::unordered_map<std::string_view, Aggregate>;
+using AggregateMap = resource::OwnerUnorderedMap<std::string_view, Aggregate>;
+
+struct FusionWork {
+  resource::OwnerMemoryResource& memory;
+  const std::function<void()>& checkpoint;
+  size_t steps{0};
+
+  // Sorting can dominate the time spent in the blocking operator. Count
+  // comparisons as well as rows, sharing the counter across comparator copies.
+  void poll() {
+    if ((steps++ % 256) == 0 && checkpoint) checkpoint();
+  }
+};
 
 SourceMap validateInputs(
     const std::vector<Candidate>& candidates,
     const std::vector<SourceConfig>& sources,
     size_t output_limit,
     size_t max_candidate_rows,
-    size_t max_fan_in) {
+    size_t max_fan_in,
+    FusionWork& work) {
+  work.poll();
   if (output_limit == 0) {
     throw std::invalid_argument("retrieval fusion output_limit must be positive");
   }
@@ -51,15 +66,16 @@ SourceMap validateInputs(
     throw std::invalid_argument("retrieval fusion source fan-in is invalid");
   }
 
-  SourceMap source_map;
+  SourceMap source_map(&work.memory);
   for (const auto& source : sources) {
+    work.poll();
     if (source.source_id.empty() || !std::isfinite(source.weight) ||
         source.weight <= 0.0) {
       throw std::invalid_argument("retrieval fusion source configuration is invalid");
     }
     if (!source_map.emplace(
             source.source_id,
-            SourceStats{source.score_direction, source.weight, {}})
+            SourceStats{source.score_direction, source.weight, resource::OwnerVector<size_t>(&work.memory)})
              .second) {
       throw std::invalid_argument(
           "duplicate retrieval source configuration: " + source.source_id);
@@ -67,6 +83,7 @@ SourceMap validateInputs(
   }
 
   for (size_t i = 0; i < candidates.size(); ++i) {
+    work.poll();
     const auto& candidate = candidates[i];
     if (candidate.stable_key.empty() || candidate.source_id.empty() ||
         !std::isfinite(candidate.score)) {
@@ -85,6 +102,7 @@ SourceMap validateInputs(
   }
   for (auto& [id, source] : source_map) {
     std::sort(source.ordinals.begin(), source.ordinals.end(), [&](size_t left, size_t right) {
+      work.poll();
       const auto& a = candidates[left];
       const auto& b = candidates[right];
       if (a.score == b.score) return a.stable_key < b.stable_key;
@@ -98,13 +116,15 @@ template <typename Contribution>
 AggregateMap accumulate(
     const std::vector<Candidate>& candidates,
     const SourceMap& sources,
+    FusionWork& work,
     Contribution contribution) {
-  AggregateMap aggregates;
+  AggregateMap aggregates(&work.memory);
   aggregates.reserve(candidates.size());
   size_t source_ordinal = 0;
   for (const auto& [id, source] : sources) {
     uint64_t rank = 0;
     for (size_t index : source.ordinals) {
+      work.poll();
       const auto& row = candidates[index];
       auto& aggregate = aggregates[row.stable_key];
       // All rows of one canonical source are processed together. The same
@@ -131,19 +151,22 @@ AggregateMap accumulate(
 
 std::vector<FusedCandidate> finish(
     const AggregateMap& aggregates,
-    size_t output_limit) {
+    size_t output_limit,
+    FusionWork& work) {
   // Keep the same exact ranking and selection algorithm, but rank borrowed
   // entries, not N independently allocated result objects and key strings.
   using Entry = AggregateMap::value_type;
-  std::vector<const Entry*> ranked;
+  resource::OwnerVector<const Entry*> ranked(&work.memory);
   ranked.reserve(aggregates.size());
   for (const auto& entry : aggregates) {
+    work.poll();
     if (!std::isfinite(entry.second.score)) {
       throw std::invalid_argument("retrieval fusion produced a non-finite score");
     }
     ranked.push_back(&entry);
   }
-  const auto better = [](const Entry* left, const Entry* right) {
+  const auto better = [&](const Entry* left, const Entry* right) {
+    work.poll();
     if (left->second.score != right->second.score) {
       return left->second.score > right->second.score;
     }
@@ -161,6 +184,7 @@ std::vector<FusedCandidate> finish(
   std::vector<FusedCandidate> result;
   result.reserve(ranked.size());
   for (const auto* entry : ranked) {
+    work.poll();
     result.push_back(FusedCandidate{
         std::string(entry->first),
         entry->second.score,
@@ -204,17 +228,20 @@ std::vector<FusedCandidate> RetrievalFusion::rrf(
     uint64_t rrf_k,
     size_t output_limit,
     size_t max_candidate_rows,
-    size_t max_fan_in) {
+    size_t max_fan_in,
+    resource::OwnerMemoryResource& memory,
+    const std::function<void()>& checkpoint) {
+  FusionWork work{memory, checkpoint};
   SourceMap source_map = validateInputs(
-      candidates, sources, output_limit, max_candidate_rows, max_fan_in);
+      candidates, sources, output_limit, max_candidate_rows, max_fan_in, work);
   if (rrf_k == 0) {
     throw std::invalid_argument("RRF k must be positive");
   }
 
-  auto aggregates = accumulate(candidates, source_map, [rrf_k](const SourceStats&, double, uint64_t rank) {
+  auto aggregates = accumulate(candidates, source_map, work, [rrf_k](const SourceStats&, double, uint64_t rank) {
     return static_cast<double>(1.0L / (static_cast<long double>(rrf_k) + static_cast<long double>(rank)));
   });
-  return finish(aggregates, output_limit);
+  return finish(aggregates, output_limit, work);
 }
 
 std::vector<FusedCandidate> RetrievalFusion::linear(
@@ -222,11 +249,15 @@ std::vector<FusedCandidate> RetrievalFusion::linear(
     const std::vector<SourceConfig>& sources,
     size_t output_limit,
     size_t max_candidate_rows,
-    size_t max_fan_in) {
+    size_t max_fan_in,
+    resource::OwnerMemoryResource& memory,
+    const std::function<void()>& checkpoint) {
+  FusionWork work{memory, checkpoint};
   SourceMap source_map = validateInputs(
-      candidates, sources, output_limit, max_candidate_rows, max_fan_in);
+      candidates, sources, output_limit, max_candidate_rows, max_fan_in, work);
   double max_weight = 0.0;
   for (const auto& [source_id, source] : source_map) {
+    work.poll();
     (void)source_id;
     max_weight = std::max(max_weight, source.weight);
   }
@@ -235,6 +266,7 @@ std::vector<FusedCandidate> RetrievalFusion::linear(
   // subnormal total. Absent sources still participate in the denominator.
   double total_scaled_weight = 0.0;
   for (const auto& [source_id, source] : source_map) {
+    work.poll();
     (void)source_id;
     total_scaled_weight += source.weight / max_weight;
   }
@@ -242,10 +274,10 @@ std::vector<FusedCandidate> RetrievalFusion::linear(
     throw std::invalid_argument("retrieval fusion weights are invalid");
   }
 
-  auto aggregates = accumulate(candidates, source_map, [&](const SourceStats& source, double value, uint64_t) {
+  auto aggregates = accumulate(candidates, source_map, work, [&](const SourceStats& source, double value, uint64_t) {
     return ((source.weight / max_weight) / total_scaled_weight) * normalizedScore(value, source);
   });
-  return finish(aggregates, output_limit);
+  return finish(aggregates, output_limit, work);
 }
 
 }  // namespace pangrova::retrieval

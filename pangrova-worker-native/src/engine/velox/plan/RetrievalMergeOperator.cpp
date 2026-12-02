@@ -9,6 +9,7 @@
 
 #include "engine/velox/plan/PhysicalRowKeyEncoder.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/exec/Task.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/LazyVector.h"
 #include "velox/vector/SelectivityVector.h"
@@ -38,7 +39,16 @@ RetrievalMergeOperator::RetrievalMergeOperator(
           operator_id,
           node->id(),
           "RetrievalMerge"),
-      config_(node->config()) {}
+      config_(node->config()),
+      memory_(pool()),
+      input_batches_(&memory_),
+      row_references_(&memory_) {}
+
+void RetrievalMergeOperator::checkpoint() const {
+  if (operatorCtx_->task()->isCancelled()) {
+    throw std::runtime_error("Retrieval merge task cancelled");
+  }
+}
 
 bool RetrievalMergeOperator::needsInput() const {
   return !noMoreInput_;
@@ -49,6 +59,7 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
   if (!input || input->size() == 0) {
     return;
   }
+  checkpoint();
   uint64_t rows = static_cast<uint64_t>(input->size());
   VELOX_USER_CHECK_LE(
       rows,
@@ -70,6 +81,7 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
 
   size_t batch_index = input_batches_.size();
   for (facebook::velox::vector_size_t row = 0; row < input->size(); ++row) {
+    if (row % 256 == 0) checkpoint();
     VELOX_USER_CHECK(
         !scores.isNullAt(row) && !sources.isNullAt(row),
         "RetrievalMerge score and source_id must be non-null");
@@ -142,13 +154,13 @@ void RetrievalMergeOperator::materializeFusion() {
         candidates_, config_.sources, config_.rrf_k,
         static_cast<size_t>(config_.output_limit),
         static_cast<size_t>(config_.max_candidate_rows),
-        static_cast<size_t>(config_.max_fan_in));
+        static_cast<size_t>(config_.max_fan_in), memory_, [this] { checkpoint(); });
   } else {
     fused_ = pangrova::retrieval::RetrievalFusion::linear(
         candidates_, config_.sources,
         static_cast<size_t>(config_.output_limit),
         static_cast<size_t>(config_.max_candidate_rows),
-        static_cast<size_t>(config_.max_fan_in));
+        static_cast<size_t>(config_.max_fan_in), memory_, [this] { checkpoint(); });
   }
   candidates_.clear();
   candidates_.shrink_to_fit();
@@ -185,6 +197,7 @@ facebook::velox::RowVectorPtr RetrievalMergeOperator::buildOutputBatch(
   }
 
   for (size_t index = 0; index < count; ++index) {
+    if (index % 256 == 0) checkpoint();
     const auto& fused = fused_[begin + index];
     VELOX_USER_CHECK_LT(
         fused.representative_ordinal,

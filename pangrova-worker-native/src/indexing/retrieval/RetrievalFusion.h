@@ -2,8 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
+
+#include "engine/resource/OwnerMemoryResource.h"
 
 namespace pangrova::retrieval {
 
@@ -40,7 +43,9 @@ class RetrievalFusion final {
       uint64_t rrf_k,
       size_t output_limit,
       size_t max_candidate_rows,
-      size_t max_fan_in);
+      size_t max_fan_in,
+      resource::OwnerMemoryResource& memory = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {});
 
   /** Min/max normalized weighted fusion; finite positive weights may exceed
    * DOUBLE_MAX in aggregate. Returns finite scores or rejects invalid input. */
@@ -49,7 +54,9 @@ class RetrievalFusion final {
       const std::vector<SourceConfig>& sources,
       size_t output_limit,
       size_t max_candidate_rows,
-      size_t max_fan_in);
+      size_t max_fan_in,
+      resource::OwnerMemoryResource& memory = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {});
 };
 
 }  // namespace pangrova::retrieval

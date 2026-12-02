@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "indexing/retrieval/RetrievalFusion.h"
 
 #include "velox/core/PlanNode.h"
@@ -109,12 +110,14 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
   std::string encodeStableKey(
       const facebook::velox::RowVectorPtr& input,
       facebook::velox::vector_size_t row) const;
+  void checkpoint() const;
   void materializeFusion();
   facebook::velox::RowVectorPtr buildOutputBatch(size_t begin, size_t count);
 
   const RetrievalMergeConfig config_;
-  std::vector<facebook::velox::RowVectorPtr> input_batches_;
-  std::vector<RowReference> row_references_;
+  OperatorMemoryResource memory_;
+  resource::OwnerVector<facebook::velox::RowVectorPtr> input_batches_;
+  resource::OwnerVector<RowReference> row_references_;
   std::vector<pangrova::retrieval::Candidate> candidates_;
   std::vector<pangrova::retrieval::FusedCandidate> fused_;
   uint64_t candidate_bytes_{0};

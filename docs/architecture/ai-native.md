@@ -346,7 +346,10 @@ RRF, calibrated linear fusion, cross-encoder reranking, and cascades are explici
 typed operators. Score direction is never inferred from a field called
 `distance`. Tie ordering is deterministic from stable keys.
 
-Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.
+During global RRF and linear fusion, the Velox operator's memory pool owns the
+source rank lists, aggregation hash table, rank-selection workspace and input row
+references. The operator checks task cancellation during input, sorting, fusion
+and output. Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.
 
 Retrieval follows the same boundary. SQL semantics live in the Substrait physical
 plan; task protobuf carries control-plane bindings only and does not duplicate the
