@@ -27,16 +27,42 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class IcebergServingReadFixture {
     private IcebergServingReadFixture() {}
 
+    private static JdbcManagedSourceCatalog authority(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
+        return new JdbcManagedSourceCatalog(db, first.declaration().deployment(), ignored -> first.owner(),
+                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+    }
+
+    static void verifyUnpublishedRewriteLock(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first)
+            throws java.sql.SQLException {
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(first.plan().tenant(),
+                new SchemaTableName("db", "docs"));
+        try (var competing = db.getConnection(); var publish = competing.prepareStatement(
+                "SELECT table_id FROM table_control_registry WHERE table_id=? FOR SHARE NOWAIT")) {
+            competing.setAutoCommit(false);
+            publish.setObject(1, first.plan().controlTableId());
+            assertThat(authority(db, first).runIcebergRewrite(key, () -> {
+                assertThatThrownBy(publish::executeQuery).isInstanceOfSatisfying(java.sql.SQLException.class,
+                        conflict -> assertThat(conflict.getSQLState()).isEqualTo("55P03"));
+                return true;
+            })).isTrue();
+            competing.rollback();
+            try (var released = publish.executeQuery()) {
+                assertThat(released.next()).isTrue();
+            }
+        }
+    }
+
     static List<DataSplit> splits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             long snapshot) {
         var catalog = first.declaration();
-        var host = new JdbcManagedSourceCatalog(db, catalog.deployment(), ignored -> first.owner(),
-                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
-                new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
+        var host = authority(db, first);
         var context = new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
             @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
@@ -49,6 +75,10 @@ final class IcebergServingReadFixture {
             var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("reader", "lake",
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "historical-read"));
             var metadata = connector.getMetadata(session);
+            for (String procedure : List.of("compact", "rewrite_manifests")) {
+                assertThatThrownBy(() -> metadata.executeProcedure(session, procedure, Map.of("arg0", "db.docs")))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+            }
             var found = metadata.discoverRead(session, new SchemaTableName("db", "docs"));
             var selector = ((IcebergTableHandle) found.handle()).withSnapshotId(snapshot);
             var bound = found.binder().bind(session, selector, identity ->

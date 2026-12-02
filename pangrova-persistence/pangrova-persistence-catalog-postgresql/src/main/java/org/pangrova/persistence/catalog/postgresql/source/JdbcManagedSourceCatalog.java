@@ -113,6 +113,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return transaction(c -> JdbcIcebergRetainedSnapshots.select(c, deployment, key, snapshot));
     }
 
+    @Override
+    public <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
+        return transaction(c -> {
+            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            JdbcIcebergRetainedSnapshots.requireUnpublishedForRewrite(c, deployment, key);
+            return rewrite.get();
+        });
+    }
+
     @Override public SourceCatalogDeployment deployment() { return deployment; }
 
     @Override public void createSchema(String tenant, String schema) {

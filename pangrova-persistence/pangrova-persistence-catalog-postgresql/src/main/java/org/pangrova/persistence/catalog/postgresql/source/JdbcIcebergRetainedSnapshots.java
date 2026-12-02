@@ -78,6 +78,41 @@ public final class JdbcIcebergRetainedSnapshots {
         return Optional.of(result.forRead(declaration));
     }
 
+    static void requireUnpublishedForRewrite(Connection c, SourceCatalogDeployment deployment, SourceTableKey key)
+            throws SQLException {
+        JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
+        UUID controlTable;
+        // Acceptance locks the same physical control row FOR SHARE until its publication commits.
+        try (var lock = c.prepareStatement("""
+                SELECT t.table_id FROM table_control_name_reservation n
+                JOIN table_control_registry t ON t.table_id=n.table_id
+                WHERE n.catalog_name=? AND n.schema_name=? AND n.table_name=?
+                FOR UPDATE OF t
+                """)) {
+            lock.setString(1, deployment.catalog());
+            lock.setString(2, key.table().schema());
+            lock.setString(3, key.table().table());
+            try (var rows = lock.executeQuery()) {
+                if (!rows.next()) return;
+                controlTable = rows.getObject(1, UUID.class);
+            }
+        }
+        // A separate READ COMMITTED statement sees a concurrent publication that held the lock first.
+        try (var read = c.prepareStatement("""
+                SELECT 1 FROM iceberg_catalog_publications a
+                JOIN write_commit_reserved_objects s ON s.reservation=a.metadata_slot
+                WHERE s.control_table_id=? LIMIT 1
+                """)) {
+            read.setObject(1, controlTable);
+            try (var rows = read.executeQuery()) {
+                if (rows.next()) {
+                    throw new UnsupportedOperationException(
+                            "Iceberg rewrite requires receipt-backed publication for an accepted table");
+                }
+            }
+        }
+    }
+
     /** Loads the accepted snapshot and its versioned inventory using the caller's transaction. */
     public static IcebergCatalogPublication.Retained load(Connection c, SourceCatalogDeclaration declaration,
             String tenant, UUID controlTable, UUID tableUuid, long snapshot) throws SQLException {

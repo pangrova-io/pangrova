@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Normal SQL dispatch, authoritative JDBC snapshot membership and Worker JNI over versioned MinIO. */
 class IcebergOriginalVersionSqlE2ETest extends SqlE2ETestBase {
@@ -68,6 +69,24 @@ class IcebergOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                 String oldQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF " + snapshots.first() + " ORDER BY id";
                 String newQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF " + snapshots.second() + " ORDER BY id";
                 assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
+                var versions = objects.listObjectVersions(r -> r.bucket(BUCKET)).versions();
+                // REWRITE_MANIFESTS is opt-in for managed tables; exercise the connector after policy admission.
+                try (var c = db.getConnection(); var policy = c.createStatement()) {
+                    assertThat(policy.executeUpdate("""
+                            INSERT INTO table_control_maintenance_policy(table_id,enabled_operations)
+                            SELECT table_id,'["COMPACT","REWRITE_MANIFESTS"]'::jsonb
+                            FROM table_control_name_reservation
+                            WHERE catalog_name='lake' AND schema_name='db' AND table_name='docs'
+                            """)).isOne();
+                }
+                var pointer = publishedPointer(db);
+                for (String procedure : List.of("compact", "rewrite_manifests")) {
+                    assertThatThrownBy(() -> sqlRunner.execute("CALL lake." + procedure + "('db.docs')"))
+                            .hasStackTraceContaining("receipt-backed publication");
+                    assertThat(publishedPointer(db)).isEqualTo(pointer);
+                    assertThat(objects.listObjectVersions(r -> r.bucket(BUCKET)).versions()).isEqualTo(versions);
+                    assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
+                }
                 var a = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.firstKey())).asByteArray();
                 var b = objects.getObjectAsBytes(r -> r.bucket(BUCKET).key(snapshots.secondKey())).asByteArray();
                 assertThat(a).hasSameSizeAs(b).isNotEqualTo(b);
@@ -86,6 +105,16 @@ class IcebergOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                 assertThat(sqlRunner.execute(oldQuery)).extracting(r -> r.getLong("id")).containsExactly(7L);
                 assertThat(sqlRunner.execute(newQuery)).extracting(r -> r.getLong("id")).containsExactly(7L, 9L);
             }
+        }
+    }
+
+    private static String publishedPointer(javax.sql.DataSource source) throws java.sql.SQLException {
+        try (var c = source.getConnection(); var read = c.createStatement(); var result = read.executeQuery("""
+                SELECT metadata_location FROM iceberg_tables
+                WHERE catalog_name='lake' AND table_namespace='db' AND table_name='docs'
+                """)) {
+            assertThat(result.next()).isTrue();
+            return result.getString(1);
         }
     }
 }

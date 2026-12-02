@@ -168,6 +168,7 @@ public class IcebergJdbcPublicationIntegrationTest {
             removeFailure(db);
         }
 
+        if (provider == StorageType.S3) IcebergServingReadFixture.verifyUnpublishedRewriteLock(db, first);
         var firstResult = write(first, baseUri, stores, spool);
         String firstUri = pointer(db);
         assertThat(slots(db, first)).isEqualTo(stagedSlots); // deterministic verified candidate, no second PUT

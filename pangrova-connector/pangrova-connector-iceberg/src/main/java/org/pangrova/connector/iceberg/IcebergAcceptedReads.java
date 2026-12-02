@@ -34,9 +34,7 @@ final class IcebergAcceptedReads {
 
     Optional<RetainedIcebergSnapshot> lookup(ConnectorSession session, SchemaTableName name, OptionalLong version) {
         return authority.flatMap(owner -> {
-            if (!session.getCatalog().equals(Optional.of(owner.deployment().catalog())) || session.getUser() == null
-                    || session.getUser().isBlank()) throw new SecurityException("Iceberg read needs a catalog session");
-            var key = new SourceTableKey(session.getProperties().get("tenant_id"), name);
+            var key = sessionKey(session, owner, name);
             var selected = owner.retainedIcebergSnapshot(key, version);
             selected.ifPresent(read -> {
                 if (!read.key().equals(key) || !read.catalog().deployment().equals(owner.deployment())
@@ -46,6 +44,19 @@ final class IcebergAcceptedReads {
             });
             return selected;
         });
+    }
+
+    <T> T runRewrite(ConnectorSession session, SchemaTableName name, Supplier<T> rewrite) {
+        if (authority.isEmpty()) return rewrite.get();
+        var owner = authority.orElseThrow();
+        return owner.runIcebergRewrite(sessionKey(session, owner, name), rewrite);
+    }
+
+    private static SourceTableKey sessionKey(ConnectorSession session, ManagedSourceCatalog owner,
+            SchemaTableName name) {
+        if (!session.getCatalog().equals(Optional.of(owner.deployment().catalog())) || session.getUser() == null
+                || session.getUser().isBlank()) throw new SecurityException("Iceberg needs a catalog session");
+        return new SourceTableKey(session.getProperties().get("tenant_id"), name);
     }
 
     Optional<RetainedIcebergSnapshot> lookup(ConnectorSession session, IcebergTableHandle handle) {

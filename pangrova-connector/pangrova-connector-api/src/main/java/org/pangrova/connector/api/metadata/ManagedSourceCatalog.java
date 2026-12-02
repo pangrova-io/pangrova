@@ -25,6 +25,11 @@ public interface ManagedSourceCatalog {
         return Optional.empty();
     }
 
+    /** Serializes an SDK rewrite with the first receipt-backed publication of this physical table. */
+    default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
+        throw new UnsupportedOperationException("Catalog cannot authorize an Iceberg SDK rewrite");
+    }
+
     void createSchema(String tenant, String schema);
     List<String> listSchemas(String tenant);
     List<SchemaTableName> listTables(String tenant);

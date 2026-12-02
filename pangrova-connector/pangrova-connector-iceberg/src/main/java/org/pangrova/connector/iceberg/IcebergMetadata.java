@@ -52,6 +52,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     private final Catalog catalog;
     private final String catalogName;
     private final IcebergMaintenanceProcedures maintenanceProcedures;
+    private final IcebergAcceptedReads acceptedPublications;
     private final IcebergCommitNotifier notifier;
     private final IcebergWriteCommitter writeCommitter;
     private final IcebergIndexAccessors indexAccessors;
@@ -98,6 +99,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         this.catalog = catalog;
         this.catalogName = catalogName;
         this.maintenanceProcedures = new IcebergMaintenanceProcedures(catalog);
+        this.acceptedPublications = reads;
         this.notifier = new IcebergCommitNotifier(catalogName);
         this.writeCommitter = new IcebergWriteCommitter(catalog, catalogName, commitTimeoutMs, notifier);
         this.indexAccessors = new IcebergIndexAccessors(
@@ -540,6 +542,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public List<org.pangrova.types.value.TypedRow> executeProcedure(
             ConnectorSession session, String procedureName,
             Map<String, String> arguments) {
+        if ("compact".equalsIgnoreCase(procedureName) || "rewrite_manifests".equalsIgnoreCase(procedureName)) {
+            var target = IcebergMaintenanceProcedures.requireTableName(arguments);
+            var id = IcebergMaintenanceProcedures.tableIdentifier(target);
+            var name = new SchemaTableName(id.namespace().toString(), id.name());
+            return acceptedPublications.runRewrite(session, name, () -> maintenanceProcedures.execute(procedureName,
+                    arguments));
+        }
         return maintenanceProcedures.execute(procedureName, arguments);
     }
 }

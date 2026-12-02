@@ -362,12 +362,7 @@ public final class IcebergMaintenanceProcedures {
     // -- helpers ---------------------------------------------------------------
 
     private Table loadTable(String qualifiedName) {
-        String[] parts = qualifiedName.split("\\.");
-        if (parts.length < 2) {
-            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_TABLE_NOT_FOUND,
-                    "Procedure requires schema-qualified table name 'schema.table', got: "
-                            + qualifiedName);
-        }
+        TableIdentifier id = tableIdentifier(qualifiedName);
         if (catalog == null) {
             // Defensive: should not happen at runtime — IcebergMetadata always passes
             // a valid catalog. Required only for unit tests of pure argument validation.
@@ -375,13 +370,6 @@ public final class IcebergMaintenanceProcedures {
                     "No catalog bound to maintenance procedures runner");
         }
         try {
-            // Support multi-level namespaces by treating everything before the last dot
-            // as namespace.
-            String tableName = parts[parts.length - 1];
-            String[] nsParts = new String[parts.length - 1];
-            System.arraycopy(parts, 0, nsParts, 0, parts.length - 1);
-            TableIdentifier id = TableIdentifier.of(
-                    org.apache.iceberg.catalog.Namespace.of(nsParts), tableName);
             return catalog.loadTable(id);
         } catch (org.apache.iceberg.exceptions.NoSuchTableException e) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_TABLE_NOT_FOUND,
@@ -389,7 +377,17 @@ public final class IcebergMaintenanceProcedures {
         }
     }
 
-    private static String requireTableName(Map<String, String> args) {
+    static TableIdentifier tableIdentifier(String qualifiedName) {
+        String[] parts = qualifiedName.split("\\.");
+        if (parts.length < 2) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_TABLE_NOT_FOUND,
+                    "Procedure requires schema-qualified table name 'schema.table', got: "
+                            + qualifiedName);
+        }
+        return TableIdentifier.of(parts);
+    }
+
+    static String requireTableName(Map<String, String> args) {
         String tableName = args.get("arg0");
         if (tableName == null || tableName.isBlank()) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
