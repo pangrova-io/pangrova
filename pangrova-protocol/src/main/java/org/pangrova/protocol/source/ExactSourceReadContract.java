@@ -2,6 +2,8 @@ package org.pangrova.protocol.source;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.catalog.CatalogObjectScope;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
@@ -9,6 +11,7 @@ import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.TaskKind;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -16,11 +19,13 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Locale;
+import java.util.Optional;
 
 /** The immutable ordinary source-file receipt is separate from a storage path and a table snapshot. */
 public final class ExactSourceReadContract {
     /** Shared filesystem route name, rooted at the exact catalog warehouse, not a per-object latest route. */
     public static final String REVISION_PROFILE = "ordinary-source-file-v1";
+    public static final String ICEBERG_REVISION_PROFILE = "iceberg-warehouse";
     /** Reserved marker prevents a stripped additive receipt falling back to an ordinary reader. */
     public static final String ID_PREFIX = "exact-source-v1:";
 
@@ -28,14 +33,27 @@ public final class ExactSourceReadContract {
 
     /** Attaches only a receipt already supplied by the trusted retained source authority. Never performs I/O. */
     public static DataSplit attach(DataSplit split, ExactObjectRevision revision) {
+        return attach(split, revision, Optional.empty());
+    }
+
+    /** Keeps the original object namespace of an accepted Iceberg catalog publication. */
+    public static DataSplit attachIceberg(DataSplit split, ExactObjectRevision revision, String tableRoot) {
+        return attach(split, revision, Optional.of(tableRoot));
+    }
+
+    private static DataSplit attach(DataSplit split, ExactObjectRevision revision,
+            Optional<String> tableRoot) {
         if (split.hasExactSourceRevision()) {
-            if (!require(split).equals(revision)) {
+            if (!require(split).equals(revision) || split.hasIcebergExactTableRoot() != tableRoot.isPresent()
+                    || !split.getIcebergExactTableRoot().equals(tableRoot.orElse(""))) {
                 throw new IllegalArgumentException("An exact source-file receipt cannot be replaced");
             }
             return split;
         }
         DataSplitProtoCodec.requireStableSplitId(split);
-        var candidate = split.toBuilder().setExactSourceRevision(ObjectRevisionCodec.encode(revision)).build();
+        var builder = split.toBuilder().setExactSourceRevision(ObjectRevisionCodec.encode(revision));
+        tableRoot.ifPresent(builder::setIcebergExactTableRoot);
+        var candidate = builder.build();
         requireShape(candidate, revision);
         return candidate.toBuilder().setSplitId(ID_PREFIX + identity(candidate, revision)).build();
     }
@@ -60,9 +78,17 @@ public final class ExactSourceReadContract {
         return split.getSplitId();
     }
 
-    /** Current ordinary Native scans and path-only prefetch cannot execute a provided exact version. */
+    /** The S3 whole-file read consumes its original Iceberg publication receipt under a local Worker lease. */
+    public static void requireTaskReaderSupported(DataSplit split, TaskKind kind) {
+        if (kind == TaskKind.TASK_KIND_READ && split.hasIcebergExactTableRoot()) {
+            if (require(split).provider() == StorageType.S3) return;
+        }
+        requireOrdinaryReaderSupported(split);
+    }
+
+    /** Path-only readers, including prefetch, must never open an exact split. */
     public static void requireOrdinaryReaderSupported(DataSplit split) {
-        if (split.hasExactSourceRevision() || split.getSplitId().startsWith(ID_PREFIX)) {
+        if (split.hasIcebergExactTableRoot() || split.hasExactSourceRevision() || split.getSplitId().startsWith(ID_PREFIX)) {
             require(split);
             throw new IllegalArgumentException(
                     "Exact source-file revision requires a qualified version-aware Native reader");
@@ -81,6 +107,14 @@ public final class ExactSourceReadContract {
                 || split.getSourceId().isBlank() || !split.getUnknownFields().asMap().isEmpty()
                 || !catalog.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
+        }
+        if (split.hasIcebergExactTableRoot()) {
+            String root = split.getIcebergExactTableRoot();
+            if (!"iceberg".equals(split.getConnectorId()) || root.endsWith("/")) {
+                throw new IllegalArgumentException("Exact publication requires its original Iceberg table root");
+            }
+            CatalogObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
+                    split.getOpaqueLocation());
         }
         if ("paimon".equals(split.getConnectorId())) {
             PaimonExactSourceFileContract.requireShape(split, revision);
@@ -155,11 +189,19 @@ public final class ExactSourceReadContract {
         field(digest, revision.objectKey());
         field(digest, revision.versionId());
         field(digest, Long.toString(revision.sizeBytes()));
+        if (split.hasIcebergExactTableRoot()) {
+            field(digest, ICEBERG_REVISION_PROFILE);
+            field(digest, split.getIcebergExactTableRoot());
+            field(digest, split.getFileDetail().getIceberg().toByteArray());
+            field(digest, split.getFileDetail().getSchemaEvolution().toByteArray());
+        }
         if ("paimon".equals(split.getConnectorId())) {
             // Preserve the already committed Iceberg v1 identity. Paimon's new private
             // cohort also commits its exact physical schema/row/partition declaration.
             field(digest, "paimon-append-whole-file-v1");
             field(digest, split.getFileDetail().toByteArray());
+        }
+        if ("paimon".equals(split.getConnectorId()) || split.hasIcebergExactTableRoot()) {
             field(digest, Integer.toString(split.getPartitionValuesCount()));
             split.getPartitionValuesList().forEach(value -> field(digest, value.toByteArray()));
         }

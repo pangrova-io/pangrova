@@ -61,6 +61,42 @@ class ExactSourceReadContractTest {
     }
 
     @Test
+    void publishedIcebergSplitBindsItsTableRootAndPhysicalDeclaration() {
+        String root = "s3://bucket/warehouse/table";
+        String file = root + "/data/a.parquet";
+        var original = new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table/data/a.parquet",
+                "version-a", SIZE);
+        var raw = split(file);
+        var exact = ExactSourceReadContract.attachIceberg(raw, original, root);
+        assertThat(ExactSourceReadContract.attachIceberg(exact, original, root)).isEqualTo(exact);
+        assertThat(ExactSourceReadContract.require(exact)).isEqualTo(original);
+        var read = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1});
+        assertThatCode(() -> CanonicalTaskRequests.validateForAdmission(read.addSplits(exact).build()))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> ExactSourceReadContract.requireTaskReaderSupported(exact, TaskKind.TASK_KIND_WRITE))
+                .hasMessageContaining("version-aware");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(exact))
+                .hasMessageContaining("version-aware");
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(exact, original)).hasMessageContaining("replaced");
+        for (String other : java.util.List.of(root + "/", root + "-sibling", file, "s3://other/warehouse/table")) {
+            assertThatThrownBy(() -> ExactSourceReadContract.attachIceberg(raw, original, other))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var changedPhysical = exact.getFileDetail().toBuilder()
+                .setIceberg(exact.getFileDetail().getIceberg().toBuilder().setSpecId(9)).build();
+        for (var altered : java.util.List.of(exact.toBuilder().clearIcebergExactTableRoot().build(),
+                exact.toBuilder().setIcebergExactTableRoot("s3://bucket/warehouse").build(),
+                exact.toBuilder().setFileDetail(changedPhysical).build())) {
+            assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(altered))
+                    .hasMessageContaining("identity differs");
+        }
+        var rootOnly = raw.toBuilder().setIcebergExactTableRoot(root).build();
+        assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(rootOnly)).hasMessageContaining("lacks");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(rootOnly))
+                .hasMessageContaining("lacks");
+    }
+
+    @Test
     void onlyWholeSnapshotParquetWithoutUnprovenDependentFilesCanPrepare() {
         var legacy = split(URI);
         var receipt = revision(StorageType.S3, "version-a");

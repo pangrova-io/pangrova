@@ -122,6 +122,7 @@ class ProtoMessageFieldGoldenPropertyTest {
         DATA_SPLIT_GOLDEN.put(11, "CatalogExecutionBinding");
         DATA_SPLIT_GOLDEN.put(12, "FileSplitDetail");
         DATA_SPLIT_GOLDEN.put(13, "ExactObjectRevisionRef");
+        DATA_SPLIT_GOLDEN.put(14, "optional string");
     }
 
     // ── Canonical golden snapshot checks ──
@@ -191,6 +192,11 @@ class ProtoMessageFieldGoldenPropertyTest {
                     assertThat(field.getName()).isEqualTo("exact_source_revision");
                     assertThat(field.getTypeName()).isEqualTo(".pangrova.protocol.v2.ExactObjectRevisionRef");
                 });
+        assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 14)
+                .singleElement().satisfies(field -> {
+                    assertThat(field.getName()).isEqualTo("iceberg_exact_table_root");
+                    assertThat(field.getProto3Optional()).isTrue();
+                });
     }
 
     // ── Negative self-test: the parser must actually expose a drift ──
@@ -254,7 +260,7 @@ class ProtoMessageFieldGoldenPropertyTest {
     // ── Proto message field parser ──
 
     private static final Pattern FIELD = Pattern.compile(
-            "^\\s*(repeated\\s+)?(map\\s*<[^>]+>|[A-Za-z_][\\w.]*)\\s+[A-Za-z_]\\w*\\s*=\\s*(\\d+)\\s*;");
+            "^\\s*((?:repeated|optional)\\s+)?(map\\s*<[^>]+>|[A-Za-z_][\\w.]*)\\s+[A-Za-z_]\\w*\\s*=\\s*(\\d+)\\s*;");
 
     private static Map<Integer, String> parseMessageFields(Path protoFile, String messageName) {
         try {
@@ -285,7 +291,7 @@ class ProtoMessageFieldGoldenPropertyTest {
             // Inside the target message (depth counts nested oneof braces too).
             Matcher m = FIELD.matcher(line);
             if (m.find()) {
-                String type = (m.group(1) != null ? "repeated " : "")
+                String type = (m.group(1) == null ? "" : m.group(1).trim() + " ")
                         + normalizeType(m.group(2));
                 result.put(Integer.parseInt(m.group(3)), type);
             }
