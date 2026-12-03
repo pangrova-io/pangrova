@@ -127,11 +127,18 @@ int main(int argc, char** argv) {
       digest.append({scratch.data(), scratch.size()});
       digest.append({scratch.data(), 17});
       const auto expected = digest.finish();
-      const ArtifactObjectRevision original(ArtifactObjectProvider::OSS,
-          "oss://fixture-bucket/warehouse/generation/asset.bin", version.first, total, expected.sha256);
+      protocolV2::ExactObjectRevisionRef retained;
+      retained.set_provider(protocolV2::ExactObjectRevisionRef::PROVIDER_OSS);
+      retained.set_scope_sha256(scope);
+      retained.set_object_key("warehouse/generation/asset.bin");
+      retained.set_version_id(version.first);
+      retained.set_size_bytes(total);
+      protocolV2::ExactObjectRevisionRef original;
+      if (!original.ParseFromString(retained.SerializeAsString())) return 63;
       uint64_t consumed = 0;
-      readPrivateOssArtifact(original, task.splits(0).catalog(), "oss://fixture-bucket/warehouse/generation",
-          scope, task.worker_local_storage_bindings(0), "tenant", artifactLease, task.deadline_epoch_ms(),
+      readPrivateOssArtifact(original, "oss://fixture-bucket/warehouse/generation/asset.bin", expected.sha256,
+          task.splits(0).catalog(), "oss://fixture-bucket/warehouse/generation",
+          task.worker_local_storage_bindings(0), "tenant", artifactLease, task.deadline_epoch_ms(),
           Clock::now() + 45s, scratch, [&](std::string_view bytes) {
             if (!std::all_of(bytes.begin(), bytes.end(), [&](char value) { return value == version.second; })) {
               throw std::runtime_error("Artifact qualification bytes differ from original revision");

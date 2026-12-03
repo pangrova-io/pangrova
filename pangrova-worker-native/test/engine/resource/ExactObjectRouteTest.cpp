@@ -3,9 +3,44 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <string_view>
+
 namespace pangrova::resource::test {
 namespace {
 using namespace protocol::v2;
+
+// These literals are produced by the actual Java ObjectRevisionCodec and
+// tested against the same canonical text vectors in ObjectRevisionCodecTest.
+TEST(ExactObjectRouteTest, ReadsTheCanonicalJavaArtifactRevisionWire) {
+  struct WireCase {
+    ExactObjectRevisionRef::Provider provider;
+    std::string_view scope;
+    std::string_view wire;
+  };
+  const std::array<WireCase, 2> cases{{
+      {ExactObjectRevisionRef::PROVIDER_S3,
+       "b034da842a56d333281d7937bdbb7a0928b52484d03ba16c4b0017d1dc114cae",
+       "08011220b034da842a56d333281d7937bdbb7a0928b52484d03ba16c4b0017d1dc114cae"
+       "1a2577617265686f7573652f67656e65726174696f6e2d3030312f61727469666163742e"
+       "62696e22086f726967696e616c2811"},
+      {ExactObjectRevisionRef::PROVIDER_OSS,
+       "7c46c1bc61d7f1dac6e037f0a2c15191077ddafd0befb404259091a52f8a0c03",
+       "080212207c46c1bc61d7f1dac6e037f0a2c15191077ddafd0befb404259091a52f8a0c03"
+       "1a2577617265686f7573652f67656e65726174696f6e2d3030312f61727469666163742e"
+       "62696e22086f726967696e616c2811"},
+  }};
+  for (const auto& item : cases) {
+    ExactObjectRevisionRef receipt;
+    ASSERT_TRUE(receipt.ParseFromString(fixture::unhex(item.wire)));
+    EXPECT_TRUE(validExactObjectRevisionEnvelope(receipt));
+    EXPECT_EQ(receipt.provider(), item.provider);
+    EXPECT_EQ(receipt.scope_sha256(), fixture::unhex(item.scope));
+    EXPECT_EQ(receipt.object_key(), "warehouse/generation-001/artifact.bin");
+    EXPECT_EQ(receipt.version_id(), "original");
+    EXPECT_EQ(receipt.size_bytes(), 17);
+  }
+}
 
 // Independent canonical eleven-field framing with the artifact-generation-v2
 // profile. This is identity arithmetic, not a provider or publication grant.
@@ -22,9 +57,18 @@ TEST(ExactObjectRouteTest, PreservesArtifactRootIdentityAcrossQualifiedAddressin
   const auto catalog = storage.catalog().SerializeAsString();
   auto scope = fixture::unhex("7c46c1bc61d7f1dac6e037f0a2c15191077ddafd0befb404259091a52f8a0c03");
   auto routeFor = [&] {
-    return requireExactObjectRoute({ExactObjectRevisionRef::PROVIDER_OSS,
+    ExactObjectRevisionRef retained;
+    retained.set_provider(ExactObjectRevisionRef::PROVIDER_OSS);
+    retained.set_scope_sha256(scope);
+    retained.set_object_key("warehouse/generation-001/artifact.bin");
+    retained.set_version_id("original");
+    retained.set_size_bytes(17);
+    ExactObjectRevisionRef original;
+    EXPECT_TRUE(original.ParseFromString(retained.SerializeAsString()));
+    EXPECT_TRUE(validExactObjectRevisionEnvelope(original));
+    return requireExactObjectRoute({original.provider(),
         "oss://bucket/warehouse/generation-001/artifact.bin",
-        "warehouse/generation-001/artifact.bin", scope, catalog,
+        original.object_key(), original.scope_sha256(), catalog,
         "oss://bucket/warehouse/generation-001", ExactObjectRouteProfile::ArtifactGeneration},
         storage, "tenant");
   };

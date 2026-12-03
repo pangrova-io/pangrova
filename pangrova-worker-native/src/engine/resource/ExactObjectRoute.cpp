@@ -58,6 +58,15 @@ bool boundedExactObjectField(std::string_view value, size_t maximum) {
   }
   return true;
 }
+bool validExactObjectRevisionEnvelope(const ExactObjectRevisionRef& receipt) {
+  return known(receipt)
+      && (receipt.provider() == ExactObjectRevisionRef::PROVIDER_S3
+          || receipt.provider() == ExactObjectRevisionRef::PROVIDER_OSS)
+      && receipt.scope_sha256().size() == 32 && receipt.has_size_bytes()
+      && boundedExactObjectField(receipt.version_id(), 1024) && receipt.version_id() != "null"
+      && receipt.version_id().find(' ') == std::string::npos;
+}
+
 std::string_view exactObjectProviderName(ExactObjectRevisionRef::Provider provider) {
   if (provider == ExactObjectRevisionRef::PROVIDER_S3) return "S3";
   if (provider == ExactObjectRevisionRef::PROVIDER_OSS) return "OSS";

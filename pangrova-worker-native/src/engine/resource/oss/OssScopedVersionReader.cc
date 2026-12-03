@@ -453,17 +453,19 @@ std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
       std::move(route), storage, workerCaBundle);
 }
 
-void readPrivateOssArtifact(const ArtifactObjectRevision& original,
+void readPrivateOssArtifact(const pb::ExactObjectRevisionRef& original,
+    std::string_view uri, std::string_view contentSha256,
     const pb::CatalogExecutionBinding& catalog, std::string_view generationRoot,
-    std::string_view scopeSha256, const pb::ObjectStoreExecutionBinding& storage,
+    const pb::ObjectStoreExecutionBinding& storage,
     const std::string& tenant, const std::shared_ptr<StorageReadLease>& lease,
     uint64_t taskDeadlineEpochMs, StorageReadLease::Deadline until,
     std::span<char> scratch, const std::function<void(std::string_view)>& consume,
     const std::string& workerCaBundle) {
   constexpr uint64_t kMaximumVersionedArtifactBytes = 64ULL * 1024 * 1024;
   const auto& fingerprint = catalog.configuration_fingerprint();
-  if (original.provider() != ArtifactObjectProvider::OSS || original.size() > kMaximumVersionedArtifactBytes
-      || !boundedExactObjectField(original.version(), 1024) || original.version().find(' ') != std::string::npos
+  if (!validExactObjectRevisionEnvelope(original) || original.provider() != pb::ExactObjectRevisionRef::PROVIDER_OSS
+      || original.size_bytes() == 0 || original.size_bytes() > kMaximumVersionedArtifactBytes
+      || contentSha256.size() != 32
       || !boundedExactObjectField(catalog.catalog_name(), 4096)
       || !boundedExactObjectField(catalog.connector_provider(), 4096)
       || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
@@ -474,26 +476,24 @@ void readPrivateOssArtifact(const ArtifactObjectRevision& original,
       || !lease || !taskDeadlineEpochMs || scratch.empty() || scratch.size() > kExactReadRangeBytes || !consume) {
     invalidScope();
   }
-  constexpr auto provider = pb::ExactObjectRevisionRef::PROVIDER_OSS;
-  const auto [bucket, key] = requireExactObjectLocation(provider, original.uri(), false);
-  (void)bucket;
   const auto catalogBytes = catalog.SerializeAsString();
-  auto route = requireExactObjectRoute({provider, original.uri(), key, scopeSha256, catalogBytes,
-      generationRoot, ExactObjectRouteProfile::ArtifactGeneration}, storage, tenant);
+  auto route = requireExactObjectRoute({original.provider(), uri, original.object_key(),
+      original.scope_sha256(), catalogBytes, generationRoot, ExactObjectRouteProfile::ArtifactGeneration},
+      storage, tenant);
   auto task = lease->exactReadDeadline(taskDeadlineEpochMs);
   if (!task) throw ScopedRangeReadError(RangeStatus::DEADLINE);
   const auto taskUntil = task->callDeadline();
   if (!taskUntil) throw ScopedRangeReadError(RangeStatus::DEADLINE);
   auto reader = lease->openReader(std::min(until, *taskUntil), [&] {
     lease->requireReadActive(*task, until);
-    auto opened = openOssReader(std::string(key), original.version(), original.size(),
+    auto opened = openOssReader(original.object_key(), original.version_id(), original.size_bytes(),
         std::move(route), storage, workerCaBundle);
     lease->requireReadActive(*task, until);
     return opened;
   });
-  copyExactFileRanges({original.sha256(), original.size()}, scratch,
+  copyExactFileRanges({std::string(contentSha256), original.size_bytes()}, scratch,
       [&](uint64_t offset, std::span<char> window) -> std::string_view {
-        const auto status = lease->readOriginalRange(*reader, original.size(), *task, offset,
+        const auto status = lease->readOriginalRange(*reader, original.size_bytes(), *task, offset,
             {reinterpret_cast<uint8_t*>(window.data()), window.size()}, until);
         if (status != RangeStatus::OK) throw ScopedRangeReadError(status);
         return {window.data(), window.size()};

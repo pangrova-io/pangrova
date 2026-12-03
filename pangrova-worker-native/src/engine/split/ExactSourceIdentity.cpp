@@ -101,12 +101,7 @@ const ExactObjectRevisionRef& requireSourceReceipt(const DataSplit& split,
       || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
       || fingerprint.algorithm() != Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
       || !nonblank(split.source_id()) || !known(split) || !known(catalog) || !known(fingerprint)
-      || !known(receipt)
-      || (receipt.provider() != ExactObjectRevisionRef::PROVIDER_S3
-          && receipt.provider() != ExactObjectRevisionRef::PROVIDER_OSS)
-      || receipt.scope_sha256().size() != 32 || !receipt.has_size_bytes()
-      || !resource::boundedExactObjectField(receipt.version_id(), 1024) || receipt.version_id() == "null"
-      || receipt.version_id().find(' ') != std::string::npos) {
+      || !resource::validExactObjectRevisionEnvelope(receipt)) {
     throw std::invalid_argument(message);
   }
   return receipt;

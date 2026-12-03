@@ -40,6 +40,10 @@ struct ExactObjectRouteIdentity {
 };
 
 bool boundedExactObjectField(std::string_view value, std::size_t maximum);
+
+// Common version-envelope shape shared by exact source and artifact routes.
+// Object key/root membership and task admission remain separately verified.
+bool validExactObjectRevisionEnvelope(const protocol::v2::ExactObjectRevisionRef& receipt);
 std::string_view exactObjectProviderName(protocol::v2::ExactObjectRevisionRef::Provider provider);
 
 // Views point into the supplied URI, which must outlive their use.
