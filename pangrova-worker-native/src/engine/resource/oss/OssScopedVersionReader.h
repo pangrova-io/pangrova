@@ -20,12 +20,11 @@ std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
     const std::string& tenant, const std::string& workerCaBundle = {});
 
 // Private read-only artifact qualification; the already retained original
-// revision is supplied by a trusted owner in the common exact-version wire
-// format, never reconstructed from a path or current HEAD. The URI and
-// content digest belong to the original artifact owner. The consumer writes
+// revision is supplied by a trusted owner in the common typed ArtifactObject
+// wire, never reconstructed from a path or current HEAD. Its URI, original
+// receipt and content digest belong to the same artifact owner. The consumer writes
 // exclusively to caller-owned private output, published only after success.
-void readPrivateOssArtifact(const protocol::v2::ExactObjectRevisionRef& original,
-    std::string_view uri, std::string_view contentSha256,
+void readPrivateOssArtifact(const protocol::v2::ArtifactObject& object,
     const protocol::v2::CatalogExecutionBinding& catalog, std::string_view generationRoot,
     const protocol::v2::ObjectStoreExecutionBinding& storage,
     const std::string& tenant, const std::shared_ptr<StorageReadLease>& lease,

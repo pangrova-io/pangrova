@@ -127,16 +127,22 @@ int main(int argc, char** argv) {
       digest.append({scratch.data(), scratch.size()});
       digest.append({scratch.data(), 17});
       const auto expected = digest.finish();
-      protocolV2::ExactObjectRevisionRef retained;
-      retained.set_provider(protocolV2::ExactObjectRevisionRef::PROVIDER_OSS);
-      retained.set_scope_sha256(scope);
-      retained.set_object_key("warehouse/generation/asset.bin");
-      retained.set_version_id(version.first);
+      protocolV2::ArtifactObject retained;
+      retained.set_opaque_uri("oss://fixture-bucket/warehouse/generation/asset.bin");
       retained.set_size_bytes(total);
-      protocolV2::ExactObjectRevisionRef original;
-      if (!original.ParseFromString(retained.SerializeAsString())) return 63;
+      retained.mutable_checksum()->set_algorithm(protocolV2::Checksum::ALGORITHM_SHA256);
+      retained.mutable_checksum()->set_digest(expected.sha256);
+      auto* receipt = retained.mutable_exact_revision();
+      receipt->set_provider(protocolV2::ExactObjectRevisionRef::PROVIDER_OSS);
+      receipt->set_scope_sha256(scope);
+      receipt->set_object_key("warehouse/generation/asset.bin");
+      receipt->set_version_id(version.first);
+      receipt->set_size_bytes(total);
+      protocolV2::ArtifactObject original;
+      if (!original.ParseFromString(retained.SerializeAsString()) || !original.has_exact_revision()
+          || original.exact_revision().SerializeAsString() != receipt->SerializeAsString()) return 63;
       uint64_t consumed = 0;
-      readPrivateOssArtifact(original, "oss://fixture-bucket/warehouse/generation/asset.bin", expected.sha256,
+      readPrivateOssArtifact(original,
           task.splits(0).catalog(), "oss://fixture-bucket/warehouse/generation",
           task.worker_local_storage_bindings(0), "tenant", artifactLease, task.deadline_epoch_ms(),
           Clock::now() + 45s, scratch, [&](std::string_view bytes) {
