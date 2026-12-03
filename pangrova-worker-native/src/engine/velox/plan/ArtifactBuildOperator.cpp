@@ -100,20 +100,28 @@ void populateObject(protocol::v2::ArtifactObject* output,
     append_identity_field("ordered-chunks-v1");
     append_identity_field(std::to_string(ordinal));
   }
-  append_identity_field(stored.sha256);
+  append_identity_field(stored.sha256());
   output->set_object_id("artifact-object-sha256:" + toHex(sha256(identity)));
-  output->set_opaque_uri(stored.uri);
-  output->set_size_bytes(stored.size_bytes);
+  output->set_opaque_uri(stored.uri());
+  output->set_size_bytes(stored.sizeBytes());
   output->mutable_checksum()->set_algorithm(
       protocol::v2::Checksum::ALGORITHM_SHA256);
-  output->mutable_checksum()->set_digest(stored.sha256);
+  output->mutable_checksum()->set_digest(stored.sha256());
   output->set_encryption_key_ref(binding.encryption_key_ref());
   output->set_object_role(role);
   output->set_source_object_id(scope_id);
   output->set_row_count(rows);
   output->set_ordinal(ordinal);
   output->set_scope(scope);
-  output->set_s3_version_id(stored.s3_version_id);
+  // Keep the existing S3-only wire projection explicit at the actual report
+  // owner. A typed OSS receipt is not permission to publish it on this wire.
+  if (const auto* original = stored.revision()) {
+    VELOX_USER_CHECK(original->provider() == resource::ArtifactObjectProvider::S3,
+        "Existing artifact wire receipt requires the original S3 object identity");
+    output->set_s3_version_id(original->version());
+  } else {
+    output->clear_s3_version_id();
+  }
 }
 
 }  // namespace
@@ -497,8 +505,8 @@ void ArtifactBuildOperator::buildAndPublish() {
       const auto stored = artifact::ImmutableArtifactWriter::putFile(
           chunk.path, object_scope, "TABULAR_DATA", config_.task.storage_binding,
           operatorCtx_->pool());
-      VELOX_USER_CHECK(stored.size_bytes == chunk.size_bytes &&
-          (!versioned || !stored.s3_version_id.empty()), "Tabular export object receipt differs");
+      VELOX_USER_CHECK(stored.sizeBytes() == chunk.size_bytes &&
+          (!versioned || stored.revision() != nullptr), "Tabular export object receipt differs");
       populateObject(report.add_outputs(), config_.output, stored, "TABULAR_DATA",
                      config_.output.output_scope_id(),
                      protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT, chunk.ordinal,
