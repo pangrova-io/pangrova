@@ -1,8 +1,16 @@
 package org.pangrova.connector.runtime.classloader;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.batch.api.page.NativePage;
+import org.pangrova.batch.api.page.Page;
+import org.pangrova.batch.codec.ConnectorBinaryPageCodec;
+import org.pangrova.connector.api.metadata.ConnectorSplitSource;
+import org.pangrova.types.value.ColumnValue;
+import org.pangrova.types.value.TypedRow;
 
 import java.net.URL;
+import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -71,6 +79,30 @@ class PluginClassLoaderTest {
             assertThat(loader.loadClass(engineType.getName())).isSameAs(engineType);
             assertThat(loader.loadClass(scalarValue.getName())).isSameAs(scalarValue);
             assertThat(loader.loadClass(batch.getName())).isSameAs(batch);
+        }
+    }
+
+    @Test
+    void connectorHelpersUseHostContractsWithoutDependingOnPluginRuntime() throws Exception {
+        URL[] urls = {ConnectorBinaryPageCodec.class.getProtectionDomain().getCodeSource().getLocation(),
+                ConnectorSplitSource.class.getProtectionDomain().getCodeSource().getLocation()};
+        try (var loader = new PluginClassLoader("bundled-connector-helpers", urls,
+                getClass().getClassLoader(), java.util.Set.of())) {
+            assertThat(loader.loadClass(ConnectorSplitSource.class.getName())).isSameAs(ConnectorSplitSource.class);
+            var codec = loader.loadClass(ConnectorBinaryPageCodec.class.getName());
+            assertThat(codec.getClassLoader()).isSameAs(loader);
+            var input = new Page(List.of("id"), List.of(TypedRow.of(Map.of("id", new ColumnValue.IntValue(7)))));
+            try (var encoded = (NativePage) codec.getMethod("fromPage", Page.class).invoke(null, input)) {
+                var decoded = (Page) codec.getMethod("toPage", NativePage.class).invoke(null, encoded);
+                assertThat(decoded.rows().get(0).getInt("id")).isEqualTo(7);
+            }
+            var source = ConnectorSplitSource.fixed(List.of());
+            try {
+                assertThat(source.isFinished()).isTrue();
+                assertThat(source.getClass().getClassLoader()).isSameAs(ConnectorSplitSource.class.getClassLoader());
+            } finally {
+                source.close();
+            }
         }
     }
 

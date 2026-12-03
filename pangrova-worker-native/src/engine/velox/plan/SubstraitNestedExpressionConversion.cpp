@@ -1,6 +1,6 @@
 #include "engine/velox/plan/VeloxPlanConverter.h"
 
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "velox/core/Expressions.h"
 
 namespace pangrova::velox {

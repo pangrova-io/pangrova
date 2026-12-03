@@ -1,5 +1,8 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import com.google.protobuf.ByteString;
@@ -79,7 +82,11 @@ class StageExpectedSourceAdmissionPostgresTest {
 
     @Test
     void publicRequestsUseCurrentLanceAuthorityAndOnlyPositiveHeadCanReject() throws Exception {
-        var db = MigratedPostgres.create();
+        publicRequestsUseCurrentLanceAuthorityAndOnlyPositiveHeadCanReject(MigratedPostgres.create());
+    }
+
+    // The same positive contract can be qualified against an independently migrated PostgreSQL test host.
+    void publicRequestsUseCurrentLanceAuthorityAndOnlyPositiveHeadCanReject(DataSource db) throws Exception {
         try (var fixture = LanceHistoricalReadFixture.openFile(db, directory, catalog -> catalogWire(db, catalog))) {
             var tenants = new JdbcTenantStore(db);
             tenants.createTenant(new Tenant(TENANT, "Stage fixture", TenantStatus.ACTIVE,
@@ -118,7 +125,8 @@ class StageExpectedSourceAdmissionPostgresTest {
                     spaces, profiles, new JdbcFileSpaceAuthority(db, tenants), access, storageAccess,
                     id -> target.tableId().equals(id) ? Optional.of(target) : Optional.empty(),
                     port(TableAccessControl.class, "checkCanInsertIntoTable", null)),
-                    db, port(CatalogReadAccess.class, "getCatalog", handle), BACKEND, StagePublicationMode.GOVERNED_CONTENT);
+                    new JdbcStageImportBaseReader(db), port(CatalogReadAccess.class, "getCatalog", handle),
+                    BACKEND, StagePublicationMode.GOVERNED_CONTENT);
             var fence = new JdbcExecutionTransactionFence();
             var jobs = new JdbcStageImportJobStore(db, fence);
             var anchors = new JdbcExecutionAnchorStore(db);
@@ -143,7 +151,7 @@ class StageExpectedSourceAdmissionPostgresTest {
                 }
             };
             try (var service = new StageImportJobService(new StageImportJobService.Dependencies(jobs,
-                    new JdbcStageImportStore(db, fence, authority), ownership, authority, (intent, path, actor) -> {
+                    new JdbcStageImportStore(db, fence, new JdbcStageImportAuthority(authority)), ownership, authority, (intent, path, actor) -> {
                         calls.incrementAndGet();
                         var value = observation.get();
                         if (value == null) throw new FileStorageException("fixture temporarily unavailable");

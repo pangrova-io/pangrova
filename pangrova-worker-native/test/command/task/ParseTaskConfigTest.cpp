@@ -16,7 +16,7 @@
 
 #include "engine/executor/driver/TaskExecutor.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "capabilities/capability/EmbeddingVectorContract.h"
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/resource/ExactSourceIdentityFixture.h"

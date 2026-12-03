@@ -3,7 +3,7 @@
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "capabilities/capability/FunctionCanonicalDomain.h"
 #include "capabilities/capability/RegisteredFunctionCatalog.h"
-#include "capabilities/capability/FunctionPlanBindings.h"
+#include "capabilities/capability/PlanFunctionDeclarations.h"
 #include "CanonicalPhysicalTypeProjection.h"
 #include "ExecutionSelection.h"
 #include "StructuralContractIdentities.h"

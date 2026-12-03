@@ -20,7 +20,6 @@
 
     <dependencies>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-generation-codec</artifactId></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-runtime</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-query-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-api</artifactId></dependency>

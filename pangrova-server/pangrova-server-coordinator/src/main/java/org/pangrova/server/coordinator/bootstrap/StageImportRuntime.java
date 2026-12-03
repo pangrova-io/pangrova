@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.config.file.FileStorageConfig;
@@ -37,7 +39,7 @@ import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.security.tenant.TenantResolver;
-import org.pangrova.server.coordinator.http.endpoint.file.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource;
 import org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource;
 
@@ -108,13 +110,16 @@ final class StageImportRuntime implements AutoCloseable {
         var tables = catalogs.tableControl();
         var current = new StageImportCurrentAuthority.Dependencies(
                 spaces, profiles, subjects, access, access, tables::findById, access);
+        var bases = new JdbcStageImportBaseReader(source);
         authority = exactDestination == null
-                ? new StageImportCurrentAuthority(current, source, catalogs, backend, publicationMode)
-                : StageImportCurrentAuthority.privateExact(current, source, catalogs, exactDestination, exactKeys);
+                ? new StageImportCurrentAuthority(current, bases, catalogs, backend, publicationMode)
+                : StageImportCurrentAuthority.privateExact(current, bases, catalogs, exactDestination, exactKeys);
+        var evidence = exactDestination == null ? new JdbcStageImportAuthority(authority)
+                : JdbcStageImportAuthority.privateExact(authority, exactKeys);
         var fence = new JdbcExecutionTransactionFence();
         jobs = new JdbcStageImportJobStore(source, fence);
-        imports = exactDestination == null ? new JdbcStageImportStore(source, fence, authority)
-                : new JdbcStageImportStore(source, fence, authority, exactDestination);
+        imports = exactDestination == null ? new JdbcStageImportStore(source, fence, evidence)
+                : new JdbcStageImportStore(source, fence, evidence, exactDestination);
         var context = FileSpaceAccessService.FileSpaceAccessContext.of(
                 System.getProperty("pangrova.files.managed-storage-profile", ""),
                 () -> deps.workers().getActiveWorkers().stream()

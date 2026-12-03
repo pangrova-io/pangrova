@@ -8,13 +8,51 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.streaming.api.enums.CdcOperation;
+import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
+import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CdcWorkerRuntimeBootstrapTest {
+
+    @Test
+    void packagedRuntimePluginsAreDiscoveredThroughTheProductionRegistries() {
+        ClassLoader loader = getClass().getClassLoader();
+        var sources = CdcSourceRegistry.discover(loader);
+        // Validation is local and does not open a Kafka reader or connect to a broker.
+        sources.validate("kafka", CdcWorkerRuntimeBootstrap.sourceProperties(
+                request("orders"), "localhost:9092", Map.of()));
+
+        var formats = CdcRecordConverterRegistry.discover(loader);
+        assertThat(formats.supportedFormats())
+                .containsExactlyInAnyOrder("canal-json", "debezium-json", "maxwell-json");
+        var payloads = Map.of(
+                "canal-json", """
+                        {"database":"inventory","table":"items","type":"INSERT","data":[{"id":1}]}
+                        """,
+                "debezium-json", """
+                        {"op":"c","source":{"db":"inventory","table":"items"},"after":{"id":1}}
+                        """,
+                "maxwell-json", """
+                        {"database":"inventory","table":"items","type":"insert","data":{"id":1}}
+                        """);
+        payloads.forEach((format, payload) -> {
+            var record = new SourceRecord("orders", 0, 1, new byte[]{1},
+                    payload.getBytes(StandardCharsets.UTF_8), 0);
+            var envelopes = formats.get(format).decode(record).envelopes();
+            assertThat(envelopes).singleElement().satisfies(event -> {
+                assertThat(event.tableName()).isEqualTo("inventory.items");
+                assertThat(event.operation()).isEqualTo(CdcOperation.INSERT);
+                assertThat(event.after().get("id")).isEqualTo(1);
+            });
+        });
+    }
 
     @Test
     void pinsAdmittedTopicAndAutoCommitWhilePassingSecurityProperties() {

@@ -1,5 +1,6 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
 import org.pangrova.common.enums.StagePublicationMode;
 
@@ -839,7 +840,7 @@ class StageExactPublicationAuthorityTest {
     }
 
     /** Existing Stage current-authority interface with explicit isolated actor/exit fixtures; no public producer. */
-    private static final class FixtureAuthority implements JdbcStageImportStore.CurrentAuthority {
+    private static final class FixtureAuthority implements StageImportTransactionAuthority {
         @Override public void requireCurrent(Connection c, StageImportManifest manifest, UserIdentity actor) {
             if (!USER.equals(actor) || !manifest.tenantId().equals("tenant")) throw new AccessDeniedException("fixture");
         }

@@ -10,12 +10,12 @@
 namespace pangrova::velox {
 
 CanonicalSerdeOptionsFactory::CanonicalSerdeOptionsFactory(
-    SchemaBindings schemas, int64_t maximumBytes)
+    NodeSchemas schemas, int64_t maximumBytes)
     : schemas_(admitSchemas(std::move(schemas), maximumBytes)),
       maximum_bytes_(maximumBytes) {}
 
 CanonicalSerdeOptionsFactory::OwnedSchemas
-CanonicalSerdeOptionsFactory::admitSchemas(SchemaBindings schemas, int64_t maximumBytes) {
+CanonicalSerdeOptionsFactory::admitSchemas(NodeSchemas schemas, int64_t maximumBytes) {
   if (maximumBytes <= 0 || maximumBytes > columnar::kMaximumBatchStreamBytes) {
     throw std::invalid_argument("Canonical serde requires a bounded positive wire size");
   }

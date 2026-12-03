@@ -18,7 +18,7 @@
 #include "engine/plan/SubstraitProtocolVersion.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"
 #include "capabilities/capability/FunctionCatalogPublication.h"
-#include "capabilities/capability/FunctionPlanBindings.h"
+#include "capabilities/capability/PlanFunctionDeclarations.h"
 
 #include <algorithm>
 #include <cassert>

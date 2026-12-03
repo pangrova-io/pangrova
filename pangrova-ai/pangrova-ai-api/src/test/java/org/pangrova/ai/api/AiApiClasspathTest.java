@@ -45,6 +45,8 @@ class AiApiClasspathTest {
                 }
             }
             for (String excluded : List.of("org.pangrova.connector.api.plugin.Connector",
+                    "org.pangrova.ai.config.AiModelConfigParser",
+                    "org.pangrova.ai.config.AiProviderFactories",
                     "org.pangrova.ai.control.config.AiModelConfigParser",
                     "org.pangrova.ai.worker.provider.ConfiguredAiProviderRegistry",
                     "org.pangrova.worker.function.NativeFunctionCallbacks",
