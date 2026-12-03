@@ -71,6 +71,27 @@ public record CompactionPlanPage(Cursor cursor, List<CompactionPlan.Group> group
         }
     }
 
+    /** Verifies and returns the exact persisted attempts in canonical group order before dispatch. */
+    public List<CompactionStage.Attempt> verifyIssued(List<CompactionStage.Attempt> issued) {
+        if (issued.size() != groups.size()) {
+            throw new IllegalArgumentException("Compaction page requires one issued attempt per group");
+        }
+        var attempts = new HashMap<Long, CompactionStage.Attempt>();
+        var attemptIds = new HashSet<UUID>();
+        for (var attempt : issued) {
+            long offset = attempt.group().ordinal() - cursor.ordinal();
+            if (!cursor.plan().equals(attempt.plan()) || offset < 0 || offset >= groups.size()
+                    || !groups.get(Math.toIntExact(offset)).equals(attempt.group())
+                    || attempts.putIfAbsent(attempt.group().ordinal(), attempt) != null
+                    || !attemptIds.add(attempt.attemptId())) {
+                throw new IllegalArgumentException("Issued compaction attempt differs from the admitted page");
+            }
+        }
+        var ordered = new ArrayList<CompactionStage.Attempt>(groups.size());
+        for (var group : groups) ordered.add(attempts.get(group.ordinal()));
+        return List.copyOf(ordered);
+    }
+
     /**
      * Matches exactly one issued attempt and receipt per group. Completion order is arbitrary; the
      * returned list is canonical group order. Format authorities still verify disjointness, actual
@@ -78,29 +99,24 @@ public record CompactionPlanPage(Cursor cursor, List<CompactionPlan.Group> group
      */
     public List<CompactionStage.Receipt> verifyStaged(List<CompactionStage.Attempt> issued,
             List<CompactionStage.Receipt> receipts) {
-        if (issued.size() != groups.size() || receipts.size() != groups.size()) {
+        if (receipts.size() != groups.size()) {
             throw new IllegalArgumentException("Compaction page requires every group's issued attempt and receipt");
         }
+        var orderedAttempts = verifyIssued(issued);
         var planIdentity = cursor.plan().identity();
-        var attempts = new HashMap<Long, CompactionStage.Identity>();
-        var attemptIds = new HashSet<UUID>();
-        for (var attempt : issued) {
-            long offset = attempt.group().ordinal() - cursor.ordinal();
-            if (!cursor.plan().equals(attempt.plan()) || offset < 0 || offset >= groups.size()
-                    || !groups.get(Math.toIntExact(offset)).equals(attempt.group())
-                    || attempts.putIfAbsent(attempt.group().ordinal(), new CompactionStage.Identity(planIdentity,
-                            attempt.group().ordinal(), attempt.group().scope(), attempt.group().inputInventorySha256(),
-                            attempt.attemptId())) != null
-                    || !attemptIds.add(attempt.attemptId())) {
-                throw new IllegalArgumentException("Issued compaction attempt differs from the admitted page");
-            }
-        }
         var accepted = new HashMap<Long, CompactionStage.Receipt>();
         var budget = cursor.plan().budget();
         long metadata = 0;
         for (var receipt : receipts) {
             var identity = receipt.identity();
-            if (!identity.equals(attempts.get(identity.ordinal()))
+            long offset = identity.ordinal() - cursor.ordinal();
+            if (offset < 0 || offset >= groups.size()) {
+                throw new IllegalArgumentException("Compaction receipt does not belong to the admitted page");
+            }
+            var attempt = orderedAttempts.get(Math.toIntExact(offset));
+            var expected = new CompactionStage.Identity(planIdentity, attempt.group().ordinal(),
+                    attempt.group().scope(), attempt.group().inputInventorySha256(), attempt.attemptId());
+            if (!identity.equals(expected)
                     || receipt.outputFiles() > budget.maxOutputFilesPerGroup()
                     || receipt.outputBytes() > budget.maxOutputBytesPerGroup()
                     || accepted.putIfAbsent(identity.ordinal(), receipt) != null) {
