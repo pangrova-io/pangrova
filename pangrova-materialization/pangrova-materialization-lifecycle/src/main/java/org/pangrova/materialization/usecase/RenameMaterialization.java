@@ -10,7 +10,7 @@ import org.pangrova.materialization.api.domain.Principal;
  *
  * <p>Rename is rejected while live dependents exist: dependent definitions are
  * stored SQL text, so rewriting their references is a definition change, not a
- * metadata rename. Drop or redefine dependents first.
+ * metadata rename. Drop or redefine dependents first.</p>
  *
  * @param object current identity
  * @param requester principal issuing the command

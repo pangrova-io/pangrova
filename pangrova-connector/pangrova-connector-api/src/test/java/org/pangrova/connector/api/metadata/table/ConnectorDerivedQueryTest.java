@@ -37,12 +37,12 @@ class ConnectorDerivedQueryTest {
                 new ConnectorDerivedQuery.Input("source", source)))).isInstanceOf(IllegalArgumentException.class);
     }
 
-    private static ConnectorReadBinding binding(ReadSnapshotState state) {
+    private static ConnectorReadSelection binding(ReadSnapshotState state) {
         var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT));
         var metadata = new ConnectorTableMetadata(new SchemaTableName("schema", "source"),
                 List.of("id"), columns, Map.of());
-        return new ConnectorReadBinding(new ConnectorTableHandle() {},
+        return new ConnectorReadSelection(new ConnectorTableHandle() {},
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
-                TableStatistics.UNKNOWN, state, OptionalLong.empty(), "private-source-location", java.util.Optional.empty(), java.util.Optional.empty());
+                TableStatistics.UNKNOWN, state, OptionalLong.empty(), "private-source-location", java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 }

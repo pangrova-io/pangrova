@@ -49,6 +49,9 @@ inline constexpr std::string_view kDiskAnnArtifactBuildVersion = "2.0.0";
 inline constexpr std::string_view kDiskAnnArtifactFormatId =
     "pangrova.diskann.segment";
 inline constexpr uint32_t kDiskAnnArtifactFormatMajor = 2;
+// Semantic writer identity: fully medoid-reachable graph, same v2 bytes.
+inline constexpr std::string_view kDiskAnnReachableWriterBuildId =
+    "pangrova-diskann-reachable-v1";
 inline constexpr uint64_t kDiskAnnArtifactMaxRows = 1'000'000;
 inline constexpr std::string_view kDiskAnnRetrievalId =
     "pangrova.retrieval.vector.diskann";
@@ -59,6 +62,8 @@ inline constexpr std::string_view kHnswArtifactBuildVersion = "2.0.0";
 inline constexpr std::string_view kHnswArtifactFormatId =
     "pangrova.hnsw.segment";
 inline constexpr uint32_t kHnswArtifactFormatMajor = 2;
+inline constexpr std::string_view kHnswStrongLevelZeroWriterBuildId =
+    "pangrova-hnsw-strong-level0-v1";
 inline constexpr uint64_t kHnswArtifactMaxRows = 1'000'000;
 inline constexpr std::string_view kHnswRetrievalId =
     "pangrova.retrieval.vector.hnsw";

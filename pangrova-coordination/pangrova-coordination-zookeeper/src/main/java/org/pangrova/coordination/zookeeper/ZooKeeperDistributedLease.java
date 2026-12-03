@@ -61,6 +61,8 @@ public final class ZooKeeperDistributedLease implements DistributedLease {
     private final String clockPath;
 
     /**
+     * Creates a lease using an existing ZooKeeper connection.
+     *
      * @param client   a STARTED CuratorFramework connected to the ZooKeeper ensemble
      * @param basePath the parent znode under which lease nodes live (e.g. {@code /pangrova/leases})
      */

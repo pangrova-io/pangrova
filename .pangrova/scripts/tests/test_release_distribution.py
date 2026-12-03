@@ -1,0 +1,373 @@
+"""Exercise release artifact contracts with small synthetic fixtures, not production binaries."""
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SPEC = importlib.util.spec_from_file_location(
+    "package_release", ROOT / "deploy/release/package-release.py")
+release = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(release)
+SOURCE = "c" * 40
+TAG = "v1.2.3-rc1"
+VERSION = "1.2.3-SNAPSHOT"
+
+
+def native_header(classifier):
+    system, _, _, machine = release.PLATFORMS[classifier]
+    header = bytearray(64)
+    if system == "linux":
+        header[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<HH", header, 16, 3, machine)
+    else:
+        header[:4] = b"\xcf\xfa\xed\xfe"
+        struct.pack_into("<III", header, 4, machine, 0, 6)
+    return bytes(header)
+
+
+def native_member(classifier):
+    system, arch, ext, _ = release.PLATFORMS[classifier]
+    return f"META-INF/native/{system}/{arch}/libpangrova_native.{ext}"
+
+
+class ReleaseDistributionTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def native_fixture(self, classifier, directory, qualified=False, content=None, members=None):
+        directory.mkdir(parents=True, exist_ok=True)
+        raw = directory / release.native_name(classifier, qualified)
+        raw.write_bytes(content if content is not None else native_header(classifier))
+        bundle = directory / f"pangrova-native-bundle-{VERSION}-{classifier}.jar"
+        with ZipFile(bundle, "w") as jar:
+            for name, data in (members if members is not None else
+                               [(native_member(classifier), raw.read_bytes())]):
+                jar.writestr(name, data)
+        return raw, bundle
+
+    def test_each_platform_checks_architecture_and_exact_classifier_bytes(self):
+        for classifier in release.PLATFORMS:
+            with self.subTest(classifier=classifier):
+                raw, bundle = self.native_fixture(classifier, self.root / classifier)
+                native_sha, bundle_sha = release.check_native(raw, bundle, classifier)
+                self.assertEqual(hashlib.sha256(raw.read_bytes()).hexdigest(), native_sha)
+                self.assertEqual(hashlib.sha256(bundle.read_bytes()).hexdigest(), bundle_sha)
+
+    def test_wrong_machine_rejected_even_if_bundle_matches_raw(self):
+        classifiers = list(release.PLATFORMS)
+        for classifier, wrong in zip(classifiers, classifiers[1:] + classifiers[:1]):
+            with self.subTest(classifier=classifier, wrong=wrong):
+                raw, bundle = self.native_fixture(classifier, self.root / classifier,
+                                                  content=native_header(wrong))
+                with self.assertRaises(ValueError):
+                    release.check_native(raw, bundle, classifier)
+
+    def test_wrong_resource_extra_resource_and_wrong_payload_rejected(self):
+        classifier = "linux-x86_64"
+        actual = native_header(classifier)
+        member = native_member(classifier)
+        for index, members in enumerate((
+                [(native_member("linux-aarch_64"), actual)],
+                [(member, actual), (native_member("linux-aarch_64"), actual)],
+                [(member, actual + b"changed")])):
+            with self.subTest(members=members):
+                raw, bundle = self.native_fixture(classifier, self.root / str(index), members=members)
+                with self.assertRaises(ValueError):
+                    release.check_native(raw, bundle, classifier)
+
+    def distribution_fixture(self):
+        classifier = "linux-x86_64"
+        _, bundle = self.native_fixture(classifier, self.root / "native")
+        distribution = self.root / "pangrova-1.2.3-rc1-linux-x86_64"
+        flat = distribution / "lib"
+        flat.mkdir(parents=True)
+        shutil.copyfile(bundle, flat / bundle.name)
+        for role in release.ROLE_MAINS:
+            directory = flat / role
+            directory.mkdir()
+            entries = ["application.jar"]
+            (directory / "application.jar").write_bytes(b"fixture")
+            if role != "coordinator":
+                shutil.copyfile(bundle, directory / bundle.name)
+                entries.append(bundle.name)
+            (directory / "classpath.list").write_text("\n".join(entries) + "\n")
+        for name in ("bin/pangrova.sh", "bin/pangrova-coordinator.sh", "bin/pangrova-worker.sh",
+                     "bin/pangrova-standalone.sh", "bin/pangrova-shuffle.sh", "bin/pangrova-cli.sh",
+                     "bin/pangrova-classpath.sh", "etc/coordinator.yml", "etc/worker.yml",
+                     "etc/standalone.yml", "etc/shuffle.yml.example", "LICENSE", "NOTICE"):
+            path = distribution / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        return distribution, bundle.name, release.sha256(bundle)
+
+    def test_archive_integrity_round_trip_and_content_change(self):
+        distribution, bundle_name, bundle_sha = self.distribution_fixture()
+        metadata = {"bundle": {"name": bundle_name, "sha256": bundle_sha}}
+        (distribution / "release-provenance.json").write_text(json.dumps(metadata))
+        (distribution / "SHA256SUMS").write_text(release.files_manifest(distribution))
+        first, second = self.root / "first.tar.gz", self.root / "second.tar.gz"
+        release.create_archive(distribution, first, 123)
+        release.create_archive(distribution, second, 123)
+        self.assertEqual(release.sha256(first), release.sha256(second))
+        # Synthetic role fixtures do not contain real Java classes. Only the
+        # payload/manifest and archive extraction contracts are exercised here.
+        release.verify_archive(first, distribution.name, metadata, run_probes=False)
+        (distribution / "etc/worker.yml").write_bytes(b"changed")
+        invalid = self.root / "invalid.tar.gz"
+        release.create_archive(distribution, invalid, 123)
+        with self.assertRaisesRegex(ValueError, "content differs"):
+            release.verify_archive(invalid, distribution.name, metadata, run_probes=False)
+
+    def test_exact_role_classpath_and_classifier_are_mandatory(self):
+        distribution, bundle_name, bundle_sha = self.distribution_fixture()
+        release.validate_distribution(distribution, bundle_name, bundle_sha)
+        worker = distribution / "lib/worker"
+        (worker / bundle_name).write_bytes(b"wrong bundle")
+        with self.assertRaisesRegex(ValueError, "exact tested"):
+            release.validate_distribution(distribution, bundle_name, bundle_sha)
+        shutil.copyfile(distribution / "lib" / bundle_name, worker / bundle_name)
+        (worker / "unlisted.jar").touch()
+        with self.assertRaisesRegex(ValueError, "packaged role closure"):
+            release.validate_distribution(distribution, bundle_name, bundle_sha)
+
+    def aggregate_fixture(self):
+        artifacts = self.root / "artifacts"
+        for classifier in release.PLATFORMS:
+            directory = artifacts / f"release-dist-{classifier}"
+            raw, bundle = self.native_fixture(classifier, directory, qualified=True)
+            name = f"pangrova-{TAG[1:]}-{classifier}"
+            metadata = {
+                "sourceCommit": SOURCE, "releaseTag": TAG, "mavenVersion": VERSION,
+                "classifier": classifier, "ciRunId": 10, "ciRunAttempt": 2,
+                "nativeOrigin": "same-run-ci-native" if classifier.startswith("osx-")
+                else "same-source-linux-production-build",
+                "native": {"name": raw.name, "sha256": release.sha256(raw)},
+                "bundle": {"name": bundle.name, "sha256": release.sha256(bundle)},
+            }
+            stage = self.root / name
+            stage.mkdir()
+            (stage / "release-provenance.json").write_text(json.dumps(metadata))
+            archive = directory / (name + ".tar.gz")
+            release.create_archive(stage, archive, 123)
+            metadata["archive"] = {"name": archive.name, "sha256": release.sha256(archive)}
+            # Fixture for already-verified platform receipt; actual platform
+            # assembly runs native loading and class probes, never this stub.
+            metadata["verification"] = {"archiveExtracted": True, "roleEntryPointsLoaded": True,
+                                        "workerNativeLoaded": True}
+            (directory / (name + ".json")).write_text(json.dumps(metadata))
+        return artifacts
+
+    def test_complete_aggregate_has_unique_platform_assets_and_manifest(self):
+        artifacts = self.aggregate_fixture()
+        output = self.root / "output"
+        release.collect(artifacts, output, TAG, SOURCE, 10, 2, VERSION)
+        self.assertEqual(17, len(list(output.iterdir())))
+        checksums = (output / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual(16, len(checksums))
+        for line in checksums:
+            digest, name = line.split("  ", 1)
+            self.assertEqual(digest, release.sha256(output / name))
+        for classifier in release.PLATFORMS:
+            self.assertTrue((output / release.native_name(classifier, True)).is_file())
+
+    def test_missing_platform_and_wrong_attempt_fail_collection(self):
+        artifacts = self.aggregate_fixture()
+        with self.assertRaisesRegex(ValueError, "identity mismatch"):
+            release.collect(artifacts, self.root / "wrong-attempt", TAG, SOURCE, 10, 3, VERSION)
+        shutil.rmtree(artifacts / "release-dist-osx-aarch_64")
+        with self.assertRaisesRegex(ValueError, "one release distribution"):
+            release.collect(artifacts, self.root / "missing-platform", TAG, SOURCE, 10, 2, VERSION)
+
+    def test_tampered_asset_or_inner_provenance_fails_collection(self):
+        artifacts = self.aggregate_fixture()
+        directory = artifacts / "release-dist-linux-x86_64"
+        raw = directory / release.native_name("linux-x86_64", True)
+        raw.write_bytes(raw.read_bytes() + b"changed")
+        with self.assertRaisesRegex(ValueError, "asset identity mismatch"):
+            release.collect(artifacts, self.root / "changed", TAG, SOURCE, 10, 2, VERSION)
+        raw.write_bytes(native_header("linux-x86_64"))
+        name = f"pangrova-{TAG[1:]}-linux-x86_64"
+        descriptor = directory / (name + ".json")
+        metadata = json.loads(descriptor.read_text())
+        metadata["sourceCommit"] = "d" * 40
+        descriptor.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "Internal archive provenance mismatch"):
+            release.collect(artifacts, self.root / "inner-mismatch", TAG, "d" * 40, 10, 2, VERSION)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64",
+                         "Compiled archive fixture targets Linux x86_64")
+    def test_assemble_compiled_archive_and_load_native_fixture_from_clean_extraction(self):
+        # This exercises the real packaging entry point, JDK and dynamic loader
+        # with tiny compile-time fixtures; it is not a Pangrova SQL workload.
+        project = self.root / "project"
+        project.mkdir()
+        for tree in ("bin", "etc"):
+            shutil.copytree(ROOT / tree, project / tree)
+        (project / "deploy/docker").mkdir(parents=True)
+        shutil.copyfile(ROOT / "deploy/docker/stage-role-classpaths.py",
+                        project / "deploy/docker/stage-role-classpaths.py")
+        for name in ("LICENSE", "NOTICE"):
+            shutil.copyfile(ROOT / name, project / name)
+        # Synthetic Iceberg package inputs and lock are intentionally local to
+        # this compiled packaging fixture; real publisher bytes are qualified
+        # by the independent official Maven release gate.
+        iceberg_version = "fixture-1"
+        iceberg_dependencies = []
+        iceberg_lock = project / ".pangrova/scripts/iceberg-release.sha512"
+        iceberg_lock.parent.mkdir(parents=True)
+        lock_lines = []
+        for module in ("api", "core", "common", "bundled-guava", "aws", "parquet", "orc"):
+            artifact = self.root / f"iceberg-{module}-{iceberg_version}.jar"
+            with ZipFile(artifact, "w") as archive:
+                archive.writestr("fixture.txt", module)
+            iceberg_dependencies.append(artifact)
+            lock_lines.append(f"{hashlib.sha512(artifact.read_bytes()).hexdigest()}  "
+                              f"org/apache/iceberg/iceberg-{module}/{iceberg_version}/{artifact.name}")
+        iceberg_lock.write_text("\n".join(lock_lines) + "\n")
+        (project / "pom.xml").write_text(
+            f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{VERSION}</version>'
+            f'<properties><iceberg.version>{iceberg_version}</iceberg.version></properties></project>')
+        subprocess.run(["git", "init", "-q", project], check=True)
+        subprocess.run(["git", "-C", project, "add", "."], check=True)
+        subprocess.run(["git", "-C", project, "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
+        commit = subprocess.check_output(["git", "-C", project, "rev-parse", "HEAD"], text=True).strip()
+
+        java_sources = self.root / "sources"
+        classes = self.root / "classes"
+        classes.mkdir()
+        sources = []
+        for main in (*release.ROLE_MAINS.values(), release.CLI_MAIN, release.SHUFFLE_MAIN):
+            package, name = main.rsplit(".", 1)
+            source = java_sources / package.replace(".", "/") / (name + ".java")
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(
+                f"package {package}; public class {name} {{ public static void main(String[] args) {{}} }}")
+            sources.append(source)
+        loader = java_sources / "org/pangrova/worker/jni/NativeLibraryLoader.java"
+        loader.parent.mkdir(parents=True, exist_ok=True)
+        loader.write_text("""package org.pangrova.worker.jni;
+public class NativeLibraryLoader {
+    public static void load() throws Exception {
+        var target = java.nio.file.Files.createTempFile("fixture-native", ".so");
+        target.toFile().deleteOnExit();
+        try (var input = NativeLibraryLoader.class.getClassLoader().getResourceAsStream(
+                "META-INF/native/linux/x86_64/libpangrova_native.so")) {
+            if (input == null) throw new IllegalStateException("Missing fixture Native resource");
+            java.nio.file.Files.copy(input, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+        System.load(target.toString());
+    }
+}
+""")
+        sources.append(loader)
+        javac = str(Path(os.environ["JAVA_HOME"]) / "bin/javac") if os.environ.get("JAVA_HOME") else "javac"
+        subprocess.run([javac, "-d", classes, *sources], check=True, timeout=60)
+        native_dir = self.root / "native"
+        native_dir.mkdir()
+        raw = native_dir / "libpangrova_native.so"
+        c_source = self.root / "fixture.c"
+        c_source.write_text("int pangrova_fixture(void) { return 42; }\n")
+        subprocess.run(["gcc", "-shared", "-fPIC", "-o", raw, c_source], check=True, timeout=60)
+
+        def jar(path, module, main_classes=(), entries=()):
+            with ZipFile(path, "w") as archive:
+                archive.writestr("META-INF/MANIFEST.MF",
+                                 f"Manifest-Version: 1.0\r\nAutomatic-Module-Name: {module}\r\n\r\n")
+                for main in main_classes:
+                    name = main.replace(".", "/") + ".class"
+                    archive.write(classes / name, name)
+                for name, source in entries:
+                    archive.write(source, name)
+
+        bundle_dir = self.root / "bundle"
+        bundle_dir.mkdir()
+        bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-linux-x86_64.jar"
+        jar(bundle, "fixture.native", entries=[(native_member("linux-x86_64"), raw)])
+        common = self.root / "common-dependency.jar"
+        jar(common, "fixture.common")
+        role_modules = {
+            "coordinator": "pangrova-server/pangrova-server-coordinator",
+            "worker": "pangrova-server/pangrova-server-worker",
+            "standalone": "pangrova-standalone",
+        }
+        worker = None
+        for role, module in role_modules.items():
+            target = project / module / "target"
+            properties = target / "maven-archiver"
+            properties.mkdir(parents=True)
+            artifact = Path(module).name
+            (properties / "pom.properties").write_text(f"artifactId={artifact}\nversion={VERSION}\n")
+            application = target / f"{artifact}-{VERSION}.jar"
+            dependencies = [common, *iceberg_dependencies]
+            main_classes = [release.ROLE_MAINS[role]]
+            if role == "worker":
+                main_classes.append(release.NATIVE_LOADER)
+                dependencies.append(bundle)
+                worker = application
+            elif role == "standalone":
+                dependencies.extend([worker, bundle])
+            jar(application, f"fixture.{role}", main_classes)
+            (target / "runtime-classpath.txt").write_text(os.pathsep.join(map(str, dependencies)))
+        for module, artifact, main in (
+                ("pangrova-client/pangrova-client-cli", "pangrova-client-cli", release.CLI_MAIN),
+                ("pangrova-shuffle/pangrova-shuffle-service", "pangrova-shuffle-service", release.SHUFFLE_MAIN)):
+            target = project / module / "target"
+            target.mkdir(parents=True)
+            jar(target / f"{artifact}-{VERSION}-exec.jar", f'fixture.{artifact.replace("-", "_")}', [main])
+        output = self.root / "output"
+        release.assemble(project, TAG, commit, "linux-x86_64", native_dir, bundle_dir, output, 10, 2)
+        name = f"pangrova-{TAG[1:]}-linux-x86_64"
+        metadata = json.loads((output / (name + ".json")).read_text())
+        self.assertEqual({"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True},
+                         metadata["verification"])
+        self.assertEqual(commit, metadata["sourceCommit"])
+        archive = output / (name + ".tar.gz")
+        self.assertEqual(metadata["archive"]["sha256"], release.sha256(archive))
+        with tarfile.open(archive) as packaged:
+            for role in ("standalone", "coordinator", "worker", ""):
+                for artifact in iceberg_dependencies:
+                    location = f"{name}/lib/{role + '/' if role else ''}{artifact.name}"
+                    with packaged.extractfile(location) as content:
+                        self.assertEqual(hashlib.sha512(artifact.read_bytes()).digest(),
+                                         hashlib.sha512(content.read()).digest())
+
+    def test_source_identity_rejects_dirty_or_wrong_revision_and_excludes_untracked_config(self):
+        project = self.root / "project"
+        project.mkdir()
+        (project / "bin").mkdir()
+        source_file = project / "bin/launcher.sh"
+        source_file.write_text("fixture")
+        subprocess.run(["git", "init", "-q", project], check=True)
+        subprocess.run(["git", "-C", project, "add", "."], check=True)
+        subprocess.run(["git", "-C", project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "fixture"], check=True)
+        commit = subprocess.check_output(["git", "-C", project, "rev-parse", "HEAD"], text=True).strip()
+        self.assertGreater(release.source_identity(project, commit), 0)
+        (project / "bin/local-secret.txt").write_text("untracked fixture")
+        output = self.root / "output"
+        release.copy_source_tree(project, "bin", output)
+        self.assertEqual(["launcher.sh"], [f.name for f in (output / "bin").iterdir()])
+        with self.assertRaisesRegex(ValueError, "differs"):
+            release.source_identity(project, SOURCE)
+        source_file.write_text("modified")
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.source_identity(project, commit)
+
+
+if __name__ == "__main__":
+    unittest.main()

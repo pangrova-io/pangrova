@@ -10,7 +10,6 @@ import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 
-
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
@@ -217,7 +216,7 @@ class IndexEvaluationAuthorityIntegrationTest {
     void sqlWithoutIndexHintsRetainsTheOriginalSplits() {
         List<ConnectorSplit> splits = List.of(split);
         try (var filter = filter(10_000)) {
-            assertThat(filter.filterSplits(splits, List.of(), "lake", null)).isSameAs(splits);
+            assertThat(filter.filterSplits(splits, List.of(), "lake", null, null, null, Map.of(), 0)).isSameAs(splits);
         }
     }
 
@@ -230,30 +229,37 @@ class IndexEvaluationAuthorityIntegrationTest {
                 DeferredAuthorizationScope.raw(table, Set.of("id"), table));
         var initial = new IndexDescriptor(indexId, "split_idx", "lake", "public", "items",
                 List.of("id"), IndexType.BLOOM_FILTER, Map.of(), IndexState.BUILDING, null, 0,
-                "snap-0", "snap-0", Instant.EPOCH, Instant.EPOCH, "split-tenant");
+                "1", "1", Instant.EPOCH, Instant.EPOCH, "split-tenant");
         metadata.registerIndexWithBuildAuthority(initial, "builder");
         assertThat(claims.tryClaim(indexId, 0, "builder", Instant.now())).isTrue();
         metadata.registerIndexFile("builder", new IndexFileMapping(indexId, path, "published-0", 1, 12,
                 "a".repeat(64), 0, "object-snapshot", 0, Instant.EPOCH, 0));
-        var format = new IndexGenerationFormat("pangrova.index-file", 1, 0, "b".repeat(64), "test-writer");
+        var format = IndexGenerationFormat.currentScalar();
         var predicate = new EqualTo("id", 7L);
         var first = new IndexHint(initial, predicate);
         var next = new IndexHint(initial.withGeneration(1, Instant.EPOCH.plusSeconds(1)), predicate);
-        var splits = List.of(split);
+        var splits = List.<ConnectorSplit>of(physicalSplit(path, 1));
+        var nextSplits = List.<ConnectorSplit>of(physicalSplit(path, 2));
         try (var filter = filter(10_000)) {
-            assertThat(filter.filterSplits(splits, List.of(first), "lake", null, "snap-0")).isSameAs(splits);
-            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, indexId, 0, "snap-0",
+            assertThat(filter.filterSplits(splits, List.of(first), "lake", null,
+                    "1", "selected-1", Map.of(), 0)).isSameAs(splits);
+            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-1", "a".repeat(64), 0, "1",
                     "BLOOM_FILTER", format, 1, Instant.EPOCH, Instant.EPOCH.plusSeconds(1)));
             var ready = metadata.findIndex(indexId).orElseThrow();
             var stagedAt = ready.updatedAt().plusSeconds(1);
-            assertThat(metadata.beginIndexGeneration(indexId, 1, "snap-1", stagedAt, ready.updatedAt(),
+            assertThat(metadata.beginIndexGeneration(indexId, 1, "2", stagedAt, ready.updatedAt(),
                     ready.state(), ready.generation())).isTrue();
             assertThat(claims.tryClaim(indexId, 1, "builder", Instant.now())).isTrue();
             metadata.registerIndexFile("builder", new IndexFileMapping(indexId, path, "published-1", 1, 12,
-                    "c".repeat(64), 1, "snap-1", 0, Instant.EPOCH, 0));
-            assertThat(filter.filterSplits(splits, List.of(next), "lake", null, "snap-1")).isSameAs(splits);
+                    "c".repeat(64), 1, "2", 0, Instant.EPOCH, 0));
+            assertThat(filter.filterSplits(nextSplits, List.of(next), "lake", null,
+                    "2", "selected-2", Map.of(), 0)).isSameAs(nextSplits);
+            assertThat(filter.filterSplits(splits, List.of(first), "lake", null, "1", null, Map.of(), 0))
+                    .isSameAs(splits);
+            assertThat(filter.filterSplits(splits, List.of(first), "lake", null, "1", "other-source", Map.of(), 0))
+                    .isSameAs(splits);
             var active = (IndexEvaluatedSplit) filter.filterSplits(splits, List.of(first), "lake",
-                    null, "snap-0").get(0);
+                    null, "1", "selected-1", Map.of(), 0).get(0);
             var enriched = IndexEvalHintProtoCodec.withHints(
                     DataSplit.parseFrom(CanonicalConnectorSplit.from(active.unwrap()).toByteArray()), active.evalResult());
             var wireHints = IndexEvalHintProtoCodec.extractHints(DataSplit.parseFrom(enriched.toByteArray()));
@@ -263,15 +269,17 @@ class IndexEvaluationAuthorityIntegrationTest {
                 assertThat(hint.checksum()).isEqualTo("a".repeat(64));
                 assertThat(hint.generation()).isZero();
             });
-            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, indexId, 1, "snap-1",
+            metadata.publishIndexGeneration(new IndexPublicationRequest(indexId, "selected-2", "a".repeat(64), 1, "2",
                     "BLOOM_FILTER", format, 1, stagedAt, stagedAt.plusSeconds(1)));
-            assertThat(filter.filterSplits(splits, List.of(first), "lake", null, "snap-0")).isSameAs(splits);
-            assertThat(filter.filterSplits(splits, List.of(next), "lake", null, "snap-0")).isSameAs(splits);
+            assertThat(filter.filterSplits(splits, List.of(first), "lake", null,
+                    "1", "selected-1", Map.of(), 0)).isSameAs(splits);
+            assertThat(filter.filterSplits(splits, List.of(next), "lake", null,
+                    "1", "selected-1", Map.of(), 0)).isSameAs(splits);
             var metadataReads = new AtomicInteger();
             try (var readOnly = new IndexSplitFilter(countedMetadata(metadataReads),
                     new IndexEvalConfig(null, 10_000, 0))) {
-                var published = (IndexEvaluatedSplit) readOnly.filterSplits(splits, List.of(next), "lake",
-                        null, "snap-1").get(0);
+                var published = (IndexEvaluatedSplit) readOnly.filterSplits(nextSplits, List.of(next), "lake",
+                        null, "2", "selected-2", Map.of(), 0).get(0);
                 assertThat(published.evalResult().hintsForFile(path)).singleElement().satisfies(hint -> {
                     assertThat(hint.indexFilePath()).isEqualTo("published-1");
                     assertThat(hint.generation()).isEqualTo(1);
@@ -389,5 +397,9 @@ class IndexEvaluationAuthorityIntegrationTest {
     private static IndexEvaluationService service() {
         return new IndexEvaluationService(new IndexEngineRegistry(), new IndexCache(1_048_576),
                 new IndexStorageManager(), new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class))));
+    }
+    private static ConnectorSplit physicalSplit(String path, long snapshot) {
+        return org.pangrova.connector.iceberg.handle.IcebergSplit.builder(path, 0, 16, "parquet")
+                .tableName("lake.public.items").snapshotId(snapshot).dataFileSizeBytes(16).build();
     }
 }

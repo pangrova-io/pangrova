@@ -13,7 +13,7 @@ import org.pangrova.query.api.lineage.QueryLineageMetadata;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import javax.sql.DataSource;
+import org.postgresql.ds.PGSimpleDataSource;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.Executors;
@@ -25,12 +25,12 @@ import static org.awaitility.Awaitility.await;
 
 /** Exercises real PostgreSQL transactions, row locks, permission failures, clocks and successor owners. */
 class JdbcQueryLineageOutboxIntegrationTest {
-    private DataSource dataSource;
+    private PGSimpleDataSource dataSource;
     private JdbcQueryLineageOutbox outbox;
 
     @BeforeEach
     void migrateActualSchema() throws Exception {
-        dataSource = SharedPostgresContainer.migratedDataSource("lineage_outbox");
+        dataSource = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("lineage_outbox");
         outbox = new JdbcQueryLineageOutbox(dataSource);
     }
 
@@ -123,10 +123,10 @@ class JdbcQueryLineageOutboxIntegrationTest {
         var event = new QueryStateEvent(JournalEventContext.create(1000, "owner"),
                 start.queryId(), start.sql(), "{}", "QUEUED", start);
         try (var journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", SharedPostgresContainer.jdbcUrl(), 10, 20, 24, 50_000))) {
+                new StateJournalConfig("JDBC", dataSource.getURL(), 10, 20, 24, 50_000))) {
             journal.appendQueryEventSync(event);
             try (var recovered = new JdbcQueryStateJournal(dataSource,
-                    new StateJournalConfig("JDBC", SharedPostgresContainer.jdbcUrl(), 10, 20, 24, 50_000))) {
+                    new StateJournalConfig("JDBC", dataSource.getURL(), 10, 20, 24, 50_000))) {
                 assertThat(recovered.latestQueryEvent(start.queryId())).contains(event);
             }
             assertThat(outbox.pendingCount()).isEqualTo(1);
@@ -148,7 +148,7 @@ class JdbcQueryLineageOutboxIntegrationTest {
         var event = new QueryStateEvent(JournalEventContext.create(1000, "owner"),
                 start.queryId(), start.sql(), "{}", "QUEUED", start);
         try (var journal = new JdbcQueryStateJournal(dataSource,
-                new StateJournalConfig("JDBC", SharedPostgresContainer.jdbcUrl(), 50, 20, 24, 50_000))) {
+                new StateJournalConfig("JDBC", dataSource.getURL(), 50, 20, 24, 50_000))) {
             try {
                 assertThatThrownBy(() -> journal.appendQueryEventSync(event)).isInstanceOf(JournalWriteException.class);
                 assertThat(count("query_state_journal")).isZero();

@@ -15,6 +15,9 @@ before evidence is accepted. Historical zero-valued baselines are preserved but 
 not qualify. Live deployment, SF100, SF1000/comparisons, and certification evidence
 remain outstanding; see the acceptance matrix in this document.
 
+For operator-driven multi-host sustain, soak, failover and upgrade/rollback
+observations, see [Production acceptance campaigns](production-acceptance.md).
+
 ## Prerequisites and controlled inputs
 
 Use Python 3.12, JDK 17, Maven 3.9+, Docker Compose v2 and dedicated Linux hardware.

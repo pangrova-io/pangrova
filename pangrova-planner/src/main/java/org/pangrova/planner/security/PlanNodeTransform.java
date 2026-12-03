@@ -26,7 +26,7 @@ import java.util.function.UnaryOperator;
  * Shared utilities for recursive RelNode tree transformations used by
  * security policy appliers (column masking, row filtering).
  *
- * <p>Package-private — not part of the public API.
+ * <p>Package-private — not part of the public API.</p>
  */
 final class PlanNodeTransform {
 
@@ -53,7 +53,6 @@ final class PlanNodeTransform {
      * Extracts a {@link QualifiedTableName} from a Calcite {@link TableScan} node.
      */
     static QualifiedTableName extractTableRef(TableScan scan) {
-        List<String> qn = PlanTable.require(scan).getQualifiedName();
-        return QualifiedTableName.resolve(qn);
+        return PlanTable.requireReadAuthority(scan).display();
     }
 }

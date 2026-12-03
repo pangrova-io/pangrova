@@ -4,6 +4,7 @@ import org.pangrova.indexing.api.descriptor.IndexCoverageStats;
 import org.pangrova.indexing.api.pruning.IndexHint;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexType;
+import org.pangrova.connector.api.index.predicate.CompositeEqual;
 import org.pangrova.connector.api.index.predicate.ContainsElement;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.InList;
@@ -19,6 +20,8 @@ import org.pangrova.connector.api.index.predicate.TextMatch;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HashMap;
+import java.util.Optional;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -82,6 +85,44 @@ public final class IndexPredicateAnalyzer {
 
         hints.sort(BY_COST);
         return List.copyOf(hints);
+    }
+
+    /**
+     * Internal qualified composite route. Ordinary production callers retain
+     * scalar-only dispatch until the corresponding Native route is qualified.
+     */
+    public List<IndexHint> analyzeQualifiedComposite(
+            List<IndexPredicate> predicates, List<IndexDescriptor> indexes) {
+        var hints = new ArrayList<>(analyze(predicates, indexes.stream()
+                .filter(index -> !isMultiColumnBTree(index)).toList()));
+        for (var index : indexes) {
+            if (isMultiColumnBTree(index)) {
+                completeEquality(index, predicates).ifPresent(tuple -> hints.add(new IndexHint(index, tuple)));
+            }
+        }
+        hints.sort(BY_COST);
+        return List.copyOf(hints);
+    }
+
+    private static Optional<CompositeEqual> completeEquality(IndexDescriptor index, List<IndexPredicate> predicates) {
+        Map<String, Comparable<?>> values = new HashMap<>();
+        for (var predicate : predicates) {
+            if (!(predicate instanceof EqualTo equal) || !index.columnNames().contains(equal.column())) {
+                continue;
+            }
+            if (!CompositeEqual.supports(equal.value())) {
+                return Optional.empty();
+            }
+            var previous = values.putIfAbsent(equal.column(), equal.value());
+            if (previous != null && !previous.equals(equal.value())) {
+                return Optional.empty();
+            }
+        }
+        if (!values.keySet().containsAll(index.columnNames())) {
+            return Optional.empty();
+        }
+        return Optional.of(new CompositeEqual(index.columnNames(),
+                index.columnNames().stream().map(values::get).toList()));
     }
 
     /**

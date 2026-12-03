@@ -11,7 +11,7 @@ import org.pangrova.materialization.api.domain.Principal;
  * <p>Without cascade the command fails when a live materialization still
  * consumes the target. With cascade every transitive dependent is dropped
  * first, deepest dependent first, so no live definition ever references a
- * dropped object.
+ * dropped object.</p>
  *
  * @param object target object
  * @param requester principal issuing the drop

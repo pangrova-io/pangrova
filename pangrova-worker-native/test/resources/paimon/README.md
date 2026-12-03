@@ -55,3 +55,20 @@ SQL. Native verifies every non-null output array element, not only array size.
 - `projected-manifest-entry.avro`: SHA-256 `8eebabd2204542c0370658d4ba2dff7a8b16fb1978dcc5753137671d10f35f4a`.
 
 - `projected-files-oracle.json`: SHA-256 `b96e28f1d276b43179546f695403963bbeb1778538776a99301453c874f418c2`.
+
+## Exact retained source descriptors (Paimon 2.1.1)
+
+`exact-source-sdk-2.1.1.tsv` contains twelve unmodified serialized Java DataSplit
+messages from three accepted immutable snapshots for each provider. Each row
+records capture filename, original message SHA-256, canonical Java split ID,
+provider, exact file URI, original object version, file length, physical row
+count, and the complete original protobuf bytes encoded as hexadecimal.
+
+These are genuine local PG16.16 retained publications using Apache Paimon 2.1.1
+and official AWS SDK 2.54.17 or Alibaba OSS SDK 0.6.1 against signed local provider
+fixtures. The ordinary `PaimonSdkSessionTests.verifyNativeDescriptors` path
+checked the original PG accepted member, SDK file shape/row count, canonical
+codec, and exact Parquet header read before capture. No fixture was synthesized
+from the expected split ID. The table-root retained scope is not a Native reader
+admission grant. Native independently checks all twelve identities and rejects
+admission through the still Iceberg-only ordinary reader gate.

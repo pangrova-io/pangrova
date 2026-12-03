@@ -4,13 +4,13 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileSelection;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -179,20 +179,6 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
         });
     }
 
-    Map<String, Map<String, String>> batchGetIndexFileMappings(
-            List<String> indexIds, List<String> dataFilePaths) {
-        Map<String, Map<String, String>> result = new HashMap<>();
-        if (indexIds.isEmpty() || dataFilePaths.isEmpty()) {
-            return result;
-        }
-        for (int offset = 0; offset < dataFilePaths.size(); offset += BATCH_PARTITION_SIZE) {
-            List<String> batch = dataFilePaths.subList(
-                    offset, Math.min(offset + BATCH_PARTITION_SIZE, dataFilePaths.size()));
-            queryMappingBatch(indexIds, batch, null, result);
-        }
-        return result;
-    }
-
     Map<String, Map<String, IndexFileMapping>> batchGetIndexArtifacts(
             Map<String, IndexFileSelection> selections,
             List<String> dataFilePaths) {
@@ -222,19 +208,29 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
             List<String> distinctPaths, Map<String, Map<String, IndexFileMapping>> result) throws SQLException {
         try (var ids = JdbcArraySelection.create(connection, List.copyOf(selections.keySet()));
                 var statement = connection.prepareStatement("""
-                        SELECT m.*, g.source_snapshot
+                        SELECT m.*, g.source_snapshot, g.source_id, g.artifact_type,
+                               g.scalar_source_owner_identity, g.scalar_source_authority_sha256
                         FROM index_file_mappings m
                         JOIN index_generation_manifests g USING (index_id, generation)
-                        WHERE g.state = 'ACTIVE' AND m.index_id = ANY (?)
-                          AND m.data_file_path = ANY (?)
+                        WHERE g.state = 'ACTIVE' AND g.format_id COLLATE "C" = ? AND g.format_major = ?
+                          AND g.format_minor = ? AND g.schema_sha256 COLLATE "C" = ?
+                          AND g.writer_build_id COLLATE "C" = ?
+                          AND m.index_id = ANY (?) AND m.data_file_path = ANY (?)
                         """)) {
-            statement.setArray(1, ids.array());
+            var format = IndexGenerationFormat.currentScalar();
+            statement.setString(1, format.formatId());
+            statement.setInt(2, format.majorVersion());
+            statement.setInt(3, format.minorVersion());
+            statement.setString(4, format.schemaSha256());
+            statement.setString(5, format.writerBuildId());
+            statement.setArray(6, ids.array());
+            Map<String, Boolean> qualifiedHeaders = new HashMap<>();
             for (int offset = 0; offset < distinctPaths.size(); offset += BATCH_PARTITION_SIZE) {
                 int end = Math.min(offset + BATCH_PARTITION_SIZE, distinctPaths.size());
                 try (var paths = JdbcArraySelection.create(connection, distinctPaths.subList(offset, end))) {
-                    statement.setArray(2, paths.array());
+                    statement.setArray(7, paths.array());
                     try (var rows = statement.executeQuery()) {
-                        collectArtifactResults(rows, selections, result);
+                        collectArtifactResults(rows, selections, qualifiedHeaders, result);
                     }
                 }
             }
@@ -243,66 +239,25 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
 
     private static void collectArtifactResults(
             java.sql.ResultSet rows,
-            Map<String, IndexFileSelection> selections,
+            Map<String, IndexFileSelection> selections, Map<String, Boolean> qualifiedHeaders,
             Map<String, Map<String, IndexFileMapping>> result) throws SQLException {
         while (rows.next()) {
             String indexId = rows.getString("index_id");
             IndexFileSelection selection = selections.get(indexId);
-            if (!selection.matchesPublication(rows.getInt("generation"), rows.getString("source_snapshot"))) {
+            if (selection == null || !selection.matchesQualifiedPublication(
+                    rows.getInt("generation"), rows.getString("source_snapshot"),
+                    rows.getString("source_id"), rows.getString("artifact_type"))) {
                 continue;
             }
+            Boolean qualified = qualifiedHeaders.get(indexId);
+            if (qualified == null) {
+                qualified = IndexMetadataMapper.qualifiesScalarAuthority(rows);
+                qualifiedHeaders.put(indexId, qualified);
+            }
+            if (!qualified) continue;
             IndexFileMapping mapping = IndexMetadataMapper.mapMapping(rows);
             result.computeIfAbsent(indexId, ignored -> new HashMap<>()).put(mapping.dataFilePath(), mapping);
         }
-    }
-
-    Map<String, Map<String, String>> batchGetIndexFileMappings(
-            List<String> indexIds, List<String> dataFilePaths, String querySnapshotToken) {
-        if (querySnapshotToken == null) {
-            return batchGetIndexFileMappings(indexIds, dataFilePaths);
-        }
-        Map<String, Map<String, String>> result = new HashMap<>();
-        if (indexIds.isEmpty() || dataFilePaths.isEmpty()) {
-            return result;
-        }
-        for (int offset = 0; offset < dataFilePaths.size(); offset += BATCH_PARTITION_SIZE) {
-            List<String> batch = dataFilePaths.subList(
-                    offset, Math.min(offset + BATCH_PARTITION_SIZE, dataFilePaths.size()));
-            queryMappingBatch(indexIds, batch, querySnapshotToken, result);
-        }
-        return result;
-    }
-
-    private void queryMappingBatch(List<String> indexIds, List<String> batch,
-                                   String snapshotToken,
-                                   Map<String, Map<String, String>> result) {
-        try (var connection = dataSource().getConnection();
-                var ids = JdbcArraySelection.create(connection, indexIds);
-                var paths = JdbcArraySelection.create(connection, batch);
-                var statement = connection.prepareStatement("""
-                        SELECT index_id, data_file_path, index_file_path FROM index_file_mappings
-                        WHERE index_id = ANY (?) AND data_file_path = ANY (?)
-                        AND (? OR snapshot_token = ?)
-                        """)) {
-            statement.setArray(1, ids.array());
-            statement.setArray(2, paths.array());
-            statement.setBoolean(3, snapshotToken == null);
-            statement.setString(4, snapshotToken);
-            try (var rows = statement.executeQuery()) {
-                collectMappingResults(rows, result);
-            }
-        } catch (SQLException failure) {
-            throw new MetastoreException("Index mapping selection failed", failure);
-        }
-    }
-
-    private static Void collectMappingResults(java.sql.ResultSet rs,
-                                              Map<String, Map<String, String>> result) throws SQLException {
-        while (rs.next()) {
-            result.computeIfAbsent(rs.getString("index_id"), k -> new HashMap<>())
-                    .put(rs.getString("data_file_path"), rs.getString("index_file_path"));
-        }
-        return null;
     }
 
     void removeIndexFileMapping(String indexId, String dataFilePath) {
@@ -311,74 +266,6 @@ final class JdbcIndexFileMappingStore extends JdbcIndexMetadataStoreBase {
                     ps.setString(1, indexId);
                     ps.setString(2, dataFilePath);
                 });
-    }
-
-    Map<String, Integer> getIndexFileMappingCounts(
-            List<String> indexIds, List<String> dataFilePaths) {
-        Map<String, Integer> result = new HashMap<>();
-        if (indexIds.isEmpty() || dataFilePaths.isEmpty()) {
-            return result;
-        }
-        for (int offset = 0; offset < dataFilePaths.size(); offset += BATCH_PARTITION_SIZE) {
-            List<String> batch = dataFilePaths.subList(
-                    offset, Math.min(offset + BATCH_PARTITION_SIZE, dataFilePaths.size()));
-            queryMappingCounts(indexIds, batch, result);
-        }
-        return result;
-    }
-
-    private void queryMappingCounts(List<String> indexIds, List<String> batch,
-                                    Map<String, Integer> result) {
-        try (var connection = dataSource().getConnection();
-                var ids = JdbcArraySelection.create(connection, indexIds);
-                var paths = JdbcArraySelection.create(connection, batch);
-                var statement = connection.prepareStatement("""
-                        SELECT index_id, COUNT(*) AS cnt FROM index_file_mappings
-                        WHERE index_id = ANY (?) AND data_file_path = ANY (?) GROUP BY index_id
-                        """)) {
-            statement.setArray(1, ids.array());
-            statement.setArray(2, paths.array());
-            try (var rows = statement.executeQuery()) {
-                while (rows.next()) {
-                    result.merge(rows.getString("index_id"), rows.getInt("cnt"), Integer::sum);
-                }
-            }
-        } catch (SQLException failure) {
-            throw new MetastoreException("Index mapping count failed", failure);
-        }
-    }
-
-    List<String> filterUnindexedFiles(String indexId, List<String> dataFilePaths) {
-        if (dataFilePaths.isEmpty()) {
-            return List.of();
-        }
-        List<String> unindexed = new ArrayList<>(dataFilePaths);
-        for (int offset = 0; offset < dataFilePaths.size(); offset += BATCH_PARTITION_SIZE) {
-            List<String> batch = dataFilePaths.subList(
-                    offset, Math.min(offset + BATCH_PARTITION_SIZE, dataFilePaths.size()));
-            unindexed.removeAll(queryIndexedFiles(indexId, batch));
-        }
-        return unindexed;
-    }
-
-    private List<String> queryIndexedFiles(String indexId, List<String> batch) {
-        try (var connection = dataSource().getConnection();
-                var paths = JdbcArraySelection.create(connection, batch);
-                var statement = connection.prepareStatement(
-                        "SELECT data_file_path FROM index_file_mappings "
-                                + "WHERE index_id=? AND data_file_path = ANY (?)")) {
-            statement.setString(1, indexId);
-            statement.setArray(2, paths.array());
-            try (var rows = statement.executeQuery()) {
-                List<String> found = new ArrayList<>();
-                while (rows.next()) {
-                    found.add(rows.getString("data_file_path"));
-                }
-                return found;
-            }
-        } catch (SQLException failure) {
-            throw new MetastoreException("Indexed file selection failed", failure);
-        }
     }
 
     void updateLastVerifiedAt(String indexId, String dataFilePath, long timestamp) {

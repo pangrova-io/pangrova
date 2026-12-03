@@ -35,7 +35,7 @@ public final class RetrievalTopKPlanBinder {
     /** Replaces each matching Sort/Fetch pair and fails if any intent is unmatched. */
     public static byte[] bind(
             byte[] planBytes,
-            List<RetrievalTopKBinding> bindings,
+            List<RetrievalTopKSpec> bindings,
             String idPrefix) {
         return bindExecution(planBytes, bindings, idPrefix).planBytes();
     }
@@ -43,7 +43,7 @@ public final class RetrievalTopKPlanBinder {
     /** Binds the plan and returns the matching task-level execution contracts. */
     public static BoundExecutionPlan bindExecution(
             byte[] planBytes,
-            List<RetrievalTopKBinding> bindings,
+            List<RetrievalTopKSpec> bindings,
             String idPrefix) {
         if (bindings.isEmpty()) {
             return new BoundExecutionPlan(planBytes, List.of());
@@ -115,7 +115,7 @@ public final class RetrievalTopKPlanBinder {
         }
         var fetch = rel.getFetch();
         var sort = fetch.getInput().getSort();
-        RetrievalTopKBinding binding = cursor.peek();
+        RetrievalTopKSpec binding = cursor.peek();
         if (!matchesBinding(fetch, sort, binding)) {
             return rel;
         }
@@ -153,7 +153,7 @@ public final class RetrievalTopKPlanBinder {
     }
 
     private static boolean hasAmbiguousIdentity(
-            List<String> names, RetrievalTopKBinding binding) {
+            List<String> names, RetrievalTopKSpec binding) {
         Set<String> used = new HashSet<>();
         used.add(names.get(binding.scoreFieldIndex()));
         for (int stableKey : binding.stableKeyFieldIndexes()) {
@@ -164,7 +164,7 @@ public final class RetrievalTopKPlanBinder {
         return false;
     }
 
-    private static NamedStruct candidateSchema(Rel input, RetrievalTopKBinding binding)
+    private static NamedStruct candidateSchema(Rel input, RetrievalTopKSpec binding)
             throws InvalidProtocolBufferException {
         NamedStruct actual = SubstraitRelationLayout.describe(input).outputSchema();
         NamedStruct requested = NamedStruct.parseFrom(binding.candidateSchema());
@@ -183,14 +183,14 @@ public final class RetrievalTopKPlanBinder {
     private static boolean matchesBinding(
             io.substrait.proto.FetchRel fetch,
             io.substrait.proto.SortRel sort,
-            RetrievalTopKBinding binding) {
+            RetrievalTopKSpec binding) {
         return SubstraitFetchBounds.count(fetch) == binding.outputLimit() && sort.getSortsCount() == 1
                 && scoreFieldIndex(sort.getSorts(0)) == binding.scoreFieldIndex()
                 && directionMatches(sort.getSorts(0).getDirection(), binding);
     }
 
     private static RetrievalSourceDetail buildDetail(
-            RetrievalTopKBinding binding,
+            RetrievalTopKSpec binding,
             NamedStruct schema,
             List<String> names,
             RetrievalTopKBindingCursor cursor) {
@@ -225,7 +225,7 @@ public final class RetrievalTopKPlanBinder {
                 .build();
     }
 
-    private static org.pangrova.protocol.v2.CandidateIdentityKind identityKind(RetrievalTopKBinding binding) {
+    private static org.pangrova.protocol.v2.CandidateIdentityKind identityKind(RetrievalTopKSpec binding) {
         try {
             return RetrievalCandidateIdentity.kind(NamedStruct.parseFrom(binding.candidateSchema()),
                     binding.stableKeyFieldIndexes());
@@ -244,13 +244,13 @@ public final class RetrievalTopKPlanBinder {
     }
 
     private static boolean directionMatches(
-            SortField.SortDirection direction, RetrievalTopKBinding binding) {
+            SortField.SortDirection direction, RetrievalTopKSpec binding) {
         return switch (binding.scoreDirection()) {
             case SCORE_DIRECTION_LOWER_IS_BETTER ->
-                    direction == SortField.SortDirection.SORT_DIRECTION_ASC_NULLS_FIRST
+                direction == SortField.SortDirection.SORT_DIRECTION_ASC_NULLS_FIRST
                             || direction == SortField.SortDirection.SORT_DIRECTION_ASC_NULLS_LAST;
             case SCORE_DIRECTION_HIGHER_IS_BETTER ->
-                    direction == SortField.SortDirection.SORT_DIRECTION_DESC_NULLS_FIRST
+                direction == SortField.SortDirection.SORT_DIRECTION_DESC_NULLS_FIRST
                             || direction == SortField.SortDirection.SORT_DIRECTION_DESC_NULLS_LAST;
             default -> false;
         };

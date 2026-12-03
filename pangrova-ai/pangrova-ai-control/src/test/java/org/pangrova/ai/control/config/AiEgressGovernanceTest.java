@@ -3,7 +3,13 @@ package org.pangrova.ai.control.config;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.api.model.AiModelDescriptor;
 
+import java.net.URI;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Set;
+import org.pangrova.ai.api.enums.AiOperation;
+import org.pangrova.ai.api.enums.Modality;
+import org.pangrova.ai.api.provider.AiProviderFactory;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,6 +45,68 @@ class AiEgressGovernanceTest {
 
     private static AiModelDescriptor parse(Map<String, String> properties) {
         return AiModelConfigParser.parse(properties, true).get("vision");
+    }
+
+    // The external factory is a configuration-only contract fixture, not a
+    // deployed embedding provider or evidence of model quality.
+    private static final AiProviderFactories EXTERNAL_FACTORIES =
+            new AiProviderFactories(List.of(new AiProviderFactory() {
+                @Override public int apiVersion() { return API_VERSION; }
+                @Override public Set<String> dialects() { return Set.of("external-fixture"); }
+                @Override public boolean embeddingDeterministic() { return false; }
+                @Override public void validate(String dialect, URI endpoint, Set<AiOperation> capabilities,
+                        Set<Modality> modalities, int maxBatchSize, String modelName) {
+                    assertThat(capabilities).containsExactly(AiOperation.EMBEDDING);
+                    assertThat(modalities).containsExactlyInAnyOrder(Modality.TEXT, Modality.IMAGE);
+                }
+            }));
+
+    private static Map<String, String> externalModel() {
+        var properties = visionModel("https://provider.example/v1/embedding", "provider.example");
+        properties.put("models.vision.provider", "external-fixture");
+        properties.put("models.vision.provider-model", "external-model");
+        properties.put("models.vision.capabilities", "embedding");
+        properties.put("models.vision.embedding-dimension", "128");
+        return properties;
+    }
+
+    private static AiModelDescriptor parseExternal(Map<String, String> properties, boolean loaderAvailable) {
+        return AiModelConfigParser.parse(properties, loaderAvailable, EXTERNAL_FACTORIES).get("vision");
+    }
+
+    @Test
+    void externalEmbeddingAdvertisesFileOnlyWithGovernedLoader() {
+        var properties = externalModel();
+        var capability = parseExternal(properties, true).capabilities().get(0);
+        assertThat(capability.signatures()).extracting(signature -> signature.argumentTypes())
+                .containsExactlyInAnyOrder(List.of("VARCHAR"), List.of("FILE"));
+        assertThat(capability.requiredPermissions()).contains("AI_MEDIA_EGRESS");
+        assertThat(capability.deterministic()).isFalse();
+        assertThatThrownBy(() -> parseExternal(properties, false))
+                .hasMessageContaining("governed FILE content loader");
+    }
+
+    @Test
+    void externalEmbeddingRejectsMissingMediaConsentAndBounds() {
+        var properties = externalModel();
+        properties.remove("models.vision.authorization.egress-hosts");
+        assertThatThrownBy(() -> parseExternal(properties, true)).hasMessageContaining("authorization.egress-hosts");
+        properties.put("models.vision.authorization.egress-hosts", "provider.example");
+        properties.remove("models.vision.max-media-bytes");
+        assertThatThrownBy(() -> parseExternal(properties, true)).hasMessageContaining("max-media-bytes");
+    }
+
+    @Test
+    void externalRevisionIsCanonicalAndBindsDeploymentIdentity() {
+        var properties = externalModel();
+        properties.put("models.vision.provider-revision-sha256", "not-a-revision");
+        assertThatThrownBy(() -> parseExternal(properties, true)).hasMessageContaining("lowercase SHA-256");
+        properties.put("models.vision.provider-revision-sha256", "a".repeat(64));
+        AiModelDescriptor first = parseExternal(properties, true);
+        properties.put("models.vision.provider-revision-sha256", "b".repeat(64));
+        AiModelDescriptor second = parseExternal(properties, true);
+        assertThat(org.pangrova.ai.api.model.AiModelIdentity.signatureSha256(first))
+                .isNotEqualTo(org.pangrova.ai.api.model.AiModelIdentity.signatureSha256(second));
     }
 
     @Test

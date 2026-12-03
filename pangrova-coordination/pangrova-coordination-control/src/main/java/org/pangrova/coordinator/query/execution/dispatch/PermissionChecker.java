@@ -3,6 +3,8 @@ package org.pangrova.coordinator.query.execution.dispatch;
 import org.pangrova.parser.api.ast.statement.AlterCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DescribeCatalogStatement;
 import org.pangrova.query.statement.StatementTableTargets;
+import org.pangrova.query.statement.DescribeRelation;
+import org.pangrova.parser.api.ast.statement.DescribeTableStatement;
 
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.metadata.resolution.QualifiedTableNames;
@@ -66,6 +68,10 @@ public final class PermissionChecker {
             // The task's atomic persistence operation rechecks current grant-option authority under the mutation gate.
             return;
         }
+        if (stmt instanceof DescribeTableStatement describe) {
+            checkDescribe(describe, context, accessControl, user);
+            return;
+        }
         if (stmt instanceof CreateStorageProfileStatement || stmt instanceof DropStorageProfileStatement) {
             if (accessControl == null || user == null) {
                 throw new AccessDeniedException("Authenticated storage profile administrator is required");
@@ -114,9 +120,26 @@ public final class PermissionChecker {
             case DYNAMIC_TABLE -> checkDynamicTable(stmt, user, accessControl, parts);
             case MATERIALIZED_VIEW -> checkMaterializedView(stmt, user, accessControl, parts);
             case INDEX, CLUSTERING ->
-                    accessControl.checkCanAlterTable(user, parts.catalog(), parts.schema(), parts.table());
+                accessControl.checkCanAlterTable(user, parts.catalog(), parts.schema(), parts.table());
             case MAINTENANCE -> checkMaintenance(stmt, user, accessControl, parts);
             default -> { /* Non-table operations have their own authority boundary. */ }
+        }
+    }
+
+    private static void checkDescribe(DescribeTableStatement statement, QuerySession context,
+            AccessControl authority, UserIdentity user) {
+        if (authority == null || user == null || context == null) {
+            throw new AccessDeniedException("Authenticated DESCRIBE authority is required");
+        }
+        var target = DescribeRelation.resolve(statement, context);
+        var base = target.base();
+        if (AccessControlEnforcer.isReservedDynamicTableGeneration(base)) {
+            throw new AccessDeniedException("Direct access to the materialization namespace is forbidden");
+        }
+        if (target.relation().metadataKind().isPresent()) {
+            authority.checkCanReadTableMetadata(user, base.catalog(), base.schema(), base.table());
+        } else {
+            authority.checkCanShowColumns(user, base.catalog(), base.schema(), base.table());
         }
     }
 

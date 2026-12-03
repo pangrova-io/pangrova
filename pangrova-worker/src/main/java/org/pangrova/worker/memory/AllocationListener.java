@@ -6,9 +6,9 @@ package org.pangrova.worker.memory;
  * <p>Called synchronously from C++ via JNI within a Java-initiated call chain.
  * The calling thread is always the same Java thread that entered Native code,
  * so implementations must not block on locks that could deadlock with Native
- * arbitration.
+ * arbitration.</p>
  *
- * <p>Placement: memory/ — Java-side memory coordination contracts.
+ * <p>Placement: memory/ — Java-side memory coordination contracts.</p>
  */
 public interface AllocationListener {
 

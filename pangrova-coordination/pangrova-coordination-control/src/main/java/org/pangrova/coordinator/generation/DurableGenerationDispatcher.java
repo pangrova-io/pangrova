@@ -204,8 +204,9 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
 
     private java.util.Optional<GenerationLease> claimAuthorizedPage(
             org.pangrova.generation.api.identity.GenerationJobKey job, long epoch, Instant now) {
+        var observed = store.findJob(job.tenantId(), job.jobId());
         try {
-            store.findJob(job.tenantId(), job.jobId()).ifPresent(snapshotValidator);
+            observed.ifPresent(snapshotValidator);
             var anchor = executionOwnership.acquire(job);
             if (anchor.isEmpty()) {
                 return java.util.Optional.empty();
@@ -215,6 +216,9 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 return java.util.Optional.empty();
             }
             return store.claimNextPage(job.tenantId(), job.jobId(), anchor.orElseThrow(), epoch, leaseDuration, now);
+        } catch (org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException unqualified) {
+            deferUnqualifiedClaim(job, observed, unqualified, now);
+            return java.util.Optional.empty();
         } catch (org.pangrova.connector.api.exception.SnapshotExpiredException expired) {
             store.cancelJob(job.tenantId(), job.jobId(), expired.getMessage(), now);
             LOG.warn("event=artifact_claim_snapshot_expired jobId={} tenantId={} reason={}",
@@ -225,6 +229,22 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             LOG.warn("event=artifact_claim_revoked jobId={} tenantId={} reason={}",
                     job.jobId(), job.tenantId(), revoked.getMessage());
             return java.util.Optional.empty();
+        }
+    }
+
+
+    private void deferUnqualifiedClaim(org.pangrova.generation.api.identity.GenerationJobKey key,
+            java.util.Optional<org.pangrova.generation.api.job.GenerationJob> observed,
+            org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException unqualified, Instant now) {
+        try {
+            boolean deferred = observed.map(job -> store.deferUnqualifiedRunnableJob(
+                    job, now.plus(retryBackoff), unqualified.getMessage(), now)).orElse(false);
+            LOG.warn("event=artifact_claim_source_unqualified jobId={} tenantId={} deferred={} reason={}",
+                    key.jobId(), key.tenantId(), deferred, unqualified.getMessage());
+        } catch (org.pangrova.security.api.exception.AuthorizationDeniedException revoked) {
+            store.cancelJob(key.tenantId(), key.jobId(), revoked.getMessage(), now);
+            LOG.warn("event=artifact_claim_revoked jobId={} tenantId={} reason={}",
+                    key.jobId(), key.tenantId(), revoked.getMessage());
         }
     }
 
@@ -398,6 +418,13 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             // The physical drain can precede the terminal HTTP publication. Keep
             // the issued identity until the same FINISHED fact is durably accepted.
             if (!attempt.acknowledged || !taskTracker.finishedPublicationComplete(receipt)) return;
+        }
+        // A direct cancellation can retain physical drain before its dependent
+        // observer commits. Replay only that exact receipt, never cancel a
+        // second time or release the durable page while an observer is pending.
+        if (!taskTracker.retryRetainedExecutionDrain(taskId,
+                receipt.getAttempt().getQueryOrJobId())) {
+            return;
         }
         if (attempt.retryReason != null
                 || receipt.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {

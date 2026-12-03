@@ -1,6 +1,10 @@
 package org.pangrova.persistence.table.memory.maintenance;
 
+import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.table.api.enums.MaintenanceOperation;
+import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.exception.TableControlException;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
@@ -12,6 +16,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Process-local maintenance policy and history.
@@ -24,8 +29,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class InMemoryTableControlMaintenanceStore implements TableControlMaintenanceStore {
 
     private final Map<UUID, TableMaintenancePolicy> policies = new ConcurrentHashMap<>();
-    private final List<TableMaintenanceRun> runs =
-            new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final Map<UUID, TableMaintenanceRun> runs = new ConcurrentHashMap<>();
 
     @Override
     public Optional<TableMaintenancePolicy> findPolicy(UUID tableId) {
@@ -38,14 +42,35 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     }
 
     @Override
-    public void saveRun(TableMaintenanceRun run) {
-        runs.removeIf(existing -> existing.runId().equals(run.runId()));
-        runs.add(run);
+    public void createRun(TableMaintenanceRun run) {
+        if (run.state() != MaintenanceRunState.RUNNING) {
+            throw new IllegalArgumentException("A maintenance admission must be RUNNING");
+        }
+        if (runs.putIfAbsent(run.runId(), run) != null) {
+            throw TableControlException.staleWrite("Maintenance run already exists: " + run.runId());
+        }
+    }
+
+    @Override
+    public MaintenanceRunTransition.Settlement applyTerminalTransition(MaintenanceRunTransition transition) {
+        AtomicReference<MaintenanceRunDisposition> disposition = new AtomicReference<>();
+        TableMaintenanceRun settled = runs.compute(transition.expected().runId(), (id, current) -> {
+            if (transition.expected().equals(current)) {
+                disposition.set(MaintenanceRunDisposition.APPLIED);
+                return transition.terminal();
+            }
+            if (transition.matchesReplay(current)) {
+                disposition.set(MaintenanceRunDisposition.REPLAYED);
+                return current;
+            }
+            throw TableControlException.staleWrite("Maintenance run admission or terminal receipt differs: " + id);
+        });
+        return new MaintenanceRunTransition.Settlement(disposition.get(), settled);
     }
 
     @Override
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
-        return runs.stream().filter(run -> run.tableId().equals(tableId) && run.operation() == operation)
+        return runs.values().stream().filter(run -> run.tableId().equals(tableId) && run.operation() == operation)
                 .max(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));
     }
 
@@ -54,9 +79,10 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
         if (limit <= 0) {
             return List.of();
         }
-        return runs.stream()
+        return runs.values().stream()
                 .filter(run -> run.tableId().equals(tableId))
-                .sorted(Comparator.comparing(TableMaintenanceRun::startedAt).reversed())
+                .sorted(Comparator.comparing(TableMaintenanceRun::startedAt)
+                        .thenComparing(TableMaintenanceRun::runId).reversed())
                 .limit(limit)
                 .toList();
     }

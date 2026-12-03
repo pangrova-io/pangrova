@@ -72,7 +72,8 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `worker.internal-auth-secret` | — | Shared `X-Internal-Auth` secret |
 | `worker.ai.authorization.*` | fail closed | AI model/capability/permission allowlists and invocation ceilings; see [Worker configuration](worker.md#workerai) |
 | `worker.ai.models.<id>.*` | — | Exact versioned provider/model descriptor; no implicit model or credential fallback |
-| `worker.ai.file.*` | — | Optional governed FILE storage (`s3`, `local`, or `oss`), external capability secret, limits and HTTPS-import policy; required for FILE and blob-backed multimodal paths, not ordinary text-only AI |
+| `worker.file.*` | — | Shared governed FILE storage (`s3`, `local`, or `oss`), external capability secret and independent Stage transfer policy |
+| `worker.ai.file.*` | — | AI FILE function input limits and HTTPS-import policy; no storage provider selection |
 
 ## Feature Flags (shared)
 

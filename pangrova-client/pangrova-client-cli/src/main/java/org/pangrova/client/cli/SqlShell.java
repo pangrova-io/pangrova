@@ -3,6 +3,8 @@ package org.pangrova.client.cli;
 import org.pangrova.client.cli.exception.QueryTimeoutException;
 import org.pangrova.client.http.QueryClient;
 import org.pangrova.client.http.QueryExecution;
+import org.pangrova.client.http.QueryObservation;
+import org.pangrova.common.client.query.SqlSessionSelection;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
@@ -20,7 +22,6 @@ import java.io.PrintStream;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Read-Eval-Print Loop for interactive SQL execution.
@@ -28,12 +29,12 @@ import java.util.Map;
  *
  * <p>Query status and Flight reads respect a configurable timeout. When the timeout expires or the
  * waiting thread is interrupted, a best-effort cancel request is sent to the coordinator
- * before reporting the error to the user.
+ * before reporting the error to the user.</p>
  */
 final class SqlShell {
 
     private static final Logger LOG = LoggerFactory.getLogger(SqlShell.class);
-    private static final long REVOCATION_STATUS_BUDGET_MS = 500;
+    private static final Duration REVOCATION_STATUS_BUDGET = Duration.ofMillis(500);
     private static final int DISPLAY_PAGE_ROWS = 128;
     private static final String PROMPT = "pangrova> ";
     private static final String CONTINUATION_PROMPT = "     -> ";
@@ -171,11 +172,18 @@ final class SqlShell {
 
     /** Executes one server-parsed statement; failures propagate to batch callers. */
     String execute(String sql) {
+        return execute(sql, null, null);
+    }
+
+    /** Executes an exact selected revision without changing the ordinary result/cancellation owner. */
+    String execute(String sql, SqlSessionSelection selection, String idempotencyKey) {
+        if ((selection == null) != (idempotencyKey == null)) {
+            throw new IllegalArgumentException("Selected SQL session requires both revision and idempotency key");
+        }
         if (sql == null || sql.isBlank()) throw new IllegalArgumentException("SQL must not be blank");
-        Map<String, String> sessionProps = new java.util.HashMap<>();
-        if (catalog != null) sessionProps.put("catalog", catalog);
-        if (schema != null) sessionProps.put("schema", schema);
-        QueryExecution query = client.beginQuery(sql, Map.copyOf(sessionProps));
+        var sessionProps = PangrovaCli.sessionProperties(catalog, schema);
+        QueryExecution query = selection == null ? client.beginQuery(sql, sessionProps)
+                : client.beginSessionQuery(sql, sessionProps, selection, idempotencyKey);
         String queryId = query.submission().queryId();
         out.println(style.dim("Query submitted: " + queryId));
         consumeAndComplete(query);
@@ -186,18 +194,19 @@ final class SqlShell {
     private void consumeAndComplete(QueryExecution query) {
         SubmitQueryResponse submitResp = query.submission();
         String queryId = submitResp.queryId();
-        long deadlineMs = Math.addExact(System.currentTimeMillis(), queryTimeout.toMillis());
         boolean success = false;
         try {
+            var observation = new QueryObservation(queryTimeout);
+            observation.checkActive();
             QueryStatusResponse ready = readableSubmission(submitResp);
-            if (ready == null) ready = waitForStatus(query, deadlineMs, true);
+            if (ready == null) ready = observation.await(query, QueryWaitTarget.RESULT_OR_TERMINAL);
             ResultDisplay result = null;
             if (ready.resultDisposition() == ResultDisposition.STREAM && !isFailedOrCancelled(ready.state())) {
-                result = consumeResult(query, ready, deadlineMs);
-                checkDeadline(queryId, deadlineMs);
+                result = consumeResult(query, ready, observation);
+                observation.checkActive();
             }
             QueryStatusResponse terminal = isTerminalState(ready.state())
-                    ? ready : waitForStatus(query, deadlineMs, false);
+                    ? ready : observation.await(query, QueryWaitTarget.TERMINAL);
             handleQueryResult(terminal, result);
             success = "FINISHED".equalsIgnoreCase(terminal.state());
         } catch (PangrovaClientException failure) {
@@ -207,7 +216,8 @@ final class SqlShell {
                 timeout.initCause(failure);
                 throw timeout;
             }
-            if ("CONNECTION_INTERRUPTED".equals(failure.errorCode())) {
+            if ("CONNECTION_INTERRUPTED".equals(failure.errorCode())
+                    || "QUERY_OBSERVATION_INTERRUPTED".equals(failure.errorCode())) {
                 throw new PangrovaClientException("INTERRUPTED", "Query " + queryId + " interrupted", failure);
             }
             throw failure;
@@ -244,28 +254,28 @@ final class SqlShell {
         }
     }
 
-    private ResultDisplay consumeResult(QueryExecution query, QueryStatusResponse ready, long deadlineMs) {
-        try (ResultCursor cursor = client.openResult(ready.resultEndpoint(), deadlineMs)) {
+    private ResultDisplay consumeResult(QueryExecution query, QueryStatusResponse ready, QueryObservation observation) {
+        try (ResultCursor cursor = client.openResult(ready.resultEndpoint(), observation.deadlineEpochMillis())) {
             var display = new ResultDisplay(cursor.columns().stream().map(ColumnDescriptor::name).toList(), out, style);
             while (cursor.next()) {
                 display.add(cursor);
             }
             return display;
         } catch (TransportException failure) {
-            throw resultFailure(query, ready, deadlineMs,
+            throw resultFailure(query, ready, observation,
                     new PangrovaClientException(failure.transportErrorCode(), failure.getMessage(), failure));
         } catch (PangrovaClientException failure) {
-            throw resultFailure(query, ready, deadlineMs, failure);
+            throw resultFailure(query, ready, observation, failure);
         }
     }
 
-    private PangrovaClientException resultFailure(QueryExecution query, QueryStatusResponse ready, long deadlineMs,
-            PangrovaClientException failure) {
+    private PangrovaClientException resultFailure(QueryExecution query, QueryStatusResponse ready,
+            QueryObservation observation, PangrovaClientException failure) {
         if (!"TRANSPORT_UNAUTHORIZED".equals(failure.errorCode()) || isTerminalState(ready.state())) {
             return failure;
         }
         // A failed task can release Flight authority before the Coordinator publishes its terminal state.
-        QueryStatusResponse status = readStatusAfterRevocation(query, deadlineMs, failure);
+        QueryStatusResponse status = readStatusAfterRevocation(query, observation, failure);
         if (status != null && isFailedOrCancelled(status.state())) {
             return queryFailure(status, failure);
         }
@@ -273,15 +283,13 @@ final class SqlShell {
     }
 
     private QueryStatusResponse readStatusAfterRevocation(
-            QueryExecution query, long deadlineMs, PangrovaClientException transportFailure) {
-        if (Thread.currentThread().isInterrupted() || System.currentTimeMillis() >= deadlineMs) {
-            return null;
-        }
+            QueryExecution query, QueryObservation observation, PangrovaClientException transportFailure) {
+        if (Thread.currentThread().isInterrupted()) return null;
         try {
-            long probeDeadline = Math.min(deadlineMs, System.currentTimeMillis() + REVOCATION_STATUS_BUDGET_MS);
-            QueryStatusResponse status = query.awaitStatus(QueryWaitTarget.TERMINAL, probeDeadline);
-            if (!isTerminalState(status.state()) && System.currentTimeMillis() < probeDeadline) {
-                return query.awaitStatus(QueryWaitTarget.TERMINAL, probeDeadline);
+            var probe = observation.capped(REVOCATION_STATUS_BUDGET);
+            QueryStatusResponse status = query.awaitStatus(QueryWaitTarget.TERMINAL, probe.deadlineEpochMillis());
+            if (!isTerminalState(status.state())) {
+                return query.awaitStatus(QueryWaitTarget.TERMINAL, probe.deadlineEpochMillis());
             }
             return status;
         } catch (PangrovaClientException failure) {
@@ -299,29 +307,8 @@ final class SqlShell {
                 error == null ? "Query failed without error detail" : error.message(), cause);
     }
 
-    private QueryStatusResponse waitForStatus(QueryExecution query, long deadlineMs, boolean allowReadable) {
-        String queryId = query.submission().queryId();
-        var target = allowReadable ? QueryWaitTarget.RESULT_OR_TERMINAL : QueryWaitTarget.TERMINAL;
-        while (true) {
-            checkDeadline(queryId, deadlineMs);
-            QueryStatusResponse status = query.awaitStatus(target, deadlineMs);
-            String state = status.state();
-            if (isTerminalState(state) || allowReadable
-                    && status.resultDisposition() == ResultDisposition.STREAM && readable(state)) {
-                return status;
-            }
-        }
-    }
-
     private static boolean readable(String state) {
         return "RUNNING".equalsIgnoreCase(state) || "FINISHING".equalsIgnoreCase(state);
-    }
-
-    private void checkDeadline(String queryId, long deadlineMs) {
-        if (System.currentTimeMillis() >= deadlineMs) throw new QueryTimeoutException(queryId, queryTimeout);
-        if (Thread.currentThread().isInterrupted()) {
-            throw new PangrovaClientException("INTERRUPTED", "Query " + queryId + " interrupted");
-        }
     }
 
     private static boolean isFailedOrCancelled(String state) {

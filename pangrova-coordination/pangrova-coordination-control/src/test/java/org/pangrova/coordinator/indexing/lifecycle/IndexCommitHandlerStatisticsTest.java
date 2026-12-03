@@ -7,7 +7,6 @@ import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
-
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;
 import org.pangrova.indexing.build.IndexBuildContext;
@@ -29,12 +28,26 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.enums.SnapshotRelation;
+import org.pangrova.connector.api.enums.FieldIdStability;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.SnapshotFileDelta;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.connector.api.index.statistics.DataFileStatistics;
@@ -48,6 +61,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -115,24 +130,51 @@ class IndexCommitHandlerStatisticsTest {
         var snapshots = new SupersededSnapshotMetadata();
         var env = buildTestEnv(new StatisticsConnectorMetadata(List.of(), snapshots), "sch", true);
         var timestamp = Instant.now();
-        var descriptor = new IndexDescriptor(
-                "index-1", "test-index", "cat", "sch", "tbl", List.of("col1"),
-                IndexType.BLOOM_FILTER, Map.of(), IndexState.READY, null, 0,
-                "snap-0", "snap-0", timestamp, timestamp, "tenant-a");
-        env.store.indexesForTable = List.of(descriptor);
         var processed = new AtomicInteger();
         env.handler.registerDurableCommitProcessor(event -> processed.incrementAndGet());
 
-        var format = new IndexGenerationFormat("bloom-filter", 1, 0, "a".repeat(64), "fixture");
-        for (String snapshot : List.of("snap-1", "snap-2")) {
-            env.store.active = new IndexGenerationManifest(descriptor.indexId(), "cat.sch.tbl", 0, snapshot,
-                    "BLOOM_FILTER", format, 1, 1, 128, "b".repeat(64), 1, timestamp);
-            env.handler.processTableCommit(merged(CommitEventType.APPEND, List.of(), List.of()));
+        var format = IndexGenerationFormat.currentScalar();
+        for (String snapshot : List.of("1", "2")) {
+            var descriptor = new IndexDescriptor(
+                    "index-1", "test-index", "cat", "sch", "tbl", List.of("col1"),
+                    IndexType.BLOOM_FILTER, Map.of(), IndexState.READY, null, 0,
+                    snapshot, snapshot, timestamp, timestamp, "tenant-a")
+                    .withSourceSchemaFingerprint(IndexSchemaFingerprint.of(List.of("col1"), REPLAY_FIELDS));
+            env.store.indexesForTable = List.of(descriptor);
+            var request = new org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest(
+                    descriptor.indexId(), "selected-" + snapshot, REPLAY_OWNER, 0, snapshot,
+                    "BLOOM_FILTER", format, 1, timestamp, timestamp);
+            env.store.active = new IndexGenerationManifest(descriptor.indexId(), request.sourceId(),
+                    Optional.of(org.pangrova.persistence.indexing.api.metadata.ScalarSourceAuthority.of(request)),
+                    0, snapshot, "BLOOM_FILTER", format, 1, 1, 128, "b".repeat(64), 1, timestamp);
+            env.handler.processTableCommit(new IndexCommitHandler.MergedCommitFiles(
+                    "tenant-a", "cat", "sch", "tbl", new ArrayList<>(), new ArrayList<>(),
+                    CommitEventType.APPEND, "1", null));
         }
 
-        assertThat(snapshots.lineageReads.get()).isOne();
+        assertThat(snapshots.sourceProofReads.get()).isEqualTo(2);
+        assertThat(snapshots.lineageReads.get()).isZero();
         assertThat(snapshots.fileLists.get()).isZero();
         assertThat(processed.get()).isEqualTo(2);
+    }
+
+    @Test
+    void lostInvalidationFenceKeepsCommitPendingBeforeOtherProcessors() {
+        var env = createEnv(List.of());
+        var timestamp = Instant.now();
+        env.store.indexesForTable = List.of(new IndexDescriptor(
+                "index-1", "test-index", "cat", "sch", "tbl", List.of("col1"),
+                IndexType.BLOOM_FILTER, Map.of(), IndexState.READY, null, 0,
+                "snap-0", "snap-0", timestamp, timestamp, "tenant-a"));
+        // The active manifest is absent. A concurrent descriptor transition
+        // defeats the CAS; the handler must not announce durable completion.
+        var processed = new AtomicInteger();
+        env.handler.registerDurableCommitProcessor(event -> processed.incrementAndGet());
+        assertThatThrownBy(() -> env.handler.processTableCommit(
+                merged(CommitEventType.DELETE, List.of(), List.of())))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Index changed during commit invalidation");
+        assertThat(processed.get()).isZero();
     }
 
     @Test
@@ -381,6 +423,8 @@ class IndexCommitHandlerStatisticsTest {
 
         @Override public void registerIndex(IndexDescriptor d) {}
         @Override public void updateIndexState(String id, String s, Instant t) {}
+        @Override public boolean updateIndexState(String id, String s, Instant t, String reason,
+                Instant expected, String state, int generation) { return false; }
         @Override public boolean beginIndexGeneration(String id, int next, String snapshot,
                 Instant timestamp, Instant expected, IndexState state, int generation) { return false; }
         @Override public org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest publishIndexGeneration(
@@ -388,7 +432,9 @@ class IndexCommitHandlerStatisticsTest {
         @Override public Optional<IndexGenerationManifest> findActiveIndexGeneration(String id) {
             return Optional.ofNullable(active).filter(manifest -> manifest.indexId().equals(id));
         }
-        @Override public Optional<IndexDescriptor> findIndex(String id) { return Optional.empty(); }
+        @Override public Optional<IndexDescriptor> findIndex(String id) {
+            return indexesForTable.stream().filter(index -> index.indexId().equals(id)).findFirst();
+        }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return indexesForTable; }
         @Override public List<IndexDescriptor> findReadyIndexesForColumns(String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
@@ -398,9 +444,9 @@ class IndexCommitHandlerStatisticsTest {
             return Set.of();
         }
         @Override public List<IndexFileMapping> getIndexFileMappings(String id) { return List.of(); }
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {}
-        @Override public List<String> filterUnindexedFiles(String id, List<String> paths) { return List.of(); }
+
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
         @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
@@ -412,20 +458,33 @@ class IndexCommitHandlerStatisticsTest {
         @Override public void updateLastIndexedSnapshotId(String id, String snap) {}
     }
 
+    private static final String REPLAY_OWNER = "a".repeat(64);
+    private static final List<ConnectorTableMetadata.Column> REPLAY_FIELDS = List.of(
+            new ConnectorTableMetadata.Column("col1", PangrovaType.INTEGER, OptionalInt.of(1)));
+
+    private record ReplaySnapshotHandle(long snapshot) implements ConnectorTableHandle {
+        @Override public ConnectorTableHandle withTimeTravelSnapshot(String token) {
+            return new ReplaySnapshotHandle(Long.parseLong(token));
+        }
+    }
+
     private static final class SupersededSnapshotMetadata implements SnapshotAwareMetadata {
         private final AtomicInteger lineageReads = new AtomicInteger();
         private final AtomicInteger fileLists = new AtomicInteger();
+        private final AtomicInteger sourceProofReads = new AtomicInteger();
 
-        @Override public Optional<String> currentSnapshotId() { throw new AssertionError("Expected exact commit"); }
+        @Override public Optional<String> currentSnapshotId() { return Optional.of("2"); }
         @Override public Optional<CurrentSnapshotFiles> currentSnapshotFiles() {
             throw new AssertionError("Expected exact commit");
         }
         @Override public SnapshotRelation relation(String left, String right) {
-            throw new AssertionError("Commit handling uses a single lineage observation");
+            assertThat(left).isIn("1", "2").isEqualTo(right);
+            sourceProofReads.incrementAndGet();
+            return SnapshotRelation.SAME;
         }
         @Override public SnapshotAdvance observeAdvance(String left, String right) {
-            assertThat(left).isEqualTo("snap-2");
-            assertThat(right).isEqualTo("snap-1");
+            assertThat(left).isEqualTo("2");
+            assertThat(right).isEqualTo("1");
             lineageReads.incrementAndGet();
             return SnapshotAdvance.noAdvance(SnapshotRelation.RIGHT_ANCESTOR);
         }
@@ -451,6 +510,22 @@ class IndexCommitHandlerStatisticsTest {
         }
 
         @Override
+        public Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+            if (snapshots == null) return Optional.empty();
+            return Optional.of(new org.pangrova.connector.api.index.ConnectorIndexCapabilities() {
+                @Override
+                public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
+                    return Optional.of(snapshots);
+                }
+
+                @Override
+                public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
+                    return Optional.of(new PhysicalSourceOwner(REPLAY_OWNER));
+                }
+            });
+        }
+
+        @Override
         public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(String schema, String table) {
             return Optional.ofNullable(snapshots);
         }
@@ -463,7 +538,27 @@ class IndexCommitHandlerStatisticsTest {
 
         @Override public List<String> listSchemaNames(ConnectorSession s) { return List.of(); }
         @Override public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) { return List.of(); }
-        @Override public org.pangrova.connector.api.metadata.table.ConnectorTableHandle getTableHandle(ConnectorSession s, org.pangrova.connector.api.metadata.table.SchemaTableName n) { return null; }
+        @Override
+        public ConnectorTableHandle getTableHandle(ConnectorSession s, SchemaTableName n) {
+            return snapshots instanceof SupersededSnapshotMetadata ? new ReplaySnapshotHandle(2) : null;
+        }
+
+        @Override
+        public ConnectorReadSelection bindRead(ConnectorSession s, ConnectorTableHandle table) {
+            if (!(table instanceof ReplaySnapshotHandle handle)) {
+                return ConnectorMetadata.super.bindRead(s, table);
+            }
+            var metadata = new ConnectorTableMetadata(
+                    new SchemaTableName("sch", "tbl"), List.of("col1"), REPLAY_FIELDS, Map.of());
+            var identity = new ConnectorReadSchemaIdentity(
+                    new TableIdentity("fixture", "physical-owner", "file:/fixture", "schema"),
+                    "fixture.fields", REPLAY_FIELDS, FieldIdStability.NON_REUSABLE_NAMESPACE);
+            return new ConnectorReadSelection(handle,
+                    new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
+                    TableStatistics.UNKNOWN, ReadSnapshotState.SNAPSHOT, OptionalLong.of(handle.snapshot()),
+                    "selected-" + handle.snapshot(), Optional.of(identity), Optional.empty(),
+                    Optional.of(new PhysicalSourceOwner(REPLAY_OWNER)));
+        }
         @Override public org.pangrova.connector.api.metadata.table.ConnectorTableMetadata getTableMetadata(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return null; }
         @Override public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return Map.of(); }
         @Override public org.pangrova.connector.api.metadata.table.TableStatistics getTableStatistics(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN; }
@@ -488,6 +583,7 @@ class IndexCommitHandlerStatisticsTest {
     /** Minimal Connector delegating to a ConnectorMetadata. */
     static final class MinimalConnector implements Connector {
         private final ConnectorMetadata metadata;
+
         MinimalConnector(ConnectorMetadata metadata) { this.metadata = metadata; }
 
         @Override public ConnectorMetadata getMetadata(ConnectorSession s) { return metadata; }
@@ -504,6 +600,7 @@ class IndexCommitHandlerStatisticsTest {
         }
 
         private final CatalogDescriptor descriptor;
+
         MinimalPersistenceStore(CatalogDescriptor d) { this.descriptor = d; }
 
         @Override public void saveCatalogDescriptor(CatalogDescriptor d) {}

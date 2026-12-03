@@ -95,9 +95,12 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
             ), writes AS (
                 DELETE FROM write_commit_journal w USING target t WHERE w.query_id = t.query_id AND
             """ + JdbcWriteCommitJournal.ACKNOWLEDGED_WRITE + """
+                AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h WHERE h.execution_id=w.query_id)
             )
             DELETE FROM query_state_journal q USING target t
-            WHERE q.query_id = t.query_id AND NOT EXISTS (
+            WHERE q.query_id = t.query_id
+              AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h WHERE h.execution_id=q.query_id)
+              AND NOT EXISTS (
                 SELECT 1 FROM query_state_journal accepted
                 WHERE accepted.query_id = t.query_id AND accepted.idempotency_key_digest IS NOT NULL
             )

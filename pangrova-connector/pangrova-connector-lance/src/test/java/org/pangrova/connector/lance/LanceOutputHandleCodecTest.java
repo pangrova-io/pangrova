@@ -62,6 +62,39 @@ class LanceOutputHandleCodecTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void historicalPositiveHandleBytesRemainCanonicalAndScopedHandlesCarryTheirRoute() throws Exception {
+        var table = new LanceTableHandle("lance_catalog", "tenant-1", new SchemaTableName("db", "records"),
+                "table-1", "s3://warehouse/table-1.lance",
+                List.of(LanceColumn.from(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER))),
+                Map.of(), new byte[32], 1, 2, 1);
+        var allocation = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.APPEND,
+                table.version(), table.schemaFence(), "write-1", "staging/write-1", "generation-1", List.of("id"));
+        String membership = "a".repeat(64);
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lance_catalog", "instance", 1);
+        var legacy = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment,
+                table.tenantId(), table.tableId(), 1, table.datasetUri(), 1, "_pangrova/prepared/" + membership + ".manifest",
+                new byte[32], new byte[32], 7, "V2", membership, 1);
+        var codec = new LanceOutputHandleCodec();
+        byte[] bytes = codec.serialize(new LanceOutputHandle(table, allocation, "INSERT", legacy));
+        assertThat(new String(bytes, java.nio.charset.StandardCharsets.UTF_8))
+                .doesNotContain("exactRevisionScopeSha256");
+        // Actual pre-V181 codec fixture (not a digest recomputed from the changed implementation).
+        var digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+        assertThat(java.util.HexFormat.of().formatHex(digest))
+                .isEqualTo("e2f660d9690aff976aba48990048fc6d5d7ce50ccab3c227ba9bc5c037c7eff9");
+        assertThat(codec.serialize(codec.deserialize(1, bytes))).containsExactly(bytes);
+        var scoped = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment,
+                table.tenantId(), table.tableId(), 1, table.datasetUri(), 1, legacy.manifestRelativePath(),
+                new byte[32], new byte[32], 7, "V2", membership, 1, "b".repeat(64));
+        byte[] current = codec.serialize(new LanceOutputHandle(table, allocation, "INSERT", scoped));
+        assertThat(new String(current, java.nio.charset.StandardCharsets.UTF_8))
+                .contains("exactRevisionScopeSha256");
+        var parsed = (LanceOutputHandle) codec.deserialize(1, current);
+        assertThat(parsed.acceptedBase().exactRevisionScopeSha256()).isEqualTo("b".repeat(64));
+        assertThat(codec.serialize(parsed)).containsExactly(current);
+    }
+
     static LanceTableHandle table(String tenant, String name) {
         return new LanceTableHandle("lance_catalog", tenant, new SchemaTableName("db", name),
                 java.util.UUID.randomUUID().toString(), "s3://warehouse/" + name + ".lance",

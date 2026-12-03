@@ -1,0 +1,5 @@
+# Independent upstream oracle only; does not change any Pangrova runtime dependency.
+pylance==14.0.3
+pyarrow==20.0.0
+numpy==2.3.5
+lance-namespace==0.13.0

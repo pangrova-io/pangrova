@@ -31,6 +31,12 @@ public interface QueryExecutionPort extends QueryExecutionCleanup {
     /** Starts an admitted query and observes its closed outcome without retaining the submit thread. */
     CompletionStage<QueryDispatchOutcome> dispatchAsync(QueryStateMachine state, String sql, QuerySession session);
 
+    /** A server-owned non-SQL read admitted by the ordinary query lifecycle. */
+    @FunctionalInterface
+    interface AdmittedRead {
+        CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state, QuerySession session);
+    }
+
     /** Retires exact output column names after response construction. */
     List<String> removeColumnNames(String queryId);
 
@@ -52,7 +58,7 @@ public interface QueryExecutionPort extends QueryExecutionCleanup {
     /** Releases the execution grant after its local or recovered dependencies have drained. */
     void releaseQueryOwnership(String queryId);
 
-    /** @return whether releasing the locally drained query removed its durable reservation */
+    /** {@return whether releasing the locally drained query removed its durable reservation} */
     default boolean releaseIssuedQueryOwnership(ExecutionAnchor anchor,
             Optional<Predicate<ExecutionAnchor>> durableRetirement) {
         throw new UnsupportedOperationException("Exact query ownership release is unavailable");

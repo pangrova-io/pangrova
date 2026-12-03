@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.generation;
 
+import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
@@ -20,7 +22,6 @@ import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.page.GenerationSplit;
-import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildDescriptor;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
@@ -35,12 +36,11 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.OperatorBindingSet;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -141,13 +141,9 @@ class GeneratedValuePublicationIntegrationTest {
 
     private static void assertWaitsForWriter(DataSource dataSource, int writer,
             java.util.concurrent.Future<?> reader) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        boolean blocked = false;
-        while (!blocked && !reader.isDone() && System.nanoTime() < deadline) {
-            blocked = readerWaitsFor(dataSource, writer);
-            if (!blocked) Thread.sleep(10);
-        }
-        assertThat(blocked).isTrue();
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(5)).pollInterval(Duration.ofMillis(10))
+                .until(() -> reader.isDone() || readerWaitsFor(dataSource, writer));
+        assertThat(readerWaitsFor(dataSource, writer)).isTrue();
         assertThat(reader.isDone()).isFalse();
     }
 
@@ -353,11 +349,11 @@ class GeneratedValuePublicationIntegrationTest {
                 split.getDataObjectId(), split.toByteArray());
         DataSplit second = secondSplit(split);
         GenerationJob job = job();
-        buildStore.createJob(job, dispatch(), List.of(new GenerationPage(
-                JOB_ID, "page-a", 0, 0, 0, GenerationPageKind.SOURCE_MAP,
-                List.of(buildSplit), List.of(), 5), new GenerationPage(
-                JOB_ID, "page-b", 0, 1, 1, GenerationPageKind.SOURCE_MAP,
-                List.of(GenerationSplit.of(second.getDataObjectId(), second.toByteArray())), List.of(), 5)));
+        buildStore.createJob(job, dispatch(), List.of(
+                new GenerationPage(JOB_ID, "page-a", 0, 0, 0, GenerationPageKind.SOURCE_MAP,
+                        List.of(buildSplit), List.of(), 5),
+                new GenerationPage(JOB_ID, "page-b", 0, 1, 1, GenerationPageKind.SOURCE_MAP,
+                        List.of(GenerationSplit.of(second.getDataObjectId(), second.toByteArray())), List.of(), 5)));
         for (String suffix : List.of("a", "b")) completeSourcePage(buildStore, suffix);
         assertThatThrownBy(() -> buildStore.claimReadyForPublication(
                 "tenant-b", JOB_ID, executions.takeOwnership("tenant-b", JOB_ID, "publisher-b", 9), 9,
@@ -377,12 +373,9 @@ class GeneratedValuePublicationIntegrationTest {
                 Duration.ofMinutes(1), START)
                 .orElseThrow();
         assertThat(page.pageId()).isEqualTo("page-" + suffix);
-        byte[] report = ("native-work-report-" + suffix).getBytes(StandardCharsets.UTF_8);
-        assertThat(buildStore.completePage(new GenerationPageCompletion(
-                TENANT, page.jobId(), page.pageId(),
-                page.fencingToken(), page.ownerEpoch(),
-                report, sha256(report), outputs(suffix), START.plusSeconds(1),
-                executions.reportedOwner(TENANT, page.jobId(), page.ownerEpoch())))).isTrue();
+        assertThat(buildStore.completePage(GenerationArtifactReportFixture.completion(
+                buildStore.findJob(TENANT, page.jobId()).orElseThrow(), page,
+                outputs(suffix), START.plusSeconds(1)))).isTrue();
     }
 
     private static void assertPublication(PostgresGenerationJobStore buildStore,
@@ -438,7 +431,7 @@ class GeneratedValuePublicationIntegrationTest {
         assertThat(new PublishedGenerationBindingResolver(buildStore).resolveTemplate(
                 new PublishedGenerationBindingResolver.GenerationResolutionIntent(TENANT, ARTIFACT_ID,
                         GenerationOutputTypeIds.GENERATED_COLUMN_VALUES, GENERATION, SOURCE_ID, SNAPSHOT,
-                        GenerationSourceCoverage.COMPLETE_GENERATION),
+                        GenerationSourceCoverage.COMPLETE_GENERATION, Optional.empty()),
                 List.of(split))).isEmpty();
         DataSplit changedSource = split.toBuilder()
                 .setOpaqueLocation("s3://warehouse/replaced-object.parquet")
@@ -522,8 +515,5 @@ class GeneratedValuePublicationIntegrationTest {
                         256, 10, CHECKSUM, ""));
     }
 
-    private static String sha256(byte[] value) throws Exception {
-        return HexFormat.of().formatHex(
-                MessageDigest.getInstance("SHA-256").digest(value));
-    }
+
 }

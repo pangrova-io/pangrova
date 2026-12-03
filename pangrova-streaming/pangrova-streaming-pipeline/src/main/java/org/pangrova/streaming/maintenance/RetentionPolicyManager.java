@@ -1,5 +1,6 @@
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.MaintenanceOutcome;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -53,13 +54,13 @@ public class RetentionPolicyManager {
      * retention period and logs the outcome.</p>
      *
      * @return future that completes with the expiration result, or a completed
-     *         future with {@code null} if no policy exists
+     *         future with a skipped result if no policy exists
      */
     public CompletableFuture<SnapshotExpirationResult> enforceRetention(String tableName) {
         RetentionPolicy policy = policies.get(tableName);
         if (policy == null) {
             LOG.debug("event=retention_skip table={} reason=no_policy", tableName);
-            return CompletableFuture.completedFuture(null);
+            return CompletableFuture.completedFuture(SnapshotExpirationResult.skipped(tableName));
         }
 
         LOG.info("event=retention_enforce_start table={} action={} period={}",
@@ -70,9 +71,12 @@ public class RetentionPolicyManager {
                 if (error != null) {
                     LOG.warn("event=retention_enforce_failed table={} error={}",
                         tableName, error.getMessage(), error);
+                } else if (result.outcome() == MaintenanceOutcome.SKIPPED) {
+                    LOG.info("event=retention_enforce_skipped table={}", tableName);
                 } else {
                     LOG.info("event=retention_enforce_done table={} snapshots_expired={}",
-                        tableName, result.snapshotsExpired());
+                        tableName, result.snapshotsExpired().isPresent()
+                                ? result.snapshotsExpired().getAsLong() : "unknown");
                 }
             });
     }

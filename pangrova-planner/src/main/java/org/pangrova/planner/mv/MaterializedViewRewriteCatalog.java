@@ -11,7 +11,7 @@ import java.util.Set;
  * <p>The implementation is supplied by the durable materialization catalog. It
  * must already have applied authorization and lifecycle guards: the planner
  * trusts every returned view to be published, readable by the requester, and
- * bounded by {@link PublishedView#maxStaleness()}.
+ * bounded by {@link PublishedView#maxStaleness()}.</p>
  */
 public interface MaterializedViewRewriteCatalog {
 

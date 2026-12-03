@@ -3,7 +3,6 @@ package org.pangrova.worker.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.protocol.v2.TaskRequest;
 import java.util.List;
@@ -33,21 +32,16 @@ public interface CatalogResourceResolver {
     /**
      * Connector resources needed to execute write operations against a catalog.
      *
-     * @param metadata         connector metadata for table handle resolution
      * @param pageSinkProvider provider for creating page sinks
      * @param session          connector session for the write operation
      */
     record CatalogResources(
-            ConnectorMetadata metadata,
             ConnectorPageSinkProvider pageSinkProvider,
             ConnectorSession session,
             ConnectorOutputTableHandle outputHandle,
             List<String> writeColumnNames) {
 
         public CatalogResources {
-            if (metadata == null) {
-                throw new NullPointerException("metadata must not be null");
-            }
             if (pageSinkProvider == null) {
                 throw new NullPointerException("pageSinkProvider must not be null");
             }

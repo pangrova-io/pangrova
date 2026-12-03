@@ -18,7 +18,7 @@ import org.yaml.snakeyaml.Yaml;
  * Loads YAML configuration files into a flat {@code Map<String, String>} suitable
  * for consumption by {@link PangrovaConfiguration}.
  *
- * <p>Features:
+ * <p>Features:</p>
  * <ul>
  *   <li>Nested YAML keys are flattened to dot-separated paths
  *       (e.g. {@code server:\n  port: 8080} → {@code server.port=8080})</li>
@@ -28,7 +28,7 @@ import org.yaml.snakeyaml.Yaml;
  *   <li>Merge support: CLI YAML overrides classpath defaults</li>
  * </ul>
  *
- * <p>All returned maps are unmodifiable.
+ * <p>All returned maps are unmodifiable.</p>
  */
 public final class YamlConfigLoader {
 

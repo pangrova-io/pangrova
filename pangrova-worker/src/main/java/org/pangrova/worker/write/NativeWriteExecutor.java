@@ -33,13 +33,13 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  *
  * <p>Native workers call this adapter via JNI to write data through Java connector page sink
  * implementations. Each write session is keyed by an opaque handle and backed by a {@link
- * ConnectorPageSink} resolved from the immutable connector resources already bound to the task.
+ * ConnectorPageSink} resolved from the immutable connector resources already bound to the task.</p>
  *
  * <p>Thread safety: uses {@link ConcurrentHashMap} for active sessions and {@link AtomicLong} for
  * handle generation. Individual sessions are accessed by the native operator and cleanup threads.
  * Short ownership claims exclude concurrent sink operations without holding a monitor during
  * connector IO. Cleanup rejects in-flight operations and retains owners for retry; global shutdown
- * seals new-session admission.
+ * seals new-session admission.</p>
  */
 @ThreadSafe
 public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
@@ -47,13 +47,12 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(NativeWriteExecutor.class);
 
     /**
-     * Stores commit metadata produced by commitWrite(), keyed by taskId. TaskStatusCollector reads
-     * this via drainCommitMetadataForTask(taskId) when building the FINISHED status report for
-     * write tasks.
+     * Owns commit metadata produced by the writer, keyed by taskId, until the joined task transfers
+     * it to TaskInfo during resource release. Terminal reporting never owns or drains this map.
      *
      * <p>Per-task isolation: the canonical taskId is mandatory in {@link
      * WriteDescriptor#properties()}. Metadata is only ever drained by an exact task identifier;
-     * cross-task fallback would violate commit fencing.
+     * cross-task fallback would violate commit fencing.</p>
      */
     private final ConcurrentHashMap<String, byte[]> pendingCommitMetadata =
             new ConcurrentHashMap<>();
@@ -207,12 +206,27 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         }
     }
 
-    /** Releases all task-scoped connector bindings. */
+    /** Releases all task-scoped connector resources and discards unclaimed transient metadata. */
     public void releaseTask(String taskId) {
+        releaseTask(taskId, ignored -> {});
+    }
+
+    /**
+     * Transfers the exact original fragment after the host has joined the Native owner and actual
+     * connector cleanup succeeds. A failed cleanup or transfer retains the fragment for retry.
+     * The callback receives an owned copy; it does not imply a successful task or catalog commit.
+     */
+    public void releaseTask(String taskId, java.util.function.Consumer<byte[]> retain) {
+        java.util.Objects.requireNonNull(retain, "retain");
         admission.beginRelease(taskId);
         try {
             closeSessions(taskId);
             catalogLookup.releaseTask(taskId);
+            byte[] metadata = pendingCommitMetadata.get(taskId);
+            if (metadata != null) {
+                retain.accept(metadata.clone());
+                pendingCommitMetadata.remove(taskId, metadata);
+            }
         } finally {
             admission.endRelease(taskId);
         }
@@ -323,11 +337,16 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
     @Override
     public WriteCommitResult commitWrite(long writeHandle) {
         NativeWriteSession ws = requireSession(writeHandle);
+        admission.enterExisting(ws.taskId());
         try {
-            return finishSession(writeHandle, ws);
-        } catch (RuntimeException | Error failure) {
-            failWrite(writeHandle, ws, failure);
-            throw failure;
+            try {
+                return finishSession(writeHandle, ws);
+            } catch (RuntimeException | Error failure) {
+                failWrite(writeHandle, ws, failure);
+                throw failure;
+            }
+        } finally {
+            admission.leave(ws.taskId());
         }
     }
 
@@ -349,7 +368,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         // commit metadata and finishDistributedWrite() is called with empty
         // fragments — data is never committed to the catalog.
         if (commitMetadata.length > 0) {
-            publishCommitMetadataForTask(taskId, commitMetadata);
+            retainCommitMetadata(taskId, commitMetadata);
             LOG.debug(
                     "event=commit_metadata_pending_put handle={} key={} bytes={} pendingSize={}",
                     writeHandle,
@@ -406,6 +425,15 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         if (metadata == null || metadata.length == 0) {
             throw new IllegalArgumentException("Nonempty write commit metadata is required");
         }
+        admission.enterExisting(taskId);
+        try {
+            retainCommitMetadata(taskId, metadata);
+        } finally {
+            admission.leave(taskId);
+        }
+    }
+
+    private void retainCommitMetadata(String taskId, byte[] metadata) {
         byte[] previous = pendingCommitMetadata.putIfAbsent(taskId, metadata.clone());
         if (previous != null && !Arrays.equals(previous, metadata)) {
             throw new IllegalStateException(
@@ -425,12 +453,17 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             throw new IllegalArgumentException(
                     "Canonical taskId is required to drain write commit metadata");
         }
-        byte[] metadata = pendingCommitMetadata.remove(taskId);
-        if (metadata == null) {
-            return new byte[0];
+        admission.enterExisting(taskId);
+        try {
+            byte[] metadata = pendingCommitMetadata.remove(taskId);
+            if (metadata == null) {
+                return new byte[0];
+            }
+            LOG.debug("event=commit_metadata_drain_hit taskId={} bytes={}", taskId, metadata.length);
+            return metadata;
+        } finally {
+            admission.leave(taskId);
         }
-        LOG.debug("event=commit_metadata_drain_hit taskId={} bytes={}", taskId, metadata.length);
-        return metadata;
     }
 
     /**
@@ -439,7 +472,7 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
      * <p>Intended for cleanup when the native side crashes or the executor is being shut down. Each
      * session is removed only after its actual abort and close return. Failures do not prevent
      * trying remaining sessions, but are propagated to prevent early resource or catalog-lease
-     * release.
+     * release.</p>
      */
     public void closeAllSessions() {
         admission.beginCleanup(false);
@@ -500,6 +533,8 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
                 throw new IllegalStateException("Failed to close Worker catalog runtime", failure);
             }
         }
+        pendingCommitMetadata.clear();
+        admission.closeCompleted();
     }
 
     private NativeWriteSession requireSession(long writeHandle) {
@@ -537,13 +572,13 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             DmlOperation dmlOperation) {
         return switch (dmlOperation) {
             case INSERT ->
-                    sinkProvider.createPageSink(
+                sinkProvider.createPageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
             case OVERWRITE ->
-                    sinkProvider.createOverwritePageSink(
+                sinkProvider.createOverwritePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
             case DELETE ->
-                    sinkProvider.createDeletePageSink(
+                sinkProvider.createDeletePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
         };
     }

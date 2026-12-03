@@ -1,5 +1,7 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.common.text.SqlNumericLiterals;
+
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.sql.Date;
@@ -93,10 +95,15 @@ final class SqlParameterSubstitutor {
     private static String toNumericLiteral(Number value) throws SQLException {
         Class<?> type = value.getClass();
         if (type == BigDecimal.class) {
-            return ((BigDecimal) value).toPlainString();
+            return exactDecimalLiteral((BigDecimal) value);
         }
-        if (type == Byte.class || type == Short.class || type == Integer.class
-                || type == Long.class || type == BigInteger.class) {
+        if (type == BigInteger.class) {
+            BigInteger integer = (BigInteger) value;
+            // The canonical parser's integer alternative is signed BIGINT.
+            return integer.bitLength() <= Long.SIZE - 1
+                    ? integer.toString() : exactDecimalLiteral(new BigDecimal(integer));
+        }
+        if (type == Byte.class || type == Short.class || type == Integer.class || type == Long.class) {
             return value.toString();
         }
         if (type == Float.class || type == Double.class) {
@@ -108,6 +115,14 @@ final class SqlParameterSubstitutor {
         // Number (including BigDecimal/BigInteger) can be subclassed. Its virtual
         // rendering methods must never be allowed to produce executable SQL.
         throw new SQLException("Unsupported numeric parameter type: " + type.getName(), "07006");
+    }
+
+    private static String exactDecimalLiteral(BigDecimal value) throws SQLException {
+        try {
+            return SqlNumericLiterals.decimal(value);
+        } catch (IllegalArgumentException invalid) {
+            throw new SQLException("Decimal parameter exceeds DECIMAL(38) precision or scale", "22003", invalid);
+        }
     }
 
     private static String toTemporalLiteral(Object value) throws SQLException {

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.testinfra;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -80,6 +82,7 @@ class NativeWorkerLifecycleFixtureTest {
                 WorkerBootstrapConfig.DEFAULT_HEARTBEAT_INTERVAL_MS, false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
                 null, null, null, null, null, null, null, null,
-                org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
     }
 }

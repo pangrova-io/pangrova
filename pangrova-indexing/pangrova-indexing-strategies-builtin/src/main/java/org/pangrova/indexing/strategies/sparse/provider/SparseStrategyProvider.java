@@ -20,7 +20,7 @@ import java.util.Map;
 /**
  * Sparse index strategy: samples every N-th row for range query narrowing.
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code sparse.stride} — sampling interval (default 1000)</li>
  * </ul>
@@ -43,6 +43,9 @@ public final class SparseStrategyProvider implements IndexStrategyProvider {
     @Override
     public IndexData build(Iterator<List<Comparable<?>>> values, Map<String, String> properties) {
         int stride = intProp(properties, PROP_STRIDE, DEFAULT_STRIDE);
+        if (stride < 1) {
+            throw new IllegalArgumentException("sparse.stride must be positive");
+        }
         List<SparseEntry> entries = new ArrayList<>();
         long rowOffset = 0;
 
@@ -57,7 +60,6 @@ public final class SparseStrategyProvider implements IndexStrategyProvider {
     }
 
     @Override
-    @SuppressWarnings({"unchecked", "rawtypes"})
     public IndexEvalResult evaluate(IndexData indexData, IndexPredicate predicate) {
         if (!(indexData instanceof SparseIndexData sparse)) {
             return IndexEvalResult.UNKNOWN;
@@ -69,61 +71,25 @@ public final class SparseStrategyProvider implements IndexStrategyProvider {
         if (entries.isEmpty()) {
             return IndexEvalResult.UNKNOWN;
         }
-        return evaluateSparseRange(entries, range);
+        // Entries are key-ordered at build/decode. A sample proves presence,
+        // but can only prove absence when every non-null key was retained.
+        int candidate = firstAtOrAboveLower(entries, range);
+        if (candidate < entries.size() && !aboveUpper(entries.get(candidate), range)) {
+            return IndexEvalResult.KEEP;
+        }
+        return sparse.stride() == 1 ? IndexEvalResult.SKIP : IndexEvalResult.UNKNOWN;
     }
 
-    private static IndexEvalResult evaluateSparseRange(List<SparseEntry> entries, RangeQuery range) {
-        int startIdx = resolveStartIndex(entries, range);
-        int endIdx = resolveEndIndex(entries, range);
-        return scanEntriesForRange(entries, range, startIdx, endIdx);
-    }
-
-    private static int resolveStartIndex(List<SparseEntry> entries, RangeQuery range) {
+    private static int firstAtOrAboveLower(List<SparseEntry> entries, RangeQuery range) {
         if (range.lower() == null) {
             return 0;
         }
-        int idx = lowerBound(entries, range.lower());
-        return idx > 0 ? idx - 1 : idx;
-    }
-
-    private static int resolveEndIndex(List<SparseEntry> entries, RangeQuery range) {
-        if (range.upper() == null) {
-            return entries.size() - 1;
-        }
-        int idx = upperBound(entries, range.upper());
-        return idx < entries.size() - 1 ? idx + 1 : idx;
-    }
-
-    private static IndexEvalResult scanEntriesForRange(List<SparseEntry> entries, RangeQuery range,
-                                                       int startIdx, int endIdx) {
-        for (int i = startIdx; i <= endIdx && i < entries.size(); i++) {
-            if (entryInRange(entries.get(i), range)) {
-                return IndexEvalResult.KEEP;
-            }
-            if (gapOverlapsRange(entries, range, i, endIdx)) {
-                return IndexEvalResult.KEEP;
-            }
-        }
-        return IndexEvalResult.SKIP;
-    }
-
-    private static boolean gapOverlapsRange(List<SparseEntry> entries, RangeQuery range,
-                                            int i, int endIdx) {
-        return i < entries.size() - 1 && i + 1 <= endIdx
-                && rangeOverlapsInterval(range, entries.get(i).key(), entries.get(i + 1).key());
-    }
-
-    /**
-     * Returns the index of the first entry whose key >= target.
-     */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static int lowerBound(List<SparseEntry> entries, Comparable<?> target) {
         int lo = 0;
         int hi = entries.size();
         while (lo < hi) {
             int mid = lo + (hi - lo) / 2;
-            int cmp = ((Comparable) entries.get(mid).key()).compareTo(target);
-            if (cmp < 0) {
+            int cmp = compare(entries.get(mid).key(), range.lower());
+            if (cmp < 0 || (cmp == 0 && !range.lowerInclusive())) {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -132,73 +98,17 @@ public final class SparseStrategyProvider implements IndexStrategyProvider {
         return lo;
     }
 
-    /**
-     * Returns the index of the last entry whose key <= target.
-     */
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static int upperBound(List<SparseEntry> entries, Comparable<?> target) {
-        int lo = 0;
-        int hi = entries.size() - 1;
-        int result = -1;
-        while (lo <= hi) {
-            int mid = lo + (hi - lo) / 2;
-            int cmp = ((Comparable) entries.get(mid).key()).compareTo(target);
-            if (cmp <= 0) {
-                result = mid;
-                lo = mid + 1;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        return result >= 0 ? result : 0;
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean entryInRange(SparseEntry entry, RangeQuery range) {
-        return !isEntryBelowLower(entry, range) && !isEntryAboveUpper(entry, range);
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean isEntryBelowLower(SparseEntry entry, RangeQuery range) {
-        if (range.lower() == null) {
-            return false;
-        }
-        int cmp = ((Comparable) entry.key()).compareTo(range.lower());
-        return range.lowerInclusive() ? cmp < 0 : cmp <= 0;
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean isEntryAboveUpper(SparseEntry entry, RangeQuery range) {
+    private static boolean aboveUpper(SparseEntry entry, RangeQuery range) {
         if (range.upper() == null) {
             return false;
         }
-        int cmp = ((Comparable) entry.key()).compareTo(range.upper());
-        return range.upperInclusive() ? cmp > 0 : cmp >= 0;
+        int cmp = compare(entry.key(), range.upper());
+        return cmp > 0 || (cmp == 0 && !range.upperInclusive());
     }
 
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean rangeOverlapsInterval(
-            RangeQuery range, Comparable<?> intervalLo, Comparable<?> intervalHi) {
-        return !isIntervalAboveUpper(range, intervalLo)
-                && !isIntervalBelowLower(range, intervalHi);
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean isIntervalAboveUpper(RangeQuery range, Comparable<?> intervalLo) {
-        if (range.upper() == null) {
-            return false;
-        }
-        int cmp = ((Comparable) intervalLo).compareTo(range.upper());
-        return range.upperInclusive() ? cmp > 0 : cmp >= 0;
-    }
-
-    @SuppressWarnings({"unchecked", "rawtypes"})
-    private static boolean isIntervalBelowLower(RangeQuery range, Comparable<?> intervalHi) {
-        if (range.lower() == null) {
-            return false;
-        }
-        int cmp = ((Comparable) intervalHi).compareTo(range.lower());
-        return range.lowerInclusive() ? cmp < 0 : cmp <= 0;
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static int compare(Comparable left, Comparable<?> right) {
+        return left.compareTo(right);
     }
 
     private static int intProp(Map<String, String> props, String key, int defaultVal) {

@@ -14,22 +14,22 @@ import java.util.Set;
  * do not use this store; their authority remains in their respective domains.
  * The key has no tenant or object-incarnation dimension, so it must not be wired
  * as a cross-tenant SQL dependency authority without a separate identity and
- * migration design.
+ * migration design.</p>
  *
  * <p>Edges are uniquely identified by {@code (parent_catalog, parent_schema,
  * parent_object, child_catalog, child_schema, child_object)} — kinds are stored
  * as per-edge metadata but are NOT part of graph identity. Lookups, removal,
  * self-edge rejection and traversal use the natural name regardless of the
  * kind carried by the caller. This graph does not establish current object
- * existence or kind; that authority belongs to the owning catalog.
+ * existence or kind; that authority belongs to the owning catalog.</p>
  *
  * <p>Mutation snapshots describe that operation's observation, not a durable
  * event or a guarantee that no concurrent writer subsequently changes the set.
  * Snapshot acquisition failure aborts the mutation; callers need no post-commit
  * read to construct a notification. JDBC commit acknowledgement or connection
- * close failure can still leave the usual indeterminate outcome.
+ * close failure can still leave the usual indeterminate outcome.</p>
  *
- * <p>All methods MUST be thread-safe; implementations may serialize internally.
+ * <p>All methods MUST be thread-safe; implementations may serialize internally.</p>
  */
 @Experimental
 public interface ObjectDependencyStore {
@@ -43,7 +43,7 @@ public interface ObjectDependencyStore {
      * parent/child kind descriptions are refreshed from this call. Other
      * edges are unchanged. A natural self-edge is ignored even if its two
      * references carry different kinds. Implementations validate all parent
-     * references before mutating the graph.
+     * references before mutating the graph.</p>
      *
      * @param child   the dependent object (e.g. a view); must not be null
      * @param parents zero or more non-null parent objects; may be empty
@@ -62,7 +62,7 @@ public interface ObjectDependencyStore {
      * the view's dependency footprint changes wholesale, and a leftover edge
      * to a no-longer-referenced table would be a stale-state bug.
      * Parent validation, kind refresh and self-edge handling follow
-     * {@link #recordDependencies}; invalid input leaves existing edges intact.
+     * {@link #recordDependencies}; invalid input leaves existing edges intact.</p>
      *
      * @return immutable complete parent set observed under the mutation's lock
      *         or transaction, with ignored self-edges omitted
@@ -88,7 +88,7 @@ public interface ObjectDependencyStore {
      * {@code parent}?" Used by DROP enforcement and cascade planning.
      *
      * <p>Direct only — to compute transitive dependents, traverse the graph
-     * via repeated calls.
+     * via repeated calls.</p>
      */
     List<ObjectRef> getDependentsOf(ObjectRef parent);
 
@@ -101,7 +101,7 @@ public interface ObjectDependencyStore {
      * excluded, regardless of per-edge kind descriptions. The returned reference
      * carries the first discovered edge's kind, not a current catalog lookup. A
      * malformed cycle terminates without throwing or duplicating objects;
-     * topological ordering is only defined for an acyclic graph.
+     * topological ordering is only defined for an acyclic graph.</p>
      */
     List<ObjectRef> getTransitiveDependentsOf(ObjectRef parent);
 

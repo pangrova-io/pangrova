@@ -1,5 +1,6 @@
 package org.pangrova.materialization.kernel;
 
+import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -10,7 +11,8 @@ import java.util.Set;
 import java.util.UUID;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.materialization.api.domain.AttemptId;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.CommandId;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.enums.DependencyKind;
@@ -62,6 +64,16 @@ public final class MaterializationTestFixtures {
     public static final Principal DEFINER = new Principal("definer");
     public static final Principal REQUESTER = new Principal("requester");
 
+    public static org.pangrova.materialization.api.port.DefinitionPlanner testPlanner(
+            java.util.function.Function<org.pangrova.materialization.api.port.PlanningRequest,
+                    org.pangrova.materialization.api.port.PlannedDefinition> planner) {
+        return new org.pangrova.materialization.api.port.DefinitionPlanner() {
+            @Override public String canonicalDefinitionSql(String sql) { return sql; }
+            @Override public org.pangrova.materialization.api.port.PlannedDefinition plan(
+                    org.pangrova.materialization.api.port.PlanningRequest request) { return planner.apply(request); }
+        };
+    }
+
     private MaterializationTestFixtures() {
     }
 
@@ -109,8 +121,8 @@ public final class MaterializationTestFixtures {
                 new ColumnDefinition("name", "VARCHAR", true, 1)));
     }
 
-    public static Binding binding(String sql) {
-        return new Binding(sql, "plan-fingerprint");
+    public static DefinitionFingerprint binding(String sql) {
+        return new DefinitionFingerprint(sql, "plan-fingerprint");
     }
 
     public static PolicySnapshot policies(Set<SourceRef> sources) {
@@ -219,7 +231,7 @@ public final class MaterializationTestFixtures {
             SourceVector vector,
             Optional<GenerationId> base) {
         return RefreshAttempt.reserve(
-                attemptId,
+                attemptId, new CommandId("attempt-" + attemptId.value()),
                 header(object),
                 definition(object, vector),
                 REQUESTER,
@@ -297,6 +309,11 @@ public final class MaterializationTestFixtures {
         }
 
         @Override
+        public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
+            return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
+        }
+
+        @Override
         public PinnedSource pin(String tenant, SourceRef source, SourceSnapshotRef expected,
                 String pinOwner) {
             pinCalls++;
@@ -326,7 +343,8 @@ public final class MaterializationTestFixtures {
         }
 
         @Override
-        public ChangeProof verify(ChangeSetPlan plan) {
+        public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+            plan.requirePinnedEndpoints(from, to);
             return new ChangeProof(plan.source(), plan.fromSnapshot().snapshotToken(),
                     plan.toSnapshot().snapshotToken(), plan.mode(),
                     "proof-" + plan.planFingerprint(), "v1", NOW, true);
@@ -345,6 +363,11 @@ public final class MaterializationTestFixtures {
     public static SourceSnapshotPinner unpinnableSources() {
         return new SourceSnapshotPinner() {
             @Override
+            public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
+                return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
+            }
+
+            @Override
             public PinnedSource pin(String tenant, SourceRef source, SourceSnapshotRef expected,
                     String pinOwner) {
                 throw new MaterializationSourceException(
@@ -360,7 +383,8 @@ public final class MaterializationTestFixtures {
             }
 
             @Override
-            public ChangeProof verify(ChangeSetPlan plan) {
+            public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+                plan.requirePinnedEndpoints(from, to);
                 throw new MaterializationSourceException(
                         MaterializationSourceFailureReason.PIN_UNSUPPORTED,
                         "source does not support change proofs");

@@ -16,7 +16,7 @@ import static org.pangrova.common.validation.Preconditions.requireNonNullField;
  * <p>A generation is created as a candidate before any data-plane work, gains
  * exact commit evidence when the connector commits, and becomes the published
  * head only through the object-header CAS. Incremental generations must name
- * their base generation; full generations must not.
+ * their base generation; full generations must not.</p>
  *
  * @param id generation identity
  * @param object owning object
@@ -207,6 +207,24 @@ public record Generation(
     public Generation collect() {
         requireTransition(GenerationState.COLLECTED);
         return withState(GenerationState.COLLECTED);
+    }
+
+    /**
+     * Validates a command result without confusing a historical receipt with the current head.
+     * A new publication is always the exact current head; an earlier completed result retains
+     * its positive evidence but does not authorize reading a retired or collected table.
+     */
+    public void requirePublicationResult(MaterializationObject header, boolean newlyPublished) {
+        if (header == null || !object.equals(header.id()) || !incarnation.equals(header.incarnation())
+                || evidence.isEmpty() || publishedAt.isEmpty()
+                || (state != GenerationState.PUBLISHED && state != GenerationState.RETIRED
+                    && state != GenerationState.COLLECTED)) {
+            throw new IllegalArgumentException("command result must be an exact positively published generation");
+        }
+        if (newlyPublished && (state != GenerationState.PUBLISHED
+                || header.publishedGeneration().filter(id::equals).isEmpty())) {
+            throw new IllegalArgumentException("new publication must be the exact current published head");
+        }
     }
 
     private Generation withState(GenerationState target) {

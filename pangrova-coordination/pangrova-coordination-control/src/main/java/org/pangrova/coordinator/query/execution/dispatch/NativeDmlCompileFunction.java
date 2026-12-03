@@ -27,4 +27,36 @@ public interface NativeDmlCompileFunction {
      * @return completion of Native execution and the fenced write
      */
     CompletionStage<DispatchResult> apply(QueryStateMachine stateMachine, QuerySession session, Statement stmt);
+
+    /** Only the server's real materialization CTAS delegate implements this internal path. */
+    default CompletionStage<DispatchResult> applyMaterialization(QueryStateMachine stateMachine, QuerySession session,
+            Statement statement, MaterializationInsertAdmission admission) {
+        throw new IllegalStateException("Internal materialization INSERT admission is unavailable");
+    }
+
+    /** Composes the two internal dispatch entry points without exposing execution implementation types to Server. */
+    static NativeDmlCompileFunction withMaterialization(NativeDmlCompileFunction ordinary,
+            MaterializationDispatch qualified) {
+        java.util.Objects.requireNonNull(ordinary, "ordinary");
+        java.util.Objects.requireNonNull(qualified, "qualified");
+        return new NativeDmlCompileFunction() {
+            @Override
+            public CompletionStage<DispatchResult> apply(QueryStateMachine state, QuerySession session,
+                    Statement statement) {
+                return ordinary.apply(state, session, statement);
+            }
+
+            @Override
+            public CompletionStage<DispatchResult> applyMaterialization(QueryStateMachine state, QuerySession session,
+                    Statement statement, MaterializationInsertAdmission admission) {
+                return qualified.apply(state, session, statement, admission);
+            }
+        };
+    }
+
+    @FunctionalInterface
+    interface MaterializationDispatch {
+        CompletionStage<DispatchResult> apply(QueryStateMachine state, QuerySession session, Statement statement,
+                MaterializationInsertAdmission admission);
+    }
 }

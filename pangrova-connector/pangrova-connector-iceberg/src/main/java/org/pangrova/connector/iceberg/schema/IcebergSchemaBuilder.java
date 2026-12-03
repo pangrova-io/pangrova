@@ -14,6 +14,7 @@ import org.pangrova.types.RowType;
 import org.pangrova.types.VectorType;
 import org.pangrova.types.primitive.DecimalType;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -114,6 +115,7 @@ public final class IcebergSchemaBuilder {
      */
     public static Schema buildIcebergSchema(
             List<ConnectorTableMetadata.Column> columns, Map<String, String> properties) {
+        FileColumnDeclaration.resolveColumns(columns, properties);
         List<Types.NestedField> fields = new ArrayList<>();
         for (int i = 0; i < columns.size(); i++) {
             ConnectorTableMetadata.Column col = columns.get(i);

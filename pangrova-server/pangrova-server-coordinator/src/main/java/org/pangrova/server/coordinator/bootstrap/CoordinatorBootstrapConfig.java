@@ -417,12 +417,17 @@ public record CoordinatorBootstrapConfig(
 
     /** JDBC connection parameters for the metadata store backend. */
     public record MetadataJdbcConfig(String jdbcUrl, String username, String password,
-            MetadataCacheDeployment cache) {
+            MetadataCacheDeployment cache, Optional<Path> catalogSeedDirectory) {
+        public MetadataJdbcConfig(String jdbcUrl, String username, String password, MetadataCacheDeployment cache) {
+            this(jdbcUrl, username, password, cache, Optional.empty());
+        }
+
         public MetadataJdbcConfig(String jdbcUrl, String username, String password) {
             this(jdbcUrl, username, password, MetadataCacheDeployment.defaults());
         }
         public MetadataJdbcConfig {
             java.util.Objects.requireNonNull(cache);
+            java.util.Objects.requireNonNull(catalogSeedDirectory);
             if (jdbcUrl == null || jdbcUrl.isBlank()) {
                 throw new IllegalArgumentException("jdbcUrl must not be blank");
             }

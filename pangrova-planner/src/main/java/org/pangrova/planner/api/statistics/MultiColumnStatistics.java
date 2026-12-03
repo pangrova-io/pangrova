@@ -47,12 +47,12 @@ public record MultiColumnStatistics(
         }
     }
 
-    /** @return true when every predicate column is part of this column group. */
+    /** {@return true when every predicate column is part of this column group.} */
     public boolean covers(Collection<String> predicateColumns) {
         return columns.containsAll(predicateColumns);
     }
 
-    /** @return true when a usable n-distinct estimate is available. */
+    /** {@return true when a usable n-distinct estimate is available.} */
     public boolean hasNdistinct() {
         return combinedNdv > 0;
     }

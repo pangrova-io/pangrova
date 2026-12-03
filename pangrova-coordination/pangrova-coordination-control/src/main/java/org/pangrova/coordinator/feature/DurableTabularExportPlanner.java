@@ -1,0 +1,383 @@
+/*
+
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.pangrova.coordinator.feature;
+
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
+import org.pangrova.generation.api.graph.GenerationStageGraph;
+
+import com.google.protobuf.ByteString;
+import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Type;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
+import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.page.GenerationPage;
+import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.ai.control.feature.CatalogExportRequest;
+import org.pangrova.ai.control.enums.CatalogExportKind;
+import org.pangrova.planner.generation.GenerationPlan;
+import org.pangrova.planner.generation.TabularExportPlanBuilder;
+import org.pangrova.protocol.v2.ArtifactWriteBinding;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.TabularOutputCohort;
+import org.pangrova.protocol.v2.OperatorResourceRequirement;
+import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.security.api.enums.Privilege;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+import static org.pangrova.common.validation.Preconditions.requireText;
+
+/** Shared single-source, secure relational Native export planner. */
+final class DurableTabularExportPlanner {
+
+    private static final int MAX_ATTEMPTS = 5;
+    private static final long MEMORY_BYTES = 1024L * 1024 * 1024;
+    private static final long SPILL_BYTES = 4L * 1024 * 1024 * 1024;
+    private static final long TIMEOUT_MILLIS = Duration.ofHours(1).toMillis();
+
+    private final SnapshotGenerationSplitPlanner splitPlanner;
+    private final String baseArtifactUri;
+    private final ProtectedSourceSchemaVerifier sourceSchemaVerifier;
+    private final CatalogRegistry catalogs;
+
+    /** Uses actual pinned connector splits and the sole durable artifact store. */
+    DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
+            String baseArtifactUri, CatalogRegistry catalogRegistry) {
+        this.splitPlanner = Objects.requireNonNull(splitPlanner, "splitPlanner must not be null");
+        if (baseArtifactUri == null || baseArtifactUri.isBlank()) {
+            throw new IllegalArgumentException("baseArtifactUri must not be blank");
+        }
+        this.baseArtifactUri = baseArtifactUri.replaceAll("/+$", "");
+        this.sourceSchemaVerifier = new ProtectedSourceSchemaVerifier(catalogRegistry);
+        this.catalogs = Objects.requireNonNull(catalogRegistry);
+    }
+
+    /** Validate configured storage scope before creating a durable connector hold. */
+    void validateTrainingStorage(QualifiedTableName source, ConnectorSession session) {
+        TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
+    }
+
+    /** Creates or reuses one exact immutable export job. */
+    Prepared prepare(
+            ExportDefinition feature,
+            String sourceSnapshot,
+            ConnectorSession connectorSession,
+            String requestedBy,
+            AuthorizedRelation compiled) {
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, null);
+    }
+
+    /** Training publication supplies its admitted catalog deployment (null only for legacy definitions). */
+    Prepared prepare(
+            ExportDefinition feature,
+            String sourceSnapshot,
+            ConnectorSession connectorSession,
+            String requestedBy,
+            AuthorizedRelation compiled,
+            String expectedCatalogSha256) {
+        Objects.requireNonNull(feature, "feature must not be null");
+        Objects.requireNonNull(connectorSession, "connectorSession must not be null");
+        requireText(sourceSnapshot, "sourceSnapshot");
+        requireText(requestedBy, "requestedBy");
+        var source = parseSource(feature.sourceTable());
+        if (!feature.tenantId().equals(connectorSession.getProperties().get("tenant_id"))
+                || !requestedBy.equals(connectorSession.getUser())
+                || compiled.sources().size() != 1
+                || !compiled.sources().get(0).qualifiedName().equals(source.toString())) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Tabular export must bind the current authenticated principal, tenant and exact compiled source");
+        }
+        var deployment = feature.kind() == CatalogExportKind.TRAINING_DATASET
+                ? RetainedCatalogDeployment.open(catalogs, source.catalog(), feature.tenantId())
+                        .requireExpected(expectedCatalogSha256)
+                : null;
+        var sourcePlan = planSource(source, sourceSnapshot, connectorSession, compiled, deployment);
+        var storageScope = sourcePlan.storageScope();
+        var splits = sourcePlan.splits();
+        String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
+        var allocation = storageScope == null ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
+                : TrainingExportPartitionPlanner.plan(compiled, splits);
+        GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes());
+        DeferredAuthorizationScope authorizationScope = authorizationScope(feature, compiled);
+        var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
+        String physicalSchemaSha256 = physicalSchema == null ? ""
+                : Sha256Digests.sha256Hex(physicalSchema.toByteArray());
+        ExportIdentity identity = exportIdentity(feature, sourceSnapshot, requestedBy, compiled,
+                authorizationScope, storageScopeDigest, physicalSchemaSha256,
+                allocation.map(TrainingExportPartitionPlanner.Allocation::sha256).orElse("fixed-topology"));
+        ArtifactWriteBinding output = outputBinding(
+                plan, identity.artifactId(), identity.generation(), identity.sourceId(),
+                sourceSnapshot, identity.stagingUri(), identity.dependencies());
+        ArtifactStorageAuthority storage = null;
+        if (storageScope != null) {
+            storage = TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession, identity.stagingUri());
+            requireStorageDeployment(storage, deployment);
+            if (!storage.getCatalog().equals(storageScope.getCatalog())
+                    || storage.getRequireS3Version() != storageScope.getRequireS3Version()) {
+                throw validation("Training Dataset storage deployment changed during export preparation");
+            }
+            output = output.toBuilder().setStorageAuthority(storage)
+                    .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
+                    .setTabularOutputSchema(physicalSchema)
+                    .build();
+        }
+        var sinkBuilder = OperatorBinding.newBuilder()
+                .setPlanNodeId(plan.planNodeId())
+                .setCapability(plan.capability())
+                .setOutputArtifact(output);
+        if (storage != null) {
+            // This is a durable per-attempt transfer allowance, not a memory/spill allocation.
+            // Native writes sequential bounded IPC streams and a single accepted page cohort.
+            sinkBuilder.setResources(OperatorResourceRequirement.newBuilder()
+                    .setObjectStoreReadBytes(MEMORY_BYTES)
+                    .setObjectStoreWriteBytes(TabularOutputCohortContract.MAX_PAGE_WRITE_BYTES));
+        }
+        OperatorBinding sink = sinkBuilder.build();
+        var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), source.toString(),
+                splits, sink, MAX_ATTEMPTS, allocation);
+        List<GenerationPage> pages = prepared.pages();
+        Instant now = Instant.now();
+        GenerationJob job = buildJob(
+                identity, sourceSnapshot, plan, pages.size(), now);
+        GenerationDispatchSpec dispatch = dispatchSpec(
+                identity, prepared.graph(), requestedBy, authorizationScope);
+        CatalogExportRequest request = exportRequest(feature, identity, requestedBy, now);
+        if (deployment != null) deployment.verifyCurrent();
+        return new Prepared(request, job, dispatch, pages, storage);
+    }
+
+    private SourcePlan planSource(QualifiedTableName source, String sourceSnapshot, ConnectorSession session,
+            AuthorizedRelation compiled, RetainedCatalogDeployment deployment) {
+        if (deployment == null) {
+            sourceSchemaVerifier.verify(source, sourceSnapshot, session, compiled);
+            return new SourcePlan(splitPlanner.enumerate(source, sourceSnapshot, session), null);
+        }
+        var selected = compiled.sources().get(0).readBinding().orElseThrow(
+                () -> validation("Training materialization lacks its exact compiled source selection"));
+        ProtectedSourceSchemaVerifier.verifySelected(source, selected, compiled);
+        var storageScope = TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
+        requireStorageDeployment(storageScope, deployment);
+        return new SourcePlan(splitPlanner.enumerateSelected(source, sourceSnapshot, session, selected, deployment),
+                storageScope);
+    }
+
+    private record SourcePlan(List<GenerationSplit> splits, ArtifactStorageAuthority storageScope) {
+        private SourcePlan {
+            splits = List.copyOf(splits);
+        }
+    }
+
+    private static void requireStorageDeployment(ArtifactStorageAuthority storage,
+            RetainedCatalogDeployment deployment) {
+        if (!deployment.fingerprint().equals(Sha256Digests.sha256Hex(storage.getCatalog().toByteArray()))) {
+            throw validation("Training Dataset storage scope differs from its admitted source deployment");
+        }
+    }
+
+    static NamedStruct trainingOutputSchema(AuthorizedRelation compiled) {
+        try {
+            var plan = SubstraitPlanCodec.parse(compiled.planBytes());
+            if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
+                throw validation("Training export requires exactly one canonical relational root");
+            }
+            var schema = SubstraitRelationLayout.rootSchema(plan.getRelations(0).getRoot());
+            if (!schema.getNamesList().equals(compiled.outputNames())
+                    || schema.getStruct().getNullability() != Type.Nullability.NULLABILITY_REQUIRED) {
+                throw validation("Training physical schema differs from compiled projection");
+            }
+            return schema;
+        } catch (java.io.IOException invalidPlan) {
+            throw validation("Training export physical schema cannot be decoded");
+        }
+    }
+
+    private ExportIdentity exportIdentity(
+            ExportDefinition feature, String sourceSnapshot, String principal, AuthorizedRelation compiled,
+            DeferredAuthorizationScope authorizationScope, String storageScopeDigest, String physicalSchemaSha256,
+            String allocationDigest) {
+        String tenantId = feature.tenantId();
+        String artifactId = feature.artifactId();
+        String generation = Sha256Digests.sha256Hex(
+                (feature.definitionSha256() + "\n" + sourceSnapshot + "\n" + principal
+                        + "\n" + compiled.effectivePlanDigest() + "\n"
+                        + Sha256Digests.sha256Hex(compiled.planBytes()) + "\n" + compiled.stageGraph().sha256()
+                        + "\n" + DeferredAuthorizationScopeCodec.sha256(authorizationScope)
+                        + (storageScopeDigest.isEmpty() ? "" : "\ntraining-storage-v1:" + storageScopeDigest
+                                + "\ntraining-tabular-output-ordered-chunks-v1"
+                                + "\ntraining-output-schema-v1:" + physicalSchemaSha256
+                                + "\ntraining-partition-allocation-v1:" + allocationDigest))
+                        .getBytes(StandardCharsets.UTF_8));
+        String tenantScope = Sha256Digests.sha256Hex(tenantId).substring(0, 32);
+        String artifactDigest = Sha256Digests.sha256Hex(artifactId);
+        String jobId = "tabular-export:tenant-" + tenantScope + ":"
+                + artifactDigest.substring(0, 32) + ":" + generation;
+        String stagingUri = baseArtifactUri + "/v2/tenants/" + tenantScope
+                + "/exports/" + artifactDigest + "/generation-" + generation;
+        GenerationDependencySet dependencies = physicalSchemaSha256.isEmpty()
+                ? GenerationDependencySet.sourceSnapshot(feature.sourceTable(), sourceSnapshot)
+                : GenerationDependencySet.sourceSnapshotWithOutputSchema(
+                        feature.sourceTable(), sourceSnapshot, physicalSchemaSha256);
+        return new ExportIdentity(
+                tenantId, feature.sourceTable(), artifactId, generation,
+                jobId, stagingUri, dependencies);
+    }
+
+    private static GenerationJob buildJob(
+            ExportIdentity identity,
+            String sourceSnapshot,
+            GenerationPlan plan,
+            int pageCount,
+            Instant now) {
+        GenerationJobState state = pageCount == 0
+                ? GenerationJobState.READY_TO_PUBLISH
+                : GenerationJobState.QUEUED;
+        return new GenerationJob(
+                identity.tenantId(), identity.jobId(), identity.artifactId(),
+                GenerationOutputTypeIds.TABULAR_EXPORT, identity.generation(), identity.sourceId(),
+                sourceSnapshot, GenerationExecutionKind.EXPORT, identity.dependencies(),
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, identity.stagingUri(),
+                plan.format().getFormatId(), plan.format().getMajorVersion(),
+                plan.format().getMinorVersion(), HexFormat.of().formatHex(
+                        plan.format().getSchemaSha256().toByteArray()),
+                plan.format().getWriterBuildId(), "", identity.jobId(), pageCount, 0,
+                state, 0, now, now, now);
+    }
+
+    private static GenerationDispatchSpec dispatchSpec(
+            ExportIdentity identity,
+            GenerationStageGraph graph,
+            String requestedBy,
+            DeferredAuthorizationScope authorizationScope) {
+        return GenerationDispatchSpecFactory.create(
+                identity.jobId(), graph,
+                identity.tenantId(), requestedBy, authorizationScope,
+                new GenerationDispatchSpec.ResourceGrant(
+                        MEMORY_BYTES, 1, SPILL_BYTES, TIMEOUT_MILLIS));
+    }
+
+    static DeferredAuthorizationScope authorizationScope(
+            ExportDefinition feature, AuthorizedRelation compiled) {
+        var permissions = new java.util.ArrayList<>(compiled.requireReadPermissions());
+        var target = new DeferredAuthorizationScope.TablePermission(
+                new QualifiedTableName(feature.catalog(), feature.schema(), feature.name()),
+                Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE,
+                DeferredAuthorizationScope.PolicySnapshot.empty());
+        permissions.add(target);
+        return new DeferredAuthorizationScope(permissions, java.util.Optional.empty());
+    }
+
+    private static CatalogExportRequest exportRequest(
+            ExportDefinition feature,
+            ExportIdentity identity,
+            String requestedBy,
+            Instant now) {
+        return new CatalogExportRequest(
+                identity.tenantId(), feature.kind(),
+                feature.catalog(), feature.schema(), feature.name(), feature.version(), identity.generation(),
+                identity.artifactId(), identity.jobId(), identity.dependencies().sha256(),
+                requestedBy, now);
+    }
+
+    private static ArtifactWriteBinding outputBinding(
+            GenerationPlan plan, String artifactId, String generation,
+            String sourceId, String snapshot, String stagingUri,
+            GenerationDependencySet dependencies) {
+        ArtifactWriteBinding.Builder output = ArtifactWriteBinding.newBuilder()
+                .setArtifactId(artifactId)
+                .setArtifactType(GenerationOutputTypeIds.TABULAR_EXPORT)
+                .setGeneration(generation)
+                .setSourceId(sourceId)
+                .setSourceSnapshot(snapshot)
+                .setStagingUri(stagingUri)
+                .setFormat(plan.format())
+                .setExecutionKind(org.pangrova.protocol.v2.ArtifactExecutionKind
+                        .ARTIFACT_EXECUTION_KIND_EXPORT)
+                .setDependencySetChecksum(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(
+                                HexFormat.of().parseHex(dependencies.sha256()))))
+                .setEmptyPartitionPolicy(
+                        org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy
+                                .ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS);
+        dependencies.dependencies().forEach(dependency -> output.addDependencies(
+                org.pangrova.protocol.v2.ArtifactDependency.newBuilder()
+                        .setKind(dependency.kind())
+                        .setId(dependency.id())
+                        .setVersion(dependency.version())));
+        return output.build();
+    }
+
+    private static org.pangrova.connector.api.metadata.table.QualifiedTableName parseSource(
+            String source) {
+        String[] parts = source.split("\\.", -1);
+        if (parts.length != 3 || java.util.Arrays.stream(parts).anyMatch(String::isBlank)) {
+            throw validation("Tabular export source must be catalog.schema.table");
+        }
+        return new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                parts[0], parts[1], parts[2]);
+    }
+
+    private static PangrovaException validation(String message) {
+        return new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE, message);
+    }
+
+    record ExportDefinition(String tenantId, CatalogExportKind kind, String catalog, String schema,
+                            String name, long version, String sourceTable,
+                            String definitionSha256, String artifactId) {}
+
+    record Prepared(CatalogExportRequest request, GenerationJob job, GenerationDispatchSpec dispatch,
+                    List<GenerationPage> pages, ArtifactStorageAuthority storageAuthority) {}
+
+    private record ExportIdentity(
+            String tenantId,
+            String sourceId,
+            String artifactId,
+            String generation,
+            String jobId,
+            String stagingUri,
+            GenerationDependencySet dependencies) {}
+}

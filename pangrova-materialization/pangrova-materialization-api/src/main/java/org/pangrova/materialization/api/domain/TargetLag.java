@@ -8,9 +8,9 @@ import java.time.Instant;
  *
  * <p>Target lag is a staleness objective, not a refresh interval. Manual
  * objects have no target lag at all; the ambiguous {@code PT0S} convention is
- * rejected.
+ * rejected.</p>
  *
- * @param value positive freshness target
+ * @param value positive whole-millisecond freshness target
  */
 public record TargetLag(Duration value) {
 
@@ -25,6 +25,9 @@ public record TargetLag(Duration value) {
         }
         if (value.compareTo(MAX_TARGET_LAG) > 0) {
             throw new IllegalArgumentException("target lag must not exceed 365 days");
+        }
+        if (!value.equals(Duration.ofMillis(value.toMillis()))) {
+            throw new IllegalArgumentException("target lag must be an exact whole number of milliseconds");
         }
     }
 

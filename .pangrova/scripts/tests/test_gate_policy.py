@@ -142,6 +142,17 @@ class GitGateTest(unittest.TestCase):
         self.assertEqual([outputs[key] for key in ('runtime', 'native', 'performance')],
                          ['true', 'false', 'true'])
 
+    def test_deleted_or_renamed_python_inputs_keep_sdk_validation(self):
+        name = 'pangrova-client/pangrova-client-python/README.md'
+        self.commit_file(name)
+        self.base = self.git('rev-parse', 'HEAD').strip()
+        (self.root / 'docs').mkdir()
+        self.git('mv', name, 'docs/retired.md')
+        self.git('commit', '-qm', 'rename')
+        output = self.selection()
+        self.assertEqual(output.returncode, 0, output.stderr)
+        self.assertIn('python_sdk=true', output.stdout)
+
     def test_missing_base_fails_instead_of_reporting_no_changes(self):
         self.assertNotEqual(self.selection(base='missing-base').returncode, 0)
 
@@ -238,7 +249,38 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertRegex(workflow, r'native-runtime,full-regression verify')
         self.assertNotIn('-Pcoverage', workflow)
         self.assertNotIn('diff-coverage-check.sh', workflow)
-        self.assertEqual(workflow.count('verify -Pstatic-analysis'), 1)
+        static = workflow.split('  static-analysis:\n', 1)[1].split('\n  validation:', 1)[0]
+        self.assertIn("if: needs.change-scope.outputs.runtime == 'true'", static)
+        steps = (
+            "java-version: '21'",
+            'python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py',
+            "mvn -B -pl '!pangrova-native-bundle' checkstyle:check",
+            "java-version: '17'",
+            "mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle'",
+        )
+        for step in steps:
+            self.assertEqual(static.count(step), 1)
+        self.assertEqual([static.index(step) for step in steps],
+                         sorted(static.index(step) for step in steps))
+        self.assertNotIn('checkstyle.skip', static)
+        self.assertNotIn('spotbugs.skip', static)
+        self.assertNotIn('continue-on-error', static)
+        summary = config.find('.//module[@name="SummaryJavadoc"]/property[@name="violateExecutionOnNonTightHtml"]')
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary.get('value'), 'true')
+        self.assertIsNone(config.find('.//module[@name="JavadocStyle"]'))
+        pom = ET.parse(ROOT / 'pom.xml')
+        namespace = {'m': 'http://maven.apache.org/POM/4.0.0'}
+        self.assertEqual(pom.find('m:properties/m:maven.compiler.source', namespace).text, '17')
+        self.assertEqual(pom.find('m:properties/m:maven.compiler.target', namespace).text, '17')
+        profile = pom.find("m:profiles/m:profile[m:id='spotbugs-analysis']", namespace)
+        self.assertIsNotNone(profile)
+        self.assertEqual(
+            [plugin.find('m:artifactId', namespace).text
+             for plugin in profile.findall('m:build/m:plugins/m:plugin', namespace)],
+            ['spotbugs-maven-plugin'])
+        self.assertEqual(
+            [goal.text for goal in profile.findall('.//m:goals/m:goal', namespace)], ['check'])
 
     def test_native_jobs_take_their_toolchain_from_the_verified_action(self):
         action = (ROOT / '.github/actions/setup-native-build/action.yml').read_text()
@@ -267,14 +309,14 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('setup-native-asan-env.sh --check-tools',
                       SANITIZER_WORKFLOW.read_text())
         self.assertIn('20 GB', action)
-        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml', 'release.yml'):
+        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml'):
             workflow = (ROOT / '.github/workflows' / workflow_name).read_text()
             # A whole Velox tree exceeds the 10 GB repository cache limit and a
             # cold build exceeds the runner disk; cache only the install prefixes.
             self.assertIn('~/.pangrova/velox/deps-install', workflow, workflow_name)
             self.assertIn('~/.cache/ccache', workflow, workflow_name)
             self.assertNotRegex(workflow, r'\n\s+~/\.pangrova/velox\n', workflow_name)
-        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml', 'release.yml'):
+        for workflow_name in ('native-sanitizer.yml', 'native-platform.yml'):
             workflow = (ROOT / '.github/workflows' / workflow_name).read_text()
             matches = list(re.finditer(r'\n  [a-z][a-z0-9-]*:\n', workflow))
             jobs = [workflow[m.end():(matches[index + 1].start() if index + 1 < len(matches)
@@ -327,7 +369,63 @@ class StructuralPolicyTest(unittest.TestCase):
         sanitizer = SANITIZER_WORKFLOW.read_text()
         action_path = ROOT / '.github/actions/run-native-step/action.yml'
         action = action_path.read_text()
-        self.assertEqual(platform.count('uses: ./.github/actions/run-native-step'), 5)
+        # Every actual native diagnostic step is mandatory and remains individually identifiable.
+        # The pinned OSS component is additional coverage, not a replacement for any old stage.
+        expected = {
+            'Build canonical prerequisite packages': (
+                'macos-native-core', 'macOS Native prerequisite build failed',
+                'PANGROVA_NATIVE_BUILD_PHASE=dependencies bash pangrova-worker-native/bin/setup-native-build-env.sh'),
+            'Build Velox and Arrow Flight from verified prerequisites': (
+                'macos-native-sdk', 'macOS Native SDK build failed',
+                'SKIP_DEPS=1 PANGROVA_NATIVE_BUILD_PHASE=prepared-velox bash pangrova-worker-native/bin/setup-native-build-env.sh'),
+            'CMake configure': (
+                'native-configure', 'CMake configure failed',
+                'source ~/.pangrova/env.sh\ncmake --preset dev-release'),
+            'Qualify pinned Native OSS SDK component': (
+                'native-oss-sdk', 'Native OSS component qualification failed',
+                'cmake --build build --target pangrova_oss_range_qualification'),
+            'CMake build': (
+                'native-build', 'Native CMake build failed', 'cmake --build build --target all'),
+            'Run native tests (GTest via CTest)': (
+                'native-tests', 'Native tests failed',
+                'python3 bin/run-native-tests.py --prepared-java "$RUNNER_TEMP/native-java-fixture" '
+                '-- --output-junit test-results.xml'),
+        }
+        diagnostics = {}
+        for step in re.split(r'(?m)^      - name: ', platform)[1:]:
+            name, body = step.split('\n', 1)
+            if 'uses: ./.github/actions/run-native-step' in body:
+                self.assertNotIn(name, diagnostics)
+                diagnostics[name] = body
+        self.assertEqual(set(diagnostics), set(expected))
+        self.assertEqual(platform.count('uses: ./.github/actions/run-native-step'), len(expected))
+        for name, (log, title, command) in expected.items():
+            with self.subTest(step=name):
+                body = diagnostics[name]
+                self.assertIn(f'log: {log}\n', body)
+                self.assertIn(f'title: {title}\n', body)
+                declared = re.search(r'(?m)^          command: (?:\|\n((?:            .*\n)+)|([^\n]+)\n)', body)
+                self.assertIsNotNone(declared)
+                executed = (declared.group(1) or declared.group(2)).replace('\\' + '\n', ' ')
+                self.assertEqual('\n'.join(' '.join(line.split()) for line in executed.splitlines()), command)
+                self.assertNotRegex(body, r'(?m)^\s*continue-on-error:')
+        oss = diagnostics['Qualify pinned Native OSS SDK component']
+        self.assertRegex(oss, r"(?m)^        if: runner.os == 'Linux'$")
+        self.assertIn('working-directory: pangrova-worker-native', oss)
+        self.assertLess(platform.index('name: CMake configure'), platform.index(
+            'name: Qualify pinned Native OSS SDK component'))
+        self.assertLess(platform.index('name: Qualify pinned Native OSS SDK component'), platform.index(
+            'name: Seal actual Native OSS qualification artifacts'))
+        self.assertLess(platform.index('name: Upload same-run Native OSS qualification artifacts'), platform.index(
+            'name: CMake build'))
+        self.assertIn('cp "$RUNNER_TEMP/native-oss-sdk.log" "$artifact/qualification.log"', platform)
+        self.assertIn('sha256sum -c SHA256SUMS', platform)
+        oss_upload = platform.split('name: Upload same-run Native OSS qualification artifacts', 1)[1].split(
+            'name: CMake build', 1)[0]
+        self.assertRegex(oss_upload, r"(?m)^        if: runner.os == 'Linux'$")
+        self.assertNotRegex(oss_upload, r'(?m)^\s*continue-on-error:')
+        self.assertIn('if-no-files-found: error', oss_upload)
+        self.assertIn('path: pangrova-worker-native/build/oss-range-qualification/artifact/', oss_upload)
         for log in ('native-setup', 'native-asan-setup', 'native-asan-restore',
                     'native-lance', 'native-sanitizer-configure', 'native-sanitizer-build',
                     'native-sanitizer-tests'):
@@ -335,26 +433,33 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('bash -e -o pipefail -c "$STEP_COMMAND"', action)
         self.assertIn("'--- error diagnostics ---'", action)
         self.assertIn('working-directory: ${{ inputs.working-directory }}', action)
+        self.assertIn('log="$RUNNER_TEMP/${LOG_NAME}.log"', action)
+        self.assertIn('tee "$log"', action)
+        self.assertIn('>> "$GITHUB_STEP_SUMMARY"', action)
+        self.assertIn("printf '::error::%s\\n'", action)
+        self.assertTrue(action.rstrip().endswith('exit 1'))
 
-    def test_macos_release_builds_dependencies_before_lance_and_configure(self):
+    def test_release_keeps_production_abi_and_reuses_tested_macos_artifacts(self):
         release = (ROOT / '.github/workflows/release.yml').read_text()
         native = release.split('  native-build:\n', 1)[1].split('\n  release:', 1)[0]
-        steps = re.split(r'\n      - ', native)
-        tools = next(index for index, step in enumerate(steps)
-                     if 'uses: ./.github/actions/setup-native-build' in step)
-        setup = [(index, step) for index, step in enumerate(steps)
-                 if re.search(r'^\s+run: ./pangrova-worker-native/bin/'
-                              r'setup-native-build-env\.sh\s*$', step, re.MULTILINE)]
-        self.assertEqual(len(setup), 1, 'Release must run the full dependency bootstrap')
-        index, step = setup[0]
-        self.assertIn('if: "!matrix.platform.docker-build"', step)
-        lance = next(index for index, step in enumerate(steps)
-                     if 'run: ./pangrova-worker-native/bin/build-lance-ffi.sh' in step)
-        configure = next(index for index, step in enumerate(steps)
-                         if 'cmake --preset dev-release' in step)
-        self.assertLess(tools, index)
-        self.assertLess(index, lance)
-        self.assertLess(lance, configure)
+        self.assertIn('needs: validation', native)
+        self.assertIn('name: native-library-${{ matrix.platform.name }}', native)
+        self.assertIn('name: native-bundle-${{ matrix.platform.classifier }}', native)
+        self.assertEqual(2, native.count("if: runner.os == 'macOS'"))
+        self.assertEqual(2, native.count('digest-mismatch: error'))
+        self.assertNotIn('setup-native-build-env.sh', native)
+        self.assertNotIn('cmake --preset dev-release', native)
+        self.assertIn('deploy/docker/Dockerfile.native-build', native)
+        self.assertIn('--target output', native)
+        docker = (ROOT / 'deploy/docker/Dockerfile.native-build').read_text()
+        self.assertIn('-DPANGROVA_PRODUCTION_BUILD=ON', docker)
+        self.assertIn('package-native-lib.sh --production', docker)
+        self.assertIn('mvn -B -Pnative-runtime -DskipTests', native)
+        self.assertIn('package-release.py assemble', native)
+        for platform in scope.NATIVE_PLATFORMS:
+            self.assertIn(f"name: {platform['name']}\n", native)
+            self.assertIn(f"runner: {platform['runner']}\n", native)
+            self.assertIn(f"classifier: {platform['classifier']}\n", native)
 
     def test_daily_tests_exclude_end_to_end_suites(self):
         pom = (ROOT / 'pom.xml').read_text()
@@ -395,8 +500,26 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertNotIn('pangrova/pangrova:latest', production)
         for property_name, variable in [('pangrova.e2e.image', 'PANGROVA_E2E_IMAGE'),
                                         ('pangrova.e2e.image-id', 'PANGROVA_E2E_IMAGE_ID')]:
-            # Full regression and the isolated owner suites both require this identity.
-            self.assertEqual(production.count(f'-D{property_name}="${variable}"'), 2)
+            # Capture, full regression and isolated owner suites all require this identity.
+            self.assertEqual(production.count(f'-D{property_name}="${variable}"'), 3)
+
+    def test_native_capability_capture_precedes_existing_comparison_gates(self):
+        native = (WORKFLOWS / 'native-platform.yml').read_text()
+        self.assertLess(native.index('name: CMake build'), native.index('name: Capture actual Native function catalogue'))
+        self.assertLess(native.index('name: Retain current-source Native function catalogue'),
+                        native.index('name: Run native tests (GTest via CTest)'))
+        self.assertIn('"$exporter" --catalogue > "$capture/actual-native-catalogue.bin"', native)
+        workflow = (WORKFLOWS / 'ci.yml').read_text()
+        production = workflow.split('  production-regression:\n', 1)[1].split('\n  tpch-performance:', 1)[0]
+        self.assertLess(production.index('name: Configure real FILE SQL acceptance'),
+                        production.index('name: Capture actual packaged Worker capability handshake'))
+        self.assertLess(production.index('name: Retain current-source packaged Worker capability inventory'),
+                        production.index('name: Run full regression'))
+        self.assertIn('-Dtest=NativeCapabilityHandshakeE2ETest -DfailIfNoTests=true', production)
+        self.assertIn('-Dpangrova.e2e.native-inventory-output="$capture/actual-native-capability-inventory.bin"', production)
+        self.assertNotIn('src/test/resources/capability-contracts/actual-native-capability-inventory.bin', production)
+        self.assertIn('mvn -B -Pnative-runtime,full-regression verify', production)
+        self.assertNotIn('continue-on-error', production)
 
     def test_production_cache_uses_the_canonical_dependency_stage_and_trusted_writer(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
@@ -454,11 +577,46 @@ class StructuralPolicyTest(unittest.TestCase):
                 self.assertIn('-Dpackaging=jar', install)
 
 
+class PythonScopeTest(unittest.TestCase):
+    def test_python_package_examples_docs_and_contract_changes_select_sdk(self):
+        paths = [
+            'pangrova-client/pangrova-client-python/src/pangrova/client.py',
+            'pangrova-client/pangrova-client-python/pyproject.toml',
+            'pangrova-client/pangrova-client-python/README.md',
+            'pangrova-client/pangrova-client-python/tests/test_flight.py',
+            'pangrova-client/pangrova-client-python/acceptance/live.py',
+            'examples/python/pangrova-sdk.ipynb',
+            'docs/getting-started/clients/python.md',
+            'docs/getting-started/clients/python-training.md',
+            '.pangrova/scripts/test-python-sdk.sh',
+            '.github/workflows/ci.yml',
+            'pangrova-protocol/src/main/java/example/QueryStatus.java',
+            'pangrova-server/pangrova-server-coordinator/src/main/java/example/Query.java',
+            'unknown-build-input.lock',
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertTrue(scope.needs_python_sdk([path]))
+        self.assertFalse(scope.needs_python_sdk([]))
+        self.assertFalse(scope.needs_python_sdk(['README.md', 'docs/architecture/overview.md']))
+
+    def test_python_ci_job_is_parallel_and_uses_required_matrix(self):
+        workflow = (WORKFLOWS / 'ci.yml').read_text()
+        job = workflow.split('  python-sdk:\n', 1)[1].split('  iceberg-sdk:\n', 1)[0]
+        self.assertIn("needs: change-scope", job)
+        self.assertIn("if: needs.change-scope.outputs.python_sdk == 'true'", job)
+        self.assertIn("python-version: ['3.10', '3.12']", job)
+        self.assertIn('bash .pangrova/scripts/test-python-sdk.sh', job)
+        self.assertNotIn('continue-on-error', job)
+        aggregate = workflow.split('  validation:\n', 1)[1]
+        self.assertIn('jmh-benchmarks, python-sdk]', aggregate)
+
 class RuntimeScopeTest(unittest.TestCase):
     def test_native_fixture_bootstrap_selects_native_checks(self):
         for path in ('.pangrova/scripts/setup-macos-native-test-docker.sh',
                      '.pangrova/scripts/setup-macos-native-test-docker.yaml',
-                     '.pangrova/scripts/linux-asan-stage.sh'):
+                     '.pangrova/scripts/linux-asan-stage.sh',
+                     '.pangrova/scripts/record-native-capability-capture.py'):
             with self.subTest(path=path):
                 self.assertTrue(scope.needs_runtime([path]))
                 self.assertTrue(scope.needs_native_checks([path]))
@@ -488,6 +646,7 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertEqual(outputs['runtime'], 'true')
         self.assertEqual(outputs['native'], 'true')
         self.assertEqual(outputs['performance'], 'false')
+        self.assertEqual(outputs['python_sdk'], 'true')
         matrix = [json.loads(outputs['linux_native']), *json.loads(outputs['native_matrix'])]
         self.assertEqual({item['classifier'] for item in matrix},
                          {'linux-x86_64', 'linux-aarch_64', 'osx-x86_64', 'osx-aarch_64'})
@@ -502,8 +661,8 @@ class RuntimeScopeTest(unittest.TestCase):
 
     def test_native_fixture_jobs_prepare_java_before_building(self):
         action = (ROOT / '.github/actions/prepare-native-java-fixture/action.yml').read_text()
-        steps = ('actions/cache/restore@', 'uses: ./.github/actions/restore-iceberg-sdk',
-                 '--prepare-java ', 'actions/cache/save@')
+        steps = ('actions/cache/restore@', '--prepare-java ', 'actions/cache/save@')
+        self.assertNotIn('restore-iceberg-sdk', action)
         positions = [action.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         native = (WORKFLOWS / 'native-platform.yml').read_text().split('  native-build:\n', 1)[1]
@@ -515,29 +674,29 @@ class RuntimeScopeTest(unittest.TestCase):
                                 job.index('Setup native build environment'))
                 self.assertIn('--prepared-java "$RUNNER_TEMP/native-java-fixture"', job)
 
-    def test_runtime_validation_shares_the_tested_iceberg_sdk(self):
+    def test_runtime_validation_uses_verified_official_iceberg_release(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         jobs = dict(re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)',
                                workflow.split('\njobs:\n', 1)[1], re.MULTILINE | re.DOTALL))
         producer = jobs['iceberg-sdk']
         self.assertIn("if: needs.change-scope.outputs.runtime == 'true'", producer)
-        self.assertLess(producer.index('/setup-iceberg-sdk'), producer.index('actions/upload-artifact@'))
-        self.assertEqual(workflow.count('uses: ./.github/actions/setup-iceberg-sdk'), 1)
-        self.assertIn('name: pinned-iceberg-sdk', producer)
-        self.assertIn('if-no-files-found: error', producer)
+        self.assertIn('actions/setup-java@', producer)
+        self.assertIn('bash .pangrova/scripts/verify-iceberg-release.sh', producer)
+        self.assertNotIn('continue-on-error', producer)
+        self.assertNotIn('actions/upload-artifact@', producer)
         for name in ('linux-native', 'native-build', 'native-sanitizers', 'java-build', 'static-analysis',
                      'production-image', 'production-regression', 'jmh-benchmarks', 'validation'):
             with self.subTest(name=name):
                 self.assertIn('iceberg-sdk', re.search(r'^    needs: .*', jobs[name], re.MULTILINE)[0])
-        restore = (ROOT / '.github/actions/restore-iceberg-sdk/action.yml').read_text()
-        self.assertIn('name: pinned-iceberg-sdk', restore)
-        self.assertIn('digest-mismatch: error', restore)
-        self.assertIn('pangrova.contexts.iceberg-sdk=$RUNNER_TEMP/pangrova-iceberg-sdk',
-                      jobs['production-image'])
-        self.assertIn('--allow "fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk"',
-                      jobs['production-image'])
+        self.assertNotIn('restore-iceberg-sdk', workflow)
+        self.assertNotIn('contexts.iceberg-sdk', jobs['production-image'])
+        self.assertNotIn('fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk', jobs['production-image'])
         self.assertNotIn('BUILDX_BAKE_ENTITLEMENTS_FS', jobs['production-image'])
         self.assertIn("needs.iceberg-sdk.result == 'success'", jobs['production-regression'])
+        docker = (ROOT / 'deploy/docker/Dockerfile').read_text()
+        self.assertNotIn('iceberg-sdk-build', docker)
+        self.assertNotIn('/pinned-iceberg/', docker)
+        self.assertNotIn('gradle-8.14.4', docker)
 
     def test_hosted_maven_builds_use_one_checksum_enforced_central_mirror(self):
         settings = ET.parse(ROOT / '.mvn/ci-settings.xml').getroot()
@@ -557,17 +716,39 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertLess(builder.index('ARG MAVEN_ARGS'), builder.index('RUN --mount=type=cache,target=/root/.m2'))
         self.assertNotIn('MAVEN_ARGS', runtime)
 
-    def test_pinned_iceberg_sdk_uses_bounded_gradle_repository_backoff(self):
-        script = (ROOT / '.pangrova/scripts/build-iceberg-sdk-candidate.sh').read_text()
-        # Gradle 8.14.4 dependency resolution has its own retry settings;
-        # the Maven Resolver configuration does not cover these invocations.
-        self.assertIn('-Dorg.gradle.internal.repository.max.tentatives=3', script)
-        self.assertIn('-Dorg.gradle.internal.repository.initial.backoff=30000', script)
-        self.assertEqual(script.count('"$gradle_bin" "${gradle_repository_args[@]}"'), 2)
-        self.assertIn('--no-daemon --max-workers=2', script)
-        self.assertIn(':iceberg-core:test --tests org.apache.iceberg.avro.TestFixedByteBufferWriter', script)
-        for module in ('api', 'bundled-guava', 'common', 'core', 'orc', 'parquet'):
-            self.assertEqual(script.count(f':iceberg-{module}:publishToMavenLocal'), 1)
+    def test_iceberg_release_has_exact_verified_maven_cohort(self):
+        script = (ROOT / '.pangrova/scripts/verify-iceberg-release.sh').read_text()
+        lock = (ROOT / '.pangrova/scripts/iceberg-release.sha512').read_text().splitlines()
+        modules = ('api', 'common', 'bundled-guava', 'core', 'aws', 'aliyun', 'orc', 'parquet', 'arrow', 'data')
+        expected_paths = {f'org/apache/iceberg/iceberg-{m}/1.12.0/iceberg-{m}-1.12.0.{ext}'
+                          for m in modules for ext in ('jar', 'pom')}
+        self.assertEqual(len(lock), len(expected_paths))
+        self.assertEqual({line.split()[1] for line in lock}, expected_paths)
+        self.assertTrue(all(re.fullmatch(r'[0-9a-f]{128}', line.split()[0]) for line in lock))
+        self.assertIn('mvn -N -B -C -ntp', script)
+        self.assertIn('maven-dependency-plugin:3.7.0:get', script)
+        self.assertIn('sha512sum --check --strict', script)
+        self.assertNotIn('publishToMavenLocal', script)
+        self.assertNotIn('git clone', script)
+        self.assertIn('<iceberg.version>1.12.0</iceberg.version>', (ROOT / 'pom.xml').read_text())
+
+    def test_pinned_iceberg_aws_sdk_and_runtime_share_one_cohort(self):
+        root_pom = (ROOT / 'pom.xml').read_text()
+        self.assertIn('<awssdk.version>2.54.17</awssdk.version>', root_pom)
+        self.assertIn('<artifactId>iceberg-aws</artifactId>', root_pom)
+        connector = (ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').read_text()
+        for artifact in ('iceberg-aws', 's3', 'sts', 'apache5-client', 'netty-nio-client'):
+            self.assertIn(f'<artifactId>{artifact}</artifactId>', connector)
+        self.assertNotIn('<artifactId>apache-client</artifactId>', connector)
+
+    def test_pinned_iceberg_oss_sdk_and_runtime_share_one_cohort(self):
+        root_pom = (ROOT / 'pom.xml').read_text()
+        self.assertIn('<iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>', root_pom)
+        connector = (ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').read_text()
+        for artifact in ('iceberg-aliyun', 'aliyun-sdk-oss'):
+            self.assertIn(f'<artifactId>{artifact}</artifactId>', root_pom)
+            self.assertIn(f'<artifactId>{artifact}</artifactId>', connector)
+        self.assertIn('<artifactId>aliyun-sdk-oss</artifactId>\n            <scope>provided</scope>', connector)
 
     def test_native_fixture_uses_bounded_maven_transport_backoff(self):
         action = (ROOT / '.github/actions/prepare-native-java-fixture/action.yml').read_text()
@@ -792,11 +973,10 @@ class RuntimeScopeTest(unittest.TestCase):
                  '.pangrova/scripts/proto-descriptors/canonical-v2.descriptor',
                  '.pangrova/scripts/stage-production-regression-native.sh',
                  '.pangrova/scripts/macos-native-stage.sh',
-                 '.pangrova/scripts/build-iceberg-sdk-candidate.sh',
+                 '.pangrova/scripts/verify-iceberg-release.sh',
+                 '.pangrova/scripts/iceberg-release.sha512',
                  '.pangrova/scripts/ci_change_scope.py', '.pangrova/modules.yaml',
                  '.github/workflows/ci.yml', '.github/workflows/release.yml',
-                 '.github/actions/setup-iceberg-sdk/action.yml',
-                 '.github/actions/restore-iceberg-sdk/action.yml',
                  '.github/actions/new-runtime-action/action.yml',
                  '.github/workflows/new-runtime-build.yml',
                  'config/checkstyle/checkstyle.xml', 'new-build-input.lock']
@@ -821,7 +1001,7 @@ class WorkflowPolicyTest(unittest.TestCase):
             source = (ROOT / 'pangrova-planner/src/test/java/org/pangrova/planner/analysis' / f'{name}.java').read_text()
             self.assertIn('.isRegularFile()', source)
             self.assertIn('.isEqualTo(expectedPlan)', source)
-        for name in ['SpiWiringVerificationTest', 'BootstrapReachabilityTest']:
+        for name in ['SpiReachabilityTest', 'BootstrapReachabilityTest']:
             source = (ROOT / 'pangrova-testing/pangrova-testing-integration-tests/src/test/java/'
                       'org/pangrova/testing/integration/e2e/arch' / f'{name}.java').read_text()
             self.assertNotIn('@Tag(', source)
@@ -837,7 +1017,16 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn('workflow_call:', self.workflow)
         self.assertIn('uses: ./.github/workflows/ci.yml', release)
         self.assertIn('needs: [native-build, validation]', release)
-        self.assertIn('name: release-native-bundle-', release)
+        self.assertIn('name: release-dist-', release)
+        self.assertIn('package-release.py collect', release)
+        publish = release.split('  publish:\n', 1)[1]
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", publish)
+        self.assertIn('needs: release', publish)
+        self.assertIn('sha256sum -c SHA256SUMS', publish)
+        self.assertIn('files: release-assets/*', publish)
+        self.assertIn('fail_on_unmatched_files: true', publish)
+        self.assertIn('workflow_dispatch:', release)
+        self.assertNotIn('contents: write', release.split('  publish:\n', 1)[0])
         self.assertNotIn('runner: macos-13', self.workflow + release)
 
     def test_reference_generator_is_manual_and_no_longer_a_pr_engine_gate(self):
@@ -851,7 +1040,8 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertIn("if: github.event_name != 'schedule' || vars.TPC_BENCHMARK_CONFIG_DIR != ''",
                       benchmark)
 
-    def result(self, runtime='false', performance='false', native=None, pr=True, overrides=None):
+    def result(self, runtime='false', performance='false', native=None, pr=True, overrides=None,
+               python_sdk=None, absent=()):
         # Execute the workflow's actual final-check program with synthetic GitHub
         # results. This verifies skip/failure semantics without copying its logic.
         final_job = self.workflow.split('  validation:\n', 1)[1]
@@ -859,11 +1049,14 @@ class WorkflowPolicyTest(unittest.TestCase):
         jobs = {name: {'result': 'success'} for name in
                 ['change-scope', 'lint', 'doc-consistency', 'dead-stub-detection',
                  'iceberg-sdk', 'static-analysis', 'linux-native', 'native-build', 'java-build', 'native-sanitizers',
-                 'production-image', 'production-regression', 'tpch-performance', 'jmh-benchmarks']}
+                 'production-image', 'production-regression', 'tpch-performance', 'jmh-benchmarks', 'python-sdk']}
         jobs['change-scope']['outputs'] = {'runtime': runtime, 'performance': performance,
-                                         'native': runtime if native is None else native}
+                                         'native': runtime if native is None else native,
+                                         'python_sdk': runtime if python_sdk is None else python_sdk}
         for name, result in (overrides or {}).items():
             jobs[name]['result'] = result
+        for name in absent:
+            jobs.pop(name)
         return subprocess.run([sys.executable, '-c', program], capture_output=True,
                               text=True, env={**os.environ, 'RESULTS': json.dumps(jobs),
                                               'PR_EVENT': str(pr).lower()})
@@ -891,6 +1084,17 @@ class WorkflowPolicyTest(unittest.TestCase):
         self.assertNotEqual(self.result(runtime='false', pr=False).returncode, 0)
         self.assertEqual(self.result(runtime='true', pr=False).returncode, 0)
         self.assertNotEqual(self.result(runtime='true', native='false', pr=False).returncode, 0)
+
+    def test_python_scope_is_required_and_aggregate_is_strict(self):
+        for outcome in ('failure', 'cancelled', 'skipped'):
+            with self.subTest(outcome=outcome):
+                self.assertNotEqual(self.result(python_sdk='true', overrides={'python-sdk': outcome}).returncode, 0)
+        self.assertNotEqual(self.result(python_sdk='true', absent=('python-sdk',)).returncode, 0)
+        self.assertNotEqual(self.result(python_sdk='').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', python_sdk='false').returncode, 0)
+        self.assertNotEqual(self.result(runtime='true', python_sdk='false', pr=False).returncode, 0)
+        self.assertEqual(self.result(python_sdk='true').returncode, 0)
+        self.assertEqual(self.result(python_sdk='false', overrides={'python-sdk': 'skipped'}).returncode, 0)
 
     def test_java_only_changes_may_skip_standalone_native_sanitizers(self):
         result = self.result(runtime='true', native='false',

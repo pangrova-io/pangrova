@@ -30,6 +30,32 @@ class PangrovaStatementCancelIdentityTest {
     }
 
     @Test
+    void selectedSessionCancellationWaitsForTheExactAcceptedQueryIdentity() throws Exception {
+        try (var peer = new StatementCancellationPeer()) {
+            var query = peer.query("selected-awaiting-response", null);
+            var selected = new org.pangrova.common.client.query.SqlSessionSelection(java.util.UUID.randomUUID(), 3);
+            try (var response = query.blockSubmission()) {
+                var execution = peer.executeSessionAsync(selected, "selected-key");
+                assertThat(response.entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(query.submittedRequest.get().sqlSession()).isEqualTo(selected);
+                assertThat(query.submittedKey).hasValue("selected-key");
+                var cancel = peer.cancelAsync();
+                assertThatThrownBy(() -> cancel.get(200, TimeUnit.MILLISECONDS))
+                        .isInstanceOf(java.util.concurrent.TimeoutException.class);
+                response.close();
+                cancel.get(5, TimeUnit.SECONDS);
+                assertThat(query.lastCancelled).hasValue(query.id);
+                assertThat((Throwable) execution.get(5, TimeUnit.SECONDS)).isInstanceOf(SQLException.class)
+                        .hasMessageContaining("cancelled");
+                assertThat(peer.statement().lastAcceptedSubmission()).get()
+                        .extracting(org.pangrova.common.client.query.SubmitQueryResponse::queryId)
+                        .isEqualTo(query.id);
+                assertThat(peer.submissions()).isEqualTo(1);
+            }
+        }
+    }
+
+    @Test
     void unconfirmedSubmissionCannotBeReportedAsSuccessfullyCancelled() throws Exception {
         try (var peer = new StatementCancellationPeer()) {
             var query = peer.query("unconfirmed-submission", null);

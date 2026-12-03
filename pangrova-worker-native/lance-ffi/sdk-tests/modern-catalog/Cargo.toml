@@ -1,0 +1,56 @@
+[package]
+name = "pangrova-lance-modern-catalog-proof"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Independent exact modern Lance 14 catalog authority and Object Store 0.14 adapter qualification"
+
+[features]
+default = ["transport"]
+transport = ["dep:object_store", "dep:bytes", "dep:futures", "dep:tokio", "dep:uuid"]
+# Small standalone Arrow/C Data gate; no Lance engine or provider transport.
+arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:pangrova-lance-schema-fence", "dep:sha2"]
+physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
+lineage-fixtures = ["physical-fixtures"]
+schema-fixtures = ["lineage-fixtures", "arrow-fence"]
+native-owner-fixtures = ["catalog"]
+catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
+
+[dependencies]
+object_store = { version = "=0.14.2", features = ["aws"], optional = true }
+bytes = { version = "1", optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+lance-table = { version = "=14.0.3", optional = true }
+lance-io = { version = "=14.0.3", default-features = false, optional = true }
+lance-core = { version = "=14.0.3", optional = true }
+lance-file = { version = "=14.0.3", optional = true }
+lance-encoding = { version = "=14.0.3", optional = true }
+arrow-array = { version = "=58.4.0", features = ["ffi"], optional = true }
+arrow-schema = { version = "=58.4.0", features = ["ffi"], optional = true }
+arrow-ipc = { version = "=58.4.0", optional = true }
+arrow-select = { version = "=58.4.0", optional = true }
+roaring = { version = "=0.11.4", optional = true }
+pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
+sha2 = { version = "=0.10.9", optional = true }
+async-trait = { version = "0.1", optional = true }
+url = { version = "=2.5.8", optional = true }
+chrono = { version = "=0.4.45", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+# The official bitpacking macro crate is exceptionally codegen-heavy. Bound
+# memory per codegen unit in this proof without patching or disabling the SDK.
+[profile.dev.package.lance-bitpacking]
+codegen-units = 256
+
+[profile.test.package.lance-bitpacking]
+codegen-units = 256

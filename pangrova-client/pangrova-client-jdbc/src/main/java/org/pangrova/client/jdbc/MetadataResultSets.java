@@ -1,9 +1,14 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.common.client.metadata.MetadataNamePattern;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
-import org.pangrova.common.client.metadata.MetadataColumnInfo;
+import org.pangrova.client.http.CatalogMetadataClient;
+import org.pangrova.client.http.CatalogMetadataCursor;
+import org.pangrova.client.http.QueryObservation;
+import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.client.http.PangrovaRestClient;
 
+import java.nio.charset.StandardCharsets;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -12,8 +17,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
-import java.util.Comparator;
 import java.util.regex.Pattern;
+import java.util.Comparator;
+import java.util.function.Consumer;
 
 /**
  * Builds the ResultSet payloads returned by {@link PangrovaDatabaseMetaData}
@@ -41,6 +47,14 @@ final class MetadataResultSets {
             Types.INTEGER, Types.VARCHAR, Types.VARCHAR, Types.INTEGER, Types.INTEGER, Types.INTEGER,
             Types.INTEGER, Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.VARCHAR, Types.SMALLINT,
             Types.VARCHAR, Types.VARCHAR);
+    private static final int MAX_METADATA_ROWS = 4096;
+    private static final long MAX_METADATA_BYTES = 16L * 1024 * 1024;
+    private static final String LIMIT_CODE = "JDBC_METADATA_LIMIT";
+    private static final Pattern TYPE_PARAMETERS =
+            Pattern.compile("^[A-Za-z]+\\s*\\(\\s*(\\d+)(?:\\s*,\\s*(\\d+))?\\s*\\)$");
+    private static final Comparator<MetadataTableIdentifier> TABLE_ORDER =
+            Comparator.comparing((MetadataTableIdentifier table) -> table.namespace().get(0))
+                    .thenComparing(MetadataResultSets::schemaOf).thenComparing(MetadataTableIdentifier::name);
     /** Precision reported for the BIGINT type in getTypeInfo(). */
     private static final int BIGINT_PRECISION = 19;
     /** Precision reported for the DOUBLE type in getTypeInfo(). */
@@ -48,32 +62,34 @@ final class MetadataResultSets {
 
     private MetadataResultSets() {}
 
-    /** Builds the getCatalogs() result set. */
+    /** Builds a bounded, detached catalog result from the authenticated native SQL metadata authority. */
     static ResultSet catalogs(PangrovaRestClient restClient) throws SQLException {
         try {
-            List<Object[]> rows = new ArrayList<>();
-            for (String catalog : restClient.listCatalogs()) {
-                rows.add(new Object[]{catalog});
+            var scope = scope(restClient);
+            var rows = new BoundedRows<Object[]>();
+            for (String catalog : catalogsToSearch(scope, null)) {
+                addRow(rows, new Object[]{catalog});
             }
-            return new StaticResultSet(CATALOG_COLUMNS, CATALOG_TYPES, rows);
-        } catch (Exception e) {
-            throw new SQLException("Failed to fetch catalogs", e);
+            return new StaticResultSet(CATALOG_COLUMNS, CATALOG_TYPES, rows.snapshot());
+        } catch (RuntimeException failure) {
+            throw metadataFailure("catalogs", failure);
         }
     }
 
     /** Builds the getSchemas() result set, optionally scoped to one catalog. */
     static ResultSet schemas(PangrovaRestClient restClient, String catalog, String schemaPattern) throws SQLException {
         try {
-            List<Object[]> rows = new ArrayList<>();
-            for (String cat : catalogsToSearch(restClient, catalog)) {
-                for (String schema : restClient.listSchemas(cat)) {
-                    if (matchesPattern(schema, schemaPattern)) rows.add(new Object[]{schema, cat});
-                }
+            var scope = scope(restClient);
+            var rows = new BoundedRows<Object[]>();
+            for (String name : catalogsToSearch(scope, catalog)) {
+                consume(scope.client().listSchemas(name, schemaPattern, scope.observation()),
+                        schema -> addRow(rows, new Object[]{schema, name}));
             }
-            rows.sort(Comparator.comparing((Object[] row) -> (String) row[1]).thenComparing(row -> (String) row[0]));
-            return new StaticResultSet(SCHEMA_COLUMNS, SCHEMA_TYPES, rows);
-        } catch (Exception e) {
-            throw new SQLException("Failed to fetch schemas", e);
+            var sorted = rows.sorted(Comparator.comparing((Object[] row) -> (String) row[1])
+                    .thenComparing(row -> (String) row[0]));
+            return new StaticResultSet(SCHEMA_COLUMNS, SCHEMA_TYPES, sorted);
+        } catch (RuntimeException failure) {
+            throw metadataFailure("schemas", failure);
         }
     }
 
@@ -84,27 +100,35 @@ final class MetadataResultSets {
             return empty(TABLE_COLUMNS, TABLE_TYPES);
         }
         try {
-            List<Object[]> rows = new ArrayList<>();
-            for (String cat : catalogsToSearch(restClient, catalog)) {
-                addTableRows(rows, restClient, cat, schemaPattern, tableNamePattern);
-            }
-            return new StaticResultSet(TABLE_COLUMNS, TABLE_TYPES, rows);
-        } catch (Exception e) {
-            throw new SQLException("Failed to fetch tables", e);
+            var scope = scope(restClient);
+            var rows = new BoundedRows<Object[]>();
+            visitTables(scope, catalog, schemaPattern, tableNamePattern, table -> addRow(rows,
+                    new Object[]{table.namespace().get(0), schemaOf(table), table.name(), "TABLE",
+                            "", null, null, null, null, null}));
+            var sorted = rows.sorted(Comparator.comparing((Object[] row) -> (String) row[0])
+                    .thenComparing(row -> (String) row[1]).thenComparing(row -> (String) row[2]));
+            return new StaticResultSet(TABLE_COLUMNS, TABLE_TYPES, sorted);
+        } catch (RuntimeException failure) {
+            throw metadataFailure("tables", failure);
         }
     }
 
-    /** Builds the getColumns() result set with optional catalog/schema/table/column filters. */
+    /** Describes one table at a time after the bounded table manifest has physically drained. */
     static ResultSet columns(PangrovaRestClient restClient, String catalog, String schemaPattern,
                              String tableNamePattern, String columnNamePattern) throws SQLException {
         try {
-            List<Object[]> rows = new ArrayList<>();
-            for (String cat : catalogsToSearch(restClient, catalog)) {
-                addColumnRows(rows, restClient, cat, schemaPattern, tableNamePattern, columnNamePattern);
+            var scope = scope(restClient);
+            var tables = new BoundedRows<MetadataTableIdentifier>();
+            visitTables(scope, catalog, schemaPattern, tableNamePattern, table ->
+                    tables.add(table, payloadBytes(table.namespace().get(0), schemaOf(table), table.name())));
+            var rows = new BoundedRows<Object[]>();
+            var pattern = MetadataNamePattern.compile(columnNamePattern);
+            for (var table : tables.sorted(TABLE_ORDER)) {
+                appendColumnRows(rows, scope, table, pattern);
             }
-            return new StaticResultSet(COLUMN_COLUMNS, COLUMN_TYPES, rows);
-        } catch (Exception e) {
-            throw new SQLException("Failed to fetch columns", e);
+            return new StaticResultSet(COLUMN_COLUMNS, COLUMN_TYPES, rows.snapshot());
+        } catch (RuntimeException failure) {
+            throw metadataFailure("columns", failure);
         }
     }
 
@@ -158,115 +182,117 @@ final class MetadataResultSets {
         return new StaticResultSet(columnNames, columnTypes, Collections.emptyList());
     }
 
-    private static List<String> catalogsToSearch(PangrovaRestClient restClient, String catalog) {
-        if (catalog == null) return restClient.listCatalogs();
-        return catalog.isEmpty() ? List.of() : Collections.singletonList(catalog);
+    private static MetadataScope scope(PangrovaRestClient restClient) {
+        return new MetadataScope(restClient.catalogMetadata(),
+                new QueryObservation(restClient.config().requestTimeout()));
     }
 
-    private static void addTableRows(List<Object[]> rows, PangrovaRestClient restClient, String cat,
-                                     String schemaPattern, String tableNamePattern) {
-        for (var table : tablesInCatalog(restClient, cat)) {
-            addTableRow(rows, table, cat, schemaPattern, tableNamePattern);
-        }
+    private static List<String> catalogsToSearch(MetadataScope scope, String catalog) {
+        if (catalog != null) return catalog.isEmpty() ? List.of() : List.of(catalog);
+        var catalogs = new BoundedRows<String>();
+        consume(scope.client().listCatalogs(scope.observation()),
+                value -> catalogs.add(value, payloadBytes(value)));
+        return catalogs.sorted(Comparator.naturalOrder());
     }
 
-    private static void addTableRow(List<Object[]> rows, MetadataTableIdentifier table,
-                                    String cat, String schemaPattern, String tableNamePattern) {
-        if (!matchesPattern(table.name(), tableNamePattern)) {
-            return;
-        }
-        String schema = schemaOf(table);
-        if (!matchesPattern(schema, schemaPattern)) {
-            return;
-        }
-        rows.add(new Object[]{cat, schema, table.name(), "TABLE", "", null, null, null, null, null});
-    }
-
-    private static void addColumnRows(List<Object[]> rows, PangrovaRestClient restClient, String cat,
-                                      String schemaPattern, String tableNamePattern,
-                                      String columnNamePattern) {
-        for (var table : tablesInCatalog(restClient, cat)) {
-            addTableColumnRows(rows, restClient, table, cat,
-                    schemaPattern, tableNamePattern, columnNamePattern);
-        }
-    }
-
-    private static void addTableColumnRows(List<Object[]> rows, PangrovaRestClient restClient,
-                                           MetadataTableIdentifier table, String cat,
-                                           String schemaPattern, String tableNamePattern,
-                                           String columnNamePattern) {
-        if (!matchesPattern(table.name(), tableNamePattern)) {
-            return;
-        }
-        String schema = schemaOf(table);
-        if (!matchesPattern(schema, schemaPattern)) {
-            return;
-        }
-        // Load table metadata to get columns
-        var tableInfo = restClient.loadTableMetadata(table.namespace(), table.name());
-        appendColumnRows(rows, tableInfo.columns(), cat, schema, table.name(), columnNamePattern);
-    }
-
-    private static void appendColumnRows(List<Object[]> rows,
-                                         List<MetadataColumnInfo> columns,
-                                         String cat, String schema, String tableName,
-                                         String columnNamePattern) {
-        int position = 1;
-        for (var col : columns) {
-            int ordinal = position++;
-            if (!matchesPattern(col.name(), columnNamePattern)) {
-                continue;
+    private static void visitTables(MetadataScope scope, String catalog, String schemaPattern,
+            String tablePattern, Consumer<MetadataTableIdentifier> consumer) {
+        for (String name : catalogsToSearch(scope, catalog)) {
+            try (var tables = scope.client().listTables(
+                    List.of(name), schemaPattern, tablePattern, scope.observation())) {
+                while (tables.next()) consumer.accept(tables.row());
+                if (!tables.complete()) throw new IllegalStateException("Catalog traversal did not complete");
             }
-            int sqlType = mapToSqlType(col.type());
-            int nullable = col.required()
-                    ? DatabaseMetaData.columnNoNulls
-                    : DatabaseMetaData.columnNullable;
-            rows.add(new Object[]{
-                    cat, schema, tableName, col.name(),
-                    sqlType, col.type(), columnSize(col.type(), sqlType), null, decimalDigits(col.type(), sqlType),
-                    numericRadix(sqlType), nullable, null, null, null, null, null,
-                    ordinal, nullable == DatabaseMetaData.columnNoNulls ? "NO" : "YES", null, null, null, null, "", ""
-            });
         }
+    }
+
+    private static <T> void consume(CatalogMetadataCursor<T> cursor, Consumer<T> consumer) {
+        try (cursor) {
+            while (cursor.next()) consumer.accept(cursor.row());
+            cursor.awaitDrained();
+        }
+    }
+
+    private static void appendColumnRows(BoundedRows<Object[]> rows, MetadataScope scope,
+            MetadataTableIdentifier table, MetadataNamePattern pattern) {
+        try (var columns = scope.client().describeTable(table, scope.observation())) {
+            int ordinal = 0;
+            while (columns.next()) {
+                ordinal = Math.incrementExact(ordinal);
+                var column = columns.row();
+                if (pattern.matches(column.columnName())) {
+                    addColumnRow(rows, table, column, ordinal);
+                }
+            }
+            columns.awaitDrained();
+        }
+    }
+
+    private static void addColumnRow(BoundedRows<Object[]> rows, MetadataTableIdentifier table,
+            CatalogMetadataClient.ColumnDescription column, int ordinal) {
+        int sqlType = mapToSqlType(column.dataType());
+        // Native DESCRIBE reports name and type, but no nullability or default value.
+        addRow(rows, new Object[]{
+                table.namespace().get(0), schemaOf(table), table.name(), column.columnName(),
+                sqlType, column.dataType(), columnSize(column.dataType(), sqlType), null,
+                decimalDigits(column.dataType(), sqlType), numericRadix(sqlType),
+                DatabaseMetaData.columnNullableUnknown, null, null, null, null, null,
+                ordinal, "", null, null, null, null, "", ""
+        });
     }
 
     private static String schemaOf(MetadataTableIdentifier table) {
         return table.namespace().get(1);
     }
 
-    private static List<MetadataTableIdentifier> tablesInCatalog(
-            PangrovaRestClient client, String catalog) {
-        var tables = client.listTables(catalog);
-        for (var table : tables) {
-            if (table.namespace().size() != 2 || !catalog.equals(table.namespace().get(0))) {
-                throw new IllegalArgumentException("Table namespace does not match requested catalog");
-            }
-        }
-        return tables.stream().sorted(Comparator.comparing(MetadataResultSets::schemaOf)
-                .thenComparing(MetadataTableIdentifier::name)).toList();
+    private static void addRow(BoundedRows<Object[]> rows, Object[] row) {
+        rows.add(row, payloadBytes(row));
     }
 
-    private static boolean matchesPattern(String value, String pattern) {
-        if (pattern == null) return true;
-        var expression = new StringBuilder();
-        boolean escaped = false;
-        for (int codePoint : pattern.codePoints().toArray()) {
-            String literal = new String(Character.toChars(codePoint));
-            if (escaped) {
-                expression.append(Pattern.quote(literal));
-                escaped = false;
-            } else if (codePoint == '\\') {
-                escaped = true;
-            } else if (codePoint == '%') {
-                expression.append("(?s:.*)");
-            } else if (codePoint == '_') {
-                expression.append("(?s:.)");
-            } else {
-                expression.append(Pattern.quote(literal));
+    private static long payloadBytes(Object... values) {
+        long bytes = 0;
+        for (Object value : values) {
+            if (value instanceof String text) {
+                bytes = Math.addExact(bytes, text.getBytes(StandardCharsets.UTF_8).length);
+            } else if (value != null) {
+                bytes = Math.addExact(bytes, Long.BYTES);
             }
         }
-        if (escaped) expression.append(Pattern.quote("\\"));
-        return value.matches(expression.toString());
+        return bytes;
+    }
+
+    private static SQLException metadataFailure(String operation, RuntimeException failure) {
+        if (failure instanceof PangrovaClientException client && (LIMIT_CODE.equals(client.errorCode())
+                || "CATALOG_SCHEMA_MANIFEST_LIMIT".equals(client.errorCode()))) {
+            return new SQLException("Metadata exceeds its bounded result; narrow the catalog, schema or name pattern",
+                    "HY001", failure);
+        }
+        return new SQLException("Failed to fetch " + operation, failure);
+    }
+
+    private record MetadataScope(CatalogMetadataClient client, QueryObservation observation) {}
+
+    /** Bounds both a detached JDBC result and intermediate identity manifests before retaining each row. */
+    private static final class BoundedRows<T> {
+        private final List<T> rows = new ArrayList<>();
+        private long bytes;
+
+        void add(T row, long size) {
+            if (size < 0 || rows.size() >= MAX_METADATA_ROWS || size > MAX_METADATA_BYTES - bytes) {
+                throw new PangrovaClientException(LIMIT_CODE, "JDBC metadata exceeded its explicit bound", null);
+            }
+            rows.add(row);
+            bytes += size;
+        }
+
+        List<T> sorted(Comparator<T> comparator) {
+            rows.sort(comparator);
+            return snapshot();
+        }
+
+        List<T> snapshot() {
+            return List.copyOf(rows);
+        }
     }
 
     private static int mapToSqlType(String pangrovaType) {
@@ -282,8 +308,10 @@ final class MetadataResultSets {
             case "BOOL", "BOOLEAN" -> Types.BOOLEAN;
             case "DATE" -> Types.DATE;
             case "TIME" -> Types.TIME;
-            case "TIMESTAMP" -> Types.TIMESTAMP;
-            case "BINARY", "BYTES", "VARBINARY" -> Types.BINARY;
+            case "TIMESTAMP", "TIMESTAMP_NS" -> Types.TIMESTAMP;
+            case "TIMESTAMP_TZ", "TIMESTAMPTZ" -> Types.TIMESTAMP_WITH_TIMEZONE;
+            case "BINARY", "BYTES", "FIXED" -> Types.BINARY;
+            case "VARBINARY" -> Types.VARBINARY;
             case "VARCHAR", "STRING", "TEXT" -> Types.VARCHAR;
             case "CHAR" -> Types.CHAR;
             case "ARRAY", "LIST", "VECTOR" -> Types.ARRAY;
@@ -293,7 +321,7 @@ final class MetadataResultSets {
     }
 
     private static Integer columnSize(String declared, int type) {
-        var parameters = Pattern.compile("^[A-Za-z]+\\s*\\(\\s*(\\d+)(?:\\s*,\\s*(\\d+))?\\s*\\)$").matcher(declared);
+        var parameters = TYPE_PARAMETERS.matcher(declared);
         if ((type == Types.DECIMAL || type == Types.VARCHAR || type == Types.CHAR) && parameters.matches()) {
             return Integer.valueOf(parameters.group(1));
         }
@@ -309,8 +337,8 @@ final class MetadataResultSets {
 
     private static Integer decimalDigits(String declared, int type) {
         if (type != Types.DECIMAL) return null;
-        var parameters = Pattern.compile("^[A-Za-z]+\\s*\\(\\s*\\d+\\s*,\\s*(\\d+)\\s*\\)$").matcher(declared);
-        return parameters.matches() ? Integer.valueOf(parameters.group(1)) : null;
+        var parameters = TYPE_PARAMETERS.matcher(declared);
+        return parameters.matches() && parameters.group(2) != null ? Integer.valueOf(parameters.group(2)) : null;
     }
 
     private static Integer numericRadix(int type) {

@@ -40,6 +40,7 @@
 
 #if __has_include("velox/dwio/common/ReaderFactory.h")
 #include "velox/dwio/common/ReaderFactory.h"
+#include "velox/dwio/common/Statistics.h"
 #define PANGROVA_HAS_VELOX_DWIO 1
 #else
 #define PANGROVA_HAS_VELOX_DWIO 0
@@ -131,8 +132,16 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
       facebook::velox::column_index_t outputChannel,
       const std::shared_ptr<facebook::velox::common::Filter>& filter) override;
 
+  // Join filters are already enforced by the assignment adapter. This hint
+  // only enables a proven equivalent physical predicate on ordinary DWIO.
+  void offerJoinReaderFilter(
+      facebook::velox::column_index_t outputChannel,
+      const std::shared_ptr<facebook::velox::common::Filter>& filter);
+
   uint64_t getCompletedRows() override;
   uint64_t getCompletedBytes() override;
+  std::unordered_map<std::string, facebook::velox::RuntimeMetric> getRuntimeStats() override;
+  int64_t estimatedRowSize() override;
   void setCancellationToken(folly::CancellationToken token);
   void setReadBudget(std::shared_ptr<resource::TaskObjectReadBudget> budget);
   void cancel() override;
@@ -152,8 +161,16 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   facebook::velox::RowVectorPtr applyDynamicFilters(
       facebook::velox::RowVectorPtr rowVector);
   void receivePendingDynamicFilters();
-  void bindDynamicFiltersToReader(
-      facebook::velox::common::ScanSpec& scan_spec, const facebook::velox::RowTypePtr& reader_type);
+  // All ScanSpec mutation runs on the owning scan driver, never the
+  // asynchronous registry publisher. The lock protects only hint admission.
+  void rememberReaderFilterLocked(
+      facebook::velox::column_index_t column,
+      const std::shared_ptr<facebook::velox::common::Filter>& filter);
+  void refreshReaderDynamicFilters(bool readerOpened);
+  void beginReaderDynamicFilters(
+      const std::shared_ptr<facebook::velox::common::ScanSpec>& scanSpec,
+      const facebook::velox::RowTypePtr& readerType,
+      const facebook::velox::RowTypePtr& fileType);
   // Applies a Native retrieval allowlist using the DWIO physical row-index
   // column, then removes that hidden column before the relational pipeline.
   facebook::velox::RowVectorPtr applyArtifactCandidateFilter(
@@ -200,6 +217,11 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   std::optional<facebook::velox::RowVectorPtr> nextFromMergeReader(
       uint64_t batchSize);
 
+  // Restore the logical order of a Parquet reader projection after its generated
+  // row index was relocated behind physical file fields.
+  facebook::velox::RowVectorPtr restoreParquetReaderProjection(
+      facebook::velox::RowVectorPtr rows);
+
   // Apply deletes to a contiguous batch starting at the original file row.
   facebook::velox::RowVectorPtr applyDeleteFilter(
       facebook::velox::RowVectorPtr rowVector,
@@ -216,6 +238,8 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   facebook::velox::RowTypePtr output_type_;
   facebook::velox::RowTypePtr scan_schema_;
   facebook::velox::RowTypePtr current_reader_output_type_;
+  // Present only when the internal Parquet reader moved a generated row index.
+  facebook::velox::RowTypePtr parquet_requested_reader_type_;
   facebook::velox::RowTypePtr lance_data_output_type_;
   facebook::velox::RowTypePtr file_evolution_output_type_;
   uint64_t completed_rows_ = 0;
@@ -251,6 +275,15 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
 #if PANGROVA_HAS_VELOX_DWIO
   std::unique_ptr<facebook::velox::dwio::common::Reader> velox_reader_;
   std::unique_ptr<facebook::velox::dwio::common::RowReader> velox_row_reader_;
+  std::shared_ptr<facebook::velox::common::ScanSpec> active_reader_scan_spec_;
+  std::vector<bool> active_reader_filter_channels_;
+  size_t reader_filter_cursor_ = 0;
+  size_t reader_join_generation_ = 0;
+  bool reader_has_scanned_rows_ = false;
+  facebook::velox::dwio::common::RuntimeStatistics dwio_runtime_stats_;
+  uint64_t dwio_reader_filter_updates_ = 0;
+  uint64_t dwio_late_filter_refreshes_ = 0;
+  uint64_t dwio_reader_filtered_rows_ = 0;
 #endif
   facebook::velox::core::ExpressionEvaluator* expression_evaluator_;
   std::unique_ptr<ParquetUuidReadPlan> parquet_uuid_read_plan_;
@@ -273,17 +306,13 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   std::optional<IcebergDeleteIdentity> iceberg_delete_identity_;
   std::vector<std::unique_ptr<delete_filter::RowDeleteFilter>> delete_filters_;
 
-  bool artifact_candidate_filter_enabled_ = false;
-  std::unordered_set<uint64_t> artifact_candidate_positions_;
-  bool materialized_retrieval_score_enabled_ = false;
-  std::unordered_map<uint64_t, double> materialized_retrieval_scores_;
+  std::shared_ptr<const split::RetrievalCandidateRows> retrieval_candidates_;
 
   // Adaptive batch sizer — computes optimal row count from output schema
   // and adjusts under memory pressure. NOT thread-safe; single-threaded
   // use within this DataSource instance.
   AdaptiveBatchSizer batch_sizer_;
   // True after the first batch calibrates batch_sizer_ with actual row width.
-  bool batch_calibrated_ = false;
 
   // Partition column values from the current split (Iceberg or Paimon).
   // Used by injectPartitionColumns() in next() to synthesize constant
@@ -335,8 +364,8 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
 
   // Dynamic filters injected at runtime via addDynamicFilter().
   // Each entry maps an output column index to a Velox Filter.
-  // Applied in next() after delete filter but before post-processing.
-  // Ordering: read → delete filter → dynamic filter → post-processing.
+  // Direct/external filters are enforced after post-processing. Proven
+  // equivalent reader hints may be applied earlier on ordinary DWIO only.
   // @GuardedBy: dynamic_filter_mutex_
   std::mutex dynamic_filter_mutex_;
   std::atomic<bool> has_dynamic_filters_{false};
@@ -344,6 +373,18 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   std::vector<std::pair<facebook::velox::column_index_t,
                         std::shared_ptr<facebook::velox::common::Filter>>>
       dynamic_filters_;
+  // Independent direct/external predicates are conjunctive. Keep their
+  // reader hints separately from join filters, which Velox publishes as a
+  // complete merged predicate per ordinal. Join memory stays bounded by
+  // projected columns instead of retaining every historical merged set.
+  std::vector<PendingFilterEntry> reader_filter_candidates_;
+  std::atomic<size_t> reader_filter_candidate_count_{0};
+  struct JoinReaderHint {
+    std::shared_ptr<facebook::velox::common::Filter> filter;
+    size_t generation = 0;
+  };
+  std::vector<JoinReaderHint> join_reader_filters_;
+  std::atomic<size_t> join_reader_filter_generation_{0};
 
 };
 

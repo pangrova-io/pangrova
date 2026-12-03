@@ -5,7 +5,7 @@ description: "Register, inspect, and drop catalogs via SQL, files, and the CLI u
 
 # Catalog Management
 
-Register catalogs through SQL at runtime. YAML files provide configuration references and input to the catalog utility; automatic startup registration remains planned.
+Register catalogs through SQL at runtime. Operator-selected YAML can seed previously unused catalog names. PostgreSQL remains the sole deployment authority.
 
 
 ## Catalog Management
@@ -19,7 +19,7 @@ CREATE CATALOG prod_iceberg
 USING iceberg
 WITH (
   'type' = 'hive',
-  'warehouse' = 's3://prod-bucket/iceberg',
+  'warehouse' = 'hdfs://namenode:8020/prod-bucket/iceberg',
   'uri' = 'thrift://hive-metastore:9083'
 );
 
@@ -28,20 +28,39 @@ DESCRIBE CATALOG prod_iceberg;
 DROP CATALOG prod_iceberg;
 ```
 
-### Configuration Files (Automatic Startup Loading Planned)
+### One-time startup registration
 
-In a source checkout, keep reference YAML files in `etc/catalog/` (or
-`$PANGROVA_CONF_DIR/catalog/` when overriding the configuration directory), one file per intended catalog. File creation alone does not register that catalog with the running Coordinator.
+With JDBC metadata enabled, set `metadata.catalog-seed-directory` to a dedicated
+read-only directory. It is disabled by default; the Coordinator does not auto-load
+the reference examples. Use lowercase identifiers as filenames, e.g. `analytics.yml`:
 
-```bash
-# Copy from template
-cp etc/catalog/iceberg-example.yml etc/catalog/prod-iceberg.yml
-
-# Edit the configuration
-vi etc/catalog/prod-iceberg.yml
+```yaml
+connector: iceberg
+allowed-tenants: [analytics_team]
+properties:
+  type: jdbc
+  uri: "jdbc:postgresql://postgres:5432/iceberg"
+  jdbc.user: "${ENV:ICEBERG_JDBC_USER}"
+  jdbc.password: "${ENV:ICEBERG_JDBC_PASSWORD}"
+  warehouse: "/var/lib/pangrova/analytics"
 ```
 
-> **Note**: File-based catalog auto-registration at startup is 🔮 Planned. Currently, `etc/catalog/` files serve as configuration references and are used by `bin/pangrova-catalog.sh list`.
+Set either a nonempty `allowed-tenants` list or `allow-all-tenants: true`.
+Omission does not grant access to all tenants. Quote numeric and boolean property
+values. Store credentials as connector secret references, never as literals
+or embedded in URLs. The bootstrap stores unresolved references.
+
+Startup parses 1–256 files (up to 64 KiB each) before publishing declarations
+in filename order. Each catalog commits separately: fix a failure and retry;
+previous receipts survive. HA peers must supply identical manifests.
+Simultaneous peers publish one current catalog, immutable revision and invalidation.
+Drift, invalid declarations and adopting a live or retired SQL name fail closed.
+
+A seed is not desired-state reconciliation. Use SQL to alter or drop an installed
+catalog. Replay compares the original immutable declaration; it cannot overwrite
+an ALTER, resurrect a DROP or replace a new SQL incarnation. Removing the file
+does not drop the catalog. If PostgreSQL commit acknowledgement is lost, replay
+checks the durable receipt.
 
 ### Catalog Management Utility
 

@@ -2,7 +2,7 @@ package org.pangrova.worker.task;
 
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
-import org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceRequest;
+import org.pangrova.protocol.rest.copy.preparation.SourcePreparationEnvelope;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -32,7 +32,7 @@ final class SourcePreparationControl implements AutoCloseable {
 
     boolean uses(CopyStageLeases expected) { return leases == expected; }
 
-    SourcePreparationResult execute(PrepareCopySourceRequest request) throws IOException {
+    SourcePreparationResult execute(SourcePreparationEnvelope request) throws IOException {
         if (closed || owner.drainExecutor.isDraining()) throw new IllegalStateException("Source preparation is closed");
         var command = request.preparation();
         owner.verifyWorkerExecutionIdentity(command.getAttempt());
@@ -95,7 +95,7 @@ final class SourcePreparationControl implements AutoCloseable {
         }
     }
 
-    private SourcePreparationResult replay(PrepareCopySourceRequest request,
+    private SourcePreparationResult replay(SourcePreparationEnvelope request,
                                            TaskAdmissionRegistry.PreparationTerminal terminal) {
         try {
             return leases.replay(request, terminal.usage(), terminal.error(), terminal.succeeded());
@@ -172,7 +172,7 @@ final class SourcePreparationControl implements AutoCloseable {
     }
 
     private final class Resources {
-        private final PrepareCopySourceRequest request;
+        private final SourcePreparationEnvelope request;
         private final TenantExecutionQuotaEnforcer quota;
         private CopyStageLeases.Admission admission;
         private TaskAdmissionRegistry.Reservation reservation;
@@ -180,7 +180,7 @@ final class SourcePreparationControl implements AutoCloseable {
         private long memory;
         private boolean tenant;
 
-        private Resources(PrepareCopySourceRequest request, TenantExecutionQuotaEnforcer quota) {
+        private Resources(SourcePreparationEnvelope request, TenantExecutionQuotaEnforcer quota) {
             this.request = request;
             this.quota = quota;
         }

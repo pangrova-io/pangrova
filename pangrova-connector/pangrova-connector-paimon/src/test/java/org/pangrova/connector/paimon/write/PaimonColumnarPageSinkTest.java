@@ -19,6 +19,8 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -80,6 +82,47 @@ class PaimonColumnarPageSinkTest {
         assertThat(second.getArray(2).size()).isZero();
         assertThat(second.isNullAt(3)).isTrue();
         assertThat(second.isNullAt(4)).isTrue();
+    }
+
+    @Test
+    void actualSdkV14EnvelopePreservesItsExactSnapshotCheckField() throws Exception {
+        var table = createTable(1);
+        var initial = output(table, "APPEND");
+        try (var writer = sink(table, initial); var allocator = new RootAllocator();
+                var batch = PaimonColumnarTestBatch.open(allocator, false)) {
+            writer.appendColumnarBatch(batch);
+            commit(table, writer.finishWithMetadata(), initial, "APPEND");
+        }
+        var fresh = (FileStoreTable) catalog.getTable(Identifier.create("db", "table"));
+        var allocation = output(fresh, "APPEND");
+        long base = allocation.baseSnapshotId();
+        assertThat(base).isPositive();
+        byte[] raw;
+        try (var writer = sink(fresh, allocation); var allocator = new RootAllocator();
+                var batch = PaimonColumnarTestBatch.open(allocator, false)) {
+            writer.appendColumnarBatch(batch);
+            raw = writer.finishWithMetadata();
+        }
+        var decoded = PaimonSdkWriteFragment.decode(raw, allocation);
+        assertThat(decoded.messages()).isNotEmpty();
+        var serializer = new CommitMessageSerializer();
+        assertThat(serializer.getVersion()).isEqualTo(14);
+        // Serialization-only SDK fixture: the official v14 field is set to this
+        // fixture's actual base. This augmented message is never published.
+        var messages = decoded.messages().stream().map(message ->
+                (org.apache.paimon.table.sink.CommitMessage) ((CommitMessageImpl) message)
+                        .withCheckFromSnapshot(base)).toList();
+        var encoded = PaimonSdkWriteFragment.encode(fresh, allocation, decoded.eventType(), messages);
+        var restored = PaimonSdkWriteFragment.decode(encoded, allocation);
+        assertThat(restored.messages()).hasSize(messages.size());
+        assertThat(restored.objects()).isEqualTo(decoded.objects());
+        for (int index = 0; index < messages.size(); index++) {
+            assertThat(((CommitMessageImpl) restored.messages().get(index)).checkFromSnapshot()).isEqualTo(base);
+            assertThat(serializer.serialize(restored.messages().get(index)))
+                    .isEqualTo(serializer.serialize(messages.get(index)));
+        }
+        assertThat(((FileStoreTable) catalog.getTable(Identifier.create("db", "table")))
+                .latestSnapshot().orElseThrow().id()).isEqualTo(base);
     }
 
     @Test

@@ -159,7 +159,7 @@ public interface FeatureCatalogStore {
                     blank(entry.getKey()) || entry.getValue() == null || entry.getValue() <= 0)) {
                 throw new IllegalArgumentException("featureVersions must contain positive versions");
             }
-            requireText(labelColumn, "labelColumn");
+            if (labelColumn != null) requireText(labelColumn, "labelColumn");
             normalizedPlan = requireBytes(normalizedPlan, "normalizedPlan");
             requireSha(normalizedPlanSha256, "normalizedPlanSha256");
             splitKind = Objects.requireNonNull(splitKind, "splitKind must not be null");

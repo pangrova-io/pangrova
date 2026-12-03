@@ -23,7 +23,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Threaddump returns a textual thread dump of all JVM threads.
  * Heapdump writes a heap dump to the configured output directory.
- * JFR start/stop controls Java Flight Recorder sessions for profiling.
+ * JFR start/stop controls Java Flight Recorder sessions for profiling.</p>
  */
 public final class JvmDiagnostics implements AutoCloseable {
 
@@ -57,7 +57,7 @@ public final class JvmDiagnostics implements AutoCloseable {
     }
 
     /**
-     * <p>Returns a textual thread dump of all JVM threads including lock info.
+     * <p>Returns a textual thread dump of all JVM threads including lock info.</p>
      */
     public ThreadDumpResult threadDump() {
         LOG.info("Thread dump requested");
@@ -79,7 +79,7 @@ public final class JvmDiagnostics implements AutoCloseable {
 
     /**
      * <p>Writes a heap dump to the configured output directory. Only one heap dump
-     * can be in progress at a time.
+     * can be in progress at a time.</p>
      */
     public HeapDumpResult heapDump(CallerContext caller) throws DiagnosticException {
         authorizer.checkHeapDumpPermission(caller);
@@ -113,7 +113,7 @@ public final class JvmDiagnostics implements AutoCloseable {
     }
 
     /**
-     * <p>Starts a JFR recording session with the configured duration and settings.
+     * <p>Starts a JFR recording session with the configured duration and settings.</p>
      */
     public JfrResult jfrStart(JfrStartRequest request) throws DiagnosticException {
         if (!heavyOperationPermit.tryAcquire()) {
@@ -149,7 +149,7 @@ public final class JvmDiagnostics implements AutoCloseable {
     }
 
     /**
-     * <p>Stops an active JFR recording session.
+     * <p>Stops an active JFR recording session.</p>
      */
     public JfrResult jfrStop(JfrStopRequest request) throws DiagnosticException {
         LOG.info("JFR stop requested, recordingId={}", request.recordingId());

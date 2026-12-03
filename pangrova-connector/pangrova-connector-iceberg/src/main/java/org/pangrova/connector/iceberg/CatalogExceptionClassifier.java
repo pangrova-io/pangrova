@@ -16,7 +16,7 @@ import java.util.concurrent.atomic.LongAdder;
  * other → wrap as ConnectorException.
  *
  * <p>Exposes failure counters for observability. Replaces catch-all silent
- * degradation with explicit exception routing.
+ * degradation with explicit exception routing.</p>
  */
 final class CatalogExceptionClassifier {
 

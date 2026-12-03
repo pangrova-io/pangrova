@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>Provides a minimal logging contract that can be backed by SLF4J,
  * java.util.logging, or any other logging framework via the
- * {@link LoggingProvider} SPI.
+ * {@link LoggingProvider} SPI.</p>
  */
 @Experimental
 public interface Logger {

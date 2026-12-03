@@ -313,12 +313,13 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         try {
             var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(
                     java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry"));
+            var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation();
             var snapshotValidator = new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(
-                    artifactBuildStore,
-                    session -> accessors.forSession(session).resolveSnapshotPinProvider());
+                    artifactBuildStore, catalogRegistry,
+                    session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation);
             indexQueryBootstrap = new IndexQueryBootstrap(
                     metadataStore, metricsProvider, INDEX_EVAL_TIMEOUT_MS, 0,
-                    catalogRegistry, snapshotValidator::validate);
+                    catalogRegistry, snapshotValidator::validate, compilation::close);
             LOG.info("Phase: index-query — initialized (query-only split filter)");
         } catch (Exception e) {
             LOG.warn("event=index_query_start_failed error={} action=skip_index_filtering",

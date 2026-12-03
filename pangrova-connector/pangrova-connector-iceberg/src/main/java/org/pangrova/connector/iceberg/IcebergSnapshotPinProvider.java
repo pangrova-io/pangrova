@@ -1,12 +1,17 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.connector.SnapshotPinTags;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.SnapshotRef;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -27,10 +32,13 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinSnapshot(String catalogName, String schemaName, String tableName,
                             String snapshotToken, SnapshotPinOwner owner) {
-        Table table = load(schemaName, tableName);
+        pin(load(schemaName, tableName), snapshotToken, owner);
+    }
+
+    private static void pin(Table table, String snapshotToken, SnapshotPinOwner owner) {
         long snapshotId = snapshotId(snapshotToken);
         String tag = tag(owner, snapshotToken);
-        if (!exactTags(table, owner, snapshotToken, snapshotId).isEmpty()) {
+        if (exactTagExists(table, owner, snapshotToken, snapshotId)) {
             return;
         }
         if (table.snapshot(snapshotId) == null) {
@@ -44,36 +52,19 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void unpinSnapshot(String catalogName, String schemaName, String tableName,
                               String snapshotToken, SnapshotPinOwner owner) {
-        Table table = load(schemaName, tableName);
+        unpin(load(schemaName, tableName), snapshotToken, owner);
+    }
+
+    private static void unpin(Table table, String snapshotToken, SnapshotPinOwner owner) {
         long snapshotId = snapshotId(snapshotToken);
-        List<String> exact = exactTags(table, owner, snapshotToken, snapshotId);
-        if (!exact.isEmpty()) {
-            var update = table.manageSnapshots();
-            exact.forEach(update::removeTag);
-            update.commit();
-            table.refresh();
-        }
-        if (!isLegacyOwner(owner)) {
-            return;
-        }
-        String legacyTag = SnapshotPinTags.indexPrefix(owner.indexId());
-        SnapshotRef legacy = table.refs().get(legacyTag);
-        if (legacy != null && legacy.snapshotId() == snapshotId) {
-            requireExactTag(legacy, snapshotId, legacyTag);
-            table.manageSnapshots().removeTag(legacyTag).commit();
-        }
-        String legacySnapshotTag = SnapshotPinTags.indexPrefix(owner.indexId()) + "_" + snapshotToken;
-        SnapshotRef legacySnapshot = table.refs().get(legacySnapshotTag);
-        if (legacySnapshot != null && legacySnapshot.snapshotId() == snapshotId) {
-            requireExactTag(legacySnapshot, snapshotId, legacySnapshotTag);
-            table.manageSnapshots().removeTag(legacySnapshotTag).commit();
+        if (exactTagExists(table, owner, snapshotToken, snapshotId)) {
+            table.manageSnapshots().removeTag(tag(owner, snapshotToken)).commit();
         }
     }
 
     @Override
     public void validateSnapshotPin(String catalogName, String schemaName, String tableName,
                                     String snapshotToken, SnapshotPinOwner owner) {
-        long snapshotId = snapshotId(snapshotToken);
         Table table;
         try {
             table = load(schemaName, tableName);
@@ -83,7 +74,12 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
             expired.initCause(missing);
             throw expired;
         }
-        if (exactTags(table, owner, snapshotToken, snapshotId).isEmpty()) {
+        validate(table, snapshotToken, owner);
+    }
+
+    private static void validate(Table table, String snapshotToken, SnapshotPinOwner owner) {
+        long snapshotId = snapshotId(snapshotToken);
+        if (!exactTagExists(table, owner, snapshotToken, snapshotId)) {
             throw new SnapshotExpiredException(snapshotToken,
                     "Iceberg index snapshot pin is absent for " + owner.id());
         }
@@ -91,6 +87,71 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
             throw new SnapshotExpiredException(snapshotToken,
                     "Pinned Iceberg snapshot is no longer readable: " + snapshotToken);
         }
+    }
+
+    @Override
+    public void pinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        pin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner);
+    }
+
+    @Override
+    public void unpinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        unpin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner);
+    }
+
+    private Table guardedPhysicalTable(String schema, String name, PhysicalSourceOwner expected) {
+        Objects.requireNonNull(expected, "physicalOwner");
+        Table table = load(schema, name);
+        if (!(table instanceof HasTableOperations operations)) {
+            throw new IllegalStateException("Scalar snapshot retention requires authoritative Iceberg metadata");
+        }
+        var base = operations.operations().current();
+        if (base == null || !Sha256Digests.equalSha256(expected.identity(), IcebergReadBinder.identity(base, null))) {
+            throw new IllegalStateException("Scalar snapshot source incarnation changed");
+        }
+        return new BaseTable(new IcebergDeclarationTableOperations(operations.operations(), base, () -> {}),
+                table.name());
+    }
+
+    @Override
+    public void pinRetainedSnapshot(String catalogName, String schemaName, String tableName,
+            String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        pin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+    }
+
+    @Override
+    public void validateRetainedSnapshot(String catalogName, String schemaName, String tableName,
+            String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        validate(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+    }
+
+    @Override
+    public void unpinRetainedSnapshot(String catalogName, String schemaName, String tableName,
+            String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        unpin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+    }
+
+    private Table guardedDatasetTable(String schema, String name, SnapshotPinOwner owner, TableIdentity expected) {
+        if (!owner.indexId().matches("training-dataset:[0-9a-f]{64}") || owner.generation() != 0
+                || !owner.attemptId().equals("dataset-v1") || !expected.format().equals("ICEBERG")
+                || !expected.hasFormatUuid()) {
+            throw new IllegalArgumentException("Incarnation-bound snapshot retention requires an exact dataset owner");
+        }
+        Table table = load(schema, name);
+        if (!(table instanceof HasTableOperations operations)) {
+            throw new IllegalStateException("Dataset snapshot retention requires authoritative Iceberg metadata");
+        }
+        var base = operations.operations().current();
+        if (base == null || !expected.formatTableUuid().equals(base.uuid())
+                || !expected.location().equals(base.location())) {
+            throw new IllegalStateException("Dataset snapshot source incarnation changed");
+        }
+        // The CAS guard rejects any SDK refresh against a different metadata base. A benign concurrent
+        // append may cause a retry at the durable dataset intent; a replacement can never inherit this pin mutation.
+        return new BaseTable(new IcebergDeclarationTableOperations(operations.operations(), base, () -> {}),
+                table.name());
     }
 
     @Override
@@ -116,15 +177,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
                         new SnapshotPinOwner(indexId, decoded.generation(), decoded.attemptId())));
                 continue;
             }
-            String legacy = SnapshotPinTags.legacySnapshotToken(tag, indexId);
-            if (legacy != null) {
-                requireExactTag(entry.getValue(), snapshotId(legacy), tag);
-                result.add(new SnapshotPinReference(legacy,
-                        new SnapshotPinOwner(indexId, 0, "legacy")));
-            } else if (tag.equals(prefix)) {
-                result.add(new SnapshotPinReference(Long.toString(entry.getValue().snapshotId()),
-                        new SnapshotPinOwner(indexId, 0, "legacy")));
-            }
+            throw new IllegalStateException("Unqualified snapshot pin tag requires reconciliation: " + indexId);
         }
         return result.stream().distinct().toList();
     }
@@ -143,13 +196,9 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
                 result.add(decoded.snapshotToken());
                 continue;
             }
-            String suffix = tag.substring(SnapshotPinTags.PREFIX.length());
-            int separator = suffix.indexOf('_');
-            String token = separator < 0 ? Long.toString(entry.getValue().snapshotId())
-                    : suffix.substring(separator + 1);
-            if (token.matches("0|[1-9][0-9]*")) {
-                result.add(token);
-            }
+            // Unknown tags have no owner evidence, but their actual SDK snapshot
+            // reference remains retained. Never infer a token from the tag name.
+            result.add(Long.toString(entry.getValue().snapshotId()));
         }
         return List.copyOf(result);
     }
@@ -160,19 +209,14 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
         return table;
     }
 
-    private static List<String> exactTags(Table table, SnapshotPinOwner owner, String token, long snapshotId) {
-        return SnapshotPinTags.matchingNames(owner.indexId(), owner.generation(), owner.attemptId(), token, tag -> {
-            SnapshotRef ref = table.refs().get(tag);
-            if (ref == null) {
-                return false;
-            }
-            requireExactTag(ref, snapshotId, tag);
-            return true;
-        });
-    }
-
-    private static boolean isLegacyOwner(SnapshotPinOwner owner) {
-        return owner.generation() == 0 && owner.attemptId().equals("legacy");
+    private static boolean exactTagExists(Table table, SnapshotPinOwner owner, String token, long snapshotId) {
+        String name = tag(owner, token);
+        SnapshotRef ref = table.refs().get(name);
+        if (ref == null) {
+            return false;
+        }
+        requireExactTag(ref, snapshotId, name);
+        return true;
     }
 
     private static String tag(SnapshotPinOwner owner, String snapshotToken) {

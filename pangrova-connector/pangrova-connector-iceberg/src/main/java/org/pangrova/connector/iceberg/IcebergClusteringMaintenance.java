@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
@@ -21,7 +22,6 @@ import java.util.List;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
-import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
 /** Owns the native sort declaration, snapshot marker and index notification for Iceberg clustering. */
@@ -56,17 +56,19 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
     @Override
     public Status status() {
         var declaration = IcebergClusteringOrder.read(table);
-        Set<String> interleaved = declaration.filter(order -> order.mode() == ClusteringMode.INTERLEAVE)
-                .map(this::interleavedFiles).orElse(Set.of());
+        Set<Long> interleaved = declaration.filter(order -> order.mode() == ClusteringMode.INTERLEAVE)
+                .map(this::interleavedSequences).orElse(Set.of());
         boolean linear = declaration.filter(order -> order.mode() == ClusteringMode.LINEAR).isPresent();
         Integer sortId = table.sortOrder().orderId();
         int total = 0;
         int clustered = 0;
+        IcebergManifestCompatibility.requireSelected(table, table.currentSnapshot());
         try (var tasks = table.newScan().planFiles()) {
             for (var task : tasks) {
                 total++;
                 if ((linear && sortId.equals(task.file().sortOrderId()))
-                        || interleaved.contains(task.file().path().toString())) {
+                        || (task.file().fileSequenceNumber() != null
+                                && interleaved.contains(task.file().fileSequenceNumber()))) {
                     clustered++;
                 }
             }
@@ -77,17 +79,20 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
                 declaration.map(IcebergClusteringOrder::mode).orElse(null), total, clustered);
     }
 
-    private Set<String> interleavedFiles(IcebergClusteringOrder declaration) {
+    private Set<Long> interleavedSequences(IcebergClusteringOrder declaration) {
+        Set<Long> sequences = new java.util.HashSet<>();
         for (Snapshot snapshot = table.currentSnapshot(); snapshot != null; ) {
             String generation = snapshot.summary().get(IcebergCompactionExecutor.RECLUSTER_GENERATION);
-            if (declaration.generation().equals(generation)) {
-                return StreamSupport.stream(snapshot.addedDataFiles(table.io()).spliterator(), false)
-                        .map(file -> file.path().toString()).collect(Collectors.toUnmodifiableSet());
-            }
+            if (declaration.generation().equals(generation)) sequences.add(snapshot.sequenceNumber());
             Long parent = snapshot.parentId();
             snapshot = parent == null ? null : table.snapshot(parent);
         }
-        return Set.of();
+        return sequences;
+    }
+
+    @Override
+    public String partitionRevision(List<PartitionTerm> terms) {
+        return IcebergReclusterScope.bind(table, revision(), terms);
     }
 
     @Override
@@ -104,12 +109,13 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
     public OptionalLong rewrite(UUID runId, String expectedRevision, StageDispatcher dispatcher,
             Runnable requireAuthority) {
         Table bound = IcebergDeclarationCommit.bindExact(catalog, table, requireAuthority);
-        var declaration = requireRewriteRevision(bound, expectedRevision);
+        var scope = IcebergReclusterScope.filter(bound, revision(bound), expectedRevision);
+        var declaration = requireDeclaration(bound);
         try {
             var staged = dispatcher.stage(expectedRevision, requireAuthority);
             requireAuthority.run();
             if (!IcebergCompactionExecutor.publishRecluster(bound, sortOrder(bound, declaration), runId,
-                    declaration.generation(), staged.attemptId(), staged.files())) {
+                    declaration.generation(), staged.attemptId(), staged.files(), scope)) {
                 return OptionalLong.empty();
             }
         } catch (CommitStateUnknownException failure) {
@@ -125,16 +131,14 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
 
     @Override
     public List<String> stage(String expectedRevision, UUID attemptId, Runnable requireActive) {
-        var declaration = requireRewriteRevision(table, expectedRevision);
+        var scope = IcebergReclusterScope.filter(table, revision(), expectedRevision);
+        var declaration = requireDeclaration(table);
         return IcebergCompactionExecutor.stageRecluster(table, sortOrder(table, declaration), attemptId,
                 declaration.mode() == ClusteringMode.LINEAR ? declaration::linear : declaration::interleave,
-                requireActive);
+                requireActive, scope);
     }
 
-    private static IcebergClusteringOrder requireRewriteRevision(Table table, String expectedRevision) {
-        if (!expectedRevision.equals(revision(table))) {
-            throw new IllegalStateException("Iceberg clustering metadata changed after admission");
-        }
+    private static IcebergClusteringOrder requireDeclaration(Table table) {
         if (IcebergFormatVersions.extract(table) != 2) {
             throw new UnsupportedOperationException("RECLUSTER requires Iceberg format version 2");
         }
@@ -154,13 +158,14 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
         if (run.equals(table.properties().get(ABORTED_RUN))) {
             return new Recovery(OptionalLong.empty(), true);
         }
-        if (expectedRevision == null || !expectedRevision.equals(revision())) {
+        if (!IcebergReclusterScope.current(revision(), expectedRevision)) {
             return new Recovery(OptionalLong.empty(), false);
         }
         Table bound = IcebergDeclarationCommit.bindExact(catalog, table, requireAuthority);
-        if (!expectedRevision.equals(revision(bound))) {
+        if (!IcebergReclusterScope.current(revision(bound), expectedRevision)) {
             return new Recovery(OptionalLong.empty(), false);
         }
+        IcebergReclusterScope.filter(bound, revision(bound), expectedRevision);
         // The exact metadata CAS makes the original planned base permanently unwritable.
         bound.updateProperties().set(ABORTED_RUN, run).commit();
         return new Recovery(OptionalLong.empty(), true);

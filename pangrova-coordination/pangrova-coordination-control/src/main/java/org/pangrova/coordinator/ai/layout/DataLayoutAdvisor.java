@@ -111,7 +111,7 @@ public final class DataLayoutAdvisor {
     /**
      * Evaluates and returns a recommendation if it meets the confidence threshold.
      *
-     * <p>Auto-apply conditions:
+     * <p>Auto-apply conditions:</p>
      * <ul>
      *   <li>writeRatio < 0.3 (read-heavy workload)</li>
      *   <li>sampleSize > 200 (sufficient data)</li>

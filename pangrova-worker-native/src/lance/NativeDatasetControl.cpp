@@ -6,7 +6,7 @@
 #include <arrow/c/abi.h>
 
 #include "capabilities/capability/CanonicalPhysicalTypes.h"
-#include "engine/resource/WorkerStorageBinding.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceDatasetPublication.h"
 #include "pangrova/protocol/v2/runtime.pb.h"

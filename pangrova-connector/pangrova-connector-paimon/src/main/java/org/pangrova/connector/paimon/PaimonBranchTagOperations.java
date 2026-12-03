@@ -34,12 +34,14 @@ final class PaimonBranchTagOperations {
     }
 
     static void createTag(Table table, PaimonTableHandle handle, String tagName) {
+        PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
         table.createTag(tagName);
         LOG.info("event=tag_created table={}.{} tag={}",
                 handle.schemaName(), handle.tableName(), tagName);
     }
 
     static void dropTag(Table table, PaimonTableHandle handle, String tagName) {
+        PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
         table.deleteTag(tagName);
         LOG.info("event=tag_dropped table={}.{} tag={}",
                 handle.schemaName(), handle.tableName(), tagName);

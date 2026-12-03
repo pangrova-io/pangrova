@@ -19,8 +19,6 @@ package org.pangrova.persistence.generation.postgresql.publication;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
-import org.pangrova.common.crypto.Sha256Digests;
-
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
 
@@ -28,29 +26,23 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionInputs;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.output.GenerationOutput;
-import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats;
+import org.pangrova.generation.codec.format.TabularExportManifestCodec;
+import org.pangrova.generation.codec.format.TabularExportManifestCodec.Summary;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 
 import javax.sql.DataSource;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
@@ -98,7 +90,7 @@ public final class JdbcTabularExportPublicationStore implements GenerationPublic
                 JobRow job = lockClaim(connection, claimed, owner, ownerEpoch, now);
                 List<GenerationOutput> outputs =
                         GenerationPublicationOutputValidator.loadAndValidate(connection, job, dispatch.stageGraph());
-                Aggregate aggregate = aggregate(job, outputs);
+                Summary aggregate = summarize(job, outputs);
                 long epoch = nextEpoch(connection, job.tenantId(), job.artifactId());
                 GenerationManifest manifest = manifest(job, aggregate, now);
                 retireActive(connection, job.tenantId(), job.artifactId());
@@ -194,34 +186,22 @@ public final class JdbcTabularExportPublicationStore implements GenerationPublic
                 && row.sourceSnapshot().equals(claimed.sourceSnapshot());
     }
 
-    private static Aggregate aggregate(
-            GenerationPublicationJob job, List<GenerationOutput> outputs) {
-        long bytes = outputs.stream().mapToLong(GenerationOutput::sizeBytes)
-                .reduce(0L, Math::addExact);
-        Map<String, Long> sourceRows = new HashMap<>();
-        for (GenerationOutput output : outputs) {
-            if (output.scope() == GenerationOutputScope.WORK_UNIT) {
-                Long previous = sourceRows.putIfAbsent(
-                        output.sourceObjectId(), output.rowCount());
-                if (previous != null && previous.longValue() != output.rowCount()) {
-                    throw new IllegalStateException("Export objects disagree on source row count");
-                }
-            }
-        }
-        long rows = sourceRows.values().stream().mapToLong(Long::longValue)
-                .reduce(0L, Math::addExact);
-        return new Aggregate(outputs.size(), rows, bytes, manifestDigest(job, outputs));
+    private static Summary summarize(GenerationPublicationJob job, List<GenerationOutput> outputs) {
+        return TabularExportManifestCodec.summarize(new TabularExportManifestCodec.Identity(
+                job.tenantId(), job.artifactId(), job.artifactType(), job.generation(),
+                job.sourceId(), job.sourceSnapshot(), job.executionKind(), job.dependencySet(),
+                job.emptyPartitionPolicy(), job.formatId(), job.formatMajor(), job.formatMinor(),
+                job.schemaSha256(), job.writerBuildId()), outputs);
     }
 
     private static GenerationManifest manifest(
-            JobRow job, Aggregate aggregate, Instant now) {
+            JobRow job, Summary aggregate, Instant now) {
         return new GenerationManifest(
                 job.tenantId(), job.jobId(), job.artifactId(), job.artifactType(),
                 job.generation(), job.sourceId(), job.sourceSnapshot(),
                 job.executionKind(), job.dependencySet(), job.emptyPartitionPolicy(),
                 job.formatId(), job.formatMajor(), job.formatMinor(), job.schemaSha256(),
-                job.writerBuildId(), "metadata://artifact-generation/"
-                        + aggregate.manifestSha256(), aggregate.manifestSha256(),
+                job.writerBuildId(), aggregate.manifestUri(), aggregate.manifestSha256(),
                 aggregate.objectCount(), aggregate.rowCount(), aggregate.totalBytes(),
                 canonicalInstant(now));
     }
@@ -285,7 +265,7 @@ public final class JdbcTabularExportPublicationStore implements GenerationPublic
     }
 
     private static void publishJob(
-            Connection connection, JobRow job, Aggregate aggregate,
+            Connection connection, JobRow job, Summary aggregate,
             String owner, long ownerEpoch, Instant now) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE artifact_build_jobs SET state='PUBLISHED',manifest_sha256=?,"
@@ -314,47 +294,6 @@ public final class JdbcTabularExportPublicationStore implements GenerationPublic
         }
     }
 
-    private static String manifestDigest(
-            GenerationPublicationJob job, List<GenerationOutput> outputs) {
-        MessageDigest digest = Sha256Digests.sha256();
-        update(digest, job.tenantId());
-        update(digest, job.artifactId());
-        update(digest, job.artifactType());
-        update(digest, job.generation());
-        update(digest, job.sourceId());
-        update(digest, job.sourceSnapshot());
-        update(digest, job.executionKind().name());
-        update(digest, job.dependencySet().sha256());
-        update(digest, job.emptyPartitionPolicy().name());
-        update(digest, job.formatId());
-        update(digest, Integer.toString(job.formatMajor()));
-        update(digest, Integer.toString(job.formatMinor()));
-        update(digest, job.schemaSha256().toLowerCase(Locale.ROOT));
-        update(digest, job.writerBuildId());
-        outputs.stream().sorted(Comparator
-                        .comparing(GenerationOutput::sourceObjectId)
-                        .thenComparingInt(GenerationOutput::ordinal)
-                        .thenComparing(GenerationOutput::objectId))
-                .forEach(output -> {
-                    update(digest, output.sourceObjectId());
-                    update(digest, output.objectRole());
-                    update(digest, output.objectId());
-                    update(digest, output.opaqueUri());
-                    update(digest, output.checksumSha256().toLowerCase(Locale.ROOT));
-                    update(digest, Long.toString(output.sizeBytes()));
-                    update(digest, Long.toString(output.rowCount()));
-                    update(digest, Integer.toString(output.ordinal()));
-                    update(digest, output.scope().name());
-                });
-        return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private static void update(MessageDigest digest, String value) {
-        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
-        digest.update(bytes);
-    }
-
     private record JobRow(
             String tenantId, String jobId, String artifactId, String artifactType,
             String generation, String sourceId, String sourceSnapshot,
@@ -365,7 +304,4 @@ public final class JdbcTabularExportPublicationStore implements GenerationPublic
             String writerBuildId, String encryptionKeyRef, int expectedPages,
             int completedPages, long publicationFence,
             Instant publicationExpectedUpdatedAt) implements GenerationPublicationJob {}
-
-    private record Aggregate(
-            long objectCount, long rowCount, long totalBytes, String manifestSha256) {}
 }

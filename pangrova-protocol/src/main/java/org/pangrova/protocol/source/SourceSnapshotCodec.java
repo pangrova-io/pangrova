@@ -28,7 +28,9 @@ public final class SourceSnapshotCodec {
                 .setPhysicalSchemaSha256(checksum(reference.schemaSha256())).setSizeBytes(reference.manifestSize())
                 .setNamingScheme(reference.namingScheme()).setMembershipId(reference.membershipId())
                 .setTenantId(reference.tenant())
-                .setAcceptedOriginCatalogRevision(reference.acceptedOriginRevision()).build();
+                .setAcceptedOriginCatalogRevision(reference.acceptedOriginRevision())
+                .setExactRevisionScopeSha256(ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(reference.exactRevisionScopeSha256()))).build();
     }
 
     /** Decodes the canonical membership proof and rejects another deployment or unknown fields. */
@@ -45,7 +47,8 @@ public final class SourceSnapshotCodec {
                 reference.getManifestRelativePath(),
                 digest(reference.getManifestSha256()), digest(reference.getPhysicalSchemaSha256()),
                 reference.getSizeBytes(),
-                reference.getNamingScheme(), reference.getMembershipId(), reference.getAcceptedOriginCatalogRevision());
+                reference.getNamingScheme(), reference.getMembershipId(), reference.getAcceptedOriginCatalogRevision(),
+                java.util.HexFormat.of().formatHex(reference.getExactRevisionScopeSha256().toByteArray()));
     }
 
     private static void requireCatalog(CatalogExecutionBinding catalog) {

@@ -25,7 +25,7 @@ import org.pangrova.persistence.security.api.rowfilter.RowPolicyStore;
  * <p>User-supplied values (principal, groups, attributes) are never directly
  * interpolated into the SQL expression string. Instead, they are bound as
  * indexed parameters in a {@link ParameterizedFilter} and validated against
- * a strict whitelist pattern at render time, preventing SQL injection.
+ * a strict whitelist pattern at render time, preventing SQL injection.</p>
  */
 public class RowLevelSecurityFilter implements RowFilterSource {
 

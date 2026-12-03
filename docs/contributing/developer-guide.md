@@ -17,7 +17,7 @@ before changing an owner, API, or execution boundary.
 | Work | Environment |
 |---|---|
 | Documentation | Node.js 22, pnpm 10 and Git |
-| Java | JDK 17, Maven 3.9+, Python 3.10+; Gradle 8.14.4 for the pinned Iceberg candidate |
+| Java | JDK 17, Maven 3.9+, Python 3.10+; JDK 21 for Checkstyle |
 | Native | Supported Linux/macOS, C++20 compiler, CMake, Ninja, Rust/Cargo |
 | Integration/E2E | Real dependency services, Docker for containers, matching Native and fixture artifacts |
 
@@ -32,28 +32,34 @@ pnpm run typecheck
 pnpm run build
 ```
 
-For an isolated Java change, from the repository root:
+For an isolated Java change, from the repository root with JDK 17:
 
 ```bash
-.pangrova/scripts/build-iceberg-sdk-candidate.sh
 mvn -q -pl pangrova-parser -am test
-mvn -q -pl pangrova-parser -am verify -Pstatic-analysis
+mvn -q -pl pangrova-parser -am verify -Pspotbugs-analysis
 ```
 
-The Iceberg dependency on main is built from pinned upstream source and reviewed patches, not an official Maven Central release. Select Gradle 8.14.4 with `GRADLE_BIN` when necessary.
+Run the Checkstyle source check with JDK 21. Maven resolves the official Apache
+Iceberg 1.12.0 artifacts; the runtime gate verifies the pinned published JAR
+and POM checksums with `.pangrova/scripts/verify-iceberg-release.sh`. No custom
+Iceberg source build is required.
 
 For a Native or execution-boundary change:
 
 ```bash
 ./pangrova-worker-native/bin/setup-native-build-env.sh --check-tools
-.pangrova/scripts/build-iceberg-sdk-candidate.sh
+.pangrova/scripts/verify-iceberg-release.sh
 ./pangrova-worker-native/bin/build-native.sh
 mvn -q -DskipTests install
 python3 pangrova-worker-native/bin/run-native-tests.py
 mvn -q test
 ```
 
-Use Python 3.10+ for the contract generators. The Lance FFI archive is verified
+Both Maven and Native function-contract generators require Python 3.10+. Ensure
+`python3` on `PATH` selects that interpreter, including test subprocesses. Set
+`-Dpangrova.function-contract.python=/absolute/path/to/python3` for Maven,
+`PANGROVA_FUNCTION_CONTRACT_PYTHON` for Native bootstrap, or
+`Python3_EXECUTABLE` for CMake when necessary. The Lance FFI archive is verified
 against its pinned source, protocol, header and dependency provenance.
 Rebuild it when inputs change, rather than reusing an incompatible archive.
 Build the `pangrova_lance_fixture_tool` target for the Lance SDK tests;

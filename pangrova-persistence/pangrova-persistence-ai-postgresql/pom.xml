@@ -38,6 +38,10 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-generation-codec</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-persistence-jdbc-api</artifactId>
         </dependency>
         <dependency>
@@ -54,6 +58,10 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-security-codec</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-common</artifactId>
         </dependency>
         <dependency>
@@ -65,6 +73,11 @@
             <artifactId>slf4j-api</artifactId>
         </dependency>
 
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-connector-api</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-testing-kit</artifactId>

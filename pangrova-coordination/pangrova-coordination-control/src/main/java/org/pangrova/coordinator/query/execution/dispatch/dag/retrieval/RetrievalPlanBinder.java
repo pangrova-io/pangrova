@@ -16,19 +16,18 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.planner.api.retrieval.RetrievalTopKPlanHint;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
-import org.pangrova.protocol.retrieval.RerankBinding;
+import org.pangrova.protocol.retrieval.RerankSpec;
 import org.pangrova.protocol.retrieval.RerankPlanBinder;
-import org.pangrova.protocol.retrieval.RetrievalFanOutBinding;
+import org.pangrova.protocol.retrieval.RetrievalFanOutSpec;
 import org.pangrova.protocol.retrieval.RetrievalFanOutPlanBinder;
-import org.pangrova.protocol.retrieval.RetrievalMergeBinding;
+import org.pangrova.protocol.retrieval.RetrievalMergeSpec;
 import org.pangrova.protocol.retrieval.RetrievalMergePlanBinder;
-import org.pangrova.protocol.retrieval.RetrievalTopKBinding;
+import org.pangrova.protocol.retrieval.RetrievalTopKSpec;
 import org.pangrova.protocol.retrieval.RetrievalTopKPlanBinder;
 import org.pangrova.protocol.v2.ScoreDirection;
 
 /** Binds planner retrieval intents to canonical protocol operator bindings. */
 public final class RetrievalPlanBinder {
-    private static final int MAX_CANDIDATES = 100_000;
     private static final double GRAPH_RECALL = 0.95;
     private static final double QUANTIZED_RECALL = 0.90;
 
@@ -38,8 +37,8 @@ public final class RetrievalPlanBinder {
     public static BoundExecutionPlan bindTypedCapabilities(
             SerializedPlanFragment fragment, String queryId, int stageId,
             Map<String, ResolvedRetrievalGeneration> retrievalArtifacts) {
-        List<RetrievalTopKBinding> bindings = fragment.retrievalTopKHints().stream()
-                .map(hint -> toStageBinding(hint, retrievalArtifacts))
+        List<RetrievalTopKSpec> bindings = fragment.retrievalTopKHints().stream()
+                .map(hint -> toStageTopKSpec(hint, retrievalArtifacts))
                 .toList();
         return RetrievalTopKPlanBinder.bindExecution(
                 fragment.planBytes(), bindings, stagePrefix(queryId, stageId));
@@ -86,18 +85,18 @@ public final class RetrievalPlanBinder {
             DistributedRetrieval request,
             RetrievalTopKPlanHint hint,
             RetrievalMergeIntent merge) {
-        RetrievalMergeBinding mergeBinding = toMergeBinding(hint, merge);
+        RetrievalMergeSpec mergeBinding = toMergeSpec(hint, merge);
         if (request.outputStage() && request.hasNoSplits()) {
             return bindFinalMerge(request, hint, merge, mergeBinding);
         }
-        List<RetrievalFanOutBinding.Source> sources = merge.sources().stream()
-                .map(source -> new RetrievalFanOutBinding.Source(
+        List<RetrievalFanOutSpec.Source> sources = merge.sources().stream()
+                .map(source -> new RetrievalFanOutSpec.Source(
                         source.sourceId(),
-                        toFanOutBinding(hint, source, request.artifacts())))
+                        toSourceTopKSpec(hint, source, request.artifacts())))
                 .toList();
         return RetrievalFanOutPlanBinder.bindExecution(
                 request.fragment().planBytes(),
-                new RetrievalFanOutBinding(sources),
+                new RetrievalFanOutSpec(sources),
                 request.idPrefix());
     }
 
@@ -105,7 +104,7 @@ public final class RetrievalPlanBinder {
             DistributedRetrieval request,
             RetrievalTopKPlanHint hint,
             RetrievalMergeIntent merge,
-            RetrievalMergeBinding mergeBinding) {
+            RetrievalMergeSpec mergeBinding) {
         int finalLimit = request.rerankIntent().map(RerankIntent::outputLimit)
                 .orElse(merge.outputLimit());
         BoundExecutionPlan merged = RetrievalMergePlanBinder.bindFinalTopKExecution(
@@ -116,7 +115,7 @@ public final class RetrievalPlanBinder {
         }
         BoundExecutionPlan reranked = RerankPlanBinder.bindExecution(
                 merged.planBytes(),
-                toRerankBinding(hint, request.rerankIntent().orElseThrow()),
+                toRerankSpec(hint, request.rerankIntent().orElseThrow()),
                 request.idPrefix() + "-rerank");
         List<org.pangrova.protocol.v2.OperatorBinding> operators =
                 new ArrayList<>(merged.operatorBindings());
@@ -126,28 +125,28 @@ public final class RetrievalPlanBinder {
 
     private static BoundExecutionPlan bindRerankOnly(
             DistributedRetrieval request, RetrievalTopKPlanHint hint) {
-        RerankBinding rerank = toRerankBinding(
+        RerankSpec rerank = toRerankSpec(
                 hint, request.rerankIntent().orElseThrow());
         return RerankPlanBinder.bindFinalTopKExecution(
                 request.fragment().planBytes(), rerank,
                 request.idPrefix() + "-rerank");
     }
 
-    private static RetrievalMergeBinding toMergeBinding(
+    private static RetrievalMergeSpec toMergeSpec(
             RetrievalTopKPlanHint hint, RetrievalMergeIntent merge) {
-        RetrievalTopKBinding representative = toProtocolBinding(
+        RetrievalTopKSpec representative = toTopKSpec(
                 hint, toScoreDirection(hint), Optional.empty(),
                 hint.candidateLimit(), hint.candidateLimit());
         NamedStruct candidateSchema =
                 RetrievalFanOutPlanBinder.candidateSchema(representative);
         int sourceIdField = candidateSchema.getStruct().getTypesCount() - 1;
-        return new RetrievalMergeBinding(
+        return new RetrievalMergeSpec(
                 merge.strategy(),
                 hint.scoreFieldIndex(), sourceIdField,
                 hint.stableKeyFieldIndexes(), merge.outputLimit(),
                 merge.sources().size(), merge.rrfK(),
                 merge.sources().stream().map(source ->
-                        new RetrievalMergeBinding.Source(
+                        new RetrievalMergeSpec.Source(
                                 source.sourceId(), source.scoreDirection(),
                                 source.weight(), source.candidateLimit())).toList(),
                 candidateSchema.toByteArray());
@@ -184,25 +183,25 @@ public final class RetrievalPlanBinder {
         }
     }
 
-    private static RetrievalTopKBinding toStageBinding(
+    private static RetrievalTopKSpec toStageTopKSpec(
             RetrievalTopKPlanHint hint,
             Map<String, ResolvedRetrievalGeneration> artifacts) {
         ResolvedRetrievalGeneration artifact = artifacts.get(hint.sourceKey());
         int candidateLimit = artifact == null
                 ? hint.candidateLimit() : artifact.intent().candidateLimit();
-        return toProtocolBinding(
+        return toTopKSpec(
                 hint, toScoreDirection(hint), Optional.ofNullable(artifact),
                 candidateLimit, hint.candidateLimit());
     }
 
-    private static RetrievalTopKBinding toFanOutBinding(
+    private static RetrievalTopKSpec toSourceTopKSpec(
             RetrievalTopKPlanHint hint,
             RetrievalMergeIntent.Source source,
             Map<String, ResolvedRetrievalGeneration> artifacts) {
         ResolvedRetrievalGeneration artifact = artifacts.get(source.sourceId());
         requireFullTextArtifact(source, artifact);
         requireCapabilityKind(source, artifact);
-        return toProtocolBinding(
+        return toTopKSpec(
                 hint, source.scoreDirection(), Optional.ofNullable(artifact),
                 source.candidateLimit(), source.candidateLimit());
     }
@@ -238,17 +237,20 @@ public final class RetrievalPlanBinder {
         }
     }
 
-    private static RetrievalTopKBinding toProtocolBinding(
+    private static RetrievalTopKSpec toTopKSpec(
             RetrievalTopKPlanHint hint,
             ScoreDirection direction,
             Optional<ResolvedRetrievalGeneration> retrievalArtifact,
             int candidateLimit, int outputLimit) {
+        if (outputLimit > RetrievalTopKSpec.MAX_CANDIDATE_ROWS) {
+            throw validationFailure("Retrieval output exceeds the bounded Native Top-K contract");
+        }
         if (candidateLimit < outputLimit) {
             throw validationFailure(
                     "Retrieval source candidate limit cannot be below output Top-K");
         }
         if (retrievalArtifact.isEmpty()) {
-            return RetrievalTopKBinding.exact(
+            return RetrievalTopKSpec.exact(
                     hint.scoreFieldIndex(), outputLimit, direction,
                     hint.stableKeyFieldIndexes(), hint.candidateSchema());
         }
@@ -257,21 +259,19 @@ public final class RetrievalPlanBinder {
                 BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID);
         if (filtered) {
             // One task-wide expansion/rescore ceiling, not K multiplied once per file.
-            long perSource = artifact.intent().invocationOptions().stream()
-                    .filter(option -> option.getName().equals("search_list_size"))
-                    .findFirst().orElseThrow().getValue().getInt64Value();
-            long sourceObjects = artifact.sourceObjectCount();
-            candidateLimit = Math.toIntExact(Math.multiplyExact(perSource, sourceObjects));
-            if (candidateLimit < outputLimit || candidateLimit > MAX_CANDIDATES) {
-                throw validationFailure("Filtered retrieval work exceeds the bounded task contract");
-            }
+            candidateLimit = RetrievalWorkBudget.filteredCandidates(
+                    artifact.intent(), artifact.sourceObjectCount(), Math.max(outputLimit, candidateLimit))
+                    .orElseThrow(() -> validationFailure("Filtered retrieval work exceeds the bounded task contract"));
+        } else if (candidateLimit > RetrievalTopKSpec.MAX_CANDIDATE_ROWS
+                || !RetrievalWorkBudget.eligible(artifact.intent(), artifact.sourceObjectCount())) {
+            throw validationFailure("Retrieval artifact work exceeds the bounded Native Top-K contract");
         }
         RetrievalProfile profile = retrievalProfile(
                 artifact.intent().capability().getCapabilityId(), candidateLimit);
-        return RetrievalTopKBinding.artifact(
+        return RetrievalTopKSpec.artifact(
                 hint.scoreFieldIndex(), outputLimit, candidateLimit, direction,
                 hint.stableKeyFieldIndexes(), hint.candidateSchema(),
-                new RetrievalTopKBinding.PublishedGenerationInput(
+                new RetrievalTopKSpec.PublishedGenerationInput(
                         artifact.intent().sourceId(), artifact.intent().capability(),
                         artifact.intent().invocationOptions(),
                         artifact.bindingTemplate(), profile.profileId(),
@@ -279,7 +279,7 @@ public final class RetrievalPlanBinder {
                         outputLimit));
     }
 
-    private static RerankBinding toRerankBinding(
+    private static RerankSpec toRerankSpec(
             RetrievalTopKPlanHint hint, RerankIntent intent) {
         NamedStruct schema = parseCandidateSchema(hint);
         List<Integer> documentFields = java.util.stream.IntStream
@@ -293,7 +293,7 @@ public final class RetrievalPlanBinder {
                     "Cross-Encoder document column '" + intent.documentField()
                             + "' must occur exactly once in the bounded candidate schema");
         }
-        return new RerankBinding(
+        return new RerankSpec(
                 hint.scoreFieldIndex(), documentFields.get(0),
                 hint.stableKeyFieldIndexes(), intent.inputLimit(),
                 intent.outputLimit(), intent.modelId(), intent.modelVersion(),
@@ -315,9 +315,9 @@ public final class RetrievalPlanBinder {
     private static ScoreDirection toScoreDirection(RetrievalTopKPlanHint hint) {
         return switch (hint.scoreDirection()) {
             case LOWER_IS_BETTER ->
-                    ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER;
+                ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER;
             case HIGHER_IS_BETTER ->
-                    ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER;
+                ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER;
         };
     }
 

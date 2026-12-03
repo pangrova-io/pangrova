@@ -35,6 +35,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
     private final java.util.function.Predicate<ExecutionAnchor> retire;
     private final Executor executor;
     private final long retryNanos;
+    private final java.util.function.Consumer<org.pangrova.protocol.v2.TaskReport> recoveredDrainObserver;
     private final CoordinatorCallbackLifetime callbacks = new CoordinatorCallbackLifetime();
     private final LinkedHashMap<String, Scan> candidates = new LinkedHashMap<>();
     private final Map<String, Scan> inFlight = new HashMap<>();
@@ -47,6 +48,14 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
     RecoveredTaskDrainPoll(RecoveredTaskDrainJournal journal,
             Function<TaskStateEvent, CompletableFuture<SchedulerCancelResult>> seal,
             java.util.function.Predicate<ExecutionAnchor> retire, Executor executor, long retryMillis) {
+        this(journal, seal, retire, executor, retryMillis, ignored -> { });
+    }
+
+    RecoveredTaskDrainPoll(RecoveredTaskDrainJournal journal,
+            Function<TaskStateEvent, CompletableFuture<SchedulerCancelResult>> seal,
+            java.util.function.Predicate<ExecutionAnchor> retire, Executor executor, long retryMillis,
+            java.util.function.Consumer<org.pangrova.protocol.v2.TaskReport> recoveredDrainObserver) {
+        this.recoveredDrainObserver = java.util.Objects.requireNonNull(recoveredDrainObserver);
         this.journal = journal;
         this.seal = seal;
         this.retire = retire;
@@ -190,6 +199,9 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
             var result = replies.get(index).join();
             var attempt = page.get(index);
             if (result.isSuccess()) {
+                // Recovery's transport validates the original admission seal. Required
+                // observers must persist this exact proof before the journal retires it.
+                recoveredDrainObserver.accept(result.executionDrainReceipt());
                 receipts.add(new DrainReceipt(attempt.rowId(), result.executionDrainReceipt().toByteArray()));
             } else {
                 LOG.debug("event=recovered_task_drain_pending queryId={} taskId={} status={} reason={}",

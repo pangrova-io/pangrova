@@ -46,9 +46,9 @@ import java.util.Properties;
  * <p>Strategy: wraps the filter expression as {@code SELECT * FROM _t WHERE <expr>},
  * compiles to a RelNode tree, and extracts the filter condition from the resulting
  * LogicalFilter node. This leverages Calcite's full SQL validation and type resolution
- * against the actual table schema.
+ * against the actual table schema.</p>
  *
- * <p>Thread-safe: creates fresh parser/validator per parse call.
+ * <p>Thread-safe: creates fresh parser/validator per parse call.</p>
  */
 public final class FilterExpressionParser {
 

@@ -43,18 +43,59 @@ TEST(ShuffleEgressPumpTest, DrainsInterleavedPartitionsInQueueOrder) {
       {1, "first"}, {0, "second"}}));
 }
 
-TEST(ShuffleEgressPumpTest, PropagatesConsumerFailureWithoutDroppingIt) {
-  SerializedShuffleQueue queue(1);
+TEST(ShuffleEgressPumpTest, PropagatesConsumerFailureAndAbortsProducerBeforeReturning) {
+  SerializedShuffleQueue queue(2);
   ASSERT_TRUE(queue.push(batch(0, "payload"), std::chrono::milliseconds(0)));
-  queue.close();
+  ASSERT_TRUE(queue.push(batch(1, "pending"), std::chrono::milliseconds(0)));
 
+  size_t attempted = 0;
   EXPECT_THROW(
       drainSerializedShuffle(
           &queue, std::chrono::milliseconds(1),
-          [](int32_t, int64_t, const uint8_t*, int64_t) {
+          [&attempted](int32_t, int64_t, const uint8_t*, int64_t) {
+            ++attempted;
             throw std::runtime_error("remote write rejected");
           }),
       std::runtime_error);
+  EXPECT_EQ(attempted, 1u);
+  EXPECT_TRUE(queue.isAborted());
+  EXPECT_FALSE(queue.isCommitted());
+  EXPECT_FALSE(queue.push(batch(0, "late"), std::chrono::milliseconds(0)));
+  EXPECT_TRUE(queue.abort()); // Repeated cancellation is idempotent.
+  EXPECT_FALSE(queue.commit());
+  EXPECT_GT(queue.usedBytes(), 0u); // The owner still owns the pending page.
+  queue.drain();
+  EXPECT_EQ(queue.usedBytes(), 0u);
+}
+
+TEST(ShuffleEgressPumpTest, ObservedAbortDoesNotStartAnotherTransfer) {
+  SerializedShuffleQueue queue(2);
+  ASSERT_TRUE(queue.push(batch(0, "pending"), std::chrono::milliseconds(0)));
+  ASSERT_TRUE(queue.abort());
+  size_t attempted = 0;
+  drainSerializedShuffle(&queue, std::chrono::milliseconds(1),
+      [&attempted](int32_t, int64_t, const uint8_t*, int64_t) { ++attempted; });
+  EXPECT_EQ(attempted, 0u);
+  EXPECT_TRUE(queue.isAborted());
+  queue.drain();
+  EXPECT_EQ(queue.usedBytes(), 0u);
+}
+
+TEST(ShuffleEgressPumpTest, AbortCannotOverwriteCommittedOutcome) {
+  SerializedShuffleQueue queue(1);
+  ASSERT_TRUE(queue.push(batch(0, "payload"), std::chrono::milliseconds(0)));
+  ASSERT_TRUE(queue.commit());
+  EXPECT_THROW(
+      drainSerializedShuffle(&queue, std::chrono::milliseconds(1),
+          [](int32_t, int64_t, const uint8_t*, int64_t) {
+            throw std::runtime_error("consumer failed after commit");
+          }),
+      std::runtime_error);
+  EXPECT_TRUE(queue.isCommitted());
+  EXPECT_FALSE(queue.isAborted());
+  EXPECT_FALSE(queue.abort());
+  EXPECT_TRUE(queue.commit());
+  EXPECT_EQ(queue.usedBytes(), 0u);
 }
 
 TEST(ShuffleEgressPumpTest, QueueRejectsZeroByteNativeBatchBeforeEgress) {
@@ -77,6 +118,8 @@ TEST(ShuffleEgressPumpTest, RejectsMissingAuthoritativeRowCount) {
           &queue, std::chrono::milliseconds(1),
           [](int32_t, int64_t, const uint8_t*, int64_t) {}),
       std::runtime_error);
+  EXPECT_TRUE(queue.isAborted());
+  EXPECT_EQ(queue.usedBytes(), 0u);
 }
 
 }  // namespace

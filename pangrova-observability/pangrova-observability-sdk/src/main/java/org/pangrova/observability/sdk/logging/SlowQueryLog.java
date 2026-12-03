@@ -10,7 +10,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>When a query completes and its wall-clock duration exceeds the threshold,
  * this component emits a structured WARN-level log entry containing the full
- * query plan, execution statistics, and resource usage for post-hoc analysis.
+ * query plan, execution statistics, and resource usage for post-hoc analysis.</p>
  */
 public final class SlowQueryLog {
 

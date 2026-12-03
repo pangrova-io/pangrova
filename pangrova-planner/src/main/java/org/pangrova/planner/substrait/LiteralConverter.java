@@ -73,11 +73,11 @@ final class LiteralConverter {
                 case DATE -> convertDateLiteral(literal, nullable);
                 case TIME -> convertTimeLiteral(literal, fieldType);
                 case TIMESTAMP, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                        convertTimestampLiteral(literal, fieldType);
+                    convertTimestampLiteral(literal, fieldType);
                 case INTERVAL_DAY, INTERVAL_DAY_HOUR, INTERVAL_DAY_MINUTE, INTERVAL_DAY_SECOND,
                         INTERVAL_HOUR, INTERVAL_HOUR_MINUTE, INTERVAL_HOUR_SECOND,
                         INTERVAL_MINUTE, INTERVAL_MINUTE_SECOND, INTERVAL_SECOND ->
-                        convertIntervalDayLiteral(literal, nullable);
+                    convertIntervalDayLiteral(literal, nullable);
                 case BINARY, VARBINARY -> convertBinaryLiteral(literal, nullable);
                 case UUID -> ExpressionCreator.uuid(nullable, requireValue(literal, java.util.UUID.class));
                 case NULL -> throw unsupported("non-NULL value with NULL type");

@@ -1,6 +1,7 @@
 package org.pangrova.file.access;
 
 import org.pangrova.file.api.access.FileAccessGrant;
+import org.pangrova.file.api.access.FileStorageRoute;
 
 import java.time.Duration;
 import java.util.Base64;
@@ -12,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -21,6 +23,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.enums.FileOperation;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.authorization.FileSpaceAccessControl;
+import org.pangrova.security.api.authorization.StorageProfileAccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.file.api.profile.CurrentStorageProfile;
@@ -131,6 +134,39 @@ public final class FileSpaceAccessService {
                 authorized.space(), authorized.path(), "stage", null, "");
     }
 
+    /** Actual Stage and storage-profile revisions frozen by the public import intent. */
+    public record StageHeadScope(UUID stageId, java.time.Instant stageRevision, String profileName,
+                                 String profileIncarnationId, long profileRevision) {}
+
+    /** Issues a metadata-only grant for the exact external Stage, never a same-name replacement. */
+    public FileAccessGrant stageImportHead(UserIdentity user, StageHeadScope expected, String path) {
+        return context.authority().read(() -> {
+            FileSpace space = spaces.find(expected.stageId()).filter(value ->
+                    value.type() == FileSpaceType.STAGE && value.external()
+                            && value.updatedAt().equals(expected.stageRevision())
+                            && value.storageProfile().equals(expected.profileName()))
+                    .orElseThrow(() -> new AccessDeniedException("Exact Stage source no longer exists"));
+            var principal = subject(requireUser(user), space);
+            authorize(principal, space, FileOperation.HEAD);
+            var revision = profileFor(space);
+            if (!revision.incarnationId().equals(expected.profileIncarnationId())
+                    || revision.revision() != expected.profileRevision()
+                    || revision.profile().type() != org.pangrova.common.enums.StorageType.S3
+                    || !revision.profile().credentials().isEmpty()) {
+                throw new AccessDeniedException("Exact Stage storage source changed");
+            }
+            if (!(access instanceof StorageProfileAccessControl profileAccess)) {
+                throw new AccessDeniedException("Storage profile authorization is unavailable");
+            }
+            profileAccess.checkCanReadStorageProfile(principal, revision.profile().name());
+            Resolved resolved = descriptor(principal, space, requireObjectPath(path), FileOperation.HEAD, revision);
+            var grant = resolved.grant();
+            context.audit().granted(principal.principal(), tenantId(principal), space, grant.path(),
+                    FileOperation.HEAD, grant.expiresAtEpochMillis(), grant.workerUrl());
+            return grant;
+        });
+    }
+
     /** Re-authorizes one immutable Stage ID before issuing its bounded transfer ticket. */
     public FileAccessGrant stageRead(UserIdentity user, UUID id, String path) {
         return context.authority().read(() -> stageReadAuthorized(user, id, path));
@@ -170,7 +206,11 @@ public final class FileSpaceAccessService {
 
     private Resolved descriptor(UserIdentity principal, FileSpace space, String path,
             FileOperation normalizedOperation) {
-        var revision = profileFor(space);
+        return descriptor(principal, space, path, normalizedOperation, profileFor(space));
+    }
+
+    private Resolved descriptor(UserIdentity principal, FileSpace space, String path,
+            FileOperation normalizedOperation, org.pangrova.file.api.profile.StorageProfileRevision revision) {
         StorageProfile profile = revision.profile();
         String baseKey = space.external()
                 ? FileSpaceLayout.externalBaseKey(space, profile)
@@ -180,11 +220,14 @@ public final class FileSpaceAccessService {
         new ObjectLocation(profile, baseKey).key(normalizedPath);
         String workerUrl = selectWorker();
         long expiresAt = context.clock().getAsLong() + context.ttl().toMillis();
+        var route = FileStorageRoute.fromProfile(profile);
+        // A legacy consumer cannot silently reinterpret an explicit CNAME as a virtual-hosted endpoint.
+        String legacyEndpoint = route == null ? profile.endpoint() : "";
         String encoded = encode(new FileAccessDescriptorPayload(profile.name(), profile.type(),
-                profile.bucket(), profile.prefix(), profile.endpoint(), profile.region(),
+                profile.bucket(), profile.prefix(), legacyEndpoint, profile.region(),
                 profile.isPathStyleAccess(), baseKey, normalizedPath, normalizedOperation.wireName(),
                 expiresAt, space.id().toString(), principal.principal(), tenantId(principal),
-                revision.incarnationId(), revision.revision()));
+                revision.incarnationId(), revision.revision(), route));
         String signature = FileAccessSignature.sign(context.signingSecret(), encoded);
         return new Resolved(space, principal, new FileAccessGrant(workerUrl, encoded, signature,
                 normalizedOperation.wireName(), normalizedPath, expiresAt));
@@ -351,7 +394,8 @@ public final class FileSpaceAccessService {
             org.pangrova.common.enums.StorageType type, String bucket, String prefix,
             String endpoint, String region, boolean pathStyleAccess, String baseKey,
             String path, String operation, long expiresAtEpochMillis, String spaceId,
-            String subject, String tenantId, String profileIncarnationId, long profileRevision) {
+            String subject, String tenantId, String profileIncarnationId, long profileRevision,
+            @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route) {
     }
 
     private record Resolved(FileSpace space, UserIdentity principal, FileAccessGrant grant) {

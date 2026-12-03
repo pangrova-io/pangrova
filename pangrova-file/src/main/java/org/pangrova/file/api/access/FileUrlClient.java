@@ -14,6 +14,8 @@ import org.pangrova.common.api.annotation.Experimental;
 public interface FileUrlClient {
 
     /**
+     * Requests a short-lived provider URL for an authorized FILE operation.
+     *
      * @param read       {@code true} for a download URL, {@code false} for an upload URL
      * @param ttlSeconds requested lifetime; the Worker clamps it to its own bounds
      */

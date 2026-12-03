@@ -8,13 +8,13 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.streaming.CdcStreamExecution;
+import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
 import org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
 import org.pangrova.coordinator.streaming.WorkerCdcTaskDispatcher;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -30,6 +30,7 @@ import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.StreamStateStore;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
+import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
@@ -37,9 +38,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -63,7 +62,6 @@ final class JournaledCdcRuntime implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(JournaledCdcRuntime.class);
     private static final Duration TASK_TIMEOUT = Duration.ofMinutes(5);
-    private static final long MAX_RECORDS_PER_RANGE = 1_000L;
     private static final int RANGES_PER_TASK = 8;
     private static final long RECONCILE_INTERVAL_SECONDS = 5L;
     private static final long SHUTDOWN_TIMEOUT_MS = 30_000L;
@@ -202,6 +200,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
         try {
             // A cold or invalidated stream reconciles its journal even when the broker is unavailable.
             var starts = idle == null ? loadStartOffsets(state, maintenanceTerm) : Map.<TopicPartitionOffset, Long>of();
+            // Reconcile earlier accepted receipts first, but never stage new ranges with invalid saved policy.
+            state.batchOffsetsPerPartition();
             try (var reader = sources.open(state.sourceProvider(), state.checkpointId(), state.sourceProperties())) {
                 var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
                 if (idle != null) {
@@ -231,8 +231,11 @@ final class JournaledCdcRuntime implements AutoCloseable {
 
     private void executeObservedStream(StreamState state, CdcSourceReader reader,
             CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts, long maintenanceTerm) {
-        if (observed.endOffsets().entrySet().stream()
-                .allMatch(entry -> starts.getOrDefault(entry.getKey(), 0L).equals(entry.getValue()))) {
+        var frozen = freezeSourceCheckpoint(state, reader, observed, starts, offsetStore,
+                () -> requireCurrentStream(state, maintenanceTerm));
+        observed = frozen.source();
+        starts = frozen.positions();
+        if (observed.isIdle(starts)) {
             idleCheckpoints.put(state.streamName(), new IdleCheckpoint(
                     state.tenantId(), state.checkpointId(), state.epoch(), maintenanceTerm, observed));
             return;
@@ -245,6 +248,41 @@ final class JournaledCdcRuntime implements AutoCloseable {
         ConnectorSession session = StreamingBootstrap.sessionFor(state);
         ConnectorMetadata metadata = catalog.getMetadata(session);
         executeOwnedBatch(state, catalog, session, metadata, reader, starts, observed, maintenanceTerm);
+    }
+
+    /** One actual provider observation with the complete frozen durable next-offset vector. */
+    record FrozenSourceCheckpoint(CdcTaskPlanner.SourceOffsets source, Map<TopicPartitionOffset, Long> positions) {
+        FrozenSourceCheckpoint {
+            positions = Map.copyOf(positions);
+        }
+    }
+
+    /** The caller has reconciled the original journal before obtaining its observed checkpoint. */
+    static FrozenSourceCheckpoint freezeSourceCheckpoint(StreamState state, CdcSourceReader reader,
+            CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts,
+            JdbcStreamOffsetStore offsetStore, Runnable requireCurrent) {
+        var uninitialized = observed.uninitialized(starts);
+        Map<TopicPartitionOffset, CdcInitialPosition> positions = Map.of();
+        if (!uninitialized.isEmpty()) {
+            requireCurrent.run();
+            positions = reader.initialPositions(uninitialized);
+            if (!uninitialized.equals(positions.keySet())) {
+                throw new IllegalStateException("CDC initial positions differ from uninitialized partitions");
+            }
+            // Initial selection and the current bounds must describe the same observed source.
+            var refreshed = CdcTaskPlanner.SourceOffsets.observe(reader);
+            if (!observed.sameMembership(refreshed)) {
+                throw new IllegalStateException("CDC source changed during initial position observation");
+            }
+            var candidate = new HashMap<>(starts);
+            positions.forEach((partition, position) -> candidate.put(partition, position.nextOffset()));
+            refreshed.requireCompleteCheckpoint(candidate);
+            observed = refreshed;
+        }
+        requireCurrent.run();
+        starts = offsetStore.freezeObservedPositions(state, observed.inventory(), positions);
+        observed.requireCompleteCheckpoint(starts);
+        return new FrozenSourceCheckpoint(observed, starts);
     }
 
     private record IdleCheckpoint(String tenantId, String checkpointId, long streamEpoch, long maintenanceTerm,
@@ -336,27 +374,28 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 .setJvmHeapBytes(256L * 1024 * 1024)
                 .build();
         CdcTaskPlanner.CdcTaskPlan plan = CdcTaskPlanner.plan(
-                state, observed, writePlan, starts, MAX_RECORDS_PER_RANGE, MAX_RECORDS_PER_RANGE, RANGES_PER_TASK,
+                state, observed, writePlan, starts, StreamState.MAX_BATCH_OFFSETS_PER_PARTITION,
+                StreamState.MAX_BATCH_OFFSETS_PER_PARTITION, RANGES_PER_TASK,
                 baseAttempt, security, grant, System.currentTimeMillis() + TASK_TIMEOUT.toMillis(),
                 targetTableUuid, baseSnapshotId);
         if (plan.tasks().isEmpty()) return;
-        CdcSourceIdentity source = sourceIdentity(state, plan);
-        var publisher = (org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator.Publisher) intent -> {
+        var publisher = (CdcWriteCommitCoordinator.Publisher) intent -> {
             requireCurrentOwner(state, owner);
             var context = metadata.requiresPublicationClaim()
                     ? journal.publicationContext(intent, anchor.fencingToken())
                     : intent.commitContext();
             metadata.finishDistributedWrite(session, writePlan.outputHandle(), intent.fragments(), context);
         };
-        var acknowledger = (CdcStreamExecution.OffsetCommitter) (actualSource, endOffsets, fingerprint) -> {
+        var acknowledger = (CdcWriteCommitCoordinator.OffsetAcker) (actualSource, fingerprint) -> {
             requireMaintenanceTerm(state, owner.maintenanceEpoch());
             requireExecutionOwner(owner);
-            offsetStore.acknowledge(state, endOffsets);
+            offsetStore.acknowledgeCommitted(state, fingerprint);
         };
         if (local != null) {
-            local.execute(state, catalog, session, reader, writePlan, plan, source, anchor,
+            local.execute(state, catalog, session, reader, writePlan, plan, anchor,
                     () -> !leaderActive.get() || maintenanceLeadership.activeEpoch() != owner.maintenanceEpoch(),
-                    () -> requireCurrentOwner(state, owner), publisher, acknowledger);
+                    () -> requireCurrentOwner(state, owner), publisher, acknowledger,
+                    offsetStore.watermarkEnrollment(state));
             return;
         }
         CdcStreamExecution execution = new CdcStreamExecution(
@@ -367,9 +406,14 @@ final class JournaledCdcRuntime implements AutoCloseable {
                     }
                     workers.dispatcher().dispatch(request);
                 }, workers.completions(), journal, publisher, acknowledger,
-                TASK_TIMEOUT);
-        execution.execute(plan, writePlan, state, session, source, baseSnapshotId,
-                System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
+                TASK_TIMEOUT, offsetStore.watermarkEnrollment(state));
+        execution.execute(plan, writePlan, state, session, baseSnapshotId,
+                System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                () -> {
+                    requireCurrentOwner(state, owner);
+                    return reader.exactInventory().orElseThrow(() ->
+                            new IllegalStateException("CDC post-staging physical source is unavailable"));
+                });
         workers.purgeTaskJournal().accept(anchor.executionId());
         LOG.info("event=cdc_worker_stream_committed stream={} tasks={}", state.streamName(), plan.tasks().size());
     }
@@ -389,18 +433,10 @@ final class JournaledCdcRuntime implements AutoCloseable {
             throw new IllegalStateException("CDC publication must be reconciled before admitting another batch: "
                     + checkpoint.queryId());
         }
-        Map<TopicPartitionOffset, Long> recovered = new HashMap<>();
-        for (var range : checkpoint.cdcSource().ranges()) {
-            var partition = new TopicPartitionOffset(range.topic(), range.partition());
-            long saved = recovered.getOrDefault(partition, offsets.getOrDefault(partition, 0L));
-            if (saved < range.startOffset()) {
-                throw new IllegalStateException("CDC checkpoint has a gap before " + checkpoint.queryId());
-            }
-            if (saved < range.endOffset()) recovered.put(partition, range.endOffset());
-        }
-        if (!recovered.isEmpty()) {
-            requireMaintenanceTerm(state, maintenanceTerm);
-            offsetStore.acknowledge(state, recovered);
+        requireMaintenanceTerm(state, maintenanceTerm);
+        var recovered = offsetStore.acknowledgeCommitted(state, checkpoint.commitFingerprint());
+        if (!recovered.equals(offsets)) {
+            offsets.clear();
             offsets.putAll(recovered);
             LOG.info("event=cdc_worker_checkpoint_restored stream={} queryId={}",
                     state.streamName(), checkpoint.queryId());
@@ -448,22 +484,5 @@ final class JournaledCdcRuntime implements AutoCloseable {
         if (!holdsMaintenanceTerm(term)) {
             throw new IllegalStateException("CDC stream lost maintenance leadership: " + state.streamName());
         }
-    }
-
-    private static CdcSourceIdentity sourceIdentity(
-            StreamState state, CdcTaskPlanner.CdcTaskPlan plan) {
-        List<CdcSourceIdentity.OffsetRange> ranges = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (var task : plan.tasks()) {
-            for (var range : task.getCdcIngest().getRangesList()) {
-                String key = range.getTopic() + ":" + range.getPartition() + ":"
-                        + range.getStartOffset() + ":" + range.getEndOffset();
-                if (seen.add(key)) {
-                    ranges.add(new CdcSourceIdentity.OffsetRange(range.getTopic(),
-                            range.getPartition(), range.getStartOffset(), range.getEndOffset()));
-                }
-            }
-        }
-        return new CdcSourceIdentity(state.streamName(), state.checkpointId(), ranges);
     }
 }

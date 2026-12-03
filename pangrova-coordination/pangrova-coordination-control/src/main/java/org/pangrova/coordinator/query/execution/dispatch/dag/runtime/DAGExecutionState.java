@@ -10,6 +10,7 @@ import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.planner.analysis.CompiledStagePlan;
 import org.pangrova.planner.analysis.SqlCompiler;
+import org.pangrova.execution.stage.QueryExecutionScope;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
 import org.pangrova.planner.analysis.StageTransfer;
 import org.pangrova.common.api.annotation.Internal;
@@ -79,24 +80,42 @@ public record DAGExecutionState(StageExecutionContext execution, StageDAG dag, S
     public CompiledStagePlan compilePlan(
             org.pangrova.coordinator.query.stage.StageNode plan,
             List<String> preOptColumnNames) {
-        return bindLiveExchangeInputs(plan, compileUnboundPlan(plan, preOptColumnNames));
+        return compilePlan(plan, preOptColumnNames, null);
+    }
+
+    /** Compiles a live stage with only its actual admitted query retrieval authority. */
+    public CompiledStagePlan compilePlan(
+            org.pangrova.coordinator.query.stage.StageNode plan,
+            List<String> preOptColumnNames, QueryExecutionScope context) {
+        return bindLiveExchangeInputs(plan, compileUnboundPlan(plan, preOptColumnNames, context), context);
     }
 
     /** Compiles the logical exchange shape before the merge binds its source tag. */
     private CompiledStagePlan compileUnboundPlan(
-            org.pangrova.coordinator.query.stage.StageNode plan, List<String> preOptColumnNames) {
+            org.pangrova.coordinator.query.stage.StageNode plan, List<String> preOptColumnNames,
+            QueryExecutionScope context) {
         List<String> columns = plan.stagePlan().fieldNames();
         if (dag.findDownstreamEdge(plan.stageId()) == null && !preOptColumnNames.isEmpty()) {
             columns = List.copyOf(preOptColumnNames);
         }
-        return plan.stagePlan().requireLiveFragment().compileStagePlan(compiler, columns);
+        var fragment = plan.stagePlan().requireLiveFragment();
+        var text = LiveFullTextProducer.requirement(fragment, context);
+        if (text.isPresent()) {
+            return fragment.compileFullTextProducer(compiler, columns, text.orElseThrow());
+        }
+        return fragment.compileStagePlan(compiler, columns);
     }
 
     /** Validates the Consumer's input against the dispatched producer wire schemas. */
     private CompiledStagePlan bindLiveExchangeInputs(
-            org.pangrova.coordinator.query.stage.StageNode plan, CompiledStagePlan compiled) {
+            org.pangrova.coordinator.query.stage.StageNode plan, CompiledStagePlan compiled,
+            QueryExecutionScope context) {
         var incoming = incomingTransfers(plan.stageId());
         if (incoming.isEmpty()) return compiled;
+        if (context != null && context.retrievalMerge().isPresent() && dag.findDownstreamEdge(plan.stageId()) == null) {
+            return AuthorizedStageGraph.bindLiveHybridRetrievalInput(
+                    plan.stageId(), compiled, incoming, producerPlans(incoming));
+        }
         return AuthorizedStageGraph.bindLiveExchangeInputs(
                 plan.stageId(), compiled, incoming, producerPlans(incoming));
     }

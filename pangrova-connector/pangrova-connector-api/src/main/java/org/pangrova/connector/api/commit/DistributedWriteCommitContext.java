@@ -27,7 +27,7 @@ public record DistributedWriteCommitContext(
         String commitFingerprint,
         String principal,
         org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorizationReceipt,
-        org.pangrova.common.file.CopyFileCommitBinding copyFile,
+        org.pangrova.common.file.CopyFileCommitClaim copyFile,
         CdcSourceCommitIdentity cdcSource,
         BooleanSupplier publicationClaim) {
 
@@ -40,7 +40,7 @@ public record DistributedWriteCommitContext(
             String commitFingerprint,
             String principal,
             WriteAuthorizationReceipt authorizationReceipt,
-            org.pangrova.common.file.CopyFileCommitBinding copyFile) {
+            org.pangrova.common.file.CopyFileCommitClaim copyFile) {
         this(executionId, tenantId, baseSnapshotId, writeOutputBinding, commitFingerprint,
                 principal, authorizationReceipt, copyFile, null, null);
     }
@@ -49,7 +49,7 @@ public record DistributedWriteCommitContext(
     public DistributedWriteCommitContext(String executionId, String tenantId, long baseSnapshotId,
             byte[] writeOutputBinding, String commitFingerprint, String principal,
             WriteAuthorizationReceipt authorizationReceipt,
-            org.pangrova.common.file.CopyFileCommitBinding copyFile, CdcSourceCommitIdentity cdcSource) {
+            org.pangrova.common.file.CopyFileCommitClaim copyFile, CdcSourceCommitIdentity cdcSource) {
         this(executionId, tenantId, baseSnapshotId, writeOutputBinding, commitFingerprint,
                 principal, authorizationReceipt, copyFile, cdcSource, null);
     }

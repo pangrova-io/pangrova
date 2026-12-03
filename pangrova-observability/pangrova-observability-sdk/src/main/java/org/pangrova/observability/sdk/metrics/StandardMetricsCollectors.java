@@ -8,7 +8,7 @@ import org.pangrova.observability.sdk.metrics.jvm.JvmMetricsCollector;
 /**
  * Registers standard infrastructure metrics collectors at application startup.
  *
- * <p>Creates and holds references to:
+ * <p>Creates and holds references to:</p>
  * <ul>
  *   <li>{@link JvmMetricsCollector} — heap, GC, thread metrics via MXBeans</li>
  *   <li>{@link HttpMetricsCollector} — request count, latency, error rate</li>
@@ -16,7 +16,7 @@ import org.pangrova.observability.sdk.metrics.jvm.JvmMetricsCollector;
  *
  * <p>Intended to be instantiated once during application bootstrap. The JVM collector
  * registers pull-based gauges that read MXBeans at collection time. The HTTP collector
- * exposes a push-based API for recording individual requests from an interceptor.
+ * exposes a push-based API for recording individual requests from an interceptor.</p>
  */
 public final class StandardMetricsCollectors {
 

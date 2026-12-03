@@ -7,9 +7,9 @@ import com.fasterxml.jackson.annotation.JsonProperty;
  * A typed query parameter for parameterized query submission.
  *
  * <p>Parameters are sent alongside the SQL template (which retains {@code ?} placeholders)
- * so the server can perform type-safe binding without lossy client-side string interpolation.
+ * so the server can perform type-safe binding without lossy client-side string interpolation.</p>
  *
- * <p>The {@code value} is always a string-serialized representation using canonical formats:
+ * <p>The {@code value} is always a string-serialized representation using canonical formats:</p>
  * <ul>
  *   <li>INTEGER, BIGINT, SMALLINT, TINYINT: decimal integer string (e.g. "42")</li>
  *   <li>DOUBLE, FLOAT, REAL: decimal floating-point (e.g. "3.14")</li>

@@ -14,7 +14,7 @@ import org.pangrova.types.value.TypedRow;
  *
  * <p>Provides {@link Arbitrary} instances for generating Iceberg rows,
  * ORC data type subsets, and Paimon write operation sequences
- * used in connector property-based testing.
+ * used in connector property-based testing.</p>
  */
 public final class ConnectorGenerators {
 

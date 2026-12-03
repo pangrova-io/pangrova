@@ -76,12 +76,61 @@ class NativeObjectStoreBindingFactoryTest {
                 () -> NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", inconsistent));
     }
 
+    @Test void ossCandidateRetainsProviderIdentityAndCannotEnterUnqualifiedDispatch() throws Exception {
+        var properties = new HashMap<>(Map.of("warehouse", "oss://bucket/warehouse",
+                "native.storage.oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "native.storage.oss.region", "cn-hangzhou",
+                "native.storage.oss.path-style-access", "false",
+                "native.storage.oss.tls-enabled", "true",
+                "native.storage.oss.access-key", "oss-access",
+                "native.storage.oss.secret-key", "oss-secret",
+                "native.storage.oss.security-token", "oss-token"));
+        var candidate = NativeObjectStoreBindingFactory.createOssCandidate(CATALOG, "tenant-a", properties);
+        var roundTrip = ObjectStoreExecutionBinding.parseFrom(candidate.toByteArray());
+        assertEquals(candidate, roundTrip);
+        assertTrue(roundTrip.hasOss());
+        assertFalse(roundTrip.hasS3());
+        assertEquals("cn-hangzhou", roundTrip.getOss().getRegion());
+        assertEquals("oss-token", roundTrip.getOss().getSecurityToken());
+        NativeObjectStoreBindingFactory.requireLocation(roundTrip, "oss://bucket/warehouse/table.lance");
+        assertThrows(SecurityException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+                roundTrip, "s3://bucket/warehouse/table.lance"));
+        assertThrows(SecurityException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+                roundTrip, "oss://other/warehouse/table.lance"));
+        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.create(
+                CATALOG, "tenant-a", properties));
+        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+                roundTrip.toBuilder().setS3(NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a",
+                        s3Properties()).getS3()).build(), "oss://bucket/warehouse/table.lance"));
+        properties.remove("native.storage.oss.secret-key");
+        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.createOssCandidate(
+                CATALOG, "tenant-a", properties));
+    }
+
     @Test void networkTaskCannotSupplyWorkerLocalSecrets() {
         var request = TaskRequest.newBuilder().addWorkerLocalStorageBindings(
                 ObjectStoreExecutionBinding.newBuilder().setTenantId("tenant-a")).build();
         assertThrows(SecurityException.class, () -> WorkerNativeStorageTasks.prepare(request, null));
         var ordinary = TaskRequest.newBuilder().build();
         assertEquals(ordinary, WorkerNativeStorageTasks.prepare(ordinary, null));
+    }
+
+    @Test void artifactOutputRequiresResolvedCatalogAndExactVersionCapableAuthority() {
+        var authority = org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder()
+                .setCatalog(CATALOG.toBuilder().setConfigurationFingerprint(
+                        org.pangrova.protocol.checksum.ProtocolChecksums.sha256(com.google.protobuf.ByteString.EMPTY)))
+                .setRootUri("s3://bucket/warehouse/generation")
+                .setRequireS3Version(true);
+        var output = org.pangrova.protocol.v2.ArtifactWriteBinding.newBuilder()
+                .setStagingUri(authority.getRootUri()).setStorageAuthority(authority);
+        var request = TaskRequest.newBuilder().addOperatorBindings(
+                org.pangrova.protocol.v2.OperatorBinding.newBuilder().setOutputArtifact(output)).build();
+        // No ambient default credentials are allowed as a fallback.
+        assertThrows(IllegalStateException.class, () -> WorkerNativeStorageTasks.prepare(request, null));
+        output.setStorageAuthority(authority.setRequireS3Version(false));
+        var unsupported = request.toBuilder().setOperatorBindings(0,
+                org.pangrova.protocol.v2.OperatorBinding.newBuilder().setOutputArtifact(output)).build();
+        assertThrows(IllegalArgumentException.class, () -> WorkerNativeStorageTasks.prepare(unsupported, null));
     }
 
     private static HashMap<String, String> s3Properties() {

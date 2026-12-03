@@ -104,33 +104,29 @@ public final class LazyMetadataSchema extends AbstractSchema {
     private final class TableLookup implements Lookup<Table> {
         @Override
         public Table get(String name) {
-            Optional<String> suffix = systemTableSuffix(name);
-            if (suffix.isPresent()) {
-                return resolveTableDirect(name);
-            }
-            return name.contains("$") ? null : resolveTableDirect(name);
+            if (name.indexOf('$') < 0) return resolveTableDirect(name);
+            var declaration = requestedMetadata(name, false);
+            if (declaration.isEmpty()) return null;
+            var target = declaration.orElseThrow();
+            return resolveMetadata(target.base().table(), target);
         }
 
         @Override
         public Named<Table> getIgnoreCase(String name) {
-            Optional<String> suffix = systemTableSuffix(name);
-            if (suffix.isEmpty()) {
-                if (name.contains("$")) {
-                    return null;
-                }
+            if (name.indexOf('$') < 0) {
                 Table exact = resolveTableDirect(name, true);
                 if (exact != null) return new Named<>(name, exact);
                 String canonicalName = resolveBaseName(name);
                 Table table = canonicalName == null ? null : resolveTableDirect(canonicalName);
                 return table == null ? null : new Named<>(canonicalName, table);
             }
-            String baseName = name.substring(0, name.lastIndexOf('$'));
-            String canonicalBase = resolveBaseName(baseName);
-            if (canonicalBase == null) {
-                return null;
-            }
-            String canonicalName = canonicalBase + "$" + suffix.get();
-            Table table = resolveTableDirect(canonicalName);
+            var declaration = requestedMetadata(name, true);
+            if (declaration.isEmpty()) return null;
+            var target = declaration.orElseThrow();
+            String canonicalBase = resolveBaseName(target.base().table());
+            if (canonicalBase == null) return null;
+            Table table = resolveMetadata(canonicalBase, target);
+            String canonicalName = canonicalBase + "$" + target.relation().metadataKind().orElseThrow().suffix();
             return table == null ? null : new Named<>(canonicalName, table);
         }
 
@@ -190,7 +186,7 @@ public final class LazyMetadataSchema extends AbstractSchema {
         try {
             Set<String> names = new LinkedHashSet<>();
             for (SchemaTableName table : readBindings.listTableNames(catalog, schema)) {
-                if (table.schema().equals(schema)) {
+                if (table.schema().equals(schema) && table.table().indexOf('$') < 0) {
                     names.add(table.table());
                 }
             }
@@ -208,9 +204,20 @@ public final class LazyMetadataSchema extends AbstractSchema {
         }
     }
 
-    private static Optional<String> systemTableSuffix(String name) {
-        return org.pangrova.connector.api.enums.MetadataTableKind.fromTableName(name)
-                .map(org.pangrova.connector.api.enums.MetadataTableKind::suffix);
+    private Optional<PlanningRelationAuthority> requestedMetadata(String name, boolean ignoreCase) {
+        return readBindings == null ? Optional.empty()
+                : readBindings.requestedMetadataRelation(new QualifiedTableName(catalog, schema, name), ignoreCase);
+    }
+
+    private Table resolveMetadata(String base, PlanningRelationAuthority requested) {
+        try {
+            return readBindings.discoverMetadata(new QualifiedTableName(catalog, schema, base), requested);
+        } catch (MetadataResolutionException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new MetadataResolutionException(catalog, schema,
+                    base + "$" + requested.relation().metadataKind().orElseThrow().suffix(), e);
+        }
     }
 
     /** Supports Calcite accessors that use the schema map instead of the Lookup API. */

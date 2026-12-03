@@ -31,6 +31,7 @@ class S3ObjectChecksumEvidenceTest {
             assertThat(result.md5()).isNull();
             assertThat(result.etag()).isEqualTo(OPAQUE_ETAG);
             assertThat(result.providerVersion()).isEqualTo("version-1");
+            assertThat(result.immutableVersionId()).isEqualTo("version-1");
         }
     }
 
@@ -50,7 +51,16 @@ class S3ObjectChecksumEvidenceTest {
             assertThat(file.md5()).isNull();
             assertThat(file.etag()).isEqualTo(OPAQUE_ETAG);
             assertThat(file.providerVersion()).isEqualTo(OPAQUE_ETAG);
+            assertThat(file.immutableVersionId()).isNull();
         });
+    }
+
+    @Test
+    void unversionedHeadDoesNotUpgradeEtagToImmutableVersion() {
+        var result = new S3ObjectStoreAccessor(new MetadataClient(head().versionId("null").build()))
+                .head(location, "item");
+        assertThat(result.providerVersion()).isEqualTo(OPAQUE_ETAG);
+        assertThat(result.immutableVersionId()).isNull();
     }
 
     private static HeadObjectResponse.Builder head() {

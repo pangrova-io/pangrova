@@ -5,7 +5,7 @@ import org.pangrova.parser.api.enums.EmbeddingMode;
 import java.util.List;
 
 /**
- * Specification for an auto-embedding column declared via:
+ * Specification for an auto-embedding column declared using generated SQL.
  * {@code GENERATED ALWAYS AS (ai_embed('model', col1, col2, ...)) EMBEDDING MODE SYNC|ASYNC}
  *
  * <p>Captures the embedding model name, source columns to embed, and the embedding mode

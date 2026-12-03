@@ -11,7 +11,7 @@ import java.util.Objects;
 /**
  * Operational metrics required by documentation section 10.
  *
- * <p>Registers and exposes the following instruments:
+ * <p>Registers and exposes the following instruments:</p>
  * <ul>
  *   <li>{@code pangrova.operations.ddl.duration} - DDL execution duration histogram (seconds)</li>
  *   <li>{@code pangrova.operations.scaling.events} - Count of scaling events (scale-out/scale-in)</li>
@@ -21,7 +21,7 @@ import java.util.Objects;
  *
  * <p>This class is instantiated with a {@link MetricsProvider} and passed into operational
  * components that need to emit metrics. When no real metrics backend is configured, the
- * NoOp provider from {@code pangrova-observability} is used, making instrumentation zero-cost.
+ * NoOp provider from {@code pangrova-observability} is used, making instrumentation zero-cost.</p>
  */
 public final class OperationsMetrics {
 

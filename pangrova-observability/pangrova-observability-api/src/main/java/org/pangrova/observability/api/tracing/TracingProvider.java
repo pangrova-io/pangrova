@@ -9,10 +9,10 @@ import org.pangrova.common.api.annotation.Stable;
  *
  * <p>Provides span creation and cross-process context propagation.
  * Implementations bridge Pangrova's lightweight tracing abstraction to a
- * concrete tracing backend (e.g. OpenTelemetry SDK).
+ * concrete tracing backend (e.g. OpenTelemetry SDK).</p>
  *
  * <p>Explicit disabled implementations live in the Observability Noop module. Process
- * assembly selects the provider according to configuration.
+ * assembly selects the provider according to configuration.</p>
  */
 @Stable(since = "1.0")
 public interface TracingProvider {

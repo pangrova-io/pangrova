@@ -96,6 +96,11 @@ final class PostgresGenerationPublishedInputs {
             var manifest = findManifest(connection, tenantId, read.artifactId(), read.generation(),
                     read.sourceSnapshot(), true).orElseThrow(
                             () -> new IllegalStateException("Pinned publication is absent"));
+            if (manifest.artifactId().startsWith("training-dataset/")
+                    && org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT
+                            .equals(manifest.artifactType())) {
+                throw new IllegalStateException("Training Dataset requires an exact fenced range-read lease");
+            }
             if (!manifest.sourceId().equals(read.sourceId())
                     || !manifest.manifestSha256().equals(read.manifestSha256())) {
                 throw new IllegalStateException("Pinned stage publication identity or digest differs");

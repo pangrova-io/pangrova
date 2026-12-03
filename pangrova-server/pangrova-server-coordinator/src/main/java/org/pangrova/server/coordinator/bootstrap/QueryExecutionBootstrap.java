@@ -56,11 +56,12 @@ final class QueryExecutionBootstrap {
     private final TracingProvider tracingProvider;
     private final AccessControl accessControl;
     private final MetadataBootstrap metadataBootstrap;
-    private final ModuleIntegrationBootstrap moduleWiring;
+    private final ModuleIntegrationBootstrap moduleBootstrap;
     private final StreamingBootstrap streamingBootstrap;
     private final HighAvailabilityCoordinationService coordinationService;
     private final org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver;
     private final javax.sql.DataSource metadataDataSource;
+    private final org.pangrova.query.api.session.SqlSessionStore sqlSessions;
     private final org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker;
     private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
@@ -68,11 +69,24 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.semantic.api.version.SemanticViewStore semanticViewStore;
     private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
             org.pangrova.coordinator.feature.FeatureViewStatementService> featureViewServiceFactory;
+    private final java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
+            org.pangrova.coordinator.feature.TrainingDatasetStatementService> trainingDatasetServiceFactory;
+    private org.pangrova.coordinator.feature.TrainingDatasetStatementService trainingDatasetService;
+
+    org.pangrova.coordinator.feature.TrainingDatasetStatementService trainingDatasetService() {
+        return trainingDatasetService;
+    }
+
     private final org.pangrova.ai.control.embedding.EmbeddingModelRegistry
             embeddingModelRegistry;
     private final org.pangrova.security.audit.AuditEventEmitter auditEmitter;
 
     private RemoteTaskDispatcher remoteTaskDispatcher;
+    private org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageImportWrites;
+
+    void setStageImportWrites(org.pangrova.coordinator.file.importing.StageImportWriteAdmission admission) {
+        stageImportWrites = java.util.Objects.requireNonNull(admission);
+    }
     private ShuffleCoordinatorSession shuffleSession;
     private WorkerManager workerManager;
     private org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory metadataFactory;
@@ -85,7 +99,7 @@ final class QueryExecutionBootstrap {
     @SuppressWarnings("checkstyle:ParameterNumber")
     QueryExecutionBootstrap(CoordinatorBootstrapConfig config, TracingProvider tracingProvider,
                          AccessControl accessControl, MetadataBootstrap metadataBootstrap,
-                         ModuleIntegrationBootstrap moduleWiring, StreamingBootstrap streamingBootstrap,
+                         ModuleIntegrationBootstrap moduleBootstrap, StreamingBootstrap streamingBootstrap,
                          HighAvailabilityCoordinationService coordinationService,
                          org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker writeCommitTracker,
                          org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
@@ -94,21 +108,26 @@ final class QueryExecutionBootstrap {
                          java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
                                  org.pangrova.coordinator.feature.FeatureViewStatementService>
                                  featureViewServiceFactory,
+                         java.util.function.Function<org.pangrova.coordinator.feature.FeatureSourceCompiler,
+                                 org.pangrova.coordinator.feature.TrainingDatasetStatementService>
+                                 trainingDatasetServiceFactory,
                          org.pangrova.ai.control.embedding.EmbeddingModelRegistry
                                  embeddingModelRegistry,
                          org.pangrova.shuffle.api.ShuffleExecutionOwnerResolver shuffleOwnerResolver,
                          javax.sql.DataSource metadataDataSource,
                          org.pangrova.security.audit.AuditEventEmitter auditEmitter,
-                         CurrentModelAuthority modelAuthority) {
+                         CurrentModelAuthority modelAuthority,
+                         org.pangrova.query.api.session.SqlSessionStore sqlSessions) {
         this.config = config;
         this.tracingProvider = tracingProvider;
         this.accessControl = accessControl;
         this.metadataBootstrap = metadataBootstrap;
-        this.moduleWiring = moduleWiring;
+        this.moduleBootstrap = moduleBootstrap;
         this.streamingBootstrap = streamingBootstrap;
         this.coordinationService = coordinationService;
         this.shuffleOwnerResolver = shuffleOwnerResolver;
         this.metadataDataSource = metadataDataSource;
+        this.sqlSessions = sqlSessions;
         this.writeCommitTracker = writeCommitTracker;
         this.generatedValueMaterialization = generatedValueMaterialization;
         var catalogs = metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry();
@@ -120,6 +139,7 @@ final class QueryExecutionBootstrap {
                                 AuthorizationTransactionGate::lockPublication, CoordinatorTableWriteAuthority.create());
         this.semanticViewStore = semanticViewStore;
         this.featureViewServiceFactory = featureViewServiceFactory;
+        this.trainingDatasetServiceFactory = trainingDatasetServiceFactory;
         this.embeddingModelRegistry = embeddingModelRegistry;
         this.auditEmitter = auditEmitter;
     }
@@ -181,12 +201,12 @@ final class QueryExecutionBootstrap {
                 rtd, taskScheduler, wm, tt,
                 cacheAffinityAssigner, speculativeStageHandler,
                 config.spillBudget(),
-                moduleWiring != null ? moduleWiring.getResilienceRegistry() : null);
+                moduleBootstrap != null ? moduleBootstrap.getResilienceRegistry() : null);
         QueryDispatcherContext deps = new QueryDispatcherContext(
                 scopedCompiler,
                 security, scheduling,
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
-                moduleWiring != null ? moduleWiring.getLineageEmitter() : null,
+                moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
                 config.effectiveTaskTimeoutSeconds(),
                 org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED,
                 shuffleSession, coordinationService,
@@ -225,24 +245,16 @@ final class QueryExecutionBootstrap {
             return null;
         }
         CatalogRegistry catalog = metadataBootstrap.catalogRegistry();
-        IndexingBootstrap indexing = moduleWiring != null ? moduleWiring.getIndexingBootstrap() : null;
+        IndexingBootstrap indexing = moduleBootstrap != null ? moduleBootstrap.getIndexingBootstrap() : null;
         Consumer<String> writeCallback = buildWriteCompleteCallback(
-                moduleWiring != null ? moduleWiring.getMaintenanceScheduler() : null);
+                moduleBootstrap != null ? moduleBootstrap.getMaintenanceScheduler() : null);
 
         // DML dispatch function: compiles statement SQL to RelNode, dispatches
         // through QueryDispatcher pipeline. Late-bound via queryDispatcherRef
         // because QueryDispatcher is constructed after StatementDispatcher.
         // Uses startDmlStatement() to bypass StatementDispatchPhase and
         // convert AST → SqlNode → RelNode directly without SQL string round-trip.
-        org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch =
-                (sm, session, stmt) -> {
-                    QueryDispatcher qd = queryDispatcherRef.get();
-                    if (qd == null) {
-                        throw new IllegalStateException(
-                                "QueryDispatcher not initialized");
-                    }
-                    return qd.startDmlStatement(sm, stmt, session);
-                };
+        var dmlDispatch = nativeDmlDispatch(queryDispatcherRef);
 
         var ddlExecutor = new org.pangrova.coordinator.query.statement.DdlExecutor(
                 catalog, null,
@@ -263,7 +275,7 @@ final class QueryExecutionBootstrap {
         var controlledMaintenance =
                 new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
                         catalog, maintenancePolicyService,
-                        moduleWiring != null ? moduleWiring.getDistributedLease() : null,
+                        moduleBootstrap != null ? moduleBootstrap.getDistributedLease() : null,
                         config.coordinatorId(), new OtelExecutionTraceContextFactory());
         if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
             controlledMaintenance.setReclusterDispatcher(
@@ -308,7 +320,7 @@ final class QueryExecutionBootstrap {
                                     + explained.rewrite().describe();
                         },
                         catalog,
-                        generatedValueMaterialization));
+                        generatedValueMaterialization, stageImportWrites));
 
         var factories = new ArrayList<
                 org.pangrova.query.dispatch.StatementExecutionFactory<?>>();
@@ -335,6 +347,17 @@ final class QueryExecutionBootstrap {
                 metadataDataSource == null ? null : deps.stateJournal()::reserveCoordinatorStatement);
     }
 
+    private static org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction nativeDmlDispatch(
+            AtomicReference<QueryDispatcher> dispatcherRef) {
+        return org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction.withMaterialization(
+                (state, session, statement) -> Objects.requireNonNull(dispatcherRef.get(),
+                                "QueryDispatcher not initialized")
+                        .startDmlStatement(state, statement, session),
+                (state, session, statement, admission) -> Objects.requireNonNull(dispatcherRef.get(),
+                                "QueryDispatcher not initialized")
+                        .startMaterializationInsert(state, statement, session, admission));
+    }
+
     /** Registers metadata tasks whose wiring depends on optional modules. */
     private void registerOptionalMetadataTasks(IndexingBootstrap indexing,
             org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch,
@@ -344,16 +367,30 @@ final class QueryExecutionBootstrap {
             registerSemanticViewTasks(metadataFactory, semanticViewStore);
         }
         if (featureViewServiceFactory != null) {
-            var featureViewService = featureViewServiceFactory.apply((sql, actor) -> {
-                QueryDispatcher dispatcher = queryDispatcherRef.get();
-                if (dispatcher == null) {
-                    throw new IllegalStateException(
-                            "QueryDispatcher not initialized for authenticated Feature compilation");
-                }
-                return dispatcher.compileAuthorizedRelation(sql, actor);
-            });
+            var featureViewService = featureViewServiceFactory.apply(
+                    (sql, actor, selections, metadataOnlyDeployments) -> {
+                    QueryDispatcher dispatcher = queryDispatcherRef.get();
+                    if (dispatcher == null) {
+                        throw new IllegalStateException(
+                                "QueryDispatcher not initialized for authenticated Feature compilation");
+                    }
+                    return dispatcher.compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments);
+                });
             org.pangrova.coordinator.feature.FeatureViewMetadataTasks.register(
                     metadataFactory, featureViewService);
+        }
+        if (trainingDatasetServiceFactory != null) {
+            trainingDatasetService = trainingDatasetServiceFactory.apply(
+                    (sql, actor, selections, metadataOnlyDeployments) -> {
+                    QueryDispatcher dispatcher = queryDispatcherRef.get();
+                    if (dispatcher == null) {
+                        throw new IllegalStateException(
+                                "QueryDispatcher not initialized for Training Dataset compilation");
+                    }
+                    return dispatcher.compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments);
+                });
+            org.pangrova.coordinator.feature.TrainingDatasetMetadataTasks.register(
+                    metadataFactory, trainingDatasetService);
         }
         if (indexing != null && indexing.getDdlExecutor() != null) {
             registerIndexTasks(metadataFactory, indexing.getDdlExecutor());
@@ -404,7 +441,8 @@ final class QueryExecutionBootstrap {
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.Unlink.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.CreateSchemaStatement.class, createSchemaTask);
         CatalogStatementTasks.register(tasks, ddlExecutor, showDescribeExecutor);
-        tasks.put(SetSessionStatement.class, new SetSessionTask());
+        tasks.put(SetSessionStatement.class,
+                sqlSessions == null ? new SetSessionTask() : new SetSessionTask(sqlSessions));
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(

@@ -104,7 +104,7 @@ class CoordinatorSourceSnapshotPinnerTest {
         assertThat(provider.changeSets).isEqualTo(1);
         assertThat(plan.fromSnapshot().snapshotToken()).isEqualTo("snap-1");
         assertThat(plan.toSnapshot().snapshotToken()).isEqualTo("snap-2");
-        assertThat(pinning.verify(plan).complete()).isTrue();
+        assertThat(pinning.verify(held("snap-1"), held("snap-2"), plan).complete()).isTrue();
         assertThat(provider.verifies).isEqualTo(1);
     }
 
@@ -136,6 +136,17 @@ class CoordinatorSourceSnapshotPinnerTest {
                 ChangeSetMode.APPEND_ONLY))
                 .isInstanceOf(MaterializationException.class)
                 .hasMessageContaining("same source");
+        assertThat(provider.changeSets).isZero();
+    }
+
+    @Test
+    void requiresOneTenantForChangeSetPlanning() {
+        FakeProvider provider = pinningProvider();
+        CoordinatorSourceSnapshotPinner pinning = pinning(provider);
+        PinnedSource other = new PinnedSource("another-tenant", SOURCE, NEXT_SNAPSHOT, "attempt-2");
+        assertThatThrownBy(() -> pinning.changeSet(held("snap-1"), other, ChangeSetMode.APPEND_ONLY))
+                .isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("same source and tenant");
         assertThat(provider.changeSets).isZero();
     }
 
@@ -222,7 +233,8 @@ class CoordinatorSourceSnapshotPinnerTest {
         }
 
         @Override
-        public ChangeProof verify(ChangeSetPlan plan) {
+        public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+            plan.requirePinnedEndpoints(from, to);
             verifies++;
             return new ChangeProof(plan.source(), plan.fromSnapshot().snapshotToken(),
                     plan.toSnapshot().snapshotToken(), plan.mode(), "proof-1", "v1",

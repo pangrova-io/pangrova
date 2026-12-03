@@ -4,7 +4,7 @@ package org.pangrova.materialization.api.enums;
  * Lifecycle state of one refresh attempt.
  *
  * <p>Attempt identity and candidate binding are immutable. A retry creates a
- * new attempt; it never reuses or re-targets an existing one.
+ * new attempt; it never reuses or re-targets an existing one.</p>
  */
 public enum AttemptState {
     /** Durable reservation exists; the execution fence is being validated. */

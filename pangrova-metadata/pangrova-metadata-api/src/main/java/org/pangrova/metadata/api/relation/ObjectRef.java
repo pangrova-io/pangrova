@@ -14,7 +14,7 @@ import java.util.Objects;
  * dependency tracking spans non-table kinds (views, MVs, streams, functions),
  * so it carries an explicit {@link ObjectKind}.
  * Record value equality includes kind; the dependency store separately
- * keys graph objects by their three-part natural name.
+ * keys graph objects by their three-part natural name.</p>
  */
 public record ObjectRef(String catalog, String schema, String name, ObjectKind kind) {
 

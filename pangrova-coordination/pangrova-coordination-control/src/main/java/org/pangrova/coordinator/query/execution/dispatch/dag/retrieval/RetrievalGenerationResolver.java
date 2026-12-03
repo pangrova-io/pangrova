@@ -2,7 +2,9 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.retrieval;
 
 import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
 import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
@@ -147,7 +149,7 @@ public final class RetrievalGenerationResolver {
         if (artifact.isEmpty()) {
             requireBm25Artifact(intent);
             LOG.info("event=retrieval_artifact_exact_fallback artifactId={}"
-                            + " reason=unpublished_or_snapshot_mismatch",
+                            + " reason=unavailable_or_incompatible_generation",
                     intent.artifactId());
         }
         return artifact;
@@ -161,11 +163,29 @@ public final class RetrievalGenerationResolver {
                 return Optional.empty();
             }
         }
+        if (!RetrievalWorkBudget.eligible(intent, sourceSplits.size())) {
+            return Optional.empty(); // A qualified artifact may still exceed the task's bounded work contract.
+        }
         return bindingResolver.resolveTemplate(
                 new PublishedGenerationBindingResolver.GenerationResolutionIntent(
                         intent.tenantId(), intent.artifactId(), intent.artifactType(), intent.generation(),
                         intent.sourceId(), intent.sourceSnapshot(),
-                        GenerationSourceCoverage.COMPLETE_GENERATION), sourceSplits)
+                        GenerationSourceCoverage.COMPLETE_GENERATION, Optional.of(
+                                GenerationDependencySet.nativeSourceSnapshot(intent.sourceId(),
+                                        intent.sourceSnapshot(), intent.sourceProof()))), sourceSplits)
+                // A graph produced before the connectivity proof is optional.
+                // Reject its format before dispatch, preserving ordinary exact SQL.
+                .filter(resolved -> {
+                    var actual = resolved.binding().getFormat();
+                    var expected = BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(intent.capability());
+                    boolean compatible = expected.map(actual::equals).orElseGet(() ->
+                            !BuiltInCapabilityCatalog.requiresTrustedGraphProducer(actual.getFormatId()));
+                    if (!compatible) {
+                        LOG.info("event=unqualified_graph_generation_unavailable artifactId={} writerBuildId={}",
+                                intent.artifactId(), actual.getWriterBuildId());
+                    }
+                    return compatible;
+                })
                 .map(resolved -> new ResolvedRetrievalGeneration(
                         intent, resolved.binding(), sourceSplits.size(), resolved.rowCount()));
     }

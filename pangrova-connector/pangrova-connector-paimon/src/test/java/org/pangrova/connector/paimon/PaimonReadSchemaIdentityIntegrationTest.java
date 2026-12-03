@@ -6,7 +6,7 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ColumnSchemaEncoding;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
@@ -66,7 +66,7 @@ class PaimonReadSchemaIdentityIntegrationTest extends PaimonDeleteFixture {
         }
     }
 
-    private static ConnectorReadBinding bind(PaimonMetadata metadata) {
+    private static ConnectorReadSelection bind(PaimonMetadata metadata) {
         return metadata.bindRead(SESSION,
                 metadata.getTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE_NAME)));
     }

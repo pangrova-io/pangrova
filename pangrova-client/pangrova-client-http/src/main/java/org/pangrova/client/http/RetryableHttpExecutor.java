@@ -1,7 +1,10 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
+import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,18 +22,27 @@ import java.time.Duration;
 final class RetryableHttpExecutor {
 
     private static final Logger LOG = LoggerFactory.getLogger(RetryableHttpExecutor.class);
+    /** Fixed per-response limit for ordinary Coordinator control responses (16 MiB). */
+    static final int CONTROL_RESPONSE_BYTES = 16 * 1024 * 1024;
 
     private final RestHttpClientOwner httpOwner;
     private final RetryPolicy retryPolicy;
     private final EndpointSelector routing;
     private final Duration requestTimeout;
+    private final HttpResponse.BodyHandler<String> controlBody;
 
     RetryableHttpExecutor(RestHttpClientOwner httpOwner, RetryPolicy retryPolicy,
                           EndpointSelector routing, Duration requestTimeout) {
+        this(httpOwner, retryPolicy, routing, requestTimeout, CONTROL_RESPONSE_BYTES);
+    }
+
+    RetryableHttpExecutor(RestHttpClientOwner httpOwner, RetryPolicy retryPolicy,
+                          EndpointSelector routing, Duration requestTimeout, int controlResponseBytes) {
         this.httpOwner = httpOwner;
         this.retryPolicy = retryPolicy;
         this.routing = routing;
         this.requestTimeout = requestTimeout;
+        this.controlBody = BoundedHttpExchange.controlStringBody(controlResponseBytes);
     }
 
     /**
@@ -89,9 +101,26 @@ final class RetryableHttpExecutor {
         return executeOnce(selectedRequest.request());
     }
 
+    /** One bounded control response, reusing the existing owner without replay or raw body diagnostics. */
+    HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes) {
+        return executeBounded(selectedRequest, maxBytes, HttpExchangePurpose.FILE);
+    }
+
+    HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes,
+            HttpExchangePurpose purpose) {
+        routing.validate(selectedRequest);
+        HttpRequest request = selectedRequest.request();
+        try (var operation = httpOwner.enter()) {
+            var response = BoundedHttpExchange.bytes(httpOwner.client(), request, maxBytes,
+                    request.timeout().orElse(requestTimeout), purpose);
+            ApiVersionHeaders.checkResponseVersion(response);
+            return response;
+        }
+    }
+
     private HttpResponse<String> executeOnce(HttpRequest request) {
         try (var operation = httpOwner.enter()) {
-            var response = httpOwner.client().send(request, HttpResponse.BodyHandlers.ofString());
+            var response = httpOwner.client().send(request, controlBody);
             ApiVersionHeaders.checkResponseVersion(response);
             return response;
         } catch (java.net.http.HttpConnectTimeoutException e) {
@@ -107,6 +136,12 @@ final class RetryableHttpExecutor {
             throw new PangrovaConnectionException("DNS_RESOLUTION_FAILED",
                     "Cannot resolve host " + request.uri().getHost(), e);
         } catch (IOException e) {
+            if (BoundedHttpExchange.containsLimitFailure(e)) {
+                // A complete control body cannot be decoded within the admitted limit.
+                // This is not a transient connection failure and must not be retried.
+                throw new PangrovaProtocolException("CONTROL_RESPONSE_LIMIT_EXCEEDED",
+                        "Coordinator control response exceeds its byte limit", -1);
+            }
             throw new PangrovaConnectionException("CONNECTION_FAILED",
                     "Connection to " + request.uri().getHost() + ":" + request.uri().getPort() + " failed", e);
         } catch (InterruptedException e) {

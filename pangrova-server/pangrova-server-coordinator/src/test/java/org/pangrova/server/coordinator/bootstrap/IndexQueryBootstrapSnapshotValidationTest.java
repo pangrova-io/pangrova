@@ -19,15 +19,17 @@ class IndexQueryBootstrapSnapshotValidationTest {
     void queryOnlyBootstrapDelegatesNativeSnapshotValidation() {
         var catalogs = new CatalogRegistry(memoryTableStores(), null) {};
         var validated = new AtomicReference<GenerationJob>();
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
         var job = nativeJob();
 
         try (var bootstrap = new IndexQueryBootstrap(
                 new IndexingBootstrapStartOrderingTest.NoOpIndexMetadataStore(),
-                null, 5_000, 0, catalogs, validated::set)) {
+                null, 5_000, 0, catalogs, validated::set, () -> closed.set(true))) {
             bootstrap.validateSnapshotPin(job);
         }
 
         assertThat(validated).hasValue(job);
+        assertThat(closed).isTrue();
     }
 
     private static GenerationJob nativeJob() {

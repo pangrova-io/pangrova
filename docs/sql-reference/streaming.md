@@ -38,8 +38,7 @@ FROM KAFKA (
 FORMAT 'debezium-json'
 INTO prod.analytics.events
 WITH (
-  'batch_size' = '10000',
-  'max_consecutive_failures' = '10',
+  'batch_size' = '1000',
   'cdc.write.privileges' = 'INSERT,UPDATE,DELETE'
 );
 ```
@@ -50,11 +49,16 @@ Coordinator never infers write authority from the source format. Missing or
 invalid actions fail before connector allocation. A decoded event outside the declared
 operation set fails the batch without catalog publication or offset advancement.
 Paimon primary-key tables and a bounded subset of Iceberg tables support CDC
-`UPDATE` and `DELETE`. Iceberg mutations require an unpartitioned format v2 table
-with whole Parquet files, Parquet position deletes, and boolean, integer, bigint
-or string columns. Capture complete before and after images. Each before-image
-must identify exactly one visible row, including changes from earlier events in
-the same range. Use a single source partition to preserve that event order.
+`UPDATE` and `DELETE`. Iceberg mutations require a format v2 table that is
+unpartitioned or has one stable identity partition specification, whole Parquet files, Parquet position
+deletes, and boolean, integer, bigint or string columns. An update may change
+identity partition values; the delete uses the exact source file's partition and
+the after-image is written to its new partition. Transformed and evolved
+partition specifications remain unsupported. Before-image scans also validate
+each surviving row against its declared identity partition; inconsistent
+existing data requires an explicit repair before mutation. Capture complete
+before and after images. Each before-image must identify exactly one visible
+row, including changes from earlier events in the same range. Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
 64 MiB of file data. The ordered CDC range also has a 16 MiB payload limit.
 Append-only Iceberg streams continue to use the append sink.
@@ -63,6 +67,21 @@ publication cycle. An empty poll can occur while records are still available.
 If the provider reports an exclusive end below the admitted range end, the batch
 fails before publication and offset acknowledgement. A record at or beyond
 the range end can establish that a compacted interval was traversed.
+Kafka can also complete an invisible tail from its actual exclusive read
+position after a successful poll, only after all returned records are
+processed and exact assignment and log bounds are revalidated. A log end
+alone never completes a range. A completed range with no decoded rows still
+finishes its original connector INSERT or MERGE sink and publishes a real
+fingerprint-bearing catalog commit before acknowledging offsets. No
+processing time or event counts are inferred from invisible offsets.
+MAINTENANCE records the actual range observation with the original write
+intent and compact commit receipt. This retains exact source format,
+record/control/row counts and observed source times through recovery.
+COMBINED Worker receipts currently retain offsets without event-time
+observations; missing event time remains unknown, not the processing clock.
+Both roles recover offsets from the exact committed journal receipt under the
+current stream checkpoint. A missing prior interval blocks advancement; replay
+of an already acknowledged receipt is idempotent.
 
 After a role upgrade, stream generations with unresolved
 legacy transactions require reconciliation before they can ingest new offsets.
@@ -71,7 +90,19 @@ The identifier after `FROM` selects a source provider on the Coordinator. Kafka 
 the bundled source. Its `bootstrap.servers` and `topic` settings must be nonblank.
 Without an explicit `group.id`, each creation uses its own checkpoint identity as
 the consumer group suffix. Kafka readers use byte-array deserializers and explicit
-offset commits. `FORMAT` selects a separate envelope decoder. Unknown providers,
+offset commits. Once a durable range is admitted, its exact partition assignment
+and next offset must be within the current broker log bounds. A retention
+gap or truncated log fails the batch rather than silently resetting to an
+earlier or later offset. For each new partition the Coordinator first
+reconciles existing committed publication receipts, then freezes its initial
+next offset with the source observation, before admitting work or declaring the
+stream idle. A valid group-committed position takes precedence; otherwise
+`auto.offset.reset` selects earliest, latest (the Kafka default), or none
+(fail without a group offset). Existing durable positions never use that
+policy again. Choose earliest to consume the currently retained history.
+A missing prefix of an existing checkpoint requires reconciliation, not an
+implicit reset.
+`FORMAT` selects a separate envelope decoder. Unknown providers,
 unsupported formats, and invalid required source settings fail before the definition
 is stored. Restart uses the provider identifier recorded with that definition.
 
@@ -89,18 +120,30 @@ ALTER STREAM clickstream_ingest SUSPEND;
 ALTER STREAM clickstream_ingest RESUME;
 ```
 
+Each tenant has capacity for 10 active streams in the bundled Coordinator.
+A RUNNING or CREATING stream occupies one slot. Creating a new stream and
+resuming a suspended or failed stream share the same atomic capacity check,
+including commands accepted by different Coordinators. SUSPEND frees a slot;
+a rejected RESUME leaves the previous stream definition and checkpoint intact.
+An existing active stream can still be configured when capacity is full.
+
 **SET properties:**
 
 ```sql
 ALTER STREAM clickstream_ingest SET (
-  'batch_size' = '50000',
-  'max_consecutive_failures' = '5'
+  'batch_size' = '500'
 );
 ```
 
-The current pipeline reads `batch_size` and `max_consecutive_failures` from
-stream properties. A RUNNING stream restarts with a new ownership epoch when
-properties change. Each source batch has its own durable checkpoint; the former
+`batch_size` is an integer from 1 to 1,000 (default 1,000). It is the
+maximum admitted exclusive offset width per source partition in one publication
+cycle, not the number of visible source records or decoded rows. Compacted
+ranges and control records can therefore contribute fewer rows. Both execution
+roles use the same admitted interval; a smaller bound changes only later ranges,
+not earlier committed receipts. CREATE and SET reject an invalid bound before
+persisting the definition. The former `max_consecutive_failures` setting does
+not implement an automatic failure policy and should not be configured.
+A RUNNING stream restarts with a new ownership epoch when properties change. Each source batch has its own durable checkpoint; the former
 `checkpoint.interval` example did not configure a timer. The Coordinator discovers `CdcFormatFactory` implementations through Java
 `ServiceLoader`. The distribution provides `debezium-json`, `canal-json`, and
 `maxwell-json`. SQL `FORMAT` matches the installed identifier exactly. An unknown
@@ -136,6 +179,13 @@ SHOW STREAMS;
 DESCRIBE STREAM clickstream_ingest;
 ```
 
+Both commands report tenant-visible stream identity, target table, source
+format, lifecycle state and creation time. `DESCRIBE STREAM` also includes the
+source provider and last update time, with the same declared schema for an
+empty result. Provider configuration, stream configuration and runtime
+diagnostic details remain private; lifecycle `FAILED` is the public failure
+state.
+
 ---
 
 ## Dynamic Table
@@ -147,6 +197,13 @@ the Native execution path, and publishes through the kernel head. Names must be
 unquoted `catalog.schema.table` identifiers. `CREATE ... WAREHOUSE` and
 `CREATE ... WITH (...)` are rejected until a materialization policy exists.
 
+A source table without a selected data snapshot is not eligible for Native
+materialization in this cohort, even for FULL refresh. Dynamic Tables,
+Continuous Queries and Materialized Views reject that source rather than omit
+its selector and read an unrelated latest version after a first write. Ordinary
+query-local selected empty reads still yield zero splits. Explicit empty-source
+Native authority is a separate qualification gate.
+
 ### CREATE CONTINUOUS QUERY
 
 ```sql
@@ -157,11 +214,21 @@ AS SELECT * FROM catalog.schema.orders WHERE status = 'ACTIVE';
 
 A continuous query is created as a Dynamic Table whose target lag is the
 `REFRESH EVERY` interval. Creation bootstraps a full generation; the durable
-materialization scheduler refreshes it at that interval with `FULL` refresh mode.
-`PT0S` is rejected. The object is managed through the Dynamic Table lifecycle
-(`ALTER ... SUSPEND`, `RESUME`, `REFRESH`, `DROP`, `DESCRIBE`, and `SHOW DYNAMIC
-TABLES`). Watermark-gated and incremental continuous-query refresh are not
-implemented.
+materialization scheduler refreshes it at that interval. The default remains
+`FULL`. To require proven incremental refresh, specify `REFRESH_MODE = INCREMENTAL`
+after the interval and optionally pin `INCREMENTAL_STRATEGY = APPEND_ONLY` or
+`PARTITION_REPLACE`. Both use the same eligibility and publication rules as a
+Dynamic Table; unsupported changes fail rather than trigger a hidden full refresh.
+`PT0S` is rejected. Manage the object using `ALTER DYNAMIC TABLE`, `DROP DYNAMIC TABLE`,
+`DESCRIBE DYNAMIC TABLE` and `SHOW DYNAMIC TABLES`. Scheduling is interval-driven,
+not watermark-driven; refreshed snapshots describe final state, not a CDC event log.
+The CDC ingestion path does not infer a watermark from offsets, processing
+time, or publication age. Event-time watermark scheduling is not enabled.
+A private local qualification uses a complete source-incarnation inventory, explicit bounded lateness and
+atomic committed offset/partition-time progress, but this does not establish a
+public Kafka/Worker watermark contract. A successfully committed source range
+alone never implies eligible event-time progress.
+
 
 ### CREATE DYNAMIC TABLE
 
@@ -217,7 +284,7 @@ planning time. A pinned strategy is never silently replaced by another one.
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.daily_revenue_summary
-TARGET_LAG = '15 minutes'
+TARGET_LAG = 'PT15M'
 REFRESH_MODE = SNAPSHOT
 AS
 SELECT
@@ -234,7 +301,7 @@ GROUP BY CAST(order_date AS DATE);
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.completed_orders
-TARGET_LAG = '10 minutes'
+TARGET_LAG = 'PT10M'
 REFRESH_MODE = AUTO
 AS
 SELECT order_id, user_id, amount
@@ -246,7 +313,7 @@ WHERE status = 'completed';
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.completed_orders
-TARGET_LAG = '10 minutes'
+TARGET_LAG = 'PT10M'
 REFRESH_MODE = INCREMENTAL
 INCREMENTAL_STRATEGY = APPEND_ONLY
 AS
@@ -264,7 +331,7 @@ proof are rejected rather than silently recomputed.
 
 ```sql
 CREATE DYNAMIC TABLE prod.analytics.user_order_snapshot
-TARGET_LAG = '5 minutes'
+TARGET_LAG = 'PT5M'
 REFRESH_MODE = CDC
 AS
 SELECT u.user_id, u.name, COUNT(o.order_id) AS lifetime_orders
@@ -290,11 +357,44 @@ ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SUSPEND;
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary RESUME;
 ```
 
-`SUSPEND` moves an active object into the durable `SUSPENDED` state and
-suspends its schedule; an explicit `REFRESH` is rejected until `RESUME`
-restores the `ACTIVE` state and the schedule. The published generation stays
-readable while suspended. A manual-only object has no schedule to suspend and
-is left unchanged.
+`SUSPEND` and `RESUME` operate on an active or suspended published
+materialization. The object state, schedule, command receipt and change audit
+commit atomically. Suspension revokes the schedule lease; an explicit
+`REFRESH` is rejected until `RESUME` restores the `ACTIVE` state and the
+schedule. The published generation stays readable while suspended. Replaying
+an already completed command does not change a later pause or resumption.
+A manual-only object has no active schedule to suspend and is left unchanged;
+resuming it requires configuring a target lag. An unpublished or failed object
+cannot be activated by these scheduling commands. Automatic schedule suspension
+from refresh failures is separate from explicitly suspending the object.
+The scheduler carries the original leased schedule, incarnation and head
+revision to durable refresh reservation. A paused, superseded or expired
+claim cannot start a new attempt, even after resumption. Completion only
+updates the exact still-current lease; reclaiming the same due window
+reuses its command identity. Each attempt durably records that original
+command. Recovery publishes under it rather than issuing a new command;
+an admitted command is not a completed result. Durable publication requires
+the exact positive published attempt and generation receipt and uses the actual
+publication instant rather than a later retry timestamp. The scheduler reports
+refresh callback completion separately from durable settlement of the exact
+claim. A `CLAIM_LOST` settlement is logged as a lost claim, not as schedule
+success, failure backoff or deferral. In that case, inspect the published
+receipt and current schedule record independently. This distinction is implemented;
+independent distributed recovery qualification remains open.
+Commands admitted to build a generation also retain the original requested
+intent: canonical parsed definition and options, refresh trigger and exact
+scheduled due, or requested refresh configuration. Reusing an admitted key
+with a different intent is rejected without another build; a valid replay
+does not rebind its request against the current source versions. A replacement
+that specifies a target lag applies the schedule change in the same metadata
+transaction as its original definition and admission, preserving suspension.
+An unchanged refresh configuration or an existing `CREATE IF NOT EXISTS`
+records a terminal no-work receipt for the exact existing generation. It does
+not create an attempt or claim a new publication. Replaying that command
+returns its original result even after a later head is published, without
+reverting the current configuration. A mode change that requires rebuilding
+publishes the new generation and the requested configuration in one fenced
+head revision; recovery cannot leave a partially applied configuration.
 
 **REFRESH (manual trigger):**
 
@@ -302,23 +402,27 @@ is left unchanged.
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary REFRESH;
 ```
 
-**SET TARGET_LAG:**
+**SET TARGET_LAG:** A target is a positive ISO-8601 duration in whole milliseconds, up to 365 days.
+Setting the same target leaves the deadline and current claim unchanged. Changing the target
+invalidates a superseded scheduler claim, but does not publish a generation or resume a paused schedule.
 
 ```sql
-ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SET TARGET_LAG = '30 minutes';
+ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SET TARGET_LAG = 'PT30M';
 ```
 
-**SET REFRESH_MODE (rebuilds before committing the new mode):**
+**SET REFRESH_MODE (publishes the rebuild and new mode atomically):**
 
 ```sql
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary SET REFRESH_MODE = INCREMENTAL;
 ```
 
-Changing the mode first publishes a forced full generation under the existing
-definition, then commits the new mode and strategy. If the rebuild fails, the
-previous mode and published head remain in force; retrying with the same command
-id applies the pending configuration without recomputing data that already
-published. `SET REFRESH_MODE` requires an active object.
+Changing the mode rebuilds a full generation under the existing definition.
+The new generation, mode, strategy and original command receipt become visible
+in one fenced publication transaction. If the rebuild or publication fails, the
+previous mode and published head remain in force. Recovery of the committed
+attempt publishes both together, under the original command. A mode change
+requires an active object; an unchanged configuration records a no-work
+result for an existing readable publication.
 
 **RENAME TO:**
 
@@ -361,7 +465,13 @@ object. Physical generations are retained until reader pins and GC allow
 collection. Query scans hold reader leases until physical query drain. Incremental
 refresh attempts independently pin their base generation. Renewal and release use
 both the reader kind and its ID, even when a query and a refresh attempt share the
-same UUID. GC checks all unexpired readers before deleting a generation.
+same UUID. GC checks unexpired query readers and every surviving refresh-attempt
+reader before collecting a base generation. An expired refresh lease is not a
+physical drain receipt. Ambiguous execution retains original source holds and
+the base reader; ordinary automatic source-pin recovery does not release them
+from elapsed time or logical terminal state. Unresolved crash leftovers may
+therefore retain storage until the exact original acquisition/drain lifecycle
+is qualified. Healthy synchronous release remains unchanged.
 
 The dropped name keeps a durable tombstone, and creating the same
 name again starts a new incarnation at definition revision 1 instead of
@@ -397,7 +507,7 @@ Names must be unquoted `catalog.schema.table` identifiers.
 
 ```sql
 CREATE MATERIALIZED VIEW prod.analytics.daily_revenue_mv
-TARGET_LAG = '30 minutes'
+TARGET_LAG = 'PT30M'
 REFRESH_MODE = SNAPSHOT
 AS
 SELECT
@@ -428,8 +538,12 @@ AS SELECT ...;
 `OR REPLACE` stores a new definition revision and immediately forces a full
 refresh. The previous published generation stays readable until the replacement
 publishes, so a failed replacement never exposes partial data; retrying the same
-command resumes the pending publication. Supplying `TARGET_LAG` also updates the
-schedule, while omitting it keeps the existing schedule. `IF NOT EXISTS` returns
+command resumes the pending publication. A replacement reserved while
+the object is suspended keeps the new published generation suspended; only an
+explicit `RESUME` changes the pause. Any intervening object revision change
+invalidates that attempt's publication rather than rebasing it on a newer head.
+Supplying `TARGET_LAG` also updates the schedule, while omitting it keeps the
+existing schedule. `IF NOT EXISTS` returns
 the existing published object unchanged. The two modifiers are mutually
 exclusive, and `OR REPLACE` requires an existing active or suspended object of
 the same kind.
@@ -440,7 +554,7 @@ the same kind.
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SUSPEND;
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv RESUME;
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv REFRESH;
-ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SET TARGET_LAG = '10 minutes';
+ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SET TARGET_LAG = 'PT10M';
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv SET REFRESH_MODE = INCREMENTAL;
 ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv
   RENAME TO prod.analytics.daily_revenue_mv_v2;
@@ -450,8 +564,9 @@ ALTER MATERIALIZED VIEW prod.analytics.daily_revenue_mv
 change publishes a forced full generation before the new configuration is
 committed, and a rename preserves definitions, generations, and the schedule
 while rejecting live dependents. `SUSPEND` and `RESUME` also follow the
-dynamic-table contract: a suspended view keeps serving its published head but
-rejects explicit refreshes until resumed.
+dynamic-table contract: a suspended view keeps serving its published head to
+direct SQL readers but rejects explicit refreshes until resumed. A suspended
+view is not eligible for transparent optimizer substitution.
 
 Apart from `CREATE OR REPLACE`, `ALTER` manages scheduling and refresh only; it
 never changes the stored definition. A definition change requires `CREATE OR
@@ -512,10 +627,61 @@ SHOW MATERIALIZATION GC HISTORY FOR prod.analytics.daily_revenue_mv;
 
 | Statement | Columns |
 | --- | --- |
-| `SHOW MATERIALIZATIONS` | `name`, `kind`, `state`, `revision`, `definition_revision`, `published_generation`, `definer`, `security_mode`, `refresh_mode`, `incremental_strategy`, `created_at`, `updated_at` |
+| `SHOW MATERIALIZATIONS` | Materialization status columns (below), with `name` |
 | `SHOW MATERIALIZATION REFRESH HISTORY` | `attempt_id`, `object`, `refresh_kind`, `trigger`, `state`, `error_code`, `definition_revision`, `requesting`, `definer`, `created_at`, `updated_at` |
 | `SHOW MATERIALIZATION DEPENDENCIES` | `downstream`, `downstream_definition_revision`, `upstream`, `kind` |
 | `SHOW MATERIALIZATION GC HISTORY` | `object`, `generation`, `decision`, `state`, `evidence`, `created_at`, `updated_at` |
+
+### Materialization status
+
+`SHOW DYNAMIC TABLES`, `DESCRIBE DYNAMIC TABLE`, `SHOW MATERIALIZED VIEWS`,
+`DESCRIBE MATERIALIZED VIEW`, and `SHOW MATERIALIZATIONS` share one status
+projection from one fresh metadata snapshot. The logical name column is
+`dt_name`, `mv_name`, or `name`, respectively. The kind-specific commands
+show only readable publications; `SHOW MATERIALIZATIONS` also shows objects
+without one. A suspended object remains readable when its previous publication
+is valid.
+
+| Group | Fields |
+| --- | --- |
+| Current definition | `tenant_id`, `kind`, `state`, `object_revision`, `definition_revision`, `definer`, `security_mode`, `created_at`, `updated_at` |
+| Requested configuration | `requested_refresh_mode`, `requested_incremental_strategy` |
+| Reserved execution | `active_attempt_id`, `active_attempt_state`, `active_attempt_trigger`, `effective_refresh_kind`, `active_attempt_definition_revision`, `active_attempt_base_object_revision`, `active_attempt_matches_current_revision` |
+| Published generation | `published_generation`, `published_definition_revision`, `published_refresh_kind`, `published_table`, `published_at`, `published_readable` |
+| Source observation | `source_freshness`, `source_observed_at` |
+| Schedule | `schedule_state`, `schedule_version`, `target_lag`, `next_due_at`, `last_success_at`, `consecutive_failures` |
+
+The requested mode is the canonical configured `FULL` or `INCREMENTAL`.
+`AUTO` in the incremental strategy column means a strategy is not pinned;
+for `FULL` that column is null. The effective refresh kind is the strategy
+actually reserved by an unsettled attempt, not a prediction. A false
+`active_attempt_matches_current_revision` means the reserved decision is
+stale; it cannot publish against the newer object revision. When no unsettled
+attempt exists, its fields are null. The published refresh kind and definition
+revision describe only the committed generation currently referenced by the
+head. The first or repair refresh can be `FULL` while the requested mode
+is `INCREMENTAL`. The publication timestamp and schedule deadline do not
+by themselves establish that source snapshots are current.
+
+Listings do not open every source: they report `NOT_OBSERVED` with a null
+observation time. An explicit `DESCRIBE DYNAMIC TABLE` or
+`DESCRIBE MATERIALIZED VIEW` can report `CURRENT` (the original exact
+published source is still the current selected source) or `CHANGED` (a
+different exact current source was observed with the same definition, schema
+and policy). The timestamp records the source observation, not publication
+age. This is evidence at the observed instant, not a promise about a later
+query or a measurement of event-time lag.
+
+The observation is intentionally bounded to one complete current source with
+connector-verified physical identity, the authenticated original definer,
+current source metadata permission, and the same durable definition context.
+The original publication must still be the head when the result is returned.
+Readers of the output alone, numeric-only or historical selectors, empty or
+multiple sources, an expired prior snapshot, missing source identity, or
+changed schema/policy/context report `UNKNOWN`, not a guessed freshness
+value. This status does not enable a new incremental execution strategy or
+relax the existing Native execution gates.
+
 
 The four commands require materialization authorization to be configured. Listings show objects the current principal can read. A dependency is visible when the principal can read both endpoints. A scoped request checks access to the named object before reading its history. Refresh and GC history examine the most recent 1000 rows per tenant or scoped object and return the visible rows from that window.
 

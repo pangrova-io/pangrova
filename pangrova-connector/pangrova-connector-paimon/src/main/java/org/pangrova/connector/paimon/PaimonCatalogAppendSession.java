@@ -1,0 +1,396 @@
+package org.pangrova.connector.paimon;
+
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.CoreOptions;
+import org.apache.paimon.catalog.SnapshotCommit;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.SnapshotLoader;
+import org.apache.paimon.utils.SnapshotManager;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
+
+import java.io.IOException;
+import java.io.NotSerializableException;
+import java.io.InvalidObjectException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.Serial;
+import java.net.URI;
+import java.util.HashMap;
+import java.util.Objects;
+import java.util.Iterator;
+import java.util.Optional;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/**
+ * Private coordinator assembly for the qualified append subset; not a client route or a general SDK table.
+ * All supplied authority callbacks must already be bound to the authenticated execution or retained reader.
+ */
+@Internal
+public final class PaimonCatalogAppendSession {
+    private PaimonCatalogAppendSession() {}
+
+    /** Separate per-file, aggregate disk, manifest byte, record and identity budgets. */
+    public record Limits(long fileBytes, long spoolBytes, long metadataBytes, int metadataOpens, int records,
+            int uniqueObjects, long identityBytes) {
+        public Limits {
+            if (fileBytes <= 0 || fileBytes > PaimonSharedObjectFileIO.MAX_METADATA_BYTES
+                    || spoolBytes < fileBytes || spoolBytes > PaimonWriteStage.MAX_SPOOL_BYTES) {
+                throw new IllegalArgumentException("Invalid Paimon SDK draft limits");
+            }
+        }
+
+        PaimonAppendManifestClosure.Budget closure() {
+            return new PaimonAppendManifestClosure.Budget(metadataBytes, metadataOpens, records, uniqueObjects,
+                    identityBytes);
+        }
+    }
+
+    /** Create new physical SDK objects only for the original pending plan; consume the supplied rows incrementally. */
+    public static void append(PaimonStagedObject.Plan plan, TableSchema schema, Iterator<InternalRow> rows,
+            PaimonAppendAuthority authority, ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+            java.nio.file.Path drafts, Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
+        Objects.requireNonNull(rows);
+        execute(plan, schema, authority, location, stores, drafts, limits, endpoint, false,
+                (table, publish, issued) -> {
+                    try (var writer = table.newWrite(plan.fingerprint())) {
+                        while (rows.hasNext()) writer.write(rows.next());
+                        publish.commit(writer.prepareCommit());
+                    }
+                });
+    }
+
+    /** Adopt elected original ACKs and commit the SDK-authored messages; never re-encode Worker rows. */
+    public static void appendIssued(PaimonStagedObject.Plan plan, TableSchema schema, PaimonAppendAuthority authority,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, java.nio.file.Path drafts,
+            Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
+        execute(plan, schema, authority, location, stores, drafts, limits, endpoint, true,
+                (table, publish, messages) -> publish.commit(messages));
+    }
+
+    @FunctionalInterface
+    private interface AppendOperation {
+        void run(org.apache.paimon.table.FileStoreTable table,
+                org.apache.paimon.table.sink.BatchTableCommit publish,
+                java.util.List<org.apache.paimon.table.sink.CommitMessage> issued) throws Exception;
+    }
+
+    private static void execute(PaimonStagedObject.Plan plan, TableSchema schema, PaimonAppendAuthority authority,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, java.nio.file.Path drafts,
+            Limits limits, Supplier<SnapshotCommit> endpoint, boolean issued, AppendOperation operation)
+            throws Exception {
+        Objects.requireNonNull(authority);
+        Objects.requireNonNull(stores);
+        Objects.requireNonNull(drafts);
+        Objects.requireNonNull(endpoint);
+        requireRetainedRoute(plan.root().scope(), location);
+        var closureBudget = limits.closure();
+        var head = head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
+        requireSchema(schema, plan.root());
+        if (authority.preparations().restore().isPresent()) {
+            throw new IllegalStateException("Paimon already has a sealed prepare; replay it instead of writing again");
+        }
+        if (!issued) authority.reservations().requireUnissuedRows(plan);
+        // Original physical ACKs are retained under the same durable owner before opening any provider.
+        // A later read or verification failure leaves these observations held, not falsely published.
+        java.util.List<PaimonAppendAuthority.IssuedObject> original = issued
+                ? authority.reservations().adoptOriginalWorkers(plan) : java.util.List.of();
+        var accepted = authority.parent().load(plan);
+        var parent = PaimonOriginalAppendParent.from(head, plan.root(), plan.root().schemaFingerprint(), accepted);
+        var prior = accepted.map(proof -> retained(plan.root().scope(), location,
+                authority.parent().members(plan, proof.accepted()).iterator()));
+        // A field-identical caller schema can still carry different runtime options. For a nonempty parent
+        // the authenticated original schema object is authoritative for both decoding and new writes.
+        TableSchema decoder = prior.isEmpty() ? schema : originalSchema(head, plan.root(), parent,
+                prior.orElseThrow(), location, stores, closureBudget);
+        var commitPlan = new PaimonPreparedAppendCommit.Plan(head, parent.snapshotUuid(),
+                plan.root().schemaFingerprint(), plan.fingerprint(), closureBudget);
+        try (var io = owned(stores, owner -> PaimonSharedObjectFileIO.staging(plan, parent, prior,
+                authority.reservations(), location, owner, drafts, limits.fileBytes(), limits.spoolBytes()))) {
+            try (var commit = new PaimonPreparedAppendCommit(commitPlan,
+                    sdk -> owned(stores, provider -> PaimonSharedObjectFileIO.retained(head.tableRoot(), location,
+                            provider, io.freezeStagedMembers())), authority.preparations(), endpoint.get())) {
+                var messages = new java.util.ArrayList<org.apache.paimon.table.sink.CommitMessage>();
+                if (issued) {
+                    for (var worker : original) {
+                        messages.add(PaimonIssuedMessage.decode(worker.receipt(), plan.root().schemaId(),
+                                plan.parentSnapshot()));
+                    }
+                    for (var worker : original) io.admitIssued(worker);
+                }
+                if (head.snapshotId() == 0) seedOriginalSchema(io, decoder, head);
+                // The official SDK may retry both false CAS and callback exceptions. The original
+                // journal alone owns replay; an SDK rebase would create another candidate.
+                // The runtime copy never changes the retained schema bytes or ordinary connector options.
+                var table = FileStoreTableFactory.create(io, new Path(head.tableRoot()), decoder,
+                        environment(parent, commit)).copyWithoutTimeTravel(
+                                java.util.Map.of(CoreOptions.COMMIT_MAX_RETRIES.key(), "0"));
+                if (table.coreOptions().commitMaxRetries() != 0) {
+                    throw new IllegalStateException("Paimon SDK exact-parent writer must not retry commits");
+                }
+                try (var publish = table.newCommit(plan.fingerprint())) {
+                    publish.withOperation(Snapshot.Operation.WRITE);
+                    operation.run(table, publish, java.util.List.copyOf(messages));
+                }
+            }
+        }
+    }
+
+    /** A lost commit response retries the exact sealed wire only, with no physical storage input or new SDK write. */
+    public static boolean retry(PaimonStagedObject.Plan plan, Optional<PaimonAcceptedRequest> accepted,
+            PaimonAppendAuthority.Preparations authority, Limits limits, Supplier<SnapshotCommit> endpoint)
+            throws Exception {
+        var head = head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
+        var original = PaimonOriginalAppendParent.from(head, plan.root(), plan.root().schemaFingerprint(), accepted);
+        var frozen = new PaimonPreparedAppendCommit.Plan(head, original.snapshotUuid(),
+                plan.root().schemaFingerprint(), plan.fingerprint(), limits.closure());
+        try (var commit = new PaimonPreparedAppendCommit(frozen, sdk -> {
+            throw new IOException("Paimon replay has no new staging permission");
+        }, authority, endpoint.get())) {
+            return commit.retryPrepared();
+        }
+    }
+
+    /**
+     * Read an already authorized accepted snapshot incrementally. The host must retain its read owner until
+     * completion and consumers must copy values they retain. A failed read may have delivered a prefix; only
+     * successful return proves the complete row count, not physical expiry permission or public read admission.
+     */
+    public static void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            TableSchema schema, ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+            Consumer<InternalRow> consumer) throws Exception {
+        Objects.requireNonNull(members);
+        Objects.requireNonNull(consumer);
+        var proof = accepted.accepted();
+        var root = proof.root();
+        requireSchema(schema, root);
+        try (var selected = openAccepted(accepted, members, location, stores)) {
+            Snapshot snapshot = selected.loader().load().orElseThrow();
+            var raw = PaimonRetainedSchema.open(selected.head(), root.schemaFingerprint(),
+                    snapshot, selected.io(), PaimonAppendManifestClosure.Budget.maximum());
+            // Before exposing a row, prove the complete append closure, including each exact data revision.
+            requireAcceptedClosure(accepted, selected, snapshot, raw);
+            long expected = snapshot.totalRecordCount();
+            if (expected < 0) throw new IOException("Invalid accepted Paimon snapshot row count");
+            var table = FileStoreTableFactory.create(selected.io(), new Path(root.scope().tableRoot()), raw.schema(),
+                    environment(selected.loader(), null));
+            var builder = table.newReadBuilder();
+            try (var rows = builder.newRead().createReader(builder.newScan().plan()).toCloseableIterator()) {
+                readExactRows(rows, expected, consumer);
+            }
+        }
+    }
+
+    /** Reuse the same admitted closure for ordinary rows and manifest-derived metadata. */
+    static PaimonSnapshotCommitPolicy.AppendSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
+            AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound) throws IOException {
+        return requireAcceptedClosure(accepted, selected, snapshot, bound, () -> {});
+    }
+
+    static PaimonSnapshotCommitPolicy.AppendSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
+            AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound, Runnable checkpoint)
+            throws IOException {
+        var verified = PaimonSnapshotCommitPolicy.appendSelection(
+                selected.head(), snapshot, bound, selected.io(), checkpoint);
+        var scope = accepted.accepted().root().scope();
+        String actual = CatalogObjectMembership.retained(scope,
+                checkpointed(verified.receipts().iterator(), checkpoint)).digest(scope);
+        checkpoint.run();
+        if (!Sha256Digests.equalSha256(actual, accepted.accepted().membershipSha256())) {
+            throw new IOException("Paimon read differs from the accepted manifest closure");
+        }
+        return verified;
+    }
+
+    /** Exact complete consumption without buffering rows or delivering any unexpected extra row. */
+    static void readExactRows(Iterator<InternalRow> rows, long expected, Consumer<InternalRow> consumer)
+            throws IOException {
+        if (expected < 0) throw new IOException("Invalid accepted Paimon snapshot row count");
+        long remaining = expected;
+        while (rows.hasNext()) {
+            if (remaining == 0) throw new IOException("Paimon row stream exceeds accepted snapshot count");
+            consumer.accept(rows.next());
+            remaining--;
+        }
+        if (remaining != 0) throw new IOException("Paimon row stream ended before accepted snapshot count");
+    }
+
+    private static TableSchema originalSchema(PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication.Root root,
+            PaimonOriginalAppendParent parent, PaimonRetainedObjects prior, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, PaimonAppendManifestClosure.Budget budget)
+            throws IOException {
+        try (var io = owned(stores, owner -> PaimonSharedObjectFileIO.published(head.tableRoot(), location,
+                owner, prior, parent))) {
+            return PaimonRetainedSchema.open(head, root.schemaFingerprint(), parent.load().orElseThrow(),
+                    io, budget).schema();
+        }
+    }
+
+    /** Same accepted selection and dedicated exact filesystem input for row and metadata readers. */
+    record AcceptedInput(PaimonSnapshotCommitPolicy.Head head, PaimonOriginalAppendParent loader,
+            PaimonSharedObjectFileIO io) implements AutoCloseable {
+        @Override public void close() throws IOException { io.close(); }
+    }
+
+    static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores) throws IOException {
+        return openAccepted(accepted, members, location, stores, () -> {});
+    }
+
+    static AcceptedInput openAccepted(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, Runnable checkpoint)
+            throws IOException {
+        checkpoint.run();
+        var proof = accepted.accepted();
+        var root = proof.root();
+        requireRetainedRoute(root.scope(), location);
+        var head = head(root, proof.revision(), proof.snapshot());
+        var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), Optional.of(accepted));
+        var inventory = retained(root.scope(), location, checkpointed(members, checkpoint));
+        checkpoint.run();
+        var io = owned(stores, owner -> PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
+                owner, inventory, loader));
+        return new AcceptedInput(head, loader, io);
+    }
+
+    /** Borrow the qualification owner's checkpoint while consuming a private immutable receipt iterator. */
+    static <T> Iterator<T> checkpointed(Iterator<T> source, Runnable checkpoint) {
+        return new Iterator<>() {
+            @Override public boolean hasNext() {
+                checkpoint.run();
+                return source.hasNext();
+            }
+
+            @Override public T next() {
+                return source.next();
+            }
+        };
+    }
+
+    static CatalogEnvironment environment(SnapshotLoader parent, PaimonPreparedAppendCommit callback) {
+        return new ScopedEnvironment(parent, callback);
+    }
+
+    /** The SDK environment carries an execution-local callback, not a serializable catalog session or credential. */
+    private static final class ScopedEnvironment extends CatalogEnvironment {
+        private static final long serialVersionUID = 1L;
+        private final transient SnapshotLoader parent;
+        private final transient PaimonPreparedAppendCommit commit;
+
+        private ScopedEnvironment(SnapshotLoader parent, PaimonPreparedAppendCommit commit) {
+            super(null, null, null, null, null, null, false, false);
+            this.parent = parent;
+            this.commit = commit;
+        }
+
+        @Override public SnapshotLoader snapshotLoader() { return parent; }
+
+        @Override public SnapshotCommit snapshotCommit(SnapshotManager ignored) {
+            if (commit == null) throw new IllegalStateException("Retained Paimon reader has no commit authority");
+            return commit.borrow();
+        }
+
+        @Serial private void writeObject(ObjectOutputStream ignored) throws IOException {
+            throw new NotSerializableException("Paimon catalog authority is bound to the current execution");
+        }
+
+        @Serial private void readObject(ObjectInputStream ignored) throws IOException {
+            throw new InvalidObjectException("Paimon catalog authority cannot be restored from a serialized stream");
+        }
+
+        @Serial private void readObjectNoData() throws java.io.ObjectStreamException {
+            throw new InvalidObjectException("Paimon catalog authority cannot be constructed without its owning host");
+        }
+    }
+
+    static PaimonSnapshotCommitPolicy.Head head(PaimonRetainedPublication.Root root, java.util.UUID revision,
+            long snapshot) {
+        return new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(), root.scope().tableRoot(),
+                root.scope().namespaceId(), revision, snapshot);
+    }
+
+    static void requireSchema(TableSchema schema, PaimonRetainedPublication.Root root) {
+        if (schema.id() != root.schemaId()
+                || !Sha256Digests.equalSha256(PaimonTableIdentity.schemaFingerprint(schema),
+                        root.schemaFingerprint())) {
+            throw new IllegalArgumentException("Paimon supplied schema differs from original catalog authority");
+        }
+    }
+
+    private static void seedOriginalSchema(PaimonSharedObjectFileIO io, TableSchema schema,
+            PaimonSnapshotCommitPolicy.Head head) throws IOException {
+        var file = new FileSystemSchemaManager(null, new Path(head.tableRoot()), head.branch())
+                .toSchemaPath(schema.id());
+        if (!io.tryToWriteAtomic(file, JsonSerdeUtil.toJson(schema))) {
+            throw new IOException("Original Paimon schema must be created with its verified reservation");
+        }
+    }
+
+    /** One canonical retained table-root route, checked before borrowed authority or provider I/O. */
+    static void requireRetainedRoute(CatalogObjectMembership.Scope scope, ObjectLocation location) {
+        if (!ExactSourceReadContract.PAIMON_REVISION_PROFILE.equals(location.profile().name())) {
+            throw new IllegalArgumentException("Expected the canonical Paimon retained publication profile");
+        }
+        PaimonObjectRoute.require(location, location.profile().type(), URI.create(scope.tableRoot()));
+        if (!Sha256Digests.equalSha256(scope.namespaceId(), location.revisionScopeSha256())) {
+            throw new SecurityException("Paimon catalog source has another exact filesystem route");
+        }
+    }
+
+    static PaimonRetainedObjects retained(CatalogObjectMembership.Scope scope, ObjectLocation location,
+            Iterator<CatalogObjectMembership.Receipt> rows) {
+        var map = new HashMap<String, PaimonRetainedObjects.Member>();
+        long used = 0;
+        while (rows.hasNext()) {
+            var row = rows.next();
+            StorageObjectScope.object(URI.create(scope.tableRoot()).getScheme(), scope.tableRoot(), row.uri());
+            var version = location.exactRevision(row.uri().substring(scope.tableRoot().length() + 1),
+                    row.version(), row.bytes());
+            var member = new PaimonRetainedObjects.Member(row.namespaceId(), version, row.sha256());
+            used += member.identityBytes() + row.uri().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            if (used > PaimonAppendManifestClosure.Budget.MAX_PATH_BYTES
+                    || map.size() >= PaimonAppendManifestClosure.Budget.MAX_OBJECTS
+                    || map.putIfAbsent(row.uri(), member) != null) {
+                throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
+            }
+        }
+        return new PaimonRetainedObjects(scope, map);
+    }
+
+    @FunctionalInterface private interface Open {
+        PaimonSharedObjectFileIO create(ObjectStoreAccessorProvider provider) throws IOException;
+    }
+
+    private static PaimonSharedObjectFileIO owned(Supplier<ObjectStoreAccessorProvider> stores, Open factory)
+            throws IOException {
+        var provider = Objects.requireNonNull(stores.get());
+        try {
+            return factory.create(provider);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                provider.close();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+}

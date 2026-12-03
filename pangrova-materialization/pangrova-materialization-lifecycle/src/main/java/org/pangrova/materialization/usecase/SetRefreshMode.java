@@ -10,9 +10,9 @@ import org.pangrova.materialization.api.identity.StrategyId;
 /**
  * Command that changes the refresh mode and follows it with a full publication.
  *
- * <p>The configuration CAS and the full refresh are separate durable steps: if
- * the refresh fails, the new mode is recorded but the published head is
- * unchanged, so a retry recomputes from the last committed generation.
+ * <p>The configuration and full publication advance the same head revision
+ * atomically. An unchanged configuration uses a durable existing-generation
+ * receipt without an attempt.</p>
  *
  * @param object target object
  * @param requester principal issuing the command

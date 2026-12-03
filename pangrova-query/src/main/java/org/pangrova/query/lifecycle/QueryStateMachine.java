@@ -37,12 +37,12 @@ import org.pangrova.query.api.journal.QueryStateEvent;
  *
  * <p>Reserves transitions under its monitor, performs journal/fencing callbacks outside
  * that monitor, then publishes state and readiness. Connector operation admission uses
- * the same reservation boundary. Failed durable recording does not publish a terminal state.
+ * the same reservation boundary. Failed durable recording does not publish a terminal state.</p>
  *
  * <p>Internal lifecycle collaborators install callbacks before query publication and
  * record cleanup only after the corresponding physical owner has released resources.
  * Public visibility permits cross-module engine use; this is not a provider SPI or a
- * second journal authority. Maintains a Stage state aggregation view for progress queries.
+ * second journal authority. Maintains a Stage state aggregation view for progress queries.</p>
  */
 @ThreadSafe
 @org.pangrova.common.api.annotation.Internal

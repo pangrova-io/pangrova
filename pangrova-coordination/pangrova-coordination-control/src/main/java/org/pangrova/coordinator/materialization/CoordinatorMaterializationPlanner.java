@@ -15,7 +15,10 @@ import java.util.Set;
 import java.util.stream.IntStream;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
+import org.pangrova.materialization.api.domain.DefinitionRevision;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.enums.DependencyKind;
@@ -39,7 +42,6 @@ import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.api.lineage.ColumnDerivation;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.materialization.MaterializationCapabilities;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
@@ -56,7 +58,7 @@ import org.pangrova.security.api.identity.UserIdentity;
  * every versioned source snapshot, derives the output schema from the planned
  * row type, and resolves durable upstream materializations into dependency
  * edges. A source without a pinned snapshot is rejected: the kernel has no
- * unpinned production path.
+ * unpinned production path.</p>
  */
 public final class CoordinatorMaterializationPlanner implements DefinitionPlanner {
 
@@ -91,6 +93,11 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     }
 
     @Override
+    public String canonicalDefinitionSql(String sql) {
+        return new org.pangrova.parser.format.AstPrinter().print(compiler.parseToAst(sql));
+    }
+
+    @Override
     public PlannedDefinition plan(PlanningRequest request) {
         ConnectorSession connectorSession = SessionContextConverter.toConnectorSession(
                 planningSession(request.sessionProperties()));
@@ -98,20 +105,102 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 .compileDefinitionQuery(request.definitionSql());
         OutputSchema schema = outputSchema(planned);
         Map<SourceRef, SourceSnapshotRef> snapshots = new LinkedHashMap<>();
-        Set<SourceRef> fullOnlySources = new LinkedHashSet<>();
-        pinSources(planned, request, snapshots, fullOnlySources);
+        pinSources(planned, request, snapshots);
         String planDigest = planned.effectivePlanDigest();
         PolicySnapshot policies = new PolicySnapshot(
                 policyFingerprints(snapshots.keySet(), request, planned));
         PartitionAlignment alignment = partitionAlignment(planned);
         return new PlannedDefinition(
-                new Binding(request.definitionSql(), planDigest),
+                new DefinitionFingerprint(canonicalDefinitionSql(request.definitionSql()), planDigest),
                 schema,
                 new SourceVector(snapshots, VECTOR_VERSION),
                 dependencies(planned, request),
                 policies,
-                supportedRefreshKinds(planned, snapshots.keySet(), fullOnlySources, alignment),
+                supportedRefreshKinds(planned, snapshots.keySet(), alignment),
                 alignment);
+    }
+
+    /**
+     * Observes one current complete source under the original definition's authenticated context.
+     * This is metadata observation only, not a new execution or a substitute for an exact pin.
+     */
+    Optional<SourceVector> observeExactCurrent(DefinitionRevision definition,
+            org.pangrova.materialization.api.enums.MaterializationKind kind, SourceVector published) {
+        var actor = session.userIdentity();
+        if (actor == null || !actor.principal().equals(definition.definer().name())
+                || !actor.groups().equals(definition.definerGroups())
+                || !session.sessionProperties().equals(definition.sessionProperties())
+                || !definition.object().tenant().equals(tenant) || session.internalMaterializationExecution()
+                || !session.sourceSnapshots().isEmpty() || !session.sourceIncrementalRanges().isEmpty()
+                || session.snapshotReadFence().isPresent() || !definition.dependencies().isEmpty()
+                || published.canonicalVersion() != VECTOR_VERSION || published.snapshots().size() != 1
+                || !definition.sources().equals(published.snapshots().keySet())) {
+            return Optional.empty();
+        }
+        SourceRef source = definition.sources().iterator().next();
+        SourceSnapshotRef previous = published.snapshotOf(source).orElseThrow();
+        try {
+            return observeCurrentSource(definition, kind, source, previous, actor);
+        } catch (MaterializationSourceException | PangrovaException | IllegalStateException unavailable) {
+            return Optional.empty();
+        }
+    }
+
+    private Optional<SourceVector> observeCurrentSource(DefinitionRevision definition,
+            org.pangrova.materialization.api.enums.MaterializationKind kind, SourceRef source,
+            SourceSnapshotRef previous, UserIdentity actor) {
+        accessControl.checkCanSelectFromTable(actor, source.catalog(), source.schema(), source.table());
+        accessControl.checkCanReadTableMetadata(actor, source.catalog(), source.schema(), source.table());
+        var deployment = RetainedCatalogDeployment.open(catalogs, source.catalog(), tenant.value());
+        var provider = provider(source, source.connectorId());
+        if (!provider.recognizesExactReadToken(previous)) {
+            return Optional.empty();
+        }
+        var connectorSession = SessionContextConverter.toConnectorSession(session);
+        var planned = compiler.forSession(connectorSession).compileDefinitionQuery(definition.sql());
+        var selected = exactCurrentSelection(definition, source, planned);
+        if (selected.isEmpty()) {
+            return Optional.empty();
+        }
+        var read = selected.orElseThrow();
+        var request = new PlanningRequest(definition.object(), kind, definition.sql(), definition.definer(),
+                definition.definerGroups(), definition.revision(), definition.sessionProperties());
+        String policy = policyFingerprint(source, request, planned);
+        if (!policy.equals(previous.policyFingerprint())
+                || !policy.equals(definition.policySnapshot().fingerprints().get(source))) {
+            return Optional.empty();
+        }
+        var prior = provider.describe(source, tenant.value(), previous.snapshotToken(), policy);
+        var current = provider.describeExactSelected(source, tenant.value(), read, policy);
+        if (!prior.snapshotToken().equals(previous.snapshotToken()) || !prior.hasSameShape(previous)
+                || !current.hasSameShape(previous) || !provider.recognizesExactReadToken(current)) {
+            return Optional.empty();
+        }
+        var metadata = catalogs.metadataForQuery(source.catalog(), connectorSession);
+        if (!read.statisticsVersion().equals(metadata.observeVersion(connectorSession, read.handle()))
+                || !policy.equals(policyFingerprint(source, request, planned))) {
+            return Optional.empty();
+        }
+        accessControl.checkCanReadTableMetadata(actor, source.catalog(), source.schema(), source.table());
+        deployment.verifyCurrent();
+        return Optional.of(new SourceVector(Map.of(source, current), VECTOR_VERSION));
+    }
+
+    private Optional<org.pangrova.connector.api.metadata.table.ConnectorReadSelection> exactCurrentSelection(
+            DefinitionRevision definition, SourceRef source, PlannedQuery planned) {
+        if (!planned.isResultCacheSafe() || !outputSchema(planned).equals(definition.outputSchema())
+                || !planned.effectivePlanDigest().equals(definition.binding().planFingerprint())
+                || planned.splitSources().size() != 1) {
+            return Optional.empty();
+        }
+        var descriptor = planned.splitSources().get(0);
+        if (!source.catalog().equals(descriptor.catalogName()) || !source.schema().equals(descriptor.schemaName())
+                || !source.table().equals(descriptor.tableName())) {
+            return Optional.empty();
+        }
+        // Statistics version is present only for a complete unqualified current table selection.
+        return descriptor.readBinding().filter(read -> read.state() == ReadSnapshotState.SNAPSHOT
+                && read.statisticsVersion().isPresent() && read.schemaIdentity().isPresent());
     }
 
     /**
@@ -120,7 +209,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * only a direct projection of that source column can carry the predicate
      * into the definition result.
      */
-    private static PartitionAlignment partitionAlignment(PlannedQuery planned) {
+    static PartitionAlignment partitionAlignment(PlannedQuery planned) {
         PartitionAlignmentShape shape = planned.isAppendOnlyScanCompatible()
                 ? PartitionAlignmentShape.SCAN
                 : planned.isPartitionLocalAggregate()
@@ -151,10 +240,10 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * Partition replacement additionally accepts a single-table grouping
      * aggregate. Both require a connector that can pin snapshots, enumerate
      * the interval, and prove the corresponding change set. Every other shape
-     * is full-only; there is no heuristic downgrade at refresh time.
+     * is full-only; there is no heuristic downgrade at refresh time.</p>
      */
     private Set<RefreshKind> supportedRefreshKinds(PlannedQuery planned, Set<SourceRef> sources,
-            Set<SourceRef> fullOnlySources, PartitionAlignment alignment) {
+            PartitionAlignment alignment) {
         Set<RefreshKind> kinds = new LinkedHashSet<>();
         kinds.add(RefreshKind.FULL);
         // An upstream materialization is read through its current physical
@@ -164,7 +253,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
         // prove append-only intervals on a stable source.
         boolean generatedSource = sources.stream()
                 .anyMatch(source -> InternalNamespace.SCHEMA_NAME.equals(source.schema()));
-        if (sources.size() != 1 || !fullOnlySources.isEmpty() || generatedSource
+        if (sources.size() != 1 || generatedSource
                 || !planned.isResultCacheSafe()) {
             return Set.copyOf(kinds);
         }
@@ -225,9 +314,9 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     }
 
     private void pinSources(PlannedQuery planned, PlanningRequest request,
-            Map<SourceRef, SourceSnapshotRef> snapshots, Set<SourceRef> fullOnlySources) {
+            Map<SourceRef, SourceSnapshotRef> snapshots) {
         for (SplitSourceDescriptor descriptor : planned.splitSources()) {
-            ConnectorReadBinding binding = descriptor.readBinding().orElseThrow(() ->
+            var binding = descriptor.readBinding().orElseThrow(() ->
                     MaterializationException.capabilityUnavailable(
                             "source " + descriptor.qualifiedName()
                                     + " cannot be pinned for materialization"));
@@ -248,7 +337,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 described = empty
                         ? provider.describeEmpty(source, tenant.value(),
                                 binding.sourceIdentity(), policy)
-                        : provider.describe(source, tenant.value(), snapshotToken(binding), policy);
+                        : provider.describeSelected(source, tenant.value(), binding, policy);
             } catch (MaterializationSourceException failure) {
                 throw MaterializationException.capabilityUnavailable(
                         "cannot describe source " + source.canonicalName()
@@ -259,10 +348,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                         "connector " + connectorId + " returned an inconsistent snapshot identity for "
                                 + source.canonicalName());
             }
+            MaterializationSourceReadAdmission.requireNativeCtas(source, described);
             snapshots.put(source, described);
-            if (empty) {
-                fullOnlySources.add(source);
-            }
         }
     }
 
@@ -309,7 +396,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      *
      * <p>The identity is rebuilt from the durable definer principal instead of
      * the current session, so a manual refresh by another principal computes
-     * the same fingerprint as the create command that recorded it.
+     * the same fingerprint as the create command that recorded it.</p>
      */
     private String policyFingerprint(SourceRef source, PlanningRequest request,
             PlannedQuery planned) {
@@ -344,12 +431,6 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             }
         }
         return List.copyOf(columns);
-    }
-
-    private static String snapshotToken(ConnectorReadBinding binding) {
-        return binding.snapshotId().isPresent()
-                ? Long.toString(binding.snapshotId().getAsLong())
-                : binding.sourceIdentity();
     }
 
     private String connectorId(String catalogName) {

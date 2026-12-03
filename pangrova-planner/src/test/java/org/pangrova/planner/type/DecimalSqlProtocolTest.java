@@ -45,6 +45,42 @@ class DecimalSqlProtocolTest {
     }
 
     @ParameterizedTest
+    @CsvSource({
+            "9223372036854775808E+0,19,0",
+            "99999999999999999999999999999999999999E+0,38,0",
+            "-99999999999999999999999999999999999999E+0,38,0",
+            "1E+37,38,0",
+            "1E-38,38,38", "-1E-38,38,38", "0E-38,38,38",
+            "0.99999999999999999999999999999999999999,38,38",
+            "-0.99999999999999999999999999999999999999,38,38",
+            "0.5,2,1", "3.10,3,2"
+    })
+    void exactParameterLiteralsPreserveCanonicalValuesAndPreviouslyInferredTypes(
+            String text, int precision, int scale) throws Exception {
+        var compiler = new SqlCompiler();
+        String sql = "SELECT " + text;
+        var rowType = compiler.compileToResult(sql).plan().getRowType().getFieldList().get(0).getType();
+        assertThat(rowType.getPrecision()).isEqualTo(precision);
+        assertThat(rowType.getScale()).isEqualTo(scale);
+        var source = read(input(Plan.parseFrom(compiler.compile(sql))));
+        assertDecimal(source.getBaseSchema().getStruct().getTypes(0), precision, scale, false);
+        var decimal = literal(source, 0).getDecimal();
+        assertThat(decimal.getPrecision()).isEqualTo(precision);
+        assertThat(decimal.getScale()).isEqualTo(scale);
+        assertThat(decimal.getValue().size()).isEqualTo(16);
+        assertThat(unscaled(decimal.getValue().toByteArray()))
+                .isEqualTo(new BigDecimal(text).setScale(scale).unscaledValue());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"1E-39", "1E+38", "999999999999999999999999999999999999999E+0"})
+    void unrepresentableExactLiteralsAreRejectedBeforePlainExpansion(String text) {
+        assertThatThrownBy(() -> new SqlCompiler().compile("SELECT " + text))
+                .isInstanceOf(PlannerException.class)
+                .hasMessageContaining("DECIMAL literal precision exceeds 38");
+    }
+
+    @ParameterizedTest
     @CsvSource({"DECIMAL,38,0", "DECIMAL(38),38,0", "'NUMERIC(38,18)',38,18",
             "'DECIMAL(38,38)',38,38", "'DECIMAL(1,0)',1,0"})
     void nullableAndDefaultDeclarationsPreserveTheCanonicalType(String declaration, int precision, int scale)

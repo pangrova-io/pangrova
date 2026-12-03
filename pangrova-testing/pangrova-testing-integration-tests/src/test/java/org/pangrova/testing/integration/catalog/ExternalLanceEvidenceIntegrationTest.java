@@ -1,0 +1,208 @@
+package org.pangrova.testing.integration.catalog;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import javax.sql.DataSource;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservation;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
+import org.pangrova.testing.testkit.MinioContainer;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class ExternalLanceEvidenceIntegrationTest {
+    private static final String BUCKET = "lance-external";
+    private static final String ROOT = "s3://" + BUCKET + "/external/source.lance";
+    private static final String TENANT = "observer";
+    private static final long BUDGET = 16 * 1024;
+    @TempDir Path temporary;
+
+    @Test
+    void retainedObservationsSurviveRegistryAndStorageReplacementWithoutOwningExternalBytes() throws Exception {
+        try (var minio = MinioContainer.create().withEnv("MINIO_ROOT_USER", "minioadmin")
+                .withEnv("MINIO_ROOT_PASSWORD", "minioadmin").withCommand("server", "/data")) {
+            minio.start();
+            var endpoint = URI.create("http://" + minio.getHost() + ":" + minio.getMappedPort(9000));
+            try (var s3 = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true).region(Region.US_EAST_1)
+                    .credentialsProvider(StaticCredentialsProvider.create(
+                            AwsBasicCredentials.create("minioadmin", "minioadmin"))).build()) {
+                s3.createBucket(b -> b.bucket(BUCKET));
+                s3.putBucketVersioning(r -> r.bucket(BUCKET).versioningConfiguration(v ->
+                        v.status(BucketVersioningStatus.ENABLED)));
+                exercise(s3, endpoint);
+            }
+        }
+    }
+
+    private void exercise(S3Client s3, URI endpoint) throws Exception {
+        var db = MigratedPostgres.create();
+        var descriptor = new CatalogDescriptor("external", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE, Map.of(
+                "warehouse", "s3://" + BUCKET + "/managed", "external_read_root", "s3://" + BUCKET + "/external",
+                "native.storage.s3.endpoint", endpoint.toString(), "native.storage.s3.region", "us-east-1",
+                "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "false"),
+                "", Set.of(TENANT));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision());
+        var registry = registry(db, deployment);
+        registry.createSchema(TENANT, "db");
+        var store = registry.externalLanceEvidence();
+        var location = ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.S3, ROOT,
+                endpoint.toString(), "us-east-1", Map.of("access-key-id", "minioadmin",
+                        "secret-access-key", "minioadmin"), Map.of("path-style-access", "true"));
+        JsonNode fixture;
+        try (var input = getClass().getResourceAsStream("/lance/external-observations-14.json")) {
+            fixture = JsonMapperFactory.shared().readTree(input);
+        }
+        var receipts = new HashMap<String, Receipt>();
+        var files = fixture.path("files").fields();
+        while (files.hasNext()) {
+            var file = files.next();
+            var bytes = file.getValue().binaryValue();
+            var key = location.key(file.getKey());
+            var put = s3.putObject(r -> r.bucket(BUCKET).key(key), RequestBody.fromBytes(bytes));
+            receipts.put(file.getKey(), new Receipt(location.revisionScopeSha256(), ROOT + "/" + file.getKey(),
+                    put.versionId(), bytes.length, Sha256Digests.sha256Hex(bytes)));
+        }
+        var old = observation(deployment, fixture, 1, receipts);
+        var next = observation(deployment, fixture, 2, receipts);
+        var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
+        var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
+        registry.registerExternal(old.registration());
+        assertThatThrownBy(() -> store.record(old, location, 1)).hasMessageContaining("budget");
+        var wrongObjects = new ArrayList<>(old.objects());
+        var dataFile = wrongObjects.get(wrongObjects.size() - 1);
+        wrongObjects.set(wrongObjects.size() - 1, new Receipt(dataFile.namespaceId(), dataFile.uri(),
+                dataFile.version(), dataFile.bytes(), "0".repeat(64)));
+        var wrongDigest = new ExternalLanceObservation(deployment, old.registration(), old.manifestUri(), wrongObjects);
+        assertThatThrownBy(() -> store.record(wrongDigest, location, BUDGET)).hasMessageContaining("digest");
+        var a = store.record(old, location, BUDGET);
+        store.pin(a, first);
+        store.pin(a, first);
+        registry.unregisterExternal(old.registration());
+        try (var c = db.getConnection(); var sql = c.prepareStatement("INSERT INTO external_lance_evidence_owners "
+                + "(tenant_id,owner_id,evidence_sha256) VALUES (?,?,?)")) {
+            sql.setString(1, TENANT);
+            sql.setString(2, SnapshotPinOwner.forTrainingDataset("4".repeat(64)).id());
+            sql.setString(3, a.sha256());
+            assertThatThrownBy(sql::executeUpdate).hasMessageContaining("requires the active registration");
+        }
+        registry.registerExternal(next.registration());
+        var b = store.record(next, location, BUDGET);
+        store.pin(b, second);
+        assertThatThrownBy(() -> store.pin(a, second)).hasMessageContaining("registration changed");
+        assertThatThrownBy(() -> store.revoke(a, second)).hasMessageContaining("owner is unavailable");
+        assertThatThrownBy(() -> store.restore(a, new SnapshotPinOwner("query", 0, "read")))
+                .isInstanceOf(IllegalArgumentException.class);
+        receipts.forEach((path, receipt) -> {
+            var overwrite = s3.putObject(r -> r.bucket(BUCKET).key(location.key(path)),
+                    RequestBody.fromBytes(new byte[Math.toIntExact(receipt.bytes())]));
+            assertThat(overwrite.versionId()).isNotEqualTo(receipt.version());
+        });
+        var reopened = registry(db, deployment).externalLanceEvidence();
+        var historical = reopened.verifyAvailable(a, first, location, BUDGET);
+        assertThat(historical.registration().sameRegistration(old.registration())).isTrue();
+        var current = reopened.verifyAvailable(b, second, location, BUDGET);
+        assertThat(current.registration().sameRegistration(next.registration())).isTrue();
+        restoreFiles(s3, fixture, historical);
+        restoreFiles(s3, fixture, current);
+        var wrong = new JdbcExternalLanceEvidence.Reference(deployment, "other-tenant", a.registrationId(), a.sha256());
+        assertThatThrownBy(() -> reopened.restore(wrong, first)).hasMessageContaining("unavailable");
+        var original = receipts.get(fixture.path("snapshots").path("1").path("manifest").asText());
+        var oldKey = URI.create(original.uri()).getPath().substring(1);
+        s3.deleteObject(r -> r.bucket(BUCKET).key(oldKey).versionId(original.version()));
+        assertThat(s3.headObject(r -> r.bucket(BUCKET).key(oldKey)).versionId()).isNotEqualTo(original.version());
+        assertThatThrownBy(() -> reopened.verifyAvailable(a, first, location, BUDGET))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        assertThat(reopened.restore(a, first).objects()).isEqualTo(historical.objects());
+        reopened.revoke(a, first);
+        reopened.revoke(a, first);
+        assertThatThrownBy(() -> reopened.restore(a, first)).hasMessageContaining("owner is unavailable");
+        assertThat(reopened.restore(b, second).objects()).isEqualTo(current.objects());
+        assertThat(reopened.verifyAvailable(b, second, location, BUDGET).objects()).isEqualTo(current.objects());
+        var late = SnapshotPinOwner.forTrainingDataset("3".repeat(64));
+        reopened.revoke(b, late);
+        assertThatThrownBy(() -> reopened.pin(b, late)).hasMessageContaining("owner is unavailable");
+        assertThatThrownBy(() -> reopened.restore(b, late)).hasMessageContaining("owner is unavailable");
+        registry.unregisterExternal(next.registration());
+        reopened.revoke(b, second);
+    }
+
+    private void restoreFiles(S3Client s3, JsonNode fixture, ExternalLanceObservation evidence) throws Exception {
+        var directory = temporary.resolve("restored-external-lance")
+                .resolve(Long.toString(evidence.registration().version()));
+        for (var receipt : evidence.objects()) {
+            String relative = receipt.uri().substring(ROOT.length() + 1);
+            var bytes = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(URI.create(receipt.uri()).getPath().substring(1))
+                    .versionId(receipt.version())).asByteArray();
+            assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(receipt.sha256());
+            assertThat(bytes).isEqualTo(fixture.path("files").path(relative).binaryValue());
+            var path = directory.resolve(relative);
+            Files.createDirectories(path.getParent());
+            Files.write(path, bytes);
+        }
+    }
+
+    private static ExternalLanceObservation observation(SourceCatalogDeployment deployment, JsonNode fixture,
+            int version, Map<String, Receipt> receipts) throws Exception {
+        var selected = fixture.path("snapshots").path(Integer.toString(version));
+        String manifest = selected.path("manifest").asText();
+        var objects = new ArrayList<Receipt>();
+        selected.path("paths").forEach(path -> objects.add(receipts.get(path.asText())));
+        byte[] schema = fixture.path("schema").binaryValue();
+        var key = new SourceTableKey(TENANT, new SchemaTableName("db", "source"));
+        var registration = new ExternalSourceRegistration(key, UUID.randomUUID().toString(), ROOT, version,
+                HexFormat.of().parseHex(Sha256Digests.sha256Hex(schema)),
+                HexFormat.of().parseHex(receipts.get(manifest).sha256()), schema, deployment.revision());
+        return new ExternalLanceObservation(deployment, registration, ROOT + "/" + manifest, objects);
+    }
+
+    private static JdbcManagedSourceCatalog registry(DataSource db, SourceCatalogDeployment deployment) {
+        return new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); },
+                (c, execution, owner, incarnation, fence) -> { throw new AssertionError(); },
+                new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection c, String user, Set<String> names) {
+                        throw new AssertionError();
+                    }
+                    @Override public void requireCurrent(Connection c, String user, List<ModelSnapshot> expected) {
+                        throw new AssertionError();
+                    }
+                }, (c, user, scope) -> { throw new AssertionError(); });
+    }
+}

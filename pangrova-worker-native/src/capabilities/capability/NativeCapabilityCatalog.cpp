@@ -459,7 +459,7 @@ pangrova::protocol::v2::ArtifactFormatRef diskAnnArtifactFormat() {
   format.set_major_version(kDiskAnnArtifactFormatMajor);
   format.set_minor_version(0);
   format.set_schema_sha256(diskAnnArtifactFormatSignature());
-  format.set_writer_build_id(kExactTopKRetrievalBuildId);
+  format.set_writer_build_id(kDiskAnnReachableWriterBuildId);
   return format;
 }
 
@@ -671,9 +671,11 @@ bool isHnswArtifactBuild(
 }
 
 pangrova::protocol::v2::ArtifactFormatRef hnswArtifactFormat() {
-  return annArtifactFormat(
+  auto format = annArtifactFormat(
       kHnswArtifactFormatId, kHnswArtifactFormatMajor,
       hnswArtifactFormatSignature());
+  format.set_writer_build_id(kHnswStrongLevelZeroWriterBuildId);
+  return format;
 }
 
 pangrova::protocol::v2::CapabilityDescriptor hnswArtifactBuildDescriptor() {

@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.index;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
 import java.util.List;
 
@@ -35,6 +36,50 @@ public interface SnapshotPinProvider {
                              String tableName,
                              String snapshotToken,
                              SnapshotPinOwner owner);
+
+    /**
+     * Reserves a scalar construction pin for the admitted physical source.
+     * Providers may support ordinary acquisition without atomic owner qualification;
+     * that never confers release authority.
+     */
+    default void pinScalarSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        throw new UnsupportedOperationException("Connector does not support scalar construction pins");
+    }
+
+    /** Releases only an exact physical owner; lack of owner-atomic mutation must retain the hold. */
+    default void unpinScalarSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced scalar pin release");
+    }
+
+    /**
+     * Reserves a non-index durable hold with a physical table incarnation fence.
+     * Providers without an identity-bound metadata CAS must reject this contract.
+     */
+    default void pinRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
+    }
+
+    default void validateRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
+    }
+
+    default void unpinRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
+    }
+
+    /**
+     * Revokes a possibly unacknowledged acquisition and fences every future retry for this exact owner.
+     * False means no such irreversible proof; a missing tag or elapsed lease is never a receipt.
+     */
+    default boolean revokeUnconfirmedRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        return false;
+    }
 
     /** Returns every distinct opaque snapshot token currently pinned for the table. */
     List<String> getPinnedSnapshots(String catalogName,

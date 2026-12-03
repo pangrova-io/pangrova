@@ -20,7 +20,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Process entry point for the Pangrova Coordinator.
  *
- * <p>Loads configuration through the {@link PangrovaConfiguration} pipeline:
+ * <p>Loads configuration through the {@link PangrovaConfiguration} pipeline:</p>
  * <ol>
  *   <li>{@code --config path/to/file.yml} CLI arg → YAML file merged with classpath defaults</li>
  *   <li>{@code PANGROVA_*} environment variable overrides</li>
@@ -29,7 +29,7 @@ import org.slf4j.LoggerFactory;
  * </ol>
  *
  * <p>If no {@code --config} argument is provided, defaults are used. Per R1.3, all feature
- * flags default to {@code true} except {@code security.enabled} which defaults to {@code false}.
+ * flags default to {@code true} except {@code security.enabled} which defaults to {@code false}.</p>
  */
 public final class PangrovaCoordinatorMain {
     private static final int MAX_TCP_PORT = 65535;
@@ -232,12 +232,18 @@ public final class PangrovaCoordinatorMain {
     private static CoordinatorBootstrapConfig.MetadataJdbcConfig loadMetadataJdbcConfig(
             PangrovaConfiguration config) {
         String jdbcUrl = config.getString(CoordinatorOptions.METADATA_JDBC_URL);
+        String directory = config.getString(CoordinatorOptions.METADATA_CATALOG_SEED_DIRECTORY);
+        if (directory != null && (directory.isBlank() || !config.getBoolean(CoordinatorOptions.METADATA_ENABLED)
+                || jdbcUrl == null || jdbcUrl.isBlank())) {
+            throw new IllegalArgumentException("Catalog seeds require a directory and enabled JDBC metadata");
+        }
         if (jdbcUrl == null || jdbcUrl.isBlank()) {
             return null;
         }
         return new CoordinatorBootstrapConfig.MetadataJdbcConfig(jdbcUrl,
                 config.getString(CoordinatorOptions.METADATA_JDBC_USERNAME),
-                config.getString(CoordinatorOptions.METADATA_JDBC_PASSWORD), MetadataCacheDeployment.from(config));
+                config.getString(CoordinatorOptions.METADATA_JDBC_PASSWORD), MetadataCacheDeployment.from(config),
+                java.util.Optional.ofNullable(directory).map(java.nio.file.Path::of));
     }
 
     /**

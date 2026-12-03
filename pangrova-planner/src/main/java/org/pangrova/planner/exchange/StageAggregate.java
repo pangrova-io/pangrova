@@ -16,12 +16,12 @@ import java.util.List;
 public final class StageAggregate extends SingleRel {
     private final AggregationPhase phase;
     private final ImmutableList<AggregateCall> calls;
-    private final ImmutableList<AggregateExchangeBinding> bindings;
+    private final ImmutableList<DistributedAggregateSignature> bindings;
     private final RelDataType outputType;
 
     /** Creates a typed aggregate stage for the selected phase. */
     public StageAggregate(RelTraitSet traits, RelNode input, List<AggregateCall> calls, RelDataType outputType,
-            AggregationPhase phase, List<AggregateExchangeBinding> bindings) {
+            AggregationPhase phase, List<DistributedAggregateSignature> bindings) {
         super(input.getCluster(), traits, input);
         if (phase != AggregationPhase.AGGREGATION_PHASE_INITIAL_TO_INTERMEDIATE
                 && phase != AggregationPhase.AGGREGATION_PHASE_INTERMEDIATE_TO_RESULT) {
@@ -44,7 +44,7 @@ public final class StageAggregate extends SingleRel {
         return calls;
     }
 
-    public List<AggregateExchangeBinding> bindings() {
+    public List<DistributedAggregateSignature> bindings() {
         return bindings;
     }
 

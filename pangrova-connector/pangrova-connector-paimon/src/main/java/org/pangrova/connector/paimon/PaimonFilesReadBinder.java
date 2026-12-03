@@ -2,11 +2,9 @@ package org.pangrova.connector.paimon;
 
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
-import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import com.google.protobuf.ByteString;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.FileKind;
@@ -16,11 +14,10 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.utils.JsonSerdeUtil;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonFilesTableHandle;
 import org.pangrova.protocol.v2.PaimonFilesReadContext;
 import org.pangrova.protocol.v2.PinnedMetadataObject;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -42,26 +39,33 @@ import java.util.TreeSet;
 final class PaimonFilesReadBinder {
     private PaimonFilesReadBinder() {}
 
-    static ConnectorReadBinding bind(Catalog catalog, PaimonFilesTableHandle selector) {
+    static ConnectorReadSelection bind(Catalog catalog, PaimonFilesTableHandle selector) {
         if (selector.bound()) {
             var binding = declaration(selector);
             validate(catalog, binding);
             return binding;
         }
         FileStoreTable table = load(catalog, selector);
+        if (selector.partitionEntries()) PaimonPartitionReadBinder.requireSupported(catalog, table, selector);
         try {
             var snapshot = selector.baseTable().snapshotId().map(table::snapshot)
                     .orElseGet(() -> table.latestSnapshot().orElse(null));
             if (snapshot == null) {
+                var empty = PinnedMetadataObject.getDefaultInstance();
                 return declaration(new PaimonFilesTableHandle(selector.baseTable(), List.of(),
-                        identity(table, List.of(), PinnedMetadataObject.getDefaultInstance()), table.uuid(), 0,
-                        PinnedMetadataObject.getDefaultInstance()));
+                        identity(table, List.of(), empty, selector.partitionEntries()), table.uuid(), 0, empty,
+                        selector.partitionEntries()));
             }
             var sources = new ArrayList<ManifestFileMeta>();
             if (snapshot.baseManifestList() != null) {
                 sources.addAll(table.manifestListReader().read(snapshot.baseManifestList()));
             }
             sources.addAll(table.manifestListReader().read(snapshot.deltaManifestList()));
+            if (selector.partitionEntries() && snapshot.indexManifest() != null
+                    && table.coreOptions().deletionVectorsEnabled()) {
+                throw new IllegalArgumentException(
+                        "Paimon partition deletion counts require the retained index manifest");
+            }
             var active = FileEntry.mergeEntries(entries(table, sources));
             return declaration(freeze(table, selector, snapshot.id(), sources, active));
         } catch (IOException failure) {
@@ -76,13 +80,22 @@ final class PaimonFilesReadBinder {
         var schemaIds = new TreeSet<Long>();
         schemaIds.add(table.schema().id());
         Map<String, List<PaimonManifestSourceEntry>> groups = new LinkedHashMap<>();
+        var bucketCounts = new java.util.HashMap<org.apache.paimon.data.BinaryRow, Integer>();
         for (var source : active) {
             if (source.kind() != FileKind.ADD) continue;
+            if (selector.partitionEntries()) {
+                var previous = bucketCounts.putIfAbsent(source.partition(), source.entry().totalBuckets());
+                if (previous != null && previous != source.entry().totalBuckets()) {
+                    throw new IllegalArgumentException("Paimon partition spans different bucket counts");
+                }
+            }
             schemaIds.add(source.entry().file().schemaId());
             groups.computeIfAbsent(source.manifestName(), ignored -> new ArrayList<>()).add(source);
         }
+        String defaultName = selector.partitionEntries() ? table.coreOptions().partitionDefaultName() : null;
         var schemas = schemaIds.stream().map(id -> PaimonFilesReadContext.Schema.newBuilder()
-                .setSchemaId(id).setSchemaJson(schemaDeclaration(table.schemaManager().schema(id))).build()).toList();
+                .setSchemaId(id).setSchemaJson(schemaDeclaration(table.schemaManager().schema(id), defaultName))
+                .build()).toList();
         var manifests = new ArrayList<PaimonFilesTableHandle.Manifest>();
         for (var source : sources) {
             var selected = groups.remove(source.fileName());
@@ -101,13 +114,15 @@ final class PaimonFilesReadBinder {
             manifests.add(new PaimonFilesTableHandle.Manifest(object.getUri(), object.getLength(),
                     HexFormat.of().formatHex(object.getSha256().toByteArray()), snapshotId, context.build()));
         }
-        return new PaimonFilesTableHandle(selector.baseTable(), manifests, identity(table, manifests, snapshot),
-                table.uuid(), snapshotId, snapshot);
+        return new PaimonFilesTableHandle(selector.baseTable(), manifests,
+                identity(table, manifests, snapshot, selector.partitionEntries()), table.uuid(), snapshotId, snapshot,
+                selector.partitionEntries());
     }
 
-    private static String schemaDeclaration(TableSchema schema) {
+    private static String schemaDeclaration(TableSchema schema, String partitionDefaultName) {
         // Physical declarations are control metadata; catalog/table options are not task payload.
         var declaration = new LinkedHashMap<String, Object>();
+        if (partitionDefaultName != null) declaration.put("partitionDefaultName", partitionDefaultName);
         declaration.put("id", schema.id());
         declaration.put("fields", schema.fields().stream()
                 .map(field -> new DataField(field.id(), field.name(), field.type())).toList());
@@ -138,31 +153,36 @@ final class PaimonFilesReadBinder {
         };
     }
 
-    static void validate(Catalog catalog, ConnectorReadBinding binding) {
+    static void validate(Catalog catalog, ConnectorReadSelection binding) {
         var handle = (PaimonFilesTableHandle) binding.handle();
         var table = load(catalog, handle);
         if (!table.uuid().equals(handle.tableUuid())) {
             throw new IllegalStateException("Paimon file source incarnation changed");
         }
         try {
-            if (handle.snapshotId() > 0 && !pin(table, table.snapshotManager().snapshotPath(handle.snapshotId()))
-                    .equals(handle.snapshot())) {
-                throw new IllegalStateException("Pinned Paimon snapshot changed");
-            }
+            var snapshot = handle.snapshotId() == 0 ? PinnedMetadataObject.getDefaultInstance()
+                    : pin(table, table.snapshotManager().snapshotPath(handle.snapshotId()));
+            if (!snapshot.equals(handle.snapshot())) throw new IllegalStateException("Pinned Paimon snapshot changed");
             for (var manifest : handle.manifests()) {
-                if (!pin(table, new Path(manifest.uri())).getSha256()
-                        .equals(ByteString.copyFrom(HexFormat.of().parseHex(manifest.sha256())))) {
+                if (manifest.snapshotId() != handle.snapshotId()
+                        || !manifest.context().getSnapshot().equals(snapshot)) {
+                    throw new IllegalStateException("Pinned Paimon snapshot changed");
+                }
+                var path = table.store().pathFactory().toManifestFilePath(new Path(manifest.uri()).getName());
+                if (!path.toString().equals(manifest.uri())) {
                     throw new IllegalStateException("Pinned Paimon manifest changed");
                 }
-                var snapshot = manifest.context().getSnapshot();
-                if (!pin(table, table.snapshotManager().snapshotPath(manifest.snapshotId())).equals(snapshot)) {
-                    throw new IllegalStateException("Pinned Paimon snapshot changed");
+                var object = pin(table, path);
+                if (object.getLength() != manifest.length() || !object.getSha256()
+                        .equals(ByteString.copyFrom(HexFormat.of().parseHex(manifest.sha256())))) {
+                    throw new IllegalStateException("Pinned Paimon manifest changed");
                 }
             }
         } catch (IOException failure) {
             throw new UncheckedIOException("Pinned Paimon file source is unavailable", failure);
         }
-        if (!identity(table, handle.manifests(), handle.snapshot()).equals(binding.sourceIdentity())) {
+        String identity = identity(table, handle.manifests(), handle.snapshot(), handle.partitionEntries());
+        if (!identity.equals(binding.sourceIdentity())) {
             throw new IllegalStateException("Paimon file source incarnation changed");
         }
     }
@@ -175,42 +195,28 @@ final class PaimonFilesReadBinder {
     }
 
     private static FileStoreTable load(Catalog catalog, PaimonFilesTableHandle handle) {
-        try {
-            var identifier = Identifier.create(handle.baseTable().schemaName(), handle.baseTable().tableName());
-            catalog.invalidateTable(identifier);
-            var table = PaimonTableIdentity.loadFresh(catalog, identifier);
-            if (!(table instanceof FileStoreTable source)
-                    || !source.location().toString().equals(handle.baseTable().tableLocation())) {
-                throw new IllegalStateException("Paimon file source location changed");
-            }
-            return source;
-        } catch (Catalog.TableNotExistException missing) {
-            throw new IllegalStateException("Paimon file source table is unavailable", missing);
-        }
+        return PaimonMetadataBase.requireCurrent(catalog, handle.baseTable(), false);
     }
 
     private static String identity(FileStoreTable table, List<PaimonFilesTableHandle.Manifest> manifests,
-            PinnedMetadataObject snapshot) {
-        var evidence = new StringBuilder("pangrova-paimon-files-v1\0").append(table.uuid()).append('\0')
-                .append(table.location()).append('\0').append(HexFormat.of().formatHex(snapshot.toByteArray()));
-        for (var source : manifests) {
-            evidence.append('\0').append(source.uri()).append('\0').append(source.sha256()).append('\0')
-                    .append(HexFormat.of().formatHex(source.context().toByteArray()));
-        }
-        return Sha256Digests.sha256Hex(evidence.toString());
+            PinnedMetadataObject snapshot, boolean partitionEntries) {
+        String identity = PaimonFilesEvidence.identity(table.uuid(), table.location().toString(), manifests, snapshot);
+        return partitionEntries ? org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                "pangrova-paimon-partition-entries-v1\0" + identity) : identity;
     }
 
-    private static ConnectorReadBinding declaration(PaimonFilesTableHandle handle) {
+    private static ConnectorReadSelection declaration(PaimonFilesTableHandle handle) {
         var columns = handle.typedColumns();
         var schema = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
                 new SchemaTableName(handle.baseTable().schemaName(), handle.tableName()),
                 columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of()),
                 TableDeclarationEvidence.EXACT);
         long count = handle.manifests().stream().mapToLong(source -> source.context().getFilesCount()).sum();
-        return new ConnectorReadBinding(handle, schema, new TableStatistics(count, -1, -1, Map.of()),
+        return new ConnectorReadSelection(handle, schema, new TableStatistics(count, -1, -1, Map.of()),
                 handle.snapshotId() == 0 ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
                 handle.snapshotId() == 0 ? OptionalLong.empty() : OptionalLong.of(handle.snapshotId()),
-                handle.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty());
+                handle.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty(),
+                java.util.Optional.empty());
     }
 }

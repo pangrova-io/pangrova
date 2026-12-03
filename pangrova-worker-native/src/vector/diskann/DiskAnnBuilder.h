@@ -32,7 +32,8 @@ class DiskAnnBuilder {
 
   BuildStats buildFromVectors(
       const float* vectors, int64_t numVectors, int64_t dimension,
-      const std::string& outputPath);
+      const std::string& outputPath,
+      const VamanaBuildContext& context = VamanaBuildContext::standalone());
 
  private:
   VamanaConfig config_;

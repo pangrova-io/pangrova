@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * Result of evaluating an index against a predicate for a given data file.
  *
  * <p>The evaluation contract guarantees no false negatives: if a data file
- * contains rows matching the predicate, the result is never {@code SKIP}.
+ * contains rows matching the predicate, the result is never {@code SKIP}.</p>
  */
 @Experimental
 public enum IndexEvalResult {

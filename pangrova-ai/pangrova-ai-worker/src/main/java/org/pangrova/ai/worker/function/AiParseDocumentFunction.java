@@ -30,9 +30,9 @@ import java.util.function.Function;
  * Scalar SQL function: {@code ai_parse_document(model, FILE) -> VARCHAR}.
  *
  * <p>Extracts text content from a document file (PDF, DOCX, etc.) using
- * multimodal LLM inference. Returns the parsed textual content.
+ * multimodal LLM inference. Returns the parsed textual content.</p>
  *
- * <p>Example:
+ * <p>Example:</p>
  * <pre>
  *   SELECT ai_parse_document('gpt-4o', contract_doc) FROM contracts
  * </pre>
@@ -70,7 +70,7 @@ public final class AiParseDocumentFunction implements ScalarFunction {
 
     @Override
     public ColumnValue invoke(List<ColumnValue> arguments) {
-        if (arguments.size() < 2) {
+        if (arguments.size() != 2) {
             throw new IllegalArgumentException(
                     "ai_parse_document requires 2 arguments: model, file");
         }
@@ -90,14 +90,13 @@ public final class AiParseDocumentFunction implements ScalarFunction {
         }
 
         // Verify document modality support
-        if (!provider.supportedModalities().contains(Modality.DOCUMENT)
-                && !provider.supportedModalities().contains(Modality.IMAGE)) {
+        if (!provider.supportedModalities().contains(Modality.DOCUMENT)) {
             throw new IllegalStateException(
                     "Model '" + modelName + "' does not support document parsing. "
                             + "Supported modalities: " + provider.supportedModalities());
         }
 
-        MultimodalPrompt prompt = FilePrompt.from(DEFAULT_PROMPT, fileArg);
+        MultimodalPrompt prompt = FilePrompt.forMedia("ai_parse_document", DEFAULT_PROMPT, fileArg, Modality.DOCUMENT);
         InferenceResult result = provider.completeMultimodal(prompt, GenerationParameters.DEFAULTS);
         return new ColumnValue.StringValue(result.text());
     }

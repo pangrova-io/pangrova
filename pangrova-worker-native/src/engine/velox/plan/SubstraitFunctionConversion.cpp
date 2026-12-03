@@ -4,7 +4,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/LogicalTypeContract.h"
 #include "capabilities/capability/GovernedBindingArguments.h"
-#include "capabilities/capability/RegisteredFunctionBinding.h"
+#include "capabilities/capability/RegisteredFunctionResolver.h"
 #include "StructuralContractIdentities.h"
 #include "velox/core/Expressions.h"
 #include "velox/functions/FunctionRegistry.h"

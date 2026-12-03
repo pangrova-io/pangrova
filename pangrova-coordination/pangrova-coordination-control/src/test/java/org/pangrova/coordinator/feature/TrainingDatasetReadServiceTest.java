@@ -1,0 +1,90 @@
+package org.pangrova.coordinator.feature;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.v2.CapabilityDescriptor;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+
+import java.time.Instant;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class TrainingDatasetReadServiceTest {
+    private static final String MANIFEST = "a".repeat(64);
+    private static final TrainingDatasetLifecycleStore.ReadRequest REQUEST =
+            new TrainingDatasetLifecycleStore.ReadRequest(new TrainingDatasetLifecycleStore.Key(
+                    new TrainingDatasetId("tenant", "cat", "db", "dataset"), 1), MANIFEST, "trainer", "read",
+                    0, 10, List.of("id"), "worker", "worker-incarnation", "owner", "owner-incarnation",
+                    43, Instant.parse("2026-01-01T01:00:00Z"));
+    private static final TaskAttemptId ATTEMPT = TaskAttemptId.newBuilder().setQueryOrJobId("read")
+            .setTaskId("task").setPlanEpoch(1).setFencingToken(TaskAttemptDescriptor.of(1, 0).fencingToken())
+            .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                    .setOwnerIncarnation("owner-incarnation").setFencingToken(43))
+            .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
+                    .setAdmissionDomainId("worker-domain").setIncarnationId("worker-incarnation")).build();
+
+    @Test
+    void acceptedPhysicalDrainHasExactPriorOwnerAndWorkerNotMerelyLogicalFinish() {
+        var status = TaskReport.newBuilder().setAttempt(ATTEMPT).setState(TaskState.TASK_STATE_FINISHED).build();
+        assertThatThrownBy(() -> TrainingDatasetReadService.verifyDrain(REQUEST, status))
+                .isInstanceOf(IllegalStateException.class);
+        var drained = status.toBuilder().setExecutionDrainState(
+                ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        assertThatCode(() -> TrainingDatasetReadService.verifyDrain(REQUEST, drained)).doesNotThrowAnyException();
+        var stale = drained.toBuilder().setAttempt(ATTEMPT.toBuilder().setExecutionOwner(
+                ATTEMPT.getExecutionOwner().toBuilder().setOwnerIncarnation("replacement"))).build();
+        assertThatThrownBy(() -> TrainingDatasetReadService.verifyDrain(REQUEST, stale))
+                .isInstanceOf(IllegalStateException.class);
+        var replacement = drained.toBuilder().setAttempt(ATTEMPT.toBuilder().setWorkerExecutionIdentity(
+                ATTEMPT.getWorkerExecutionIdentity().toBuilder().setIncarnationId("replacement"))).build();
+        assertThatThrownBy(() -> TrainingDatasetReadService.verifyDrain(REQUEST, replacement))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> TrainingDatasetReadService.verifyDrain(REQUEST, drained.toBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build()))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void pageWorkerAdmissionRequiresExactCapabilitiesAndReportedCacheCeiling() {
+        long bytes = 64L * 1024 * 1024;
+        var inventory = CapabilityInventory.newBuilder().addCapabilities(CapabilityDescriptor.newBuilder()
+                        .setRef(BuiltInCapabilityCatalog.tabularExportPlanRef())
+                        .addSupportedArtifactFormats(BuiltInCapabilityCatalog.tabularExportFormat()))
+                .addCapabilities(CapabilityDescriptor.newBuilder()
+                        .setRef(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef()));
+        assertThat(TrainingDatasetReadService.canReadPage(inventory.build(), bytes)).isFalse();
+        assertThat(TrainingDatasetReadService.canReadPage(inventory.setImmutableArtifactCacheCapacityBytes(bytes - 1)
+                .build(), bytes)).isFalse();
+        assertThat(TrainingDatasetReadService.canReadPage(inventory.setImmutableArtifactCacheCapacityBytes(bytes)
+                .build(), bytes)).isTrue();
+        assertThat(TrainingDatasetReadService.canReadPage(inventory.clearCapabilities().build(), bytes)).isFalse();
+    }
+
+    @Test
+    void immutableRangeRejectsLatestAliasUnknownSplitOrEmptyProjection() {
+        assertThatCode(() -> new TrainingDatasetReadService.Range("cat", "db", "dataset", 1, MANIFEST,
+                "all", 0, TrainingDatasetLifecycleStore.ORDER_VERSION, 0, 10, List.of("id")))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> new TrainingDatasetReadService.Range("cat", "db", "dataset", 0, MANIFEST,
+                "all", 0, TrainingDatasetLifecycleStore.ORDER_VERSION, 0, 10, List.of("id")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrainingDatasetReadService.Range("cat", "db", "dataset", 1, MANIFEST,
+                "train", 0, TrainingDatasetLifecycleStore.ORDER_VERSION, 0, 10, List.of("id")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrainingDatasetReadService.Range("cat", "db", "dataset", 1, MANIFEST,
+                "all", 0, TrainingDatasetLifecycleStore.ORDER_VERSION, 0, 10, List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+}

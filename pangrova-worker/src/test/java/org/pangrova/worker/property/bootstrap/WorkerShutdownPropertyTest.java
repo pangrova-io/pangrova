@@ -1,5 +1,7 @@
 package org.pangrova.worker.property.bootstrap;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import org.pangrova.worker.bootstrap.StubCoordinatorServer;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -70,7 +72,8 @@ class WorkerShutdownPropertyTest {
                 false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         WorkerBootstrap bootstrap = org.pangrova.worker.bootstrap.TestWorkerBootstrap.create(config);
 
         try {
@@ -99,7 +102,8 @@ class WorkerShutdownPropertyTest {
                 false, null, null, 0, false,
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, event -> {});
 
         assertThatCode(bootstrap::shutdown).doesNotThrowAnyException();

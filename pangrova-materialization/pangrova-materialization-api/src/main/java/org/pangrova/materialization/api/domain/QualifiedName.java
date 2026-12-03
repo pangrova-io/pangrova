@@ -8,7 +8,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * Dot-separated SQL object name.
  *
  * <p>Parts are kept separate so that identifiers containing dots (quoted SQL
- * identifiers) cannot be confused with qualified names during resolution.
+ * identifiers) cannot be confused with qualified names during resolution.</p>
  *
  * @param parts ordered name parts, from catalog to table
  */

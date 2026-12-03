@@ -68,12 +68,11 @@ class CoordinatorQueryStatusJournalIntegrationTest extends ContainerTestBase {
     }
 
     private static CountingDataSource journalDataSource() throws SQLException {
-        var schemaOwner = SharedPostgresContainer.migratedDataSource("coordinator_status_reads");
-        var postgres = SharedPostgresContainer.instance();
+        var schemaOwner = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("coordinator_status_reads");
         var source = new CountingDataSource();
-        source.setURL(postgres.getJdbcUrl());
-        source.setUser(postgres.getUsername());
-        source.setPassword(postgres.getPassword());
+        source.setURL(schemaOwner.getURL());
+        source.setUser(schemaOwner.getUser());
+        source.setPassword(schemaOwner.getPassword());
         try (var connection = schemaOwner.getConnection()) {
             source.setCurrentSchema(connection.getSchema());
         }

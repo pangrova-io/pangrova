@@ -20,7 +20,7 @@ import org.pangrova.observability.api.tracing.TextMapGetter;
  *
  * <p>Mirrors the coordinator's {@code TracingFilter}: the request leg extracts + activates,
  * the response leg deactivates before ending the span. Without this filter the coordinator→worker
- * hop unconditionally loses the trace (the inbound traceparent header was never extracted).
+ * hop unconditionally loses the trace (the inbound traceparent header was never extracted).</p>
  */
 @Provider
 public final class WorkerTracingFilter implements ContainerRequestFilter, ContainerResponseFilter {

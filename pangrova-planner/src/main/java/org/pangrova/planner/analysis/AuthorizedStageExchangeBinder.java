@@ -9,6 +9,11 @@ import io.substrait.proto.Plan;
 import io.substrait.proto.Rel;
 import io.substrait.proto.RelRoot;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;
+import org.pangrova.planner.api.enums.RetrievalKind;
+import org.pangrova.planner.api.retrieval.RetrievalTopKPlanHint;
+import org.pangrova.protocol.retrieval.RetrievalCandidateIdentity;
+import org.pangrova.protocol.retrieval.RetrievalFanOutPlanBinder;
+import org.pangrova.protocol.v2.CandidateIdentityKind;
 import org.pangrova.planner.api.result.ResultColumnModel;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
@@ -62,6 +67,67 @@ final class AuthorizedStageExchangeBinder {
         var plan = target.plan().toBuilder().setRelations(0, target.plan().getRelations(0).toBuilder()
                 .setRoot(target.root().toBuilder().setInput(root))).build();
         return consumer.withPlan(plan);
+    }
+
+    /**
+     * The live hybrid reducer is compiled with the logical pre-tag schema.
+     * Validate the actual complete singleton producer's one canonical tag, then
+     * retain only its visible prefix for the existing merge binder to augment.
+     */
+    static CompiledStagePlan bindLiveHybrid(int stageId, CompiledStagePlan consumer,
+            List<StageTransfer> incoming, Map<Integer, List<ByteString>> producerPlans) {
+        if (incoming.size() != 1 || consumer.requiresFullTextResolution()
+                || consumer.retrievalTopKHints().size() != 1
+                || consumer.retrievalTopKHints().get(0).kind() != RetrievalKind.EXACT) {
+            throw new IllegalArgumentException("Hybrid reducer requires one logical exact Top-K and incoming exchange");
+        }
+        StageTransfer edge = incoming.get(0);
+        if (edge.downstreamStageId() != stageId || edge.shuffleType() != ShuffleType.SINGLETON
+                || edge.partitionCount() != 1 || !edge.requireComplete()) {
+            throw new IllegalArgumentException("Hybrid reducer requires a complete singleton exchange");
+        }
+        Fragment target = fragment(stageId, consumer.plan());
+        requireInputs(target, Map.of(edge.exchangeId(), edge));
+        Rel relation = target.layout().relations().stream().filter(value -> input(value) != null)
+                .findFirst().orElseThrow();
+        ExchangeInputDetail input = input(relation);
+        validateInput(input, edge);
+        NamedStruct actual = requireProducerSchema(edge, producerPlans);
+        NamedStruct logical = input.getOutputSchema();
+        int visibleCount = logical.getStruct().getTypesCount();
+        if (actual.getStruct().getTypesCount() != visibleCount + 1) {
+            throw new IllegalArgumentException("Hybrid producer does not have exactly one canonical source tag");
+        }
+        NamedStruct visible = SubstraitRelationLayout.projectSchema(actual,
+                java.util.stream.IntStream.range(0, visibleCount).boxed().toList());
+        if (!visible.getStruct().equals(logical.getStruct())
+                || !actual.equals(RetrievalFanOutPlanBinder.candidateSchema(visible))) {
+            throw new IllegalArgumentException("Hybrid producer has a different candidate or source tag schema");
+        }
+        var hint = consumer.retrievalTopKHints().get(0);
+        requireHybridCandidateHint(hint, visible);
+        var envelope = envelope(relation).toBuilder().setExchangeInput(input.toBuilder().setOutputSchema(visible));
+        Rel replacement = relation.toBuilder().setExtensionLeaf(
+                relation.getExtensionLeaf().toBuilder().setDetail(Any.pack(envelope.build()))).build();
+        Rel root = SubstraitRelationLayout.replaceRelations(target.root().getInput(), Map.of(relation, replacement));
+        var plan = target.plan().toBuilder().setRelations(0, target.plan().getRelations(0).toBuilder()
+                .setRoot(target.root().toBuilder().setInput(root))).build();
+        var canonicalHint = new RetrievalTopKPlanHint(hint.kind(), hint.sourceKey(), hint.scoreFieldIndex(),
+                hint.candidateLimit(), hint.scoreDirection(), hint.stableKeyFieldIndexes(), visible.toByteArray());
+        return new CompiledStagePlan(plan, List.of(canonicalHint), consumer.aiInvocationHints());
+    }
+
+    private static void requireHybridCandidateHint(RetrievalTopKPlanHint hint, NamedStruct visible) {
+        try {
+            NamedStruct declared = NamedStruct.parseFrom(hint.candidateSchema());
+            if (!declared.getStruct().equals(visible.getStruct())
+                    || RetrievalCandidateIdentity.kind(visible, hint.stableKeyFieldIndexes())
+                    != CandidateIdentityKind.CANDIDATE_IDENTITY_KIND_PHYSICAL_SOURCE_ROW) {
+                throw new IllegalArgumentException("Hybrid reducer candidate identity differs from its producer");
+            }
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Invalid hybrid reducer candidate schema", failure);
+        }
     }
 
     static NamedStruct requireProducerSchema(StageTransfer edge, Map<Integer, List<ByteString>> producerPlans) {

@@ -1,6 +1,8 @@
 package org.pangrova.protocol.capability.inventory;
 
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.capability.CapabilityIdentities;
 import org.pangrova.protocol.resource.ModelResourceEnvelopes;
 import org.pangrova.protocol.descriptor.CanonicalProtocolDescriptors;
 import org.pangrova.protocol.function.catalog.FunctionCatalogContracts;
@@ -28,7 +30,7 @@ import java.security.MessageDigest;
  * <p>The JSON/HTTP registration endpoint is only a transport envelope. This
  * class deliberately preserves the protobuf payload byte-for-byte so that the
  * Coordinator schedules against the same signed capability and artifact-format
- * identities that Native advertised to the Worker during its startup handshake.
+ * identities that Native advertised to the Worker during its startup handshake.</p>
  */
 public final class CapabilityInventoryCodec {
 
@@ -82,8 +84,22 @@ public final class CapabilityInventoryCodec {
         CapabilityValidation capabilities = validateCapabilities(inventory);
         validateRetrievalContract(inventory, capabilities.hasRetrieval());
         validateMaterializerContract(inventory, capabilities.hasMaterializer());
+        validateImmutableArtifactCache(inventory);
         validateModels(inventory, capabilities.refs());
         FunctionCatalogContracts.validate(inventory);
+    }
+
+    static void validateImmutableArtifactCache(CapabilityInventory inventory) {
+        long capacity = inventory.getImmutableArtifactCacheCapacityBytes();
+        if (capacity < 0) {
+            throw new IllegalArgumentException("Immutable artifact cache capacity exceeds signed accounting domain");
+        }
+        if (capacity > 0 && inventory.getCapabilitiesList().stream().noneMatch(descriptor ->
+                CapabilityIdentities.matches(descriptor.getRef(),
+                        BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef()))) {
+            throw new IllegalArgumentException(
+                    "Immutable artifact cache capacity requires the exact overlay readiness capability");
+        }
     }
 
     private static void validateProtocol(CapabilityInventory inventory) {

@@ -1,6 +1,11 @@
 package org.pangrova.connector.iceberg;
 
-import org.pangrova.connector.iceberg.fs.IcebergCatalogColumnValueReader;
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
+import org.pangrova.connector.iceberg.fs.IcebergSnapshotColumnValueReader;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.iceberg.fs.IcebergFileSystemAccessor;
 import org.pangrova.connector.iceberg.index.IcebergNativeIndexEvaluator;
 import org.pangrova.connector.iceberg.index.IcebergSnapshotAwareMetadata;
@@ -71,11 +76,86 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     }
 
     @Override
-    public Optional<ColumnValueReader> getColumnValueReader() {
-        if (fileIO == null) {
+    public Optional<ColumnValueReader> getColumnValueReader(
+            ConnectorReadSelection source, List<SnapshotDataFile> requestedFiles) {
+        if (!(source.handle() instanceof IcebergTableHandle handle)
+                || source.state() != ReadSnapshotState.SNAPSHOT || source.schemaIdentity().isEmpty()
+                || handle.incrementalRange().isPresent()) {
             return Optional.empty();
         }
-        return Optional.of(new IcebergCatalogColumnValueReader(catalog, fileIO));
+        Table table = catalog.loadTable(TableIdentifier.of(handle.schemaName(), handle.tableName()));
+        IcebergReadBinder.validate(table, handle, source);
+        Schema schema = IcebergReadSchema.scanSchema(handle, table);
+        var files = IcebergSnapshotAwareMetadata.selectedFiles(table,
+                Long.toString(source.snapshotId().orElseThrow()), requestedFiles);
+        return Optional.of(new IcebergSnapshotColumnValueReader(table.io(), schema, files));
+    }
+
+    @Override
+    public Optional<List<SnapshotDataFile>> selectedScalarFiles(ConnectorReadSelection source) {
+        if (!(source.handle() instanceof IcebergTableHandle handle)
+                || (source.state() != ReadSnapshotState.SNAPSHOT && source.state() != ReadSnapshotState.EMPTY)
+                || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
+            return Optional.empty();
+        }
+        Table table = catalog.loadTable(TableIdentifier.of(handle.schemaName(), handle.tableName()));
+        IcebergReadBinder.validate(table, handle, source);
+        return Optional.of(source.state() == ReadSnapshotState.EMPTY ? List.of()
+                : IcebergSnapshotAwareMetadata.filesAtSnapshot(table,
+                        Long.toString(source.snapshotId().orElseThrow())));
+    }
+
+    @Override
+    public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
+        if (!(source.handle() instanceof IcebergTableHandle handle)
+                || source.physicalOwner().isEmpty()
+                || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
+                || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
+            return Optional.empty();
+        }
+        Table table = catalog.loadTable(TableIdentifier.of(handle.schemaName(), handle.tableName()));
+        IcebergReadBinder.validate(table, handle, source);
+        return source.physicalOwner();
+    }
+
+    @Override
+    public boolean hasVisibilityIndependentScalarValues(ConnectorReadSelection source) {
+        return source.handle() instanceof IcebergTableHandle handle
+                && source.state() == ReadSnapshotState.SNAPSHOT && source.schemaIdentity().isPresent()
+                && handle.incrementalRange().isEmpty();
+    }
+
+    private boolean hasCompatibleFileValueContract(ConnectorReadSelection prior, ConnectorReadSelection target) {
+        return hasVisibilityIndependentScalarValues(prior) && hasVisibilityIndependentScalarValues(target)
+                && prior.schemaIdentity().equals(target.schemaIdentity())
+                && prior.schemaIdentity().orElseThrow().stability()
+                        == org.pangrova.connector.api.enums.FieldIdStability.NON_REUSABLE_NAMESPACE;
+    }
+
+    @Override
+    public boolean canReuseScalarMappingValues(ConnectorReadSelection prior, ConnectorReadSelection target,
+            List<SnapshotDataFile> retainedFiles) {
+        // The old API lacks complete inventory evidence for destructive reads.
+        return hasCompatibleFileValueContract(prior, target)
+                && IcebergPositionDeleteScalarReuse.hasNoLiveDeletes(catalog, prior, target);
+    }
+
+    @Override
+    public boolean canReuseScalarMappingValues(ConnectorReadSelection prior, ConnectorReadSelection target,
+            List<SnapshotDataFile> priorFiles, List<SnapshotDataFile> targetFiles,
+            List<SnapshotDataFile> retainedFiles) {
+        return hasCompatibleFileValueContract(prior, target)
+                && IcebergPositionDeleteScalarReuse.provesOrdinary(
+                        catalog, prior, target, priorFiles, targetFiles, retainedFiles);
+    }
+
+    @Override
+    public boolean canReuseScalarMappingValuesAfterDelete(ConnectorReadSelection prior,
+            ConnectorReadSelection target, List<SnapshotDataFile> priorFiles,
+            List<SnapshotDataFile> targetFiles, List<SnapshotDataFile> retainedFiles) {
+        return hasCompatibleFileValueContract(prior, target)
+                && IcebergPositionDeleteScalarReuse.proves(
+                        catalog, prior, target, priorFiles, targetFiles, retainedFiles);
     }
 
     @Override
@@ -151,9 +231,10 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     private List<DataFileStatistics> scanFileStatistics(Table table, Schema schema,
                                                         Set<String> targetPaths, Snapshot snapshot)
             throws java.io.IOException {
+        IcebergManifestCompatibility.requireSelected(table, snapshot);
         List<DataFileStatistics> result = new ArrayList<>();
         try (CloseableIterable<FileScanTask> tasks =
-                table.newScan().includeColumnStats().planFiles()) {
+                table.newScan().useSnapshot(snapshot.snapshotId()).includeColumnStats().planFiles()) {
             for (FileScanTask task : tasks) {
                 DataFile dataFile = task.file();
                 String filePath = dataFile.path().toString();

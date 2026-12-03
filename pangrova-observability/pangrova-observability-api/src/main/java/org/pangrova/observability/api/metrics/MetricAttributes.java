@@ -12,9 +12,9 @@ import java.util.Objects;
  * enabling dimensional metrics without string concatenation in metric names.
  *
  * <p>Keys are non-null strings; values are non-null strings. Duplicate keys
- * are resolved by last-write-wins. Iteration order matches insertion order.
+ * are resolved by last-write-wins. Iteration order matches insertion order.</p>
  *
- * <p>Use the static factory methods to create instances:
+ * <p>Use the static factory methods to create instances:</p>
  * <pre>{@code
  * MetricAttributes attrs = MetricAttributes.of("tenant", "acme", "region", "us-east-1");
  * counter.add(1, attrs);

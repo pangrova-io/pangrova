@@ -26,19 +26,19 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
  *
  * <p>Data-plane operations (result batches, shuffle batches, exchange batches) are handled entirely
  * by C++ data exchange servers. Java only issues control-plane commands via {@link
- * #executeCommand}.
+ * #executeCommand}.</p>
  *
  * <p>Implements {@link AutoCloseable} to ensure native resources are released. The {@link #close()}
- * method calls {@link NativeRuntime#nativeReleaseExecutor} if a task handle is active.
+ * method calls {@link NativeRuntime#nativeReleaseExecutor} if a task handle is active.</p>
  *
  * <p>Requires {@link NativeRuntime#initNativeRuntime} to have been called before any JNI method is
  * invoked. In production, this is guaranteed by {@code NativeRuntimeBootstrap} running before
- * {@code WorkerTaskBootstrap}.
+ * {@code WorkerTaskBootstrap}.</p>
  *
  * <p>Short-lock operation leases protect each exact creation owner without holding locks during JNI
  * or remote cleanup. Exclusive cleanup claims join actual entered operations outside locks. The
  * lifecycle lock seals public admission; close then joins admitted creation transactions and
- * operations.
+ * operations.</p>
  */
 @ThreadSafe
 public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {

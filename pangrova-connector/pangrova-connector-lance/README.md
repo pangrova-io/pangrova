@@ -6,6 +6,15 @@ canonical Native dataset splits. Writes use a connector-owned allocation and
 reference-only winner metadata; no Java page sink reads or writes Lance rows.
 Empty schemas are durably tenant-scoped as well. Schema creation requires an
 authenticated tenant session; creating a table in an absent schema is rejected.
+An unpublished managed table (version 0, zero rows) supports ADD, RENAME and
+DROP COLUMN through an exact catalog revision CAS and the Native physical schema
+fingerprint. The operation preserves parameterized types, moves/removes structural
+column properties, and rejects unresolved publication candidates. Existing
+empty snapshot handles retain their selected declaration; stale write definitions
+cannot publish. ADD COLUMN DEFAULT and published dataset schema changes are not
+qualified. Stable logical row mutation also remains disabled until the actual
+Native producer consumes and proves the allocated identities.
+
 This connector directly exposes Lance datasets. It is not a prerequisite for
 AI/vector execution or a replacement for Paimon's physical-file format plugin;
 Paimon snapshots retain ownership of files produced by its `paimon-lance` plugin.

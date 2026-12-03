@@ -5,6 +5,8 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat;
+import org.pangrova.persistence.indexing.api.metadata.ScalarSourceAuthority;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -87,6 +89,27 @@ public final class IndexMetadataMapper {
     }
 
     // --- Map helpers ---
+
+    static boolean qualifiesScalarPublication(ResultSet row, IndexType expectedType) throws SQLException {
+        return IndexGenerationFormat.matchesCurrentScalar(expectedType, row.getString("artifact_type"),
+                row.getString("format_id"), row.getInt("format_major"), row.getInt("format_minor"),
+                row.getString("schema_sha256"), row.getString("writer_build_id"))
+                && qualifiesScalarAuthority(row);
+    }
+
+    static boolean qualifiesScalarAuthority(ResultSet row) throws SQLException {
+        String owner = row.getString("scalar_source_owner_identity");
+        String header = row.getString("scalar_source_authority_sha256");
+        if (owner == null || header == null) return false;
+        try {
+            return new ScalarSourceAuthority(owner, header).verifiesHeader(
+                    row.getString("index_id"), row.getString("source_id"), row.getInt("generation"),
+                    row.getString("source_snapshot"), row.getString("artifact_type"),
+                    IndexGenerationFormat.currentScalar());
+        } catch (IllegalArgumentException inconsistent) {
+            return false;
+        }
+    }
 
     /** Maps the current row of the result set to an {@link IndexDescriptor}. */
     public static IndexDescriptor mapDescriptor(ResultSet rs) throws SQLException {

@@ -14,7 +14,7 @@ import java.util.function.Supplier;
  * Pre-defined coordinator-level metrics: query counters, duration histograms,
  * scheduling metrics, and active worker gauge.
  *
- * <p>Metric naming follows OTel conventions:
+ * <p>Metric naming follows OTel conventions:</p>
  * <ul>
  *   <li>Component segment: {@code pangrova.coordinator.*}</li>
  *   <li>Histograms use "duration" (not "latency")</li>

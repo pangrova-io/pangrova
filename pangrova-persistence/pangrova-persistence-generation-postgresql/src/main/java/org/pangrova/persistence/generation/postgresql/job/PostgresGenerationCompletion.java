@@ -8,6 +8,10 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthori
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
 
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
+import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationSplit;
@@ -18,6 +22,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.HexFormat;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
@@ -73,7 +78,11 @@ final class PostgresGenerationCompletion {
             return false;
         }
         if ("SUCCEEDED".equals(page.state())) {
-            return sameReport(page, completion);
+            boolean same = sameReport(page, completion);
+            if (same && isNonTabularArtifact(page.kind())) {
+                verifyOriginalReport(job, page, completion);
+            }
+            return same;
         }
         if (!hasLiveFence(page, completion)) {
             return false;
@@ -87,7 +96,9 @@ final class PostgresGenerationCompletion {
     private static boolean sameReport(
             PostgresGenerationJobStoreMappings.PageRow page,
             GenerationPageCompletion completion) {
-        return completion.reportSha256().equalsIgnoreCase(page.reportSha256())
+        return Sha256Digests.isSha256Hex(page.reportSha256())
+                && MessageDigest.isEqual(HexFormat.of().parseHex(completion.reportSha256()),
+                        HexFormat.of().parseHex(page.reportSha256()))
                 && MessageDigest.isEqual(completion.reportBytes(), page.reportBytes());
     }
 
@@ -108,11 +119,91 @@ final class PostgresGenerationCompletion {
         List<String> expectedSources = page.kind() == GenerationPageKind.RELATIONAL_COMPUTE ? List.of()
                 : INPUTS.loadSplits(connection, completion.tenantId(), completion.jobId(), completion.pageId())
                         .stream().map(GenerationSplit::dataObjectId).toList();
-        PostgresGenerationJobStoreTransitions.validateOutputCoverage(job, page, expectedSources, completion.outputs());
-        for (GenerationOutput output : completion.outputs()) {
+        var cohort = orderedCohort(connection, job, page, completion.outputs());
+        List<GenerationOutput> admitted;
+        if (cohort.isPresent()) {
+            var report = reportIdentity(job, page, completion);
+            admitted = cohort.orElseThrow().admitReportEvidence(completion.reportBytes(), completion.reportSha256(),
+                    report, completion.outputs());
+            requireManifestBudget(connection, job, completion.outputs().size());
+        } else {
+            PostgresGenerationJobStoreTransitions.validateOutputCoverage(
+                    job, page, expectedSources, completion.outputs());
+            if (completion.outputs().stream().anyMatch(output -> output.exactRevision().isPresent())) {
+                throw new IllegalArgumentException("Artifact revision requires an authorized durable write cohort");
+            }
+            if (isNonTabularArtifact(page.kind())) {
+                verifyOriginalReport(job, page, completion);
+            }
+            admitted = completion.outputs();
+        }
+        for (GenerationOutput output : admitted) {
             PostgresGenerationJobStoreTransitions.insertOutput(
                     connection, completion.tenantId(),
                     completion.jobId(), completion.pageId(), output);
+        }
+    }
+
+    private static boolean isNonTabularArtifact(GenerationPageKind kind) {
+        return kind == GenerationPageKind.SOURCE_MAP || kind == GenerationPageKind.DEPENDENCY_REDUCE
+                || kind == GenerationPageKind.GENERATION_FINALIZE;
+    }
+
+    private static GenerationArtifactReportEvidence.Identity reportIdentity(GenerationJob job,
+            PostgresGenerationJobStoreMappings.PageRow page, GenerationPageCompletion completion) {
+        return new GenerationArtifactReportEvidence.Identity(
+                new GenerationJobKey(job.tenantId(), job.jobId()).executionId(), page.pageId(),
+                job.stagingGeneration(), job.sourceId(), job.sourceSnapshot(), completion.fencingToken(),
+                completion.ownerEpoch(), completion.executionOwner());
+    }
+
+    private static void verifyOriginalReport(GenerationJob job, PostgresGenerationJobStoreMappings.PageRow page,
+            GenerationPageCompletion completion) {
+        var evidence = GenerationArtifactReportEvidence.verify(completion.reportBytes(), completion.reportSha256(),
+                reportIdentity(job, page, completion));
+        evidence.requirePageCoordinates(page.stageId(), page.partitionId(), page.attemptId());
+        evidence.requireOutputProjection(completion.outputs());
+    }
+
+    private static java.util.Optional<TabularOutputCohortContract> orderedCohort(
+            Connection connection, GenerationJob job, PostgresGenerationJobStoreMappings.PageRow page,
+            List<GenerationOutput> outputs) throws SQLException {
+        if (page.kind() != GenerationPageKind.RELATIONAL_PARTITION
+                || !TabularOutputCohortContract
+                        .isTrainingArtifact(job.artifactId())) {
+            return java.util.Optional.empty();
+        }
+        var dispatch = INPUTS.findStoredDispatch(connection, job.tenantId(), job.jobId()).orElseThrow().dispatchSpec();
+        var cohort = TabularOutputCohortContract.fromFrozenStage(
+                dispatch.stageGraph().requireStage(page.stageId()), job.artifactId(), job.stagingGeneration(),
+                job.sourceId(), job.sourceSnapshot());
+        cohort.ifPresent(contract -> {
+            contract.requireJob(job);
+            contract.requireWriteBudget(outputs, dispatch.maxSpillBytes());
+        });
+        return cohort;
+    }
+
+    private static void requireManifestBudget(Connection connection, GenerationJob job, int incoming)
+            throws SQLException {
+        // The exact generation job row is already locked by applyCompletion.
+        // Avoid a count scan when the maximum possible prior cohort still fits.
+        long upperBound = Math.addExact(Math.multiplyExact((long) job.completedPages(),
+                TabularOutputCohortContract.MAX_CHUNKS_PER_PAGE), incoming);
+        if (upperBound <= TabularOutputCohortContract.MAX_MANIFEST_OBJECTS) {
+            return;
+        }
+        // Count before any insert so concurrent pages cannot cross the bound.
+        try (var statement = connection.prepareStatement(
+                "SELECT COUNT(*) FROM artifact_build_outputs WHERE tenant_id=? AND job_id=?")) {
+            statement.setString(1, job.tenantId());
+            statement.setString(2, job.jobId());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next() || Math.addExact(rows.getLong(1), incoming)
+                        > TabularOutputCohortContract.MAX_MANIFEST_OBJECTS) {
+                    throw new IllegalArgumentException("Training Dataset exceeds its bounded manifest object cohort");
+                }
+            }
         }
     }
 

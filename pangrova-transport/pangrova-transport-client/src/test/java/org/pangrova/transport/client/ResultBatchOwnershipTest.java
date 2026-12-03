@@ -16,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ResultBatchOwnershipTest {
-    private static final ColumnDescriptor COLUMN = new ColumnDescriptor("value", Types.OTHER, "OTHER", 0, 0,
+    private static final ColumnDescriptor COLUMN = new ColumnDescriptor("value", Types.OTHER, "OTHER", 0, 0, true,
             java.util.Optional.empty());
 
     @Test

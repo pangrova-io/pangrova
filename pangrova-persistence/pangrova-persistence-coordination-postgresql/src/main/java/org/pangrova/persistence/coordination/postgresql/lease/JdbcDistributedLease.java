@@ -25,7 +25,7 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 /**
  * JDBC-backed distributed lease using a single {@code distributed_lease} table.
  *
- * <p>Schema requirement:
+ * <p>Schema requirement:</p>
  * <pre>
  *   lease_key   VARCHAR(255) PRIMARY KEY,
  *   holder_id   VARCHAR(255) NOT NULL,

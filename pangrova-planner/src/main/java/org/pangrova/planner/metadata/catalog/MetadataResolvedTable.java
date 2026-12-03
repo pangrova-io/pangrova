@@ -2,8 +2,9 @@ package org.pangrova.planner.metadata.catalog;
 
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
-import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
+import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -23,37 +24,70 @@ import java.util.function.Supplier;
 public final class MetadataResolvedTable extends AbstractTable {
 
     private final ConnectorTableMetadata metadata;
-    private final Supplier<ConnectorReadBinding> selectedBinding;
-    private final Supplier<ConnectorReadBinding> verifiedBinding;
+    private final PlanningRelationAuthority relationAuthority;
+    private final Supplier<ConnectorReadSelection> selectedBinding;
+    private final Supplier<ConnectorReadSelection> verifiedBinding;
     private final Supplier<TableStatistics> costingStatistics;
 
     /** Exposes a supplied declaration without a query-bound statistics source. */
     public MetadataResolvedTable(ConnectorTableMetadata metadata) {
         this.metadata = Objects.requireNonNull(metadata, "metadata");
+        this.relationAuthority = null;
         this.selectedBinding = null;
         this.verifiedBinding = null;
         this.costingStatistics = () -> TableStatistics.UNKNOWN;
     }
 
-    private MetadataResolvedTable(Supplier<ConnectorReadBinding> selectedBinding,
-            Supplier<ConnectorReadBinding> verifiedBinding, Supplier<TableStatistics> costingStatistics) {
+    private MetadataResolvedTable(PlanningRelationAuthority relationAuthority,
+            Supplier<ConnectorReadSelection> selectedBinding, Supplier<ConnectorReadSelection> verifiedBinding,
+            Supplier<TableStatistics> costingStatistics) {
         this.metadata = null;
+        this.relationAuthority = relationAuthority;
         this.selectedBinding = Objects.requireNonNull(selectedBinding, "binding");
         this.verifiedBinding = verifiedBinding;
         this.costingStatistics = costingStatistics;
     }
 
     /** Uses the authenticated binding as the only declaration for this table. */
-    public static MetadataResolvedTable fromReadBinding(Supplier<ConnectorReadBinding> binding) {
-        return new MetadataResolvedTable(binding, binding, () -> binding.get().statistics());
+    public static MetadataResolvedTable fromReadBinding(Supplier<ConnectorReadSelection> binding) {
+        return new MetadataResolvedTable(null, binding, binding, () -> binding.get().statistics());
     }
 
-    static MetadataResolvedTable fromReadBinding(PlanningReadBindingResolver bindings, QualifiedTableName table,
-            ConnectorReadDiscovery discovery) {
-        return new MetadataResolvedTable(() -> bindings.selectedRead(table, discovery),
+    static MetadataResolvedTable fromReadBinding(PlanningReadBindingResolver bindings,
+            PlanningRelationAuthority relation, ConnectorReadDiscovery discovery) {
+        var table = relation.display();
+        return new MetadataResolvedTable(relation, () -> bindings.selectedRead(table, discovery),
                 () -> bindings.resolve(table, discovery)
                         .orElseThrow(() -> new IllegalStateException("Selected table disappeared")),
                 () -> bindings.statistics(table));
+    }
+
+    /** A frozen definition can select a typed metadata sibling on the same authenticated base. */
+    public java.util.Optional<MetadataResolvedTable> derivedMetadataInput(ConnectorDerivedQuery.Input input) {
+        if (relationAuthority == null) return java.util.Optional.empty();
+        var binding = input.binding();
+        var authority = relationAuthority.derivedMetadata(
+                binding.declaration().metadata().table(), input.metadataKind());
+        if (authority.isEmpty()) return java.util.Optional.empty();
+        requireDerivedMember(selectedBinding.get(), input);
+        Supplier<ConnectorReadSelection> verify = () -> {
+            requireDerivedMember(verifiedBinding.get(), input);
+            return binding;
+        };
+        return java.util.Optional.of(new MetadataResolvedTable(authority.orElseThrow(), () -> binding, verify,
+                binding::statistics));
+    }
+
+    private static void requireDerivedMember(ConnectorReadSelection owner, ConnectorDerivedQuery.Input input) {
+        if (!(owner.handle() instanceof ConnectorDerivedTableHandle derived)
+                || !derived.derivedQuery().inputs().contains(input)) {
+            throw new IllegalStateException("Derived metadata input differs from its authenticated owner");
+        }
+    }
+
+    /** Query-local typed provenance; observing it performs no connector I/O. */
+    public java.util.Optional<PlanningRelationAuthority> relationAuthority() {
+        return java.util.Optional.ofNullable(relationAuthority);
     }
 
     @Override
@@ -75,7 +109,7 @@ public final class MetadataResolvedTable extends AbstractTable {
     }
 
     /** Returns the immutable planning selection. Execution validates it before enumeration. */
-    public java.util.Optional<ConnectorReadBinding> selectedReadBinding() {
+    public java.util.Optional<ConnectorReadSelection> selectedReadBinding() {
         return selectedBinding == null ? java.util.Optional.empty() : java.util.Optional.of(selectedBinding.get());
     }
 
@@ -91,10 +125,10 @@ public final class MetadataResolvedTable extends AbstractTable {
     @Override
     public <T> T unwrap(Class<T> type) {
         if (!type.isAssignableFrom(ConnectorTableMetadata.class)
-                && !type.isAssignableFrom(ConnectorReadBinding.class)) {
+                && !type.isAssignableFrom(ConnectorReadSelection.class)) {
             return super.unwrap(type);
         }
-        ConnectorReadBinding selected = verifiedBinding == null ? null : verifiedBinding.get();
+        ConnectorReadSelection selected = verifiedBinding == null ? null : verifiedBinding.get();
         var declaration = selected == null ? metadata : selected.declaration().metadata();
         if (type.isInstance(declaration)) return type.cast(declaration);
         if (type.isInstance(selected)) return type.cast(selected);

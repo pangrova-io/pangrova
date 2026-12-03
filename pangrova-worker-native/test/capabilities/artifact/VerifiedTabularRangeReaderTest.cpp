@@ -1,0 +1,167 @@
+#include <gtest/gtest.h>
+
+#include <arrow/array.h>
+#include <arrow/builder.h>
+#include <arrow/io/file.h>
+#include <arrow/ipc/writer.h>
+#include <openssl/evp.h>
+
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+#include "TestTempDirectory.h"
+#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+
+namespace pangrova::artifact::test {
+namespace {
+
+std::shared_ptr<arrow::Schema> sourceSchema() {
+  return arrow::schema({arrow::field("id", arrow::int64()),
+      arrow::field("label", arrow::utf8()), arrow::field("secret", arrow::int64())});
+}
+
+std::string fileSha(const std::filesystem::path& path) {
+  std::ifstream input(path, std::ios::binary);
+  const std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  std::array<unsigned char, EVP_MAX_MD_SIZE> hash{};
+  unsigned int size = 0;
+  EXPECT_EQ(EVP_Digest(data.data(), data.size(), hash.data(), &size, EVP_sha256(), nullptr), 1);
+  EXPECT_EQ(size, 32u);
+  return {reinterpret_cast<const char*>(hash.data()), size};
+}
+
+TabularRangeFile writeObject(const std::filesystem::path& path, int start, int stop,
+    uint64_t first, uint64_t last, std::shared_ptr<arrow::Schema> schema = sourceSchema()) {
+  auto sink = arrow::io::FileOutputStream::Open(path.string()).ValueOrDie();
+  auto writer = arrow::ipc::MakeStreamWriter(sink, schema).ValueOrDie();
+  for (int from = start; from < stop; from += 2) {
+    arrow::Int64Builder ids, secrets;
+    arrow::StringBuilder labels;
+    for (int i = from; i < std::min(from + 2, stop); ++i) {
+      EXPECT_TRUE(ids.Append(i).ok());
+      EXPECT_TRUE(secrets.Append(i + 100).ok());
+      if (i == 3) EXPECT_TRUE(labels.AppendNull().ok());
+      else EXPECT_TRUE(labels.Append("row-" + std::to_string(i)).ok());
+    }
+    auto values = std::vector<std::shared_ptr<arrow::Array>>{
+        ids.Finish().ValueOrDie(), labels.Finish().ValueOrDie(), secrets.Finish().ValueOrDie()};
+    EXPECT_TRUE(writer->WriteRecordBatch(*arrow::RecordBatch::Make(schema,
+        std::min(2, stop - from), std::move(values))).ok());
+  }
+  EXPECT_TRUE(writer->Close().ok());
+  EXPECT_TRUE(sink->Close().ok());
+  return {path.string(), std::filesystem::file_size(path), fileSha(path),
+      static_cast<uint64_t>(stop - start), first, last};
+}
+
+constexpr uint64_t kBound = 1024 * 1024;
+} // namespace
+
+TEST(VerifiedTabularRangeReaderTest, ReadsExactRangeAcrossObjectsWithProjectionAndNulls) {
+  pangrova::test::TestTempDirectory directory;
+  auto first = writeObject(directory.path() / "a.arrow", 0, 5, 2, 5);
+  auto second = writeObject(directory.path() / "b.arrow", 5, 9, 0, 3);
+  auto result = VerifiedTabularRangeReader::open({first, second}, sourceSchema(), {"label", "id"},
+      6, kBound, kBound, arrow::default_memory_pool(), [] { return false; });
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto reader = std::move(*result);
+  EXPECT_EQ(reader->schema()->field_names(), (std::vector<std::string>{"label", "id"}));
+  std::vector<int64_t> values;
+  bool null_seen = false;
+  for (;;) {
+    auto next = reader->next(1);
+    ASSERT_TRUE(next.ok()) << next.status();
+    if (!*next) break;
+    ASSERT_EQ((*next)->num_rows(), 1);
+    EXPECT_EQ((*next)->num_columns(), 2);
+    auto ids = std::static_pointer_cast<arrow::Int64Array>((*next)->column(1));
+    auto labels = std::static_pointer_cast<arrow::StringArray>((*next)->column(0));
+    values.push_back(ids->Value(0));
+    if (ids->Value(0) == 3) null_seen = labels->IsNull(0);
+    else EXPECT_EQ(labels->GetString(0), "row-" + std::to_string(ids->Value(0)));
+  }
+  EXPECT_EQ(values, (std::vector<int64_t>{2, 3, 4, 5, 6, 7}));
+  EXPECT_TRUE(null_seen);
+}
+
+TEST(VerifiedTabularRangeReaderTest, VerifiesEveryObjectBeforeExposingFirstBatch) {
+  pangrova::test::TestTempDirectory directory;
+  auto first = writeObject(directory.path() / "a.arrow", 0, 2, 0, 2);
+  auto second = writeObject(directory.path() / "b.arrow", 2, 4, 0, 2);
+  second.sha256.assign(32, 'x');
+  auto result = VerifiedTabularRangeReader::open({first, second}, sourceSchema(), {"id"},
+      4, kBound, kBound, arrow::default_memory_pool(), {});
+  ASSERT_FALSE(result.ok());
+  EXPECT_NE(result.status().ToString().find("SHA-256 mismatch"), std::string::npos);
+}
+
+TEST(VerifiedTabularRangeReaderTest, VerifiesRequiredUnprojectedFieldsBeforeAnyRows) {
+  pangrova::test::TestTempDirectory directory;
+  auto first = writeObject(directory.path() / "a.arrow", 0, 2, 0, 2);
+  auto second = writeObject(directory.path() / "b.arrow", 2, 4, 0, 2);
+  auto invalid = VerifiedTabularRangeReader::open({first, second}, sourceSchema(), {"id"},
+      4, kBound, kBound, arrow::default_memory_pool(), {}, {1});
+  ASSERT_FALSE(invalid.ok());
+  EXPECT_NE(invalid.status().ToString().find("null in a required source field"), std::string::npos);
+  auto valid = VerifiedTabularRangeReader::open({first, second}, sourceSchema(), {"id"},
+      4, kBound, kBound, arrow::default_memory_pool(), {}, {0, 2});
+  ASSERT_TRUE(valid.ok()) << valid.status();
+  EXPECT_EQ((*valid)->schema()->field_names(), (std::vector<std::string>{"id"}));
+  auto next = (*valid)->next(2);
+  ASSERT_TRUE(next.ok()) << next.status();
+  ASSERT_TRUE(*next);
+  EXPECT_EQ((*next)->num_columns(), 1);
+  EXPECT_FALSE(VerifiedTabularRangeReader::open({first}, sourceSchema(), {"id"},
+      2, kBound, kBound, arrow::default_memory_pool(), {}, {3}).ok());
+}
+
+TEST(VerifiedTabularRangeReaderTest, RejectsReceiptRowCountSchemaExtentAndBudgetDrift) {
+  pangrova::test::TestTempDirectory directory;
+  auto object = writeObject(directory.path() / "a.arrow", 0, 4, 0, 3);
+  auto open = [&](const TabularRangeFile& file, std::shared_ptr<arrow::Schema> schema,
+      uint64_t bytes, uint64_t batch_bytes) {
+    return VerifiedTabularRangeReader::open({file}, std::move(schema), {"id"},
+        3, bytes, batch_bytes, arrow::default_memory_pool(), {});
+  };
+  auto changed = object;
+  changed.row_count = 5;
+  EXPECT_FALSE(open(changed, sourceSchema(), kBound, kBound).ok());
+  EXPECT_FALSE(open(object, arrow::schema({arrow::field("id", arrow::int64())}), kBound, kBound).ok());
+  EXPECT_FALSE(open(object, sourceSchema(), object.size_bytes - 1, kBound).ok());
+  EXPECT_FALSE(open(object, sourceSchema(), kBound, 1).ok());
+  // A checksum of a malformed stream is not enough: trailing bytes after the
+  // IPC EOS are not part of a canonical Native export.
+  std::ofstream tail(object.local_path, std::ios::binary | std::ios::app);
+  tail << "trailing";
+  tail.close();
+  object.size_bytes = std::filesystem::file_size(object.local_path);
+  object.sha256 = fileSha(object.local_path);
+  EXPECT_FALSE(open(object, sourceSchema(), kBound, kBound).ok());
+}
+
+TEST(VerifiedTabularRangeReaderTest, EmptyRangeKeepsVerifiedSchemaAndCancellationStopsDelivery) {
+  pangrova::test::TestTempDirectory directory;
+  auto empty = writeObject(directory.path() / "empty.arrow", 0, 0, 0, 0);
+  auto result = VerifiedTabularRangeReader::open({empty}, sourceSchema(), {"label"},
+      0, kBound, kBound, arrow::default_memory_pool(), {});
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ((*result)->schema()->field_names(), (std::vector<std::string>{"label"}));
+  auto eof = (*result)->next(2);
+  ASSERT_TRUE(eof.ok()) << eof.status();
+  EXPECT_FALSE(*eof);
+
+  bool cancelled = false;
+  auto object = writeObject(directory.path() / "full.arrow", 0, 4, 0, 4);
+  result = VerifiedTabularRangeReader::open({object}, sourceSchema(), {"id"},
+      4, kBound, kBound, arrow::default_memory_pool(), [&] { return cancelled; });
+  ASSERT_TRUE(result.ok()) << result.status();
+  ASSERT_TRUE((*result)->next(2).ok());
+  cancelled = true;
+  EXPECT_TRUE((*result)->next(2).status().IsCancelled());
+}
+
+} // namespace pangrova::artifact::test

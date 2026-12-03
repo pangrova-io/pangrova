@@ -7,7 +7,7 @@ import java.util.List;
  *
  * <p>The decision is diagnostic only: it never changes whether a rewrite is
  * applied. {@code EXPLAIN} renders it so a reader can distinguish a plan that
- * already reads a published generation from one that kept the base sources.
+ * already reads a published generation from one that kept the base sources.</p>
  *
  * @param applied whether the returned plan reads a published generation
  * @param views logical names of the substituted views, empty when not applied

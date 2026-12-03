@@ -154,7 +154,7 @@ public final class IndexEvaluationService {
     /**
      * Aggregates evaluation results across multiple index hints for a single data file.
      *
-     * <p>Aggregation rules:
+     * <p>Aggregation rules:</p>
      * <ul>
      *   <li>Any SKIP → SKIP (short-circuit)</li>
      *   <li>Any KEEP + no SKIP → KEEP</li>
@@ -162,7 +162,7 @@ public final class IndexEvaluationService {
      * </ul>
      *
      * <p>Ordinary loading failure for a hint is UNKNOWN. Authority failures,
-     * cancellation and interruption abort evaluation instead.
+     * cancellation and interruption abort evaluation instead.</p>
      */
     public IndexEvalResult aggregateResults(
             List<IndexDescriptor> descriptors,
@@ -214,9 +214,10 @@ public final class IndexEvaluationService {
             String indexFilePath,
             FileSystemAccessor fsAccessor) {
 
-        IndexData cached = cache.get(indexId, dataFilePath, generation);
+        var artifact = new IndexCache.CacheKey(indexId, dataFilePath, generation, indexFilePath);
+        IndexData cached = cache.get(artifact);
         if (cached != null) {
-            return LoadOutcome.present(cached);
+            return cached.indexType() == expectedType ? LoadOutcome.present(cached) : LoadOutcome.FAILED;
         }
 
         IndexFileReadResult read = storageManager.readIndexResult(fsAccessor, indexFilePath);
@@ -244,7 +245,7 @@ public final class IndexEvaluationService {
                 throw new IllegalArgumentException("Provider prepared incompatible index data: " + expectedType);
             }
             IndexEvaluationFailures.checkInterrupted();
-            cache.put(indexId, dataFilePath, generation, prepared);
+            cache.put(artifact, prepared);
             return LoadOutcome.present(prepared);
         } catch (Exception e) {
             IndexEvaluationFailures.propagateIfTerminal(e);

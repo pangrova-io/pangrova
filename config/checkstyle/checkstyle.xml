@@ -244,10 +244,11 @@
                       value="Override,Test,ParameterizedTest,BeforeEach,AfterEach,BeforeAll,AfterAll,Deprecated,Property"/>
             <property name="tokens" value="METHOD_DEF,CTOR_DEF,ANNOTATION_FIELD_DEF"/>
         </module>
-        <module name="JavadocStyle">
-            <property name="checkFirstSentence" value="false"/>
-            <!-- Javadoc must be valid HTML or plain text (no unclosed tags). -->
-            <property name="checkHtml" value="true"/>
+        <module name="SummaryJavadoc">
+            <!-- Checkstyle 13.9 removed JavadocStyle. Preserve HTML validation
+                 with the supported parser, and require explicit closing tags
+                 rather than suppressing potentially malformed comments. -->
+            <property name="violateExecutionOnNonTightHtml" value="true"/>
         </module>
         <!-- @deprecated annotation and @Deprecated Javadoc tag must appear together. -->
         <module name="MissingDeprecated"/>

@@ -4,6 +4,7 @@ import org.pangrova.indexing.api.codec.TypeSerializer;
 import org.pangrova.indexing.strategies.hash.serializer.HashSerializer;
 
 import org.pangrova.connector.api.enums.IndexEvalResult;
+import org.pangrova.indexing.strategies.normalization.IndexValueNormalizer;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.data.HashIndexData;
@@ -72,7 +73,7 @@ public final class HashStrategyProvider implements IndexStrategyProvider {
             if (row.isEmpty() || row.get(0) == null) {
                 continue;
             }
-            byte[] bytes = row.get(0).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] bytes = IndexValueNormalizer.toCanonicalString(row.get(0)).getBytes(StandardCharsets.UTF_8);
             long hash = hash64(bytes);
             long fingerprint = fingerprint64(bytes);
             if (probeAndInsert(state.table, state.slotHashes, state.capacity, hash, fingerprint)) {
@@ -164,7 +165,7 @@ public final class HashStrategyProvider implements IndexStrategyProvider {
             return IndexEvalResult.UNKNOWN;
         }
         if (predicate instanceof EqualTo eq) {
-            return probeTable(hashData, eq.value().toString())
+            return probeTable(hashData, IndexValueNormalizer.toCanonicalString(eq.value()))
                     ? IndexEvalResult.KEEP : IndexEvalResult.SKIP;
         }
         if (predicate instanceof InList inList) {
@@ -175,7 +176,7 @@ public final class HashStrategyProvider implements IndexStrategyProvider {
 
     private static IndexEvalResult evaluateInList(HashIndexData hashData, InList inList) {
         for (Comparable<?> val : inList.values()) {
-            if (probeTable(hashData, val.toString())) {
+            if (probeTable(hashData, IndexValueNormalizer.toCanonicalString(val))) {
                 return IndexEvalResult.KEEP;
             }
         }

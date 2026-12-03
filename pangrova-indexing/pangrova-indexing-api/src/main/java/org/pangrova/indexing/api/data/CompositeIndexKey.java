@@ -35,6 +35,11 @@ public record CompositeIndexKey(List<Comparable<?>> components) implements Compa
         }
     }
 
+    @Override
+    public List<Comparable<?>> components() {
+        return List.copyOf(components);
+    }
+
     /** Whether comparison is defined without coercion or a prefix assumption. */
     public boolean hasSameShape(CompositeIndexKey other) {
         if (other == null || components.size() != other.components.size()) return false;

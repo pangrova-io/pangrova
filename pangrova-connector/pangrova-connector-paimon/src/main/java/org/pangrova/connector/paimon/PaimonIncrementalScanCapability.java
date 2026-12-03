@@ -224,7 +224,9 @@ public final class PaimonIncrementalScanCapability implements IncrementalScanCap
     }
 
     private Table loadTable(String tableName) {
-        Identifier id = parseIdentifier(tableName);
+        Identifier parsed = parseIdentifier(tableName);
+        Identifier id = PaimonTableIdentity.physicalIdentifier(
+                catalog, parsed.getDatabaseName(), parsed.getTableName());
         try {
             Table table = PaimonTableIdentity.loadFresh(catalog, id);
             if (!(table instanceof FileStoreTable)) {
@@ -250,8 +252,8 @@ public final class PaimonIncrementalScanCapability implements IncrementalScanCap
     static Identifier parseIdentifier(String tableName) {
         String[] parts = tableName.split("\\.");
         return switch (parts.length) {
-            case 2 -> Identifier.create(parts[0], parts[1]);
-            case 3 -> Identifier.create(parts[1], parts[2]);
+            case 2 -> new Identifier(parts[0], parts[1], null, null);
+            case 3 -> new Identifier(parts[1], parts[2], null, null);
             default -> throw new IllegalArgumentException(
                     "Invalid table name format: '" + tableName
                             + "'. Expected 'schema.table' or 'catalog.schema.table'");

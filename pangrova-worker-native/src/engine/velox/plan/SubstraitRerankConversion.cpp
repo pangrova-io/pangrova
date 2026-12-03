@@ -14,7 +14,7 @@ namespace pangrova::velox {
 namespace {
 
 using TypedExpression = std::shared_ptr<const facebook::velox::core::ITypedExpr>;
-using Binding = pangrova::protocol::v2::OperatorBinding;
+using RerankOperator = pangrova::protocol::v2::OperatorBinding;
 using Detail = pangrova::protocol::v2::RerankDetail;
 
 const substrait::Expression& requireRerankArgument(
@@ -48,7 +48,7 @@ void validateRerankIdentity(const Detail& detail) {
   }
 }
 
-void validateRerankBinding(const Detail& detail, const Binding& binding) {
+void validateRerankOperator(const Detail& detail, const RerankOperator& binding) {
   const auto& model = binding.model();
   const auto& policy = binding.execution_policy();
   const auto& resources = binding.resources();
@@ -71,7 +71,7 @@ void validateRerankBinding(const Detail& detail, const Binding& binding) {
   }
 }
 
-std::vector<TypedExpression> rerankArguments(const Detail& detail, const Binding& binding,
+std::vector<TypedExpression> rerankArguments(const Detail& detail, const RerankOperator& binding,
     const TypedExpression& query, const TypedExpression& document) {
   std::vector<TypedExpression> arguments;
   for (const auto& declared : pangrova::capability::generated::AI_RERANK) {
@@ -122,7 +122,7 @@ VeloxPlanConverter::convertRerank(const Detail& detail,
     const facebook::velox::RowTypePtr& input_type) {
   validateRerankIdentity(detail);
   const auto& binding = requireOperatorBinding(detail.plan_node_id(), detail.invocation().capability());
-  validateRerankBinding(detail, binding);
+  validateRerankOperator(detail, binding);
   const auto logical_input = logicalNodeType(input);
   const auto declared_type = convertNamedStruct(detail.output_contract().schema());
   validateContractSchema(detail.output_contract(), logical_input, declared_type, "rerank output");

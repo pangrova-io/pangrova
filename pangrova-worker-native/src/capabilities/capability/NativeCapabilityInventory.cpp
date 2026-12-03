@@ -131,9 +131,11 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
   // The generated-value overlay only needs checksum-verified immutable object
   // materialization. It must not inherit the independent ANN parsed-cache
   // readiness gate.
-  if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
+  const auto& immutable_cache = pangrova::artifact::ImmutableArtifactCache::instance();
+  if (immutable_cache.enabled()) {
     *inventory_v2->add_capabilities() =
         pangrova::capability::generatedValuesOverlayDescriptor();
+    inventory_v2->set_immutable_artifact_cache_capacity_bytes(immutable_cache.capacityBytes());
   }
   inventory_v2->add_supported_relation_type_urls(
       pangrova::capability::kRelationDetailEnvelopeTypeUrl);

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.binding;
 
+import org.pangrova.execution.authority.MaterializationScanScope;
+import java.util.Optional;
 import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.connector.api.enums.FileGranularity;
@@ -61,6 +63,13 @@ public final class StageSplitFetcher {
     public FetchedSplits fetch(StageNode plan, QuerySession session,
             Map<String, Long> snapshotOverrides, String writeMode, BuildFilterGate filter,
             FileGranularity fileGranularity) {
+        return fetch(plan, session, snapshotOverrides, writeMode, filter, fileGranularity, Optional.empty());
+    }
+
+    /** Uses the original retained read scope for an admitted internal materialization, if present. */
+    public FetchedSplits fetch(StageNode plan, QuerySession session, Map<String, Long> snapshotOverrides,
+            String writeMode, BuildFilterGate filter, FileGranularity fileGranularity,
+            Optional<MaterializationScanScope> materialization) {
         if (session == null) {
             throw new IllegalStateException("Query session is required for authenticated split lookup");
         }
@@ -72,6 +81,14 @@ public final class StageSplitFetcher {
         var fragment = plan.stagePlan().requireLiveFragment();
         var sourcePlan = fragment.prepareSplitSources();
         var sources = sourcePlan.descriptors();
+        if (materialization.isPresent()) {
+            if (!"INSERT".equals(writeMode)) {
+                throw new IllegalStateException("Materialization scan scope belongs only to its admitted INSERT");
+            }
+            return new FetchedSplits(SplitFetcher.fetchAdmittedMaterializationSplits(sources, catalogRegistry,
+                    fragment.queryOutputColumns(), session, fileGranularity, materialization.orElseThrow()),
+                    sourcePlan, false);
+        }
         if ("OVERWRITE".equals(writeMode) || "UPDATE".equals(writeMode)) {
             return new FetchedSplits(fetchWithoutConstraints(
                     sources, fragment.queryOutputColumns(), overrides, session), sourcePlan, false);
@@ -88,8 +105,7 @@ public final class StageSplitFetcher {
         var source = sources.get(0);
         Constraint constraint = ranges.isEmpty() ? Constraint.NONE
                 : withBuildRanges(source.constraint(), filter.plan(), ranges);
-        var pruned = new SplitSourceDescriptor(source.catalogName(), source.schemaName(), source.tableName(),
-                constraint, source.tableColumns(), source.readBinding());
+        var pruned = source.withConstraint(constraint);
         var splits = splitSource.fetchAndFilterSplits(fragment, List.of(pruned), overrides, session, fileGranularity);
         LOG.info("event=runtime_filter_probe_splits queryId={} stageId={} splitCount={} "
                         + "emptyBuild={} afterWaitDeadline={}",
@@ -130,9 +146,7 @@ public final class StageSplitFetcher {
     private List<QuerySplit> fetchWithoutConstraints(List<SplitSourceDescriptor> sources,
             List<String> outputColumns, Map<String, Long> overrides, QuerySession session) {
         List<SplitSourceDescriptor> unpruned = sources.stream()
-                .map(source -> new SplitSourceDescriptor(
-                        source.catalogName(), source.schemaName(), source.tableName(),
-                        Constraint.EMPTY, source.tableColumns(), source.readBinding()))
+                .map(source -> source.withConstraint(Constraint.EMPTY))
                 .toList();
         return SplitFetcher.fetchSplitsWithFilePaths(
                 unpruned, catalogRegistry, overrides, outputColumns, session, FileGranularity.WHOLE_OBJECT);

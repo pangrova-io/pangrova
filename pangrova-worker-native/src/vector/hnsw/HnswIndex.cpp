@@ -1,4 +1,5 @@
 #include "vector/hnsw/HnswIndex.h"
+#include "vector/hnsw/HnswConnectivity.h"
 
 #include <algorithm>
 #include <cmath>
@@ -201,7 +202,8 @@ uint64_t HnswIndex::estimatePeakBuildBytes(
   const uint64_t search_scratch_bytes = checkedMultiply(
       static_cast<uint64_t>(ef_construction), 96);
   return checkedAdd(
-      checkedAdd(checkedAdd(vector_bytes, graph_bytes), search_scratch_bytes),
+      checkedAdd(checkedAdd(checkedAdd(vector_bytes, graph_bytes), search_scratch_bytes),
+                 detail::connectivityScratchBytes(static_cast<uint64_t>(count))),
       1 << 20);
 }
 
@@ -231,6 +233,9 @@ void HnswIndex::build(
   }
   vectors_.assign(vectors, vectors + values);
   levels_.resize(static_cast<size_t>(count));
+  // A new build owns a new graph; retained adjacency from a previous standalone
+  // build must never participate in insertion or the connectivity proof.
+  links_.clear();
   links_.resize(static_cast<size_t>(count));
   entry_point_ = -1;
   maximum_level_ = -1;
@@ -279,6 +284,14 @@ void HnswIndex::build(
           "RESOURCE_EXHAUSTED: HNSW resident graph exceeds memory grant");
     }
   }
+  detail::ensureLevelZeroConnectivity(links_, static_cast<size_t>(config_.max_connections * 2),
+      [&](uint32_t left, uint32_t right) {
+        return vectorDistance(vectorAt(left), vectorAt(right), static_cast<size_t>(dimension));
+      });
+  if (memory_grant_bytes != std::numeric_limits<uint64_t>::max() &&
+      checkedAdd(retained_input_bytes, memoryBytes()) > memory_grant_bytes) {
+    throw std::runtime_error("RESOURCE_EXHAUSTED: HNSW connected graph exceeds memory grant");
+  }
 }
 
 std::vector<HnswCandidate> HnswIndex::search(
@@ -315,15 +328,15 @@ bool HnswIndex::save(const std::string& path) const {
   ann::writeUint64(output, static_cast<uint64_t>(config_.metric));
   ann::writeUint64(output, static_cast<uint64_t>(entry_point_));
   ann::writeUint32(output, static_cast<uint32_t>(maximum_level_));
-  for (float value : vectors_) {
-    ann::writeFloat(output, value);
+  if (!ann::writeLittleEndianArray<float>(output, vectors_)) {
+    return false;
   }
   for (size_t node = 0; node < levels_.size(); ++node) {
     ann::writeUint32(output, static_cast<uint32_t>(levels_[node]));
     for (const auto& level : links_[node]) {
       ann::writeUint32(output, static_cast<uint32_t>(level.size()));
-      for (int64_t neighbor : level) {
-        ann::writeUint64(output, static_cast<uint64_t>(neighbor));
+      if (!ann::writeLittleEndianArray<int64_t>(output, level)) {
+        return false;
       }
     }
   }
@@ -428,10 +441,10 @@ bool HnswIndex::load(
                     static_cast<int64_t>(connections),
                     static_cast<DistanceMetric>(metric)});
   loaded.vectors_.resize(static_cast<size_t>(count * dimension));
-  for (float& value : loaded.vectors_) {
-    if (!ann::readFloat(input, value) || !std::isfinite(value)) {
-      return false;
-    }
+  if (!ann::readLittleEndianArray<float>(input, loaded.vectors_) ||
+      std::any_of(loaded.vectors_.begin(), loaded.vectors_.end(),
+                  [](float value) { return !std::isfinite(value); })) {
+    return false;
   }
   loaded.levels_.resize(static_cast<size_t>(count));
   loaded.links_.resize(static_cast<size_t>(count));
@@ -449,14 +462,15 @@ bool HnswIndex::load(
         return false;
       }
       level.resize(degree);
+      if (!ann::readLittleEndianArray<int64_t>(input, level)) {
+        return false;
+      }
       std::unordered_set<int64_t> unique;
-      for (int64_t& neighbor : level) {
-        uint64_t value = 0;
-        if (!ann::readUint64(input, value) || value >= count || value == node ||
-            !unique.emplace(static_cast<int64_t>(value)).second) {
+      for (const int64_t neighbor : level) {
+        if (neighbor < 0 || static_cast<uint64_t>(neighbor) >= count ||
+            static_cast<uint64_t>(neighbor) == node || !unique.emplace(neighbor).second) {
           return false;
         }
-        neighbor = static_cast<int64_t>(value);
       }
     }
   }

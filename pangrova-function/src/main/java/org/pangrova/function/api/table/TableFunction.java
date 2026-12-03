@@ -11,7 +11,7 @@ import java.util.List;
  * A user-defined polymorphic table function (PTF): accepts scalar arguments
  * and produces a row stream.
  *
- * <p>Table functions appear in the {@code FROM} clause of a query:
+ * <p>Table functions appear in the {@code FROM} clause of a query:</p>
  * <pre>
  *   SELECT * FROM TABLE(my_ptf(arg1 =&gt; 'value'))
  * </pre>

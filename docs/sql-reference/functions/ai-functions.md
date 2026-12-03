@@ -401,7 +401,8 @@ FROM product_photos;
 ```
 
 **Notes:**
-- The model must support IMAGE modality
+- The model must support IMAGE modality; document and audio FILE inputs are rejected
+  even when the same model supports those modalities
 - The FILE MIME type must be enabled by the Worker allowlist and accepted by the selected provider dialect
 - The built-in OpenAI chat-completions dialect accepts governed `image/*` content and verifies the declared size and SHA-256 before transmission
 
@@ -440,7 +441,10 @@ FROM contracts;
 **Notes:**
 - The built-in Responses dialect admits PDF, DOCX, PPTX, plain text, and Markdown;
   the Worker FILE MIME allowlist can narrow this set further
-- The model must advertise DOCUMENT; image-only chat models are not treated as document providers
+- The model must advertise DOCUMENT, including when parsing plain text or Markdown
+  FILE values. Image-only chat models are not document providers.
+- Raster images belong to AI_DESCRIBE_IMAGE or AI_OCR; audio and video inputs
+  are not document inputs. The provider still determines its supported document MIME types.
 
 **See Also:** [AI_DESCRIBE_IMAGE](#ai_describe_image), [AI_OCR](#ai_ocr)
 
@@ -515,6 +519,8 @@ SELECT AI_OCR(
 **Notes:**
 - The model argument is mandatory; Pangrova does not silently select a default model
 - The FILE MIME type must be enabled by the Worker allowlist and accepted by the provider dialect
+- AI_OCR requires an image FILE (including rasterized document scans).
+  For PDF or other supported document formats, use AI_PARSE_DOCUMENT.
 
 **See Also:** [AI_DESCRIBE_IMAGE](#ai_describe_image), [AI_PARSE_DOCUMENT](#ai_parse_document)
 
@@ -857,6 +863,17 @@ model descriptor and advertised capability. Built-in `openai-compatible`
 embedding is text-only; binary embedding requires a provider that explicitly
 implements that modality. The bound result is `VECTOR(N)` and a count, order,
 dimension, non-finite-value, or model-version mismatch fails the whole batch.
+
+Multimodal embedding is an extension contract for externally supplied,
+explicitly installed provider adapters. The default product does not include
+a model-specific multimodal embedding runtime or select a model. Providers
+must declare the exact supported input modalities, vector dimension,
+deployment identity and bounded resource/egress policy. FILE media inputs
+must use the governed loader; a raw storage URI or generated caption is not
+equivalent to actual image embedding. An external model name alone does not
+establish immutable weights, document/query compatibility, or retrieval
+quality. Indexed model-query retrieval requires separately qualified exact
+producer/query provenance.
 
 ### FILE Storage Configuration
 

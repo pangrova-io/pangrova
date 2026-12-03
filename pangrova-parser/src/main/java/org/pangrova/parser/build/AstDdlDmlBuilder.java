@@ -203,7 +203,10 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public DescribeTableStatement visitDescribeTable(PangrovaSqlParser.DescribeTableContext ctx) {
-        return new DescribeTableStatement(parent.visitQualifiedName(ctx.qualifiedName()));
+        var name = parent.visitQualifiedName(ctx.qualifiedName());
+        var systemTable = AstBuilder.systemTableReference(ctx.qualifiedName(), name);
+        return new DescribeTableStatement(systemTable.map(ref -> ref.baseTable()).orElse(name), systemTable,
+                ctx.EXTENDED() != null);
     }
 
     @Override

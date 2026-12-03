@@ -38,6 +38,8 @@ public final class NativeResultTransport implements ResultTransport {
     private volatile int boundPort = -1;
 
     /**
+     * Creates a native result transport with the advertised host.
+     *
      * @param taskExecutor native task executor for issuing JNI commands
      * @param localHost    hostname to report in result server endpoint
      */

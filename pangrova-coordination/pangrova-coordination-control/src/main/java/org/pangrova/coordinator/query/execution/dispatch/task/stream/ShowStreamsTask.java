@@ -15,9 +15,6 @@ import org.pangrova.types.value.TypedRow;
  */
 public final class ShowStreamsTask implements MetadataTask<ShowStreamsStatement> {
 
-    private static final List<String> COLUMNS = List.of(
-            "stream_name", "tenant_id", "state", "target_table", "source_format", "created_at");
-
     private final StreamDdlExecutor executor;
 
     public ShowStreamsTask(StreamDdlExecutor executor) {
@@ -28,17 +25,9 @@ public final class ShowStreamsTask implements MetadataTask<ShowStreamsStatement>
     public StatementResult execute(ShowStreamsStatement statement, StatementExecutionContext context) {
         String tenantId = resolveTenantId(context);
         List<TypedRow> rows = executor.show(tenantId).stream()
-                .map(state -> TypedRow.builder()
-                        .putString("stream_name", state.streamName())
-                        .putString("tenant_id", state.tenantId())
-                        .putString("state", state.lifecycleState().name())
-                        .putString("target_table", state.targetTable())
-                        .putString("source_format", state.sourceFormat())
-                        .putString("created_at",
-                                state.createdAt() != null ? state.createdAt().toString() : "")
-                        .build())
+                .map(StreamMetadataProjection::listing)
                 .toList();
-        return new StatementResult(rows, COLUMNS, null, StatementCategory.STREAM);
+        return new StatementResult(rows, StreamMetadataProjection.LIST_COLUMNS, null, StatementCategory.STREAM);
     }
 
     private static String resolveTenantId(StatementExecutionContext ctx) {

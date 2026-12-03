@@ -25,6 +25,7 @@ import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
 import org.pangrova.worker.file.JdbcFileDirectoryPageSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
@@ -50,15 +51,17 @@ class FileDirectorySnapshotIntegrationTest {
 
     @BeforeEach
     void setup() throws Exception {
-        String schema = "directory_" + UUID.randomUUID().toString().replace("-", "");
-        authority = source(null);
-        try (var connection = authority.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        authority.setCurrentSchema(schema);
+        var administrator = new PGSimpleDataSource();
+        administrator.setURL(POSTGRES.getJdbcUrl());
+        administrator.setUser(POSTGRES.getUsername());
+        administrator.setPassword(POSTGRES.getPassword());
+        authority = PostgresTestDatabases.create(administrator, "directory");
         SchemaMigrationRunner.migrate(authority);
-        worker = source(schema);
-        application = "reader_" + schema;
+        worker = new PGSimpleDataSource();
+        worker.setURL(authority.getURL());
+        worker.setUser(authority.getUser());
+        worker.setPassword(authority.getPassword());
+        application = "reader_" + authority.getCurrentSchema();
         worker.setApplicationName(application);
         spaces = new JdbcFileSpaceRegistry(authority);
         index = new JdbcFileDirectoryIndex(authority);
@@ -121,8 +124,32 @@ class FileDirectorySnapshotIntegrationTest {
             assertThat(reader.nextPage()).containsExactly(file("c", 3));
             assertThat(reader.nextPage()).isEmpty();
         }
-        try (var fresh = open(reference, 10)) {
+        assertThatThrownBy(() -> open(reference, 10)).isInstanceOf(PangrovaException.class);
+        var freshReference = index.reference(stage);
+        assertThat(freshReference.definitionRevision()).isEqualTo(reference.definitionRevision());
+        assertThat(freshReference.generationId()).isNotEqualTo(reference.generationId());
+        try (var fresh = open(freshReference, 10)) {
             assertThat(fresh.nextPage()).containsExactly(file("a", 10), file("bb", 20), file("d", 40));
+        }
+        assertReleased();
+    }
+
+    @Test
+    void scopedRefreshKeepsEnteredGenerationAndRejectsReopenWithOldReference() throws Exception {
+        publish(List.of(file("images/old", 1), file("other", 2)));
+        var original = index.reference(stage);
+        try (var reader = open(original, 1)) {
+            assertThat(reader.nextPage()).containsExactly(file("images/old", 1));
+            var token = index.begin(stage, "images");
+            index.append(token, null, new FileListing(List.of(file("images/new", 3)), null));
+            assertThat(index.publish(token)).isOne();
+            assertThat(reader.nextPage()).containsExactly(file("other", 2));
+            assertThat(reader.nextPage()).isEmpty();
+            assertThat(index.reference(stage).generationId()).isEqualTo(token.refreshId());
+        }
+        assertThatThrownBy(() -> open(original, 10)).isInstanceOf(PangrovaException.class);
+        try (var fresh = open(index.reference(stage), 10)) {
+            assertThat(fresh.nextPage()).containsExactly(file("images/new", 3), file("other", 2));
         }
         assertReleased();
     }
@@ -149,6 +176,7 @@ class FileDirectorySnapshotIntegrationTest {
 
     @Test
     void changedOrDisabledDefinitionRejectsNewReadersAndDoesNotLeakConnections() throws Exception {
+        publish(List.of());
         var original = stage;
         var old = index.reference(stage);
         stage = spaces.rename(FileSpaceType.STAGE, "media", "raw", "landing", "renamed");
@@ -159,6 +187,7 @@ class FileDirectorySnapshotIntegrationTest {
         var renamed = index.reference(stage);
         assertThat(renamed.definitionRevision()).isEqualTo(spaces.find(FileSpaceType.STAGE,
                 "media", "raw", "renamed").orElseThrow().updatedAt());
+        assertThat(renamed.generationId()).isEqualTo(old.generationId());
         try (var current = open(renamed, 10)) {
             assertThat(current.nextPage()).isEmpty();
         }
@@ -193,6 +222,7 @@ class FileDirectorySnapshotIntegrationTest {
 
     @Test
     void queryDeadlineCancelsBlockedIoWithoutPublishingEof() throws Exception {
+        publish(List.of());
         var executor = Executors.newSingleThreadExecutor();
         try (var reader = JdbcFileDirectoryPageSource.open(worker, index.reference(stage), 10,
                 Instant.now().plusSeconds(3)); var locker = authority.getConnection()) {
@@ -210,6 +240,7 @@ class FileDirectorySnapshotIntegrationTest {
 
     @Test
     void invalidBoundsAndExpiredAdmissionFailBeforeOpeningAConnection() throws Exception {
+        publish(List.of());
         var reference = index.reference(stage);
         for (int size : List.of(0, 1001)) {
             assertThatThrownBy(() -> open(reference, size)).isInstanceOf(IllegalArgumentException.class);
@@ -272,12 +303,4 @@ class FileDirectorySnapshotIntegrationTest {
                 "files", "", true, "", "owner");
     }
 
-    private static PGSimpleDataSource source(String schema) {
-        var source = new PGSimpleDataSource();
-        source.setURL(POSTGRES.getJdbcUrl());
-        source.setUser(POSTGRES.getUsername());
-        source.setPassword(POSTGRES.getPassword());
-        if (schema != null) source.setCurrentSchema(schema);
-        return source;
-    }
 }

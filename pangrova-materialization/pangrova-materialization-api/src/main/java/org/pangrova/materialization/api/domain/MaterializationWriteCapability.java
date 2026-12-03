@@ -13,7 +13,7 @@ import java.time.Instant;
  * coordinator issues this capability inside the reservation transaction; it
  * authorizes writes to exactly one candidate table for one attempt, under one
  * definer, for a bounded time. Workers and native executors must validate the
- * candidate identity and expiry before opening the write.
+ * candidate identity and expiry before opening the write.</p>
  *
  * @param object owning object
  * @param incarnation object incarnation

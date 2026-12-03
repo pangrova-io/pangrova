@@ -443,6 +443,26 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.MaterializeFeatureViewStatementContext ctx) {
         return withLocation(featureView.visitMaterializeFeatureView(ctx.materializeFeatureView()), ctx);
     }
+    @Override
+    public Statement visitCreateTrainingDatasetStatement(
+            PangrovaSqlParser.CreateTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitCreateTrainingDataset(ctx.createTrainingDataset()), ctx);
+    }
+    @Override
+    public Statement visitPublishTrainingDatasetStatement(
+            PangrovaSqlParser.PublishTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitPublishTrainingDataset(ctx.publishTrainingDataset()), ctx);
+    }
+    @Override
+    public Statement visitDescribeTrainingDatasetStatement(
+            PangrovaSqlParser.DescribeTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitDescribeTrainingDataset(ctx.describeTrainingDataset()), ctx);
+    }
+    @Override
+    public Statement visitRetireTrainingDatasetStatement(
+            PangrovaSqlParser.RetireTrainingDatasetStatementContext ctx) {
+        return withLocation(featureView.visitRetireTrainingDataset(ctx.retireTrainingDataset()), ctx);
+    }
     @Override public Statement visitDropViewStatement(PangrovaSqlParser.DropViewStatementContext ctx) {
         return (DropViewStatement) ddlDml.visitDropView(ctx.dropView());
     }
@@ -627,20 +647,14 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         var ss = ctx.setSession();
         String property;
         if (ss.propertyNameStr != null) {
-            // SET 'dotted.key' = value — string literal as property name
-            String raw = ss.propertyNameStr.getText();
-            property = (raw.startsWith("'") && raw.endsWith("'"))
-                    ? raw.substring(1, raw.length() - 1) : raw;
+            property = AstDdlDmlBuilder.stripQuotes(ss.propertyNameStr.getText());
         } else {
             property = ss.propertyName.identifier().stream()
                     .map(this::extractIdentifierText).collect(java.util.stream.Collectors.joining("."));
         }
-        String value = ss.value.getText();
-        // Strip surrounding quotes if present
-        if (value.startsWith("'") && value.endsWith("'")) {
-            value = value.substring(1, value.length() - 1);
-        }
-        return new org.pangrova.parser.api.ast.SetSessionStatement(property, value);
+        boolean stringLiteral = ss.value instanceof PangrovaSqlParser.StringLiteralContext;
+        String value = stringLiteral ? AstDdlDmlBuilder.stripQuotes(ss.value.getText()) : ss.value.getText();
+        return new org.pangrova.parser.api.ast.SetSessionStatement(property, value, stringLiteral);
     }
 
     @Override
@@ -819,14 +833,9 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
                     finalIdentifier.getStart().getLine(),
                     finalIdentifier.getStart().getCharPositionInLine());
         }
-        if (dollarIdx > 0 && dollarIdx < lastPart.length() - 1) {
-            String baseTablePart = lastPart.substring(0, dollarIdx);
-            String systemTableName = lastPart.substring(dollarIdx + 1);
-            List<String> baseParts = new java.util.ArrayList<>(parts.subList(0, parts.size() - 1));
-            baseParts.add(baseTablePart);
-            Identifier baseTable = new Identifier(baseParts);
-            var sysRef = new SystemTableReference(baseTable, systemTableName);
-            return TableRef.systemTable(sysRef, timeTravel, alias);
+        var systemTable = systemTableReference(ctx.qualifiedName(), name);
+        if (systemTable.isPresent()) {
+            return TableRef.systemTable(systemTable.orElseThrow(), timeTravel, alias);
         }
 
         if (ctx.tableSampleClause() != null) {
@@ -835,6 +844,19 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         }
 
         return new TableRef(name, timeTravel, alias);
+    }
+
+    /** Only the decorated lexer token denotes a system table; quoted identifiers remain physical. */
+    static Optional<SystemTableReference> systemTableReference(
+            PangrovaSqlParser.QualifiedNameContext ctx, Identifier name) {
+        var finalIdentifier = ctx.identifier().get(ctx.identifier().size() - 1);
+        if (finalIdentifier.DOLLAR_IDENTIFIER() == null) return Optional.empty();
+        List<String> parts = name.parts();
+        String last = parts.get(parts.size() - 1);
+        int separator = last.indexOf('$');
+        var base = new java.util.ArrayList<>(parts.subList(0, parts.size() - 1));
+        base.add(last.substring(0, separator));
+        return Optional.of(new SystemTableReference(new Identifier(base), last.substring(separator + 1)));
     }
 
     private TableSample buildTableSample(PangrovaSqlParser.TableSampleClauseContext ctx) {

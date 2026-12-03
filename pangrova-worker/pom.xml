@@ -22,6 +22,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secrets</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-qwen</artifactId><scope>test</scope></dependency>
+
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-openai</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-shuffle-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-shuffle-native</artifactId></dependency>
@@ -86,6 +87,11 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-oss</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-filesystem-local</artifactId>
             <scope>test</scope>
         </dependency>
@@ -94,7 +100,6 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-config</artifactId>
         </dependency>
-
 
 
         <dependency>
@@ -162,7 +167,7 @@
         </dependency>
         <dependency>
             <groupId>software.amazon.awssdk</groupId>
-            <artifactId>apache-client</artifactId>
+            <artifactId>apache5-client</artifactId>
         </dependency>
 
         <!-- Arrow Flight (transport layer for result/exchange streaming) -->
@@ -291,6 +296,8 @@
                             <includes>
                                 <include>org/pangrova/testing/nativefixture/**</include>
                                 <include>org/pangrova/worker/task/WorkerIncarnationControlFixture.class</include>
+                                <include>org/pangrova/worker/catalog/PaimonRetainedWorkerReadFixture.class</include>
+                                <include>org/pangrova/worker/catalog/ExactSourceFileReader.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>

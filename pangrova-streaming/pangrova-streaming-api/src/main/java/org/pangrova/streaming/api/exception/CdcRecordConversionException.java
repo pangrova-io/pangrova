@@ -11,6 +11,8 @@ package org.pangrova.streaming.api.exception;
 public class CdcRecordConversionException extends RuntimeException {
 
     /**
+     * Creates a CDC record conversion error preserving its cause.
+     *
      * @param message descriptive error message including format and failure details
      * @param cause   the underlying parsing exception
      */

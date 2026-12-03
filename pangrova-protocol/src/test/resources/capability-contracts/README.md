@@ -8,7 +8,87 @@ the generated-values materializer, whose availability depends on the actual
 immutable-cache readiness gate. It is distinct from the cache-disabled function
 exporter catalogue used by function-contract tests.
 
-## Current capture
+## Current function catalogue capture (CI 729)
+
+On 2026-12-01, [CI 729, run 46734999200](https://github.com/pangrova-io/pangrova/actions/runs/46734999200)
+attempt 1 built and captured the function-exporter catalogue independently on
+Linux x86_64 and aarch64. Both captures identify checkout
+`0082507993fc5f3cb23cd4f8f6e1db7cde613ff2`, whose tree is identical to PR #129
+head `da71b766d3eaefd25f75f5846cecece2797c3710`. Their artifact manifests and
+original inventory bytes were verified against the published SHA-256 digests.
+The two Linux payloads are byte-identical, and both Native test jobs and their
+required gates passed.
+
+The normalized Java and Native descriptor SHA-256 is
+`48a718bb167b6fd7120a73f1f773c30cc6f3e67fd6ab25263806fa90bd231dc1`
+(20 descriptors, 120963 bytes). The unchanged actual exporter payload has
+9 capabilities, 92 functions, no configured models, 978 registered functions,
+111 definitions and one vector companion.
+
+| Capture | GitHub artifact ID | Archive SHA-256 |
+| --- | ---: | --- |
+| Linux x86_64 | 15547599273 | `ce3274a8bc81c56176667c0bd122fb0ae25513c11e0f07ec8719a6bc65dfbf9e` |
+| Linux aarch64 | 15551037663 | `46df34bf8c21de475935737192df19c2aff5436b9cfbfad641fe408a80414130` |
+
+| Artifact | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Linux x86_64 Native library | 412526744 | `4e810765b9b36358a13b82054844bdfe7b06e9c772284464543fc2bc3fc1a307` |
+| Linux x86_64 function exporter | 413240080 | `b5f9f289523b4e5977000ba874cb6b0952829a8db8cd987935664d9f949c8a05` |
+| Linux aarch64 Native library | 408972216 | `8afc15196705bac002c2c9e2d7126430db804285bb975f7f0aa852dad1db2170` |
+| Linux aarch64 function exporter | 409598720 | `77e97ac74d262db38c3e2c9d23ee79133e3da7a4e92d035db39b089ef3d7c286` |
+| Checked-in function exporter catalogue (both Linux platforms) | 784269 | `3416592406aaeb431ba38faa17f62368570b58a5c225f32a6fc1f0f46057dc4b` |
+
+**Packaged Worker qualification in CI 729 was pending.** That run did not
+complete the production image or independently capture the Worker. CI 730
+subsequently produced the complete current-source Worker publication below.
+
+## Independent packaged Worker capture (CI 730)
+
+On 2026-12-02, [CI 730, run 46811231531](https://github.com/pangrova-io/pangrova/actions/runs/46811231531)
+attempt 1 verified the canonical Linux x86_64 production image and ran the
+actual `NativeCapabilityHandshakeE2ETest` before the full regression suite.
+The capture records checkout `939521f3a3ddd12fd210af63f00fc14243659446`,
+whose tree `993ae4e7bcbecafd72116bf212b92033a3ed018f` is identical to PR #129
+head `80af97c7cbf009d1513f7c6fdc13f4499173e044`. The handshake receipt
+reports one passing test, no failures, errors or skips. It identifies the
+production image, packaged Native library, classifier and runtime manifest.
+It compares the complete Native inventory with the Worker publication and
+independently checks both configured models.
+
+| Capture | GitHub artifact ID | Archive SHA-256 |
+| --- | ---: | --- |
+| Linux x86_64 packaged Worker | 15585728754 | `ade9c016ab5b239d248c96f3f5fdb4d1f88ced03fa52e7729d43bfa800cd4b56` |
+| Linux x86_64 function exporter (unchanged catalogue) | 15578743728 | `5bdd06dcf617748c1f8bd04a0338f1c3f8633ce9c80805d6b7a7cb103c6a8fb3` |
+
+| Packaged Worker evidence | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Production Native library | 378201232 | `b33ee70fa8958472c5053b0a71586a69362673eceadc8ab1294add17dbd4b67b` |
+| Runtime manifest | 134541 | `f43dd676fbeb1e816545ef8dea6e68cd9eeddf24c59b9ad2cb737be8729f5e13` |
+| Image provenance | 399 | `51de4fdbbca1ba5482462349c7300bb89d5c8e448d5795e34ef56dcc85278eb7` |
+| Handshake test report | 208732 | `f514e9534d324020e478b773cd25b1217d44ae696ad537c8e567283d1e5ea0a3` |
+| Capture receipt | 1613 | `12884cc9f3f957a39a0bcc4e4d5220f0dfc8bd4f62f3027bd9bc4b58dab58bc5` |
+| Checked-in Worker inventory | 796919 | `61bef88407af2c3162417a8b748d0b7800aad5b1903354110255aa70db1516e0` |
+
+The receipt binds the production image
+`sha256:44f5580612fedd5f7da6062701bda5cc49309fcad10b2f2b7bfc0d679cdabef6`
+and Linux x86_64 classifier bundle SHA-256
+`f3a755070d7a23ccfc8d1c15e03008c80d9d727f9aa6a4aa7277189f9c8c66ec`.
+The inventory independently decodes with the canonical normalized descriptor
+SHA-256 `48a718bb167b6fd7120a73f1f773c30cc6f3e67fd6ab25263806fa90bd231dc1`
+and includes 19 capabilities, 108 functions, both configured model
+declarations, and an immutable artifact cache capacity of 268435456 bytes.
+The current-source Linux function-exporter capture was independently verified
+byte-identical to the existing catalogue (9 capabilities, 92 functions, no
+models and cache disabled); its raw fixture remains unchanged.
+
+The complete Worker fixture is the original, unmodified artifact payload,
+including the actual model identities and provenance. CI 730's full regression
+still encountered the old checked-in Worker fixture. The successful independent
+handshake qualifies this capture; it is not a claim of full-regression success
+or production readiness. All ordinary comparison and regression gates remain
+in force against the updated fixtures.
+
+## November 29 Lance sidecar version capture
 
 On 2026-11-29 the macOS arm64 capture used the Lance sidecar version protocol
 at `ce361ffa4`. The current protobuf descriptors, capability handlers, JNI entry
@@ -296,3 +376,59 @@ mvn -q -pl pangrova-testing/pangrova-testing-integration-tests -Pfull-regression
 The separate cache-disabled fixture is still produced by the matching
 `pangrova_function_export --catalogue`. Record the two actual hashes and counts,
 then run the affected protocol contracts; an export is not a test result.
+
+
+## Iceberg publication-scoped split capture
+
+The macOS arm64 packaged handshake captured the descriptor set containing
+`DataSplit.iceberg_exact_table_root` (field 14). Its SHA-256 is
+`7567766ecc5c060c75087c6c4dd1a2905111fafe1b54c4d74488338cd9aeff15`.
+The built JNI library, staged resource, installed Worker JAR resource and
+platform classifier all contained the same library bytes (SHA-256
+`d8c6d4b9b5b69a93f76a3739caa5c9d16437365475e6ac72de8f59a9d575088b`).
+
+| Capture | Capabilities | Functions | Models | SHA-256 |
+|---|---:|---:|---:|---|
+| Native function exporter | 9 | 92 | 0 | `b5adc24d44d18df0fed5eecac5e52cf05b1d74634bafbb577b59cbccd08c311c` |
+| Worker publication | 19 | 108 | 2 | `3c78bf07522bde8355ee24a745545540a4509544a4a9ff68cbee8d0847119a60` |
+
+Both inventories passed Java validation. The packaged handshake verified
+the complete Native publication and both Worker model identities before export.
+
+## Paimon publication roots and Iceberg readable metrics
+
+The macOS arm64 Worker handshake captured `DataSplit.paimon_exact_table_root`
+(field 15) and `SystemTableSplitDetail.iceberg_readable_metric_fields` (field 20).
+The canonical descriptor digest was
+`1b6385fe1cd29b88452184f19421eaf3a30866f50e32aaded2206599091a85bc`.
+The built JNI library, staged resource, installed Worker JAR and native platform
+classifier all carried library SHA-256
+`de31c6fcaffa0d0599dfbca9aad8981cf2de133f52f3cbb77cfcf6cc5e02e7bd`.
+
+| Capture | Capabilities | Functions | Models | SHA-256 |
+|---|---:|---:|---:|---|
+| Native function exporter | 9 | 92 | 0 | `4c62db6a5587d0537504a80cbd74d4dca485cc16c24574e480545c26ffa6c43c` |
+| Worker publication | 19 | 108 | 2 | `155236d13439a8c49277091e11165772043fde4b834bf03c351344c9cfe5309a` |
+
+Java validated both inventories. The packaged handshake compared the full Native
+publication and verified both deployed model identities before exporting the Worker bytes.
+
+## CI capture retention
+
+The existing Native platform workflow retains `native-function-catalogue-<platform>-attempt-<attempt>`
+after the current-source Native CMake build and before the Native tests. The
+production-regression job retains `production-worker-capability-inventory-linux-x86_64-attempt-<attempt>`
+from the real packaged Worker handshake before the complete reactor regression
+can encounter a stale checked-in fixture. Both artifacts carry unmodified binary
+output and a `capture.json` with the checkout revision, CI run/attempt, platform,
+inventory and Native library hashes. The exporter capture also identifies the
+actual executable. The Worker receipt validates exactly one successful, non-skipped
+handshake against the production image ID, JNI SHA-256, classifier and runtime
+manifest. It records the report summary and hash rather than raw process properties
+or logs.
+
+A capture is **not** a fixture update, permission to ignore a mismatch, or a
+production-readiness claim. Recover the exact run's artifacts, verify their
+hashes and source, review the new complete catalogue and inventory, and explicitly
+update the checked-in binary fixtures and receipt. All ordinary comparison and
+full-regression gates remain in force against the checked-in files.

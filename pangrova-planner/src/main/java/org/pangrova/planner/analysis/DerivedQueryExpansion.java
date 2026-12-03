@@ -21,7 +21,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.planner.sqlnode.PangrovaParserFactory;
 import org.pangrova.planner.validation.PangrovaSqlOperatorTable;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 
 /** Expands frozen connector definitions before policy application, without consulting a live catalog. */
@@ -50,11 +50,11 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         var physical = table.unwrap(MetadataResolvedTable.class);
         // Compilation can inspect the selected shape. A derived relation is
         // expanded away, so it must still verify its owner before expansion.
-        if (physical != null && physical.selectedReadBinding().map(ConnectorReadBinding::handle)
+        if (physical != null && physical.selectedReadBinding().map(ConnectorReadSelection::handle)
                 .filter(ConnectorDerivedTableHandle.class::isInstance).isEmpty()) {
             return scan;
         }
-        var binding = table.unwrap(ConnectorReadBinding.class);
+        var binding = table.unwrap(ConnectorReadSelection.class);
         if (binding == null || !(binding.handle() instanceof ConnectorDerivedTableHandle derived)) return scan;
         binding.declaration().requireExactDeclaration();
         var identity = new Identity(List.copyOf(table.getQualifiedName()), binding.sourceIdentity());
@@ -63,13 +63,13 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         }
         active.push(identity);
         try {
-            return expand(scan, derived).accept(this);
+            return expand(scan, derived, physical).accept(this);
         } finally {
             active.pop();
         }
     }
 
-    private RelNode expand(TableScan scan, ConnectorDerivedTableHandle derived) {
+    private RelNode expand(TableScan scan, ConnectorDerivedTableHandle derived, MetadataResolvedTable owner) {
         var query = derived.derivedQuery();
         var parsed = parser.parseToSqlNode(query.sql());
         if (!parsed.isA(SqlKind.QUERY)) throw invalid("Connector derived definition must be a read-only query");
@@ -78,7 +78,7 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         var name = PlanTable.require(scan).getQualifiedName();
         var catalogPath = name.subList(0, Math.max(0, name.size() - 2));
         for (var input : query.inputs()) {
-            root.add(input.alias(), new DerivedQueryInputTable(input.binding(), catalogPath));
+            root.add(input.alias(), new DerivedQueryInputTable(input, catalogPath, owner));
         }
         // This catalog contains only the explicitly supplied immutable inputs.
         // Names in a definition cannot resolve to an ambient/live catalog relation.
@@ -110,7 +110,7 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
 
     private static boolean containsFrozenInput(RelNode relation) {
         if (relation instanceof TableScan scan) {
-            return PlanTable.require(scan).unwrap(ConnectorReadBinding.class) != null;
+            return PlanTable.require(scan).unwrap(ConnectorReadSelection.class) != null;
         }
         return relation.getInputs().stream().anyMatch(DerivedQueryExpansion::containsFrozenInput);
     }

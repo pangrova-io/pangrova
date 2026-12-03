@@ -93,7 +93,10 @@ public final class PangrovaPlanner {
      */
     public PangrovaPlanner(CalciteSchema rootSchema, List<String> defaultSchemaPath,
                          PlannerContext deps) {
-        this.parserFactory = new PangrovaParserFactory();
+        this.parserFactory = new PangrovaParserFactory(
+                new org.pangrova.parser.syntax.AntlrSqlParser(),
+                org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder.metadataRelationDeclarations(rootSchema,
+                        List.copyOf(defaultSchemaPath)));
         this.recursiveCteExpander = new RecursiveCteExpander(this.parserFactory);
         this.typeFactory = new PlannerTypeFactory();
         this.catalogReader = PlannerComponentFactory.buildCatalogReader(
@@ -226,7 +229,7 @@ public final class PangrovaPlanner {
      *
      * <p>Materialized view substitution is allowed only when the caller proves the
      * query carries no row filter, column mask, time travel, or explicit snapshot.
-     * Mutations never rewrite.
+     * Mutations never rewrite.</p>
      */
     PlannedQuery optimizeProtectedQuery(PlannedQuery query,
             boolean allowMaterializationRewrite) {
@@ -248,7 +251,7 @@ public final class PangrovaPlanner {
      * <p>The definition runs through the same optimization pipeline as a query so
      * equivalent shapes (for example SUM null-handling expansion) line up with
      * the plan Calcite is asked to substitute. Recursive materialized-view
-     * substitution is never applied to a definition.
+     * substitution is never applied to a definition.</p>
      */
     private RelNode compileMaterializationDefinition(
             org.apache.calcite.plan.RelOptCluster cluster, String sql) {
@@ -285,10 +288,10 @@ public final class PangrovaPlanner {
      *
      * <p>The resulting plan represents:
      * HashJoin(source=build, target=probe) → ConditionalProject
-     * (MATCHED UPDATE/DELETE, NOT MATCHED INSERT) → Native task-owned overwrite sink.
+     * (MATCHED UPDATE/DELETE, NOT MATCHED INSERT) → Native task-owned overwrite sink.</p>
      *
      * <p>The actual Substrait conversion and worker dispatch is handled by the
-     * caller (PlanExecutionFactory via NativeDmlCompileFunction).
+     * caller (PlanExecutionFactory via NativeDmlCompileFunction).</p>
      *
      * @param mergeStmt the parsed MERGE INTO AST node
      * @return plan result containing the compiled RelNode

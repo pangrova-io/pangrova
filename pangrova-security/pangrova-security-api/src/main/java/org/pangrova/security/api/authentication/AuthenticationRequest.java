@@ -11,7 +11,7 @@ import java.util.Objects;
  *
  * <p>Password is stored as {@code char[]} rather than {@code String} to allow explicit
  * memory erasure after authentication completes. Strings are immutable and remain in the
- * heap until garbage collected, creating a window where credentials are exposed in memory.
+ * heap until garbage collected, creating a window where credentials are exposed in memory.</p>
  *
  * <p>Callers MUST call {@link #erase()} or use try-with-resources after authentication
  * to zero out the password array.</p>

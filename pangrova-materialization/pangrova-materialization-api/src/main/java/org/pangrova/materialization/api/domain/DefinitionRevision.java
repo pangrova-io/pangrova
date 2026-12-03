@@ -21,7 +21,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>Any semantic change to the definition creates a new revision; existing
  * revisions are never updated or deleted. The revision fingerprint binds the
  * SQL, its bound plan, output schema, source set, dependency set, policy
- * snapshot, security mode, and definer.
+ * snapshot, security mode, and definer.</p>
  *
  * @param object owning object
  * @param revision monotonically increasing revision, starting at one
@@ -41,7 +41,7 @@ public record DefinitionRevision(
         MaterializationId object,
         long revision,
         String sql,
-        Binding binding,
+        DefinitionFingerprint binding,
         OutputSchema outputSchema,
         Set<SourceRef> sources,
         Set<Dependency> dependencies,
@@ -57,7 +57,7 @@ public record DefinitionRevision(
                     .thenComparing(dependency -> dependency.kind().name());
 
     /** Creates a revision whose definer carries no group identity. */
-    public DefinitionRevision(MaterializationId object, long revision, String sql, Binding binding,
+    public DefinitionRevision(MaterializationId object, long revision, String sql, DefinitionFingerprint binding,
             OutputSchema outputSchema, Set<SourceRef> sources, Set<Dependency> dependencies,
             PolicySnapshot policySnapshot, SecurityMode securityMode, Principal definer,
             Map<String, String> sessionProperties, Instant createdAt) {
@@ -91,7 +91,7 @@ public record DefinitionRevision(
         }
     }
 
-    private static void requirePayload(Binding binding, OutputSchema outputSchema,
+    private static void requirePayload(DefinitionFingerprint binding, OutputSchema outputSchema,
             Set<SourceRef> sources, Set<Dependency> dependencies, PolicySnapshot policySnapshot) {
         if (binding == null || outputSchema == null || policySnapshot == null) {
             throw new IllegalArgumentException(

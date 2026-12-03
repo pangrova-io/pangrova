@@ -1,0 +1,229 @@
+package org.pangrova.coordinator.file.importing;
+
+import org.pangrova.common.enums.StagePublicationMode;
+
+import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.filesystem.api.blob.ManagedFileRevision;
+import org.pangrova.persistence.file.api.importing.StageImportStore;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest;
+import org.pangrova.protocol.rest.file.StageImportSourceHttp;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.SourcePreparationRequest;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.scheduler.api.enums.HealthState;
+
+import java.sql.SQLException;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
+import javax.sql.DataSource;
+
+/** One durable source admission, one private Worker owner, one actual I/O joined receipt. */
+public final class StageImportPreparationDispatcher implements StageImportJobService.Preparation {
+    private static final java.time.Duration PREPARATION_DEADLINE = java.time.Duration.ofMinutes(10);
+    private final StageImportStore imports;
+    private final Consumer<List<TaskStateEvent>> persistIssuances;
+    private final JdbcConnectionSource connections;
+    private final Supplier<List<WorkerInfo>> activeWorkers;
+    private final ManagedFilePreparationTransport dispatcher;
+    private final LongSupplier epoch;
+
+    /** Binds normal task-journal issuance and existing private Worker transport. */
+    public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal, DataSource dataSource,
+            WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch) {
+        this.imports = Objects.requireNonNull(imports);
+        this.persistIssuances = Objects.requireNonNull(journal)::appendTaskIssuancesSync;
+        this.connections = Objects.requireNonNull(dataSource)::getConnection;
+        this.activeWorkers = Objects.requireNonNull(workers)::getActiveWorkers;
+        this.dispatcher = Objects.requireNonNull(dispatcher);
+        this.epoch = Objects.requireNonNull(epoch);
+    }
+
+    @Override
+    public void recoverPredecessors(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor) {
+        recover(manifest, actor, anchor, true);
+    }
+
+    @Override
+    public void signalCancellation(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor) {
+        recover(manifest, actor, anchor, false);
+    }
+
+    private void recover(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor,
+            boolean includeCleanup) {
+        for (var attempt : imports.openAttempts(manifest.importId(), manifest.sha256(), actor, anchor)) {
+            if (!includeCleanup && attempt.cleanupOnly()) continue;
+            var issued = issuance(attempt);
+            var drain = dispatcher.recoverTaskDrain(issued).join();
+            if (!drain.isSuccess()) throw new IllegalStateException("Stage preparation remains owned");
+            imports.closePredecessor(manifest.importId(), manifest.sha256(), attempt,
+                    drain.executionDrainReceipt().toByteArray(), actor, anchor);
+        }
+    }
+
+    @Override
+    public StageImportManifest.VerifiedCopy prepare(StageImportManifest manifest, StageImportManifest.Source source,
+            UserIdentity actor, ExecutionAnchor anchor) {
+        dispatch(manifest, source, actor, anchor, StagePublicationMode.GOVERNED_CONTENT, false);
+        return imports.read(manifest.importId(), manifest.sha256(), actor, anchor).verified().stream()
+                .filter(copy -> copy.receipt().sourceSha256().equals(source.sha256())).findFirst()
+                .orElseThrow(() -> new IllegalStateException("Joined Stage receipt is not durable"));
+    }
+
+    /** Private exact-only preparation; a joined revision is not a child write or public FILE read permit. */
+    @Override
+    public ManagedFileRevision prepareExact(StageImportManifest manifest, StageImportManifest.Source source,
+            UserIdentity actor, ExecutionAnchor anchor) {
+        var request = dispatch(manifest, source, actor, anchor, StagePublicationMode.EXACT_VERSIONED, false);
+        return imports.requireJoinedExactFile(request, actor, anchor);
+    }
+
+    @Override
+    public void cleanupPending(StageImportManifest manifest, UserIdentity actor, ExecutionAnchor anchor) {
+        for (var pending : imports.pendingMultipart(manifest.importId(), manifest.sha256(), actor, anchor)) {
+            dispatch(manifest, manifest.requireSource(pending.sourceSha256()), actor, anchor,
+                    StagePublicationMode.GOVERNED_CONTENT, true);
+        }
+        if (!imports.pendingMultipart(manifest.importId(), manifest.sha256(), actor, anchor).isEmpty()) {
+            throw new IllegalStateException("Managed multipart cleanup remains unresolved");
+        }
+    }
+
+    private StageImportAccess.Request dispatch(StageImportManifest manifest, StageImportManifest.Source source,
+            UserIdentity actor, ExecutionAnchor anchor, StagePublicationMode mode, boolean cleanupOnly) {
+        if (manifest.publicationMode() != mode) {
+            throw new IllegalArgumentException("Stage preparation mode differs from immutable manifest");
+        }
+        long heap = StageImportManifest.preparationHeapBytes(source.sizeBytes(), cleanupOnly);
+        var worker = selectWorker(activeWorkers.get(), manifest.backendSha256(), mode, heap, source, cleanupOnly);
+        var target = ManagedFilePreparationTransport.Target.from(worker);
+        var taskId = "stage-source-" + UUID.randomUUID();
+        long deadline = java.time.Instant.now().plus(PREPARATION_DEADLINE).toEpochMilli();
+        var scope = new StageImportSourceHttp.Scope(manifest.tenantId(), manifest.principal(),
+                manifest.importId(),
+                manifest.sha256(), source.sha256(), manifest.executionId(), taskId, target.workerId(),
+                target.workerExecutionIdentity().admissionDomainId(),
+                target.workerExecutionIdentity().incarnationId(),
+                anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                epoch.getAsLong(), deadline, mode, cleanupOnly);
+        var command = command(scope, target, cleanupOnly ? 0 : source.sizeBytes());
+        var checksum = ProtocolChecksums.sha256(command.toByteArray());
+        var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(command.getProtocol())
+                .setAttempt(command.getAttempt()).setDeadlineEpochMs(deadline).setCanonicalRequestChecksum(checksum)
+                .build();
+        var attempt = new StageImportAccess.Attempt(manifest.executionId(), taskId, target.workerId(),
+                scope.workerAdmissionDomain(), scope.workerIncarnation(), anchor.ownerId(), anchor.ownerIncarnation(),
+                anchor.fencingToken(), scope.controlEpoch(), deadline,
+                HexFormat.of().formatHex(checksum.getDigest().toByteArray()), scope.publicationMode(), cleanupOnly);
+        var event = new TaskStateEvent(
+                JournalEventContext.create(System.currentTimeMillis(), anchor.ownerId()),
+                manifest.executionId(), taskId, target.workerId(), "SCHEDULED", 0, 0,
+                new TaskIssuance(target.host(), worker.httpPort(), anchor.ownerIncarnation(),
+                        anchor.fencingToken(), seal.toByteArray()));
+        // No HTTP admission until both ordinary journal issuance and the private nonce are durably committed.
+        persistIssuances.accept(List.of(event));
+        var ticket = imports.issue(manifest.importId(), manifest.sha256(), source.sha256(), attempt, actor, anchor);
+        var request = new StageImportAccess.Request(manifest.importId(), manifest.sha256(), source.sha256(),
+                attempt, ticket);
+        var response = dispatcher.prepareManagedFile(PrepareStageImportRequest.from(command,
+                new StageImportSourceHttp.Request(ticket.bearer(), scope, attempt.admissionSha256())), target);
+        if (!response.getIoJoined()) throw new IllegalStateException("Stage preparation has not joined I/O");
+        imports.join(request, response.toByteArray(), response.hasSource(), actor, anchor);
+        if (cleanupOnly) {
+            if (response.hasSource() || imports.pendingMultipart(manifest.importId(), manifest.sha256(), actor, anchor)
+                    .stream().anyMatch(value -> value.sourceSha256().equals(source.sha256()))) {
+                throw new IllegalStateException("Managed multipart cleanup outcome is not established");
+            }
+        } else if (!response.hasSource()) {
+            throw new IllegalStateException("Stage source preparation did not succeed");
+        }
+        return request;
+    }
+
+    /** Current durable membership must establish the exact Java operation and root, never just a TLS port. */
+    static WorkerInfo selectWorker(List<WorkerInfo> workers, String backendSha256,
+            StagePublicationMode mode, long heapBytes, StageImportManifest.Source source, boolean cleanupOnly) {
+        String mimeType = StageImportManifest.mimeType(source.relativePath());
+        return workers.stream()
+                .filter(w -> w.healthState() == HealthState.ACTIVE
+                        && w.copyTaskTlsPort() > 0 && w.availableMemoryBytes() >= heapBytes
+                        && w.stagePreparation() != null && w.stagePreparation().matches(mode, backendSha256)
+                        && (cleanupOnly || w.stagePreparation().supportsSource(source.sizeBytes(), mimeType)))
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(() -> new IllegalStateException("No matching private Stage preparation Worker available"));
+    }
+
+    static SourcePreparationRequest command(StageImportSourceHttp.Scope scope,
+            ManagedFilePreparationTransport.Target target, long bytes) {
+        long read = Math.multiplyExact(bytes, 2);
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(scope.executionId()).setTaskId(scope.taskId())
+                .setPlanEpoch(1).setFencingToken((1L << 32) | 1L).setControlEpoch(scope.controlEpoch())
+                .setWorkerExecutionIdentity(target.workerExecutionIdentity().toProto())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(scope.ownerId())
+                        .setOwnerIncarnation(scope.ownerIncarnation())
+                        .setFencingToken(scope.ownerFencingToken()));
+        return SourcePreparationRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                .setAttempt(attempt).setSecurity(SecurityContext.newBuilder()
+                        .setTenantId(scope.tenantId()).setPrincipal(scope.principal()))
+                .setSourceCommandSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(
+                                HexFormat.of().parseHex(scope.commandSha256()))))
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId(scope.taskId() + ":prepare")
+                        .setCpuSlots(1)
+                        .setJvmHeapBytes(StageImportManifest.preparationHeapBytes(bytes, scope.cleanupOnly()))
+                        .setObjectStoreReadBytes(read)
+                        .setObjectStoreWriteBytes(bytes).setSpillBytes(bytes))
+                .setDeadlineEpochMs(scope.deadlineEpochMs())
+                .build();
+    }
+
+    private TaskStateEvent issuance(StageImportAccess.Attempt attempt) {
+        try (var connection = connections.open();
+             var query = connection.prepareStatement("""
+                     SELECT event_id,timestamp_ms,worker_host,worker_http_port,admission_seal
+                     FROM task_state_journal WHERE query_id=? AND task_id=? AND worker_id=?
+                         AND coordinator_id=? AND owner_incarnation=? AND owner_fencing_token=?
+                         AND state='SCHEDULED' AND admission_seal IS NOT NULL
+                     """)) {
+            query.setString(1, attempt.executionId());
+            query.setString(2, attempt.taskId());
+            query.setString(3, attempt.workerId());
+            query.setString(4, attempt.ownerId());
+            query.setString(5, attempt.ownerIncarnation());
+            query.setLong(6, attempt.fencingToken());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Exact Stage issuance absent");
+                var event = new TaskStateEvent(new JournalEventContext(rows.getObject(1, UUID.class), rows.getLong(2),
+                        attempt.ownerId()), attempt.executionId(), attempt.taskId(), attempt.workerId(),
+                        "SCHEDULED", 0, 0, new TaskIssuance(rows.getString(3), rows.getInt(4),
+                            attempt.ownerIncarnation(), attempt.fencingToken(), rows.getBytes(5)));
+                if (rows.next()) throw new IllegalStateException("Ambiguous Stage issuance");
+                return event;
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Cannot recover exact Stage issuance", failure);
+        }
+    }
+}

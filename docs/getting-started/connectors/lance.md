@@ -13,7 +13,11 @@ authority. The connector never opens its own JDBC connection.
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
 > version. Row-level `UPDATE`/`DELETE`/`MERGE`, column DDL, views, system tables, and table
-> maintenance are not supported by this adapter.
+> maintenance are not supported by this adapter. See the
+> [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
+> Managed writes use the V2.0 file encoding. `MAP` columns, including Maps
+> nested in arrays or rows, are rejected at CREATE and write allocation because
+> the pinned SDK cannot encode their dataset schema.
 
 ### Physical cleanup after commit or abort
 
@@ -87,6 +91,26 @@ A trailing slash is removed before table paths are allocated. The catalog name, 
 tenant, table UUID, and dataset URI form the durable identity; a dropped-and-recreated table
 is a different incarnation even when it reuses the same name.
 
+## Ownership and data import
+
+`CREATE TABLE` always allocates a new managed dataset inside the configured catalog
+warehouse. Table properties `location` and `external` are not supported: they
+cannot attach an existing Lance dataset or change ownership. An externally created
+Lance dataset is not a registered read-only table in this connector yet.
+
+To copy data from a table already readable through a registered Pangrova catalog,
+use CTAS into a new managed Lance table. For a versioned source, select the exact
+snapshot when supported by its connector:
+
+```sql
+CREATE TABLE lake_lance.sales.orders_copy AS
+SELECT * FROM lake_lance.sales.orders FOR SYSTEM_VERSION AS OF 42;
+```
+
+The target is an independent managed dataset, not an alias or ownership transfer
+of the source. Source retention and snapshot availability still apply while the
+copy is running. CTAS from an unregistered external Lance URI is not supported.
+
 ## Reading data
 
 ```sql
@@ -138,10 +162,17 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Distributed write commit | Yes | Reserved through the shared authority, finalized through the Native publication barrier, and idempotent per attempt |
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
 | `UPDATE` / `DELETE` / `MERGE` | No | The adapter declares no row-level delete capability |
-| Column DDL | No | `ALTER TABLE` column operations are not implemented by this adapter |
+| Column DDL | Version-zero only | ADD, DROP, RENAME, and exact CHANGE TYPE before first publication; published tables remain unsupported |
 | Views | No | View creation and replacement are unsupported |
 | Maintenance | No | `COMPACT`, `OPTIMIZE`, `VACUUM`, and connector procedures are not declared |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
+
+Version-zero column DDL replaces the exact empty catalog definition before any
+unresolved or accepted write. Type changes preserve the complete typed declaration and
+replace its FILE/array/vector attributes through the existing schema fingerprint and
+catalog CAS. The pinned Java SDK can advance an empty physical dataset's version on
+a cast without changing its schema; a new version alone is therefore not evidence of a
+successful published type change. Published schema evolution remains unsupported.
 
 A write commits only after the Native publication barrier returns the accepted manifest.
 An `UNKNOWN` preparation outcome keeps reserved objects for replay rather than reporting a

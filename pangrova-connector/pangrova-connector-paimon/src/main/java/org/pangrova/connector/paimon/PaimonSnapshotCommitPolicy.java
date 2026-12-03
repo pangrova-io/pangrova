@@ -1,0 +1,444 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.rest.requests.CommitTableRequest;
+import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.SerializationFeature;
+import org.apache.paimon.utils.JsonSerdeUtil;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat.JournalIntent;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+
+/**
+ * Private conformance contract for a catalog-managed Paimon object table.
+ * A binding is NOT a physical commit, retention pin, or authorization. Only the catalog
+ * that owns the snapshot pointer may call the decision under its own publication transaction.
+ * No public SDK or storage route installs this internal authority.
+ */
+@org.pangrova.common.api.annotation.Internal
+public final class PaimonSnapshotCommitPolicy {
+    private static final String PREFIX = "pangrova.snapshot-cas.v1.";
+    private static final String PARENT = PREFIX + "parent";
+    private static final String MEMBERS = PREFIX + "members";
+    private static final int MAX_TEXT = 8192;
+
+    private PaimonSnapshotCommitPolicy() {}
+
+    /** Trusted catalog values, not re-resolved from the request. Revision must rotate even on rollback. */
+    public record Head(UUID tableId, String branch, String tableRoot, String namespaceId, UUID revision,
+            long snapshotId) {
+        public Head {
+            Objects.requireNonNull(tableId);
+            Objects.requireNonNull(revision);
+            checkedBytes(branch);
+            checkedBytes(namespaceId);
+            new CatalogObjectMembership.Scope(namespaceId, tableRoot);
+            if (!branch.matches("[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,254}") || snapshotId < 0) {
+                throw new IllegalArgumentException("Expected a scoped object table and nonnegative catalog snapshot");
+            }
+        }
+
+        CatalogObjectMembership.Scope scope() { return new CatalogObjectMembership.Scope(namespaceId, tableRoot); }
+
+        String commitment() {
+            var hash = Sha256Digests.sha256();
+            for (var part : new String[]{"paimon-catalog-parent-v1", tableId.toString(), branch, tableRoot,
+                    namespaceId, revision.toString(), Long.toString(snapshotId)}) {
+                field(hash, checkedBytes(part));
+            }
+            return HexFormat.of().formatHex(hash.digest());
+        }
+    }
+
+    /** Only the closure/receipt merge below can produce this attestation. */
+    public static final class Membership {
+        private final CatalogObjectMembership objects;
+        private final Map<String, Long> immediate;
+
+        private Membership(CatalogObjectMembership objects, Map<String, Long> immediate) {
+            this.objects = objects;
+            this.immediate = Map.copyOf(immediate);
+        }
+    }
+
+    /**
+     * Merge independently enumerated format closure and trusted receipts. Require direct SDK
+     * roots even for an empty data table; retain only the constant-sized root map.
+     */
+    public static Membership membership(Head head, Snapshot snapshot, Iterator<String> requiredObjects,
+            Iterator<CatalogObjectMembership.Receipt> receipts) {
+        var selected = new Iterator<CatalogObjectMembership.Required>() {
+            @Override public boolean hasNext() { return requiredObjects.hasNext(); }
+            @Override public CatalogObjectMembership.Required next() {
+                return new CatalogObjectMembership.Required(requiredObjects.next(), -1);
+            }
+        };
+        return verifySelection(head, snapshot, selected, receipts);
+    }
+
+    /**
+     * Strong prepare ingress for the qualified append subset. Metadata codecs run only through the independently
+     * admitted historical view; the prepared ledger must match these selected paths and all format-declared sizes.
+     */
+    static AppendSelection appendMembership(Head head, String schemaFingerprint, Snapshot snapshot,
+            PaimonSharedObjectFileIO historical, PaimonAppendManifestClosure.Budget budget) throws IOException {
+        historical.requireRetainedScope(head.scope());
+        var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
+        return appendSelection(head, snapshot, bound, historical);
+    }
+
+    static AppendSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            PaimonSharedObjectFileIO historical) throws IOException {
+        return appendSelection(head, snapshot, bound, historical, () -> {});
+    }
+
+    static AppendSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        var selected = PaimonAppendManifestClosure.inspectSelection(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        var exact = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
+        for (var object : selected.objects()) {
+            checkpoint.run();
+            var member = historical.admittedMember(object.uri());
+            var revision = member.revision();
+            exact.add(new CatalogObjectMembership.Receipt(member.namespace(), object.uri(), revision.versionId(),
+                    revision.sizeBytes(), member.sha256()));
+        }
+        var membership = verifySelection(head, snapshot, selected.objects().iterator(),
+                PaimonCatalogAppendSession.checkpointed(exact.iterator(), checkpoint));
+        checkpoint.run();
+        return new AppendSelection(membership, exact, selected.dataFiles());
+    }
+
+    record AppendSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts,
+            Map<String, PaimonAppendManifestClosure.DataFile> dataFiles) {
+        AppendSelection {
+            receipts = java.util.List.copyOf(receipts);
+            dataFiles = Map.copyOf(dataFiles);
+        }
+    }
+
+    /** Preserve independent lengths from format traversal, including non-root manifests and individual data files. */
+    static Membership verifySelection(Head head, Snapshot snapshot, Iterator<CatalogObjectMembership.Required> format,
+            Iterator<CatalogObjectMembership.Receipt> receipts) {
+        var immediate = roots(head, snapshot);
+        var outstanding = new HashMap<>(immediate);
+        var selected = new Iterator<CatalogObjectMembership.Required>() {
+            @Override public boolean hasNext() { return format.hasNext(); }
+            @Override public CatalogObjectMembership.Required next() {
+                var item = format.next();
+                Long rootSize = outstanding.remove(item.uri());
+                if (rootSize == null || rootSize < 0) return item;
+                if (item.expectedBytes() >= 0 && item.expectedBytes() != rootSize) {
+                    throw new IllegalArgumentException("Snapshot and format closure disagree on a root length");
+                }
+                return new CatalogObjectMembership.Required(item.uri(), rootSize);
+            }
+        };
+        var members = CatalogObjectMembership.verify(head.scope(), selected, receipts);
+        if (!outstanding.isEmpty()) throw new IllegalArgumentException("Missing snapshot metadata roots");
+        return new Membership(members, immediate);
+    }
+
+    /** Sealed once by the authorized prepare path; read from immutable redo, never inferred at commit. */
+    public record Claim(String journalFingerprint, String requestSha256) {
+        public Claim {
+            if (!Sha256Digests.isSha256Hex(journalFingerprint) || !Sha256Digests.isSha256Hex(requestSha256)) {
+                throw new IllegalArgumentException("Unsealed Paimon catalog write claim");
+            }
+        }
+    }
+
+    /** Binds every typed wire field including snapshot counters and partition statistics, not just the roots. */
+    public static String requestDigest(CommitTableRequest request) {
+        var digest = PaimonCatalogProposal.newRequestDigest();
+        try (var output = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValue(output, request);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot seal typed Paimon catalog request", failure);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Only the format can construct the canonical request after checking the durable write seal and exact closure. */
+    public static PaimonCatalogProposal proposal(Head parent, Claim seal, Membership closure,
+            CommitTableRequest request) {
+        requireApplicable(parent, seal, closure, request);
+        var out = new BoundedRequest();
+        try {
+            JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
+                    .writeValue(out, request);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot encode bounded Paimon catalog request", failure);
+        }
+        return new PaimonCatalogProposal(parent.tableId(), parent.branch(), parent.scope(), parent.revision(),
+                parent.snapshotId(), seal.journalFingerprint(), seal.requestSha256(), out.toByteArray(),
+                closure.objects.digest(parent.scope()));
+    }
+
+    /** Bind metadata access by the prospective writer to the original typed handle, before any prepare exists. */
+    public static void verifyPlannedAppend(JournalIntent intent, SourceCatalogDeclaration declaration,
+            org.pangrova.protocol.catalog.PaimonRetainedPublication.Root root, UUID revision, long snapshot) {
+        var handle = journalHandle(intent, declaration);
+        if (!supportsJournal(intent, root.branch()) || !matchesHandle(handle, intent, root.tableUuid(),
+                root.scope().tableRoot(), root.schemaFingerprint())
+                || intent.baseSnapshotId() != (snapshot == 0 ? -1 : snapshot)
+                || handle.authoritativeAppend().filter(selected -> !selected.root().equals(root)
+                        || !selected.revision().equals(revision) || selected.snapshot() != snapshot).isPresent()) {
+            throw new IllegalArgumentException("Paimon append parent is not the original journaled table");
+        }
+    }
+
+    /** Revalidates authoritative journal bytes and catalog-held schema, not a caller's reconstructed handle. */
+    public static void verifyJournalTarget(JournalIntent intent, PaimonCatalogProposal proposal,
+            SourceCatalogDeclaration expected, long schemaId, String schemaFingerprint,
+            java.util.Optional<org.pangrova.protocol.catalog.PaimonAcceptedRequest> originalParent) {
+        var handle = journalHandle(intent, expected);
+        var request = JsonSerdeUtil.fromJson(new String(proposal.requestWire(), StandardCharsets.UTF_8),
+                CommitTableRequest.class);
+        var target = originalParent(proposal);
+        var snapshot = Objects.requireNonNull(request.getSnapshot());
+        String expectedBase = originalParent.map(parent -> PaimonOriginalAppendParent.from(target,
+                parent.accepted().root(), schemaFingerprint, originalParent).snapshotUuid()).orElse(null);
+        requireSdkBase(target, expectedBase, request.getBaseSnapshotUuid(), snapshot);
+        if (!supportsJournal(intent, target.branch()) || snapshot.commitKind() != Snapshot.CommitKind.APPEND
+                || !matchesHandle(handle, intent, target.tableId(), target.tableRoot(), schemaFingerprint)
+                || schemaId != snapshot.schemaId() || !target.tableId().toString().equals(request.getTableId())
+                || handle.authoritativeAppend().filter(selected -> !selected.revision().equals(target.revision())
+                        || selected.snapshot() != target.snapshotId()).isPresent()
+                || !proposal.requestDigest().equals(requestDigest(request))
+                || !matchesSnapshot(intent, target, proposal, snapshot)) {
+            throw new IllegalArgumentException("Prepared Paimon request differs from its authoritative write target");
+        }
+    }
+
+    private static PaimonOutputTableHandle journalHandle(JournalIntent intent, SourceCatalogDeclaration expected) {
+        var wire = PaimonWriteLifecycle.parseWriteBinding(intent.outputWire());
+        var bound = wire.getConnector();
+        var catalog = bound.getCatalog();
+        var output = bound.getOutputHandle();
+        if (!wire.hasConnector() || !"paimon".equals(catalog.getConnectorProvider())
+                || !expected.deployment().catalog().equals(catalog.getCatalogName())
+                || expected.deployment().revision() != catalog.getCatalogRevision()
+                || !expected.deployment().incarnation().equals(catalog.getCatalogIncarnationId())
+                || !"paimon".equals(expected.provider())
+                || !CatalogDeploymentFingerprint.matches(catalog.getConfigurationFingerprint(), expected)
+                || !ProtocolChecksums.sha256(output.getPayload()).equals(output.getPayloadChecksum())) {
+            throw new IllegalArgumentException("Unsupported or stale Paimon catalog journal deployment");
+        }
+        return PaimonWriteLifecycle.boundHandle(wire);
+    }
+
+    private static boolean supportsJournal(JournalIntent intent, String branch) {
+        return "main".equals(branch) && "INSERT".equals(intent.writeMode()) && intent.ordinary();
+    }
+
+    private static boolean matchesHandle(PaimonOutputTableHandle handle, JournalIntent intent,
+            UUID tableId, String location, String schemaFingerprint) {
+        return handle.tableUuid().equals(tableId.toString()) && handle.tableLocation().equals(location)
+                && handle.targetTable().orElseThrow().toString().equals(intent.tableName())
+                && handle.schemaFingerprint().equals(schemaFingerprint) && handle.writeMode().equals(intent.writeMode())
+                && handle.baseSnapshotId() == intent.baseSnapshotId();
+    }
+
+    private static boolean matchesSnapshot(JournalIntent intent, Head target, PaimonCatalogProposal proposal,
+            Snapshot snapshot) {
+        return snapshot.version() == 3 && snapshot.id() == target.snapshotId() + 1
+                && intent.commitFingerprint().equals(snapshot.commitUser()) && attests(target, proposal, snapshot);
+    }
+
+    static boolean attests(Head original, PaimonCatalogProposal proposal, Snapshot snapshot) {
+        return snapshot.properties() != null
+                && Sha256Digests.equalSha256(original.commitment(), snapshot.properties().get(PARENT))
+                && Sha256Digests.equalSha256(proposal.membershipDigest(), snapshot.properties().get(MEMBERS));
+    }
+
+    static Head originalParent(PaimonCatalogProposal proposal) {
+        return new Head(proposal.tableUuid(), proposal.branch(), proposal.scope().tableRoot(),
+                proposal.scope().namespaceId(), proposal.parentRevision(), proposal.parentSnapshot());
+    }
+
+    private static final class BoundedRequest extends java.io.ByteArrayOutputStream {
+        @Override public synchronized void write(int value) {
+            limit(1);
+            super.write(value);
+        }
+
+        @Override public synchronized void write(byte[] bytes, int start, int length) {
+            limit(length);
+            super.write(bytes, start, length);
+        }
+
+        private void limit(int amount) {
+            if (amount < 0 || amount > PaimonCatalogProposal.MAX_WIRE_BYTES - count) {
+                throw new IllegalArgumentException("Paimon catalog request exceeds the retained wire limit");
+            }
+        }
+    }
+
+    /** A current SDK snapshot has its own generated UUID, writer identity and explicitly authored append operation. */
+    static String requireSdkIdentity(Snapshot snapshot) {
+        Objects.requireNonNull(snapshot, "Paimon SDK snapshot");
+        if (snapshot.version() != 3 || !canonicalUuid(snapshot.uuid())
+                || snapshot.operation() != Snapshot.Operation.WRITE
+                || snapshot.commitKind() != Snapshot.CommitKind.APPEND
+                || snapshot.writerVersion() == null || snapshot.writerVersion().isBlank()) {
+            throw new IllegalArgumentException("Expected a current SDK-authored ordinary append snapshot");
+        }
+        return snapshot.uuid();
+    }
+
+    static void requireParentUuid(Head planned, String expectedBase) {
+        if (planned.snapshotId() == 0 ? expectedBase != null : !canonicalUuid(expectedBase)) {
+            throw new IllegalArgumentException("Paimon original parent has no exact SDK snapshot UUID");
+        }
+    }
+
+    static void requireSdkBase(Head planned, String expectedBase, String suppliedBase, Snapshot snapshot) {
+        requireParentUuid(planned, expectedBase);
+        String created = requireSdkIdentity(snapshot);
+        if (!Objects.equals(expectedBase, suppliedBase) || created.equals(expectedBase)) {
+            throw new IllegalArgumentException("Paimon SDK base UUID differs from the original accepted parent");
+        }
+    }
+
+    private static boolean canonicalUuid(String value) {
+        if (value == null) return false;
+        try {
+            return UUID.fromString(value).toString().equals(value);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    static void requireUnmarked(Snapshot sdk) {
+        if (sdk.properties() != null && sdk.properties().keySet().stream().anyMatch(key -> key.startsWith(PREFIX))) {
+            throw new IllegalArgumentException("The SDK append supplied reserved catalog ownership properties");
+        }
+    }
+
+    static Snapshot mark(Snapshot sdk, Map<String, String> evidence) {
+        requireUnmarked(sdk);
+        var properties = new HashMap<String, String>();
+        if (sdk.properties() != null) properties.putAll(sdk.properties());
+        properties.putAll(evidence);
+        return copy(sdk, Map.copyOf(properties));
+    }
+
+    static Snapshot unmarked(Snapshot sdk) {
+        var properties = new HashMap<String, String>();
+        if (sdk.properties() != null) properties.putAll(sdk.properties());
+        properties.remove(PARENT);
+        properties.remove(MEMBERS);
+        return copy(sdk, properties.isEmpty() ? null : Map.copyOf(properties));
+    }
+
+    private static Snapshot copy(Snapshot s, Map<String, String> properties) {
+        // The pinned official Snapshot v3 constructor preserves every other SDK field, including nullable counters.
+        return new Snapshot(s.version(), s.uuid(), s.id(), s.schemaId(), s.baseManifestList(), s.baseManifestListSize(),
+                s.deltaManifestList(), s.deltaManifestListSize(), s.changelogManifestList(),
+                s.changelogManifestListSize(), s.indexManifest(), s.commitUser(), s.writerVersion(),
+                s.commitIdentifier(), s.commitKind(), s.timeMillis(),
+                s.totalRecordCount(), s.deltaRecordCount(), s.changelogRecordCount(), s.watermark(), s.statistics(),
+                properties, s.nextRowId(), s.operation());
+    }
+
+    /** These properties travel inside the SDK snapshot without adding a second pointer. */
+    public static Map<String, String> properties(Head planned, Membership members) {
+        return Map.of(PARENT, planned.commitment(), MEMBERS, members.objects.digest(planned.scope()));
+    }
+
+    /**
+     * Run under the lock/CAS on the AUTHORITY'S pointer and write claim; validate the original
+     * journal fingerprint and independently derived closure, not just request-provided markers.
+     * The owner must atomically retain the exact request, membership and next pointer, and check
+     * current deployment, schema, permission and non-aborted execution before publication.
+     */
+    static void requireApplicable(Head current, Claim authoritativeClaim, Membership actualMembers,
+            CommitTableRequest request) {
+        Snapshot snapshot = Objects.requireNonNull(request.getSnapshot());
+        var expected = properties(current, actualMembers);
+        if (!current.tableId().toString().equals(request.getTableId())
+                || !authoritativeClaim.journalFingerprint().equals(snapshot.commitUser()) || snapshot.version() != 3
+                || !authoritativeClaim.requestSha256().equals(requestDigest(request))
+                || snapshot.id() != Math.addExact(current.snapshotId(), 1)
+                || !roots(current, snapshot).equals(actualMembers.immediate) || snapshot.properties() == null
+                || !snapshot.properties().entrySet().containsAll(expected.entrySet())) {
+            throw new IllegalStateException("Stale or unverified catalog snapshot publication");
+        }
+        String created = requireSdkIdentity(snapshot);
+        requireParentUuid(current, request.getBaseSnapshotUuid());
+        if (created.equals(request.getBaseSnapshotUuid())) {
+            throw new IllegalArgumentException("Paimon SDK snapshot UUID must differ from its original parent");
+        }
+    }
+
+    // These are the direct links in the pinned SDK's Snapshot v3. Descendants still
+    // require a trusted format traversal; accepting a caller's list of keys is not a traversal.
+    private static Map<String, Long> roots(Head head, Snapshot snapshot) {
+        if (snapshot.version() != 3 || snapshot.schemaId() < 0) {
+            throw new IllegalArgumentException("Unsupported Paimon snapshot metadata version");
+        }
+        var result = new HashMap<String, Long>();
+        String schema = new org.apache.paimon.schema.FileSystemSchemaManager(null,
+                new org.apache.paimon.fs.Path(head.tableRoot()), head.branch()).toSchemaPath(snapshot.schemaId())
+                .toString();
+        result.put(schema, -1L);
+        String manifests = head.tableRoot() + "/" + org.apache.paimon.utils.FileStorePathFactory.MANIFEST_PATH + "/";
+        root(result, manifests, snapshot.baseManifestList(), snapshot.baseManifestListSize());
+        root(result, manifests, snapshot.deltaManifestList(), snapshot.deltaManifestListSize());
+        if (snapshot.changelogManifestList() != null) {
+            root(result, manifests, snapshot.changelogManifestList(), snapshot.changelogManifestListSize());
+        } else if (snapshot.changelogManifestListSize() != null) {
+            throw new IllegalArgumentException("Missing changelog manifest-list root");
+        }
+        if (snapshot.indexManifest() != null) root(result, manifests, snapshot.indexManifest(), null);
+        if (snapshot.statistics() != null) {
+            root(result, head.tableRoot() + "/" + org.apache.paimon.utils.FileStorePathFactory.STATISTICS_PATH + "/",
+                    snapshot.statistics(), null);
+        }
+        return result;
+    }
+
+    private static void root(Map<String, Long> roots, String directory, String name, Long size) {
+        checkedBytes(name);
+        if (name.contains("/") || (size != null && size < 0)
+                || roots.putIfAbsent(directory + name, size == null ? Long.valueOf(-1L) : size) != null) {
+            throw new IllegalArgumentException("Ambiguous or invalid Paimon snapshot root");
+        }
+    }
+
+    private static byte[] checkedBytes(String text) {
+        if (text == null || text.isBlank() || text.length() > MAX_TEXT || text.indexOf('\0') >= 0
+                || !StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
+            throw new IllegalArgumentException("Invalid catalog identity component");
+        }
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void field(MessageDigest hash, byte[] bytes) {
+        hash.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+        hash.update(bytes);
+    }
+}

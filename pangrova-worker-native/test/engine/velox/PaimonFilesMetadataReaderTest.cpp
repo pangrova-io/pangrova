@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unistd.h>
 
 #include "TestMemoryHelper.h"
@@ -149,6 +151,30 @@ TEST_P(PaimonFilesMetadataReaderTest, ProjectsSelectedColumnsWithoutChangingActi
   ASSERT_NE(batch, nullptr);
   EXPECT_EQ(batch->size(), oracle["rows"].size());
   EXPECT_EQ(input.next(100), nullptr);
+}
+
+TEST_P(PaimonFilesMetadataReaderTest, ProjectsPhysicalPartitionGroupingFromTheRetainedManifest) {
+  auto schema = folly::parseJson(context.schemas(0).schema_json());
+  schema["partitionDefaultName"] = "missing";
+  context.mutable_schemas(0)->set_schema_json(folly::toJson(schema));
+  auto input = reader(ROW({"partition_identity", "partition_label", "total_buckets", "file_path"},
+      {VARBINARY(), VARCHAR(), INTEGER(), VARCHAR()}));
+  std::unordered_map<std::string, std::string> groups;
+  size_t count = 0;
+  while (auto batch = input.next(1)) {
+    const auto raw = batch->childAt(0)->asFlatVector<StringView>()->valueAt(0).str();
+    const auto label = batch->childAt(1)->asFlatVector<StringView>()->valueAt(0).str();
+    const auto uri = batch->childAt(3)->asFlatVector<StringView>()->valueAt(0).str();
+    auto match = std::find_if(oracle["rows"].begin(), oracle["rows"].end(),
+        [&](const auto& row) { return row["file_path"].asString() == uri; });
+    ASSERT_NE(match, oracle["rows"].end());
+    const auto sdk = (*match)["partition"].asString();
+    EXPECT_EQ(label, "region=" + sdk.substr(1, sdk.size() - 2));
+    EXPECT_EQ(batch->childAt(2)->asFlatVector<int32_t>()->valueAt(0), 1);
+    EXPECT_EQ(groups.emplace(raw, label).first->second, label);
+    ++count;
+  }
+  EXPECT_EQ(count, oracle["rows"].size());
 }
 
 TEST_P(PaimonFilesMetadataReaderTest, RejectsUnresolvedAndDuplicateSelectedIdentities) {

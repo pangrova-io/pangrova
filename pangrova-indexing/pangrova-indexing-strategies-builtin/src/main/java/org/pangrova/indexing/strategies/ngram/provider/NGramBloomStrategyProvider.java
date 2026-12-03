@@ -20,7 +20,7 @@ import java.util.Map;
 /**
  * N-gram bloom filter strategy for substring (LIKE '%abc%') matching.
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code ngram.size} — n-gram size (default 3)</li>
  *   <li>{@code ngram.expected_entries} — expected distinct n-grams (default 50000)</li>

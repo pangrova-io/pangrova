@@ -14,7 +14,7 @@ import java.util.UUID;
  * <p>Policy adapters live outside the table control plane and must not reach
  * into catalog registration or table-control services directly. This port is
  * the narrow surface they consume: stable {@code table_id}, lifecycle state,
- * current catalog deployment, and governance bindings.</p>
+ * current catalog deployment, and policy assignments.</p>
  */
 @Internal
 public interface TablePolicyAuthority {
@@ -29,11 +29,11 @@ public interface TablePolicyAuthority {
      * Validates that policy may bind here: the table must be controlled, ACTIVE,
      * and deployed by the current catalog incarnation.
      */
-    TableControlRecord requireBindable(String catalog, String schema, String table);
+    TableControlRecord requireAssignableTable(String catalog, String schema, String table);
 
     /** Rejects a record whose catalog deployment is no longer current. */
     void requireCurrentCatalog(TableControlRecord record, String operation);
 
-    /** Lists governance bindings captured for an already resolved identity. */
-    List<GovernanceBinding> bindingsFor(UUID tableId);
+    /** Lists policy assignments captured for an already resolved identity. */
+    List<TablePolicyAssignment> assignmentsFor(UUID tableId);
 }

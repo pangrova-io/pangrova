@@ -3,9 +3,11 @@ package org.pangrova.connector.lance;
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.protocol.source.SourceCleanupCodec;
 import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
@@ -44,10 +46,12 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
             mc(minio, "mb", "--with-lock", "store/" + BUCKET);
             mc(minio, "version", "enable", "store/" + BUCKET);
 
-            var fixture = new LanceManagedSourceFixture("versioned-" + UUID.randomUUID(), WAREHOUSE,
-                    (uri, ref) -> readVersion(minio, key(uri, ref.getRelativeObjectKey()), ref.getS3VersionId()));
             String endpoint = new URI("http", null, minio.getHost(), minio.getMappedPort(9000),
                     null, null, null).toString();
+            var fixture = new LanceManagedSourceFixture("versioned-" + UUID.randomUUID(), WAREHOUSE,
+                    Map.of("native.storage.s3.endpoint", endpoint, "native.storage.s3.region", "us-east-1",
+                            "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "false"),
+                    (uri, ref) -> readVersion(minio, key(uri, ref.getRelativeObjectKey()), ref.getS3VersionId()));
             var binding = ObjectStoreExecutionBinding.newBuilder().setCatalog(fixture.catalog())
                     .setWarehouseUri(WAREHOUSE).setTenantId(LanceManagedSourceFixture.TENANT)
                     .setS3(S3ExecutionSettings.newBuilder().setEndpoint(endpoint).setRegion("us-east-1")
@@ -78,15 +82,22 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
                 assertThat(object.getRelativePath()).isEqualTo(sidecar.getRelativeObjectKey());
                 assertThat(object.getS3VersionId()).isEqualTo(original);
             });
+            assertThat(request.hasExactReceiptSha256()).isTrue();
+            assertThat(request.getExactRevisionsList()).singleElement().satisfies(receipt -> {
+                assertThat(receipt.getRevision().getVersionId()).isEqualTo(original);
+                assertThat(receipt.getWinnerSha256()).isEqualTo(sidecar.getSha256());
+            });
+            assertThatThrownBy(() -> sdk.nativeCleanupPage(request)).hasMessageContaining("shared filesystem");
+            assertThat(versions(minio, path)).hasSize(3);
             var wrongVersion = List.of(new SourceObjectPage.ObjectReference(sidecar.getRelativeObjectKey(),
                     sidecar.getSizeBytes(), SourceObjectPurpose.WINNER_SIDECAR, replacement));
             var wrongReceipt = new SourceCleanupBatch(allocation.executionId(), request.getCommitFingerprint(),
                     request.getCleanupId(), URI_TABLE, wrongVersion, SourceObjectPage.digest(wrongVersion));
             assertThatThrownBy(() -> fixture.authority().completeCleanup(
                     fixture.reservation(allocation.executionId()), wrongReceipt))
-                    .hasMessageContaining("differs from its authoritative reservation");
+                    .hasMessageContaining("differs from its original winner receipt");
             mc(minio, "legalhold", "set", "--version-id", original, path);
-            assertThatThrownBy(() -> sdk.cleanupPage(request)).hasMessageContaining("Exact S3 DELETE");
+            assertThatThrownBy(() -> sdk.cleanupPage(request)).hasMessageContaining("reclaim");
             assertThat(versions(minio, path)).hasSize(3).containsEntry(original, false);
             assertThat(fixture.cleanupRequest(allocation.executionId()).orElseThrow().getCleanupId())
                     .isEqualTo(request.getCleanupId());
@@ -94,16 +105,42 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
             var result = sdk.cleanupPage(request);
             assertThat(result.getSdkJoined()).isTrue();
             assertThat(result.getDeletedCount()).isEqualTo(1);
+            var firstAbsence = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(request), result);
+            assertThat(firstAbsence.observations()).singleElement().satisfies(evidence -> {
+                assertThat(evidence.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+                assertThat(evidence.revision().versionId()).isEqualTo(original);
+            });
             assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
             assertThat(readVersion(minio, path, replacement)).isEqualTo(written);
             // Simulate loss of the first clean-up reply before PostgreSQL acknowledges it.
             var retry = fixture.cleanupRequest(allocation.executionId()).orElseThrow();
             assertThat(retry.getCleanupId()).isEqualTo(request.getCleanupId());
-            fixture.completeCleanup(allocation.executionId(), sdk.cleanupPage(retry));
+            var retried = sdk.cleanupPage(retry);
+            var retryAbsence = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(retry), retried);
+            assertThat(retryAbsence.observations().get(0).observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
+            fixture.completeCleanup(allocation.executionId(), retried);
+            requireDurableAbsence(fixture, retry.getCleanupId(), original, retryAbsence.sha256());
             assertThat(fixture.cleanupRequest(allocation.executionId())).isEmpty();
             assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
             try (var allocator = new RootAllocator()) {
                 assertThat(sdk.read(accepted, allocator)).containsExactly(List.of(7), List.of(11));
+            }
+        }
+    }
+
+    private static void requireDurableAbsence(LanceManagedSourceFixture fixture, String cleanupId,
+            String originalVersion, String sha256) throws Exception {
+        try (var connection = fixture.dataSource().getConnection(); var statement = connection.prepareStatement("""
+                SELECT p.absence_sha256,m.version_id,m.observation FROM managed_source_complete_absence_proofs p
+                JOIN managed_source_cleanup_absence_members m USING(cleanup_id) WHERE p.cleanup_id=?
+                """)) {
+            statement.setString(1, cleanupId);
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo(sha256);
+                assertThat(result.getString(2)).isEqualTo(originalVersion);
+                assertThat(result.getString(3)).isEqualTo("ALREADY_ABSENT");
+                assertThat(result.next()).isFalse();
             }
         }
     }

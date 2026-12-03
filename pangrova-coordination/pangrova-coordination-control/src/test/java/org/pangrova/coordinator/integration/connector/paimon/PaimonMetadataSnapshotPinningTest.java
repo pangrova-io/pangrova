@@ -17,7 +17,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.paimon.PaimonMetadata;
 import org.pangrova.connector.paimon.PaimonSplitRegistry;
 import org.pangrova.coordinator.task.TestConnectorQuery;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.nio.file.Path;
@@ -120,7 +120,7 @@ class PaimonMetadataSnapshotPinningTest {
         });
     }
 
-    private ConnectorReadBinding bind(TestConnectorQuery query) {
+    private ConnectorReadSelection bind(TestConnectorQuery query) {
         var session = query.session("test_catalog", "db");
         return metadata.bindRead(session, metadata.getTableHandle(session, new SchemaTableName("db", "orders")));
     }

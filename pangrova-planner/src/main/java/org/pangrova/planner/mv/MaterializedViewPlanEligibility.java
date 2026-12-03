@@ -19,7 +19,7 @@ import org.apache.calcite.sql.SqlKind;
  *
  * <p>Transparent rewrite is enabled only for deterministic SPJG definitions
  * with decomposable aggregates. Everything else is rejected before Calcite
- * substitution runs; there is no best-effort fallback.
+ * substitution runs; there is no best-effort fallback.</p>
  */
 public final class MaterializedViewPlanEligibility {
 

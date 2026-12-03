@@ -22,7 +22,7 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  *
  * <p>A capture row is exact commit evidence. Without it, only an aborted write
  * journal or a proven-absent candidate table counts as uncommitted; every other
- * observation stays ambiguous so the candidate remains quarantined.
+ * observation stays ambiguous so the candidate remains quarantined.</p>
  */
 public final class NativeCommitRecovery implements CommitRecovery {
 

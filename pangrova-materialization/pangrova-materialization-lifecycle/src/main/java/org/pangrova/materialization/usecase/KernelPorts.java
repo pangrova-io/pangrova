@@ -17,7 +17,7 @@ import org.pangrova.materialization.api.port.SourceSnapshotPinner;
  * Complete set of collaborators of the materialization kernel.
  *
  * <p>Grouped so the use-case service has one explicit dependency surface: every
- * port must be supplied by the application wiring and none may be optional.
+ * port must be supplied by the application wiring and none may be optional.</p>
  *
  * @param repository durable authority
  * @param catalog published read model

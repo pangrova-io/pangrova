@@ -86,7 +86,11 @@ public final class TaskCancelRetrier {
         try {
             var retained = taskTracker.executionDrainReceipt(taskId);
             if (retained.filter(report -> report.getAttempt().getQueryOrJobId().equals(target.queryId())).isPresent()) {
-                return pendingCancels.remove(taskId, target);
+                // Physical receipt is not observer completion. A rejected
+                // durable consumer must be retried from the same receipt,
+                // without sending another cancellation to the Worker.
+                return taskTracker.retryRetainedExecutionDrain(taskId, target.queryId())
+                        && pendingCancels.remove(taskId, target);
             }
             var request = requireIssuedRequest(taskId);
             if (!request.taskRequest().getAttempt().getQueryOrJobId().equals(target.queryId())) {
@@ -95,6 +99,7 @@ public final class TaskCancelRetrier {
             SchedulerCancelResult result = dispatcher.cancelTask(request, target.workerHost(), target.httpPort());
             if (result.isSuccess()) {
                 taskTracker.recordExecutionDrain(request, result.executionDrainReceipt());
+                if (!taskTracker.retryRetainedExecutionDrain(taskId, target.queryId())) return false;
                 pendingCancels.remove(taskId, target);
                 LOG.info("event=cancel_retry_success queryId={} taskId={}", target.queryId(), taskId);
                 return true;

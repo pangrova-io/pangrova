@@ -22,7 +22,7 @@ import java.util.TreeSet;
 /**
  * Prefix index strategy for prefix-based string matching (LIKE 'abc%').
  *
- * <p>Properties:
+ * <p>Properties:</p>
  * <ul>
  *   <li>{@code prefix.length} — prefix truncation length (default 8)</li>
  * </ul>
@@ -77,7 +77,18 @@ public final class PrefixStrategyProvider implements IndexStrategyProvider {
         if (!pattern.endsWith("%") || pattern.indexOf('%') != pattern.length() - 1) {
             return IndexEvalResult.UNKNOWN;
         }
-        String searchPrefix = pattern.substring(0, pattern.length() - 1);
+        // The predicate does not carry an escape character. Do not infer
+        // literal text from a possibly escaped pattern. '_' matches one SQL
+        // character, so only the part preceding its first occurrence is proven.
+        if (pattern.indexOf('\\') >= 0) {
+            return IndexEvalResult.UNKNOWN;
+        }
+        int wildcard = pattern.indexOf('_');
+        int literalLength = wildcard < 0 ? pattern.length() - 1 : wildcard;
+        if (literalLength == 0) {
+            return IndexEvalResult.UNKNOWN;
+        }
+        String searchPrefix = pattern.substring(0, literalLength);
         int prefixLen = prefixData.prefixLength();
         String truncated = searchPrefix.length() > prefixLen
                 ? searchPrefix.substring(0, prefixLen) : searchPrefix;

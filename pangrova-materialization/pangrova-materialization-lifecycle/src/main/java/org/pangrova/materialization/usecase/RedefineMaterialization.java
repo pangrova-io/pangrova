@@ -10,7 +10,7 @@ import org.pangrova.materialization.api.domain.Principal;
  *
  * <p>Redefinition records a new immutable definition revision and advances the
  * object header; the currently published generation keeps serving reads until
- * the next refresh publishes the new definition.
+ * the next refresh publishes the new definition.</p>
  *
  * @param object target object
  * @param requester principal issuing the command

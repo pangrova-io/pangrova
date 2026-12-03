@@ -3,7 +3,6 @@ package org.pangrova.coordinator.indexing.lifecycle;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import java.util.ServiceLoader;
-import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -427,11 +426,9 @@ class CommitLogPollerDeduplicationTest {
             return Set.of();
         }
         @Override public List<IndexFileMapping> getIndexFileMappings(String id) { return List.of(); }
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(
-                List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {}
-        @Override public List<String> filterUnindexedFiles(
-                String id, List<String> paths) { return List.of(); }
+
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
         @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}

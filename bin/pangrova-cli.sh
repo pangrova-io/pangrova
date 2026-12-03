@@ -40,6 +40,94 @@ Connection Options:
   --output <path>           New batch result output file (default: stdout)
   --execution-receipt <path> New JSON receipt after FINISHED and result consumption
 
+Durable SQL Session Options:
+  --sql-session-action <open|head|receipt|close>
+                           Execute one standalone lifecycle operation (JSON stdout)
+  --sql-session-id <uuid>  Exact session identity for head, receipt, close or selected SQL
+  --sql-session-lifetime-ms <milliseconds>
+                           Open-only lifetime (1000 through 86400000)
+  --query-id <id>          Exact query ID (SET receipt or diagnostics action)
+  --timezone <zone>        Optional timezone default for open
+  --locale <tag>           Optional locale default for open
+  --idempotency-key <key>  Retained key for open or selected SQL batch
+  --sql-session-revision <revision>
+                           Exact revision for selected SQL; requires --file, session ID and key
+
+Detached Query Job Options:
+  --query-job-action <submit|status|cancel|await|consume>
+                           One owner-bound job operation (JSON stdout)
+  --query-job-receipt <path>
+                           Private durable submission receipt (new on submit)
+  --query-job-timeout <duration>
+                           Status deadline (default: 30s); required for await/consume
+  --query-job-target <terminal|drained>
+                           Explicit await milestone, not result consumption
+  --query-job-output <path>
+                           Consume-only dedicated new Arrow IPC result file
+                           Submit uses --file and optional exact session selection
+
+Query Diagnostics Options:
+  --query-diagnostics-action <history|profile>
+                           Observe one exact query's diagnostics (JSON stdout)
+  --query-id <id>          Exact query identity; no receipt recovery or SQL execution
+  --query-profile-source <current|history>
+                           Required for profile only; stdout omits the original SQL
+
+Dataset Metadata Options:
+  --dataset-action status  Observe one exact logical Dataset version (JSON stdout)
+  --dataset-catalog <name> --dataset-schema <name> --dataset-name <name>
+                           Exact Dataset identity (no default or latest selection)
+  --dataset-version <n>    Positive signed 64-bit version; no read lease is opened
+
+Stage Import Options:
+  --stage-import-action <submit|status|sources|cancel|await>
+                           Execute one standalone authorized Stage job action (JSON stdout)
+  --stage-import-request <path>
+                           Submit-only canonical Stage intent JSON file (caller retains exact UUID)
+  --stage-import-id <uuid>  Exact job ID for status, sources, cancel or await
+  --stage-source-offset <n> Source ordinal offset (default: 0)
+  --stage-source-limit <n>  One page (default: 64, maximum: 128)
+  --stage-import-timeout <duration>
+                           Await-only explicit deadline; no implicit cancellation
+
+FILE Operation Options:
+  --file-action <metadata|stat|list|download|upload|abort-upload|delete|presign|stage-url>
+                           One authorized FILE operation (JSON stdout), no SQL execution
+  --file-kind <stages|volumes>
+  --file-catalog <name> --file-schema <name> --file-space <name>
+                           Exact logical FILE space identity
+  --file-path <relative>   Exact relative FILE object path
+  --file-prefix <relative> Listing prefix (default: root)
+  --file-page-size <n>     One bounded page, 1 through 1000 (default: 1000)
+  --file-page-token <token> Exact continuation from the prior page
+  --file-destination <path> Dedicated local download file (new by default)
+  --file-checkpoint <path> Canonical durable download progress receipt
+  --file-resume <true|false> Explicit download/multipart resume (default: false)
+  --file-window-bytes <n> Confirmed download window, at most 64 MiB
+  --file-source <path>    Existing stable local upload file
+  --file-upload-mode <single|multipart>
+                           Explicit upload protocol (single: binary, no resume)
+  --file-content-type <mime>
+                           Explicit multipart MIME; single is application/octet-stream
+  --file-upload-receipt <path>
+                           Required private multipart receipt; explicit abort also uses it
+  --file-result-receipt <path>
+                           Optional new durable actual FileVersion after upload completion
+  --file-version-receipt <path>
+                           Required observed FileVersion for exact delete (no fresh stat)
+  --file-url-mode <read|write>
+                           Explicit provider bearer URL mode
+  --file-url-ttl <seconds> Requested provider URL lifetime (1–604800, default: 120)
+  --file-worker-origins <uri[,uri...]>
+                           Explicit reachable Worker HTTPS origins
+  --file-worker-ca <path> Independent Worker PEM trust roots
+  --file-allow-plain-http <true|false>
+                           Explicit development-only plaintext Worker (default: false)
+  --file-timeout <duration> Worker transfer deadline (default: 30s)
+  --file-chunk-bytes <n>   Bounded FILE data chunk, at most 8 MiB (default: 1 MiB)
+
+Standalone lifecycle and FILE actions cannot be combined with unrelated actions or batch-output options.
+Detached query submit uses --file without executing the synchronous batch shell.
 All options are passed through to PangrovaCli.
 
 Environment Variables:
@@ -56,6 +144,8 @@ Examples:
   $(basename "$0") --host localhost --port 8080 --catalog my_iceberg
   $(basename "$0") --catalog my_iceberg --schema main --query-timeout 30m
   $(basename "$0") --file q01.sql --output results.txt --execution-receipt execution.json
+  $(basename "$0") --sql-session-action open --sql-session-lifetime-ms 300000 --idempotency-key open-job
+  $(basename "$0") --sql-session-action head --sql-session-id <session-uuid>
   PANGROVA_COORDINATOR_URL=http://coordinator:8080 $(basename "$0") --catalog my_iceberg
 EOF
     exit 0

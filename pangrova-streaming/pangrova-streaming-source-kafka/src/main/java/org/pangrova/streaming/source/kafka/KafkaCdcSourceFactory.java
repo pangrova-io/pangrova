@@ -10,9 +10,11 @@ import java.util.Map;
 
 /** Creates a dedicated byte-record Kafka consumer with publication-controlled offset commits. */
 public final class KafkaCdcSourceFactory implements CdcSourceFactory {
+    static final String IDENTIFIER = "kafka";
+
     @Override
     public String identifier() {
-        return "kafka";
+        return IDENTIFIER;
     }
 
     @Override
@@ -29,6 +31,7 @@ public final class KafkaCdcSourceFactory implements CdcSourceFactory {
         }
         validateDeserializer(properties, ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG);
         validateDeserializer(properties, ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
+        KafkaCdcSourceReader.initialPolicy(properties);
         if (!"false".equalsIgnoreCase(properties.getOrDefault("enable.auto.commit", "false"))) {
             throw new IllegalArgumentException("Kafka CDC requires enable.auto.commit=false");
         }
@@ -51,10 +54,22 @@ public final class KafkaCdcSourceFactory implements CdcSourceFactory {
 
     @Override
     public CdcSourceReader open(String checkpointId, Map<String, String> properties) {
+        var source = sourceConfig(checkpointId, properties);
+        return new KafkaCdcSourceReader(
+                source.bootstrapServers(), source.topic(), source.groupId(), source.properties());
+    }
+
+    private SourceConfig sourceConfig(String checkpointId, Map<String, String> properties) {
         validate(properties);
         var kafka = new HashMap<>(properties);
         String topic = kafka.remove("topic");
-        return new KafkaCdcSourceReader(kafka.get("bootstrap.servers"), topic,
+        return new SourceConfig(kafka.get("bootstrap.servers"), topic,
                 kafka.getOrDefault("group.id", "pangrova-cdc-" + checkpointId), kafka);
+    }
+
+    private record SourceConfig(String bootstrapServers, String topic, String groupId, Map<String, String> properties) {
+        SourceConfig {
+            properties = Map.copyOf(properties);
+        }
     }
 }

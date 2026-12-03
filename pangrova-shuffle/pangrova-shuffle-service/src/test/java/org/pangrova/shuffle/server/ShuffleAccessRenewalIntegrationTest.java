@@ -77,7 +77,7 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
         store = PostgresShuffleStore.create(config().database());
         authority = ShuffleCapabilityAuthority.testing(SECRET);
         engine = new ShuffleServiceEngine(config(), store, store.batchStore(),
-                S3ShuffleObjectStorage.testing(s3Client(), "unused", "renewal"),
+                ShuffleStorageFixture.open(s3Client(), "unused", "renewal"),
                 authority, Clock.systemUTC());
         engine.register(registration());
     }
@@ -193,7 +193,7 @@ class ShuffleAccessRenewalIntegrationTest extends ContainerTestBase {
                 .setTaskAttempt(attempt()).setPreviousCapability(previous).build();
         PostgresShuffleStore futureStore = PostgresShuffleStore.create(config().database());
         try (ShuffleServiceEngine future = new ShuffleServiceEngine(config(), futureStore,
-                futureStore.batchStore(), S3ShuffleObjectStorage.testing(s3Client(),
+                futureStore.batchStore(), ShuffleStorageFixture.open(s3Client(),
                         "unused", "renewal"), authority,
                 Clock.offset(Clock.systemUTC(), Duration.ofSeconds(2)))) {
             assertThatThrownBy(() -> future.renewAccess(read, false))

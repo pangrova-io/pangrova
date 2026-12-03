@@ -40,15 +40,15 @@ import io.grpc.ManagedChannelBuilder;
  * <p>The lookup cache has independently configured idle retention and size. Eviction retires an
  * owner; an active RPC lease keeps its channel alive. Worker-wide admission counts creating, cached
  * and retired channels until their actual termination. These are ManagedChannel credits, not socket
- * limits.
+ * limits.</p>
  *
  * <p>When TLS is enabled, the pool configures proper certificate validation using the provided
  * trust store. Mutual TLS (mTLS) is supported when a key store is also configured. The trust-all
  * pattern is explicitly avoided — all server certificates must be validated against the configured
- * trust store.
+ * trust store.</p>
  *
  * <p>Concurrency strategy: Caffeine cache handles thread-safe access internally. Eviction callbacks
- * run outside any cache lock, so channel shutdown (I/O) never holds a lock.
+ * run outside any cache lock, so channel shutdown (I/O) never holds a lock.</p>
  */
 @ThreadSafe
 public final class RemoteShuffleClientPool implements Closeable, org.pangrova.shuffle.nativewire.NativeShuffleReaders {

@@ -11,7 +11,7 @@ import com.google.protobuf.Parser;
  * ensuring that every proto message deserialized through this codec is
  * checked against field constraints (required fields, value ranges, etc.).</p>
  *
- * <p>Usage at deserialization points:
+ * <p>Usage at deserialization points:</p>
  * <pre>{@code
  *   SplitInfo split = ValidatingProtoCodec.parseAndValidate(
  *       SplitInfo.parser(), bytes);

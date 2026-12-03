@@ -1,9 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
-import org.pangrova.connector.iceberg.IcebergMetadata;
-import org.pangrova.connector.iceberg.IcebergPageSourceProvider;
-import org.pangrova.connector.iceberg.IcebergSplitManager;
-import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
+import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.pangrova.connector.iceberg.handle.IcebergSplit;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
@@ -13,9 +10,12 @@ import org.pangrova.batch.api.page.Page;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSource;
+import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
+import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
@@ -26,6 +26,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -50,10 +51,10 @@ class IcebergWritePathIntegrationTest {
     static Path warehouse;
 
     private static Catalog catalog;
-    private static IcebergMetadata metadata;
-    private static IcebergSplitManager splitManager;
-    private static IcebergPageSinkProvider pageSinkProvider;
-    private static IcebergPageSourceProvider pageSourceProvider;
+    private static ConnectorMetadata metadata;
+    private static ConnectorSplitManager splitManager;
+    private static IcebergConnector connector;
+    private static ConnectorPageSourceProvider pageSourceProvider;
 
     private static final String CATALOG_NAME = "write_path_catalog";
     private static final String NAMESPACE = "write_db";
@@ -83,16 +84,25 @@ class IcebergWritePathIntegrationTest {
     static void setUp() {
         catalog = buildHadoopCatalog();
         createNamespace();
-        metadata = new IcebergMetadata(catalog, CATALOG_NAME);
-        splitManager = new IcebergSplitManager(CATALOG_NAME, catalog, new IcebergExpressionToSubstrait());
-        pageSinkProvider = new IcebergPageSinkProvider(catalog);
-        pageSourceProvider = new IcebergPageSourceProvider(catalog);
+        connector = new IcebergConnector(CATALOG_NAME, catalog);
+        metadata = connector.getMetadata(SESSION);
+        splitManager = connector.getSplitManager();
+        pageSourceProvider = connector.getPageSourceProvider();
+    }
+
+    @AfterAll
+    static void tearDown() throws Exception {
+        if (connector != null) {
+            connector.shutdown();
+        } else if (catalog instanceof AutoCloseable closeable) {
+            closeable.close();
+        }
     }
 
     // -- test methods --
 
     @Test
-    void insertAndReadBack_roundTrip() {
+    void insertAndReadBackRoundTrip() {
         ConnectorOutputTableHandle outputHandle = createTestTable("round_trip_table");
         writeRows(outputHandle, buildRows(0, 5));
 
@@ -103,7 +113,7 @@ class IcebergWritePathIntegrationTest {
     }
 
     @Test
-    void createTable_createsTableWithCorrectSchema() {
+    void createTableKeepsCorrectSchema() {
         createTestTable("schema_check_table");
 
         ConnectorTableHandle handle = loadTableHandle("schema_check_table");
@@ -117,7 +127,7 @@ class IcebergWritePathIntegrationTest {
     }
 
     @Test
-    void multipleAppends_allDataVisible() {
+    void multipleAppendsAllDataVisible() {
         ConnectorOutputTableHandle outputHandle = createTestTable("multi_append_table");
         writeRows(outputHandle, buildRows(0, 3));
 
@@ -131,6 +141,29 @@ class IcebergWritePathIntegrationTest {
                 .toList();
         assertRowValues(sorted.get(0), 0, "row_0", 0.0);
         assertRowValues(sorted.get(5), 5, "row_5", 5.0);
+    }
+
+    @Test
+    void independentFactoriesUseTheSameLiveCatalogForAppendAndOverwrite() {
+        var first = connector.getPageSinkProvider();
+        var second = connector.getPageSinkProvider();
+        assertThat(first).isNotSameAs(second);
+
+        String tableName = "factory_lifetime_table";
+        ConnectorOutputTableHandle output = createTestTable(tableName);
+        try (ConnectorPageSink sink = first.createPageSink(TX, SESSION, output)) {
+            appendAndCommit(sink, output, buildRows(0, 3));
+        }
+        var overwrite = metadata.beginOverwrite(SESSION, loadTableHandle(tableName));
+        try (ConnectorPageSink sink = second.createOverwritePageSink(TX, SESSION, overwrite)) {
+            appendAndCommit(sink, overwrite, buildRows(8, 10));
+        }
+        var rows = readAllRows(tableName).stream()
+                .sorted(java.util.Comparator.comparingInt(row -> (int) row.getRaw("id")))
+                .toList();
+        assertThat(rows).hasSize(2);
+        assertRowValues(rows.get(0), 8, "row_8", 8.0);
+        assertRowValues(rows.get(1), 9, "row_9", 9.0);
     }
 
     // -- setup helpers --
@@ -164,12 +197,15 @@ class IcebergWritePathIntegrationTest {
     }
 
     private void writeRows(ConnectorOutputTableHandle outputHandle, List<TypedRow> rows) {
-        try (ConnectorPageSink sink = pageSinkProvider.createPageSink(TX, SESSION, outputHandle)) {
-            Page page = new Page(List.of("id", "name", "amount"), rows);
-            sink.appendPage(page);
-            byte[] commitMetadata = sink.finishWithMetadata();
-            metadata.finishDistributedWrite(SESSION, outputHandle, List.of(commitMetadata));
+        try (ConnectorPageSink sink = connector.getPageSinkProvider().createPageSink(TX, SESSION, outputHandle)) {
+            appendAndCommit(sink, outputHandle, rows);
         }
+    }
+
+    private void appendAndCommit(ConnectorPageSink sink, ConnectorOutputTableHandle handle, List<TypedRow> rows) {
+        sink.appendPage(new Page(List.of("id", "name", "amount"), rows));
+        byte[] commitMetadata = sink.finishWithMetadata();
+        metadata.finishDistributedWrite(SESSION, handle, List.of(commitMetadata));
     }
 
     private List<TypedRow> buildRows(int startInclusive, int endExclusive) {

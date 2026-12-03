@@ -615,7 +615,7 @@ def optimization_surfaces() -> None:
     node(lines, 90, 195, 460, 90, "Calcite rules and cost model", ["Statistics-aware relational transformations"], "#7C3AED")
     node(lines, 90, 305, 460, 90, "Runtime filters", ["Same-task hash join filters and bounded literal rules"], "#D97706")
     panel(lines, 620, 140, 520, 300, "TARGET DESIGN", "#94A3B8", "#FFFFFF", dashed=True)
-    node(lines, 650, 195, 460, 90, "Result cache and semantic cache", ["Evidence and invalidation design only"], "#94A3B8")
+    node(lines, 650, 195, 460, 90, "Query result cache", ["Evidence and invalidation design only"], "#94A3B8")
     node(lines, 650, 305, 460, 90, "Automatic cross-stage pruning", ["Build-side key-domain publisher"], "#94A3B8")
     arrow(lines, 600, 440, 600, 500, "", "#7C3AED")
     panel(lines, 60, 500, 1080, 210, "CONTROL SURFACES", "#0D9488", "#F7FEFC")

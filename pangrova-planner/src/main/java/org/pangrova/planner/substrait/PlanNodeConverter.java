@@ -34,6 +34,7 @@ import org.pangrova.planner.cost.join.PangrovaHashJoin;
 import org.pangrova.planner.cost.join.PangrovaNestedLoopJoin;
 import org.pangrova.planner.cost.join.PangrovaSortMergeJoin;
 import org.pangrova.planner.api.retrieval.RetrievalTopKPlanHint;
+import org.pangrova.protocol.retrieval.RetrievalTopKSpec;
 import org.pangrova.planner.api.invocation.AiInvocationPlanHint;
 import org.pangrova.planner.validation.NativeCapabilityRegistry;
 import org.apache.calcite.plan.RelOptUtil;
@@ -402,7 +403,7 @@ public final class PlanNodeConverter {
         long limit = extractLong(sort.fetch);
         int scoreIndex = sort.getCollation().getFieldCollations().get(0).getFieldIndex();
         var fields = sort.getInput().getRowType().getFieldList();
-        if (limit <= 0 || limit > 100_000 || scoreIndex < 0 || scoreIndex >= fields.size()
+        if (limit <= 0 || limit > RetrievalTopKSpec.MAX_CANDIDATE_ROWS || scoreIndex < 0 || scoreIndex >= fields.size()
                 || fields.get(scoreIndex).getType().getSqlTypeName() != SqlTypeName.DOUBLE
                 || fields.stream().anyMatch(field -> !isScalarCandidateType(
                         field.getType().getSqlTypeName()))) {
@@ -443,7 +444,7 @@ public final class PlanNodeConverter {
                 .toUpperCase(java.util.Locale.ROOT);
         RetrievalKind kind = switch (function) {
             case "L2_DISTANCE", "COSINE_DISTANCE", "INNER_PRODUCT" ->
-                    RetrievalKind.VECTOR;
+                RetrievalKind.VECTOR;
             case "BM25_SCORE" -> RetrievalKind.FULL_TEXT;
             default -> RetrievalKind.EXACT;
         };

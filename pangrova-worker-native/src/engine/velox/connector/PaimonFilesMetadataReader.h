@@ -29,13 +29,14 @@ class PaimonFilesMetadataReader final {
   struct Schema {
     std::vector<Field> fields;
     std::vector<int> partitions;
+    std::optional<std::string> partition_default_name;
     std::vector<int> keys;
     std::vector<int> sorted;
   };
   struct Selection { std::string uri; bool seen = false; };
   static Schema schema(const std::string& json, uint64_t id);
   static std::string identifier(const folly::dynamic& entry);
-  std::string partition(const folly::dynamic& entry) const;
+  std::string partition(const folly::dynamic& entry, bool label = false) const;
   std::string key(const folly::dynamic& data, bool lower) const;
   std::array<std::string, 3> stats(const folly::dynamic& data) const;
   void validateOutput() const;

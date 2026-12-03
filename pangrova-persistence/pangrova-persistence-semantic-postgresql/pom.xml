@@ -67,5 +67,10 @@
             <artifactId>pangrova-schema-migrations</artifactId>
             <scope>test</scope>
         </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-testing-kit</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 </project>

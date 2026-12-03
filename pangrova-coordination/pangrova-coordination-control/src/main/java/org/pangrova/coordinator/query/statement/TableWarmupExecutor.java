@@ -38,7 +38,7 @@ import org.slf4j.LoggerFactory;
  * result materialization), and return a single summary row reporting splits
  * processed, rows touched, bytes pre-fetched, and elapsed time.</p>
  *
- * <p><b>Cache layers warmed:</b>
+ * <p><b>Cache layers warmed:</b></p>
  * <ul>
  *   <li>Connector-side metadata caches (Iceberg/Paimon manifest readers,
  *       table-handle cache).</li>
@@ -48,7 +48,7 @@ import org.slf4j.LoggerFactory;
  *       source (e.g. Hadoop {@code BufferedFSInputStream}, S3A read-ahead).</li>
  * </ul>
  *
- * <p><b>Out of scope (intentional):</b>
+ * <p><b>Out of scope (intentional):</b></p>
  * <ul>
  *   <li>Native data cache priming — that lives on workers
  *       and would require dispatching synthetic scan tasks. A future
@@ -59,7 +59,7 @@ import org.slf4j.LoggerFactory;
  * </ul>
  *
  * <p><b>Argument shapes</b> accepted (matching the existing connector
- * procedure conventions in {@code CallProcedureTask}):
+ * procedure conventions in {@code CallProcedureTask}):</p>
  * <ul>
  *   <li>1 arg — {@code arg0 = "schema.table"} (matches Paimon procedures).</li>
  *   <li>2 args — {@code arg0 = "schema"}, {@code arg1 = "table"}.</li>

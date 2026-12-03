@@ -23,9 +23,9 @@ import java.util.function.Consumer;
  * TestContainers-based Pangrova cluster for true multi-process E2E testing.
  *
  * <p>Starts a coordinator container and N worker containers using the
- * {@code pangrova/pangrova:latest} Docker image (built from {@code deploy/docker/Dockerfile}).
+ * {@code pangrova/pangrova:latest} Docker image (built from {@code deploy/docker/Dockerfile}).</p>
  *
- * <p>Usage:
+ * <p>Usage:</p>
  * <pre>{@code
  *   try (PangrovaClusterContainer cluster = new PangrovaClusterContainer(1)) {
  *       cluster.start();
@@ -35,7 +35,7 @@ import java.util.function.Consumer;
  * }</pre>
  *
  * <p>For in-JVM testing (faster, no Docker image required), use {@code SqlE2ETestBase} instead.
- * Every worker has its own process, Native runtime and HTTP endpoint.
+ * Every worker has its own process, Native runtime and HTTP endpoint.</p>
  */
 public final class PangrovaClusterContainer implements AutoCloseable {
 

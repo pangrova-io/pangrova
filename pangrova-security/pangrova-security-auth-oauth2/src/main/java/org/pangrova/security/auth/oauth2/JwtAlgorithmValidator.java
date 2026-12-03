@@ -14,7 +14,7 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 /**
  * Enforces a whitelist of allowed JWT signing algorithms.
  *
- * <p>Rejects tokens using disallowed algorithms including:
+ * <p>Rejects tokens using disallowed algorithms including:</p>
  * <ul>
  *   <li>{@code alg=none} — unsigned tokens are never accepted</li>
  *   <li>Symmetric algorithms (HS256, HS384, HS512) when asymmetric keys are configured</li>

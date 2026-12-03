@@ -28,6 +28,7 @@ import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.generation.submission.GenerationStageGraphFactory;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.storage.NativeIndexArtifactLayout;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -165,7 +166,34 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
     }
 
     @Test
-    void opaqueSnapshotTokenIsPreservedThroughPinAndSplitPlanning() throws Exception {
+    void firstAppendBeforeEmptySelectionCannotPublishAnEmptyGeneration() throws Exception {
+        String empty = org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT;
+        try (var connection = dataSource.getConnection();
+             var statement = connection.prepareStatement(
+                     "UPDATE index_descriptors SET build_snapshot_id=? WHERE index_id='index-1'")) {
+            statement.setString(1, empty);
+            statement.executeUpdate();
+        }
+
+        assertThatThrownBy(() -> service.submit(descriptor(empty), TABLE, session(), initialAttempt))
+                .hasMessageContaining("exact selected source snapshot and schema");
+        assertThat(pins.events).isEmpty();
+        assertThat(connector.enumerations()).isZero();
+        assertThat(store.findJob(TENANT, jobId(descriptor(empty)))).isEmpty();
+    }
+
+    @Test
+    void requestSchemaFingerprintMustMatchTheDurableReservation() {
+        var different = descriptor().withSourceSchemaFingerprint("v2:" + "1".repeat(64));
+        assertThatThrownBy(() -> service.submit(different, TABLE, session(), initialAttempt))
+                .hasMessageContaining("no longer buildable");
+        assertThat(pins.events).isEmpty();
+        assertThat(connector.enumerations()).isZero();
+        assertThat(store.findJob(TENANT, jobId(descriptor()))).isEmpty();
+    }
+
+    @Test
+    void opaqueSnapshotWithoutExactSchemaProofCannotCreateNativeJob() throws Exception {
         String snapshot = "snapshot:opaque/42";
         try (var connection = dataSource.getConnection();
              var statement = connection.prepareStatement(
@@ -184,15 +212,21 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
                 new GeneratedBuildTestConnectors.FixedCatalogRegistry(catalog),
                 "s3://warehouse/indexes", session -> pins);
 
-        String jobId = opaqueService.submit(descriptor(snapshot), TABLE, session(), initialAttempt);
+        assertThatThrownBy(() -> opaqueService.submit(descriptor(snapshot), TABLE, session(), initialAttempt))
+                .hasMessageContaining("exact selected source snapshot and schema");
 
         assertThat(pins.tokens).containsExactly(snapshot);
-        assertThat(opaqueConnector.enumerations()).isOne();
-        assertThat(store.findJob(TENANT, jobId).orElseThrow().sourceSnapshot()).isEqualTo(snapshot);
+        assertThat(opaqueConnector.enumerations()).isZero();
+        assertThat(store.findJob(TENANT, jobId(descriptor(snapshot)))).isEmpty();
+        assertThat(store.findSnapshotPin(TENANT, pins.owner.id())).hasValueSatisfying(intent -> {
+            assertThat(intent.sourceSnapshot()).isEqualTo(snapshot);
+            assertThat(intent.state()).isEqualTo(SnapshotPinState.INTENDED);
+            assertThat(intent.jobId()).isNull();
+        });
     }
 
     @Test
-    void legacyPublishedJobAcquiresARealPinBeforeRetention() throws Exception {
+    void unqualifiedBoundIntentCannotAcquireAConnectorPinDuringRecovery() throws Exception {
         var scope = authorizationScope();
         var page = new GenerationPage(
                 "legacy-job", "legacy-page", 0, 0, 0,
@@ -235,21 +269,23 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
             }
         }
 
-        assertThat(store.listSnapshotPinsForAdoption(10)).singleElement()
-                .satisfies(intent -> assertThat(intent.pinOwner()).isEqualTo(pinOwner));
-        pins.failValidation = true;
-        assertThat(service.adoptLegacySnapshotPins()).isZero();
+        assertThat(store.listUnboundSnapshotPinsForRecovery(10, Instant.now())).isEmpty();
+        assertThat(service.recoverUnboundSnapshotPins(() -> true)).isZero();
+        assertThatThrownBy(() -> service.validateSnapshotPin(store.findJob(TENANT, job.jobId()).orElseThrow()))
+                .isInstanceOf(org.pangrova.connector.api.exception.SnapshotExpiredException.class);
+        Instant observedAt = Instant.now();
+        assertThat(store.markSnapshotPinPinned(TENANT, pinOwner, observedAt)).isFalse();
+        assertThat(store.beginSnapshotPinRelease(TENANT, pinOwner, observedAt)).isFalse();
+        // Even after a terminal descriptor, an unqualified bound INTENDED
+        // record is not a current reservation that may be detached.
+        indexes.dropIndex("index-1", observedAt.minusSeconds(7200));
+        assertThat(store.listSnapshotPinCleanupCandidates(10, observedAt, observedAt))
+                .noneMatch(candidate -> candidate.pinOwner().equals(pinOwner));
+        assertThat(store.claimSnapshotPinCleanup(TENANT, pinOwner, observedAt, observedAt, observedAt)).isEmpty();
+        assertThat(service.cleanupSnapshotPins()).isZero();
+        assertThat(pins.events).isEmpty();
         assertThat(store.findSnapshotPin(TENANT, pinOwner).orElseThrow().state())
                 .isEqualTo(SnapshotPinState.INTENDED);
-        assertThat(store.listSnapshotPinsForAdoption(10)).singleElement()
-                .satisfies(intent -> assertThat(intent.pinOwner()).isEqualTo(pinOwner));
-
-        pins.failValidation = false;
-        assertThat(service.adoptLegacySnapshotPins()).isOne();
-        assertThat(pins.events).containsExactly("pin", "validate", "pin", "validate");
-        assertThat(store.findSnapshotPin(TENANT, pinOwner).orElseThrow().state())
-                .isEqualTo(SnapshotPinState.PINNED);
-        assertThat(store.listSnapshotPinsForAdoption(10)).isEmpty();
     }
 
     @Test
@@ -596,7 +632,9 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
     private static IndexDescriptor descriptor(String snapshot) {
         return new IndexDescriptor("index-1", "body_search", TABLE.catalog(), TABLE.schema(), TABLE.table(),
                 List.of("body"), IndexType.INVERTED, Map.of("algorithm", "BM25"), IndexState.BUILDING,
-                null, 0, snapshot, null, NOW, NOW, TENANT);
+                null, 0, snapshot, null, NOW, NOW, TENANT)
+                .withSourceSchemaFingerprint(IndexSchemaFingerprint.of(List.of("body"),
+                        GeneratedBuildTestConnectors.exactSnapshotColumns()));
     }
 
     private static QuerySession session() {

@@ -4,7 +4,7 @@ package org.pangrova.parser.api.enums;
  * SQL dialect configuration controlling lexer behavior:
  * identifier quoting style and case sensitivity for unquoted identifiers.
  *
- * <p>Industry reference points:
+ * <p>Industry reference points:</p>
  * <ul>
  *   <li><b>ANSI SQL</b>: double-quote delimited identifiers, unquoted identifiers
  *       fold to UPPER CASE (SQL:2016 Part 2, Section 5.2).</li>
@@ -17,7 +17,7 @@ package org.pangrova.parser.api.enums;
  * </ul>
  *
  * <p>Quoted identifiers always preserve their exact case regardless of dialect.
- * Case folding applies only to unquoted identifiers.
+ * Case folding applies only to unquoted identifiers.</p>
  */
 public enum SqlDialect {
 
@@ -98,14 +98,14 @@ public enum SqlDialect {
      * form ({@code "col"}) when the dialect uses double-quotes (ANSI, TRINO).
      * Double-quoted identifiers are converted to backtick form when the dialect
      * uses backticks only (SPARK). In the PANGROVA dialect (both accepted), the
-     * identifier is returned unchanged.
+     * identifier is returned unchanged.</p>
      *
      * <p>Unquoted identifiers are returned unchanged — this method only handles
-     * quote-style conversion.
+     * quote-style conversion.</p>
      *
      * <p>Industry note: this is the equivalent of Trino's
      * {@code SqlFormatter.formatName()} and Spark's {@code UnresolvedAttribute}
-     * quote normalization. Useful for SQL-to-SQL translation between dialects.
+     * quote normalization. Useful for SQL-to-SQL translation between dialects.</p>
      *
      * @param quotedIdentifier the quoted identifier text (including delimiters)
      * @return the identifier in this dialect's canonical quoting style

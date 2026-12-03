@@ -233,6 +233,11 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-materialization-strategies-builtin</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-persistence-materialization-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
@@ -299,6 +304,11 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-streaming-source-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-streaming-formats-builtin</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -382,6 +392,8 @@
             <classifier>tests</classifier>
             <scope>test</scope>
         </dependency>
+        <!-- Independent official Lance SDK oracle for historical cross-format metadata planning (matches connector tests). -->
+        <dependency><groupId>com.lancedb</groupId><artifactId>lance-core</artifactId><version>0.39.0</version><scope>test</scope></dependency>
         <!-- Actual JNI lifecycle fixtures have a separate, non-production package owner. -->
         <dependency>
             <groupId>org.pangrova</groupId>

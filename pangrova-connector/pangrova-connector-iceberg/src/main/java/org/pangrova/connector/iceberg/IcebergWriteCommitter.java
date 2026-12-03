@@ -66,16 +66,9 @@ final class IcebergWriteCommitter {
         IcebergCollectedFragments collected =
                 IcebergFragmentParser.collectAllFragments(icebergTable, handle, fragments);
         boolean cdc = context != null && context.cdcSource() != null;
-        boolean cdcMutation = cdc && !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode());
-        boolean hasCdcFragment = IcebergFragmentParser.CDC_MERGE.equals(collected.operation());
-        if (cdcMutation != hasCdcFragment || (cdcMutation && (!handle.requiresSingleCdcRange()
-                || fragments.size() != 1))) {
-            throw new UnsupportedOperationException("Iceberg CDC MERGE requires one typed mutation fragment");
-        }
-        if (cdc && !cdcMutation && collected.operation() != null && !"APPEND".equals(collected.operation())) {
-            throw new UnsupportedOperationException("Iceberg CDC INSERT accepts only append fragments");
-        }
-        boolean emptyInsert = IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())
+        requireCdcFragment(handle, fragments, collected, cdc);
+        // A CDC empty range publishes its own exact marker through the ordinary task.
+        boolean emptyInsert = !cdc && IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())
                 && collected.dataFiles().isEmpty() && collected.deleteFiles().isEmpty();
         if (collected.operation() == null) {
             return new DistributedWriteCompletion(handleEmptyFragments(icebergTable, handle, tenantId, context),
@@ -90,6 +83,19 @@ final class IcebergWriteCommitter {
         }
         LOG.info("event=distributed_write_committed table={}.{}", handle.schemaName(), handle.tableName());
         return new DistributedWriteCompletion(completion, emptyInsert);
+    }
+
+    private static void requireCdcFragment(IcebergOutputTableHandle handle, List<byte[]> fragments,
+            IcebergCollectedFragments collected, boolean cdc) {
+        boolean cdcMutation = cdc && !IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode());
+        boolean hasCdcFragment = IcebergFragmentParser.CDC_MERGE.equals(collected.operation());
+        if (cdcMutation != hasCdcFragment || (cdcMutation && (!handle.requiresSingleCdcRange()
+                || fragments.size() != 1))) {
+            throw new UnsupportedOperationException("Iceberg CDC MERGE requires one typed mutation fragment");
+        }
+        if (cdc && !cdcMutation && !"APPEND".equals(collected.operation())) {
+            throw new UnsupportedOperationException("Iceberg CDC INSERT requires typed append fragments");
+        }
     }
 
     record DistributedWriteCompletion(IcebergCommitCompletion completion, boolean emptyInsert) {}
@@ -110,10 +116,7 @@ final class IcebergWriteCommitter {
             throw new IllegalStateException("Required nonempty write has no exact published snapshot marker");
         }
         commitExecutor.executeIdempotently(table, context, () -> {
-            var append = IcebergDeclarationCommit.bind(catalog, table, handle).newAppend();
-            IcebergDistributedCommitMarker.apply(append, context);
-            IcebergSnapshotDeclarations.apply(append, handle);
-            append.commit();
+            appendFiles(IcebergDeclarationCommit.bind(catalog, table, handle), handle, List.of(), context);
         });
         return notifyAfterCommit(table, handle, List.of(), CommitEventType.APPEND, tenant, context);
     }
@@ -225,19 +228,19 @@ final class IcebergWriteCommitter {
         String tableId = handle.schemaName() + "." + handle.tableName();
         return switch (collected.operation()) {
             case "APPEND" ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicAppend(
                                     icebergTable, handle, collected.dataFiles(), tenantId, context), tableId);
             case "OVERWRITE" ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicOverwrite(
                                     icebergTable, handle, collected.dataFiles(), tenantId, context), tableId);
             case "DELETE" ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicDelete(
                                     icebergTable, handle, collected.deleteFiles(), tenantId, context), tableId);
             case "MERGE", IcebergFragmentParser.CDC_MERGE ->
-                    commitExecutor.execute(icebergTable, context, () ->
+                commitExecutor.execute(icebergTable, context, () ->
                             commitAtomicMerge(icebergTable, handle,
                                     collected.dataFiles(), collected.deleteFiles(), tenantId, context), tableId);
             default -> throw new IllegalStateException(
@@ -290,17 +293,11 @@ final class IcebergWriteCommitter {
                                     List<DataFile> dataFiles,
                                     String tenantId,
                                     DistributedWriteCommitContext context) {
-        if (dataFiles.isEmpty()) {
+        if (dataFiles.isEmpty() && (context == null || context.cdcSource() == null)) {
             return;
         }
         commitExecutor.executeIdempotently(icebergTable, context, () -> {
-            var append = IcebergDeclarationCommit.bind(catalog, icebergTable, handle).newAppend();
-            for (DataFile df : dataFiles) {
-                append.appendFile(df);
-            }
-            IcebergDistributedCommitMarker.apply(append, context);
-            IcebergSnapshotDeclarations.apply(append, handle);
-            append.commit();
+            appendFiles(IcebergDeclarationCommit.bind(catalog, icebergTable, handle), handle, dataFiles, context);
         });
         LOG.info("event=distributed_append_committed table={}.{} files={}",
                 handle.schemaName(), handle.tableName(), dataFiles.size());
@@ -309,23 +306,38 @@ final class IcebergWriteCommitter {
                 icebergTable, handle, dataFiles, CommitEventType.APPEND, tenantId, context);
     }
 
+    /** Shared SDK append semantics; the supplied TableOperations determines staging versus external commit. */
+    static void appendFiles(Table table, IcebergOutputTableHandle handle, List<DataFile> files,
+            DistributedWriteCommitContext context) {
+        var append = table.newAppend();
+        files.forEach(append::appendFile);
+        IcebergDistributedCommitMarker.apply(append, context);
+        IcebergSnapshotDeclarations.apply(append, handle);
+        append.commit();
+    }
+
     private void commitAtomicOverwrite(Table icebergTable,
                                        IcebergOutputTableHandle handle,
                                        List<DataFile> dataFiles,
                                        String tenantId,
                                        DistributedWriteCommitContext context) {
         commitExecutor.executeIdempotently(icebergTable, context, () -> {
-            var overwrite = IcebergOverwriteCommit.build(
-                    IcebergDeclarationCommit.bind(catalog, icebergTable, handle), handle, dataFiles);
-            IcebergDistributedCommitMarker.apply(overwrite, context);
-            IcebergSnapshotDeclarations.apply(overwrite, handle);
-            overwrite.commit();
+            overwriteFiles(IcebergDeclarationCommit.bind(catalog, icebergTable, handle), handle, dataFiles, context);
         });
         LOG.info("event=distributed_overwrite_committed table={}.{} files={}",
                 handle.schemaName(), handle.tableName(), dataFiles.size());
 
         notifyAfterCommit(
                 icebergTable, handle, dataFiles, CommitEventType.OVERWRITE, tenantId, context);
+    }
+
+    /** Shared SDK overwrite semantics, under the caller's authoritative TableOperations. */
+    static void overwriteFiles(Table table, IcebergOutputTableHandle handle, List<DataFile> files,
+            DistributedWriteCommitContext context) {
+        var overwrite = IcebergOverwriteCommit.build(table, handle, files);
+        IcebergDistributedCommitMarker.apply(overwrite, context);
+        IcebergSnapshotDeclarations.apply(overwrite, handle);
+        overwrite.commit();
     }
 
     private void commitAtomicDelete(Table icebergTable,

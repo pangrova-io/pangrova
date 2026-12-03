@@ -21,6 +21,7 @@ import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
+import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.OutputSchema;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.QualifiedName;
@@ -40,23 +41,25 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
  * <p>The projection is always derived from the authoritative header, the
  * published generation, and its immutable definition revision. Callers must
  * include {@link #registryEpoch(TenantId)} in plan and result cache keys; the
- * V68 object triggers advance the epoch on every head mutation.
+ * V68 object triggers advance the epoch on every head mutation.</p>
  */
 @org.pangrova.common.concurrency.ThreadSafe
 public final class JdbcMaterializationCatalog implements MaterializationCatalog {
 
     private static final String PUBLISHED_SELECT =
-            "SELECT o.tenant_id, o.object_name, o.object_kind, o.published_generation_id, "
+            "SELECT o.tenant_id, o.object_name, o.object_kind, o.state AS object_state, o.published_generation_id, "
                     + "g.definition_revision, g.physical_catalog, g.physical_schema, "
                     + "g.physical_table, g.refresh_kind, g.source_vector, g.published_at, "
                     + "d.definition_sql, d.output_schema, d.sources, d.resolved "
                     + "FROM materialization.objects o "
                     + "JOIN materialization.generations g "
-                    + "ON g.generation_id=o.published_generation_id "
+                    + "ON g.generation_id=o.published_generation_id AND g.tenant_id=o.tenant_id "
+                    + "AND g.object_name=o.object_name AND g.incarnation_id=o.incarnation_id "
+                    + "AND g.state='PUBLISHED' "
                     + "JOIN materialization.definition_revisions d "
                     + "ON d.tenant_id=o.tenant_id AND d.object_name=o.object_name "
                     + "AND d.revision=g.definition_revision "
-                    + "WHERE o.state='ACTIVE' AND d.resolved";
+                    + "WHERE o.state IN ('ACTIVE','SUSPENDED') AND d.resolved";
 
     private static final String PLANNING_SNAPSHOT = """
             WITH registry AS (
@@ -271,6 +274,7 @@ public final class JdbcMaterializationCatalog implements MaterializationCatalog 
         return new PublishedMaterialization(
                 object,
                 MaterializationKind.valueOf(result.getString("object_kind")),
+                ObjectState.valueOf(result.getString("object_state")),
                 new GenerationId(result.getObject("published_generation_id", java.util.UUID.class)),
                 new PhysicalTableRef(result.getString("physical_catalog"),
                         result.getString("physical_schema"), result.getString("physical_table")),

@@ -9,10 +9,10 @@ import org.pangrova.common.enums.PangrovaErrorCode;
  *
  * <p>Examples of infrastructure exceptions: native bridge failures, exchange
  * connection errors, cache backend failures, circuit breaker open states,
- * no available worker conditions.
+ * no available worker conditions.</p>
  *
  * <p>This class is intentionally non-final so that modules can create their
- * own infrastructure exception subtypes.
+ * own infrastructure exception subtypes.</p>
  *
  * @see DomainException for business-logic, potentially recoverable errors
  * @see PangrovaException for the root of the Pangrova exception hierarchy

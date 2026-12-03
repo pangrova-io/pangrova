@@ -1,0 +1,163 @@
+// Copyright (c) Pangrova contributors. All rights reserved.
+// Licensed under the Apache License, Version 2.0.
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <fstream>
+#include <iterator>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "TestTempDirectory.h"
+#include "vector/hnsw/HnswConnectivity.h"
+#include "vector/hnsw/HnswIndex.h"
+
+namespace pangrova::vector::hnsw::test {
+namespace {
+
+using detail::LevelGraph;
+const detail::VertexDistance kDistance = [](uint32_t left, uint32_t right) {
+  return static_cast<double>(left > right ? left - right : right - left);
+};
+
+void sortLevelZero(LevelGraph& graph) {
+  for (uint32_t node = 0; node < graph.size(); ++node) {
+    auto& edges = graph[node][0];
+    std::sort(edges.begin(), edges.end(), [&](int64_t left, int64_t right) {
+      const auto a = kDistance(node, left), b = kDistance(node, right);
+      return a == b ? left < right : a < b;
+    });
+  }
+}
+
+// Independent forward/reverse graph oracle; does not use Tarjan or repair state.
+void verifyConnectivity(const LevelGraph& graph, size_t maximum) {
+  std::vector<std::vector<uint32_t>> reverse(graph.size());
+  for (uint32_t node = 0; node < graph.size(); ++node) {
+    ASSERT_LE(graph[node][0].size(), maximum);
+    const std::set<int64_t> unique(graph[node][0].begin(), graph[node][0].end());
+    ASSERT_EQ(unique.size(), graph[node][0].size());
+    ASSERT_FALSE(unique.contains(node));
+    for (auto edge : graph[node][0]) {
+      ASSERT_GE(edge, 0);
+      ASSERT_LT(static_cast<size_t>(edge), graph.size());
+      reverse[edge].push_back(node);
+    }
+  }
+  for (bool backwards : {false, true}) {
+    std::vector<bool> seen(graph.size(), false);
+    std::vector<uint32_t> order{0};
+    seen[0] = true;
+    auto visit = [&](uint32_t target) {
+      if (!seen[target]) {
+        seen[target] = true;
+        order.push_back(target);
+      }
+    };
+    for (size_t index = 0; index < order.size(); ++index) {
+      if (backwards) {
+        for (auto target : reverse[order[index]]) visit(target);
+      } else {
+        for (auto target : graph[order[index]][0]) visit(static_cast<uint32_t>(target));
+      }
+    }
+    EXPECT_EQ(order.size(), graph.size());
+  }
+}
+
+size_t newEdges(const LevelGraph& before, const LevelGraph& after) {
+  size_t count = 0;
+  for (size_t node = 0; node < before.size(); ++node) {
+    for (auto edge : after[node][0]) {
+      count += std::find(before[node][0].begin(), before[node][0].end(), edge) == before[node][0].end();
+    }
+    EXPECT_EQ(before[node].size(), after[node].size());
+    for (size_t level = 1; level < before[node].size(); ++level) {
+      EXPECT_EQ(before[node][level], after[node][level]);
+    }
+  }
+  return count;
+}
+
+TEST(HnswConnectivityTest, HealthyGraphIsUnchangedAndMissingInboundNeedsOneBridge) {
+  LevelGraph graph{{{1}, {1}}, {{2}, {0}}, {{0}}, {{0}}};
+  sortLevelZero(graph);
+  const auto before = graph;
+  detail::ensureLevelZeroConnectivity(graph, 4, kDistance);
+  verifyConnectivity(graph, 4);
+  EXPECT_EQ(newEdges(before, graph), 1);
+  const auto repaired = graph;
+  detail::ensureLevelZeroConnectivity(graph, 4, kDistance);
+  EXPECT_EQ(graph, repaired);
+}
+
+TEST(HnswConnectivityTest, SaturatedComponentsKeepAFullDegreeBoundAndAllHigherLayers) {
+  LevelGraph graph(10, std::vector<std::vector<int64_t>>(2));
+  for (int64_t node = 0; node < 10; ++node) {
+    for (int64_t target = 0; target < 10; ++target) {
+      if (node != target && node / 5 == target / 5) graph[node][0].push_back(target);
+    }
+    graph[node][1] = {(node + 1) % 10};
+  }
+  sortLevelZero(graph);
+  const auto before = graph;
+  detail::ensureLevelZeroConnectivity(graph, 4, kDistance);
+  verifyConnectivity(graph, 4);
+  EXPECT_EQ(newEdges(before, graph), 2);
+}
+
+TEST(HnswConnectivityTest, ExternalReplacementCannotDiscardInternalPaths) {
+  LevelGraph graph{{{1, 4}}, {{0, 5}}, {{3, 4}}, {{2, 5}}, {{5}}, {{4}}};
+  sortLevelZero(graph);
+  const auto before = graph;
+  detail::ensureLevelZeroConnectivity(graph, 2, kDistance);
+  verifyConnectivity(graph, 2);
+  EXPECT_EQ(newEdges(before, graph), 2);
+  for (uint32_t node = 0; node < graph.size(); ++node) {
+    EXPECT_NE(std::find(graph[node][0].begin(), graph[node][0].end(), node ^ 1U), graph[node][0].end());
+  }
+}
+
+std::string bytes(const std::string& path) {
+  std::ifstream input(path, std::ios::binary);
+  return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+TEST(HnswConnectivityTest, PersistedEqualDistanceGraphReachesAllOrdinalsAndRebuildOwnsNewEdges) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 128, dimension = 16, connections = 2, ef = 8;
+  std::vector<float> tied(count * dimension), first(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    for (int64_t dim = 0; dim < dimension; ++dim) {
+      tied[row * dimension + dim] = static_cast<float>(dim) * 0.125F;
+      first[row * dimension + dim] = static_cast<float>((row + dim) % 17);
+    }
+  }
+  const auto grant = HnswIndex::estimatePeakBuildBytes(count, dimension, connections, ef);
+  const HnswConfig config{dimension, connections, ef, DistanceMetric::L2};
+  HnswIndex reused(config), fresh(config);
+  EXPECT_THROW(fresh.build(tied.data(), count, dimension, grant - 1), std::runtime_error);
+  reused.build(first.data(), count, dimension, grant);
+  reused.build(tied.data(), count, dimension, grant);
+  fresh.build(tied.data(), count, dimension, grant);
+  const auto firstPath = (directory.path() / "reused.graph").string();
+  const auto secondPath = (directory.path() / "fresh.graph").string();
+  ASSERT_TRUE(reused.save(firstPath));
+  ASSERT_TRUE(fresh.save(secondPath));
+  EXPECT_EQ(bytes(firstPath), bytes(secondPath));
+  HnswIndex reopened(config);
+  ASSERT_TRUE(reopened.load(secondPath, std::numeric_limits<uint64_t>::max()));
+  auto found = reopened.search(tied.data(), count, count);
+  ASSERT_EQ(found.size(), count);
+  for (int64_t node = 0; node < count; ++node) {
+    EXPECT_EQ(found[node].node_id, node);
+    EXPECT_EQ(found[node].distance, 0.0);
+  }
+}
+
+}  // namespace
+}  // namespace pangrova::vector::hnsw::test

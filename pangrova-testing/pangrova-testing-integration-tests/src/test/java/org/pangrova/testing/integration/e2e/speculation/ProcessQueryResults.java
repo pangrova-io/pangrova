@@ -34,11 +34,13 @@ final class ProcessQueryResults {
                                        List<Long> expected, long deadline) {
         var values = new ArrayList<Long>();
         long firstRow;
+        long lastRow;
         try (var cursor = client.openResult(endpoint, deadline)) {
             assertThat(cursor.next()).isTrue();
             firstRow = System.nanoTime();
             do {
                 values.add(((Number) cursor.value(0)).longValue());
+                lastRow = System.nanoTime();
             } while (cursor.next());
         }
         long eof = System.nanoTime();
@@ -50,8 +52,9 @@ final class ProcessQueryResults {
             status = query.awaitStatus(QueryWaitTarget.DRAINED, deadline);
         }
         assertThat(status.state()).isEqualTo("FINISHED");
-        return new ResultTiming(firstRow, eof);
+        long drained = System.nanoTime();
+        return new ResultTiming(firstRow, lastRow, eof, drained);
     }
 
-    record ResultTiming(long firstRow, long eof) { }
+    record ResultTiming(long firstRow, long lastRow, long eof, long drained) { }
 }

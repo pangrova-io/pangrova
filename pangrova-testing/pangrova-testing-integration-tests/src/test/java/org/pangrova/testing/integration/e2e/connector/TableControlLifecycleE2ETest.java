@@ -392,7 +392,7 @@ class TableControlLifecycleE2ETest extends SqlE2ETestBase {
                 + " ALTER COLUMN ID SET TAG classification = 'private'").message()).contains("identity");
         assertThat(store.findById(original.tableId()).orElseThrow().state())
                 .isEqualTo(TableControlState.QUARANTINED);
-        assertThat(metadataBootstrap.catalogRegistry().tableGovernance().bindingsFor(original.tableId())).isEmpty();
+        assertThat(metadataBootstrap.catalogRegistry().tableGovernance().assignmentsFor(original.tableId())).isEmpty();
         assertThat(externalCatalog.tableExists(identifier(table))).isTrue();
     }
 

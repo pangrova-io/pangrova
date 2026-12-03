@@ -31,10 +31,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * Embedding provider that calls any OpenAI-compatible /v1/embeddings endpoint.
  *
  * <p>Handles send-rate limiting and an absolute task deadline. Each provider POST is sent once;
- * batch splitting belongs to the invoking operator, and semantic purpose is explicit.
+ * batch splitting belongs to the invoking operator, and semantic purpose is explicit.</p>
  *
  * <p>Thread-safe: uses java.net.http.HttpClient with no mutable shared state beyond the atomic
- * token bucket.
+ * token bucket.</p>
  */
 public final class OpenAiCompatibleEmbeddingProvider implements EmbeddingProvider {
 
@@ -350,7 +350,7 @@ public final class OpenAiCompatibleEmbeddingProvider implements EmbeddingProvide
             case HTTP_UNAUTHORIZED -> AiFailureCategory.AUTHENTICATION;
             case HTTP_FORBIDDEN -> AiFailureCategory.AUTHORIZATION;
             case HTTP_REQUEST_TIMEOUT, HTTP_GATEWAY_TIMEOUT ->
-                            AiFailureCategory.TIMEOUT;
+                AiFailureCategory.TIMEOUT;
             case HTTP_TOO_MANY_REQUESTS -> AiFailureCategory.RATE_LIMIT;
             default -> AiFailureCategory.PROVIDER_UNAVAILABLE;
         };

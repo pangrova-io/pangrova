@@ -28,6 +28,19 @@ class StateEnumUniquenessPropertyTest {
     );
 
     private static final Set<String> DOMAIN_ENUMS = Set.of(
+            "pangrova-ai-control:TrainingDatasetPinState",
+            "pangrova-ai-control:TrainingDatasetReadState",
+            "pangrova-ai-control:TrainingDatasetState",
+            "pangrova-client-cli:QueryJobResultState",
+            "pangrova-connector-paimon:PaimonFileIoState",
+            "pangrova-coordination-control:MaterializationSourceFreshnessState",
+            "pangrova-materialization-lifecycle:ScheduleSettlementStatus",
+            "pangrova-persistence-indexing-api:ScalarGenerationCoverageState",
+            "pangrova-persistence-materialization-api:RetainedReadHoldState",
+            "pangrova-protocol:CatalogWriteObjectState",
+            "pangrova-streaming-api:CdcWatermarkState",
+            "pangrova-common:DatasetVersionState", // Public immutable SDK observation.
+            "pangrova-common:StageImportState", // Public immutable SDK observation.
             "pangrova-streaming-pipeline:CdcBatchPublicationState",
             "pangrova-coordination-control:ScheduledTaskState",
             "pangrova-scheduler-api:HealthState",

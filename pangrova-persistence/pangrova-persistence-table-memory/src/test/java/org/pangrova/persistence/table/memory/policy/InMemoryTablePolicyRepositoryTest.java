@@ -1,8 +1,8 @@
 package org.pangrova.persistence.table.memory.policy;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.table.api.policy.GovernanceBinding;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 
 import java.time.Instant;
 import java.util.Map;
@@ -18,9 +18,9 @@ class InMemoryTablePolicyRepositoryTest {
     @Test
     void upsertReceiptPreservesTheFirstCreationIdentity() {
         UUID tableId = UUID.randomUUID();
-        var first = binding(tableId, GovernanceBindingType.QUALITY_RULE, "rule", Map.of("value", "first"));
+        var first = binding(tableId, TablePolicyAssignmentType.QUALITY_RULE, "rule", Map.of("value", "first"));
         store.save(first);
-        var update = new GovernanceBinding(UUID.randomUUID(), tableId,
+        var update = new TablePolicyAssignment(UUID.randomUUID(), tableId,
                 first.bindingType(), first.bindingRef(), Map.of("value", "updated"),
                 "bob", NOW.plusSeconds(20), NOW.plusSeconds(30));
 
@@ -37,8 +37,8 @@ class InMemoryTablePolicyRepositoryTest {
     @Test
     void competingInitialUpsertsReturnOneCreationIdentity() throws Exception {
         UUID tableId = UUID.randomUUID();
-        var first = binding(tableId, GovernanceBindingType.QUALITY_RULE, "rule", Map.of("value", "first"));
-        var second = new GovernanceBinding(UUID.randomUUID(), tableId,
+        var first = binding(tableId, TablePolicyAssignmentType.QUALITY_RULE, "rule", Map.of("value", "first"));
+        var second = new TablePolicyAssignment(UUID.randomUUID(), tableId,
                 first.bindingType(), first.bindingRef(), Map.of("value", "second"),
                 "bob", NOW.plusSeconds(20), NOW.plusSeconds(30));
         var ready = new java.util.concurrent.CountDownLatch(2);
@@ -65,9 +65,9 @@ class InMemoryTablePolicyRepositoryTest {
         }
     }
 
-    private static GovernanceBinding binding(UUID tableId, GovernanceBindingType type,
+    private static TablePolicyAssignment binding(UUID tableId, TablePolicyAssignmentType type,
             String ref, Map<String, String> config) {
-        return new GovernanceBinding(UUID.randomUUID(), tableId, type, ref, config,
+        return new TablePolicyAssignment(UUID.randomUUID(), tableId, type, ref, config,
                 "alice", NOW, NOW);
     }
 }

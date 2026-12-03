@@ -156,7 +156,7 @@ class PangrovaResultSetVectorTest {
     void doubleVectorMetadataStringAndArrayPreservePrecisionAndOwnership() throws Exception {
         double[] coordinates = {1.0000000000000002, -123456789.12345679};
         ResultBatch batch = new ResultBatch(
-                List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2,DOUBLE)", 2, 0,
+                List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2,DOUBLE)", 2, 0, true,
                         java.util.Optional.of(VectorLogicalType.create(2, VectorLogicalType.FLOAT64, true, false)))),
                 java.util.Collections.singletonList(new Object[] {coordinates}));
         try (PangrovaResultSet result = ResultSetTestFixtures.fromBatch(batch)) {
@@ -181,7 +181,7 @@ class PangrovaResultSetVectorTest {
     void vectorObjectAndStringRetainCoordinatesAndDimension() throws Exception {
         float[] vector = {0.25f, -0.5f};
         ResultBatch batch = new ResultBatch(
-                List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0,
+                List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0, true,
                         java.util.Optional.of(VectorLogicalType.create(2)))),
                 List.<Object[]>of(new Object[] {vector}));
 
@@ -208,7 +208,7 @@ class PangrovaResultSetVectorTest {
     void mutableCoordinatesRemainOwnedByTheirConsumerSnapshot() throws Exception {
         float[] vector = {0.25f, -0.5f};
         ResultBatch batch = new ResultBatch(
-                List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0,
+                List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0, true,
                         java.util.Optional.of(VectorLogicalType.create(2)))),
                 List.<Object[]>of(new Object[] {vector}));
         vector[0] = 100;

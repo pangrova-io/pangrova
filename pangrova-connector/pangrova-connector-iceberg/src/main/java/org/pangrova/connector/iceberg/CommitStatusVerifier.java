@@ -16,16 +16,16 @@ import org.slf4j.LoggerFactory;
  * side (the timeout only means we didn't get confirmation in time). This verifier
  * refreshes the table metadata and checks for proof of our commit, so that a
  * timed-out commit is never blindly retried (data duplication) or abandoned
- * (data loss).
+ * (data loss).</p>
  *
  * <p>Proof of success is strictly positive: the snapshot carrying our
  * fingerprint marker must be present and in the current snapshot ancestry.
  * Without a durable commit context there is no way to attribute a new
  * snapshot to our commit — a concurrent writer's snapshot descends from the
- * same base — so an advanced table is always {@link IcebergCommitOutcome#UNKNOWN}.
+ * same base — so an advanced table is always {@link IcebergCommitOutcome#UNKNOWN}.</p>
  *
  * <p>An unchanged snapshot is not proof of failure: a cancelled task may still
- * be executing in a remote catalog. Absence of a marker always remains UNKNOWN.
+ * be executing in a remote catalog. Absence of a marker always remains UNKNOWN.</p>
  */
 final class CommitStatusVerifier {
 

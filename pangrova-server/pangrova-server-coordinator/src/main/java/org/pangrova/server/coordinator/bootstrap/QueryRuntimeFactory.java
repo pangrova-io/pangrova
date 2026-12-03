@@ -9,9 +9,14 @@ import java.util.concurrent.ScheduledExecutorService;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.query.api.submission.AsyncSubmitConfig;
+import org.pangrova.query.api.session.SqlSessionStore;
+import org.pangrova.persistence.query.postgresql.session.JdbcSqlSessionStore;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
+import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterConcurrencySlots;
+import org.pangrova.scheduler.admission.TenantQuotaAdmissionController;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
 import org.pangrova.query.audit.QueryAuditService;
 import org.pangrova.security.audit.AuditEventEmitter;
@@ -59,6 +64,21 @@ final class QueryRuntimeFactory {
                 config, dependencies.metadataDataSource(), processIdentity);
     }
 
+    SqlSessionStore createSqlSessionStore(QueryStateJournal journal, boolean durableStatementOwner) {
+        var config = dependencies.config();
+        var modules = dependencies.moduleBootstrap();
+        // A SQL session is not an authentication session and cannot be installed
+        // for the process-local compatibility or NOOP deployment.
+        if (!durableStatementOwner || dependencies.metadataDataSource() == null
+                || !config.securityEnabled() || !config.tenantEnabled() || config.securityConfig() == null
+                || !config.securityConfig().authenticatesClients() || config.securityConfig().queryPeerKey() == null
+                || modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null
+                || journal.durableRetirement().isEmpty()) {
+            return null;
+        }
+        return new JdbcSqlSessionStore(dependencies.metadataDataSource());
+    }
+
     org.pangrova.ai.control.embedding.EmbeddingModelRegistry createEmbeddingModelRegistry() {
         if (!dependencies.config().embeddingEnabled()) return null;
         if (dependencies.metadataDataSource() == null) {
@@ -83,7 +103,8 @@ final class QueryRuntimeFactory {
 
     QueryManagerResult buildQueryManager(QueryDispatcher queryDispatcher,
             QueryStateJournal stateJournal, AuditEventEmitter auditEmitter,
-            java.util.Optional<org.pangrova.query.api.retention.ReaderPinLifecycle> readerPins) {
+            java.util.Optional<org.pangrova.query.api.retention.ReaderPinLifecycle> readerPins,
+            SqlSessionStore sqlSessions) {
         java.util.Objects.requireNonNull(stateJournal, "stateJournal must be selected explicitly");
         AsyncSubmitConfig asyncConfig = AsyncSubmitConfig.defaultEnabled();
         ExecutorService asyncExecutor = createAsyncSubmitExecutor();
@@ -92,23 +113,23 @@ final class QueryRuntimeFactory {
         QueryManager queryManager;
         try {
             var admission = org.pangrova.coordinator.query.QueryManagerCollaborators.admission(
-                    dependencies.moduleWiring().getResilienceRegistry(),
+                    dependencies.moduleBootstrap().getResilienceRegistry(),
                     new org.pangrova.planner.throttle.QueryThrottlingService(
                             1000, 100.0, DEFAULT_THROTTLE_BURST));
             var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                     auditEmitter, dependencies.queryAuditService(),
-                    dependencies.moduleWiring().getLineageEmitter(),
+                    dependencies.moduleBootstrap().getLineageEmitter(),
                     queryDispatcher, null, stateJournal.commitsLineageFacts());
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
-                            dependencies.moduleWiring().getTenantResolver(),
-                            dependencies.moduleWiring().getQuotaChecker()),
+                            dependencies.moduleBootstrap().getTenantResolver(),
+                            dependencies.moduleBootstrap().getQuotaChecker()),
                     admission, audit,
                     org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
                             stateJournal, audit),
                     null, asyncConfig, asyncExecutor, submitDeadlines,
-                    new OtelExecutionTraceContextFactory());
+                    new OtelExecutionTraceContextFactory(), sqlSessions);
             LOG.info("event=async_submit_wired enabled={} submitTimeoutMs={}",
                     asyncConfig.enabled(), asyncConfig.submitTimeoutMs());
             queryManager = new QueryManager(context, readerPins);
@@ -121,6 +142,18 @@ final class QueryRuntimeFactory {
         return new QueryManagerResult(queryManager, auditEmitter, asyncExecutor, submitDeadlines);
     }
 
+    /** Configure tenant budget enforcement before accepting submissions. */
+    void configureTenantAdmission(QueryManager manager, WorkerManager workers) {
+        var modules = dependencies.moduleBootstrap();
+        if (modules == null || modules.getTenantResolver() == null || modules.getQuotaChecker() == null) return;
+        if (dependencies.metadataDataSource() != null) {
+            JdbcClusterConcurrencySlots.verifyAuthority(dependencies.metadataDataSource());
+            manager.enableDurableTenantCapacity();
+        } else {
+            manager.setClusterAdmissionController(new TenantQuotaAdmissionController(workers.tenantUsageView(), null));
+        }
+    }
+
     static ExecutorService createAsyncSubmitExecutor() {
         return new MdcTaskWrapper().wrapExecutorService(
                 ManagedExecutorFactory.newBoundedThreadPool("async-query-submit", 4, 128));
@@ -130,7 +163,7 @@ final class QueryRuntimeFactory {
             CoordinatorBootstrapConfig config,
             TracingProvider tracingProvider,
             MetricsProvider metricsProvider,
-            ModuleIntegrationBootstrap moduleWiring,
+            ModuleIntegrationBootstrap moduleBootstrap,
             DataSource metadataDataSource,
             QueryAuditService queryAuditService) {
     }

@@ -3,6 +3,7 @@ package org.pangrova.connector.paimon.handle;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.PaimonAppendSelection;
 
 import java.util.List;
 import java.util.Map;
@@ -17,9 +18,9 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *
  * <p>This handle contains only immutable metadata fields. The live Paimon SDK Table
  * object is NOT stored here to prevent SDK object leakage across module boundaries.
- * Consumers needing the SDK Table must reload it via catalog API.
+ * Consumers needing the SDK Table must reload it via catalog API.</p>
  *
- * <p>Metadata snapshot fields:
+ * <p>Metadata snapshot fields:</p>
  * <ul>
  *   <li>{@code tableLocation} - Base location URI of the table</li>
  *   <li>{@code tableUuid} - SDK table identity used to fence drop/recreate</li>
@@ -51,12 +52,32 @@ public record PaimonOutputTableHandle(
         requireText(rowTypeJson, "rowTypeJson");
         java.util.Objects.requireNonNull(layout, "layout");
         java.util.Objects.requireNonNull(write, "write");
+        if (write.authoritativeAppend().isPresent()) {
+            requireAuthoritativeAppend(schemaName, tableName, tableLocation, tableUuid, schemaFingerprint,
+                    layout, write);
+        }
         if (write.physicalAllocation().isPresent()) {
             var allocation = write.physicalAllocation().orElseThrow();
             if (allocation.baseSnapshotId() != write.baseSnapshotId()
                     || !allocation.policy().writeMode().equals(write.mode())) {
                 throw new IllegalArgumentException("Physical allocation differs from the output write authority");
             }
+        }
+    }
+
+    private static void requireAuthoritativeAppend(String schemaName, String tableName, String tableLocation,
+            String tableUuid, String schemaFingerprint, Layout layout, WriteSemantics write) {
+        var selected = write.authoritativeAppend().orElseThrow();
+        if (write.physicalAllocation().isPresent() || !"INSERT".equals(write.mode())
+                || !write.overwritePartition().isEmpty() || !layout.primaryKeys().isEmpty()
+                || write.baseSnapshotId() != selected.workerBaseSnapshot()) {
+            throw new IllegalArgumentException("Authoritative Paimon append requires the exclusive ordinary layout");
+        }
+        var root = selected.root();
+        if (!schemaName.equals(root.schema()) || !tableName.equals(root.table())
+                || !tableUuid.equals(root.tableUuid().toString()) || !tableLocation.equals(root.scope().tableRoot())
+                || !schemaFingerprint.equals(root.schemaFingerprint())) {
+            throw new IllegalArgumentException("Authoritative append selection differs from its exact output handle");
         }
     }
 
@@ -87,11 +108,13 @@ public record PaimonOutputTableHandle(
 
     public record WriteSemantics(Map<String, String> overwritePartition, String mode, long baseSnapshotId,
                                  StagedFileNames stagedFileNames,
-                                 Optional<NativePhysicalWriteAllocation> physicalAllocation) {
+                                 Optional<NativePhysicalWriteAllocation> physicalAllocation,
+                                 Optional<PaimonAppendSelection> authoritativeAppend) {
         public WriteSemantics {
             overwritePartition = Map.copyOf(overwritePartition);
             java.util.Objects.requireNonNull(stagedFileNames, "stagedFileNames");
             physicalAllocation = java.util.Objects.requireNonNull(physicalAllocation, "physicalAllocation");
+            authoritativeAppend = java.util.Objects.requireNonNull(authoritativeAppend, "authoritativeAppend");
             if (!List.of("INSERT", "OVERWRITE", "DELETE", "MERGE").contains(mode)
                     || baseSnapshotId < -1) {
                 throw new IllegalArgumentException("Invalid Paimon write mode or source snapshot");
@@ -105,6 +128,7 @@ public record PaimonOutputTableHandle(
     public String mode() { return write.mode(); }
     public long baseSnapshotId() { return write.baseSnapshotId(); }
     public StagedFileNames stagedFileNames() { return write.stagedFileNames(); }
+    public Optional<PaimonAppendSelection> authoritativeAppend() { return write.authoritativeAppend(); }
 
     @Override
     public Optional<SchemaTableName> targetTable() {
@@ -139,21 +163,25 @@ public record PaimonOutputTableHandle(
      * @return an allocated output handle
      */
     public PaimonOutputTableHandle withPhysicalAllocation(NativePhysicalWriteAllocation allocation) {
-        if (write.physicalAllocation().isPresent()) {
-            throw new IllegalStateException("Physical output is already allocated");
+        if (write.physicalAllocation().isPresent() || authoritativeAppend().isPresent()) {
+            throw new IllegalStateException("Output already has an exclusive write authority");
         }
         return new PaimonOutputTableHandle(schemaName, tableName, tableLocation, tableUuid,
                 schemaFingerprint, rowTypeJson, layout,
                 new WriteSemantics(overwritePartition(), mode(), baseSnapshotId(),
-                        stagedFileNames(), Optional.of(allocation)));
+                        stagedFileNames(), Optional.of(allocation), Optional.empty()));
     }
 
     /** Rebinds the handle to the base snapshot confirmed by the commit recovery path. */
     public PaimonOutputTableHandle withBaseSnapshotId(long originalBaseSnapshotId) {
+        if (authoritativeAppend().isPresent() && originalBaseSnapshotId != baseSnapshotId()) {
+            throw new IllegalStateException("Authoritative Paimon output cannot change its exact parent");
+        }
         return new PaimonOutputTableHandle(schemaName, tableName, tableLocation, tableUuid,
                 schemaFingerprint, rowTypeJson, layout,
                 new WriteSemantics(overwritePartition(), mode(),
-                        originalBaseSnapshotId, stagedFileNames(), write.physicalAllocation()));
+                        originalBaseSnapshotId, stagedFileNames(), write.physicalAllocation(),
+                        authoritativeAppend()));
     }
 
     /**

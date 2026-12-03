@@ -156,6 +156,24 @@ public final class JdbcTenantStore implements TenantStore {
             java.util.function.Predicate<
                     org.pangrova.connector.api.metadata.table.QualifiedTableName>
                     engineOwnedResource) throws SQLException {
+        Tenant tenant = requireActiveMembership(connection, principal, tenantId);
+        for (var permission : scope.permissions()) {
+            var table = permission.table();
+            if (!engineOwnedResource.test(table)) {
+                requireNamespace(tenant, table);
+            }
+        }
+    }
+
+    /** Validates a foreground table operation using the same current tenant and namespace authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void requireTableTenant(Connection connection, String principal, String tenantId,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table) throws SQLException {
+        requireNamespace(requireActiveMembership(connection, principal, tenantId), table);
+    }
+
+    private static Tenant requireActiveMembership(Connection connection, String principal, String tenantId)
+            throws SQLException {
         try (var statement = connection.prepareStatement(
                 "SELECT t.* FROM tenants t JOIN tenant_user_memberships m ON m.tenant_id=t.tenant_id "
                         + "WHERE t.tenant_id=? AND m.user_principal=? AND t.status='ACTIVE'")) {
@@ -166,20 +184,17 @@ public final class JdbcTenantStore implements TenantStore {
                     throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
                             "Deferred subject no longer belongs to the exact active tenant");
                 }
-                Tenant tenant = mapTenant(result);
-                for (var permission : scope.permissions()) {
-                    var table = permission.table();
-                    if (engineOwnedResource.test(table)) {
-                        continue;
-                    }
-                    if ((!tenant.allowedCatalogs().isEmpty() && !tenant.allowedCatalogs().contains(table.catalog()))
-                            || (!tenant.allowedSchemas().isEmpty()
-                            && !tenant.allowedSchemas().contains(table.schema()))) {
-                        throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
-                                "Deferred resource is outside the current tenant namespace");
-                    }
-                }
+                return mapTenant(result);
             }
+        }
+    }
+
+    private static void requireNamespace(Tenant tenant,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table) {
+        if ((!tenant.allowedCatalogs().isEmpty() && !tenant.allowedCatalogs().contains(table.catalog()))
+                || (!tenant.allowedSchemas().isEmpty() && !tenant.allowedSchemas().contains(table.schema()))) {
+            throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                    "Deferred resource is outside the current tenant namespace");
         }
     }
 

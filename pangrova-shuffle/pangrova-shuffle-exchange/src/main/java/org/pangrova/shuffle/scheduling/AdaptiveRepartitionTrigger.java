@@ -13,7 +13,7 @@ import org.pangrova.shuffle.api.ShufflePartitionStats;
  *
  * <p>This is the scheduler-side hook for <b>partition-level Adaptive Query
  * Execution (AQE)</b>. By examining real data distribution after a stage
- * finishes, the trigger can:
+ * finishes, the trigger can:</p>
  * <ul>
  *   <li><b>Coalesce</b> many small partitions into fewer, larger ones
  *       (reduces scheduling overhead and per-task memory waste).</li>

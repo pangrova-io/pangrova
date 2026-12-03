@@ -10,16 +10,16 @@ import org.pangrova.worker.jni.NativeLibraryLoader;
  *
  * <p>Delegates to the canonical native C++ data-plane implementation through JNI.
  * Native runtime or ABI failures are surfaced to the caller; BM25 has no JVM
- * execution path.
+ * execution path.</p>
  *
- * <p>Input layout:
+ * <p>Input layout:</p>
  * <ul>
- *   <li>{@code idfs}: IDF values per term, length = numTerms
- *   <li>{@code termFreqs}: term frequency matrix [numTerms][numDocs] flattened row-major
- *   <li>{@code docLengths}: document lengths, length = numDocs
+ *   <li>{@code idfs}: IDF values per term, length = numTerms</li>
+ *   <li>{@code termFreqs}: term frequency matrix [numTerms][numDocs] flattened row-major</li>
+ *   <li>{@code docLengths}: document lengths, length = numDocs</li>
  * </ul>
  *
- * <p>Output: BM25 scores per document, length = numDocs (sum of per-term scores).
+ * <p>Output: BM25 scores per document, length = numDocs (sum of per-term scores).</p>
  */
 public final class Bm25NativeScorer {
 

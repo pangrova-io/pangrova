@@ -1,0 +1,627 @@
+//! Private migration seam for the existing Native Lance reader, qualified
+//! against the pinned modern SDK by the independent SDK test graph. The old
+//! production SDK cannot link this graph in-process. This module exports no
+//! C symbols and creates no provider, catalog membership, write or GC route.
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
+
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StructArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use futures::TryStreamExt;
+use lance_core::{Error, Result};
+use lance_io::object_store::ObjectStore as LanceStore;
+use lance_table::{
+    format::{Fragment, Manifest},
+    io::manifest::read_manifest,
+};
+use object_store::path::Path;
+use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+
+use crate::{
+    accepted_objects::{AcceptedObjects, SnapshotAuthority},
+    blob_descriptor::{self, DataFileLocation, ResolvedBlob},
+    exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
+    physical_file::{legacy_digest, open_exact_blob_file, read_accepted_indices, METADATA_BUDGET},
+    reader_output::{ExportedBatch, ReadProgress, ROW_POSITION},
+    row_lineage::{
+        require_readable_fragments, PartitionVisibility, StableRowScope, MAX_PARTITION_ROWS,
+    },
+    schema_projection::{select_schema, OpenedFragmentProjection},
+};
+
+const PAGE_ROWS: usize = 4096;
+const MAX_FIELDS: usize = 256;
+const MAX_BASES: usize = 4096;
+const MAX_RECEIPTS: usize = 65_536;
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::invalid_input(message.into())
+}
+
+/// The caller already authenticated these canonical manifest base definitions
+/// and selected each storage SPI. Path is the corresponding store-local root;
+/// it is not inferred from an untrusted format URI. Some(0) remains explicit.
+pub(crate) struct AuthorizedBase {
+    pub(crate) recorded_uri: String,
+    pub(crate) path: Path,
+    pub(crate) is_dataset_root: bool,
+}
+
+/// Supplied by the governing accepted source membership + exact object receipt
+/// inventory. This is not a constructor for catalog/provider authority.
+pub(crate) enum ReadMembership {
+    /// Exact existing Pangrova accepted source membership path and intent tag.
+    CatalogV1 { id: String, schema_sha256: [u8; 32] },
+    /// Official SDK historical compatibility fixture, never public admission.
+    #[cfg(test)]
+    SdkFixture(String),
+}
+
+impl ReadMembership {
+    fn id(&self) -> &str {
+        match self {
+            Self::CatalogV1 { id, .. } => id,
+            #[cfg(test)]
+            Self::SdkFixture(id) => id,
+        }
+    }
+
+    fn require_path(&self, dataset_root: &Path, manifest_path: &Path) -> Result<()> {
+        match self {
+            Self::CatalogV1 { id, .. } => {
+                if id.len() != 64
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    || manifest_path
+                        != &dataset_root
+                            .clone()
+                            .join("_pangrova")
+                            .join("prepared")
+                            .join(format!("{id}.manifest"))
+                {
+                    return Err(invalid(
+                        "Manifest path differs from existing accepted membership",
+                    ));
+                }
+            }
+            #[cfg(test)]
+            Self::SdkFixture(id) => {
+                if id.is_empty()
+                    || !manifest_path.prefix_matches(&dataset_root.clone().join("_versions"))
+                {
+                    return Err(invalid("Invalid isolated SDK fixture manifest path"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn require_manifest(&self, manifest: &Manifest) -> Result<()> {
+        if let Self::CatalogV1 { id, schema_sha256 } = self {
+            if manifest.tag.as_ref() != Some(id) {
+                return Err(invalid(
+                    "Manifest intent tag differs from accepted membership",
+                ));
+            }
+            // Existing V1 catalog membership also freezes the legacy ordinary
+            // schema. The exact manifest hash is not permission to smuggle a
+            // semantic Blob layout through that metadata-blind schema digest.
+            let schema = Schema::from(&manifest.schema);
+            if legacy_digest(&schema)? != *schema_sha256 {
+                return Err(invalid("Accepted membership legacy schema fence differs"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct SnapshotReadInput {
+    pub(crate) membership: ReadMembership,
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) manifest: ExactObject,
+    pub(crate) dataset_root: Path,
+    pub(crate) bases: HashMap<u32, AuthorizedBase>,
+    pub(crate) objects: HashMap<(Option<u32>, Path), ExactObject>,
+}
+
+/// Single immutable accepted manifest and private visible-row scope. No API
+/// accepts another caller-supplied Manifest or a naked physical row address
+/// after admission, including a different manifest with the same version.
+pub(crate) struct SnapshotReadSession {
+    manifest: Manifest,
+    manifest_object: ExactObject,
+    objects: AcceptedObjects,
+    stable_rows: OnceCell<StableRowScope>,
+    row_budget: u64,
+    membership: String,
+    manifest_sha256: [u8; 32],
+    metadata_budget: u64,
+    decoded_budget: usize,
+}
+
+impl SnapshotReadSession {
+    pub(crate) async fn open(
+        input: SnapshotReadInput,
+        row_budget: u64,
+        metadata_budget: u64,
+        decoded_budget: usize,
+    ) -> Result<Self> {
+        if input.version == 0
+            || row_budget == 0
+            || row_budget > MAX_PARTITION_ROWS
+            || input.manifest.size() == 0
+            || input.manifest.size() > metadata_budget
+            || metadata_budget == 0
+            || metadata_budget > METADATA_BUDGET
+            || decoded_budget == 0
+            || decoded_budget > 64 * 1024 * 1024
+            || input.bases.len() > MAX_BASES
+            || input.objects.len() > MAX_RECEIPTS
+        {
+            return Err(invalid("Invalid bounded accepted manifest admission"));
+        }
+        input
+            .membership
+            .require_path(&input.dataset_root, input.manifest.location())?;
+        let mut digest = Sha256::new();
+        let mut stream = input
+            .manifest
+            .stream_range(0..input.manifest.size(), 64 * 1024)
+            .await?;
+        while let Some(chunk) = stream.try_next().await? {
+            digest.update(chunk);
+        }
+        let hash: [u8; 32] = digest.finalize().into();
+        if hash != input.manifest_sha256 {
+            return Err(invalid(
+                "Accepted manifest differs from its exact byte digest",
+            ));
+        }
+        let location = input.manifest.location().clone();
+        let size = input.manifest.size();
+        let mut sdk = LanceStore::memory();
+        sdk.inner = Arc::new(ExactReadOnlyStore::new(
+            input.manifest.clone(),
+            metadata_budget,
+        ));
+        let manifest = read_manifest(&sdk, &location, Some(size)).await?;
+        if manifest.version != input.version || manifest.base_paths.len() != input.bases.len() {
+            return Err(invalid(
+                "Accepted manifest version or base inventory differs",
+            ));
+        }
+        input.membership.require_manifest(&manifest)?;
+        require_readable_fragments(&manifest)?;
+        let mut roots = HashMap::from([(None, input.dataset_root)]);
+        for (&id, definition) in &manifest.base_paths {
+            let base = input
+                .bases
+                .get(&id)
+                .ok_or_else(|| invalid("Unaccepted manifest base ID"))?;
+            if definition.path != base.recorded_uri
+                || definition.is_dataset_root != base.is_dataset_root
+            {
+                return Err(invalid(
+                    "Manifest base definition differs from accepted authority",
+                ));
+            }
+            roots.insert(Some(id), base.path.clone());
+        }
+        for ((base, path), object) in &input.objects {
+            if object.location() != path
+                || !roots
+                    .get(base)
+                    .is_some_and(|root| path.prefix_matches(root))
+            {
+                return Err(invalid(
+                    "Receipt location differs from its accepted exact base",
+                ));
+            }
+        }
+        let authority = SnapshotAuthority::verified(
+            location,
+            manifest.version,
+            hash.iter().map(|byte| format!("{byte:02x}")).collect(),
+        );
+        let objects = AcceptedObjects {
+            authority,
+            base_roots: roots,
+            receipts: input.objects,
+        };
+        // Admission is exact manifest metadata, not a whole-table row index.
+        // Only an explicit stable-ID lookup below lazily builds that separately
+        // bounded index. Ordinary Native reads qualify one partition at a time.
+        Ok(Self {
+            manifest,
+            manifest_object: input.manifest,
+            objects,
+            stable_rows: OnceCell::new(),
+            row_budget,
+            membership: input.membership.id().to_owned(),
+            manifest_sha256: hash,
+            metadata_budget,
+            decoded_budget,
+        })
+    }
+
+    /// Existing ABI14 Dataset read-unit fields. Source membership and storage
+    /// catalog scope remain authenticated by the outer Native read admission.
+    /// The ordinary C Data path preserves the frozen legacy schema fence; a
+    /// semantic Blob schema still needs an explicit future product contract.
+    pub(crate) fn partition(
+        &self,
+        partition_id: u64,
+        physical_rows: u64,
+        manifest_sha256: [u8; 32],
+        schema_sha256: [u8; 32],
+    ) -> Result<PartitionReader<'_>> {
+        let schema = self.schema();
+        if manifest_sha256 != self.manifest_sha256 || legacy_digest(&schema)? != schema_sha256 {
+            return Err(invalid(
+                "Read unit differs from the accepted manifest or historical schema fence",
+            ));
+        }
+        let fragment = self
+            .manifest
+            .fragments
+            .iter()
+            .find(|fragment| fragment.id == partition_id)
+            .ok_or_else(|| invalid("Read unit partition is absent from its accepted manifest"))?;
+        if fragment.physical_rows.map(|rows| rows as u64) != Some(physical_rows)
+            || physical_rows > self.row_budget
+        {
+            return Err(invalid(
+                "Read unit physical row count differs from the accepted manifest",
+            ));
+        }
+        Ok(PartitionReader {
+            session: self,
+            fragment,
+            next_offset: 0,
+            columns: None,
+            visibility: None,
+            projection: None,
+            metadata: MetadataReadBudget::new(self.metadata_budget),
+            progress: ReadProgress::default(),
+        })
+    }
+
+    pub(crate) fn schema(&self) -> Schema {
+        (&self.manifest.schema).into()
+    }
+
+    /// Resolve one qualified Blob through exact stable visibility and the
+    /// accepted field's actual single carrier. Need no Arrow binary payload,
+    /// provider-specific URI opening, listing or whole-object collection.
+    /// The earlier unmodified-fragment and external-reference limits remain.
+    pub(crate) async fn blob(
+        &self,
+        stable_row_id: u64,
+        column: &str,
+    ) -> Result<Option<BlobRead<'_>>> {
+        self.manifest_object.verify().await?;
+        let stable_rows = self
+            .stable_rows
+            .get_or_try_init(|| {
+                StableRowScope::from_manifest(
+                    self.membership.clone(),
+                    &self.manifest,
+                    &self.objects,
+                    self.row_budget,
+                    self.metadata_budget,
+                )
+            })
+            .await?;
+        let row = stable_rows.resolve(stable_row_id)?;
+        let address = row.address();
+        let (reader, field_id) = open_exact_blob_file(
+            &self.objects,
+            &self.manifest,
+            u64::from(address.fragment_id()),
+            &[column],
+            column,
+            self.metadata_budget,
+        )
+        .await?;
+        let mut batches = read_accepted_indices(&reader, &[address.row_offset()]).await?;
+        let batch = batches
+            .try_next()
+            .await?
+            .filter(|batch| batch.num_rows() == 1 && batch.num_columns() == 1)
+            .ok_or_else(|| invalid("Exact Blob selection did not return one descriptor"))?;
+        if batches.try_next().await?.is_some() {
+            return Err(invalid(
+                "Exact Blob selection emitted more than one descriptor",
+            ));
+        }
+        let descriptors = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .ok_or_else(|| invalid("Exact Blob selection is not an accepted descriptor"))?;
+        let Some(descriptor) = blob_descriptor::decode(batch.schema().field(0), descriptors, 0)?
+        else {
+            return Ok(None);
+        };
+        let fragment = self
+            .manifest
+            .fragments
+            .iter()
+            .find(|fragment| fragment.id == u64::from(address.fragment_id()))
+            .ok_or_else(|| invalid("Blob row partition is absent"))?;
+        let mut files = fragment
+            .files
+            .iter()
+            .filter(|file| file.fields.contains(&(field_id as i32)));
+        let file = files
+            .next()
+            .ok_or_else(|| invalid("Missing exact Blob carrier"))?;
+        if files.next().is_some() {
+            return Err(invalid("Ambiguous exact Blob carrier"));
+        }
+        let location = DataFileLocation {
+            base: file.base_id,
+            path: self.objects.file_path(&self.manifest, file)?,
+            physical_rows: fragment
+                .physical_rows
+                .ok_or_else(|| invalid("Missing Blob row bound"))?
+                as u64,
+        };
+        blob_descriptor::resolve_from_file(
+            &self.objects,
+            &self.membership,
+            &row,
+            &location,
+            &descriptor,
+        )
+        .map(|blob| {
+            Some(BlobRead {
+                session: self,
+                blob,
+            })
+        })
+    }
+}
+
+/// A resolved range, not an object capability. A consumer cannot widen it or
+/// use the underlying object key for another read. The borrow keeps the
+/// admitted session live until its stream is dropped.
+pub(crate) struct BlobRead<'a> {
+    session: &'a SnapshotReadSession,
+    blob: ResolvedBlob,
+}
+
+impl BlobRead<'_> {
+    pub(crate) fn size(&self) -> u64 {
+        self.blob.size()
+    }
+
+    pub(crate) async fn stream_range(
+        &self,
+        relative: Range<u64>,
+        chunk_size: usize,
+    ) -> Result<futures::stream::BoxStream<'_, object_store::Result<bytes::Bytes>>> {
+        self.session.manifest_object.verify().await?;
+        self.blob.stream_range(relative, chunk_size).await
+    }
+}
+
+/// Private counterpart of the opaque LanceCReader's single-partition shape:
+/// schema, projection before first read, bounded next, EOF, close by drop.
+/// It uses the same Arrow C Data ownership and terminal-failure state.
+struct PartitionProjection {
+    columns: Vec<String>,
+    schema: SchemaRef,
+    ordinary: Option<OpenedFragmentProjection>,
+}
+
+pub(crate) struct PartitionReader<'a> {
+    session: &'a SnapshotReadSession,
+    fragment: &'a Fragment,
+    next_offset: u64,
+    columns: Option<Vec<String>>,
+    visibility: Option<PartitionVisibility>,
+    projection: Option<PartitionProjection>,
+    metadata: MetadataReadBudget,
+    progress: ReadProgress,
+}
+
+impl PartitionReader<'_> {
+    pub(crate) fn set_projection(&mut self, columns: &[&str]) -> Result<()> {
+        if !self.progress.projection_mutable() || columns.is_empty() || columns.len() > MAX_FIELDS {
+            return Err(invalid(
+                "Invalid projection or accepted reader already started",
+            ));
+        }
+        let mut names = HashSet::new();
+        if columns.iter().any(|column| !names.insert(*column)) {
+            return Err(invalid("Duplicate accepted partition projection"));
+        }
+        self.projected_schema(columns)?;
+        self.columns = Some(columns.iter().map(|column| (*column).to_owned()).collect());
+        Ok(())
+    }
+
+    fn projected_schema(&self, columns: &[&str]) -> Result<SchemaRef> {
+        let ordinary: Vec<_> = columns
+            .iter()
+            .copied()
+            .filter(|column| *column != ROW_POSITION)
+            .collect();
+        let logical = &self.session.manifest.schema;
+        if logical
+            .fields
+            .iter()
+            .any(|field| field.name == ROW_POSITION)
+        {
+            return Err(invalid(
+                "Manifest schema collides with reserved Native physical position",
+            ));
+        }
+        if !ordinary.is_empty() {
+            select_schema(&self.session.manifest, &ordinary)?;
+        }
+        let accepted = self.session.schema();
+        let fields = columns
+            .iter()
+            .map(|name| {
+                if *name == ROW_POSITION {
+                    Ok(Field::new(ROW_POSITION, DataType::Int64, false))
+                } else {
+                    Ok(accepted.field_with_name(name)?.clone())
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Arc::new(Schema::new_with_metadata(
+            fields,
+            accepted.metadata().clone(),
+        )))
+    }
+
+    async fn open_projection(&self) -> Result<PartitionProjection> {
+        let columns = self.columns.clone().unwrap_or_else(|| {
+            self.session
+                .manifest
+                .schema
+                .fields
+                .iter()
+                .map(|field| field.name.clone())
+                .collect()
+        });
+        let names = columns.iter().map(String::as_str).collect::<Vec<_>>();
+        let schema = self.projected_schema(&names)?;
+        let ordinary = names
+            .iter()
+            .copied()
+            .filter(|name| *name != ROW_POSITION)
+            .collect::<Vec<_>>();
+        let ordinary = if ordinary.is_empty() {
+            None
+        } else {
+            let selected = select_schema(&self.session.manifest, &ordinary)?;
+            Some(
+                OpenedFragmentProjection::open(
+                    &self.session.manifest,
+                    &self.session.objects,
+                    self.fragment,
+                    &selected,
+                    &self.metadata,
+                )
+                .await?,
+            )
+        };
+        Ok(PartitionProjection {
+            columns,
+            schema,
+            ordinary,
+        })
+    }
+
+    pub(crate) async fn next(&mut self, max_rows: u64) -> Result<Option<ExportedBatch>> {
+        let Some(limit) = self.progress.begin(max_rows, PAGE_ROWS).map_err(invalid)? else {
+            return Ok(None);
+        };
+        self.session.manifest_object.verify().await?;
+        if self.visibility.is_none() {
+            self.visibility = Some(
+                PartitionVisibility::open(
+                    &self.session.manifest,
+                    &self.session.objects,
+                    self.fragment,
+                    self.session.row_budget,
+                    &self.metadata,
+                )
+                .await?,
+            );
+        }
+        let page = self
+            .visibility
+            .as_ref()
+            .unwrap()
+            .page(self.next_offset, limit)
+            .await?;
+        if page.offsets().is_empty() {
+            self.progress.exhausted();
+            return Ok(None);
+        }
+        if self.projection.is_none() {
+            self.projection = Some(self.open_projection().await?);
+        }
+        let projection = self.projection.as_ref().unwrap();
+        let columns = projection
+            .columns
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        let position = if columns.contains(&ROW_POSITION) {
+            if page
+                .offsets()
+                .len()
+                .saturating_mul(std::mem::size_of::<i64>())
+                > self.session.decoded_budget
+            {
+                return Err(invalid(
+                    "Physical position output exceeds decoded byte budget",
+                ));
+            }
+            Some(Arc::new(Int64Array::from_iter_values(
+                page.offsets().iter().copied().map(i64::from),
+            )) as ArrayRef)
+        } else {
+            None
+        };
+        let remaining = self
+            .session
+            .decoded_budget
+            .checked_sub(
+                position
+                    .as_ref()
+                    .map_or(0, |array| array.get_array_memory_size()),
+            )
+            .ok_or_else(|| invalid("Physical position allocation exceeds decoded byte budget"))?;
+        let batch = match &projection.ordinary {
+            None => None,
+            Some(plan) => Some(plan.read_ordered(&page, remaining).await?),
+        };
+        let mut arrays: Vec<ArrayRef> = Vec::with_capacity(columns.len());
+        for column in columns {
+            if column == ROW_POSITION {
+                arrays.push(
+                    position
+                        .as_ref()
+                        .ok_or_else(|| invalid("Missing accepted physical position"))?
+                        .clone(),
+                );
+            } else {
+                arrays.push(
+                    batch
+                        .as_ref()
+                        .and_then(|batch| batch.column_by_name(column))
+                        .ok_or_else(|| invalid("Missing accepted projected output"))?
+                        .clone(),
+                );
+            }
+        }
+        let output = RecordBatch::try_new(projection.schema.clone(), arrays)?;
+        if output.num_rows() != page.offsets().len()
+            || output.get_array_memory_size() > self.session.decoded_budget
+        {
+            return Err(invalid(
+                "Exact partition output violates row or decoded byte bound",
+            ));
+        }
+        let exported = self.progress.emit(output).map_err(invalid)?;
+        self.next_offset = page.next_offset();
+        Ok(Some(exported))
+    }
+}
+
+#[cfg(test)]
+#[path = "../sdk-tests/modern-catalog/src/native_reader_tests.rs"]
+mod tests;

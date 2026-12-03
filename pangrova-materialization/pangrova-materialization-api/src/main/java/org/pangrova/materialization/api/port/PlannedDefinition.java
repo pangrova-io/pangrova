@@ -1,7 +1,7 @@
 package org.pangrova.materialization.api.port;
 
 import java.util.Set;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.domain.OutputSchema;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
@@ -15,7 +15,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  *
  * <p>Planning also pins the exact source snapshots the attempt will read, so an
  * attempt reservation never runs against a source set the planner did not
- * observe. A source that cannot be pinned makes planning fail.
+ * observe. A source that cannot be pinned makes planning fail.</p>
  *
  * @param binding normalized SQL and plan fingerprint
  * @param outputSchema output schema
@@ -26,7 +26,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  * @param partitionAlignment source partition columns exposed by the definition
  */
 public record PlannedDefinition(
-        Binding binding,
+        DefinitionFingerprint binding,
         OutputSchema outputSchema,
         SourceVector sourceVector,
         Set<Dependency> dependencies,

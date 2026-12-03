@@ -20,7 +20,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  * create rights for the requester. Managing an object requires ownership or the
  * corresponding object privilege. Reading materialized data requires only the
  * object privilege; definer semantics mean source privileges are not rechecked
- * per query.
+ * per query.</p>
  */
 @Experimental
 public interface MaterializationAuthorizer {

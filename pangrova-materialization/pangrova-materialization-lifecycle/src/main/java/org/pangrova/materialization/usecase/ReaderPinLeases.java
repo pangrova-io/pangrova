@@ -19,7 +19,7 @@ import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRep
  * <p>A query leases every generation it plans to scan before execution starts
  * and releases all of them when it reaches terminal cleanup. Long-running
  * queries renew their lease periodically; a coordinator that dies stops
- * renewing, so its pins expire and garbage collection can proceed.
+ * renewing, so its pins expire and garbage collection can proceed.</p>
  */
 public final class ReaderPinLeases {
 
@@ -117,7 +117,7 @@ public final class ReaderPinLeases {
     }
 
     /**
-     * Deletes pins whose lease already expired.
+     * Deletes query pins whose lease already expired; refresh attempts require explicit release.
      *
      * @return number of deleted pins
      */

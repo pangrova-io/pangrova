@@ -8,9 +8,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>Wraps the common {@code AtomicBoolean + compareAndSet} pattern used for
  * idempotent start/stop/close transitions across 20+ classes in 7 modules.
  * Provides semantic clarity: callers express intent ({@code tryActivate},
- * {@code tryDeactivate}) instead of raw CAS operations.
+ * {@code tryDeactivate}) instead of raw CAS operations.</p>
  *
- * <p>Typical usage:
+ * <p>Typical usage:</p>
  * <pre>{@code
  * private final LifecycleGuard guard = new LifecycleGuard();
  *
@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <p>This class is thread-safe. All state transitions use
  * {@link AtomicBoolean#compareAndSet(boolean, boolean)}, guaranteeing that
- * exactly one thread succeeds for each transition.
+ * exactly one thread succeeds for each transition.</p>
  *
  * @see AtomicBoolean
  */
@@ -39,7 +39,7 @@ public final class LifecycleGuard {
      * Attempts to transition from inactive to active state.
      *
      * <p>Uses {@code compareAndSet(false, true)} so that only the first caller
-     * succeeds when multiple threads race.
+     * succeeds when multiple threads race.</p>
      *
      * @return {@code true} if this call performed the activation (false→true),
      *         {@code false} if already active
@@ -52,7 +52,7 @@ public final class LifecycleGuard {
      * Attempts to transition from active to inactive state.
      *
      * <p>Uses {@code compareAndSet(true, false)} so that only the first caller
-     * succeeds when multiple threads race.
+     * succeeds when multiple threads race.</p>
      *
      * @return {@code true} if this call performed the deactivation (true→false),
      *         {@code false} if already inactive

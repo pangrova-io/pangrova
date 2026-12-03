@@ -41,6 +41,10 @@ statement
     | createFeatureView              #createFeatureViewStatement
     | publishFeatureView             #publishFeatureViewStatement
     | materializeFeatureView         #materializeFeatureViewStatement
+    | createTrainingDataset          #createTrainingDatasetStatement
+    | publishTrainingDataset         #publishTrainingDatasetStatement
+    | describeTrainingDataset        #describeTrainingDatasetStatement
+    | retireTrainingDataset          #retireTrainingDatasetStatement
     | dropView                       #dropViewStatement
     | createSchema                   #createSchemaStatement
     | dropTable                      #dropTableStatement
@@ -562,7 +566,7 @@ describeCatalog
     ;
 
 describeTable
-    : DESCRIBE TABLE? qualifiedName
+    : DESCRIBE TABLE? qualifiedName EXTENDED?
     ;
 
 alterCatalog
@@ -667,6 +671,23 @@ materializeFeatureView
       SNAPSHOT snapshot=STRING_LITERAL
     ;
 
+createTrainingDataset
+    : CREATE TRAINING DATASET (IF NOT EXISTS)? qualifiedName
+      VERSION version=INTEGER_LITERAL AS definition=STRING_LITERAL
+    ;
+
+publishTrainingDataset
+    : ALTER TRAINING DATASET qualifiedName PUBLISH VERSION version=INTEGER_LITERAL
+    ;
+
+describeTrainingDataset
+    : DESCRIBE TRAINING DATASET qualifiedName VERSION version=INTEGER_LITERAL
+    ;
+
+retireTrainingDataset
+    : ALTER TRAINING DATASET qualifiedName RETIRE VERSION version=INTEGER_LITERAL
+    ;
+
 // --- SHOW metadata statements ---
 
 showSnapshots
@@ -699,7 +720,10 @@ createDynamicTable
 
 // A continuous query is a dynamic table refreshed on a durable interval schedule.
 createContinuousQuery
-    : CREATE CONTINUOUS QUERY qualifiedName REFRESH EVERY STRING_LITERAL AS query
+    : CREATE CONTINUOUS QUERY qualifiedName REFRESH EVERY STRING_LITERAL
+      (REFRESH_MODE EQ dtRefreshMode)?
+      (INCREMENTAL_STRATEGY EQ incrementalStrategy)?
+      AS query
     ;
 
 dtRefreshMode
@@ -807,7 +831,7 @@ dropIndex
     ;
 
 showIndexes
-    : SHOW INDEXES (FROM | ON) qualifiedName
+    : SHOW INDEXES (FROM | ON) qualifiedName (WITH STATUS)?
     ;
 
 alterIndex
@@ -1311,6 +1335,9 @@ GC          : G C;
 VIEW        : V I E W;
 SEMANTIC    : S E M A N T I C;
 FEATURE     : F E A T U R E;
+TRAINING    : T R A I N I N G;
+DATASET     : D A T A S E T;
+RETIRE      : R E T I R E;
 MATERIALIZE : M A T E R I A L I Z E;
 PUBLISH     : P U B L I S H;
 EXPECTING   : E X P E C T I N G;
@@ -1330,6 +1357,7 @@ SHOW        : S H O W;
 CATALOGS    : C A T A L O G S;
 CATALOG     : C A T A L O G;
 DESCRIBE    : D E S C R I B E;
+EXTENDED    : E X T E N D E D;
 ALTER       : A L T E R;
 SET         : S E T;
 PROPERTIES  : P R O P E R T I E S;
@@ -1718,13 +1746,13 @@ fragment LETTER : [a-zA-Z];
 
 // Non-reserved keywords (can be used as identifiers)
 nonReservedKeyword
-    : REFRESH | MATERIALIZED | MATERIALIZE | VIEW | SEMANTIC | FEATURE
+    : REFRESH | MATERIALIZED | MATERIALIZE | VIEW | SEMANTIC | FEATURE | TRAINING | DATASET | RETIRE
     | MATERIALIZATION | MATERIALIZATIONS | HISTORY | DEPENDENCIES | GC
     | INCREMENTAL_STRATEGY | APPEND_ONLY | PARTITION_REPLACE | AFFECTED_KEY
     | UNKNOWN | ROLE | TENANT | OPTION | PRIVILEGES | RESTRICT | PRIVILEGE | MUTATION
     | PUBLISH | EXPECTING | EPOCH
     | INCREMENTAL | COMPACT | OPTIMIZE | VACUUM | ANALYZE | COMPUTE | STATISTICS
-    | CATALOG | CATALOGS | DESCRIBE | PROPERTIES | CALL
+    | CATALOG | CATALOGS | DESCRIBE | EXTENDED | PROPERTIES | CALL
     | SYSTEM_TIME | SYSTEM_VERSION | VERSION | SET | WITH | SHOW | LIMIT
     | TABLE | IF | EXISTS | INTO | VALUES | INSERT | PARTITIONED | COMMENT
     | TBLPROPERTIES | BIGINT | INT | VARCHAR | VARBINARY | DOUBLE | BOOLEAN | DATE | OFFSET

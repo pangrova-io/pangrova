@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include <arrow/c/abi.h>
+#include <folly/ScopeGuard.h>
 #include <openssl/evp.h>
 
 #include "TestMemoryHelper.h"
@@ -35,6 +36,7 @@
 #include "LanceDatasetTestFixture.h"
 #include "lance/LanceBatchWriter.h"
 #include "engine/delete/PaimonSnapshotDeletionFilter.h"
+#include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
 
@@ -42,6 +44,7 @@
 #include "pangrova/protocol/v2/result.pb.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
+#include "velox/common/base/Exceptions.h"
 #include "velox/type/Type.h"
 #include "velox/type/Filter.h"
 #include "velox/vector/BaseVector.h"
@@ -487,6 +490,76 @@ TEST_F(LanceBatchReaderTest, RejectsUnboundedBatchRequest) {
   auto second = reader.next(1);
   ASSERT_NE(second, nullptr);
   EXPECT_EQ(second->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 2);
+}
+
+TEST_F(LanceBatchReaderTest, ActualImportTaskCapFailureClosesCursorWithoutSkippingRows) {
+  const auto path = writeVectorDataset();
+  const auto version = datasetVersion(path);
+  const auto storage = pangrova::test::testStorageBinding(path);
+  const auto partition = pangrova::test::testScanPage(path, version, storage).partitions(0);
+  const auto detail = pangrova::test::testReadDetail(partition);
+  const auto type = ROW({"id", "embedding"}, {BIGINT(), ARRAY(REAL())});
+
+  // The accepted SDK partition is real. Reserve the entire task cap so the
+  // first batch's Velox list-size allocation fails only after Rust exported
+  // and advanced the cursor. Releasing the pressure must not resume at row 2.
+  constexpr int64_t kTaskBytes = 1024 * 1024;
+  auto* governor = pangrova::jni::globalVeloxMemoryGovernor();
+  ASSERT_NE(governor, nullptr);
+  const auto activeBefore = governor->getMemorySnapshot().active_pool_count;
+  {
+    auto task = governor->createTaskPool("lance-reader-import-cap", "task-0", kTaskBytes);
+    auto leaf = task->addLeafChild("reader");
+    ASSERT_EQ(leaf->maxCapacity(), kTaskBytes);
+    LanceBatchReader reader(leaf.get(), type, path, version, {"id", "embedding"},
+        storage, detail, 0);
+    ASSERT_TRUE(reader.hasNext());
+    std::string firstFailure;
+    {
+      void* pressure = leaf->allocate(kTaskBytes);
+      auto release = folly::makeGuard([&] { leaf->free(pressure, kTaskBytes); });
+      ASSERT_EQ(leaf->usedBytes(), kTaskBytes);
+      try {
+        (void)reader.next(1);
+      } catch (const VeloxRuntimeError& error) {
+        EXPECT_EQ(error.errorCode(), error_code::kMemCapExceeded);
+        firstFailure = error.what();
+      } catch (const std::runtime_error& error) {
+        // The Arrow normalization layer may be the first allocator to
+        // reject the layout. ColumnarMemoryPool translates that to Status.
+        firstFailure = error.what();
+        EXPECT_NE(firstFailure.find("Out of memory"), std::string::npos);
+      }
+      ASSERT_FALSE(firstFailure.empty());
+      EXPECT_EQ(leaf->usedBytes(), kTaskBytes);
+    }
+    ASSERT_EQ(leaf->usedBytes(), 0);
+    const auto requireSameFailure = [&](const auto& action) {
+      try {
+        action();
+        ADD_FAILURE() << "An already-consumed batch cannot be skipped or treated as EOF";
+      } catch (const std::exception& error) {
+        EXPECT_EQ(error.what(), firstFailure);
+      }
+    };
+    requireSameFailure([&] { (void)reader.hasNext(); });
+    requireSameFailure([&] { (void)reader.next(1); });
+    requireSameFailure([&] { (void)reader.lastBatchRowStart(); });
+
+    // Reopen the same admitted read unit with available memory; the beginning
+    // remains intact and every row is readable, including the failed row.
+    LanceBatchReader reopened(leaf.get(), type, path, version, {"id", "embedding"},
+        storage, detail, 0);
+    int64_t id = 1;
+    while (auto batch = reopened.next(1)) {
+      ASSERT_EQ(batch->size(), 1);
+      EXPECT_EQ(batch->childAt(0)->asFlatVector<int64_t>()->valueAt(0), id++);
+    }
+    EXPECT_EQ(id, 4);
+    EXPECT_FALSE(reopened.hasNext());
+    EXPECT_EQ(leaf->usedBytes(), 0);
+  }
+  EXPECT_EQ(governor->getMemorySnapshot().active_pool_count, activeBefore);
 }
 
 TEST_F(LanceBatchReaderTest, SdkDeletionContainerUsesExactSharedRangeCrcAndCardinality) {

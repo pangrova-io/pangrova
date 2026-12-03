@@ -26,7 +26,7 @@ import java.util.Map;
  * Provides paginated listing of running/completed queries and per-query detail
  * including stage-level breakdown.
  *
- * <p>Endpoints:
+ * <p>Endpoints:</p>
  * <ul>
  *   <li>{@code GET /v1/query-status} — paginated list of all queries</li>
  *   <li>{@code GET /v1/query-status/{queryId}} — detailed status for a single query</li>

@@ -411,7 +411,7 @@ class SystemTableE2ETest extends SqlE2ETestBase {
                     "snapshot_id", "schema_id", "commit_user", "commit_identifier",
                     "commit_kind", "commit_time", "base_manifest_list", "delta_manifest_list",
                     "changelog_manifest_list", "total_record_count", "delta_record_count",
-                    "changelog_record_count", "watermark", "next_row_id");
+                    "changelog_record_count", "watermark", "next_row_id", "operation", "writer_version");
             assertThat(first.getLong("snapshot_id"))
                     .isGreaterThan(0);
             assertThat(first.getString("commit_user")).isNotBlank();

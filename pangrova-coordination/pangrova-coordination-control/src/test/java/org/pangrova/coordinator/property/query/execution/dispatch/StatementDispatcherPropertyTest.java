@@ -9,24 +9,80 @@ import org.pangrova.query.dispatch.StatementCompletionListener;
 import org.pangrova.query.statement.StatementClassifier;
 import org.pangrova.query.api.enums.StatementCategory;
 
-import net.jqwik.api.*;
+import net.jqwik.api.Arbitraries;
+import net.jqwik.api.Arbitrary;
+import net.jqwik.api.Combinators;
+import net.jqwik.api.ForAll;
+import net.jqwik.api.Property;
+import net.jqwik.api.Provide;
+import net.jqwik.api.Tag;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.coordinator.query.execution.dispatch.*;
-import org.pangrova.parser.api.ast.*;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
+import org.pangrova.coordinator.query.execution.dispatch.PermissionChecker;
+import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
+import org.pangrova.parser.api.ast.AllColumns;
+import org.pangrova.parser.api.ast.CreateCatalogStatement;
+import org.pangrova.parser.api.ast.CreateContinuousQueryStatement;
+import org.pangrova.parser.api.ast.CreateDynamicTableStatement;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.InsertStatement;
+import org.pangrova.parser.api.ast.Literal;
+import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.SetQuery;
+import org.pangrova.parser.api.ast.ShowSchemasStatement;
+import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
-import org.pangrova.parser.api.ast.statement.*;
-import org.pangrova.parser.api.ast.statement.dml.*;
+import org.pangrova.parser.api.ast.statement.AlterCatalogStatement;
+import org.pangrova.parser.api.ast.statement.AlterDynamicTableAction;
+import org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement;
+import org.pangrova.parser.api.ast.statement.AlterIndexStatement;
+import org.pangrova.parser.api.ast.statement.AlterTableStatement;
+import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
+import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
+import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.api.ast.statement.DescribeCatalogStatement;
+import org.pangrova.parser.api.ast.statement.DescribeDynamicTableStatement;
+import org.pangrova.parser.api.ast.statement.DescribeTableStatement;
+import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
+import org.pangrova.parser.api.ast.statement.DropDynamicTableStatement;
+import org.pangrova.parser.api.ast.statement.DropIndexStatement;
+import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExplainStatement;
+import org.pangrova.parser.api.ast.statement.ReclusterTableStatement;
+import org.pangrova.parser.api.ast.statement.SetClusteringOrderStatement;
+import org.pangrova.parser.api.ast.statement.ShowCatalogsStatement;
+import org.pangrova.parser.api.ast.statement.ShowClusteringStatusStatement;
+import org.pangrova.parser.api.ast.statement.ShowDynamicTablesStatement;
+import org.pangrova.parser.api.ast.statement.ShowIndexesStatement;
+import org.pangrova.parser.api.ast.statement.ShowTablesStatement;
+import org.pangrova.parser.api.ast.statement.dml.DeleteStatement;
+import org.pangrova.parser.api.ast.statement.dml.InsertOverwriteStatement;
+import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
+import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
+import org.pangrova.parser.api.ast.statement.dml.UpdateStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.CallStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.CompactStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.OptimizeStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.VacuumStatement;
-import org.pangrova.parser.api.ast.statement.stream.*;
+import org.pangrova.parser.api.ast.statement.stream.AlterStreamAction;
+import org.pangrova.parser.api.ast.statement.stream.AlterStreamStatement;
+import org.pangrova.parser.api.ast.statement.stream.CreateStreamStatement;
+import org.pangrova.parser.api.ast.statement.stream.DescribeStreamStatement;
+import org.pangrova.parser.api.ast.statement.stream.DropStreamStatement;
+import org.pangrova.parser.api.ast.statement.stream.ShowStreamsStatement;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -644,30 +700,31 @@ class StatementDispatcherPropertyTest {
         );
     }
 
-    /** Existing nullable bootstrap behavior does not authorize tenant membership administration. */
+    /** Protected metadata and administration operations never use nullable bootstrap authorization. */
     @Property(tries = 100)
-    void missingAccessControlRejectsTenantAdministration(@ForAll("allStatements") Statement stmt) {
+    void missingAccessControlRejectsProtectedOperations(@ForAll("allStatements") Statement stmt) {
         var session = new QuerySession("permission-query", Map.of(), TEST_USER, "tenant-a",
                 java.util.Optional.empty(), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
         assertMissingAuthorityBehavior(stmt, session, null);
     }
 
     @Property(tries = 100)
-    void missingIdentityRejectsTenantAdministration(@ForAll("allStatements") Statement stmt) {
+    void missingIdentityRejectsProtectedOperations(@ForAll("allStatements") Statement stmt) {
         var recorder = new RecordingAccessControl();
         assertMissingAuthorityBehavior(stmt, null, recorder);
         assertThat(recorder.calls).as("No provider call can authorize an anonymous identity").isEmpty();
     }
 
     @Property(tries = 100)
-    void missingIdentityAndProviderRejectTenantAdministration(@ForAll("allStatements") Statement stmt) {
+    void missingIdentityAndProviderRejectProtectedOperations(@ForAll("allStatements") Statement stmt) {
         assertMissingAuthorityBehavior(stmt, null, null);
     }
 
     private static void assertMissingAuthorityBehavior(Statement stmt, QuerySession session, AccessControl control) {
         if (stmt instanceof GrantTenantStatement || stmt instanceof RevokeTenantStatement
                 || stmt instanceof CreateCatalogStatement || stmt instanceof DropCatalogStatement
-                || stmt instanceof AlterCatalogStatement || stmt instanceof DescribeCatalogStatement) {
+                || stmt instanceof AlterCatalogStatement || stmt instanceof DescribeCatalogStatement
+                || stmt instanceof DescribeTableStatement) {
             assertThatThrownBy(() -> PermissionChecker.check(stmt, session, control))
                     .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
         } else {

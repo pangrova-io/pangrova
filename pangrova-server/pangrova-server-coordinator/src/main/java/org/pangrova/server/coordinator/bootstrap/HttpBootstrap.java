@@ -5,6 +5,7 @@ import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
 import org.pangrova.common.exception.BootstrapFailedException;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
+import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
@@ -39,6 +40,11 @@ final class HttpBootstrap {
     private final CdcLifecycleManager cdcLifecycleManager;
     private final CoordinatorBootstrap coordinatorBootstrap;
     private final MetadataService metadataService;
+    private final org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource;
+    private final SqlSessionResource sqlSessionResource;
+    private final org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource;
+    private final org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource
+            stageImportSourceResource;
 
     private CoordinatorHttpServer httpServer;
     private QueryPeerRouting queryPeers;
@@ -63,6 +69,10 @@ final class HttpBootstrap {
         this.cdcLifecycleManager = cdcLifecycleManager;
         this.coordinatorBootstrap = coordinatorBootstrap;
         this.metadataService = metadataService;
+        this.trainingDatasetsResource = queryBootstrap.trainingDatasetsResource();
+        this.sqlSessionResource = queryBootstrap.sqlSessionResource();
+        this.stageImportsResource = queryBootstrap.stageImportsResource();
+        this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
     }
 
     int bind() {
@@ -77,7 +87,8 @@ final class HttpBootstrap {
                     config.internalAuthSecret(),
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
-                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider);
+                    coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource,
+                    stageImportsResource, stageImportSourceResource, sqlSessionResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);

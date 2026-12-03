@@ -244,6 +244,12 @@ public final class PlanFragment implements StagePlanAccess {
         return compiler.compileStagePlan(planNode, columnNames);
     }
 
+    /** Compiles a typed live full-text producer, retaining its mandatory binding requirement. */
+    public CompiledStagePlan compileFullTextProducer(SqlCompiler compiler, List<String> names,
+            org.pangrova.planner.retrieval.FullTextProducerRequirement requirement) {
+        return compiler.compileFullTextProducer(planNode, names, requirement);
+    }
+
     /** Serializes this fragment and retains typed relation intents for protocol binding. */
     public SerializedPlanFragment toSerializedPlan(
             SqlCompiler compiler,

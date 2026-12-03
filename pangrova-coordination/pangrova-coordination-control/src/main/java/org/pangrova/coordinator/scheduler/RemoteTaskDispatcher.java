@@ -42,7 +42,7 @@ import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.execution.binding.TaskControlBinding;
+import org.pangrova.execution.binding.TaskDispatchAuthority;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.slf4j.Logger;
@@ -55,7 +55,7 @@ import org.slf4j.LoggerFactory;
  * Injects W3C trace context into outgoing HTTP headers for distributed tracing.
  * Client side only — no Jetty dependency needed.
  */
-public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
+public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparationTransport, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(RemoteTaskDispatcher.class);
 
@@ -156,7 +156,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
      */
     @Override
     public SubmitTaskRequest bindControlIdentity(SubmitTaskRequest request) {
-        return TaskControlBinding.bind(request, controlEpochSupplier, executionOwnerResolver);
+        return TaskDispatchAuthority.bind(request, controlEpochSupplier, executionOwnerResolver);
     }
 
     private volatile java.util.function.Supplier<java.util.List<WorkerInfo>> recoveryWorkers;
@@ -535,9 +535,9 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
     private void settleCircuitBreaker(String breakerTarget, TaskDispatchException classified) {
         switch (classified.getCategory()) {
             case NETWORK, RPC_TIMEOUT, WORKER_FATAL ->
-                    circuitBreakerPolicy.recordFailure(breakerTarget, classified);
+                circuitBreakerPolicy.recordFailure(breakerTarget, classified);
             case WORKER_BUSY, CONTROL_FENCED ->
-                    circuitBreakerPolicy.recordSuccess(breakerTarget);
+                circuitBreakerPolicy.recordSuccess(breakerTarget);
             default -> throw new IllegalStateException(
                     "Unhandled ErrorCategory: " + classified.getCategory());
         }
@@ -547,7 +547,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
      * Classifies a dispatch exception by inspecting its type and wraps it in a
      * {@link TaskDispatchException} carrying the appropriate {@link ErrorCategory}.
      *
-     * <p>Classification rules:
+     * <p>Classification rules:</p>
      * <ul>
      *   <li>{@link ConnectException} / general {@link IOException} → {@link ErrorCategory#NETWORK}</li>
      *   <li>{@link HttpTimeoutException} / {@link HttpConnectTimeoutException} /
@@ -613,7 +613,91 @@ public class RemoteTaskDispatcher implements TaskDispatcher, AutoCloseable {
         return taskControlClient.cancelTask(seal, address.host(), address.port());
     }
 
+    /** Sends an already journaled managed FILE preparation using the existing private mTLS transport. */
+    @Override
+    public org.pangrova.protocol.v2.SourcePreparationResult prepareManagedFile(
+            org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request,
+            ManagedFilePreparationTransport.Target target) {
+        var transport = copyTaskTlsClient;
+        requireCurrentManagedFileTarget(request, target, transport);
+        long remaining = request.preparation().getDeadlineEpochMs() - System.currentTimeMillis();
+        if (remaining <= 0) throw new IllegalStateException("Managed FILE preparation deadline elapsed");
+        try {
+            var endpoint = new URI("https", null, target.host(), target.copyTaskTlsPort(),
+                    "/v1/task/copy-stage/managed-file", null, null);
+            var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+            var builder = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(remaining))
+                    .header("Content-Type", "application/json").header("Accept", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(request)));
+            injectTraceContext(builder);
+            injectInternalAuth(builder);
+            var operation = transport.sendAsync(builder.build(), ignored -> new BoundedSourceReceipt());
+            HttpResponse<byte[]> response;
+            try {
+                response = operation.get(remaining, TimeUnit.MILLISECONDS);
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
+                operation.cancel(true);
+                throw new IllegalStateException("Managed FILE preparation outcome unknown");
+            } catch (InterruptedException failure) {
+                operation.cancel(true);
+                throw failure;
+            }
+            if (response.statusCode() != HTTP_OK
+                    || !response.headers().firstValue("Content-Type").orElse("")
+                            .split(";", 2)[0].equalsIgnoreCase("application/json")) {
+                throw new IllegalStateException("Managed FILE preparation outcome not established");
+            }
+            return mapper.readValue(response.body(),
+                    org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceResponse.class).resultFor(request);
+        } catch (IOException | java.net.URISyntaxException failure) {
+            throw new IllegalStateException("Managed FILE preparation outcome unknown");
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Managed FILE preparation interrupted; outcome unknown");
+        }
+    }
+
+    private void requireCurrentManagedFileTarget(
+            org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest request,
+            ManagedFilePreparationTransport.Target target, HttpClient transport) {
+        var attempt = request.preparation().getAttempt();
+        if (transport == null || internalAuthSecret == null || internalAuthSecret.isBlank()
+                || !target.workerId().equals(request.source().scope().workerId())
+                || !target.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
+                || controlEpochSupplier == null || controlEpochSupplier.getAsLong() != attempt.getControlEpoch()
+                || executionOwnerResolver == null
+                || !ExecutionOwnerIdentity.from(attempt.getExecutionOwner()).equals(
+                        executionOwnerResolver.apply(attempt.getQueryOrJobId()))) {
+            throw new IllegalStateException("Managed FILE preparation requires current private Worker transport");
+        }
+    }
+
+    private static final class BoundedSourceReceipt implements HttpResponse.BodySubscriber<byte[]> {
+        private static final long MAX_BYTES = 96 * 1024;
+        private final HttpResponse.BodySubscriber<byte[]> delegate = HttpResponse.BodySubscribers.ofByteArray();
+        private java.util.concurrent.Flow.Subscription subscription;
+        private long received;
+
+        @Override public java.util.concurrent.CompletionStage<byte[]> getBody() { return delegate.getBody(); }
+        @Override public void onSubscribe(java.util.concurrent.Flow.Subscription incoming) {
+            subscription = incoming;
+            delegate.onSubscribe(incoming);
+        }
+        @Override public void onNext(List<java.nio.ByteBuffer> buffers) {
+            for (var buffer : buffers) received += buffer.remaining();
+            if (received > MAX_BYTES) {
+                subscription.cancel();
+                delegate.onError(new IOException("Managed FILE receipt exceeds its control bound"));
+                return;
+            }
+            delegate.onNext(buffers);
+        }
+        @Override public void onError(Throwable failure) { delegate.onError(failure); }
+        @Override public void onComplete() { delegate.onComplete(); }
+    }
+
     /** Sends the original canonical seal and validates an exit-only response for that exact attempt. */
+    @Override
     public CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {
         var authority = java.util.Objects.requireNonNull(issued.issuance(), "durable issuance");
         try {

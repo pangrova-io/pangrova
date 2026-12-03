@@ -7,12 +7,6 @@ import org.pangrova.types.value.ColumnValue;
 import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.batch.api.page.Page;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
-import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
@@ -177,24 +171,24 @@ class WriteSessionAllocatorReuseTest {
             List<Page> pageCollector, AtomicInteger resolutionCount) {
         return new NativeWriteExecutor(new TestCatalogResourceResolver((taskId) -> {
             resolutionCount.incrementAndGet();
-            ConnectorMetadata metadata = new StubMetadata();
+
             ConnectorPageSinkProvider provider = (txn, session, outputHandle) ->
                     new CollectingPageSink(pageCollector);
             ConnectorSession session = new StubSession();
             return new CatalogResourceResolver.CatalogResources(
-                    metadata, provider, session, TestOutputHandles.outputHandle(),
+                    provider, session, TestOutputHandles.outputHandle(),
                     List.of("id", "name"));
         }));
     }
 
     private static NativeWriteExecutor createExecutor(List<Page> pageCollector) {
         return new NativeWriteExecutor(new TestCatalogResourceResolver((taskId) -> {
-            ConnectorMetadata metadata = new StubMetadata();
+
             ConnectorPageSinkProvider provider = (txn, session, outputHandle) ->
                     new CollectingPageSink(pageCollector);
             ConnectorSession session = new StubSession();
             return new CatalogResourceResolver.CatalogResources(
-                    metadata, provider, session, TestOutputHandles.outputHandle(),
+                    provider, session, TestOutputHandles.outputHandle(),
                     List.of("id", "name"));
         }));
     }
@@ -257,45 +251,6 @@ class WriteSessionAllocatorReuseTest {
 
         @Override
         public void close() {}
-    }
-
-    private static final class StubMetadata implements ConnectorMetadata {
-        private static final ConnectorTableHandle TABLE_HANDLE = new ConnectorTableHandle() {};
-        private static final ConnectorOutputTableHandle OUTPUT_HANDLE = new ConnectorOutputTableHandle() {};
-
-        @Override
-        public List<String> listSchemaNames(ConnectorSession session) { return List.of(); }
-
-        @Override
-        public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
-            return List.of();
-        }
-
-        @Override
-        public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
-            return TABLE_HANDLE;
-        }
-
-        @Override
-        public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
-            return null;
-        }
-
-        @Override
-        public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(
-                ConnectorSession session, ConnectorTableHandle table) {
-            return Map.of();
-        }
-
-        @Override
-        public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-            return TableStatistics.UNKNOWN;
-        }
-
-        @Override
-        public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
-            return OUTPUT_HANDLE;
-        }
     }
 
     private static final class StubSession implements ConnectorSession {

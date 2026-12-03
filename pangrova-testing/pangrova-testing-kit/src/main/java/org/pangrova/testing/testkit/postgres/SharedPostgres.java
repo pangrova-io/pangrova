@@ -5,26 +5,20 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
-import java.util.UUID;
 
-/** One JVM-level PostgreSQL instance with an isolated schema per test. */
+/** One JVM-level PostgreSQL container with an isolated database per test. */
 public final class SharedPostgres {
     private static final PostgreSQLContainer<?> POSTGRES = startPostgres();
 
     private SharedPostgres() {}
 
-    /** Returns a datasource whose objects cannot collide with another test's rows. */
+    /** Returns a datasource isolated even from fixed-schema objects in another test. */
     public static DataSource isolatedDataSource() throws SQLException {
-        String schema = "test_" + UUID.randomUUID().toString().replace("-", "");
-        PGSimpleDataSource source = new PGSimpleDataSource();
-        source.setURL(POSTGRES.getJdbcUrl());
-        source.setUser(POSTGRES.getUsername());
-        source.setPassword(POSTGRES.getPassword());
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        source.setCurrentSchema(schema);
-        return source;
+        PGSimpleDataSource administrator = new PGSimpleDataSource();
+        administrator.setURL(POSTGRES.getJdbcUrl());
+        administrator.setUser(POSTGRES.getUsername());
+        administrator.setPassword(POSTGRES.getPassword());
+        return PostgresTestDatabases.create(administrator);
     }
 
     private static PostgreSQLContainer<?> startPostgres() {

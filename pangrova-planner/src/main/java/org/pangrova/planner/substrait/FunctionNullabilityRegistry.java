@@ -81,13 +81,13 @@ public final class FunctionNullabilityRegistry {
         return Map.entry(namespace + ":" + name, rule);
     }
 
-    /** @return the declared nullability rule for the function, or ALWAYS_NULLABLE if unknown. */
+    /** {@return the declared nullability rule for the function, or ALWAYS_NULLABLE if unknown.} */
     public FunctionNullability rule(FunctionReference ref) {
         Objects.requireNonNull(ref, "ref must not be null");
         return RULES.getOrDefault(ref.compoundName(), FunctionNullability.ALWAYS_NULLABLE);
     }
 
-    /** @return true when this function is registered with an explicit (non-default) rule. */
+    /** {@return true when this function is registered with an explicit (non-default) rule.} */
     public boolean isDeclared(FunctionReference ref) {
         Objects.requireNonNull(ref, "ref must not be null");
         return RULES.containsKey(ref.compoundName());

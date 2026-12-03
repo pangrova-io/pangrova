@@ -8,8 +8,11 @@ sidebar_label: "AI-Native Architecture"
 
 This document describes the intended execution boundary and implementation contracts
 for Pangrova AI SQL, model invocation, generated values, retrieval, and multimodal data.
-A contract or operator does not prove that every SQL shape or lifecycle is wired and
-qualified.
+Pangrova is the governed data and retrieval foundation, not a model hosting,
+training, serving, evaluation or data-loader orchestration platform. Model
+invocations are optional, explicitly configured external integrations. A
+contract or operator does not prove that every SQL shape or lifecycle is wired
+and qualified.
 Current implementation evidence and open admission gates are tracked in the
 [Roadmap](../getting-started/roadmap.md).
 
@@ -69,6 +72,12 @@ The shared building blocks are:
 | `StageResourceGrant` | Memory, spill, candidates, provider concurrency/attempts/request and response bytes/items, media bytes, and object-store I/O. Former token-budget fields are reserved, not active grants |
 | `ExecutionPolicy` | Completeness, retry, fallback, freshness, and approximation policy |
 | `TaskReport` | Attempt identity, output endpoint, coverage, artifacts, usage, and classified failure |
+
+For retrieval tasks, dispatch caps candidate bytes at the smaller of native
+memory and an explicit stage candidate-byte limit. If a candidate operator
+does not specify its own byte requirement, it shares that stage budget.
+Dispatch rejects combined requirements that exceed the admitted bytes or an
+explicit stage row limit.
 
 `SubmitTaskRequest` is only an encoded canonical `TaskRequest` envelope. The
 Worker validates it and forwards the exact bytes to Native. REST DTO fields do
@@ -337,12 +346,24 @@ source shards
 Candidate rows carry stable row identity, score value, score direction, source
 identity, rank, snapshot, generation, and coverage metadata. `source_id` is an
 opaque identity; semantic type comes from the exact capability, not a string
-prefix.
+prefix. Value-field fusion compares the underlying text or binary bytes across
+flat, dictionary and constant inputs, including embedded zero bytes.
 
 RRF, calibrated linear fusion, cross-encoder reranking, and cascades are explicit
 typed operators. Score direction is never inferred from a field called
 `distance`. Tie ordering is deterministic from stable keys.
 
+During global RRF and linear fusion, the Velox operator's memory pool owns the
+encoded candidate keys and source IDs, candidate and input row arrays, source
+rank lists, aggregation hash table, and rank-selection workspace. The selected
+positions and scores refer back to their input rows. The input byte limit
+covers the larger of each loaded batch's flat estimate and retained buffer
+size, including backing buffers held by dictionary vectors. The merge enforces
+the bound input row count and charges retained batches and pool-aligned fusion
+allocations to both the operator limit and the task's shared candidate-byte
+grant. Concurrent tasks have separate grants. The operator checks task
+cancellation during input, sorting, fusion and output. After ranking it releases batches with no selected rows. It releases
+the remaining input references as their rows are copied into output batches.
 Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.
 
 Retrieval follows the same boundary. SQL semantics live in the Substrait physical
@@ -426,35 +447,121 @@ audio through chat or Responses.
 If the exact dialect and governed content path are unavailable, that modality is
 not advertised and admission fails.
 
-## Durable dataset and feature infrastructure
+## Durable dataset and derived data infrastructure
 
-Feature definitions and training datasets are catalog objects, not in-process
-maps or Coordinator scanners. A feature definition owns entity keys, event time,
-typed output schema, source query, transformation hash, freshness, lineage, and
-privileges. Offline materialization is a Native distributed job over pinned
-snapshots; point-in-time joins prevent future-data leakage. Online publication,
-when configured, uses an atomic version plus CDC watermark.
+Dataset versions are catalog objects that identify immutable source selection,
+schema, lineage and retention. The storage engine owns version identity and
+governed access; external training and evaluation systems own sampling policies,
+rank topology, epochs, training checkpoints and model lifecycle. A retained
+snapshot or selection is preferred where the access contract is proven.
+Materialized outputs are an explicit strategy, not a requirement for every
+logical version. See the proposed [Dataset read strategy ADR](training-dataset-read-adr.md).
 
-A dataset generation stores its normalized plan, all source snapshots, feature
-versions, labels, deterministic split specification and seed, schema, lineage,
-and immutable output manifest. Native Workers scan and export it. Streaming reads
-consume published generations from the data plane; the Coordinator neither scans
-rows nor serves batches.
+Existing tenant-scoped Feature View create/publish/materialize supports one
+source pinned to a snapshot via the shared Native `TABULAR_EXPORT` artifact
+job. The catalog export link, job, dispatch spec and pages are recorded
+transactionally; zero-row input publishes the schema-bearing empty object and
+manifest. These general derived-data capabilities are not a commitment to
+build a separate online Feature Store or model-serving system.
 
-The current production slice is narrower than this target: tenant-scoped Feature
-View create/publish/materialize supports a single source pinned to one snapshot
-and submits a canonical Native `TABULAR_EXPORT` durable artifact job. Creation of
-the catalog export link, job, dispatch spec, and pages is one JDBC transaction;
-zero-row input publishes a schema-bearing, checksummed empty object and manifest.
-Point-in-time multi-source joins, online serving, and CDC watermark publication
-are not complete, so they are not advertised.
+A Dataset version is a logical retained source selection, not a training job.
+The existing SQL command name remains compatible, but new definitions choose
+an explicit read strategy. `SNAPSHOT` publishes retained logical metadata
+without an artifact warehouse or export job; ordinary authenticated query,
+Native execution and Flight deliver the selected rows. Scalar SNAPSHOT reads
+require a proven deterministic projection or filter. Public multi-source
+SNAPSHOT definitions publish two to sixteen exact selections together and
+reopen each original source under its own retained owner. It does not promise dense row ordinals, total rows, shuffle or resumable
+split ordering. Managed Lance direct reads require the generic accepted-source
+execution-retirement proof before activation. External training/data loaders
+own their own sampling and checkpoint semantics.
 
-Training Dataset currently has catalog records only. It has no SQL entry, durable
-multi-source export wiring, Native generation publication, or streaming reader;
-therefore no Training Dataset execution capability is advertised. Placeholder
-contracts and component-only tests are not completion evidence.
+```sql
+CREATE TRAINING DATASET lake.ml.customer_dataset VERSION 1 AS
+'{"source_snapshots":{"lake.raw.customers":"42"},
+  "source_query":"SELECT customer_id, label FROM lake.raw.customers",
+  "schema":{"customer_id":"BIGINT","label":"VARCHAR"},
+  "lineage":["lake.raw.customers"],"retention_until_epoch_ms":1893456000000,
+  "read_strategy":"SNAPSHOT"}';
 
-## Cache, optimization, governance, and evaluation
+ALTER TRAINING DATASET lake.ml.customer_dataset PUBLISH VERSION 1;
+DESCRIBE TRAINING DATASET lake.ml.customer_dataset VERSION 1;
+ALTER TRAINING DATASET lake.ml.customer_dataset RETIRE VERSION 1;
+```
+
+The actual snapshot and retention deadline must be selected from the source
+catalog; the values are illustrative. The version's logical fingerprint commits
+the exact source/catalog deployment, selected connector binding, compiled
+projection, source and output schema, definition, authorization and retention.
+Snapshot reads reauthorize before ordinary query submission and verify the
+actual ordinary compilation and split binding before dispatch. The version's
+source pin remains held until retention, retirement and normal durable query
+retirement conditions all converge.
+
+Select `"read_strategy":"MATERIALIZED"` explicitly for a reusable tabular
+realization. This strategy submits the generic durable Native export
+asynchronously; `PUBLISHED` requires verified checksummed objects and the
+committed generation manifest. The canonical projected NamedStruct digest is
+an independent generation dependency, not the Arrow format ABI signature.
+Native terminal fragments and complete work receipts prove the same projected
+schema. Managed and externally registered Lance are not admitted by this
+cohort until the relevant retained source authority is qualified.
+
+Existing persisted metadata definitions without an explicit strategy retain
+their historical materialized interpretation; no canonical JSON or digest is
+rewritten. New definitions need no training-specific label, feature version
+or split field. All these paths remain subject to actual hosted verification.
+
+The first storage profile is the exact active source catalog revision and
+configuration fingerprint. The configured artifact root must be within that
+catalog's warehouse; it is not silently moved and no URI or credentials are
+accepted from the SQL definition. S3 requires object versioning and the exact
+backend version from the creation acknowledgment. An explicit ordered-chunk
+terminal contract permits up to 1024 independently decodable Arrow IPC objects
+per work unit, each bounded by 64 MiB and the Worker native-memory grant. The
+full staged cohort is bounded by the smaller of the durable spill and write
+allowances (4 GiB per terminal work unit with the current planner defaults).
+Oversized rows or a cohort exceeding those budgets fail before acceptance;
+an incomplete remote write does not produce a partial page receipt.
+The page stores the original bounded Native report (4 MiB), atomically accepts
+all dense chunk ordinals, and revalidates those exact receipts on publication.
+Legacy Feature View exports retain their singleton output layout.
+
+The compiler must prove a single-stage scan/filter/project before the dataset
+planner may increase its independent partition count. It canonically sorts
+source splits, sizes a bounded deterministic weighted cohort at 256 MiB
+estimated scan bytes or 64 splits per page, and binds the exact allocation
+digest into the generation identity. These are sizing targets, not output
+bounds. Aggregate, ordering and exchange topologies remain unchanged; skewed
+or indivisible source objects may still require an explicit different plan.
+The current metadata reader limits a generation to 65,536 objects; it does
+not pretend to provide an unbounded paged manifest index.
+
+The manifest commits the
+receipt along with object size, checksum and canonical object order. The Native
+Worker verifies selected objects before exposing ordered half-open ranges;
+clients acknowledge their own consumed positions rather than inferring server
+consumption. Epoch 0 and `artifact-manifest-order-v1` are the initial order
+contract.
+
+Retirement fences new reads immediately but preserves the retention promise and
+all live read/build ownership. A client close or expiry is not evidence that a
+Worker has drained. Source pin release requires durable drain and the deadline;
+artifact reclaim then verifies the original exact backend version and checksum,
+deletes only that version, and records exact absence. The
+`training_dataset_cleanup_holds` view exposes ambiguous pin mutations, missing
+storage-generation evidence, unproven prior attempts and pending reclaim. Local
+or legacy objects without a durable version receipt are retained, never deleted
+by prefix or inferred current identity. Catalog replacement/change also fails
+closed rather than granting access to a different backend.
+
+Multi-source feature overlays, random/temporal/entity split assignment, elastic
+training and independent artifact storage profiles are not admitted by this
+initial cohort. The production claim remains gated on actual Native distributed
+execution, hosted versioned object-store and end-to-end Flight tests; component
+tests and migration validation alone are not completion evidence.
+
+## Cache, optimization, and governance
 
 Semantic reuse is non-authoritative. Its partition key includes tenant,
 principal/policy hash, capability, exact model version, normalized input,
@@ -467,24 +574,18 @@ benefit, resource cost, quality profile, shadow result, and rollback condition.
 Only a fenced, evaluated proposal may schedule the same durable Native artifact
 workflow used by manual operations.
 
-The target Evaluation service uses immutable, version-bound datasets and runs.
-The current implementation is limited to durable metadata: dataset versions,
-version-pinned run records, atomic terminal metrics, and one release decision.
-A candidate pinned to a baseline cannot be approved unless it covers every
-baseline metric with the same unit and all gate results pass. Candidate-only
-absolute-policy metrics are permitted. There is not yet a
-canonical Native Evaluation capability or a fenced terminal metric report, so
-no production run submission is advertised and the metadata store must not be
-treated as an executable Evaluation service. The eventual promotion gate covers
-output validity, recall/NDCG/MRR, safety, latency, provider errors, resource use,
-and cost; sensitive prompt/result access remains distinct from aggregate
-telemetry access.
+Existing evaluation metadata can identify data versions and external run
+records; it is not an executable evaluation service. Model training,
+evaluation, serving and promotion remain external platform responsibilities.
+Pangrova supplies retained data identity, access, provenance, and independent
+data-plane quality measurements such as exact query equivalence, index
+coverage and retrieval accuracy.
 
 ## Scale and failure invariants
 
 - Every queue, batch, buffer, candidate set, merge heap, cache, and artifact read
   has an admission-derived bound.
-- Foreground query, serving, and background build/export capacity are isolated.
+- Foreground query and background build/export capacity are isolated.
 - One query/job owner and fencing epoch guard every externally visible mutation.
 - Retries use stable work identity and new attempt identity; stale attempts are
   unable to publish.
@@ -513,3 +614,9 @@ Production completion requires all of the following:
 
 Skipped, assumed, constant-true, component-direct, or "runtime unavailable is
 acceptable" tests are not end-to-end evidence.
+
+### Indexed immutable Training Dataset pages
+
+A Training Dataset publication verifies the full canonical export manifest once and atomically commits a bounded row-range index with its lifecycle state. Positive-row segments retain the exact ordered object receipt identity; schema-bearing zero-row objects remain in the original manifest but do not occupy nonempty ranges. The index root commits the version, source incarnation and snapshot, generation, manifest, order version and storage authority. Each selected segment proves its immutable ordinal, global row offsets and complete receipt against that root. Page discovery and range admission use the same indexed seek and contiguous proof validation, charging all bytes of each referenced object. A missing or changed receipt/proof fails closed instead of silently rebuilding or returning a partial page.
+
+The database lookup seeks by (tenant_id, job_id, row_stop) and selects at most the page object limit plus one boundary segment (256 + 1). The one-time publication index construction is bounded by the 65,536-object manifest limit. Pre-index published versions can build the projection once under the exact lifecycle lock after full manifest validation and current authorization. Current reader ownership, source pin, storage authority, publication state and execution/read fences are revalidated independently on every request; this index never caches authorization. Retirement continues to use original generation outputs and physical drain, not the derived range index.

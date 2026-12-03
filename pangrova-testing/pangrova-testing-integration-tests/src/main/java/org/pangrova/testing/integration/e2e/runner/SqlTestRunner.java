@@ -12,7 +12,7 @@ import java.util.Objects;
  * SQL execution wrapper for E2E tests.
  *
  * <p>Delegates to {@link E2ETestFramework} and provides a test-oriented API
- * with structured error handling. Supports three execution modes:
+ * with structured error handling. Supports three execution modes:</p>
  * <ul>
  *   <li>{@link #execute(String)} — execute and return rows, throw on failure</li>
  *   <li>{@link #executeExpectingError(String)} — execute expecting failure, return error info</li>

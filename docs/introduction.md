@@ -15,7 +15,8 @@ columnar data over Arrow Flight.
 Use Pangrova as the data and query foundation for analytics and multimodal
 applications. Application-specific model orchestration and training remain
 outside that foundation. See the [project positioning guide](getting-started/project-positioning.md)
-for product boundaries, use cases, and competitive context.
+for use cases and current maturity, and the [product boundary](architecture/product-boundary.md)
+for storage ownership and external integration responsibilities.
 
 ## Explore the documentation
 
@@ -45,6 +46,7 @@ Pangrova service and its authorization boundaries.
 <div class="docs-card-grid">
   <a class="docs-card" href="getting-started/clients/cli/"><strong>CLI</strong><span>Explore catalogs and run SQL interactively.</span></a>
   <a class="docs-card" href="getting-started/clients/jdbc/"><strong>JDBC</strong><span>Connect Java applications and JDBC-compatible tools.</span></a>
+  <a class="docs-card" href="getting-started/clients/python/"><strong>Python SDK</strong><span>Install from source; submit authenticated SQL, stream Arrow batches, and read governed data.</span></a>
   <a class="docs-card" href="getting-started/clients/rest-api/"><strong>REST API</strong><span>Submit queries, observe execution, and use the documented HTTP and Flight interfaces.</span></a>
   <a class="docs-card" href="getting-started/clients/rest-catalog-api/"><strong>REST Catalog API</strong><span>Integrate supported catalog operations with external tooling.</span></a>
 </div>
@@ -65,9 +67,12 @@ example of the interactive workflow.
 
 > **Support boundary.** Syntax, an SPI, or a component test alone do not establish
 > end-to-end support. Review each feature's connector, runtime, and maturity
-> constraints. Complete Feature Store and training-dataset services, qualified
-> dynamic-table refresh, and materialized-view lifecycle support remain development
-> or qualification work. Overall production and comparative performance qualification
+> constraints. The Python SDK and bounded Dataset snapshot/materialized read
+> contracts are development cohorts; complete connector parity, independent
+> distributed delivery, resumable snapshot cursors, dynamic-table refresh and
+> materialized-view lifecycles require additional qualification. Model serving,
+> training and online feature serving are outside the product scope. Overall
+> production and comparative performance qualification
 > remain open; see the [roadmap](getting-started/roadmap.md).
 
 ### Reference and architecture

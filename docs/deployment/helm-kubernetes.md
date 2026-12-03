@@ -376,10 +376,26 @@ helm install pangrova deploy/helm/pangrova -n pangrova \
 
 ### Testing Namespace Isolation
 
-```bash
-# Run the automated test (requires a running K8s cluster)
-./deploy/helm/pangrova/tests/test-namespace-isolation.sh
+The render-only check exercises Helm's actual rendered resource wiring without
+accessing Kubernetes. The live resource-wiring check requires an explicitly
+selected disposable context; it reserves fresh namespaces and treats failed
+installation or incomplete cleanup as failure. It never reuses existing
+namespaces. A partial installation remains available for operator inspection
+rather than deleting resources whose ownership is uncertain.
 
-# Cleanup after testing
-./deploy/helm/pangrova/tests/test-namespace-isolation.sh --cleanup
+```bash
+# Offline: requires Helm v3, not Kubernetes.
+./deploy/helm/pangrova/tests/test-coordinator-identity.sh
+./deploy/helm/pangrova/tests/test-index-storage.sh
+./deploy/helm/pangrova/tests/test-namespace-isolation.sh --render-only
+
+# Optional: live chart resource creation/readback in a disposable cluster.
+./deploy/helm/pangrova/tests/test-namespace-isolation.sh --context isolated-test
 ```
+
+Neither mode is proof of NetworkPolicy enforcement, running Pod readiness or
+authenticated SQL tenant isolation. Before production sign-off, qualify the
+same-source deployment with real authenticated queries, enforced resource
+budgets, independently observed tenant results and actual recovery. Retain the
+cluster identity, CNI and workload evidence for that candidate. See the
+[production qualification gates](production-checklist.md#appendix--industry-grade-qualification-gates).

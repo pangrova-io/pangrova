@@ -445,5 +445,7 @@ public final class PostgresGenerationStageExchangeStore implements GenerationSta
         }
     }
 
-    private interface Transaction<T> { T run(Connection connection) throws SQLException; }
+    private interface Transaction<T> {
+        T run(Connection connection) throws SQLException;
+    }
 }

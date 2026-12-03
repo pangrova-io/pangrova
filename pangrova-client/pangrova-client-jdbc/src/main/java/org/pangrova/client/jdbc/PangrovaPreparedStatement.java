@@ -1,5 +1,8 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.common.client.query.SqlSessionSelection;
+import org.pangrova.common.client.query.SubmitQueryResponse;
+
 import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;
@@ -57,14 +60,42 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
         return delegate.executeBoundQuery(originalSql, parameters, this);
     }
 
+    /** Executes the existing parameterized read path with explicit durable session selection. */
+    public ResultSet executeSessionQuery(SqlSessionSelection selection, Map<String, String> overrides,
+            String idempotencyKey) throws SQLException {
+        checkOpen();
+        return delegate.executeBoundSessionQuery(originalSql, parameters, this, selection, overrides, idempotencyKey);
+    }
+
+    /** The exact accepted receipt of the latest execution, if received. */
+    public java.util.Optional<SubmitQueryResponse> lastAcceptedSubmission() {
+        return delegate.lastAcceptedSubmission();
+    }
+
     @Override
     public int executeUpdate() throws SQLException {
-        throw new SQLFeatureNotSupportedException("executeUpdate not supported");
+        checkOpen();
+        return delegate.executeBoundUpdate(originalSql, parameters);
     }
 
     @Override
     public boolean execute() throws SQLException {
-        throw new SQLFeatureNotSupportedException("execute not supported");
+        checkOpen();
+        return delegate.executeBound(originalSql, parameters, this);
+    }
+
+    /** Executes a resultless statement with the existing explicit SQL session authority. */
+    public int executeSessionUpdate(SqlSessionSelection selection, Map<String, String> overrides,
+            String idempotencyKey) throws SQLException {
+        checkOpen();
+        return delegate.executeBoundSessionUpdate(originalSql, parameters, selection, overrides, idempotencyKey);
+    }
+
+    /** Executes a statement with explicit SQL session selection and ordinary JDBC result-kind semantics. */
+    public boolean executeSession(SqlSessionSelection selection, Map<String, String> overrides,
+            String idempotencyKey) throws SQLException {
+        checkOpen();
+        return delegate.executeBoundSession(originalSql, parameters, this, selection, overrides, idempotencyKey);
     }
 
     @Override
@@ -184,12 +215,12 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     }
 
     @Override
-    public void setQueryTimeout(int seconds) {
+    public void setQueryTimeout(int seconds) throws SQLException {
         delegate.setQueryTimeout(seconds);
     }
 
     @Override
-    public int getQueryTimeout() {
+    public int getQueryTimeout() throws SQLException {
         return delegate.getQueryTimeout();
     }
 
@@ -367,31 +398,31 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     @Override public ResultSet executeQuery(String sql) throws SQLException { throw unsupported(); }
     @Override public int executeUpdate(String sql) throws SQLException { throw unsupported(); }
     @Override public boolean execute(String sql) throws SQLException { throw unsupported(); }
-    @Override public int getMaxFieldSize() { return 0; }
-    @Override public void setMaxFieldSize(int max) {}
-    @Override public int getMaxRows() { return 0; }
-    @Override public void setMaxRows(int max) {}
+    @Override public int getMaxFieldSize() throws SQLException { return delegate.getMaxFieldSize(); }
+    @Override public void setMaxFieldSize(int max) throws SQLException { delegate.setMaxFieldSize(max); }
+    @Override public int getMaxRows() throws SQLException { return delegate.getMaxRows(); }
+    @Override public void setMaxRows(int max) throws SQLException { delegate.setMaxRows(max); }
     @Override public void setEscapeProcessing(boolean enable) {}
     @Override public void cancel() throws SQLException { delegate.cancel(); }
-    @Override public SQLWarning getWarnings() { return null; }
-    @Override public void clearWarnings() {}
+    @Override public SQLWarning getWarnings() throws SQLException { return delegate.getWarnings(); }
+    @Override public void clearWarnings() throws SQLException { delegate.clearWarnings(); }
     @Override public void setCursorName(String name) throws SQLException { throw unsupported(); }
     @Override public ResultSet getResultSet() throws SQLException {
         checkOpen();
         return delegate.getResultSet();
     }
-    @Override public int getUpdateCount() { return -1; }
-    @Override public boolean getMoreResults() { return false; }
-    @Override public void setFetchDirection(int direction) {}
-    @Override public int getFetchDirection() { return ResultSet.FETCH_FORWARD; }
-    @Override public void setFetchSize(int rows) {}
-    @Override public int getFetchSize() { return 0; }
+    @Override public int getUpdateCount() throws SQLException { return delegate.getUpdateCount(); }
+    @Override public boolean getMoreResults() throws SQLException { return delegate.getMoreResults(); }
+    @Override public void setFetchDirection(int direction) throws SQLException { delegate.setFetchDirection(direction); }
+    @Override public int getFetchDirection() throws SQLException { return delegate.getFetchDirection(); }
+    @Override public void setFetchSize(int rows) throws SQLException { delegate.setFetchSize(rows); }
+    @Override public int getFetchSize() throws SQLException { return delegate.getFetchSize(); }
     @Override public int getResultSetConcurrency() { return ResultSet.CONCUR_READ_ONLY; }
     @Override public int getResultSetType() { return ResultSet.TYPE_FORWARD_ONLY; }
     @Override public void addBatch(String sql) throws SQLException { throw unsupported(); }
     @Override public void clearBatch() throws SQLException { throw unsupported(); }
     @Override public int[] executeBatch() throws SQLException { throw unsupported(); }
-    @Override public boolean getMoreResults(int current) { return false; }
+    @Override public boolean getMoreResults(int current) throws SQLException { return delegate.getMoreResults(current); }
     @Override public ResultSet getGeneratedKeys() throws SQLException { throw unsupported(); }
     @Override public int executeUpdate(String sql, int autoGeneratedKeys) throws SQLException { throw unsupported(); }
     @Override public int executeUpdate(String sql, int[] columnIndexes) throws SQLException { throw unsupported(); }
@@ -402,8 +433,8 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
     @Override public int getResultSetHoldability() { return ResultSet.CLOSE_CURSORS_AT_COMMIT; }
     @Override public boolean isPoolable() { return false; }
     @Override public void setPoolable(boolean poolable) {}
-    @Override public void closeOnCompletion() {}
-    @Override public boolean isCloseOnCompletion() { return false; }
+    @Override public void closeOnCompletion() throws SQLException { delegate.closeOnCompletion(); }
+    @Override public boolean isCloseOnCompletion() throws SQLException { return delegate.isCloseOnCompletion(); }
 
     @Override
     public <T> T unwrap(Class<T> iface) throws SQLException {

@@ -33,6 +33,7 @@
 #include "engine/memory/MemoryPressure.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/split/PathUtils.h"
+#include "engine/split/ExactSourceReadGate.h"
 #include "udf/NativeUdfRegistry.h"
 #include "engine/result/FlightResultServer.h"
 #include "engine/shuffle/FlightShuffleServer.h"
@@ -44,7 +45,6 @@
 
 // Velox AsyncDataCache for cache operations.
 #include "capabilities/artifact/ImmutableArtifactCache.h"
-#include "engine/cache/SemanticResultCache.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionCatalogAssembler.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"
@@ -325,14 +325,23 @@ void handleUpdateResourceGrant(const proto::RuntimeCommand& cmd,
 
 void handlePrefetchArtifacts(const proto::RuntimeCommand& cmd,
                              proto::RuntimeCommandResponse& resp) {
-#if PANGROVA_HAS_VELOX_ASYNC_CACHE && PANGROVA_HAS_VELOX_FILE &&               \
-    PANGROVA_HAS_FOLLY_EXECUTOR
   proto::PrefetchArtifactsRequest payload;
   if (!unpackPayload(cmd, &payload, resp,
                      "pangrova.protocol.v2.PrefetchArtifactsRequest")) {
     return;
   }
 
+  // Validate every split before scheduling anything; path-only cache warmup
+  // must never fall back to a current key for a retained exact version.
+  for (const auto& split : payload.splits()) {
+    if (pangrova::split::requiresExactSourceReader(split)) {
+      resp = errorResponse("Exact source-file revision requires a qualified version-aware Native reader");
+      return;
+    }
+  }
+
+#if PANGROVA_HAS_VELOX_ASYNC_CACHE && PANGROVA_HAS_VELOX_FILE &&               \
+    PANGROVA_HAS_FOLLY_EXECUTOR
   auto* cache = globalAsyncDataCache();
   if (!cache) {
     // Cache disabled — silently ignore prefetch requests.
@@ -424,7 +433,6 @@ void handleEvictCache(const proto::RuntimeCommand& cmd,
   std::cerr << "level=INFO event=cache_evict_full_clear"
             << " pattern=" << payload.pattern() << std::endl;
 
-  cache::SemanticResultCache::instance().invalidateAll();
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   if (auto* cache = globalAsyncDataCache()) {
     cache->clear();

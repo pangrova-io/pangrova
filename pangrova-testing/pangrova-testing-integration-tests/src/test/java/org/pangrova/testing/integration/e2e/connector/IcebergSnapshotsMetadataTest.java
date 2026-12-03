@@ -82,6 +82,24 @@ class IcebergSnapshotsMetadataTest extends SqlE2ETestBase {
                         rows.stream().map(row -> row.toRawMap()).toList());
     }
 
+    @Test void historyRowsMatchSnapshotLogIncludingRollback() {
+        sqlRunner.execute("INSERT INTO " + table() + " VALUES (1)");
+        sqlRunner.execute("INSERT INTO " + table() + " VALUES (2)");
+        Table sdk = sdkTable();
+        long first = sdk.currentSnapshot().parentId();
+        sdk.manageSnapshots().rollbackTo(first).commit();
+        sdk.refresh();
+
+        var rows = sqlRunner.execute("SELECT * FROM " + table() + "$history");
+        assertThat(sdk.history()).hasSize(3);
+        var expected = sdk.history().stream().map(entry -> org.assertj.core.groups.Tuple.tuple(
+                LocalDateTime.ofInstant(Instant.ofEpochMilli(entry.timestampMillis()), ZoneOffset.UTC),
+                entry.snapshotId(), sdk.snapshot(entry.snapshotId()).parentId(), entry.snapshotId() == first)).toList();
+        assertThat(rows).extracting(row -> row.getTimestamp("made_current_at"), row -> row.getLong("snapshot_id"),
+                row -> row.getLong("parent_id"), row -> row.getBoolean("is_current_ancestor"))
+                .containsExactlyInAnyOrderElementsOf(expected);
+    }
+
     @Test void timestampSelectionAndSummaryProjectionExecuteInNative() {
         sqlRunner.execute("INSERT INTO " + table() + " VALUES (1)");
         sqlRunner.execute("INSERT INTO " + table() + " VALUES (2)");

@@ -13,6 +13,7 @@ import org.pangrova.parser.api.ast.GroupByExpression;
 import org.pangrova.parser.api.ast.GroupByItem;
 import org.pangrova.parser.api.ast.GroupingSets;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.SystemTableReference;
 import org.pangrova.parser.api.ast.JoinClause;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
@@ -289,6 +290,21 @@ public final class AstPrinter {
         return id.parts().stream().map(this::quote).collect(Collectors.joining("."));
     }
 
+    /** The decorated final component must round-trip as one unquoted DOLLAR_IDENTIFIER token. */
+    String printSystemTableReference(SystemTableReference reference) {
+        var parts = reference.baseTable().parts();
+        if (parts.isEmpty()) throw new IllegalArgumentException("Metadata relation requires a base table");
+        String base = parts.get(parts.size() - 1);
+        String suffix = reference.systemTableName();
+        if (!base.matches("[a-zA-Z_][a-zA-Z0-9_]*") || !suffix.matches("[a-zA-Z_][a-zA-Z0-9_]*")) {
+            throw new IllegalArgumentException("Metadata relation cannot be represented by decorated SQL syntax");
+        }
+        var components = new java.util.ArrayList<String>();
+        parts.subList(0, parts.size() - 1).forEach(part -> components.add(quote(part)));
+        components.add(base + "$" + suffix);
+        return String.join(".", components);
+    }
+
     private String printBinary(BinaryExpression bin) {
         return wrap(bin.left()) + " " + opSymbol(bin.operator()) + " " + wrap(bin.right());
     }
@@ -504,8 +520,7 @@ public final class AstPrinter {
         }
         if (ref.isSystemTable()) {
             var sysRef = ref.systemTableRef().orElseThrow();
-            var sb = new StringBuilder(printId(sysRef.baseTable()));
-            sb.append('$').append(sysRef.systemTableName());
+            var sb = new StringBuilder(printSystemTableReference(sysRef));
             ref.timeTravelSpec().ifPresent(tt -> sb.append(" ").append(printTimeTravel(tt)));
             ref.alias().ifPresent(a -> sb.append(" AS ").append(quote(a)));
             return sb.toString();

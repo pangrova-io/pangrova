@@ -7,6 +7,7 @@ import org.pangrova.types.value.TypedRow;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -43,8 +44,11 @@ final class PaimonProcedureExecutor {
 
     private final Catalog catalog;
 
-    PaimonProcedureExecutor(Catalog catalog) {
+    private final String tempDir;
+
+    PaimonProcedureExecutor(Catalog catalog, String tempDir) {
         this.catalog = catalog;
+        this.tempDir = java.util.Objects.requireNonNull(tempDir, "tempDir");
     }
 
     /** Dispatches a procedure invocation to the matching handler. */
@@ -100,28 +104,26 @@ final class PaimonProcedureExecutor {
                 .build());
     }
 
-    private static int compactSplits(Table compactTable, List<Split> splits) throws Exception {
+    private record PartitionBucket(BinaryRow partition, int bucket) {}
+
+    private int compactSplits(Table compactTable, List<Split> splits) throws Exception {
         BatchWriteBuilder writeBuilder = compactTable.newBatchWriteBuilder();
-        BatchTableWrite tableWrite = writeBuilder.newWrite();
-        BatchTableCommit tableCommit = writeBuilder.newCommit();
-        try {
-            Set<String> compacted = new HashSet<>();
+        try (var io = new IOManagerImpl(tempDir);
+             BatchTableWrite tableWrite = writeBuilder.newWrite();
+             BatchTableCommit tableCommit = writeBuilder.newCommit()) {
+            tableWrite.withIOManager(io);
+            Set<PartitionBucket> compacted = new HashSet<>();
             for (Split split : splits) {
-                if (split instanceof DataSplit dataSplit) {
-                    BinaryRow partition = dataSplit.partition();
-                    int bucket = dataSplit.bucket();
-                    String key = partition.toString() + ":" + bucket;
-                    if (compacted.add(key)) {
-                        tableWrite.compact(partition, bucket, true);
-                    }
+                if (!(split instanceof DataSplit data)) {
+                    throw new IllegalArgumentException(
+                            "Cannot compact unknown Paimon split " + split.getClass().getName());
                 }
+                var key = new PartitionBucket(data.partition().copy(), data.bucket());
+                if (compacted.add(key)) tableWrite.compact(key.partition(), key.bucket(), true);
             }
             List<CommitMessage> messages = tableWrite.prepareCommit();
             tableCommit.commit(messages);
             return compacted.size();
-        } finally {
-            tableWrite.close();
-            tableCommit.close();
         }
     }
 
@@ -203,6 +205,7 @@ final class PaimonProcedureExecutor {
         }
         Table table = loadFreshTableByName(tableName);
         String tagName = args.get("arg1");
+        PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
         if (args.size() > 4 || (args.containsKey("arg3") && !args.containsKey("arg2"))) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "create_tag accepts table_name, tag_name, optional snapshot_id and time_retained");
@@ -234,6 +237,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeDeleteTagProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String tagName = args.getOrDefault("arg1", "");
+        PaimonRetainedPublicationTag.requireOrdinaryTag(tagName);
         table.deleteTag(tagName);
         LOG.info("event=procedure_delete_tag table={} tag={}", tableName, tagName);
         return List.of(TypedRow.builder()
@@ -246,6 +250,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeRollbackToProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String target = args.getOrDefault("arg1", "");
+        PaimonRetainedPublicationTag.requireOrdinaryTag(target);
         try {
             long snapshotId = Long.parseLong(target);
             table.rollbackTo(snapshotId);
@@ -413,7 +418,7 @@ final class PaimonProcedureExecutor {
         String[] parts = qualifiedName.split("\\.");
         String schema = parts.length >= 2 ? parts[0] : "default";
         String table = parts.length >= 2 ? parts[1] : parts[0];
-        Identifier id = Identifier.create(schema, table);
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, schema, table);
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException e) {

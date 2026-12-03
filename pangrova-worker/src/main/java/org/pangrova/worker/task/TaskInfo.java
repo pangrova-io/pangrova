@@ -19,7 +19,7 @@ import org.pangrova.protocol.execution.TaskDescriptor;
  * <p>Task identity, classification and request are final and set at
  * construction. Execution state (executor handle and output stats) is owned by
  * {@link TaskExecutionState}; admission memory reservations are owned by
- * {@link TaskMemoryAccount}. Both are accessed through the same per-task owners.
+ * {@link TaskMemoryAccount}. Both are accessed through the same per-task owners.</p>
  */
 public final class TaskInfo {
 

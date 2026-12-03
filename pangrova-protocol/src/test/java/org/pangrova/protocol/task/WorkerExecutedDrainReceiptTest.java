@@ -23,6 +23,18 @@ class WorkerExecutedDrainReceiptTest {
     }
 
     @Test
+    void compactionRetainsOriginalDrainWithoutEventTimeOutputFacts() {
+        var prior = report().build();
+        var withEvidence = prior.toBuilder().setCdcEventTime(
+                org.pangrova.protocol.v2.CdcEventTimeReport.newBuilder().setSourceProvider("kafka")
+                        .setSourceIncarnation("original").setFormatId("debezium-json")).build();
+        var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(withEvidence);
+        assertThat(compact.toByteArray()).isEqualTo(prior.toByteArray());
+        assertThatThrownBy(() -> CanonicalExecutionDrainReports.decode(
+                withEvidence.toByteArray(), prior.getAttempt())).hasMessageContaining("cannot claim execution/output");
+    }
+
+    @Test
     void rejectsWorkerJvmSuccessWithoutItsDrainEvidence() {
         assertThatThrownBy(() -> CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(
                 report().setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED).build()))

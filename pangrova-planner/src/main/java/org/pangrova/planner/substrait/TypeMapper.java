@@ -95,7 +95,7 @@ public class TypeMapper {
             case TIME -> creator.precisionTime(temporalPrecision(calciteType));
             case TIMESTAMP -> creator.precisionTimestamp(temporalPrecision(calciteType));
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                    creator.precisionTimestampTZ(temporalPrecision(calciteType));
+                creator.precisionTimestampTZ(temporalPrecision(calciteType));
             case BINARY, VARBINARY -> creator.BINARY;
             case UUID -> creator.UUID;
             // NULL type: Calcite represents untyped NULL literals as SqlTypeName.NULL.

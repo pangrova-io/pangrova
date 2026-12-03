@@ -28,7 +28,7 @@ import java.util.Map;
 /**
  * In-memory ResultSet backed by a list of Object arrays.
  * Used for DatabaseMetaData results (getCatalogs, getSchemas, getTables, getColumns, etc.)
- * where data is fetched from REST and returned as a standard JDBC ResultSet.
+ * where bounded native metadata is detached before returning a standard JDBC ResultSet.
  *
  * <p>Forward-only, read-only. Column indices are 1-based per JDBC spec.</p>
  */
@@ -70,76 +70,193 @@ final class StaticResultSet implements ResultSet {
 
     @Override
     public String getString(int columnIndex) throws SQLException {
-        Object val = getValueAt(columnIndex);
-        if (val == null) {
-            wasNull = true;
-            return null;
-        }
-        wasNull = false;
-        return val.toString();
-    }
-
-    @Override
-    public int getInt(int columnIndex) throws SQLException {
-        Object val = getValueAt(columnIndex);
-        if (val == null) {
-            wasNull = true;
-            return 0;
-        }
-        wasNull = false;
-        if (val instanceof Number n) return n.intValue();
-        return Integer.parseInt(val.toString());
-    }
-
-    @Override
-    public short getShort(int columnIndex) throws SQLException {
-        Object val = getValueAt(columnIndex);
-        if (val == null) {
-            wasNull = true;
-            return 0;
-        }
-        wasNull = false;
-        if (val instanceof Number n) return n.shortValue();
-        return Short.parseShort(val.toString());
-    }
-
-    @Override
-    public long getLong(int columnIndex) throws SQLException {
-        Object val = getValueAt(columnIndex);
-        if (val == null) {
-            wasNull = true;
-            return 0L;
-        }
-        wasNull = false;
-        if (val instanceof Number n) return n.longValue();
-        return Long.parseLong(val.toString());
+        return JdbcScalarValues.string(getObjectInternal(columnIndex));
     }
 
     @Override
     public boolean getBoolean(int columnIndex) throws SQLException {
-        Object val = getValueAt(columnIndex);
-        if (val == null) {
-            wasNull = true;
-            return false;
-        }
-        wasNull = false;
-        if (val instanceof Boolean b) return b;
-        return Boolean.parseBoolean(val.toString());
+        return JdbcScalarValues.bool(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public byte getByte(int columnIndex) throws SQLException {
+        return JdbcScalarValues.tinyInt(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public short getShort(int columnIndex) throws SQLException {
+        return JdbcScalarValues.smallInt(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public int getInt(int columnIndex) throws SQLException {
+        return JdbcScalarValues.integer(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public long getLong(int columnIndex) throws SQLException {
+        return JdbcScalarValues.bigInt(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public float getFloat(int columnIndex) throws SQLException {
+        return JdbcScalarValues.floatValue(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public double getDouble(int columnIndex) throws SQLException {
+        return JdbcScalarValues.doubleValue(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(int columnIndex) throws SQLException {
+        return JdbcScalarValues.decimal(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public byte[] getBytes(int columnIndex) throws SQLException {
+        return JdbcScalarValues.bytes(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Date getDate(int columnIndex) throws SQLException {
+        return JdbcTemporalValues.date(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Date getDate(int columnIndex, Calendar calendar) throws SQLException {
+        return JdbcTemporalValues.date(getObjectInternal(columnIndex), calendar);
+    }
+
+    @Override
+    public Date getDate(String columnLabel) throws SQLException {
+        return getDate(findColumn(columnLabel));
+    }
+
+    @Override
+    public Date getDate(String columnLabel, Calendar calendar) throws SQLException {
+        return getDate(findColumn(columnLabel), calendar);
+    }
+
+    @Override
+    public Time getTime(int columnIndex) throws SQLException {
+        return JdbcTemporalValues.time(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Time getTime(int columnIndex, Calendar calendar) throws SQLException {
+        return JdbcTemporalValues.time(getObjectInternal(columnIndex), calendar);
+    }
+
+    @Override
+    public Time getTime(String columnLabel) throws SQLException {
+        return getTime(findColumn(columnLabel));
+    }
+
+    @Override
+    public Time getTime(String columnLabel, Calendar calendar) throws SQLException {
+        return getTime(findColumn(columnLabel), calendar);
+    }
+
+    @Override
+    public Timestamp getTimestamp(int columnIndex) throws SQLException {
+        return JdbcTemporalValues.timestamp(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Timestamp getTimestamp(int columnIndex, Calendar calendar) throws SQLException {
+        return JdbcTemporalValues.timestamp(getObjectInternal(columnIndex), calendar);
+    }
+
+    @Override
+    public Timestamp getTimestamp(String columnLabel) throws SQLException {
+        return getTimestamp(findColumn(columnLabel));
+    }
+
+    @Override
+    public Timestamp getTimestamp(String columnLabel, Calendar calendar) throws SQLException {
+        return getTimestamp(findColumn(columnLabel), calendar);
     }
 
     @Override
     public Object getObject(int columnIndex) throws SQLException {
-        Object val = getValueAt(columnIndex);
-        wasNull = (val == null);
-        return val;
+        return getObjectInternal(columnIndex);
     }
 
-    @Override public String getString(String columnLabel) throws SQLException { return getString(findColumn(columnLabel)); }
-    @Override public int getInt(String columnLabel) throws SQLException { return getInt(findColumn(columnLabel)); }
-    @Override public short getShort(String columnLabel) throws SQLException { return getShort(findColumn(columnLabel)); }
-    @Override public long getLong(String columnLabel) throws SQLException { return getLong(findColumn(columnLabel)); }
-    @Override public boolean getBoolean(String columnLabel) throws SQLException { return getBoolean(findColumn(columnLabel)); }
-    @Override public Object getObject(String columnLabel) throws SQLException { return getObject(findColumn(columnLabel)); }
+    @Override
+    public BigDecimal getBigDecimal(int columnIndex, int scale) throws SQLException {
+        return JdbcScalarValues.decimal(getObjectInternal(columnIndex), scale);
+    }
+
+    @Override
+    public <T> T getObject(int columnIndex, Class<T> type) throws SQLException {
+        return JdbcScalarValues.object(getObjectInternal(columnIndex), type);
+    }
+
+    @Override
+    public String getString(String columnLabel) throws SQLException {
+        return getString(findColumn(columnLabel));
+    }
+
+    @Override
+    public boolean getBoolean(String columnLabel) throws SQLException {
+        return getBoolean(findColumn(columnLabel));
+    }
+
+    @Override
+    public byte getByte(String columnLabel) throws SQLException {
+        return getByte(findColumn(columnLabel));
+    }
+
+    @Override
+    public short getShort(String columnLabel) throws SQLException {
+        return getShort(findColumn(columnLabel));
+    }
+
+    @Override
+    public int getInt(String columnLabel) throws SQLException {
+        return getInt(findColumn(columnLabel));
+    }
+
+    @Override
+    public long getLong(String columnLabel) throws SQLException {
+        return getLong(findColumn(columnLabel));
+    }
+
+    @Override
+    public float getFloat(String columnLabel) throws SQLException {
+        return getFloat(findColumn(columnLabel));
+    }
+
+    @Override
+    public double getDouble(String columnLabel) throws SQLException {
+        return getDouble(findColumn(columnLabel));
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(String columnLabel) throws SQLException {
+        return getBigDecimal(findColumn(columnLabel));
+    }
+
+    @Override
+    public byte[] getBytes(String columnLabel) throws SQLException {
+        return getBytes(findColumn(columnLabel));
+    }
+
+    @Override
+    public Object getObject(String columnLabel) throws SQLException {
+        return getObject(findColumn(columnLabel));
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(String columnLabel, int scale) throws SQLException {
+        return getBigDecimal(findColumn(columnLabel), scale);
+    }
+
+    @Override
+    public <T> T getObject(String columnLabel, Class<T> type) throws SQLException {
+        return getObject(findColumn(columnLabel), type);
+    }
 
     @Override
     public int findColumn(String columnLabel) throws SQLException {
@@ -149,7 +266,7 @@ final class StaticResultSet implements ResultSet {
         throw new SQLException("Column not found: " + columnLabel);
     }
 
-    private Object getValueAt(int columnIndex) throws SQLException {
+    private Object getObjectInternal(int columnIndex) throws SQLException {
         checkOpen();
         if (cursor < 0 || cursor >= rows.size()) {
             throw new SQLException("Invalid cursor position");
@@ -157,7 +274,9 @@ final class StaticResultSet implements ResultSet {
         if (columnIndex < 1 || columnIndex > columnNames.size()) {
             throw new SQLException("Column index out of range: " + columnIndex);
         }
-        return rows.get(cursor)[columnIndex - 1];
+        Object value = rows.get(cursor)[columnIndex - 1];
+        wasNull = value == null;
+        return value instanceof byte[] binary ? binary.clone() : value;
     }
 
     private void checkOpen() throws SQLException {
@@ -186,27 +305,9 @@ final class StaticResultSet implements ResultSet {
     @Override public String getCursorName() throws SQLException { throw unsupported(); }
 
     // --- Unsupported type getters ---
-    @Override public byte getByte(int c) throws SQLException { throw unsupported(); }
-    @Override public float getFloat(int c) throws SQLException { throw unsupported(); }
-    @Override public double getDouble(int c) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(int c, int s) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(int c) throws SQLException { throw unsupported(); }
-    @Override public byte[] getBytes(int c) throws SQLException { throw unsupported(); }
-    @Override public Date getDate(int c) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(int c) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(int c) throws SQLException { throw unsupported(); }
     @Override public InputStream getAsciiStream(int c) throws SQLException { throw unsupported(); }
     @Override public InputStream getUnicodeStream(int c) throws SQLException { throw unsupported(); }
     @Override public InputStream getBinaryStream(int c) throws SQLException { throw unsupported(); }
-    @Override public byte getByte(String l) throws SQLException { throw unsupported(); }
-    @Override public float getFloat(String l) throws SQLException { throw unsupported(); }
-    @Override public double getDouble(String l) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(String l, int s) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(String l) throws SQLException { throw unsupported(); }
-    @Override public byte[] getBytes(String l) throws SQLException { throw unsupported(); }
-    @Override public Date getDate(String l) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(String l) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(String l) throws SQLException { throw unsupported(); }
     @Override public InputStream getAsciiStream(String l) throws SQLException { throw unsupported(); }
     @Override public InputStream getUnicodeStream(String l) throws SQLException { throw unsupported(); }
     @Override public InputStream getBinaryStream(String l) throws SQLException { throw unsupported(); }
@@ -280,12 +381,6 @@ final class StaticResultSet implements ResultSet {
     @Override public Blob getBlob(String l) throws SQLException { throw unsupported(); }
     @Override public Clob getClob(String l) throws SQLException { throw unsupported(); }
     @Override public Array getArray(String l) throws SQLException { throw unsupported(); }
-    @Override public Date getDate(int c, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Date getDate(String l, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(int c, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(String l, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(int c, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(String l, Calendar cal) throws SQLException { throw unsupported(); }
     @Override public URL getURL(int c) throws SQLException { throw unsupported(); }
     @Override public URL getURL(String l) throws SQLException { throw unsupported(); }
     @Override public RowId getRowId(int c) throws SQLException { throw unsupported(); }
@@ -298,8 +393,6 @@ final class StaticResultSet implements ResultSet {
     @Override public String getNString(String l) throws SQLException { throw unsupported(); }
     @Override public Reader getNCharacterStream(int c) throws SQLException { throw unsupported(); }
     @Override public Reader getNCharacterStream(String l) throws SQLException { throw unsupported(); }
-    @Override public <T> T getObject(int c, Class<T> t) throws SQLException { throw unsupported(); }
-    @Override public <T> T getObject(String l, Class<T> t) throws SQLException { throw unsupported(); }
 
     // --- Unsupported update streams ---
     @Override public void updateRef(int c, Ref x) throws SQLException { throw unsupported(); }

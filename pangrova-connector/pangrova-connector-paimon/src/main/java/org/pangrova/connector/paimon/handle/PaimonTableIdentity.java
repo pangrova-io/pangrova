@@ -1,5 +1,8 @@
 package org.pangrova.connector.paimon.handle;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
@@ -13,11 +16,30 @@ import org.pangrova.connector.api.exception.ConnectorException;
  *
  * <p>The SDK may synthesize {@code uuid()} from the table name and earliest schema time, so
  * the identity combines the UUID, the location, and a schema fingerprint. Comparing it before a
- * write or replay fences a same-name table that was dropped and recreated.
+ * write or replay fences a same-name table that was dropped and recreated.</p>
  */
 public final class PaimonTableIdentity {
 
     private PaimonTableIdentity() {}
+
+    /**
+     * Reconstructs an explicit physical identity at the SDK boundary. Identifier.create parses
+     * dollar suffixes as system/branch decorations. Do not send such literal names through
+     * another catalog implementation until its typed round-trip has been qualified.
+     */
+    public static Identifier physicalIdentifier(Catalog catalog, String schema, String name) {
+        if (name.indexOf('$') >= 0 && catalog.getClass() != FileSystemCatalog.class) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Paimon catalog has not qualified literal dollar table names");
+        }
+        return new Identifier(schema, name, null, null);
+    }
+
+    /** Loads a physical identity without interpreting any decorated SDK spelling. */
+    public static Table loadPhysical(Catalog catalog, String schema, String name)
+            throws Catalog.TableNotExistException {
+        return loadFresh(catalog, physicalIdentifier(catalog, schema, name));
+    }
 
     /**
      * Resolves authoritative metadata after evicting the SDK's name cache.

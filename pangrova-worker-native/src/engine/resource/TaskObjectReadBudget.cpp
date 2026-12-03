@@ -1,35 +1,55 @@
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ScopedTaskReadDeadline.h"
 
 #include <stdexcept>
-
-#include "velox/common/file/File.h"
 
 namespace pangrova::resource {
 
 TaskObjectReadBudget::TaskObjectReadBudget(uint64_t limit) : limit_(limit) {}
 TaskObjectReadBudget::~TaskObjectReadBudget() = default;
 
-facebook::velox::IoStats* TaskObjectReadBudget::s3IoStats() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!s3_io_stats_) s3_io_stats_ = std::make_unique<facebook::velox::IoStats>();
-  return s3_io_stats_.get();
+std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::exactReadDeadline(uint64_t deadlineEpochMs) {
+  std::lock_guard lock(mutex_);
+  if (exact_deadline_epoch_ms_) {
+    if (*exact_deadline_epoch_ms_ != deadlineEpochMs) {
+      throw std::invalid_argument("Exact task read deadline changed");
+    }
+    return exact_read_deadline_;
+  }
+  // Record even an expired admission (or allocation failure). Neither another
+  // split nor a wall-clock rollback can create a new task deadline.
+  exact_deadline_epoch_ms_ = deadlineEpochMs;
+  auto admitted = ScopedTaskReadDeadline::admit(deadlineEpochMs);
+  if (admitted) {
+    exact_read_deadline_ = std::make_shared<ScopedTaskReadDeadline>(std::move(*admitted));
+  }
+  return exact_read_deadline_;
 }
 
-TaskObjectReadBudget::Attempt TaskObjectReadBudget::begin(uint64_t bytes, Operation operation) {
+std::shared_ptr<const ScopedTaskReadDeadline> TaskObjectReadBudget::requireExactReadDeadline(
+    uint64_t deadlineEpochMs) const {
+  std::lock_guard lock(mutex_);
+  if (!exact_deadline_epoch_ms_ || *exact_deadline_epoch_ms_ != deadlineEpochMs) {
+    throw std::invalid_argument("Exact task read deadline was not originally admitted");
+  }
+  return exact_read_deadline_;
+}
+
+TaskObjectReadBudget::Attempt TaskObjectReadBudget::beginAttempt(uint64_t bytes, Operation operation, bool started) {
   auto owner = shared_from_this();
   std::lock_guard<std::mutex> lock(mutex_);
-  if (stopped_) throw std::runtime_error("Task object read cancelled or released");
+  if (stopped_) throw ObjectReadRejected(ObjectReadRejected::Reason::CANCELLED);
   if (bytes > limit_ - counters_.requested_bytes) {
-    throw std::runtime_error("Task object-store requested-read grant exhausted");
+    throw ObjectReadRejected(ObjectReadRejected::Reason::EXHAUSTED);
   }
   counters_.requested_bytes += bytes;
   ++active_;
-  return Attempt(std::move(owner), bytes, operation);
+  return Attempt(std::move(owner), bytes, operation, started);
 }
 
-TaskObjectReadBudget::Attempt::Attempt(
-    std::shared_ptr<TaskObjectReadBudget> owner, uint64_t bytes, Operation operation) noexcept
-    : owner_(std::move(owner)), reserved_bytes_(bytes), operation_(operation) {}
+TaskObjectReadBudget::Attempt::Attempt(std::shared_ptr<TaskObjectReadBudget> owner, uint64_t bytes,
+                                       Operation operation, bool started) noexcept
+    : owner_(std::move(owner)), reserved_bytes_(bytes), operation_(operation), calls_(started ? 1 : 0) {}
 
 TaskObjectReadBudget::Attempt::~Attempt() {
   if (!owner_) return;
@@ -46,8 +66,16 @@ TaskObjectReadBudget::Attempt::~Attempt() {
   if (owner_->active_ == 0) owner_->drained_.notify_all();
 }
 
+void TaskObjectReadBudget::Attempt::startCall() {
+  if (!owner_) throw std::logic_error("Backend call lacks an active task read owner");
+  std::lock_guard<std::mutex> lock(owner_->mutex_);
+  if (owner_->stopped_) throw ObjectReadRejected(ObjectReadRejected::Reason::CANCELLED);
+  if (completed_calls_ != calls_) throw std::logic_error("Previous backend read call is not complete");
+  ++calls_;
+}
+
 void TaskObjectReadBudget::Attempt::completeCall(uint64_t bytes) {
-  if (completed_calls_ == calls_ || bytes > reserved_bytes_ - returned_bytes_) {
+  if (!owner_ || completed_calls_ == calls_ || bytes > reserved_bytes_ - returned_bytes_) {
     throw std::runtime_error("Task object read completion exceeds its admitted range or call count");
   }
   returned_bytes_ += bytes;
@@ -59,6 +87,8 @@ void TaskObjectReadBudget::requestCancel() {
   stopped_ = true;
 }
 
+bool TaskObjectReadBudget::stopped() const noexcept { return stopped_.load(); }
+
 void TaskObjectReadBudget::stopAndDrain() {
   std::unique_lock<std::mutex> lock(mutex_);
   stopped_ = true;
@@ -68,16 +98,7 @@ void TaskObjectReadBudget::stopAndDrain() {
 TaskObjectReadBudget::Counters TaskObjectReadBudget::snapshot() const {
   std::lock_guard<std::mutex> lock(mutex_);
   auto result = counters_;
-  if (s3_io_stats_) {
-    const auto stats = s3_io_stats_->stats();
-    const auto sum = [&stats](const char* key) {
-      const auto item = stats.find(key);
-      return item == stats.end() ? 0 : item->second.sum;
-    };
-    result.s3_sdk_attempts = sum("s3SdkReadAttempts");
-    result.s3_sdk_retries = sum("s3SdkReadRetries");
-    result.s3_response_body_bytes = sum("s3SdkResponseBodyBytes");
-  }
+  if (s3_metrics_) s3_metrics_(result);
   return result;
 }
 uint64_t TaskObjectReadBudget::activeReads() const {

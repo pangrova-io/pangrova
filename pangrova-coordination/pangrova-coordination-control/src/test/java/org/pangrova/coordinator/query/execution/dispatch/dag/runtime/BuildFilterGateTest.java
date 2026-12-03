@@ -13,7 +13,7 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.metadata.Domain;
 import org.pangrova.connector.api.enums.FileGranularity;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -358,7 +358,7 @@ class BuildFilterGateTest {
         return RelOptCluster.create(new VolcanoPlanner(), new RexBuilder(new JavaTypeFactoryImpl()));
     }
 
-    private static ConnectorReadBinding selected(long snapshot) {
+    private static ConnectorReadSelection selected(long snapshot) {
         var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT, OptionalInt.of(1), null),
                 new ConnectorTableMetadata.Column("tag", PangrovaType.BIGINT, OptionalInt.of(2), null));
         var declaration = new ConnectorTableMetadata(
@@ -366,14 +366,14 @@ class BuildFilterGateTest {
         var schema = new ConnectorReadSchemaIdentity(
                 new TableIdentity("ICEBERG", "items-uuid", "s3://test/items", "schema-1"),
                 "test-items", columns, FieldIdStability.SELECTED_SOURCE);
-        return new ConnectorReadBinding(new ConnectorTableHandle() { },
+        return new ConnectorReadSelection(new ConnectorTableHandle() { },
                 new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT),
                 new TableStatistics(2_048, 32_768, 40, Map.of()),
                 ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot), "selected-items",
-                Optional.of(schema), Optional.empty());
+                Optional.of(schema), Optional.empty(), Optional.empty());
     }
 
-    private static PlanFragment probeFragment(RelOptCluster cluster, ConnectorReadBinding binding) {
+    private static PlanFragment probeFragment(RelOptCluster cluster, ConnectorReadSelection binding) {
         var table = MetadataResolvedTable.fromReadBinding(() -> binding);
         var qualified = RelOptTableImpl.create(null, table.getRowType(cluster.getTypeFactory()),
                 List.of("lake", "default", "items"), table, ignored -> null);

@@ -1,5 +1,6 @@
 package org.pangrova.metadata.catalog.registry;
 
+import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -22,6 +23,7 @@ public class CatalogHealthMonitor {
     private static final Logger LOG = LoggerFactory.getLogger(CatalogHealthMonitor.class);
     private static final int DEGRADED_THRESHOLD = 3;
     private static final long CHECK_INTERVAL_SECONDS = 30;
+    private static final long SHUTDOWN_TIMEOUT_MILLIS = 10_000L;
 
     private final Map<String, CatalogHandle> catalogs;
     private final Map<String, Integer> failureCounts = new ConcurrentHashMap<>();
@@ -41,15 +43,22 @@ public class CatalogHealthMonitor {
 
     public void start() {
         scheduler.scheduleAtFixedRate(
-                this::checkAll, CHECK_INTERVAL_SECONDS, CHECK_INTERVAL_SECONDS, TimeUnit.SECONDS);
+                () -> ExecutorDrain.runOwned(scheduler, this::checkAll),
+                CHECK_INTERVAL_SECONDS, CHECK_INTERVAL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /** Local retirement retries continue regardless of the coordinator's leadership role. */
+    void scheduleRetirementRetries(Runnable retry) {
+        scheduler.scheduleWithFixedDelay(() -> ExecutorDrain.runOwned(scheduler, retry),
+                CHECK_INTERVAL_SECONDS, CHECK_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
     /**
-     * Shuts down the health-check scheduler.
-     * Idempotent: calling multiple times produces no error.
+     * Stops admission and waits for actual health and retirement callbacks to exit.
+     * A failed stop retains the executor for a later shutdown retry.
      */
     public void stop() {
-        scheduler.shutdown();
+        ExecutorDrain.shutdownAndAwait(scheduler, SHUTDOWN_TIMEOUT_MILLIS);
     }
 
     private void checkAll() {

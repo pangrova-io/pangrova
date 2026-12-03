@@ -12,7 +12,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *
  * <p>An incomplete proof is representable so that connectors can report partial
  * knowledge, but the kernel must reject it before publishing an incremental
- * generation. There is no implicit fallback to a full refresh.
+ * generation. There is no implicit fallback to a full refresh.</p>
  *
  * @param source source table the proof applies to
  * @param fromToken base snapshot token the proof starts from

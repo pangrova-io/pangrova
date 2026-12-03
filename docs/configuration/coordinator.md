@@ -36,6 +36,18 @@ another running deployment. After a crash, Coordinator-hosted results remain
 unavailable and their execution reservations stay held until the same-domain
 replacement publishes exit proof and normal recovery verifies physical drain.
 
+### Durable SQL sessions
+
+Query-serving Coordinators install the [SQL session API](../sql-reference/session.md)
+only with PostgreSQL metadata, `security.enabled=true` and a non-NOOP client
+authenticator, `tenant.enabled=true`, a configured `coordinator.query-peer-key`
+and an active exclusive `coordinator.admission.state-directory` process owner.
+Use the same authoritative metadata database and signed peer key across
+query-serving Coordinators, with independent persistent process directories.
+The service uses the existing durable query acceptance and retirement journal.
+If these prerequisites are not met, no SQL session lifecycle endpoint is
+installed; legacy request-scoped settings remain available.
+
 ## coordinator.transport
 
 These keys configure bounded statement acknowledgements, not relational query

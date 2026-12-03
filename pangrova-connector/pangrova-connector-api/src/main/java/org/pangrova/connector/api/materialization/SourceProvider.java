@@ -3,6 +3,7 @@ package org.pangrova.connector.api.materialization;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 import org.pangrova.common.api.annotation.Stable;
 
@@ -15,9 +16,9 @@ import org.pangrova.common.api.annotation.Stable;
  * {@link MaterializationSourceException} rather than return an empty or
  * optimistic result. The kernel converts those failures into
  * {@code INCREMENTAL_UNSUPPORTED} or a failed attempt; there is no implicit
- * fallback to a weaker execution mode.
+ * fallback to a weaker execution mode.</p>
  *
- * <p>Implementations must be thread-safe.
+ * <p>Implementations must be thread-safe.</p>
  */
 @Stable(since = "1.0")
 public interface SourceProvider {
@@ -44,7 +45,7 @@ public interface SourceProvider {
      * <p>Planning uses this to verify that a definition exposes every
      * partition column before offering partition replacement. A source
      * without identity partitioning, or a connector that cannot prove
-     * partition replacement, returns an empty list.
+     * partition replacement, returns an empty list.</p>
      *
      * @param source source table
      * @return partition column names, empty when partition replacement is unavailable
@@ -60,7 +61,7 @@ public interface SourceProvider {
      * fingerprint, and pinnability. A token that does not designate an
      * existing immutable snapshot must fail with
      * {@link MaterializationSourceException}; a provider must never substitute
-     * the current snapshot for the requested token.
+     * the current snapshot for the requested token.</p>
      *
      * @param source source table
      * @param tenant tenant on whose behalf the source is read
@@ -72,6 +73,20 @@ public interface SourceProvider {
             SourceRef source, String tenant, String snapshotToken, String policyFingerprint);
 
     /**
+     * Describe an already selected planner handle. Connectors whose numeric versions may be reused
+     * across incarnations must verify the actual selected physical identity instead of re-resolving a name.
+     * The default preserves the historic numeric selector contract for existing providers.
+     */
+    default SourceSnapshotRef describeSelected(SourceRef source, String tenant, ConnectorReadSelection selected,
+            String policyFingerprint) {
+        if (selected.snapshotId().isEmpty()) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Source has no selected data snapshot");
+        }
+        return describe(source, tenant, Long.toString(selected.snapshotId().getAsLong()), policyFingerprint);
+    }
+
+    /**
      * Describes a source that has no data snapshot yet.
      *
      * <p>An empty source can be materialized in full but has no interval to
@@ -80,7 +95,7 @@ public interface SourceProvider {
      * planner; the returned token must use
      * {@link SourceSnapshotRef#EMPTY_TOKEN_PREFIX} so the kernel can recognize
      * that no snapshot selector exists. A provider that cannot retain or
-     * verify the empty state must fail with {@link MaterializationSourceException}.
+     * verify the empty state must fail with {@link MaterializationSourceException}.</p>
      *
      * @param source source table
      * @param tenant tenant on whose behalf the source is read
@@ -103,7 +118,7 @@ public interface SourceProvider {
      * twice under different owners must create two independent holds; pinning
      * twice under the same owner is idempotent. If the requested snapshot is
      * no longer available, the provider must fail with
-     * {@link MaterializationSourceException} instead of pinning a newer one.
+     * {@link MaterializationSourceException} instead of pinning a newer one.</p>
      *
      * @param source source table
      * @param tenant tenant on whose behalf the source is read
@@ -127,10 +142,60 @@ public interface SourceProvider {
     /**
      * Verifies that a change-set plan was fully evaluated.
      *
+     * Both original endpoint owners must still hold the exact snapshots while the plan is verified.
+     * @param from original retained base endpoint
+     * @param to original retained target endpoint
      * @param plan plan to verify
      * @return change proof; callers must check {@link ChangeProof#complete()}
      */
-    ChangeProof verify(ChangeSetPlan plan);
+    ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan);
+
+    /**
+     * Observes the exact physical identity of the connector's selected immutable snapshot.
+     * This proof is independent of refresh strategy; qualified execution remains separately gated.
+     */
+    default SourceSnapshotRef describeExactSelected(SourceRef source, String tenant,
+            ConnectorReadSelection selected, String policyFingerprint) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot describe an exact materialization endpoint");
+    }
+
+    /** Recognizes an exact retained read token without interpreting or reopening legacy numeric tokens. */
+    default boolean recognizesExactReadToken(SourceSnapshotRef snapshot) { return false; }
+
+    /**
+     * Re-observes an exact, previously described immutable endpoint before its original
+     * retention intent is reserved. This read-only observation neither acquires a pin
+     * nor grants execution; callers still need a durable original hold and
+     * {@link #resolveExactSnapshot(PinnedSource)} before dispatch.
+     * A connector must not substitute a current or legacy numeric snapshot.
+     */
+    default ConnectorReadSelection observeExactSnapshot(SourceRef source, String tenant, SourceSnapshotRef expected) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot observe an exact materialization endpoint before its original hold");
+    }
+
+    /** Reopens a held exact materialization endpoint as its connector read selection. */
+    default ConnectorReadSelection resolveExactSnapshot(PinnedSource source) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot reopen an exact materialization endpoint");
+    }
+
+    /** Plans typed grouping-key changes with independent holds for both exact endpoints. */
+    default ChangeSetPlan affectedKeyChangeSet(PinnedSource from, PinnedSource to, java.util.List<String> grouping) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                "Connector cannot plan affected-key membership");
+    }
+
+    /**
+     * Private positive retained-role release. The caller must persist the exact
+     * release intent after proven execution drain before invoking this method.
+     * Missing or changed source identity is not an absence acknowledgement.
+     */
+    default RetainedReadRelease.Receipt releaseRetainedRead(RetainedReadRelease.Request request) {
+        throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                "Connector cannot verify exact retained read release");
+    }
 
     /**
      * Releases a previously pinned snapshot. Calling this for a snapshot that

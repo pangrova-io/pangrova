@@ -41,7 +41,7 @@ public interface CdcWriteSink extends AutoCloseable {
      * whether the returned token is durable and recoverable after a process crash.
      *
      * <p>The default only buffers envelopes in memory and is not durable. Callers must not
-     * infer exactly-once delivery from this interface alone.
+     * infer exactly-once delivery from this interface alone.</p>
      */
     default StagedWrite stage(List<CdcEnvelope> envelopes) {
         return new BufferedStage(envelopes);

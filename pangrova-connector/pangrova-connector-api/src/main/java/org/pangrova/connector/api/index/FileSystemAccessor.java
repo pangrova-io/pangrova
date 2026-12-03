@@ -15,7 +15,7 @@ import java.util.Optional;
  *
  * <p>Implementations bridge the indexing module to connector-specific storage
  * (e.g. HDFS, S3, local FS). Each method operates on absolute file paths
- * within the connector's storage namespace.
+ * within the connector's storage namespace.</p>
  */
 @Experimental
 public interface FileSystemAccessor extends AutoCloseable {

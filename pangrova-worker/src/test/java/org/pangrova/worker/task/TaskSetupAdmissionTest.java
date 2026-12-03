@@ -79,7 +79,7 @@ class TaskSetupAdmissionTest {
                 var tasks = new ActualTaskManagerFixture(runtime, "queued-task-admission");
                 var resource = new TaskResource(tasks.manager(), runtime.transports().exchangeTransport(),
                         "127.0.0.1", runtime.resultPort(), null,
-                        new TaskResource.ResultBinding("grpc", runtime.resultTickets()))) {
+                        new TaskResource.ResultTicketTransport("grpc", runtime.resultTickets()))) {
             var manager = tasks.manager();
             var request = runtime.valuesRequest(true);
             long epoch = request.getAttempt().getControlEpoch();

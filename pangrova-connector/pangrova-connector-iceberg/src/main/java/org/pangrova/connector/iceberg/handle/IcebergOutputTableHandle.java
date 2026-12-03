@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
@@ -16,10 +17,10 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>Contains only immutable metadata fields, including the non-reusable table UUID.
  * The live Iceberg SDK Table and Schema
  * objects are NOT stored here to prevent SDK object leakage. Consumers needing
- * the SDK objects must reload them via catalog API.
+ * the SDK objects must reload them via catalog API.</p>
  *
  * <p>The {@code schemaJson} field contains the JSON serialization of the write schema,
- * which can be parsed back using {@link IcebergTableHandleFactory#parseSchema}.
+ * which can be parsed back using {@link IcebergTableHandleFactory#parseSchema}.</p>
  *
  * <p>{@code overwriteScope} is mandatory for {@code OVERWRITE} mode: a commit refuses to widen
  * a static-partition replacement into a whole-table replacement, and refuses an overwrite that
@@ -47,6 +48,7 @@ public record IcebergOutputTableHandle(
     public static final String MODE_OVERWRITE = "OVERWRITE";
     public static final String MODE_DELETE = "DELETE";
     public static final String MODE_MERGE = "MERGE";
+    private static final Set<String> WRITE_MODES = Set.of(MODE_INSERT, MODE_OVERWRITE, MODE_DELETE, MODE_MERGE);
 
     /**
      * Compact constructor with validation.
@@ -58,10 +60,7 @@ public record IcebergOutputTableHandle(
         requireText(tableLocation, "tableLocation");
         requireText(schemaJson, "schemaJson");
         partitionSpecJson = partitionSpecJson == null ? "{}" : partitionSpecJson;
-        if (!MODE_INSERT.equals(writeMode)
-                && !MODE_OVERWRITE.equals(writeMode)
-                && !MODE_DELETE.equals(writeMode)
-                && !MODE_MERGE.equals(writeMode)) {
+        if (writeMode == null || !WRITE_MODES.contains(writeMode)) {
             throw new IllegalArgumentException("Unsupported Iceberg write mode: " + writeMode);
         }
         overwriteScope = overwriteScope == null ? IcebergOverwriteScope.NONE : overwriteScope;

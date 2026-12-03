@@ -21,7 +21,17 @@ public interface TableControlMaintenanceStore {
 
     void savePolicy(TableMaintenancePolicy policy);
 
-    void saveRun(TableMaintenanceRun run);
+    /** Inserts a new RUNNING admission; it never replaces a prior run. */
+    void createRun(TableMaintenanceRun run);
+
+    /**
+     * Atomically applies the transition from the exact original RUNNING admission.
+     * APPLIED confirms the proposed terminal receipt was persisted as supplied.
+     * REPLAYED returns the existing receipt for equivalent terminal evidence,
+     * preserving the original completion instant. A different outcome or
+     * admission is a conflict. No retry may change a terminal receipt.
+     */
+    MaintenanceRunTransition.Settlement applyTerminalTransition(MaintenanceRunTransition transition);
 
     Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation);
 

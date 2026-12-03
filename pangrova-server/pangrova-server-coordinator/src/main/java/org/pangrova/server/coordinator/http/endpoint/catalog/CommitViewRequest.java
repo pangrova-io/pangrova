@@ -31,7 +31,7 @@ public record CommitViewRequest(
      * A view requirement (assertion about current state). The {@code type} field
      * discriminates which assertion to evaluate.
      *
-     * <p>Supported types:
+     * <p>Supported types:</p>
      * <ul>
      *   <li>{@code assert-view-uuid} — current view UUID must match {@code uuid}</li>
      * </ul>
@@ -46,7 +46,7 @@ public record CommitViewRequest(
      * A view update (mutation to apply). The {@code action} field discriminates
      * the update type.
      *
-     * <p>Supported actions:
+     * <p>Supported actions:</p>
      * <ul>
      *   <li>{@code assign-uuid} — assigns a UUID to the view</li>
      *   <li>{@code upgrade-format-version} — upgrades the view format version</li>

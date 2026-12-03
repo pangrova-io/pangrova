@@ -1,6 +1,10 @@
 package org.pangrova.parser.format;
 
 import org.pangrova.parser.api.ast.statement.CreateFeatureViewStatement;
+import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.DescribeTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.RetireTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.CreateSemanticViewStatement;
 import org.pangrova.parser.api.ast.statement.MaterializeFeatureViewStatement;
 import org.pangrova.parser.api.ast.statement.PublishFeatureViewStatement;
@@ -66,5 +70,28 @@ final class SemanticFeatureStatementPrinter {
         return "MATERIALIZE FEATURE VIEW " + printer.printId(statement.viewName())
                 + " VERSION " + statement.version()
                 + " SNAPSHOT '" + statement.sourceSnapshot().replace("'", "''") + "'";
+    }
+
+    String printCreateTrainingDataset(CreateTrainingDatasetStatement statement) {
+        return "CREATE TRAINING DATASET "
+                + (statement.ifNotExists() ? "IF NOT EXISTS " : "")
+                + printer.printId(statement.datasetName())
+                + " VERSION " + statement.version()
+                + " AS '" + statement.definitionJson().replace("'", "''") + "'";
+    }
+
+    String printPublishTrainingDataset(PublishTrainingDatasetStatement statement) {
+        return "ALTER TRAINING DATASET " + printer.printId(statement.datasetName())
+                + " PUBLISH VERSION " + statement.version();
+    }
+
+    String printDescribeTrainingDataset(DescribeTrainingDatasetStatement statement) {
+        return "DESCRIBE TRAINING DATASET " + printer.printId(statement.datasetName())
+                + " VERSION " + statement.version();
+    }
+
+    String printRetireTrainingDataset(RetireTrainingDatasetStatement statement) {
+        return "ALTER TRAINING DATASET " + printer.printId(statement.datasetName())
+                + " RETIRE VERSION " + statement.version();
     }
 }

@@ -14,7 +14,7 @@ import java.util.function.Consumer;
  * transitions.
  *
  * <p>Concurrent completion/error paths share one release future. Memory is released only after the
- * Native release call has joined the driver.
+ * Native release call has joined the driver.</p>
  */
 final class TaskResourceReleaser {
 

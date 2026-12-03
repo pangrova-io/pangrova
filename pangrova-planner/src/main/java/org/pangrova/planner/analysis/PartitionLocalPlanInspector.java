@@ -167,7 +167,7 @@ final class PartitionLocalPlanInspector {
 
         @Override
         public org.apache.calcite.rex.RexNode visitCall(RexCall call) {
-            if (!call.getOperator().isDeterministic()) {
+            if (!RelationalReplaySafety.stable(call.getOperator())) {
                 local = false;
             }
             return super.visitCall(call);

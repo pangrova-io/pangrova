@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,12 +30,7 @@
 // into all translation units that include this header.
 struct LanceCReader;
 
-// Forward-declare the Arrow C Data Interface structs at global scope so the
-// member signatures below refer to ::ArrowArray / ::ArrowSchema (defined in
-// <arrow/c/abi.h>) instead of accidentally declaring new incomplete types
-// inside the pangrova::lance namespace.
-struct ArrowArray;
-struct ArrowSchema;
+namespace pangrova::columnar { struct ArrowCData; }
 namespace pangrova::memory { class ColumnarMemoryPool; }
 
 namespace pangrova::lance {
@@ -68,7 +64,9 @@ class LanceBatchReader {
   LanceBatchReader& operator=(LanceBatchReader&&) = delete;
 
   // Read the next batch of up to maxRows rows.
-  // Returns nullptr when the dataset is exhausted.
+  // Returns nullptr only on exhaustion. An SDK or downstream conversion failure
+  // closes this reader and is rethrown by later calls; reopen the exact read
+  // unit to retry. An out-of-range batch request does not consume data.
   facebook::velox::RowVectorPtr next(uint64_t maxRows);
 
   // Physical schema produced by next(). Missing requested columns are omitted
@@ -77,7 +75,7 @@ class LanceBatchReader {
     return output_type_;
   }
 
-  // Returns true if there are more batches to read.
+  // Returns true if there are more batches to read; rethrows a terminal failure.
   bool hasNext() const;
 
   uint64_t lastBatchRowStart() const;
@@ -86,18 +84,21 @@ class LanceBatchReader {
   uint64_t columnarLayoutOffsetBytes() const { return columnar_offset_bytes_; }
 
  private:
-  // Convert Arrow C Data Interface output to Velox RowVector.
-  facebook::velox::RowVectorPtr importBatch(
-      struct ArrowArray& arrowArray,
-      struct ArrowSchema& arrowSchema);
+  // The same C Data owner covers the initial Rust output, Arrow C++ import,
+  // normalized re-export and Velox ownership transfer.
+  facebook::velox::RowVectorPtr importBatch(columnar::ArrowCData& data);
 
-  LanceCReader* lance_reader_handle_;
+  struct ReaderDeleter {
+    void operator()(LanceCReader* reader) const noexcept;
+  };
+  std::unique_ptr<LanceCReader, ReaderDeleter> lance_reader_handle_;
   facebook::velox::memory::MemoryPool* pool_;
   facebook::velox::RowTypePtr output_type_;
   std::shared_ptr<memory::ColumnarMemoryPool> columnar_pool_;
   uint64_t columnar_copied_bytes_ = 0;
   uint64_t columnar_offset_bytes_ = 0;
   bool exhausted_ = false;
+  std::exception_ptr failure_;
 };
 
 }  // namespace pangrova::lance

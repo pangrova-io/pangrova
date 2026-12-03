@@ -1,8 +1,10 @@
 package org.pangrova.coordinator.metadata;
 
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.metadata.api.exception.CatalogProviderNotFoundException;
@@ -64,6 +66,9 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
 
     @Override
     public CatalogHandle create(CatalogDescriptor descriptor) {
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING) {
+            throw new IllegalArgumentException("A private metadata declaration has no serving connector handle");
+        }
         String provider = descriptor.provider();
         ConnectorFactory factory = resolveFactory(provider);
         Connector connector = createConnector(factory, descriptor);
@@ -84,7 +89,9 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     }
 
     private Connector createConnector(ConnectorFactory factory, CatalogDescriptor descriptor) {
+        CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
         Map<String, String> resolvedProps = resolveProperties(descriptor.properties());
+        CatalogStorageRoutingContract.validateResolved(descriptor.provider(), descriptor.properties(), resolvedProps);
         Optional<NativeDatasetControlPlane> port = java.util.Objects.requireNonNull(nativeControl.apply(descriptor));
         var source = java.util.Objects.requireNonNull(sourceCatalog.apply(descriptor));
         ConnectorContext context = new ConnectorContext() {

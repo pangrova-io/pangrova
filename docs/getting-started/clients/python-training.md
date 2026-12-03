@@ -1,0 +1,202 @@
+---
+title: "Python Dataset reader"
+description: "Stream immutable versioned Dataset ranges with Arrow"
+---
+
+# Python Dataset reader
+
+Install the Python SDK's `arrow` extra. The SDK exposes authenticated
+logical snapshot streams and explicit materialized range reads.
+External frameworks own distributed worker assignment, shuffle, batching,
+prefetch, training checkpoints and model state.
+
+The Dataset lifecycle uses the existing Training Dataset SQL and REST names.
+These development-cohort APIs require a same-revision server with the relevant
+authorities and connector configuration. They have distinct read strategies:
+
+- `SNAPSHOT`: reference one or more retained sources and stream the defined SQL projection
+  without duplicating data. The query must confirm terminal success after
+  Flight EOF; no ordinal order, count or range resume is promised.
+- `MATERIALIZED`: explicitly export immutable, ordered artifacts; the exact
+  range and ordinal protocol below applies only to this strategy.
+
+The SDK does not install or import PyTorch.
+
+## Inspect lifecycle state
+
+`get_dataset_version_status(client, catalog, schema, name, version)` reads
+the exact public version metadata even during DEFINED/PUBLISHING, FAILED
+or retirement states. It exposes the strategy, capability, schema and
+retention identity, optional manifest/generation/count, and current state.
+`status.source_versions` is a required nonempty immutable tuple of qualified
+source IDs, storage-format names and exact snapshot tokens (strings, not rounded
+numeric values), including pending or retired lifecycle metadata. A missing
+source set is a protocol error, never inferred or synthesized. A multi-source
+tuple lists the independently selected snapshot of each source. For a
+published SNAPSHOT with the SNAPSHOT_SQL read capability, the SDK opens
+the retained SQL selection using the same manifest. Pending and retired
+versions retain their lineage metadata. Execution requires fresh authorization
+on every source.
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset_client import get_dataset_version_status
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    status = get_dataset_version_status(client, "lake", "analytics", "samples", 1)
+    for source in status.source_versions:
+        print(source.source_id, source.format, source.snapshot)
+    print(status.state, status.retention_until)
+```
+
+State and the retention deadline are metadata, not proof that a read can be
+admitted. Absence of a manifest/count never means an empty published dataset.
+The published manifest helpers additionally require PUBLISHED and unexpired
+retention before attempting a read. Lifecycle mutations use the normal
+authorized SQL commands.
+
+## Logical retained snapshot
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset_client import get_snapshot_dataset_manifest, open_snapshot_dataset
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    snapshot = get_snapshot_dataset_manifest(client, "lake", "analytics", "samples", 1)
+    with open_snapshot_dataset(client, snapshot) as batches:
+        for batch in batches:
+            print(batch.num_rows)
+        assert batches.terminal_status.state == "FINISHED"
+```
+
+The direct read uses the configured authenticated ingress to observe the
+ordinary query ID. The current open-snapshot response does not carry a signed
+HA route receipt: owner unavailability fails the read rather than guessing a
+replacement route or reopening the ticket.
+
+## Ordered materialized range
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
+from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
+
+def connect():
+    return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"])
+
+with connect() as client:
+    manifest = get_materialized_dataset_manifest(client, "lake", "analytics", "samples", 1)
+
+if manifest.row_count:
+    request = DatasetRangeRequest(manifest, 0, manifest.row_count, ("id",))
+    checkpoint = DatasetRangeCheckpoint.begin(request)
+    with iter_dataset_range(connect, request) as batches:
+        for start, stop, batch in batches:
+            # Hand the Arrow RecordBatch to the external consumer.
+            print(start, stop, batch)
+            # Only after the application's own processing succeeds:
+            checkpoint = checkpoint.advance(start, stop)
+            # Persist checkpoint.to_dict() in the application's durable state.
+```
+
+A caller may assign independent nonoverlapping half-open ranges to its
+framework workers. A `DatasetRangeCheckpoint` binds the complete immutable
+manifest, projection, original logical range and explicitly confirmed next
+ordinal. Serialize `checkpoint.to_dict()` as JSON in application-owned state
+and restore it with `DatasetRangeCheckpoint.from_dict(saved)`. Call
+`restored.remaining_request()` for the exact remaining request, or pass the
+independently loaded original request to require complete identity agreement.
+A completed checkpoint returns `None`: do not open an empty range or establish
+a new read. It remains a local value even after retention expires.
+
+The checkpoint is not a signed server receipt or proof that application
+processing committed. The application owns persistence and the coordination
+of its consumed results and checkpoint. Actual remaining requests still
+reauthorize the exact version and retention. The SDK neither acknowledges
+consumer processing nor transparently retries expired tickets. Delivery is
+not an exactly-once processing guarantee.
+
+Each bounded page obtains a fresh Client from the supplied factory and
+reauthorizes planning and opening. The server chooses the page boundary based
+on the complete storage object sizes, not an assumed row size. The SDK
+validates the exact range echo, projection, count and final Flight EOF.
+The page's final batch is withheld until the exact read query also reports
+`FINISHED` through the ordinary authenticated status endpoint. A late
+`FAILED`, `CANCELLED`, or unavailable owner prevents final delivery and does
+not advance the application's checkpoint. Like the snapshot read, this
+receipt has no signed HA owner route: the SDK cannot fabricate completion or
+replay the ticket after owner loss.
+Closing the context early releases its exact read ID. Close acknowledgment
+does not assert physical drain or object deletion.
+
+Local tests verify real loopback HTTP/Flight protocol behavior. A deployed
+same-revision acceptance run is separately required; see
+[Live Python SDK acceptance](python-acceptance.md).
+
+## External PyTorch consumption
+
+Pangrova does not run the trainer. Install PyTorch separately in your own
+application environment along with the SDK's Arrow extra. The runnable
+`examples/python/pytorch_arrow.py` example receives a JSON array of
+application-assigned disjoint SELECT statements (one per DataLoader worker).
+For example, with a single process and an existing numeric table:
+
+```json
+["SELECT feature, label FROM lake.analytics.numeric_samples"]
+```
+
+```bash
+python examples/python/pytorch_arrow.py --queries /approved/queries.json \
+  --column feature --column label --workers 0
+```
+
+The example opens one process-local Client and a managed Query per DataLoader
+iterator. A graceful iterator close before terminal success closes the Flight
+reader and requests logical query cancellation; abrupt worker termination is
+not a synchronous cancellation or physical drain guarantee. It pulls one
+Arrow RecordBatch, validates nonnull numeric projection and converts only
+that batch to float32 tensors; a real application chooses its own numeric
+dtypes, especially for categorical labels. PyTorch's DataLoader uses `batch_size=None` because a
+RecordBatch is already a batch, with external-worker prefetch limited in the
+example. Increasing worker count requires explicitly disjoint caller queries
+and appropriate cluster memory/concurrency allocation; the SDK does not
+infer sharding or create identical readers on every worker.
+
+For deterministic materialized data, the same external example accepts
+`--dataset`, an exact published `--version` and a JSON array of explicitly
+assigned, nonoverlapping half-open ordinal ranges. For example, for an
+existing 1,000,000-row materialization with BIGINT columns `id` and `feature`:
+
+```json
+[[0, 500000], [500000, 1000000]]
+```
+
+```bash
+python examples/python/pytorch_arrow.py --dataset lake.analytics.samples \
+  --version 1 --ranges /approved/ranges.json \
+  --column id --column feature --workers 2
+```
+
+Each spawned worker owns one declared `DatasetRangeRequest` and fresh
+process-local authenticated Clients for its bounded pages. The example emits
+the exact ordinal interval with each tensor batch, retains BIGINT as int64,
+and does not infer the application's sharding or acknowledge durable progress.
+The application owns its assignment, consumed offsets and checkpoints.
+Choose batch limits compatible with the deployment. Interleaved DataLoader
+output is not global delivery order. The independent high-volume real Arrow
+and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
+validates every row and exact per-range projection against the retained
+materialization; running the example alone does not qualify production.
+The SDK has component-level source and installed-wheel Arrow fixture evidence,
+but a successful independent deployed high-volume external PyTorch run has
+not yet been established. The live gate requires the exact approved Torch
+wheelhouse, retained source, published Dataset and an authenticated deployment.
+
+A direct snapshot SQL read does not promise global order or restart ordinals. Image/audio/document
+bytes should be streamed through the authorized FILE chunk reader into a
+bounded external decoder or sink, not accumulated or converted to a giant
+tensor. Model state, optimizer/checkpoint, shuffle and distributed training
+remain the application's responsibility.

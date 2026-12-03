@@ -11,6 +11,7 @@ import org.pangrova.common.api.annotation.Internal;
 
 import java.util.Locale;
 import java.util.HexFormat;
+import java.util.Optional;
 
 /** Canonical semantic identities for capabilities implemented by Pangrova itself. */
 @Internal
@@ -234,7 +235,7 @@ public final class BuiltInCapabilityCatalog {
                 .setMajorVersion(BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_MAJOR)
                 .setMinorVersion(0)
                 .setSchemaSha256(ByteString.copyFrom(DISKANN_ARTIFACT_FORMAT_SIGNATURE))
-                .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID)
+                .setWriterBuildId(BuiltInCapabilityIdentifiers.DISKANN_REACHABLE_WRITER_BUILD_ID)
                 .build();
     }
 
@@ -255,10 +256,10 @@ public final class BuiltInCapabilityCatalog {
 
     /** Immutable source-object-scoped HNSW graph format. */
     public static ArtifactFormatRef hnswArtifactFormat() {
-        return artifactFormat(
-                BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID,
-                        BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_MAJOR,
-                HNSW_ARTIFACT_FORMAT_SIGNATURE);
+        return artifactFormat(BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID,
+                BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_MAJOR, HNSW_ARTIFACT_FORMAT_SIGNATURE)
+                .toBuilder().setWriterBuildId(BuiltInCapabilityIdentifiers.HNSW_STRONG_LEVEL_ZERO_WRITER_BUILD_ID)
+                .build();
     }
 
     /** Native IVF-PQ immutable work-page build reference. */
@@ -314,6 +315,22 @@ public final class BuiltInCapabilityCatalog {
             case "DISK_ANN" -> diskAnnArtifactFormat();
             default -> throw new IllegalArgumentException(
                     "Unsupported Native vector index algorithm: " + algorithm);
+        };
+    }
+
+    /** Only these graph formats require the current, connectivity-proven producer. */
+    public static boolean requiresTrustedGraphProducer(String formatId) {
+        return BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_ID.equals(formatId)
+                || BuiltInCapabilityIdentifiers.HNSW_ARTIFACT_FORMAT_ID.equals(formatId);
+    }
+
+    /** Expected trusted graph format follows the intended retrieval, not a publication's self-description. */
+    public static Optional<ArtifactFormatRef> trustedGraphRetrievalFormat(CapabilityRef capability) {
+        return switch (capability.getCapabilityId()) {
+            case BuiltInCapabilityIdentifiers.HNSW_RETRIEVAL_ID -> Optional.of(hnswArtifactFormat());
+            case BuiltInCapabilityIdentifiers.DISKANN_RETRIEVAL_ID,
+                    BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID -> Optional.of(diskAnnArtifactFormat());
+            default -> Optional.empty();
         };
     }
 

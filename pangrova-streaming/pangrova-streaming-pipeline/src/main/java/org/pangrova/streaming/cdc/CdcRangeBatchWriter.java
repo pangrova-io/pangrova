@@ -12,8 +12,10 @@ public interface CdcRangeBatchWriter {
 
     /**
      * Stages one decoded batch and returns the exact commit fragments it produced.
-     * The caller persists the fragments and publishes them through the distributed
-     * write journal; this writer must not acknowledge source offsets.
+     * An empty batch is a fully traversed, zero-row range and must still finish the
+     * owning connector's typed write contract. The caller persists the exact fragments
+     * and publishes them through the distributed write journal; this writer must not
+     * acknowledge source offsets.
      */
     List<byte[]> writeBatch(List<CdcEnvelope> envelopes);
 

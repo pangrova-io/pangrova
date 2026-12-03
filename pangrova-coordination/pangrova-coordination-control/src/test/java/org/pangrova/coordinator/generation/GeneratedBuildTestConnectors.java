@@ -2,7 +2,16 @@ package org.pangrova.coordinator.generation;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.connector.api.enums.FieldIdStability;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.v2.FileFormat;
@@ -22,6 +31,8 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Leaf split/SDK contract data; not authorization or Native execution proof. */
@@ -31,9 +42,16 @@ public final class GeneratedBuildTestConnectors {
     private GeneratedBuildTestConnectors() {}
 
     static List<ConnectorTableMetadata.Column> sdkColumns() {
-        return List.of(new ConnectorTableMetadata.Column("title", org.pangrova.types.enums.PangrovaType.VARCHAR),
-                new ConnectorTableMetadata.Column("body", org.pangrova.types.enums.PangrovaType.VARCHAR),
-                new ConnectorTableMetadata.Column("embedding", org.pangrova.types.enums.PangrovaType.VARBINARY));
+        return List.of(new ConnectorTableMetadata.Column("title", PangrovaType.VARCHAR),
+                new ConnectorTableMetadata.Column("body", PangrovaType.VARCHAR),
+                new ConnectorTableMetadata.Column("embedding", PangrovaType.VARBINARY));
+    }
+
+    /** Stable field declaration used by the selected-snapshot fixture, not the generic opaque connector path. */
+    public static List<ConnectorTableMetadata.Column> exactSnapshotColumns() {
+        return List.of(new ConnectorTableMetadata.Column("title", PangrovaType.VARCHAR, OptionalInt.of(1)),
+                new ConnectorTableMetadata.Column("body", PangrovaType.VARCHAR, OptionalInt.of(2)),
+                new ConnectorTableMetadata.Column("embedding", PangrovaType.VARBINARY, OptionalInt.of(3)));
     }
 
     public static final class SnapshotConnector implements Connector {
@@ -47,7 +65,7 @@ public final class GeneratedBuildTestConnectors {
         }
 
         public SnapshotConnector(Map<String, String> properties, String snapshot, Runnable beforeEnumeration) {
-            this.metadata = new SnapshotConnectorMetadata(properties);
+            this.metadata = new SnapshotConnectorMetadata(properties, snapshot);
             this.snapshot = snapshot;
             this.beforeEnumeration = beforeEnumeration;
         }
@@ -78,9 +96,11 @@ public final class GeneratedBuildTestConnectors {
 
     static final class SnapshotConnectorMetadata implements ConnectorMetadata {
         private final Map<String, String> properties;
+        private final String snapshot;
 
-        private SnapshotConnectorMetadata(Map<String, String> properties) {
+        private SnapshotConnectorMetadata(Map<String, String> properties, String snapshot) {
             this.properties = Map.copyOf(properties);
+            this.snapshot = snapshot;
         }
         @Override
         public ConnectorTableHandle getTableHandle(
@@ -96,6 +116,43 @@ public final class GeneratedBuildTestConnectors {
                     List.of("title", "body", "embedding"),
                     sdkColumns(),
                     properties);
+        }
+
+        @Override
+        public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+            String selected = ((SnapshotTableHandle) table).snapshot();
+            if (selected.isBlank()) {
+                selected = snapshot;
+            }
+            boolean empty = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(selected);
+            OptionalLong snapshotId;
+            try {
+                snapshotId = empty ? OptionalLong.empty() : OptionalLong.of(Long.parseLong(selected));
+            } catch (NumberFormatException opaque) {
+                return ConnectorMetadata.super.bindRead(session, table);
+            }
+            if (!selected.equals(snapshot)) {
+                throw new IllegalArgumentException("Fixture selected a different snapshot");
+            }
+            var fields = exactSnapshotColumns();
+            var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
+                    new SchemaTableName("sales", "documents"), fields.stream()
+                    .map(ConnectorTableMetadata.Column::name).toList(), fields, properties),
+                    TableDeclarationEvidence.EXACT);
+            return new ConnectorReadSelection(new SnapshotTableHandle(selected), declaration,
+                    empty ? new TableStatistics(0, 0) : TableStatistics.UNKNOWN,
+                    empty ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT, snapshotId, selected,
+                    Optional.of(new ConnectorReadSchemaIdentity(
+                            new TableIdentity("fixture", "documents-owner", "/fixture/documents", "schema-v1"),
+                            "fixture.field-ids", fields, FieldIdStability.NON_REUSABLE_NAMESPACE)),
+                    Optional.empty(), Optional.empty());
+        }
+
+        @Override
+        public void validateReadBinding(ConnectorSession session, ConnectorReadSelection selected) {
+            if (!selected.equals(bindRead(session, selected.handle()))) {
+                throw new IllegalStateException("Fixture selected source changed");
+            }
         }
 
         @Override
@@ -136,6 +193,15 @@ public final class GeneratedBuildTestConnectors {
                 throw new IllegalArgumentException("unknown catalog " + name);
             }
             return handle;
+        }
+
+        @Override
+        public CatalogDescriptor requireVisibleDescriptor(String name, String tenant) {
+            var descriptor = getCatalog(name).getDescriptor();
+            if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)) {
+                throw new IllegalStateException("Fixture catalog is not visible to tenant");
+            }
+            return descriptor;
         }
 
         @Override

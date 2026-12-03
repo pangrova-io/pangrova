@@ -60,6 +60,8 @@ public final class ShuffleBufferManager implements AutoCloseable {
     }
 
     /**
+     * Creates per-partition shuffle buffers with the default total memory budget.
+     *
      * @param capacity       per-partition buffer capacity (number of batches)
      * @param spiller        disk spiller (null = MEMORY_ONLY mode)
      * @param spillThreshold memory usage ratio to trigger spill (0.0-1.0)
@@ -69,6 +71,8 @@ public final class ShuffleBufferManager implements AutoCloseable {
     }
 
     /**
+     * Creates per-partition shuffle buffers with an explicit total memory budget.
+     *
      * @param capacity       per-partition buffer capacity (number of batches)
      * @param spiller        disk spiller (null = MEMORY_ONLY mode)
      * @param spillThreshold memory usage ratio to trigger spill (0.0-1.0)

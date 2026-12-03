@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.coordinator.clustering.WorkerReclusterDispatcher;
@@ -20,6 +21,7 @@ import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.exception.ClusteringPublicationException;
@@ -137,10 +139,6 @@ public final class ControlledTableMaintenance {
 
     /** Runs a journaled clustering rewrite and returns the confirmed snapshot. */
     public List<TypedRow> recluster(ReclusterTableStatement statement, QuerySession context) {
-        if (statement.whereCondition().isPresent()) {
-            throw new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
-                    "RECLUSTER WHERE requires a partition-scoped connector rewrite");
-        }
         var target = clusteringTarget(statement.tableName(), context, true);
         var dispatcher = reclusterDispatcher;
         if (dispatcher == null) {
@@ -149,7 +147,9 @@ public final class ControlledTableMaintenance {
         return withClusteringLease(target, authority -> {
             requireConfirmedClustering(target, context, authority);
             String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
-            String revision = target.connector().revision();
+            String revision = statement.whereCondition().map(predicate ->
+                    target.connector().partitionRevision(ReclusterPartitionTerms.from(predicate)))
+                    .orElseGet(target.connector()::revision);
             TableMaintenanceRun run = policyService.beginRun(target.record(), MaintenanceOperation.RECLUSTER,
                     MODE_MANUAL, observeVersion(target.metadata(), target.session(), target.handle()), actor,
                     Map.of(CLUSTERING_REVISION, revision));
@@ -168,9 +168,7 @@ public final class ControlledTableMaintenance {
             } catch (ClusteringPublicationException unconfirmed) {
                 throw unconfirmed;
             } catch (RuntimeException failure) {
-                var failed = policyService.finishRun(run, MaintenanceRunState.FAILED, "",
-                        Map.of("reason", String.valueOf(failure.getMessage())));
-                audit(context, target.name(), target.record(), failed, failure.getMessage());
+                settleFailure(run, MaintenanceRunState.FAILED, context, target.name(), failure);
                 throw failure;
             }
             authority.run();
@@ -294,7 +292,7 @@ public final class ControlledTableMaintenance {
             String reason = "Unpublished rewrite fenced at the catalog";
             var stopped = policyService.finishRun(run, MaintenanceRunState.FAILED, "",
                     Map.of("reason", reason));
-            audit(context, target.name(), target.record(), stopped, reason);
+            auditTerminal(context, target.name(), stopped, reason);
             return Optional.of(stopped);
         }
         return evidence.snapshot().isPresent()
@@ -306,7 +304,7 @@ public final class ControlledTableMaintenance {
         String version = snapshot.isPresent() ? Long.toString(snapshot.getAsLong()) : run.versionBefore();
         var completed = policyService.finishRun(run, MaintenanceRunState.SUCCEEDED, version,
                 Map.of("published", Boolean.toString(snapshot.isPresent())));
-        audit(context, target.name(), target.record(), completed, null);
+        auditTerminal(context, target.name(), completed, null);
         return completed;
     }
 
@@ -368,52 +366,113 @@ public final class ControlledTableMaintenance {
             String reason = "maintenance lease held by another coordinator";
             TableMaintenanceRun finished = policyService.finishRun(
                     skipped, MaintenanceRunState.SKIPPED, "", Map.of("reason", reason));
-            audit(context, ref, record, finished, reason);
+            auditTerminal(context, ref, finished, reason);
             throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Maintenance already in progress for " + record.qualifiedName());
         }
 
         TableMaintenanceRun run = null;
-        boolean executionStarted = false;
-        try (var ownership = new MaintenanceLeaseGuard(lease, acquired.orElseThrow(), leaseTtl)) {
+        TableMaintenanceRun durable = null;
+        Throwable primaryFailure = null;
+        LeaseEntry held = acquired.orElseThrow();
+        try (var ownership = new MaintenanceLeaseGuard(lease, held, leaseTtl)) {
             String versionBefore = observeVersion(metadata, session, handle);
-            run = policyService.beginRun(record, operation, mode, versionBefore, actor);
-            requireStableVersion(record, policy, metadata, session, ref, versionBefore);
-            control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
-                    operation.name());
-            ownership.requireHeld();
+            var admission = operation.isCompaction() ? ConnectorMaintenanceRun.admission(
+                    session.getProperties().getOrDefault("tenant_id", ""), held.holderId(), held.epoch())
+                    : Map.<String, String>of();
+            run = policyService.beginRun(record, operation, mode, versionBefore, actor, admission);
+            List<TypedRow> rows;
+            String versionAfter;
+            boolean executionStarted = false;
+            try {
+                requireStableVersion(record, policy, metadata, session, ref, versionBefore);
+                control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
+                        operation.name());
+                ownership.requireHeld();
 
-            executionStarted = true;
-            List<TypedRow> rows = executeConnector(
-                    metadata, session, operation, connectorArguments);
-            String versionAfter = observeVersionFresh(metadata, session, ref);
-            control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
-                    operation.name());
-            ownership.requireHeld();
-            TableMaintenanceRun finished = policyService.finishRun(
-                    run, MaintenanceRunState.SUCCEEDED, versionAfter,
+                executionStarted = true;
+                var selectedRun = new ConnectorMaintenanceRun(record.tableId(), run.runId(), held.holderId(),
+                        held.epoch(), versionBefore);
+                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun);
+                versionAfter = observeVersionFresh(metadata, session, ref);
+                control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
+                        operation.name());
+                ownership.requireHeld();
+            } catch (RuntimeException failure) {
+                boolean rejected = !executionStarted && failure instanceof AccessDeniedException;
+                settleFailure(run, rejected ? MaintenanceRunState.SKIPPED : MaintenanceRunState.FAILED,
+                        context, ref, failure);
+                throw failure;
+            }
+
+            // The physical procedure and its authority checks have returned.
+            // A terminal persistence exception may be an unknown acknowledgement.
+            // No exception from here on is evidence for an opposite terminal write.
+            durable = policyService.finishRun(run, MaintenanceRunState.SUCCEEDED, versionAfter,
                     Map.of("rows", String.valueOf(rows.size())));
-            audit(context, ref, record, finished, null);
-            refreshControlVersion(control, record, versionAfter);
+            auditTerminal(context, ref, durable, null);
+            try {
+                refreshControlVersion(control, record, versionAfter);
+            } catch (RuntimeException observationFailure) {
+                throw new MaintenancePostSettlementException(durable, "table version observation", observationFailure);
+            }
             LOG.info("event=table_maintenance_succeeded table={} tableId={} operation={} "
                             + "versionBefore={} versionAfter={}",
                     record.qualifiedName(), record.tableId(), operation,
                     versionBefore, versionAfter);
             return rows;
         } catch (RuntimeException failure) {
-            if (run != null) {
-                boolean rejected = !executionStarted && failure instanceof AccessDeniedException;
-                TableMaintenanceRun finished = policyService.finishRun(run,
-                        rejected ? MaintenanceRunState.SKIPPED : MaintenanceRunState.FAILED, "",
-                        Map.of("error", failure.getClass().getSimpleName(),
-                                "reason", String.valueOf(failure.getMessage())));
-                audit(context, ref, record, finished, failure.getMessage());
+            RuntimeException reported = failure;
+            if (durable != null && !(failure instanceof MaintenancePostSettlementException)) {
+                reported = new MaintenancePostSettlementException(durable, "post-terminal cleanup", failure);
             }
-            LOG.warn("event=table_maintenance_failed table={} tableId={} operation={} error={}",
-                    record.qualifiedName(), record.tableId(), operation, failure.getMessage());
+            primaryFailure = reported;
+            LOG.warn("event=table_maintenance_request_failed table={} tableId={} operation={} runId={} "
+                            + "confirmedTerminal={} error={}", record.qualifiedName(), record.tableId(), operation,
+                    run == null ? null : run.runId(), durable == null ? null : durable.state(), reported.getMessage());
+            throw reported;
+        } catch (Error failure) {
+            primaryFailure = failure;
             throw failure;
         } finally {
-            acquired.ifPresent(entry -> lease.release(leaseKey, attemptHolder, entry.epoch()));
+            releaseMaintenanceLease(held, primaryFailure, durable);
+        }
+    }
+
+    private void settleFailure(TableMaintenanceRun run, MaintenanceRunState state,
+            QuerySession context, QualifiedTableName ref, RuntimeException primary) {
+        try {
+            TableMaintenanceRun finished = policyService.finishRun(run, state, "",
+                    Map.of("error", primary.getClass().getSimpleName(),
+                            "reason", String.valueOf(primary.getMessage())));
+            auditTerminal(context, ref, finished, primary.getMessage());
+        } catch (RuntimeException settlementFailure) {
+            if (settlementFailure != primary) {
+                primary.addSuppressed(settlementFailure);
+            }
+            LOG.warn("event=maintenance_failure_settlement_unconfirmed runId={} error={}",
+                    run.runId(), settlementFailure.getMessage(), settlementFailure);
+        }
+    }
+
+    private void releaseMaintenanceLease(LeaseEntry held, Throwable primary,
+            TableMaintenanceRun durable) {
+        try {
+            if (!lease.release(held.leaseKey(), held.holderId(), held.epoch())) {
+                LOG.warn("event=maintenance_lease_release_not_confirmed leaseKey={} epoch={}",
+                        held.leaseKey(), held.epoch());
+            }
+        } catch (RuntimeException releaseFailure) {
+            if (primary != null) {
+                if (primary != releaseFailure) {
+                    primary.addSuppressed(releaseFailure);
+                }
+                return;
+            }
+            if (durable != null) {
+                throw new MaintenancePostSettlementException(durable, "lease release", releaseFailure);
+            }
+            throw releaseFailure;
         }
     }
 
@@ -516,10 +575,10 @@ public final class ControlledTableMaintenance {
     }
 
     private List<TypedRow> executeConnector(ConnectorMetadata metadata, ConnectorSession session,
-            MaintenanceOperation operation, Map<String, String> args) {
+            MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run) {
         List<TypedRow> rows;
         if (operation.isCompaction()) {
-            rows = metadata.executeProcedure(session, "compact", args);
+            rows = metadata.executeCompaction(session, args, run);
         } else if (operation.isOrphanCleanup()) {
             rows = metadata.executeProcedure(session, "remove_orphan_files", args);
         } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
@@ -570,11 +629,18 @@ public final class ControlledTableMaintenance {
                 "system", java.util.Optional.empty(), traceContexts.capture());
     }
 
-    private void audit(QuerySession context, QualifiedTableName ref,
-            TableControlRecord record, TableMaintenanceRun run, String error) {
+    private void auditTerminal(QuerySession context, QualifiedTableName ref,
+            TableMaintenanceRun run, String error) {
         var sink = audit;
         if (sink != null) {
-            sink.maintenance(context, ref, run, error);
+            try {
+                sink.maintenance(context, ref, run, error);
+            } catch (RuntimeException observerFailure) {
+                // The audit emitter is an independent, best-effort observer.
+                // Delivery failure is visible but cannot change the terminal run.
+                LOG.warn("event=maintenance_audit_observer_failed runId={} state={}",
+                        run.runId(), run.state(), observerFailure);
+            }
         }
     }
 

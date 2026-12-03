@@ -49,6 +49,8 @@ ALTER CATALOG lakehouse SET PROPERTIES (
 ```
 
 Requires `ALTER_CATALOG` on the named catalog and a tenant admitted by that deployment. Audit, lineage and journal SQL text omit the contents of CREATE/ALTER CATALOG statements. The supplied properties are merged with the current configuration. The connector provider is fixed for the catalog incarnation. Publication advances the revision and keeps its exact predecessor available to pinned tasks.
+After the last borrower exits, local provider retirement is retried on failure.
+An acknowledged ALTER or DROP remains committed during cleanup.
 
 ### SHOW CATALOGS
 
@@ -285,7 +287,20 @@ SHOW TABLES IN prod.analytics;
 DESCRIBE TABLE prod.analytics.events;
 
 DESCRIBE prod.analytics.orders;
+
+DESCRIBE TABLE prod.analytics.events EXTENDED;
 ```
+
+The original `DESCRIBE` returns the same two columns, `column_name` and
+`data_type`. Add trailing `EXTENDED` to request those columns plus nullable
+VARCHAR `file_storage`. It is `MANAGED` or `EXTERNAL` only for an explicitly
+declared FILE column; ordinary columns, including an identical but unmarked
+STRUCT, return SQL NULL. A missing legacy FILE storage option means EXTERNAL.
+If the selected connector cannot prove its exact FILE declaration, the extended
+statement fails instead of guessing or silently substituting current metadata.
+The statement uses the same authorized table selection as DESCRIBE and does not
+read row or FILE payloads. It does not grant access to managed storage or
+introduce a new historical selector.
 
 ---
 

@@ -17,7 +17,7 @@ final class Bm25MaterializedScoreBinder {
     private Bm25MaterializedScoreBinder() {}
 
     static Rel bind(
-            Rel input, RetrievalTopKBinding binding,
+            Rel input, RetrievalTopKSpec binding,
             Map<Integer, String> functionNames) {
         int scoreFieldIndex = binding.scoreFieldIndex();
         if (!input.hasProject()) {
@@ -242,7 +242,7 @@ final class Bm25MaterializedScoreBinder {
     }
 
     private static String stringOption(
-            RetrievalTopKBinding binding, String name) {
+            RetrievalTopKSpec binding, String name) {
         return binding.invocationOptions().stream()
                 .filter(option -> option.getName().equals(name))
                 .map(option -> option.getValue().getStringValue())

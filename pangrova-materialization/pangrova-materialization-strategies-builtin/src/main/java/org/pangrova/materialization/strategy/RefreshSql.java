@@ -16,7 +16,7 @@ public final class RefreshSql {
      *
      * <p>Trailing statement terminators are removed because the definition is
      * composed into a larger UNION ALL statement; anything else is preserved
-     * exactly as submitted.
+     * exactly as submitted.</p>
      */
     public static String definitionQuery(String sql) {
         if (sql == null) {

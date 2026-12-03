@@ -10,7 +10,7 @@ import org.pangrova.observability.api.logging.LoggingProvider;
  * No-operation {@link LoggingProvider} implementation.
  *
  * <p>Returns a shared {@link NoOpLogger} singleton that discards all messages.
- * Thread-safe by design.
+ * Thread-safe by design.</p>
  */
 @Internal
 public class NoOpLoggingProvider implements LoggingProvider {

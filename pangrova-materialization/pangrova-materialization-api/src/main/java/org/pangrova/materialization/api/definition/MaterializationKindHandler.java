@@ -12,7 +12,7 @@ import org.pangrova.materialization.api.enums.RefreshMode;
  * <p>Dynamic Table and Materialized View share the lifecycle, scheduling,
  * publication, recovery, and garbage-collection kernel. Only the differences
  * that are genuinely kind-specific are expressed here, so a future object kind
- * can be added without changing the kernel.
+ * can be added without changing the kernel.</p>
  */
 @Experimental
 public interface MaterializationKindHandler {

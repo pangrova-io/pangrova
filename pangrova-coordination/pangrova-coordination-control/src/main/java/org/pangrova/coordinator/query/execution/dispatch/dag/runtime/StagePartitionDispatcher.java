@@ -6,6 +6,7 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.common.api.annotation.Internal;
 
@@ -13,6 +14,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
 /** The single registration/control-binding/HTTP dispatch boundary for ordinary and durable leaf partitions. */
@@ -42,8 +44,40 @@ public final class StagePartitionDispatcher {
         return dispatchCohort(List.of(new Candidate(request, worker))).get(0);
     }
 
+    /** A server-owned read acquires its durable lease after exact issuance is entered but before network send. */
+    public Issued dispatch(SubmitTaskRequest request, WorkerInfo worker,
+            Consumer<SubmitTaskRequest> beforeSend) {
+        return dispatchCohort(List.of(new Candidate(request, worker)), beforeSend).get(0);
+    }
+
     /** Freezes and durably records a bounded cohort before any Worker receives a request. */
     public List<Issued> dispatchCohort(List<Candidate> candidates) {
+        return dispatchCohort(candidates, ignored -> { });
+    }
+
+    /**
+     * Only a trusted SDK format may allocate the actual frozen request. The ordinary durable journal
+     * is mandatory and must complete before transport entry. This is not a public task-selection route.
+     */
+    public Issued dispatchSdkWrite(SubmitTaskRequest request, WorkerInfo worker,
+            Function<SubmitTaskRequest, OriginalSdkWriteAdmission> allocate) {
+        java.util.Objects.requireNonNull(allocate, "allocate");
+        if (recordIssuances == null) {
+            throw new IllegalStateException("SDK write dispatch requires the durable task journal");
+        }
+        return dispatchCohort(List.of(new Candidate(request, worker)), ignored -> { }, candidate ->
+                canceller.issuanceFact(candidate.request(), candidate.worker(), allocate.apply(candidate.request())))
+                .get(0);
+    }
+
+    private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend) {
+        return dispatchCohort(candidates, beforeSend,
+                candidate -> canceller.issuanceFact(candidate.request(), candidate.worker()));
+    }
+
+    private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend,
+            Function<Candidate, TaskStateEvent> issuance) {
+        java.util.Objects.requireNonNull(beforeSend, "beforeSend");
         if (candidates.size() > QueryStateJournal.MAX_TASK_ISSUANCE_BATCH) {
             throw new IllegalArgumentException("Task issuance cohort exceeds its bound");
         }
@@ -52,7 +86,7 @@ public final class StagePartitionDispatcher {
             for (var candidate : candidates) bound.add(prepare(candidate));
             if (recordIssuances != null && !bound.isEmpty()) {
                 recordIssuances.accept(bound.stream()
-                        .map(candidate -> canceller.issuanceFact(candidate.request(), candidate.worker())).toList());
+                        .map(issuance).toList());
             }
         } catch (RuntimeException | Error failure) {
             for (var candidate : bound) {
@@ -64,7 +98,7 @@ public final class StagePartitionDispatcher {
             }
             throw failure;
         }
-        return bound.stream().map(this::send).toList();
+        return bound.stream().map(candidate -> send(candidate, beforeSend)).toList();
     }
 
     public record Candidate(SubmitTaskRequest request, WorkerInfo worker) { }
@@ -80,12 +114,14 @@ public final class StagePartitionDispatcher {
         return new Candidate(bound, worker);
     }
 
-    private Issued send(Candidate candidate) {
+    private Issued send(Candidate candidate, Consumer<SubmitTaskRequest> beforeSend) {
         var bound = candidate.request();
         var worker = candidate.worker();
         try {
             long remaining = remainingMillis(bound);
             canceller.enterTaskDispatch(bound);
+            beforeSend.accept(bound);
+            remaining = remainingMillis(bound);
             var response = dispatcher.dispatchBoundAsync(bound, worker)
                     .orTimeout(remaining, java.util.concurrent.TimeUnit.MILLISECONDS);
             var acknowledged = response.thenApply(result -> {

@@ -147,7 +147,7 @@ class SpeculativeExecutionIntegrationStatusTest {
     }
 
     @Test
-    void speculativeTaskLauncherRejectsMissingDispatchWiring() {
+    void speculativeTaskLauncherRequiresDispatcher() {
         SpeculativeTaskLauncher launcher = new SpeculativeTaskLauncher();
         assertThatThrownBy(() -> launcher.launchSpeculative(
                 "original-1", "worker-A", "query-1"))

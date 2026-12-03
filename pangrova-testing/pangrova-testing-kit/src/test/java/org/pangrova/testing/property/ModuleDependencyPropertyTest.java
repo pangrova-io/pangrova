@@ -16,7 +16,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.ArrayDeque;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -46,6 +45,15 @@ class ModuleDependencyPropertyTest {
             Pattern.compile("[A-Za-z_$][A-Za-z0-9_$]*(\\.[A-Za-z_$][A-Za-z0-9_$]*)*");
 
     private static final Model MODEL = Model.load(ROOT);
+
+    @Test
+    void catalogPersistenceConsumesOnlyCanonicalCatalogContractsFromProtocol() {
+        String storage = "pangrova-persistence-catalog-postgresql";
+        String protocol = "pangrova-protocol";
+        var policy = MODEL.policies().get(storage);
+        assertThat(policy.friendExports().get(protocol)).containsExactly("org.pangrova.protocol.catalog");
+        assertFriendExport(MODEL, policy, protocol); // Includes fully qualified source references, not just imports.
+    }
 
     @Test
     void coordinatorProductionClosureExcludesWorkerRuntime() {
@@ -181,6 +189,28 @@ class ModuleDependencyPropertyTest {
         for (String root : List.of("pangrova-security-api", "pangrova-security-access")) {
             assertProductionClosureExcludes(root, forbidden);
         }
+    }
+
+    @Test
+    void streamingRolesKeepActualProductionBoundaries() {
+        Set<String> ordinaryForbidden = Set.of("pangrova-coordination-control", "pangrova-server-coordinator",
+                "pangrova-worker", "pangrova-server-worker", "pangrova-native-bundle");
+        for (String artifact : List.of("pangrova-streaming-api", "pangrova-streaming-pipeline",
+                "pangrova-streaming-source-kafka", "pangrova-streaming-formats-builtin")) {
+            assertStreamingBoundary(artifact, ordinaryForbidden);
+        }
+
+        // The dedicated Worker adapter is intentionally allowed to consume Worker contracts.
+        assertStreamingBoundary("pangrova-streaming-worker", Set.of("pangrova-coordination-control",
+                "pangrova-server-coordinator", "pangrova-planner", "pangrova-metadata-catalog"));
+    }
+
+    private static void assertStreamingBoundary(String artifact, Set<String> forbidden) {
+        assertThat(MODEL.mainPackages(artifact)).as("Actual production packages for %s", artifact).isNotEmpty();
+        assertThat(MODEL.imports(artifact).get("main"))
+                .as("Actual production source references for %s", artifact)
+                .isNotEmpty().doesNotContainAnyElementsOf(forbidden);
+        assertProductionClosureExcludes(artifact, forbidden);
     }
 
     @Test

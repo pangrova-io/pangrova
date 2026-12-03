@@ -1,6 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -29,17 +30,26 @@ final class JdbcSourceObjectCleanup {
         }
         // An aborted partial/unknown inventory cannot prove ownership of every object; retain it.
         try (var statement = connection
-            .prepareStatement("SELECT object_count,registered_count FROM managed_source_publications WHERE "
-            + "fingerprint=?")) {
+            .prepareStatement("SELECT object_count,registered_count,exact_revision_scope_sha256,exact_receipt_protocol,"
+            + "exact_objects_sha256 FROM managed_source_publications WHERE fingerprint=?")) {
             statement.setString(1, reservation.fingerprint());
             try (var result = statement.executeQuery()) {
                 if (!result.next() || result.getObject("object_count") == null
                     || result.getLong(1) != result.getLong(2)) return Optional.empty();
+                var authority = JdbcSourceRevisionReceipts.Authority.persisted(
+                        result.getString("exact_revision_scope_sha256"), result.getInt("exact_receipt_protocol"));
+                if (authority.protocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3) {
+                    if (result.getBytes("exact_objects_sha256") == null) return Optional.empty();
+                    return JdbcSourceRevisionCleanup.reserve(connection,
+                            reservation.withRevisionAuthority(authority.scope(), authority.protocol()));
+                }
+                if (authority.protocol() != SourcePublicationReservation.LEGACY) return Optional.empty();
             }
         }
         try (var statement = connection.prepareStatement("SELECT b.cleanup_id FROM managed_source_cleanup_batches b "
             + "WHERE b.fingerprint=? AND b.state='DELETING' AND NOT EXISTS (SELECT 1 FROM managed_source_objects o "
-            + "WHERE o.fingerprint=b.fingerprint AND o.cleanup_id=b.cleanup_id AND o.s3_version_id IS NULL) "
+            + "WHERE o.fingerprint=b.fingerprint AND o.cleanup_id=b.cleanup_id "
+            + "AND (o.s3_version_id IS NULL OR o.exact_revision_provider IS NOT NULL)) "
             + "ORDER BY b.cleanup_id LIMIT 1 FOR UPDATE OF b")) {
             statement.setString(1, reservation.fingerprint());
             try (var result = statement.executeQuery()) {
@@ -50,7 +60,8 @@ final class JdbcSourceObjectCleanup {
         try (var statement = connection
             .prepareStatement("SELECT o.relative_path,o.size_bytes,o.purpose,o.s3_version_id "
             + "FROM managed_source_objects o "
-            + "WHERE o.fingerprint=? AND o.cleanup_id IS NULL AND o.deleted_at IS NULL AND o.s3_version_id IS NOT NULL "
+            + "WHERE o.fingerprint=? AND o.cleanup_id IS NULL AND o.deleted_at IS NULL "
+            + "AND o.s3_version_id IS NOT NULL AND o.exact_revision_provider IS NULL "
             + (accepted ? "AND o.purpose='WINNER_SIDECAR' " : "")
             + "AND NOT EXISTS (SELECT 1 FROM managed_source_objects other JOIN managed_source_publications p "
             + "ON p.fingerprint=other.fingerprint WHERE other.relative_path=o.relative_path AND p.dataset_uri=? "
@@ -69,6 +80,7 @@ final class JdbcSourceObjectCleanup {
             UUID.randomUUID().toString().replace("-", ""), reservation.base().datasetUri(), objects,
             SourceObjectPage.digest(objects));
         try (var statement = connection.prepareStatement("INSERT INTO managed_source_cleanup_batches "
+            + "(cleanup_id,fingerprint,objects_sha256,object_count,state,reserved_at,deleted_at) "
             + "VALUES(?,?,?,?,'DELETING',clock_timestamp(),NULL)")) {
             statement.setString(1, batch.cleanupId());
             statement.setString(2, batch.fingerprint());
@@ -92,15 +104,36 @@ final class JdbcSourceObjectCleanup {
 
     static void complete(Connection connection, SourcePublicationReservation reservation,
         SourceCleanupBatch expected) throws SQLException {
+        complete(connection, reservation, expected, Optional.empty());
+    }
+
+    static void complete(Connection connection, SourcePublicationReservation reservation,
+            SourceCleanupBatch expected, Optional<SourceCleanupAbsenceProof> proof) throws SQLException {
+        var authority = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
+        if (authority.protocol() == SourcePublicationReservation.WINNER_CHECKSUM_V3) {
+            JdbcSourceRevisionCleanup.complete(connection,
+                    reservation.withRevisionAuthority(authority.scope(), authority.protocol()), expected, proof);
+            return;
+        }
+        if (authority.protocol() != SourcePublicationReservation.LEGACY) {
+            throw new IllegalStateException("Historical scoped receipt remains held");
+        }
+        if (proof.isPresent()) throw new IllegalArgumentException("Legacy cleanup cannot adopt a typed absence proof");
         var actual = batch(connection, reservation, expected.cleanupId());
         if (!actual.executionId().equals(expected.executionId()) || !actual.fingerprint().equals(expected.fingerprint())
             || !actual.datasetUri().equals(expected.datasetUri()) || !actual.objects().equals(expected.objects())
-            || !Arrays.equals(actual.sha256(), expected.sha256())) {
+            || !Arrays.equals(actual.sha256(), expected.sha256())
+            || !expected.exactRevisionScopeSha256().isEmpty()) {
             throw new IllegalArgumentException("Object deletion receipt differs from its authoritative reservation");
         }
         if (actual.objects().stream().anyMatch(object -> object.s3VersionId().isEmpty())) {
             throw new IllegalStateException("Object cleanup lacks a write-time storage generation");
         }
+        markDeleted(connection, reservation, expected);
+    }
+
+    static void markDeleted(Connection connection, SourcePublicationReservation reservation,
+            SourceCleanupBatch expected) throws SQLException {
         try (var statement = connection
             .prepareStatement("UPDATE managed_source_objects SET deleted_at=COALESCE(deleted_at,clock_timestamp()) "
             + "WHERE fingerprint=? AND cleanup_id=?")) {
@@ -127,26 +160,34 @@ final class JdbcSourceObjectCleanup {
         byte[] digest;
         int count;
         try (var statement = connection
-            .prepareStatement("SELECT objects_sha256,object_count FROM managed_source_cleanup_batches "
-            + "WHERE cleanup_id=? AND fingerprint=? FOR UPDATE")) {
+            .prepareStatement("SELECT b.objects_sha256,b.object_count,p.exact_revision_scope_sha256 "
+            + "FROM managed_source_cleanup_batches b JOIN managed_source_publications p USING(fingerprint) "
+            + "WHERE b.cleanup_id=? AND b.fingerprint=? FOR UPDATE OF b")) {
             statement.setString(1, id);
             statement.setString(2, reservation.fingerprint());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new IllegalArgumentException("Unknown authoritative cleanup batch");
+                if (result.getString(3) != null) {
+                    throw new IllegalStateException("Scoped source cleanup requires qualified typed byte receipt");
+                }
                 digest = result.getBytes(1);
                 count = result.getInt(2);
             }
         }
         try (var statement = connection
-            .prepareStatement("SELECT relative_path,size_bytes,purpose,COALESCE(s3_version_id,'') "
-            + "FROM managed_source_objects "
+            .prepareStatement("SELECT relative_path,size_bytes,purpose,COALESCE(s3_version_id,''),"
+            + "exact_revision_provider FROM managed_source_objects "
             + "WHERE fingerprint=? AND cleanup_id=? ORDER BY relative_path COLLATE \"C\" FOR UPDATE")) {
             statement.setString(1, reservation.fingerprint());
             statement.setString(2, id);
             try (var result = statement.executeQuery()) {
-                while (result.next()) objects.add(new SourceObjectPage.ObjectReference(result.getString(1), result
-                    .getLong(2),
-                    SourceObjectPurpose.valueOf(result.getString(3)), result.getString(4)));
+                while (result.next()) {
+                    if (result.getString("exact_revision_provider") != null) {
+                        throw new IllegalStateException("Typed source revision cannot use legacy cleanup");
+                    }
+                    objects.add(new SourceObjectPage.ObjectReference(result.getString(1), result.getLong(2),
+                            SourceObjectPurpose.valueOf(result.getString(3)), result.getString(4)));
+                }
             }
         }
         if (objects.size() != count) throw new IllegalStateException("Cleanup batch membership changed");

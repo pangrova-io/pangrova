@@ -31,6 +31,7 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'getting-started/clients/cli', label: 'CLI'},
         {type: 'doc', id: 'getting-started/clients/cli-demo', label: 'CLI Demo'},
         {type: 'doc', id: 'getting-started/clients/jdbc', label: 'JDBC'},
+        {type: 'doc', id: 'getting-started/clients/python', label: 'Python SDK'},
         {type: 'doc', id: 'getting-started/clients/rest-api', label: 'REST API'},
         {type: 'doc', id: 'getting-started/clients/rest-catalog-api', label: 'REST Catalog API'},
       ],
@@ -49,6 +50,7 @@ const sidebars: SidebarsConfig = {
             {type: 'doc', id: 'getting-started/connectors/iceberg', label: 'Iceberg'},
             {type: 'doc', id: 'getting-started/connectors/paimon', label: 'Paimon'},
             {type: 'doc', id: 'getting-started/connectors/lance', label: 'Lance'},
+            {type: 'doc', id: 'getting-started/connectors/lance-compatibility', label: 'Lance Compatibility'},
           ],
         },
         {type: 'doc', id: 'getting-started/catalogs/multi-catalog-example', label: 'Multi-Catalog Example'},
@@ -60,6 +62,7 @@ const sidebars: SidebarsConfig = {
       link: {type: 'doc', id: 'guides/data-management'},
       items: [
         {type: 'doc', id: 'getting-started/catalogs/volumes-stages-files', label: 'Volumes, Stages & Files'},
+        {type: 'doc', id: 'getting-started/clients/python-training', label: 'Python Dataset Reader'},
         {type: 'ref', id: 'sql-reference/ddl', label: 'Create & Manage Tables'},
         {type: 'ref', id: 'sql-reference/dml', label: 'Load & Modify Data'},
         {type: 'ref', id: 'sql-reference/versioning', label: 'Snapshots & Versioning'},
@@ -72,6 +75,7 @@ const sidebars: SidebarsConfig = {
       label: 'Analytics & Multimodal Data',
       link: {type: 'doc', id: 'guides/analytics-and-retrieval'},
       items: [
+        {type: 'doc', id: 'getting-started/clients/multimodal-pilot', label: 'Multimodal Storage with Python'},
         {type: 'ref', id: 'sql-reference/queries', label: 'Relational Queries'},
         {type: 'ref', id: 'data-types/ai-native/file', label: 'Governed FILE References'},
         {type: 'ref', id: 'data-types/ai-native/vector', label: 'VECTOR'},
@@ -310,6 +314,9 @@ const sidebars: SidebarsConfig = {
             {type: 'doc', id: 'architecture/streaming', label: 'Streaming & CDC'},
             {type: 'doc', id: 'architecture/distributed-writes', label: 'Distributed Write'},
             {type: 'doc', id: 'architecture/file-storage', label: 'File & Blob Storage'},
+            {type: 'doc', id: 'architecture/large-object-streaming', label: 'Large-Object Streaming'},
+            {type: 'doc', id: 'architecture/training-dataset-read-adr', label: 'Dataset Read Strategy'},
+            {type: 'doc', id: 'architecture/iceberg-exact-jdbc-publication-adr', label: 'Exact Iceberg JDBC Publication'},
           ],
         },
         {
@@ -328,9 +335,10 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'category',
-          label: 'AI-Native',
+          label: 'Retrieval & Derived Data',
           items: [
-            {type: 'doc', id: 'architecture/ai-native', label: 'AI-Native (Current & Target)'},
+            {type: 'doc', id: 'architecture/ai-native', label: 'Retrieval & Derived Data (Current & Target)'},
+            {type: 'doc', id: 'architecture/product-boundary', label: 'Product Boundary'},
           ],
         },
         {
@@ -354,6 +362,9 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'contributing/documentation', label: 'Documentation Guide'},
         {type: 'doc', id: 'contributing/repository-guide', label: 'Repository & Scripts'},
         {type: 'doc', id: 'testing/tpc-benchmark-methodology', label: 'TPC Benchmark Methodology'},
+        {type: 'doc', id: 'testing/storage-performance-benchmark-methodology', label: 'Storage Benchmark Methodology'},
+        {type: 'doc', id: 'getting-started/clients/python-acceptance', label: 'Live Python SDK Acceptance'},
+        {type: 'doc', id: 'testing/production-acceptance', label: 'Production Acceptance Campaigns'},
         {type: 'doc', id: 'getting-started/roadmap', label: 'Roadmap'},
       ],
     },

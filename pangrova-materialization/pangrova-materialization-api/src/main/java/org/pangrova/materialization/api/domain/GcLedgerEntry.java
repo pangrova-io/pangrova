@@ -12,7 +12,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * Durable GC decision for one generation.
  *
  * <p>The entry is written before the physical table is dropped and is never
- * deleted, so every collection can be explained after the fact.
+ * deleted, so every collection can be explained after the fact.</p>
  *
  * @param entryId ledger entry identity
  * @param generation generation the decision applies to

@@ -49,8 +49,10 @@ resource use, and latency against the same data and query semantics.
 ## Integrate with applications
 
 Choose [CLI](../getting-started/clients/cli.md), [JDBC](../getting-started/clients/jdbc.md),
-or [REST](../getting-started/clients/rest-api.md) according to your application's
-needs. [AI functions](../sql-reference/functions/ai-functions.md) and
+[REST](../getting-started/clients/rest-api.md), or the
+[Python SDK](../getting-started/clients/python.md) according to your application's
+needs. For governed media transfer, use the
+[multimodal storage walkthrough](../getting-started/clients/multimodal-pilot.md). [AI functions](../sql-reference/functions/ai-functions.md) and
 [AI-native architecture](../architecture/ai-native.md) describe model capability
 contracts and their implementation boundaries. A model declaration alone does
 not install a provider or qualify every modality. Review the

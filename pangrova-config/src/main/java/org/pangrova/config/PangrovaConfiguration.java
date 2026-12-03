@@ -14,14 +14,14 @@ import java.util.function.Function;
  * Immutable configuration holder wrapping a flat {@code Map<String, String>} of config values.
  * Provides typed access via {@link ConfigOption} definitions with fallback to default values.
  *
- * <p>Two factory methods are provided:
+ * <p>Two factory methods are provided:</p>
  * <ul>
  *   <li>{@link #fromYaml(Map)} — creates config from a pre-loaded flat map (no env override)</li>
  *   <li>{@link #fromYamlWithEnvOverride(Map)} — creates config with {@code PANGROVA_*} environment
  *       variable overrides applied on top of the flat map</li>
  * </ul>
  *
- * <p>Environment variable override logic:
+ * <p>Environment variable override logic:</p>
  * <ol>
  *   <li>Select variables starting with {@code PANGROVA_}</li>
  *   <li>Strip the {@code PANGROVA_} prefix</li>

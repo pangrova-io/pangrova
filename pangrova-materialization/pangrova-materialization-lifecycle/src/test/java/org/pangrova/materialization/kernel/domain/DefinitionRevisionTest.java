@@ -20,7 +20,7 @@ import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.materialization.SourceRef;
-import org.pangrova.materialization.api.domain.Binding;
+import org.pangrova.materialization.api.domain.DefinitionFingerprint;
 import org.pangrova.materialization.api.domain.ColumnDefinition;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Dependency;
@@ -77,7 +77,7 @@ class DefinitionRevisionTest {
                 object, 2, SQL, binding(SQL), outputSchema(), sources, Set.of(),
                 policies(sources), SecurityMode.DEFINER, DEFINER, Map.of(), NOW);
         DefinitionRevision otherBinding = new DefinitionRevision(
-                object, 1, SQL, new Binding(SQL, "other-plan"), outputSchema(), sources, Set.of(),
+                object, 1, SQL, new DefinitionFingerprint(SQL, "other-plan"), outputSchema(), sources, Set.of(),
                 policies(sources), SecurityMode.DEFINER, DEFINER, Map.of(), NOW);
         DefinitionRevision otherSchema = new DefinitionRevision(
                 object, 1, SQL, binding(SQL),

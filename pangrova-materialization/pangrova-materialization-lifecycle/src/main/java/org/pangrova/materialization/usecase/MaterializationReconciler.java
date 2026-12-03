@@ -2,13 +2,11 @@ package org.pangrova.materialization.usecase;
 
 import org.pangrova.materialization.enums.ReconciliationOutcome;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import org.pangrova.materialization.api.enums.AttemptState;
-import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -35,7 +33,7 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * published under a fresh live fence; an attempt proven uncommitted is
  * abandoned; every weaker observation is quarantined and retained. A newer
  * head or definition revision supersedes the attempt so its candidate becomes
- * eligible for garbage collection.
+ * eligible for garbage collection.</p>
  */
 public final class MaterializationReconciler {
 
@@ -181,14 +179,12 @@ public final class MaterializationReconciler {
     private boolean publish(RefreshAttempt attempt, Generation generation, Instant now) {
         MaterializationObject header = repository.findObject(attempt.object())
                 .orElseThrow(() -> MaterializationException.notFound(attempt.object().canonicalName()));
-        boolean headAdvanced = header.publishedGeneration()
-                .filter(published -> !published.equals(generation.id()))
-                .isPresent();
+        boolean headChanged = header.revision() != attempt.baseObjectRevision();
         boolean incompatible = header.definitionRevision() != generation.definitionRevision()
                 || !header.incarnation().equals(generation.incarnation())
                 || header.state() == ObjectState.DROPPING
                 || header.state() == ObjectState.DROPPED;
-        if (headAdvanced || incompatible) {
+        if (headChanged || incompatible) {
             supersede(attempt, generation, now);
             return false;
         }
@@ -198,8 +194,8 @@ public final class MaterializationReconciler {
         ExecutionFence fence = leases.issueExecutionFence(attempt.object(), recoveryLease);
         fences.requireValid(fence, now);
         verifier.verify(new PublicationVerification(generation, attempt, evidence));
-        repository.publish(new PublishCommand(attempt.object(), header.revision(),
-                generation, attempt, evidence, fence, commandId(attempt)),
+        repository.publish(new PublishCommand(attempt.object(),
+                generation, attempt, evidence, fence),
                 event(MaterializationEventType.ATTEMPT_RECONCILED, attempt,
                         "adopted committed attempt " + attempt.id().value(), now));
         return true;
@@ -224,15 +220,10 @@ public final class MaterializationReconciler {
                 event(MaterializationEventType.ATTEMPT_QUARANTINED, attempt, reason, now));
     }
 
-    private static CommandId commandId(RefreshAttempt attempt) {
-        return new CommandId("rec-" + UUID.nameUUIDFromBytes(
-                attempt.id().value().toString().getBytes(StandardCharsets.UTF_8)));
-    }
-
     private static MaterializationEvent event(MaterializationEventType type,
             RefreshAttempt attempt, String detail, Instant now) {
         return new MaterializationEvent(UUID.randomUUID().toString(), type, attempt.object(),
-                Optional.empty(), Optional.of(attempt.id()), Optional.empty(), Optional.empty(),
+                Optional.of(attempt.commandId()), Optional.of(attempt.id()), Optional.empty(), Optional.empty(),
                 attempt.requesting(), attempt.definer(), detail, now);
     }
 

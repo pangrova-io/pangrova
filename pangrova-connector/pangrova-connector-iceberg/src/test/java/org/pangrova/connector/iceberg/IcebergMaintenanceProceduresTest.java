@@ -95,7 +95,7 @@ class IcebergMaintenanceProceduresTest {
     // -- compact ---------------------------------------------------------------
 
     @Test
-    void compact_emptyTable_returnsZeroMetrics() {
+    void compactEmptyTableReturnsZeroMetrics() {
         initCatalog();
         createTable("compact_empty");
         List<TypedRow> result = procedures.execute("compact",
@@ -113,14 +113,15 @@ class IcebergMaintenanceProceduresTest {
     // -- expire_snapshots ------------------------------------------------------
 
     @Test
-    void expireSnapshots_retainsLastSnapshotsAndCleansFiles() {
+    void expireSnapshotsRetainsLastSnapshotsWithoutPhysicalCleanup() {
         initCatalog();
         Table table = createTable("expire_test");
-        // create 3 snapshots
+        String oldFile = writeDataFile(table, 5);
         writeDataFile(table, 5);
-        writeDataFile(table, 5);
-        writeDataFile(table, 5);
+        table.newDelete().deleteFile(oldFile).commit();
         table.refresh();
+        var evictions = new java.util.concurrent.atomic.AtomicInteger();
+        procedures = new IcebergMaintenanceProcedures(catalog, (paths, reason) -> evictions.incrementAndGet());
         assertThat(countSnapshots(table)).isEqualTo(3);
 
         List<TypedRow> result = procedures.execute("expire_snapshots",
@@ -129,15 +130,19 @@ class IcebergMaintenanceProceduresTest {
                         "arg2", String.valueOf(System.currentTimeMillis() + 60_000)));
         TypedRow row = result.get(0);
         assertThat(row.getString("result")).isEqualTo("expire_snapshots succeeded");
-        assertThat(row.getLong("expired_snapshots")).isGreaterThanOrEqualTo(2L);
+        assertThat(row.getLong("expired_snapshots")).isEqualTo(2L);
+        assertThat(row.getLong("deleted_file_count")).isZero();
+        assertThat(row.getString("cleanup_mode")).isEqualTo("METADATA_ONLY");
         assertThat(row.getLong("retain_last")).isEqualTo(1L);
+        assertThat(table.io().newInputFile(oldFile).exists()).isTrue();
+        assertThat(evictions.get()).isZero();
         // After expiry the table holds only the retained snapshot(s)
         Table refreshed = catalog.loadTable(TableIdentifier.of(NAMESPACE, "expire_test"));
         assertThat(countSnapshots(refreshed)).isEqualTo(1);
     }
 
     @Test
-    void expireSnapshots_defaultsRetainLastWhenNotProvided() {
+    void expireSnapshotsDefaultsRetainLastWhenNotProvided() {
         initCatalog();
         Table table = createTable("expire_default");
         writeDataFile(table, 5);
@@ -153,12 +158,14 @@ class IcebergMaintenanceProceduresTest {
         assertThat(row.getString("result")).isEqualTo("expire_snapshots succeeded");
         assertThat(row.getLong("retain_last")).isEqualTo(10L);
         assertThat(row.getLong("expired_snapshots")).isZero();
+        assertThat(row.getLong("deleted_file_count")).isZero();
+        assertThat(row.getString("cleanup_mode")).isEqualTo("METADATA_ONLY");
         Table refreshed = catalog.loadTable(TableIdentifier.of(NAMESPACE, "expire_default"));
         assertThat(countSnapshots(refreshed)).isEqualTo(2);
     }
 
     @Test
-    void expireSnapshots_dryRunReportsCandidatesWithoutCommitting() {
+    void expireSnapshotsDryRunReportsCandidatesWithoutCommitting() {
         initCatalog();
         Table table = createTable("expire_dry");
         writeDataFile(table, 5);
@@ -176,12 +183,14 @@ class IcebergMaintenanceProceduresTest {
         assertThat(row.getString("result")).isEqualTo("expire_snapshots dry run");
         assertThat(row.getString("dry_run")).isEqualTo("true");
         assertThat(row.getLong("expired_snapshots")).isEqualTo(2L);
+        assertThat(row.getLong("deleted_file_count")).isZero();
+        assertThat(row.getString("cleanup_mode")).isEqualTo("METADATA_ONLY");
         Table refreshed = catalog.loadTable(TableIdentifier.of(NAMESPACE, "expire_dry"));
         assertThat(countSnapshots(refreshed)).isEqualTo(3);
     }
 
     @Test
-    void expireSnapshots_rejectsNonPositiveRetainLastBeforeTouchingTheCatalog() {
+    void expireSnapshotsRejectsNonPositiveRetainLastBeforeTouchingTheCatalog() {
         IcebergMaintenanceProcedures p = proceduresWithoutCatalog();
         assertThatThrownBy(() -> p.execute("expire_snapshots",
                 Map.of("arg0", NAMESPACE + ".x", "arg1", "0")))
@@ -192,7 +201,7 @@ class IcebergMaintenanceProceduresTest {
     // -- remove_orphan_files ---------------------------------------------------
 
     @Test
-    void removeOrphanFiles_deletesFilesNotReachableFromManifests() throws Exception {
+    void removeOrphanFilesDeletesFilesNotReachableFromManifests() throws Exception {
         initCatalog();
         Table table = createTable("orphan_test");
         writeDataFile(table, 5);
@@ -221,7 +230,7 @@ class IcebergMaintenanceProceduresTest {
     }
 
     @Test
-    void removeOrphanFiles_doesNotDeleteRecentFiles() throws Exception {
+    void removeOrphanFilesDoesNotDeleteRecentFiles() throws Exception {
         initCatalog();
         Table table = createTable("orphan_recent");
         writeDataFile(table, 5);
@@ -242,7 +251,7 @@ class IcebergMaintenanceProceduresTest {
     }
 
     @Test
-    void removeOrphanFiles_rejectsCutoffYoungerThanTheSafetyMinimum() {
+    void removeOrphanFilesRejectsCutoffYoungerThanTheSafetyMinimum() {
         IcebergMaintenanceProcedures p = proceduresWithoutCatalog();
         assertThatThrownBy(() -> p.execute("remove_orphan_files",
                 Map.of("arg0", NAMESPACE + ".orphan_too_new",
@@ -252,7 +261,7 @@ class IcebergMaintenanceProceduresTest {
     }
 
     @Test
-    void removeOrphanFiles_dryRunReportsOrphansWithoutDeleting() throws Exception {
+    void removeOrphanFilesDryRunReportsOrphansWithoutDeleting() throws Exception {
         initCatalog();
         Table table = createTable("orphan_dry");
         writeDataFile(table, 5);
@@ -278,7 +287,7 @@ class IcebergMaintenanceProceduresTest {
     // -- rewrite_manifests -----------------------------------------------------
 
     @Test
-    void rewriteManifests_executesAndReportsManifestCounts() {
+    void rewriteManifestsExecutesAndReportsManifestCounts() {
         initCatalog();
         Table table = createTable("rewrite_test");
         writeDataFile(table, 5);
@@ -295,7 +304,7 @@ class IcebergMaintenanceProceduresTest {
     // -- rollback_to_snapshot --------------------------------------------------
 
     @Test
-    void rollbackToSnapshot_movesCurrentRefBack() {
+    void rollbackToSnapshotMovesCurrentRefBack() {
         initCatalog();
         Table table = createTable("rollback_test");
         writeDataFile(table, 5);
@@ -319,7 +328,7 @@ class IcebergMaintenanceProceduresTest {
     //    (they fail before any catalog interaction), so they run under JDK 26.
 
     @Test
-    void rollbackToSnapshot_missingSnapshotIdThrows() {
+    void rollbackToSnapshotMissingSnapshotIdThrows() {
         // Argument validation runs before loadTable; a null catalog is fine here
         // because the failure path never reaches it.
         IcebergMaintenanceProcedures p = proceduresWithoutCatalog();
@@ -330,7 +339,7 @@ class IcebergMaintenanceProceduresTest {
     }
 
     @Test
-    void rollbackToSnapshot_invalidSnapshotIdThrows() {
+    void rollbackToSnapshotInvalidSnapshotIdThrows() {
         IcebergMaintenanceProcedures p = proceduresWithoutCatalog();
         assertThatThrownBy(() -> p.execute("rollback_to_snapshot",
                 Map.of("arg0", NAMESPACE + ".rollback_invalid",
@@ -344,7 +353,7 @@ class IcebergMaintenanceProceduresTest {
     // so they run successfully under both JDK 17 (CI) and JDK 26 (local dev).
 
     @Test
-    void execute_unknownProcedure_throwsUnsupported() {
+    void executeUnknownProcedureThrowsUnsupported() {
         IcebergMaintenanceProcedures p = proceduresWithoutCatalog();
         assertThatThrownBy(() -> p.execute("unknown_proc",
                 Map.of("arg0", NAMESPACE + ".x")))
@@ -353,7 +362,7 @@ class IcebergMaintenanceProceduresTest {
     }
 
     @Test
-    void execute_missingTableNameThrows() {
+    void executeMissingTableNameThrows() {
         IcebergMaintenanceProcedures p = proceduresWithoutCatalog();
         assertThatThrownBy(() -> p.execute("compact", Map.of()))
                 .isInstanceOf(ConnectorException.class)
@@ -361,7 +370,7 @@ class IcebergMaintenanceProceduresTest {
     }
 
     @Test
-    void execute_unqualifiedTableNameThrows() {
+    void executeUnqualifiedTableNameThrows() {
         IcebergMaintenanceProcedures p = proceduresWithoutCatalog();
         assertThatThrownBy(() -> p.execute("compact",
                 Map.of("arg0", "no_schema_qualifier")))
@@ -370,7 +379,7 @@ class IcebergMaintenanceProceduresTest {
     }
 
     @Test
-    void execute_nonexistentTableThrows() {
+    void executeNonexistentTableThrows() {
         initCatalog();
         assertThatThrownBy(() -> procedures.execute("compact",
                 Map.of("arg0", NAMESPACE + ".nonexistent")))
@@ -381,7 +390,7 @@ class IcebergMaintenanceProceduresTest {
     // -- IcebergMetadata.executeProcedure dispatch -----------------------------
 
     @Test
-    void icebergMetadata_executeProcedure_dispatchesToProcedures() {
+    void icebergMetadataExecuteProcedureDispatchesToProcedures() {
         initCatalog();
         createTable("dispatch_test");
         List<TypedRow> result = metadata.executeProcedure(SESSION, "compact",
@@ -407,7 +416,7 @@ class IcebergMaintenanceProceduresTest {
                 Map.of("format-version", "2"));
     }
 
-    private void writeDataFile(Table table, int rowCount) {
+    private String writeDataFile(Table table, int rowCount) {
         String path = table.location() + "/data/" + UUID.randomUUID() + ".parquet";
         OutputFile outputFile = table.io().newOutputFile(path);
         try {
@@ -426,6 +435,7 @@ class IcebergMaintenanceProceduresTest {
             writer.close();
             table.newAppend().appendFile(writer.toDataFile()).commit();
             table.refresh();
+            return path;
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to write data file", e);
         }

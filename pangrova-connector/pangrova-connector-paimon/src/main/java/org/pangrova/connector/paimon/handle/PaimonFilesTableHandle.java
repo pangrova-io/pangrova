@@ -8,13 +8,15 @@ import org.pangrova.protocol.v2.PinnedMetadataObject;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 
+import org.pangrova.types.enums.PangrovaType;
+
 import java.util.List;
 import java.util.Objects;
 
 /** Native file metadata relation with immutable SDK-planned source selections. */
 public record PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest> manifests,
         String sourceIdentity, String tableUuid, long snapshotId,
-        PinnedMetadataObject snapshot) implements ConnectorTableHandle {
+        PinnedMetadataObject snapshot, boolean partitionEntries) implements ConnectorTableHandle {
     /** One exact manifest and the active physical file identities selected from it. */
     public record Manifest(String uri, long length, String sha256, long snapshotId,
             PaimonFilesReadContext context) {
@@ -30,6 +32,11 @@ public record PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest>
         public PaimonFilesReadContext context() {
             return context.toBuilder().build();
         }
+    }
+
+    public PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest> manifests, String sourceIdentity,
+            String tableUuid, long snapshotId, PinnedMetadataObject snapshot) {
+        this(baseTable, manifests, sourceIdentity, tableUuid, snapshotId, snapshot, false);
     }
 
     public PaimonFilesTableHandle {
@@ -55,15 +62,31 @@ public record PaimonFilesTableHandle(PaimonTableHandle baseTable, List<Manifest>
         return new PaimonFilesTableHandle(base, List.of(), "", "", 0, PinnedMetadataObject.getDefaultInstance());
     }
 
-    public boolean bound() { return !sourceIdentity.isBlank(); }
-    public String tableName() { return baseTable.tableName() + "$files"; }
+    public static PaimonFilesTableHandle partitionEntries(PaimonTableHandle base) {
+        return new PaimonFilesTableHandle(base, List.of(), "", "", 0, PinnedMetadataObject.getDefaultInstance(), true);
+    }
 
+    public boolean bound() { return !sourceIdentity.isBlank(); }
+    public String tableName() { return baseTable.tableName() + (partitionEntries ? "$partitions" : "$files"); }
+
+    /** Output schema of the selected manifest projection. */
     public List<ConnectorTableMetadata.Column> typedColumns() {
+        if (partitionEntries) {
+            return List.of(column("partition_identity", PangrovaType.VARBINARY),
+                    column("partition_label", PangrovaType.VARCHAR),
+                    column("record_count", PangrovaType.BIGINT), column("file_size_in_bytes", PangrovaType.BIGINT),
+                    column("creation_time", PangrovaType.TIMESTAMP), column("total_buckets", PangrovaType.INTEGER));
+        }
         return PaimonTypeMapper.toPangrovaColumns(org.apache.paimon.table.system.FilesTable.TABLE_TYPE);
+    }
+
+    private static ConnectorTableMetadata.Column column(String name, PangrovaType type) {
+        return new ConnectorTableMetadata.Column(name, type);
     }
 
     @Override
     public PaimonFilesTableHandle withTimeTravelSnapshot(String snapshotToken) {
-        return selector(baseTable.withTimeTravelSnapshot(snapshotToken));
+        var timed = baseTable.withTimeTravelSnapshot(snapshotToken);
+        return partitionEntries ? partitionEntries(timed) : selector(timed);
     }
 }

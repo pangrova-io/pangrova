@@ -4,8 +4,8 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.table.api.exception.TableControlException;
-import org.pangrova.table.api.policy.GovernanceBinding;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 import org.pangrova.table.api.policy.TablePolicyRepository;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
@@ -68,7 +68,7 @@ public final class PostgresTablePolicyRepository
     }
 
     @Override
-    public GovernanceBinding save(GovernanceBinding binding) {
+    public TablePolicyAssignment save(TablePolicyAssignment binding) {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(UPSERT)) {
             conn.setAutoCommit(false);
@@ -83,7 +83,7 @@ public final class PostgresTablePolicyRepository
                 ps.setString(6, binding.createdBy());
                 JdbcOperations.setInstant(ps, 7, binding.createdAt());
                 JdbcOperations.setInstant(ps, 8, binding.updatedAt());
-                GovernanceBinding persisted;
+                TablePolicyAssignment persisted;
                 try (ResultSet rows = ps.executeQuery()) {
                     if (!rows.next()) throw new SQLException("Governance binding upsert returned no row");
                     persisted = readBinding(rows);
@@ -102,7 +102,7 @@ public final class PostgresTablePolicyRepository
     }
 
     @Override
-    public Optional<GovernanceBinding> find(UUID tableId, GovernanceBindingType type,
+    public Optional<TablePolicyAssignment> find(UUID tableId, TablePolicyAssignmentType type,
             String bindingRef) {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(FIND)) {
@@ -119,7 +119,7 @@ public final class PostgresTablePolicyRepository
     }
 
     @Override
-    public List<GovernanceBinding> list(UUID tableId) {
+    public List<TablePolicyAssignment> list(UUID tableId) {
         try (Connection connection = dataSource.getConnection()) {
             return list(connection, tableId);
         } catch (SQLException e) {
@@ -129,11 +129,11 @@ public final class PostgresTablePolicyRepository
     }
 
     /** Reads policy content on the publication owner's existing transaction. */
-    public static List<GovernanceBinding> list(Connection connection, UUID tableId) throws SQLException {
+    public static List<TablePolicyAssignment> list(Connection connection, UUID tableId) throws SQLException {
         try (var statement = connection.prepareStatement(LIST)) {
             statement.setObject(1, tableId);
             try (var rows = statement.executeQuery()) {
-                List<GovernanceBinding> result = new ArrayList<>();
+                List<TablePolicyAssignment> result = new ArrayList<>();
                 while (rows.next()) result.add(readBinding(rows));
                 return List.copyOf(result);
             }
@@ -141,7 +141,7 @@ public final class PostgresTablePolicyRepository
     }
 
     @Override
-    public void delete(UUID tableId, GovernanceBindingType type, String bindingRef) {
+    public void delete(UUID tableId, TablePolicyAssignmentType type, String bindingRef) {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(DELETE)) {
             conn.setAutoCommit(false);
@@ -185,11 +185,11 @@ public final class PostgresTablePolicyRepository
     }
 
     /** Decodes the governance binding columns selected by an authority query. */
-    public static GovernanceBinding readBinding(ResultSet rs) throws SQLException {
-        return new GovernanceBinding(
+    public static TablePolicyAssignment readBinding(ResultSet rs) throws SQLException {
+        return new TablePolicyAssignment(
                 rs.getObject("binding_id", UUID.class),
                 rs.getObject("table_id", UUID.class),
-                GovernanceBindingType.valueOf(rs.getString("binding_type")),
+                TablePolicyAssignmentType.valueOf(rs.getString("binding_type")),
                 rs.getString("binding_ref"),
                 parseConfig(rs.getString("config")),
                 rs.getString("created_by"),

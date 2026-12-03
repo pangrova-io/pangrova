@@ -63,6 +63,10 @@ final class TimeTravelExtractor {
             List<String> parts = qualify(ref, session);
             String key = PlanningSnapshotSelectors.tableKey(parts.get(0), parts.get(1), parts.get(2));
             var selection = ref.timeTravelSpec().or(() -> routes.getBranch(key).map(TimeTravelSpec::branch));
+            if (ref.systemTableRef().isPresent() && selection.filter(value ->
+                    value.type() == TimeTravelType.BRANCH || value.type() == TimeTravelType.TAG).isPresent()) {
+                throw invalid("Metadata relation named references require an exact typed base-ref selection");
+            }
             OptionalLong selected = selection.isPresent()
                     ? OptionalLong.of(snapshot(parts, selection.orElseThrow(), resolver, namedReferences, discoveries))
                     : OptionalLong.empty();

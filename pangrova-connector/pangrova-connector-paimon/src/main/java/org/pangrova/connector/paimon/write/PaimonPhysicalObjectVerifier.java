@@ -23,10 +23,9 @@ final class PaimonPhysicalObjectVerifier {
             if (status.isDir() || status.getLen() != expected.sizeBytes()) {
                 throw new IllegalArgumentException("Physical object size differs from its closed-file receipt");
             }
-            input.seek(expected.sizeBytes() - 8);
-            byte[] footer = input.readNBytes(8);
-            verifyFooter(footer, receipt);
-            input.seek(0);
+            // The encoding footer must belong to the same bytes that prove the checksum.
+            // A single sequential SDK stream needs neither a separate tail read nor a rewind.
+            byte[] footer = new byte[8];
             var digest = Sha256Digests.sha256();
             byte[] buffer = new byte[64 * 1024];
             long bytes = 0;
@@ -37,8 +36,20 @@ final class PaimonPhysicalObjectVerifier {
                     throw new IllegalArgumentException("Physical object grew beyond its closed-file receipt");
                 }
                 digest.update(buffer, 0, count);
+                int tail = Math.min(count, footer.length);
+                if (tail < footer.length) {
+                    System.arraycopy(footer, tail, footer, 0, footer.length - tail);
+                }
+                System.arraycopy(buffer, count - tail, footer, footer.length - tail, tail);
             }
-            if (bytes != expected.sizeBytes() || !MessageDigest.isEqual(digest.digest(), receipt.objectSha256())) {
+            if (bytes != expected.sizeBytes()) {
+                throw new IllegalArgumentException("Physical object checksum differs from its closed-file receipt");
+            }
+            if (bytes < footer.length) {
+                throw new IllegalArgumentException("Physical object has no valid closed Lance footer");
+            }
+            verifyFooter(footer, receipt);
+            if (!MessageDigest.isEqual(digest.digest(), receipt.objectSha256())) {
                 throw new IllegalArgumentException("Physical object checksum differs from its closed-file receipt");
             }
         } catch (IOException failure) {

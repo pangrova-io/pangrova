@@ -101,6 +101,21 @@ class TimeTravelExtractorTest {
     }
 
     @Test
+    void metadataNamedReferenceRequiresTypedBaseProofBeforeAnyResolverCall() {
+        var lookups = new AtomicInteger();
+        assertThatThrownBy(() -> TimeTravelExtractor.extract(
+                "SELECT file_path FROM rows$files VERSION AS OF TAG 'pinned'", SESSION,
+                (catalog, schema, table, type, name) -> {
+                    lookups.incrementAndGet();
+                    return Optional.empty();
+                })).hasMessageContaining("exact typed base-ref selection");
+        assertThat(lookups).hasValue(0);
+        assertThat(TimeTravelExtractor.extract(
+                "SELECT file_path FROM rows$files FOR VERSION AS OF 1", SESSION, null)
+                .snapshotOverrides()).containsExactlyEntriesOf(Map.of("catalog.schema.rows$files", 1L));
+    }
+
+    @Test
     void branchWithoutARealResolverAndMalformedSqlNeverBecomeCurrentReads() {
         assertThatThrownBy(() -> TimeTravelExtractor.extract(
                 "SELECT id FROM rows VERSION AS OF BRANCH 'missing'", SESSION, null)).hasMessageContaining("ref resolver");

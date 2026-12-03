@@ -13,7 +13,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * <p>Passed to {@link NativeWriter#beginWrite(WriteDescriptor)} to open
  * a write session against its task-bound connector output handle. The {@code properties} map carries
  * connector-specific options (e.g., Iceberg copy-on-write vs merge-on-read,
- * partition spec overrides) for the selected connector.
+ * partition spec overrides) for the selected connector.</p>
  *
  * @param dmlOperation semantic DML operation (insert, overwrite, or delete)
  * @param columns      column schema of the data being written

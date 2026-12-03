@@ -9,7 +9,7 @@ import org.slf4j.LoggerFactory;
  * to the observability subsystem via {@link MetricsProvider} gauges.
  *
  * <p>Thread-safe: all mutable fields are volatile, updated atomically via
- * {@link #publish(CacheStatsSnapshot)}.
+ * {@link #publish(CacheStatsSnapshot)}.</p>
  *
  * @see CacheStatsSnapshot
  */

@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
 import com.google.protobuf.ByteString;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;
@@ -31,7 +32,7 @@ import java.util.Objects;
  */
 public final class CdcTaskBindingFactory {
 
-    private static final String INTENT_VERSION = "pangrova-cdc-task-intent-v2";
+    private static final String INTENT_VERSION = "pangrova-cdc-task-intent-v3-observed-source";
 
     private CdcTaskBindingFactory() {}
 
@@ -42,6 +43,7 @@ public final class CdcTaskBindingFactory {
             StageResourceGrant grant,
             long deadlineEpochMs,
             StreamState stream,
+            CdcSourceIncarnation physicalSource,
             CdcWriteAuthority.CdcWritePlan writePlan,
             List<CdcTaskRange> ranges,
             String targetTableUuid,
@@ -49,6 +51,10 @@ public final class CdcTaskBindingFactory {
         Objects.requireNonNull(attempt, "attempt");
         Objects.requireNonNull(security, "security");
         Objects.requireNonNull(stream, "stream");
+        Objects.requireNonNull(physicalSource, "physicalSource");
+        if (!physicalSource.provider().equals(stream.sourceProvider())) {
+            throw new IllegalArgumentException("CDC task physical source differs from the configured provider");
+        }
         Objects.requireNonNull(writePlan, "writePlan");
         List<CdcTaskRange> ordered = new ArrayList<>(Objects.requireNonNull(ranges, "ranges"));
         ordered.sort(Comparator.comparing(CdcTaskRange::topic)
@@ -67,13 +73,14 @@ public final class CdcTaskBindingFactory {
                 .map(privilege -> CdcWriteOperation.valueOf("CDC_WRITE_OPERATION_" + privilege.name()))
                 .sorted()
                 .toList();
-        byte[] identity = identity(attempt, stream, writeBinding, ordered,
+        byte[] identity = identity(attempt, stream, physicalSource, writeBinding, ordered,
                 targetTableUuid, baseSnapshotId, operations);
         CdcIngestBinding.Builder binding = CdcIngestBinding.newBuilder()
                 .setStreamId(stream.streamName())
                 .setTenantId(security.getTenantId())
                 .setSourceOwnershipEpoch(String.valueOf(stream.epoch()))
-                .setSourceProvider(stream.sourceProvider())
+                .setSourceProvider(physicalSource.provider())
+                .setSourceIncarnation(physicalSource.incarnation())
                 .setFormatId(stream.sourceFormat())
                 .setWrite(writePlan.writeBinding())
                 .setCommitIntentId(commitIntentId)
@@ -94,6 +101,7 @@ public final class CdcTaskBindingFactory {
     private static byte[] identity(
             TaskAttemptId attempt,
             StreamState stream,
+            CdcSourceIncarnation physicalSource,
             byte[] writeBinding,
             List<CdcTaskRange> ranges,
             String targetTableUuid,
@@ -110,7 +118,8 @@ public final class CdcTaskBindingFactory {
                 out.writeLong(attempt.getControlEpoch());
                 writeString(out, stream.streamName());
                 writeString(out, String.valueOf(stream.epoch()));
-                writeString(out, stream.sourceProvider());
+                writeString(out, physicalSource.provider());
+                writeString(out, physicalSource.incarnation());
                 writeString(out, stream.sourceFormat());
                 out.writeInt(ranges.size());
                 for (CdcTaskRange range : ranges) {

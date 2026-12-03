@@ -11,7 +11,7 @@ import java.util.regex.Pattern;
 /**
  * A semver range constraint that can test whether a given version satisfies it.
  *
- * <p>Supported formats:
+ * <p>Supported formats:</p>
  * <ul>
  *   <li>{@code >=1.2.0 <2.0.0} — conjunction of comparator constraints (space-separated)</li>
  *   <li>{@code >=1.2.0} — single lower bound</li>

@@ -70,7 +70,7 @@ class LanceFeatureViewExportE2ETest extends PangrovaE2ETestBase {
                 "warehouse", tempDir.resolve("lance-feature-warehouse").toString())));
     }
 
-    @AfterEach void releasePolicyWiring() {
+    @AfterEach void releaseTestRole() {
         if (roles != null) {
             clearFeatureSecurity();
             roles.dropRole(role);

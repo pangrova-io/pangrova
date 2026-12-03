@@ -16,8 +16,7 @@ import java.util.Set;
 
 /**
  * Factory for creating Paimon connector instances with real Catalog.
- * Supports filesystem (default) and REST catalog types.
- * Delegates catalog construction to Paimon CatalogFactory.
+ * The official SDK constructs filesystem and REST catalogs. Enrolled S3 reads use the host catalog.
  */
 public class PaimonConnectorFactory implements ConnectorFactory {
 
@@ -38,6 +37,18 @@ public class PaimonConnectorFactory implements ConnectorFactory {
 
     @Override
     public void validateConfiguration(Map<String, String> config) {
+        String warehouse = config.getOrDefault("warehouse", "");
+        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+            if (!warehouse.startsWith("s3://")) {
+                throw new IllegalArgumentException("Paimon accepted snapshot reads require an S3 warehouse");
+            }
+            PaimonObjectStoreCatalog.route(config);
+            return;
+        }
+        if (warehouse.startsWith("oss:") || warehouse.startsWith("s3:")
+                || warehouse.startsWith("s3a:") || warehouse.startsWith("s3n:")) {
+            throw new IllegalArgumentException("Paimon object storage is not qualified for scoped Native execution");
+        }
         if (METASTORE_REST.equalsIgnoreCase(config.get(METASTORE_KEY))
                 && config.getOrDefault(REST_URI_KEY, "").isBlank()) {
             throw new IllegalArgumentException("REST catalog requires a nonblank 'uri' property");
@@ -49,6 +60,10 @@ public class PaimonConnectorFactory implements ConnectorFactory {
         }
     }
 
+    static String defaultTempDir() {
+        return java.nio.file.Path.of(System.getProperty("java.io.tmpdir"), "paimon-io").toString();
+    }
+
     @Override
     public String getName() {
         return "paimon";
@@ -57,8 +72,16 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         validateConfiguration(config);
-        String tempDir = config.getOrDefault("temp-dir",
-                System.getProperty("java.io.tmpdir") + "/paimon-io");
+        if ("pangrova".equals(config.get(METASTORE_KEY))) {
+            var host = context.managedSourceCatalog().map(source -> {
+                if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {
+                    throw new IllegalStateException("Paimon serving requires its catalog publication authority");
+                }
+                return provider.paimonServingCatalog();
+            });
+            return new PaimonServingConnector(catalogName, config, host);
+        }
+        String tempDir = config.getOrDefault("temp-dir", defaultTempDir());
         Catalog catalog = buildCatalog(config);
         try {
             return new PaimonConnector(catalogName, catalog, tempDir);
@@ -97,7 +120,7 @@ public class PaimonConnectorFactory implements ConnectorFactory {
             options.setString("warehouse", System.getProperty("java.io.tmpdir") + "/paimon-warehouse");
         }
         if (!config.containsKey("temp-dir")) {
-            options.setString("temp-dir", System.getProperty("java.io.tmpdir") + "/paimon-temp");
+            options.setString("temp-dir", defaultTempDir());
         }
         CatalogContext context = CatalogContext.create(options);
         return CatalogFactory.createCatalog(context);

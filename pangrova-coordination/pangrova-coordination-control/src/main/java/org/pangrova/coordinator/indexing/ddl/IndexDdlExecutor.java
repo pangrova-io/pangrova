@@ -8,6 +8,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
+import org.pangrova.coordinator.indexing.ScalarSelectedSource;
 import org.pangrova.indexing.storage.IndexCache;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.parser.api.ast.statement.AlterIndexStatement;
@@ -51,6 +52,12 @@ public final class IndexDdlExecutor implements AutoCloseable {
     public static final List<String> SHOW_INDEX_COLUMNS = List.of(
             "index_name", "index_type", "columns", "state", "stale_reason", "created_at", "algorithm", "metric",
             "index_id", "generation", "build_snapshot_id", "last_indexed_snapshot_id", "updated_at");
+    /** Opt-in status columns; the original descriptor-only result never changes. */
+    public static final List<String> SHOW_INDEX_STATUS_COLUMNS = java.util.stream.Stream.concat(
+            SHOW_INDEX_COLUMNS.stream(), List.of("current_snapshot_id", "publication_generation",
+                    "publication_snapshot_id", "published_at", "freshness_status", "coverage_status",
+                    "published_source_objects", "current_files", "covered_files", "coverage_ratio").stream())
+            .toList();
     private static final java.time.Duration CALLBACK_SHUTDOWN_TIMEOUT = java.time.Duration.ofSeconds(30);
 
     private final IndexDdlContext deps;
@@ -163,12 +170,12 @@ public final class IndexDdlExecutor implements AutoCloseable {
             IndexDescriptor descriptor, CreateIndexStatement stmt, UserIdentity user,
             QualifiedTableName tableRef, String tenantId, String nativeAttempt) {
         try {
+            if (user == null || user.principal() == null || user.principal().isBlank()) {
+                throw new AccessDeniedException("Index build requires an authenticated subject");
+            }
             if (requiresNativeArtifact(descriptor.indexType())) {
-                deps.indexMetadataStore().registerNativeIndex(descriptor, nativeAttempt);
+                deps.indexMetadataStore().registerNativeIndex(descriptor, nativeAttempt, user.principal());
             } else {
-                if (user == null || user.principal() == null || user.principal().isBlank()) {
-                    throw new AccessDeniedException("Scalar index build requires an authenticated subject");
-                }
                 deps.indexMetadataStore().registerIndexWithBuildAuthority(descriptor, user.principal());
             }
             return null;
@@ -267,17 +274,49 @@ public final class IndexDdlExecutor implements AutoCloseable {
         UserIdentity user = context.userIdentity();
         requireTenantId(tenantId);
         QualifiedTableName tableRef = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
-        checkAccess(tableRef, user, false);
-        List<IndexDescriptor> indexes = deps.indexMetadataStore()
-                .findIndexesByTable(
-                        tenantId, tableRef.catalog(), tableRef.schema(), tableRef.table());
-
-        return indexes.stream()
+        boolean statusAuthorized = false;
+        if (stmt.withStatus()) {
+            statusAuthorized = authorizeUnfilteredStatus(tableRef, user);
+        } else {
+            checkAccess(tableRef, user, false);
+        }
+        var indexes = deps.indexMetadataStore()
+                .findIndexesByTable(tenantId, tableRef.catalog(), tableRef.schema(), tableRef.table()).stream()
                 .filter(d -> d.state() != IndexState.DROPPED)
                 .sorted(java.util.Comparator.comparing(IndexDescriptor::indexName)
                         .thenComparing(IndexDescriptor::indexId))
-                .map(IndexDdlExecutor::descriptorToRow)
                 .toList();
+        if (!stmt.withStatus()) {
+            return indexes.stream().map(IndexDdlExecutor::descriptorToRow).toList();
+        }
+        if (!statusAuthorized) {
+            return indexes.stream().map(d -> IndexStatusReader.Status.restricted().appendTo(descriptorRow(d))).toList();
+        }
+        var accessors = deps.accessorResolver().forSession(
+                SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema()));
+        var nativeSource = Optional.ofNullable(deps.buildServices().aiNative())
+                .map(DurableIndexBuildService::publicationSource);
+        var statuses = new IndexStatusReader(deps.indexMetadataStore(), accessors, nativeSource)
+                .read(tableRef, indexes);
+        return java.util.stream.IntStream.range(0, indexes.size())
+                .mapToObj(i -> statuses.get(i).appendTo(descriptorRow(indexes.get(i)))).toList();
+    }
+
+    private boolean authorizeUnfilteredStatus(QualifiedTableName table, UserIdentity user) {
+        if (accessControl == null) return false;
+        if (user == null) {
+            throw new AccessDeniedException("Anonymous access denied for index status on " + table);
+        }
+        var authorization = accessControl.beginReadAuthorization(user);
+        authorization.requireSelect(table.catalog(), table.schema(), table.table());
+        try {
+            // Same subject/policy snapshot as SELECT; physical counts cannot
+            // bypass base row filters, masks or restricted column grants.
+            authorization.requireUnfilteredMetadata(table.catalog(), table.schema(), table.table());
+            return true;
+        } catch (AccessDeniedException restricted) {
+            return false;
+        }
     }
 
     /** Submits a rebuild for an existing index. */
@@ -415,18 +454,25 @@ public final class IndexDdlExecutor implements AutoCloseable {
                         descriptor.indexId(), descriptor.generation(), jobId);
                 return;
             }
+            var accessors = deps.accessorResolver().forSession(
+                    SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema()));
+            var source = accessors.selectScalarSource(descriptor);
+            var proof = ScalarSelectedSource.capture(descriptor, accessors, source);
+            var selectedFiles = accessors.selectedScalarFiles(tableRef.catalog(), source);
+            if (dataFiles.size() != selectedFiles.size()
+                    || !new java.util.HashSet<>(dataFiles).equals(new java.util.HashSet<>(selectedFiles))) {
+                throw new IllegalStateException("Build input differs from selected scalar inventory");
+            }
             if (dataFiles.isEmpty()) {
                 // An empty generation still depends on its source snapshot. Route it
                 // through the same pin-and-publication barrier as a nonempty build.
-                registerBuildCompletionHandler(descriptor,
+                registerBuildCompletionHandler(descriptor, proof, dataFiles.size(),
                         deps.buildServices().dataSkipping().submitBuildTask(
-                                descriptor, dataFiles, null, null));
+                                descriptor, dataFiles, null, null, proof.physicalOwner(), null));
                 return;
             }
-            var accessors = deps.accessorResolver().forSession(
-                    SessionContextConverter.toConnectorSession(context, tableRef.catalog(), tableRef.schema()));
             var fsAccessor = accessors.resolve(tableRef.catalog());
-            var columnReader = accessors.resolveColumnValueReader(tableRef.catalog());
+            var columnReader = accessors.resolveColumnValueReader(tableRef.catalog(), source, dataFiles);
 
             java.util.function.Consumer<List<org.pangrova.indexing.build.BuildFileMapping>> mappingConsumer =
                     batch -> BuildMappingPersister.persist(
@@ -434,8 +480,8 @@ public final class IndexDdlExecutor implements AutoCloseable {
                             descriptor.buildSnapshotId());
 
             Future<?> future = deps.buildServices().dataSkipping().submitBuildTask(
-                    descriptor, dataFiles, fsAccessor, columnReader, mappingConsumer);
-            registerBuildCompletionHandler(descriptor, future);
+                    descriptor, dataFiles, fsAccessor, columnReader, proof.physicalOwner(), mappingConsumer);
+            registerBuildCompletionHandler(descriptor, proof, dataFiles.size(), future);
         } catch (Exception e) {
             recordBuildFailure(descriptor, nativeAttempt, e);
             throw new PangrovaException(
@@ -451,15 +497,19 @@ public final class IndexDdlExecutor implements AutoCloseable {
      * the state update is skipped. Uses optimistic locking to prevent concurrent
      * state corruption in multi-coordinator deployments.
      */
-    private void registerBuildCompletionHandler(IndexDescriptor descriptor, Future<?> future) {
-        callbackExecutor.submit(() -> handleBuildCompletion(descriptor, future));
+    private void registerBuildCompletionHandler(IndexDescriptor descriptor,
+            ScalarSelectedSource source,
+            int expectedFiles, Future<?> future) {
+        callbackExecutor.submit(() -> handleBuildCompletion(descriptor, source, expectedFiles, future));
     }
 
-    private void handleBuildCompletion(IndexDescriptor descriptor, Future<?> future) {
+    private void handleBuildCompletion(IndexDescriptor descriptor,
+            ScalarSelectedSource source,
+            int expectedFiles, Future<?> future) {
         String indexId = descriptor.indexId();
         try {
             var result = (org.pangrova.indexing.build.IndexBuildResult) future.get();
-            processBuildResult(descriptor, result);
+            processBuildResult(descriptor, source, expectedFiles, result);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             recordBuildFailure(descriptor, e);
@@ -474,7 +524,8 @@ public final class IndexDdlExecutor implements AutoCloseable {
     }
 
     private void processBuildResult(IndexDescriptor building,
-                                    org.pangrova.indexing.build.IndexBuildResult result) {
+            ScalarSelectedSource source,
+            int expectedFiles, org.pangrova.indexing.build.IndexBuildResult result) {
         String indexId = building.indexId();
         int expectedGeneration = building.generation();
         Optional<IndexDescriptor> current = deps.indexMetadataStore().findIndex(indexId);
@@ -493,9 +544,11 @@ public final class IndexDdlExecutor implements AutoCloseable {
             return;
         }
         IndexState newState;
-        if (result.isFullySuccessful()) {
+        if (result.isFullySuccessful() && result.successCount() == expectedFiles) {
+            var accessors = IndexSourceAuthority.forDescriptor(
+                    deps.indexMetadataStore(), deps.buildServices(), deps.accessorResolver(), building);
             IndexGenerationPublisher.publish(
-                    deps.indexMetadataStore(), building, result.successCount());
+                    deps.indexMetadataStore(), building, source, accessors, expectedFiles);
             newState = IndexState.READY;
         } else {
             newState = IndexState.STALE;
@@ -642,6 +695,10 @@ public final class IndexDdlExecutor implements AutoCloseable {
     }
 
     private static TypedRow descriptorToRow(IndexDescriptor d) {
+        return descriptorRow(d).build();
+    }
+
+    private static TypedRow.Builder descriptorRow(IndexDescriptor d) {
         var builder = TypedRow.builder()
                 .putString("index_name", d.indexName())
                 .putString("index_type", d.indexType().name())
@@ -666,7 +723,6 @@ public final class IndexDdlExecutor implements AutoCloseable {
                 .putString("build_snapshot_id", d.buildSnapshotId() == null ? "" : d.buildSnapshotId())
                 .putString("last_indexed_snapshot_id",
                         d.lastIndexedSnapshotId() == null ? "" : d.lastIndexedSnapshotId())
-                .putString("updated_at", d.updatedAt() != null ? d.updatedAt().toString() : "")
-                .build();
+                .putString("updated_at", d.updatedAt() != null ? d.updatedAt().toString() : "");
     }
 }

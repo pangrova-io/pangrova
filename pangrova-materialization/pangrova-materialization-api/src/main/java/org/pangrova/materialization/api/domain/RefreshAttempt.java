@@ -18,9 +18,10 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  * <p>An attempt is reserved before any data-plane I/O and binds a single
  * candidate table, source vector, execution fence, requesting principal, and
  * definer. Its identity and candidate are immutable; retries create new
- * attempts.
+ * attempts.</p>
  *
  * @param id attempt identity
+ * @param commandId original command identity
  * @param object owning object
  * @param incarnation object incarnation
  * @param definitionRevision definition revision being executed
@@ -41,6 +42,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  */
 public record RefreshAttempt(
         AttemptId id,
+        CommandId commandId,
         MaterializationId object,
         IncarnationId incarnation,
         long definitionRevision,
@@ -61,6 +63,7 @@ public record RefreshAttempt(
 
     public RefreshAttempt {
         requireIdentity(id, object, incarnation);
+        requireNonNullField(commandId, "commandId");
         requireRevision(definitionRevision, baseObjectRevision);
         baseGeneration = requireNonNullField(baseGeneration, "baseGeneration");
         requireScope(refreshKind, sourceVector, trigger, requesting, definer, fence, candidateTable);
@@ -137,9 +140,10 @@ public record RefreshAttempt(
      *
      * <p>The reservation snapshots the object header and the definition revision
      * it executes against, so a later header or definition change can never
-     * retroactively alter what this attempt reserved.
+     * retroactively alter what this attempt reserved.</p>
      *
      * @param id attempt identity
+     * @param commandId original command identity
      * @param header object header observed at reservation
      * @param definition definition revision being executed
      * @param requesting principal that requested the refresh
@@ -147,10 +151,10 @@ public record RefreshAttempt(
      * @param now reservation instant
      * @return preparing attempt
      */
-    public static RefreshAttempt reserve(AttemptId id, MaterializationObject header,
+    public static RefreshAttempt reserve(AttemptId id, CommandId commandId, MaterializationObject header,
             DefinitionRevision definition, Principal requesting, AttemptScope scope,
             Instant now) {
-        return new RefreshAttempt(id, header.id(), header.incarnation(), definition.revision(),
+        return new RefreshAttempt(id, commandId, header.id(), header.incarnation(), definition.revision(),
                 header.revision(), scope.baseGeneration(), scope.refreshKind(),
                 scope.sourceVector(), scope.trigger(), requesting, definition.definer(),
                 scope.fence(), scope.candidateTable(), AttemptState.PREPARING,
@@ -267,7 +271,7 @@ public record RefreshAttempt(
 
     private RefreshAttempt withState(
             AttemptState target, Optional<CommitEvidence> newEvidence, Optional<String> newError, Instant now) {
-        return new RefreshAttempt(id, object, incarnation, definitionRevision, baseObjectRevision,
+        return new RefreshAttempt(id, commandId, object, incarnation, definitionRevision, baseObjectRevision,
                 baseGeneration, refreshKind, sourceVector, trigger, requesting, definer, fence,
                 candidateTable, target, newEvidence, newError, createdAt, now);
     }

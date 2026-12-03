@@ -47,6 +47,11 @@
       "purpose": "Filesystem artifact ownership, blob transfer, and file-plane status"
     },
     {
+      "path": "architecture/iceberg-exact-jdbc-publication-adr.md",
+      "audience": "architecture-readers",
+      "purpose": "Private exact Iceberg JDBC publication transaction, supported cohort and qualification limits"
+    },
+    {
       "path": "architecture/index.md",
       "audience": "architecture-readers",
       "purpose": "Engine ownership, design constraints, and subsystem implementation references"
@@ -60,6 +65,11 @@
       "path": "architecture/jni-runtime.md",
       "audience": "architecture-readers",
       "purpose": "Canonical Java and Native execution protocol and ownership contracts"
+    },
+    {
+      "path": "architecture/large-object-streaming.md",
+      "audience": "architecture-readers",
+      "purpose": "Bounded tabular and object streaming, exact provider revisions and recovery ownership"
     },
     {
       "path": "architecture/metadata.md",
@@ -85,6 +95,11 @@
       "path": "architecture/overview.md",
       "audience": "architecture-readers",
       "purpose": "Current component ownership, execution boundaries, and protocol mapping"
+    },
+    {
+      "path": "architecture/product-boundary.md",
+      "audience": "architecture-readers",
+      "purpose": "Storage-first product ownership and external integration boundaries"
     },
     {
       "path": "architecture/query-execution.md",
@@ -120,6 +135,11 @@
       "path": "architecture/streaming.md",
       "audience": "architecture-readers",
       "purpose": "Current CDC wiring and incomplete streaming and refresh lifecycles"
+    },
+    {
+      "path": "architecture/training-dataset-read-adr.md",
+      "audience": "architecture-readers",
+      "purpose": "Dataset version, reference and explicit materialized read strategies and qualification limits"
     },
     {
       "path": "configuration/connectors.md",
@@ -377,6 +397,26 @@
       "purpose": "JDBC driver, connection strings, and pooling"
     },
     {
+      "path": "getting-started/clients/multimodal-pilot.md",
+      "audience": "application-developers",
+      "purpose": "Governed FILE and multimodal Python examples, with explicit acceptance limits"
+    },
+    {
+      "path": "getting-started/clients/python-acceptance.md",
+      "audience": "contributors",
+      "purpose": "Same-revision deployed Python SDK, external consumer and large FILE acceptance"
+    },
+    {
+      "path": "getting-started/clients/python-training.md",
+      "audience": "application-developers",
+      "purpose": "Bounded Python Dataset streams, exact materialized ranges and external consumer integration"
+    },
+    {
+      "path": "getting-started/clients/python.md",
+      "audience": "application-developers",
+      "purpose": "Python SDK installation, authenticated SQL, Arrow, query, catalog and FILE access"
+    },
+    {
       "path": "getting-started/clients/rest-api.md",
       "audience": "application-developers",
       "purpose": "Query submission, lifecycle, and error endpoints"
@@ -395,6 +435,11 @@
       "path": "getting-started/connectors/index.md",
       "audience": "data-users",
       "purpose": "Choose between Iceberg, Paimon, and Lance, and understand the shared Connector SPI"
+    },
+    {
+      "path": "getting-started/connectors/lance-compatibility.md",
+      "audience": "data-users",
+      "purpose": "Pinned Lance SDK compatibility and format scope, independently verified cohort limits"
     },
     {
       "path": "getting-started/connectors/lance.md",
@@ -670,6 +715,16 @@
       "path": "sql-reference/versioning.md",
       "audience": "data-users",
       "purpose": "Time travel, branches, tags, snapshot metadata, and incremental reads"
+    },
+    {
+      "path": "testing/production-acceptance.md",
+      "audience": "operators",
+      "purpose": "Observe isolated packaged deployment qualification and capture exact evidence"
+    },
+    {
+      "path": "testing/storage-performance-benchmark-methodology.md",
+      "audience": "contributors",
+      "purpose": "Reproducible equivalent storage and streaming performance measurements"
     },
     {
       "path": "testing/tpc-benchmark-methodology.md",

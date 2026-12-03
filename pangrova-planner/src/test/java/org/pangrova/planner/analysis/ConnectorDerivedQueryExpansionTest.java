@@ -23,7 +23,7 @@ import org.pangrova.planner.type.ConnectorColumnTypeMapper;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -54,10 +54,10 @@ class ConnectorDerivedQueryExpansionTest {
         assertThat(scans).hasSize(2);
         assertThat(scans).anySatisfy(scan -> {
             assertThat(scan.getTable().getQualifiedName()).containsExactly("catalog", "schema", "orders.中文\"; select");
-            assertThat(scan.getTable().unwrap(ConnectorReadBinding.class)).isSameAs(source);
+            assertThat(scan.getTable().unwrap(ConnectorReadSelection.class)).isSameAs(source);
         });
         assertThat(scans).anySatisfy(scan ->
-                assertThat(scan.getTable().unwrap(ConnectorReadBinding.class)).isSameAs(lookup));
+                assertThat(scan.getTable().unwrap(ConnectorReadSelection.class)).isSameAs(lookup));
         assertThat(org.apache.calcite.plan.RelOptUtil.toString(plan)).contains("LogicalAggregate", "LogicalJoin");
         assertThat(PlanSplitSourceExtractor.extract(plan)).hasSize(2)
                 .allSatisfy(descriptor -> assertThat(descriptor.readBinding()).isPresent());
@@ -109,7 +109,7 @@ class ConnectorDerivedQueryExpansionTest {
                 "SELECT a.key_id FROM summary a JOIN summary b ON a.key_id=b.key_id").plan();
         assertThat(scans(plan)).hasSize(2).allSatisfy(scan -> {
             assertThat(scan.getTable().getQualifiedName()).containsExactly("catalog", "schema", "orders");
-            assertThat(scan.getTable().unwrap(ConnectorReadBinding.class)).isSameAs(source);
+            assertThat(scan.getTable().unwrap(ConnectorReadSelection.class)).isSameAs(source);
         });
     }
 
@@ -123,7 +123,7 @@ class ConnectorDerivedQueryExpansionTest {
                         + "WHERE EXISTS (SELECT 1 FROM summary y WHERE x.key_id=y.key_id)").plan();
         assertThat(scans(plan)).hasSize(3).allSatisfy(scan -> {
             assertThat(scan.getTable().getQualifiedName()).containsExactly("catalog", "schema", "orders");
-            assertThat(scan.getTable().unwrap(ConnectorReadBinding.class)).isSameAs(source);
+            assertThat(scan.getTable().unwrap(ConnectorReadSelection.class)).isSameAs(source);
         });
     }
 
@@ -160,7 +160,7 @@ class ConnectorDerivedQueryExpansionTest {
                 .isEqualTo(org.apache.calcite.sql.type.SqlTypeName.BIGINT);
         assertThat(plan.getRowType().getFieldList().get(0).getType().isNullable()).isTrue();
         assertThat(scans(plan)).singleElement().satisfies(scan ->
-                assertThat(scan.getTable().unwrap(ConnectorReadBinding.class)).isSameAs(source));
+                assertThat(scan.getTable().unwrap(ConnectorReadSelection.class)).isSameAs(source));
     }
 
     @Test
@@ -188,7 +188,7 @@ class ConnectorDerivedQueryExpansionTest {
 
     @Test
     void recursiveProviderDefinitionIsRejectedWithoutLeakingExpansionState() {
-        var self = new AtomicReference<ConnectorReadBinding>();
+        var self = new AtomicReference<ConnectorReadSelection>();
         var handle = new ConnectorDerivedTableHandle() {
             @Override public ConnectorDerivedQuery derivedQuery() {
                 return new ConnectorDerivedQuery("SELECT * FROM recursive_input",
@@ -200,7 +200,7 @@ class ConnectorDerivedQueryExpansionTest {
                 .isInstanceOf(PlannerException.class).hasStackTraceContaining("Recursive or excessively nested");
     }
 
-    private static PangrovaPlanner planner(ConnectorReadBinding derived) {
+    private static PangrovaPlanner planner(ConnectorReadSelection derived) {
         var root = CalciteSchema.createRootSchema(false, false);
         var catalog = root.add("catalog", new org.apache.calcite.schema.impl.AbstractSchema());
         var schema = catalog.add("schema", new org.apache.calcite.schema.impl.AbstractSchema());
@@ -210,23 +210,23 @@ class ConnectorDerivedQueryExpansionTest {
         return new PangrovaPlanner(root, List.of("catalog", "schema"));
     }
 
-    private static ConnectorReadBinding derived(String name, List<ConnectorTableMetadata.Column> columns,
+    private static ConnectorReadSelection derived(String name, List<ConnectorTableMetadata.Column> columns,
             String sql, List<ConnectorDerivedQuery.Input> inputs) {
         return binding(name, columns, "derived-" + name, new DerivedHandle(new ConnectorDerivedQuery(sql, inputs)));
     }
 
-    private static ConnectorReadBinding source(String name, List<ConnectorTableMetadata.Column> columns,
+    private static ConnectorReadSelection source(String name, List<ConnectorTableMetadata.Column> columns,
             String identity) {
         return binding(name, columns, identity, new ConnectorTableHandle() {});
     }
 
-    private static ConnectorReadBinding binding(String name, List<ConnectorTableMetadata.Column> columns,
+    private static ConnectorReadSelection binding(String name, List<ConnectorTableMetadata.Column> columns,
             String identity, ConnectorTableHandle handle) {
         var metadata = new ConnectorTableMetadata(new SchemaTableName("schema", name),
                 columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
-        return new ConnectorReadBinding(handle,
+        return new ConnectorReadSelection(handle,
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
-                TableStatistics.UNKNOWN, ReadSnapshotState.METADATA, OptionalLong.empty(), identity, java.util.Optional.empty(), java.util.Optional.empty());
+                TableStatistics.UNKNOWN, ReadSnapshotState.METADATA, OptionalLong.empty(), identity, java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private static List<TableScan> scans(RelNode root) {
@@ -243,8 +243,9 @@ class ConnectorDerivedQueryExpansionTest {
     private record DerivedHandle(ConnectorDerivedQuery derivedQuery) implements ConnectorDerivedTableHandle {}
 
     private static final class BoundTable extends AbstractTable {
-        private final ConnectorReadBinding binding;
-        BoundTable(ConnectorReadBinding binding) { this.binding = binding; }
+        private final ConnectorReadSelection binding;
+
+        BoundTable(ConnectorReadSelection binding) { this.binding = binding; }
         @Override public RelDataType getRowType(RelDataTypeFactory factory) {
             return ConnectorColumnTypeMapper.rowType(binding.declaration().metadata().typedColumns(), factory);
         }

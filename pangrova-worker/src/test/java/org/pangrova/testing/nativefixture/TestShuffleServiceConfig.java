@@ -48,6 +48,7 @@ public final class TestShuffleServiceConfig {
                 original.internalAuthSecret(), original.shuffleMode(), original.cacheConfig(),
                 original.advertisedHost(), original.shuffleAdvertisedHost(),
                 original.nativeFunctionConfig(),
-                original.transportSecurityConfig(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                original.transportSecurityConfig(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                original.fileStorageConfig());
     }
 }

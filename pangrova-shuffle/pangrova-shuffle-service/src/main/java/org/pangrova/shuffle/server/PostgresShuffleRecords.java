@@ -177,16 +177,25 @@ final class PostgresShuffleRecords {
         }
         String reservationId = UUID.randomUUID().toString();
         String sql = """
-                INSERT INTO shuffle_write_intent (reservation_id, shuffle_id, object_key, recovery_after)
-                SELECT ?::uuid, ?, ?, clock_timestamp() + (? * INTERVAL '1 millisecond')
-                WHERE NOT EXISTS (SELECT 1 FROM shuffle_cleanup_intent WHERE query_id = ?)
+                INSERT INTO shuffle_write_intent (reservation_id,shuffle_id,object_key,recovery_after,
+                       admission_until,admission_allocation,admission_owner,admission_incarnation,admission_fence)
+                SELECT ?::uuid, a.shuffle_id, ?, clock_timestamp() + (? * INTERVAL '1 millisecond'),
+                       CASE WHEN a.allocation_incarnation IS NOT NULL
+                            THEN clock_timestamp() + (? * INTERVAL '1 millisecond') END, a.allocation_incarnation,
+                       CASE WHEN a.allocation_incarnation IS NOT NULL THEN q.owner_id END,
+                       CASE WHEN a.allocation_incarnation IS NOT NULL THEN q.owner_incarnation END,
+                       CASE WHEN a.allocation_incarnation IS NOT NULL THEN q.owner_fencing_token END
+                FROM shuffle_allocation a JOIN shuffle_query_scope q USING (query_id)
+                WHERE a.shuffle_id=? AND a.query_id=?
+                  AND NOT EXISTS (SELECT 1 FROM shuffle_cleanup_intent x WHERE x.query_id=a.query_id)
                 """;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, reservationId);
-            statement.setString(2, shuffleId);
-            statement.setString(3, objectKey);
-            statement.setLong(4, recoveryDelayMs);
-            statement.setString(5, queryId);
+            statement.setString(2, objectKey);
+            statement.setLong(3, recoveryDelayMs);
+            statement.setLong(4, Math.min(ShuffleWriteSession.WINDOW_MILLIS, recoveryDelayMs));
+            statement.setString(5, shuffleId);
+            statement.setString(6, queryId);
             if (statement.executeUpdate() != 1) {
                 throw new SecurityException("shuffle write admission is terminally fenced");
             }
@@ -392,10 +401,31 @@ final class PostgresShuffleRecords {
                 WITH locked AS MATERIALIZED (
                     SELECT query_id FROM shuffle_query_scope
                     WHERE query_id = ? AND state = 'CLEANING' AND cleanup_lease_owner = ? FOR UPDATE
+                ), reserved AS MATERIALIZED (
+                    SELECT a.allocation_incarnation,a.shuffle_id,a.query_id,r.provider,r.scope_sha256
+                    FROM locked l JOIN shuffle_allocation a USING (query_id) JOIN shuffle_reserved_route r
+                      USING (shuffle_id)
+                ), handed AS (
+                    INSERT INTO shuffle_reserved_retirement(allocation_incarnation,shuffle_id,query_id,
+                            provider,scope_sha256,revocation_generation)
+                    SELECT a.*,i.revocation_generation FROM reserved a JOIN shuffle_cleanup_intent i USING (query_id)
+                    JOIN shuffle_query_scope q USING (query_id)
+                    WHERE i.converged_at IS NULL
+                      AND q.cleanup_lease_expires_at_ms > EXTRACT(EPOCH FROM clock_timestamp())*1000
+                      AND NOT EXISTS (SELECT 1 FROM shuffle_read_pin p WHERE p.query_id=a.query_id
+                                      AND p.protect_until_ms > EXTRACT(EPOCH FROM clock_timestamp())*1000)
+                      AND NOT EXISTS (SELECT 1 FROM public.execution_read_window w WHERE w.execution_id=a.query_id
+                                      AND w.protected_until > clock_timestamp())
+                      AND NOT EXISTS (SELECT 1 FROM shuffle_write_intent j WHERE j.shuffle_id=a.shuffle_id
+                                      AND j.recovery_after > clock_timestamp())
+                    RETURNING allocation_incarnation
                 ), removed AS (
-                    DELETE FROM shuffle_allocation a USING locked l WHERE a.query_id = l.query_id RETURNING a.shuffle_id
+                    DELETE FROM shuffle_allocation a USING locked l WHERE a.query_id=l.query_id
+                      AND (SELECT count(*) FROM reserved)=(SELECT count(*) FROM handed)
+                    RETURNING a.shuffle_id
                 )
-                SELECT EXISTS (SELECT 1 FROM removed JOIN shuffle_uncertain_write_tombstone USING (shuffle_id))
+                SELECT EXISTS (SELECT 1 FROM removed JOIN shuffle_uncertain_write_tombstone USING (shuffle_id)),
+                       (SELECT count(*) FROM reserved)=(SELECT count(*) FROM handed)
                 """;
         boolean uncertainWriteHandoff;
         try (PreparedStatement statement = connection.prepareStatement(removeAllocations)) {
@@ -403,6 +433,9 @@ final class PostgresShuffleRecords {
             statement.setString(2, plan.leaseOwner());
             try (ResultSet rows = statement.executeQuery()) {
                 if (!rows.next()) throw new SQLException("Shuffle cleanup returned no handoff status");
+                if (!rows.getBoolean(2)) {
+                    throw new IllegalStateException("Reserved objects lack a terminal read/write drain handoff");
+                }
                 uncertainWriteHandoff = rows.getBoolean(1);
             }
         }

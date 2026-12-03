@@ -23,10 +23,10 @@ import com.github.benmanes.caffeine.cache.Caffeine;
  * for L1 native index filtering.
  *
  * <p>Thread-safe. Bounds are cached externally via {@link #cacheBounds(String, FileBounds)}
- * during split enumeration when manifest statistics are already available.
+ * during split enumeration when manifest statistics are already available.</p>
  *
  * <p>The cache is bounded by {@code maximumSize(100_000)} and entries expire after
- * {@code 10 minutes} of no access, preventing unbounded memory growth.
+ * {@code 10 minutes} of no access, preventing unbounded memory growth.</p>
  */
 public final class PaimonNativeIndexEvaluator implements NativeIndexEvaluator {
 

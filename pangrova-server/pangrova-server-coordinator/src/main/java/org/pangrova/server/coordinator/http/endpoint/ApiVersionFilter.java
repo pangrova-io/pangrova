@@ -15,7 +15,7 @@ import org.slf4j.LoggerFactory;
 /**
  * JAX-RS filter that enforces REST API version negotiation.
  *
- * <p>On the request path:
+ * <p>On the request path:</p>
  * <ul>
  *   <li>If the client sends {@code X-Pangrova-Api-Version} with a version outside the
  *       supported range [{@link ApiVersion#MIN_SUPPORTED}, {@link ApiVersion#CURRENT}],
@@ -28,7 +28,7 @@ import org.slf4j.LoggerFactory;
  *
  * <p>On the response path, the filter always sets the {@code X-Pangrova-Api-Version}
  * response header so clients can detect the server's current API version regardless
- * of whether they sent the header.
+ * of whether they sent the header.</p>
  */
 @Provider
 public final class ApiVersionFilter implements ContainerRequestFilter, ContainerResponseFilter {

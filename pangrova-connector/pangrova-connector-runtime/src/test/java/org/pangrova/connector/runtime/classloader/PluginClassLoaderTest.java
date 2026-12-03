@@ -132,7 +132,7 @@ class PluginClassLoaderTest {
                 org.pangrova.common.concurrency.ThreadSafe.class,
                 org.pangrova.common.exception.PangrovaException.class,
                 org.pangrova.common.enums.PangrovaErrorCode.class,
-                org.pangrova.common.file.CopyFileCommitBinding.class,
+                org.pangrova.common.file.CopyFileCommitClaim.class,
                 org.pangrova.common.session.SessionContext.class,
                 org.pangrova.execution.api.identity.QueryId.class,
                 org.pangrova.observability.api.tracing.ExecutionTraceContext.class,

@@ -43,7 +43,7 @@ public final class QueryEventDispatcher {
         this.listeners = new CopyOnWriteArrayList<>(listeners);
     }
 
-    /** @return a dispatcher with the given listeners */
+    /** {@return a dispatcher with the given listeners} */
     public static QueryEventDispatcher of(QueryEventListener... listeners) {
         return new QueryEventDispatcher(List.of(listeners));
     }
@@ -61,7 +61,7 @@ public final class QueryEventDispatcher {
         listeners.add(Objects.requireNonNull(listener, "listener must not be null"));
     }
 
-    /** @return true when no listeners are registered (callers may skip event construction) */
+    /** {@return true when no listeners are registered (callers may skip event construction)} */
     public boolean isEmpty() {
         return listeners.isEmpty() && (parent == null || parent.isEmpty());
     }

@@ -5,6 +5,7 @@
 // post-processing on RowVector + SelectivityVector level.
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "engine/resource/ExactSourceReadFile.h"
 
 #include <algorithm>
 #include <charconv>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 // Structured logging for predicate pushdown observability.
@@ -33,10 +35,12 @@
 #include "engine/velox/connector/PartitionColumnInjector.h"
 #include "engine/velox/connector/SchemaEvolution.h"
 #include "engine/velox/connector/PhysicalFileSchema.h"
+#include "engine/velox/connector/PhysicalRowIndexProjection.h"
 #include "engine/velox/connector/SourceObjectIdentityInjector.h"
 #include "engine/velox/connector/DynamicFilterEvaluator.h"
 #include "engine/velox/filter/PendingFilterRegistry.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
+#include "velox/common/memory/MemoryPool.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/SelectivityVector.h"
 
@@ -225,7 +229,7 @@ void PangrovaVeloxDataSource::addSplit(
       output_type_->containsChild(kPhysicalRowPositionColumnName) ||
       output_type_->containsChild(kSourceObjectIdColumnName);
 
-  if ((splitConfig.row_position_filter_enabled || physical_identity_requested) &&
+  if ((splitConfig.retrieval_candidates || physical_identity_requested) &&
       splitConfig.paimon.has_value() && splitConfig.paimon->needs_merge) {
     throw std::runtime_error(
         "Physical source identity cannot follow a merge of distinct physical objects");
@@ -251,14 +255,20 @@ void PangrovaVeloxDataSource::addSplit(
 #if PANGROVA_HAS_VELOX_DWIO
   velox_row_reader_.reset();
   velox_reader_.reset();
+  active_reader_scan_spec_.reset();
+  active_reader_filter_channels_.clear();
+  reader_filter_cursor_ = 0;
+  reader_join_generation_ = 0;
+  reader_has_scanned_rows_ = false;
 #endif
 
   // Reset batch calibration for the new split — different files may have
   // different actual row widths (e.g., different VARCHAR lengths).
-  batch_calibrated_ = false;
+  batch_sizer_.beginSplit();
 
   if (splitConfig.system_table.has_value()) {
-    const MetadataReadContext reads(read_budget_, cancellation_token_, splitConfig.file_system_config);
+    const MetadataReadContext reads(read_budget_, cancellation_token_, splitConfig.file_system_config,
+        pool_ ? pool_->shared_from_this() : nullptr);
     if (*splitConfig.system_table == split::SystemTableKind::ICEBERG_MANIFESTS) {
       if (splitConfig.file_format != split::FileFormatType::METADATA_AVRO) {
         throw std::runtime_error("Iceberg manifests split requires metadata Avro format");
@@ -281,7 +291,7 @@ void PangrovaVeloxDataSource::addSplit(
           splitConfig.system_table_iceberg_format_version, splitConfig.system_table_iceberg_child_spec_id,
           splitConfig.system_table_iceberg_child_content,
           *splitConfig.system_table == split::SystemTableKind::ICEBERG_ENTRIES,
-          splitConfig.system_table_iceberg_partition_specs};
+          splitConfig.system_table_iceberg_partition_specs, splitConfig.system_table_iceberg_metric_fields};
       iceberg_file_reader_ = std::make_unique<IcebergManifestEntryReader>(unit, output_type_, pool_, reads);
     } else if (*splitConfig.system_table == split::SystemTableKind::PAIMON_FILES) {
       if (splitConfig.file_format != split::FileFormatType::METADATA_AVRO) {
@@ -352,6 +362,7 @@ void PangrovaVeloxDataSource::prepareSplitState(
   checkCancelled();
   file_evolution_output_type_.reset();
   parquet_uuid_read_plan_.reset();
+  parquet_requested_reader_type_.reset();
   physical_lance_file_ = config.physical_lance_file;
   current_data_object_id_ = config.data_object_id;
   current_source_id_ = config.table_name;
@@ -390,37 +401,7 @@ void PangrovaVeloxDataSource::prepareSplitState(
   // the SplitInfo proto SchemaEvolution message on the Java side.
   current_column_mappings_ = config.column_mappings;
   current_type_promotions_ = config.type_promotions;
-  artifact_candidate_filter_enabled_ = config.row_position_filter_enabled;
-  artifact_candidate_positions_.clear();
-  artifact_candidate_positions_.insert(
-      config.row_position_allowlist.begin(),
-      config.row_position_allowlist.end());
-  if (artifact_candidate_positions_.size() !=
-      config.row_position_allowlist.size()) {
-    throw std::runtime_error(
-        "Artifact retrieval row-position allowlist contains duplicates");
-  }
-  materialized_retrieval_score_enabled_ =
-      config.materialized_retrieval_score_enabled;
-  materialized_retrieval_scores_ = config.materialized_retrieval_scores;
-  if (materialized_retrieval_score_enabled_) {
-    if (!artifact_candidate_filter_enabled_ ||
-        materialized_retrieval_scores_.size() !=
-            artifact_candidate_positions_.size()) {
-      throw std::runtime_error(
-          "Materialized retrieval scores differ from the candidate allowlist");
-    }
-    for (const auto& [position, score] : materialized_retrieval_scores_) {
-      if (!artifact_candidate_positions_.contains(position) ||
-          !std::isfinite(score)) {
-        throw std::runtime_error(
-            "Materialized retrieval score is non-finite or has no candidate");
-      }
-    }
-  } else if (!materialized_retrieval_scores_.empty()) {
-    throw std::runtime_error(
-        "Materialized retrieval scores require an enabled score contract");
-  }
+  retrieval_candidates_ = config.retrieval_candidates;
 
   prepareSplitDeletes(config);
   // Paimon changelog mode: when changelog_mode=true, the split's
@@ -478,7 +459,8 @@ void PangrovaVeloxDataSource::prepareSplitDeletes(const split::SplitConfig& conf
   if (!config.iceberg || config.iceberg->delete_files.empty()) return;
   std::optional<MetadataReadContext> reads;
   if (read_budget_ || config.file_system_config) {
-    reads.emplace(read_budget_, cancellation_token_, config.file_system_config);
+    reads.emplace(read_budget_, cancellation_token_, config.file_system_config,
+        pool_ ? pool_->shared_from_this() : nullptr);
   }
   delete_filters_ = delete_filter::RowDeleteFilterFactory::create(
       *config.iceberg, config.file_path, reads ? &*reads : nullptr);
@@ -498,35 +480,43 @@ void PangrovaVeloxDataSource::createReaderPair(
       split::stripFilePrefix(splitConfig.file_path));
   const auto format = resolveFileFormat(splitConfig.file_format);
 
-  if (cleanPath.starts_with("s3://") && !splitConfig.file_system_config) {
-    throw std::runtime_error("Native S3 read requires the exact Worker-local catalog");
-  }
-  const auto& fileSystemConfig = splitConfig.file_system_config ? splitConfig.file_system_config : file_system_config_;
-  auto fileSystem = facebook::velox::filesystems::getFileSystem(cleanPath, fileSystemConfig);
-  if (!fileSystem) {
-    throw std::runtime_error(
-        "No registered Velox filesystem for data object: " + cleanPath);
-  }
-  std::optional<int64_t> snapshotFileSize;
-  if (cleanPath.starts_with("s3://") && splitConfig.expected_file_sha256.empty()
-      && splitConfig.iceberg && splitConfig.iceberg->data_file_size_bytes > 0) {
-    snapshotFileSize = splitConfig.iceberg->data_file_size_bytes;
-  }
   std::shared_ptr<facebook::velox::ReadFile> readFile;
-  if (read_budget_) {
-    auto admitted = resource::TaskBudgetReadFile::open(
-        *fileSystem, cleanPath, read_budget_, cancellation_token_, snapshotFileSize);
-    if (!splitConfig.expected_file_sha256.empty()) {
-      admitted->verifySha256(splitConfig.expected_file_sha256, splitConfig.length);
-    }
-    readFile = std::move(admitted);
+  if (splitConfig.exact_source) {
+    const auto& exact = *splitConfig.exact_source;
+    readFile = resource::ExactSourceReadFile::open(exact.split, *exact.storage,
+        exact.storage->tenant_id(), exact.deadline_epoch_ms, read_budget_,
+        pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
   } else {
-    if (!splitConfig.expected_file_sha256.empty()) {
-      throw std::runtime_error("Qualified task input requires its admitted read owner");
+    if (cleanPath.starts_with("s3://") && !splitConfig.file_system_config) {
+      throw std::runtime_error("Native S3 read requires the exact Worker-local catalog");
     }
-    facebook::velox::filesystems::FileOptions options;
-    options.fileSize = snapshotFileSize;
-    readFile = fileSystem->openFileForRead(cleanPath, options);
+    const auto& fileSystemConfig = splitConfig.file_system_config ? splitConfig.file_system_config : file_system_config_;
+    auto fileSystem = facebook::velox::filesystems::getFileSystem(cleanPath, fileSystemConfig);
+    if (!fileSystem) {
+      throw std::runtime_error(
+          "No registered Velox filesystem for data object: " + cleanPath);
+    }
+    std::optional<int64_t> snapshotFileSize;
+    if (cleanPath.starts_with("s3://") && splitConfig.expected_file_sha256.empty()
+        && splitConfig.iceberg && splitConfig.iceberg->data_file_size_bytes > 0) {
+      snapshotFileSize = splitConfig.iceberg->data_file_size_bytes;
+    }
+    if (read_budget_) {
+      auto admitted = resource::TaskBudgetReadFile::open(
+          *fileSystem, cleanPath, read_budget_, cancellation_token_, snapshotFileSize,
+          pool_ ? pool_->shared_from_this() : nullptr);
+      if (!splitConfig.expected_file_sha256.empty()) {
+        admitted->verifySha256(splitConfig.expected_file_sha256, splitConfig.length);
+      }
+      readFile = std::move(admitted);
+    } else {
+      if (!splitConfig.expected_file_sha256.empty()) {
+        throw std::runtime_error("Qualified task input requires its admitted read owner");
+      }
+      facebook::velox::filesystems::FileOptions options;
+      options.fileSize = snapshotFileSize;
+      readFile = fileSystem->openFileForRead(cleanPath, options);
+    }
   }
   const auto fileSize = readFile->size();
   const auto start = static_cast<uint64_t>(splitConfig.start_offset);
@@ -545,8 +535,8 @@ void PangrovaVeloxDataSource::createReaderPair(
   static constexpr uint64_t kProjectedParquetFooterBytes = 64L * 1024;
   const bool sparseParquet = format == facebook::velox::dwio::common::FileFormat::PARQUET
       && target_type->size() <= scan_schema_->size() / 2;
-  if (partialRange) {
-    // Avoid preloading the data from row groups owned by neighboring splits.
+  if (partialRange || splitConfig.exact_source) {
+    // Fetch the footer separately for a bounded read or a task-owned version lease.
     readerOpts.setFilePreloadThreshold(0);
     readerOpts.setFooterSpeculativeIoSize(
         std::clamp<uint64_t>(fileSize / 4, 8, kProjectedParquetFooterBytes));
@@ -560,7 +550,7 @@ void PangrovaVeloxDataSource::createReaderPair(
   // group is prefetched in the background.
   auto ioExecutor =
       pangrova::jni::NativeEngineLifecycle::instance().ioExecutor();
-  if (ioExecutor) {
+  if (ioExecutor && !splitConfig.exact_source) {
     readerOpts.setIOExecutor(std::move(ioExecutor));
   }
 
@@ -573,13 +563,13 @@ void PangrovaVeloxDataSource::createReaderPair(
   // - maxCoalesceBytes: single coalesced read up to 8MB
   static constexpr int64_t kMaxCoalesceDistance = 512L * 1024;   // 512KB
   static constexpr int64_t kMaxCoalesceBytes = 8L * 1024 * 1024; // 8MB
-  readerOpts.setMaxCoalesceDistance(kMaxCoalesceDistance);
+  readerOpts.setMaxCoalesceDistance(splitConfig.exact_source ? 0 : kMaxCoalesceDistance);
   readerOpts.setMaxCoalesceBytes(kMaxCoalesceBytes);
 
   std::unique_ptr<facebook::velox::dwio::common::BufferedInput> input;
 #if PANGROVA_HAS_CACHED_BUFFERED_INPUT && PANGROVA_HAS_VELOX_ASYNC_CACHE
   auto* cache = facebook::velox::cache::AsyncDataCache::getInstance();
-  if (cache) {
+  if (cache && !splitConfig.exact_source) {
     // CachedBufferedInput uses these IDs as actual cache keys. Empty leases
     // carry kNoId and fail when a coalesced load retains the file reference.
     // Match Velox FileHandle's path and directory identity for the full reader
@@ -705,14 +695,14 @@ void PangrovaVeloxDataSource::createReaderPair(
   if (!requestedType) {
     file_evolution_output_type_ = facebook::velox::ROW(target_type->names(), std::move(evolved_types));
   }
-  if (score_column_requested != materialized_retrieval_score_enabled_) {
+  if (score_column_requested != (retrieval_candidates_ && retrieval_candidates_->scores)) {
     throw std::runtime_error(
         "Query plan and split disagree on materialized retrieval scoring");
   }
   auto readerType = facebook::velox::ROW(
       std::move(reader_names), std::move(reader_types));
 
-  if (artifact_candidate_filter_enabled_ &&
+  if (retrieval_candidates_ &&
       !readerType->containsChild(kPhysicalRowPositionColumnName)) {
     auto reader_names = readerType->names();
     auto reader_types = readerType->children();
@@ -720,6 +710,30 @@ void PangrovaVeloxDataSource::createReaderPair(
     reader_types.push_back(facebook::velox::BIGINT());
     readerType = facebook::velox::ROW(
         std::move(reader_names), std::move(reader_types));
+  }
+  if (format == facebook::velox::dwio::common::FileFormat::PARQUET &&
+      readerType->containsChild(kPhysicalRowPositionColumnName)) {
+    const auto& names = readerType->names();
+    if (std::count(names.begin(), names.end(), kPhysicalRowPositionColumnName) != 1) {
+      throw std::invalid_argument("Parquet physical row-position projection must be unique");
+    }
+    const auto channel = readerType->getChildIdx(kPhysicalRowPositionColumnName);
+    if (channel + 1 < readerType->size()) {
+      if (requestedType) {
+        throw std::invalid_argument("Nested merge readers cannot reorder physical row positions");
+      }
+      // Pinned Velox Parquet checks regular output channels against the
+      // physical file width while constructing child readers. A synthetic row
+      // index before a real field can incorrectly mark that field missing.
+      // Keep file fields contiguous and put the generated index last; restore
+      // the requested field order before any downstream filtering or mapping.
+      parquet_requested_reader_type_ = readerType;
+      auto readerNames = names;
+      auto readerTypes = readerType->children();
+      movePhysicalRowIndexToEnd(readerNames, channel);
+      movePhysicalRowIndexToEnd(readerTypes, channel);
+      readerType = facebook::velox::ROW(std::move(readerNames), std::move(readerTypes));
+    }
   }
   current_reader_output_type_ = readerType;
 
@@ -833,8 +847,13 @@ void PangrovaVeloxDataSource::createReaderPair(
   }
 
 
-  if (allowPredicatePushdown) {
-    bindDynamicFiltersToReader(*scanSpec, readerType);
+  // The first qualified cohort uses ordinary Parquet and exact integer
+  // fields. Never change the physical row stream for deletes, retrieval,
+  // identity, schema evolution, partitions or merge semantics.
+  if (allowPredicatePushdown &&
+      format == facebook::velox::dwio::common::FileFormat::PARQUET &&
+      !(uuidReadPlan && *uuidReadPlan)) {
+    beginReaderDynamicFilters(scanSpec, readerType, outReader->rowType());
   }
   rowOpts.setScanSpec(scanSpec);
 
@@ -960,7 +979,7 @@ void PangrovaVeloxDataSource::openLanceReader(
     physicalTypes.push_back(sourceType);
   }
   if (!split.physical_lance_file &&
-      (output_type_->containsChild(kPhysicalRowPositionColumnName) || artifact_candidate_filter_enabled_)) {
+      (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_)) {
     physicalNames.emplace_back(kPhysicalRowPositionColumnName);
     physicalTypes.push_back(facebook::velox::BIGINT());
   }
@@ -1234,7 +1253,14 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       return facebook::velox::RowVectorPtr(nullptr);
     }
     completed_rows_ += rowVector->size();
-    completed_bytes_ += rowVector->estimateFlatSize();
+    const auto flatSize = rowVector->estimateFlatSize();
+    completed_bytes_ += flatSize;
+    batch_sizer_.calibrate(static_cast<int64_t>(flatSize), static_cast<int64_t>(rowVector->size()));
+    auto* parent = pool_->parent();
+    if (parent && parent->capacity() > 0) {
+      batch_sizer_.adjustForMemoryPressure(
+          static_cast<double>(parent->reservedBytes()) / static_cast<double>(parent->capacity()));
+    }
     facebook::velox::VectorPtr datasetPositions;
     if (!physical_lance_file_) {
       auto channel = rowVector->type()->asRow().getChildIdxIfExists(kPhysicalRowPositionColumnName);
@@ -1252,6 +1278,10 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
     return facebook::velox::RowVectorPtr(nullptr);
   }
 
+  // Late publications take effect only at the next owning-driver read
+  // boundary. Velox's already-enumerated Parquet row groups are not rebuilt.
+  refreshReaderDynamicFilters(true);
+
   // Read directly from Velox native reader — produces RowVector with
   // zero Arrow conversion overhead.
   // L2-7: Measure IO latency to feed AdaptiveBatchSizer.
@@ -1262,7 +1292,7 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       0,
       pool_);
   // Positional deletes use the file-global row where this unfiltered batch begins.
-  const bool applyDeletes = !delete_filters_.empty() && !artifact_candidate_filter_enabled_;
+  const bool applyDeletes = !delete_filters_.empty() && !retrieval_candidates_;
   const auto firstPhysicalRow = applyDeletes ? velox_row_reader_->nextRowNumber() : 0;
   uint64_t rowsRead = velox_row_reader_->next(batchSize, result);
   checkCancelled();
@@ -1270,7 +1300,9 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       std::chrono::steady_clock::now() - io_start).count();
 
   if (rowsRead == 0) {
+    velox_row_reader_->updateRuntimeStats(dwio_runtime_stats_);
     reader_exhausted_ = true;
+    active_reader_scan_spec_.reset();
     // Reader produced zero rows — split is done. Signal split completion.
     // Velox DataSource protocol: nullptr (optional with null value) = split
     // finished / EOF; nullopt (empty optional) = blocked waiting for connector.
@@ -1282,18 +1314,35 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
   if (!rowVector) {
     throw std::runtime_error("Native source reader returned a non-row vector");
   }
+  // RowReader::next reports the number of input rows scanned, including
+  // rows rejected by physical predicates. An empty output is not EOF.
+  VELOX_CHECK_LE(static_cast<uint64_t>(rowVector->size()), rowsRead);
+  if (applyDeletes &&
+      (firstPhysicalRow < 0 || rowsRead != static_cast<uint64_t>(rowVector->size()))) {
+    throw std::runtime_error("Delete filtering requires an unfiltered physical row batch");
+  }
+  completed_rows_ += rowsRead;
+  reader_has_scanned_rows_ = true;
+  dwio_reader_filtered_rows_ += rowsRead - static_cast<uint64_t>(rowVector->size());
+  if (rowVector->size() == 0) {
+    return std::static_pointer_cast<facebook::velox::RowVector>(
+        facebook::velox::BaseVector::create(output_type_, 0, pool_));
+  }
   if (parquet_uuid_read_plan_) rowVector = parquet_uuid_read_plan_->convert(rowVector);
+  if (parquet_requested_reader_type_) {
+    rowVector = restoreParquetReaderProjection(std::move(rowVector));
+  }
 
   if (source_object_identity_requested_) {
     auto requested_reader_names = output_type_->names();
     auto requested_reader_types = output_type_->children();
-    if (materialized_retrieval_score_enabled_) {
+    if (retrieval_candidates_ && retrieval_candidates_->scores) {
       const auto score_channel = output_type_->getChildIdx(
           kMaterializedRetrievalScoreColumnName);
       requested_reader_names.erase(requested_reader_names.begin() + score_channel);
       requested_reader_types.erase(requested_reader_types.begin() + score_channel);
     }
-    if (artifact_candidate_filter_enabled_ &&
+    if (retrieval_candidates_ &&
         !output_type_->containsChild(kPhysicalRowPositionColumnName)) {
       requested_reader_names.emplace_back(kPhysicalRowPositionColumnName);
       requested_reader_types.push_back(facebook::velox::BIGINT());
@@ -1306,20 +1355,13 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
         pool_);
   }
 
-  completed_rows_ += rowVector->size();
   // Estimate bytes from the RowVector.
   auto flatSize = rowVector->estimateFlatSize();
   completed_bytes_ += flatSize;
 
-  // Calibrate batch sizer with actual row width from the first batch.
-  // Replaces the schema-based estimate (which uses fixed 32 bytes for
-  // VARCHAR) with the real average row width observed in data.
-  if (!batch_calibrated_) {
-    batch_sizer_.calibrate(
-        static_cast<int64_t>(flatSize),
-        static_cast<int64_t>(rowVector->size()));
-    batch_calibrated_ = true;
-  }
+  // A later variable-width batch can be larger than the first. Keep the
+  // observed width conservative for the split, without changing its byte target.
+  batch_sizer_.calibrate(static_cast<int64_t>(flatSize), static_cast<int64_t>(rowVector->size()));
 
   // Heuristic memory pressure check with hysteresis: halve batch size
   // above high watermark, recover below low watermark, hold steady in
@@ -1336,7 +1378,7 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
   batch_sizer_.adjustForIOLatency(io_elapsed_ms);
 
   // Apply deletion on the raw output before filtering evolved logical columns.
-  if (artifact_candidate_filter_enabled_) {
+  if (retrieval_candidates_) {
     // The immutable index was built from the exact serialized split (including
     // delete metadata) and contains only live row locators. Reapplying a
     // position-delete filter after candidate compaction would use local batch
@@ -1349,9 +1391,6 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
       return std::dynamic_pointer_cast<facebook::velox::RowVector>(emptyVector);
     }
   } else if (applyDeletes) {
-    if (firstPhysicalRow < 0 || rowsRead != static_cast<uint64_t>(rowVector->size())) {
-      throw std::runtime_error("Delete filtering requires an unfiltered physical row batch");
-    }
     rowVector = applyDeleteFilter(rowVector, firstPhysicalRow);
     if (!rowVector || rowVector->size() == 0) {
       // All rows deleted — return empty vector (not nullopt, which
@@ -1370,10 +1409,30 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
 #endif
 }
 
+facebook::velox::RowVectorPtr PangrovaVeloxDataSource::restoreParquetReaderProjection(
+    facebook::velox::RowVectorPtr rows) {
+  const auto& readerType = rows->type()->asRow();
+  if (!current_reader_output_type_ ||
+      readerType.names() != current_reader_output_type_->names() ||
+      !readerType.equivalent(*current_reader_output_type_) ||
+      rows->childrenSize() != parquet_requested_reader_type_->size()) {
+    throw std::runtime_error("Parquet physical row-position reader layout differs from its projection");
+  }
+  const auto channel = parquet_requested_reader_type_->getChildIdx(kPhysicalRowPositionColumnName);
+  std::vector<facebook::velox::VectorPtr> children;
+  children.reserve(rows->childrenSize());
+  for (size_t index = 0; index < rows->childrenSize(); ++index) {
+    children.push_back(rows->childAt(index));
+  }
+  restorePhysicalRowIndexFromEnd(children, channel);
+  return std::make_shared<facebook::velox::RowVector>(rows->pool(),
+      parquet_requested_reader_type_, rows->nulls(), rows->size(), std::move(children));
+}
+
 facebook::velox::RowVectorPtr
 PangrovaVeloxDataSource::applyArtifactCandidateFilter(
     facebook::velox::RowVectorPtr rowVector) {
-  if (!artifact_candidate_filter_enabled_ || !rowVector) {
+  if (!retrieval_candidates_ || !rowVector) {
     return rowVector;
   }
   auto reader_type = std::dynamic_pointer_cast<const facebook::velox::RowType>(
@@ -1384,7 +1443,7 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
   // already be a requested output field; only an internal-only position adds
   // a trailing reader column.
   const size_t expected_reader_size = output_type_->size() -
-      (materialized_retrieval_score_enabled_ ? 1 : 0) +
+      (retrieval_candidates_->scores ? 1 : 0) +
       (output_has_position ? 0 : 1);
   if (!reader_type || reader_type->size() != expected_reader_size ||
       std::count(reader_type->names().begin(), reader_type->names().end(),
@@ -1412,7 +1471,7 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
       throw std::runtime_error(
           "Artifact retrieval physical row position must not be negative");
     }
-    if (artifact_candidate_positions_.contains(static_cast<uint64_t>(value))) {
+    if (retrieval_candidates_->contains(static_cast<uint64_t>(value))) {
       selected.setValid(row, true);
     }
   }
@@ -1439,8 +1498,8 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
         auto input_row = raw_indices[output_row];
         const auto position = static_cast<uint64_t>(
             positions.valueAt<int64_t>(input_row));
-        auto score = materialized_retrieval_scores_.find(position);
-        if (score == materialized_retrieval_scores_.end()) {
+        auto score = retrieval_candidates_->scores->find(position);
+        if (score == retrieval_candidates_->scores->end()) {
           throw std::runtime_error(
               "Selected artifact candidate has no materialized score");
         }
@@ -1495,7 +1554,7 @@ facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyPostProcessing(
 facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyLanceIdentity(
     facebook::velox::RowVectorPtr rows, facebook::velox::VectorPtr positions) {
   if (!physical_lance_file_ && !source_object_identity_requested_ &&
-      !output_type_->containsChild(kPhysicalRowPositionColumnName) && !artifact_candidate_filter_enabled_) {
+      !output_type_->containsChild(kPhysicalRowPositionColumnName) && !retrieval_candidates_) {
     return rows;
   }
   const auto size = rows->size();
@@ -1530,7 +1589,7 @@ facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyLanceIdentity(
     children[channel] = rows->childAt(*inputChannel);
   }
   auto positionChannel = output_type_->getChildIdxIfExists(kPhysicalRowPositionColumnName);
-  if (positionChannel || artifact_candidate_filter_enabled_) {
+  if (positionChannel || retrieval_candidates_) {
     if (!positions || positions->size() != size ||
         positions->typeKind() != facebook::velox::TypeKind::BIGINT ||
         (positionChannel && types[*positionChannel]->kind() != facebook::velox::TypeKind::BIGINT)) {
@@ -1556,7 +1615,7 @@ facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyLanceIdentity(
   }
   rows = std::make_shared<facebook::velox::RowVector>(pool_, facebook::velox::ROW(names, types),
       nullptr, size, std::move(children));
-  if (artifact_candidate_filter_enabled_) return applyArtifactCandidateFilter(std::move(rows));
+  if (retrieval_candidates_) return applyArtifactCandidateFilter(std::move(rows));
   return physical_lance_file_ ? applyDeleteFilter(std::move(rows), firstPhysicalRow) : rows;
 }
 
@@ -1626,17 +1685,16 @@ void PangrovaVeloxDataSource::addDynamicFilter(
   if (outputChannel >= output_type_->size()) {
     PANGROVA_LOG_ERROR << "dynamic_filter_column_out_of_bounds"
                      << " output_channel=" << outputChannel
-                     << " output_type_size=" << output_type_->size()
-                     << " file_path=" << current_file_path_;
+                     << " output_type_size=" << output_type_->size();
     return;
   }
   std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
   dynamic_filters_.emplace_back(outputChannel, filter);
+  rememberReaderFilterLocked(outputChannel, filter);
   has_dynamic_filters_.store(true, std::memory_order_release);
   PANGROVA_LOG_INFO << "dynamic_filter_added"
                   << " output_channel=" << outputChannel
-                  << " column_name=" << output_type_->nameOf(outputChannel)
-                  << " file_path=" << current_file_path_;
+                  << " column_name=" << output_type_->nameOf(outputChannel);
 }
 
 void PangrovaVeloxDataSource::receivePendingDynamicFilters() {
@@ -1645,25 +1703,163 @@ void PangrovaVeloxDataSource::receivePendingDynamicFilters() {
   if (pending.empty()) return;
   std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
   for (auto& entry : pending) {
+    rememberReaderFilterLocked(entry.column_index, entry.filter);
     dynamic_filters_.emplace_back(entry.column_index, std::move(entry.filter));
   }
   has_dynamic_filters_.store(true, std::memory_order_release);
 }
 
-void PangrovaVeloxDataSource::bindDynamicFiltersToReader(
-    facebook::velox::common::ScanSpec& scan_spec, const facebook::velox::RowTypePtr& reader_type) {
+namespace {
+
+// Do not trust FilterKind alone: Pangrova's external SBBF filter implements a
+// different representation with a Velox Bloom kind. The pinned DWIO/merge
+// code can downcast based on the enum, so only concrete SDK types enter it.
+bool isNativeIntegerReaderFilter(const facebook::velox::common::Filter& filter) {
+  namespace common = facebook::velox::common;
+  return dynamic_cast<const common::BigintRange*>(&filter) ||
+      dynamic_cast<const common::BigintValuesUsingHashTable*>(&filter) ||
+      dynamic_cast<const common::BigintValuesUsingBitmask*>(&filter) ||
+      dynamic_cast<const common::AlwaysFalse*>(&filter);
+}
+
+bool isReaderInteger(const facebook::velox::Type& type) {
+  return type.isBigint() || type.isInteger() || type.isSmallint() || type.isTinyint();
+}
+
+bool supportsReaderDynamicFilter(
+    const facebook::velox::RowType& outputType,
+    facebook::velox::column_index_t column,
+    const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+  return filter && column < outputType.size() &&
+      isReaderInteger(*outputType.childAt(column)) &&
+      isNativeIntegerReaderFilter(*filter);
+}
+
+}  // namespace
+
+void PangrovaVeloxDataSource::rememberReaderFilterLocked(
+    facebook::velox::column_index_t column,
+    const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+  if (!supportsReaderDynamicFilter(*output_type_, column, filter)) return;
+  reader_filter_candidates_.push_back({column, filter});
+  reader_filter_candidate_count_.store(
+      reader_filter_candidates_.size(), std::memory_order_release);
+}
+
+void PangrovaVeloxDataSource::offerJoinReaderFilter(
+    facebook::velox::column_index_t column,
+    const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+  if (column >= output_type_->size()) return;
+  std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
+  auto qualified = supportsReaderDynamicFilter(*output_type_, column, filter)
+      ? filter : nullptr;
+  if (join_reader_filters_.empty()) {
+    if (!qualified) return;
+    join_reader_filters_.resize(output_type_->size());
+  }
+  auto& hint = join_reader_filters_[column];
+  if (hint.filter == qualified) return;
+  // Velox supplies the full merged predicate. A later unsupported hint
+  // clears it for future splits, while the existing physical predicate (if
+  // any) remains a necessary condition of the current conjunctive filter.
+  const auto generation = join_reader_filter_generation_.load(std::memory_order_relaxed) + 1;
+  hint = {std::move(qualified), generation};
+  join_reader_filter_generation_.store(generation, std::memory_order_release);
+}
+
+void PangrovaVeloxDataSource::beginReaderDynamicFilters(
+    const std::shared_ptr<facebook::velox::common::ScanSpec>& scanSpec,
+    const facebook::velox::RowTypePtr& readerType,
+    const facebook::velox::RowTypePtr& fileType) {
 #if PANGROVA_HAS_VELOX_DWIO
-  if (!has_dynamic_filters_.load(std::memory_order_acquire) ||
-      artifact_candidate_filter_enabled_ || !current_partition_values_.empty() ||
-      !current_column_mappings_.empty() || !current_type_promotions_.empty() ||
-      reader_type->names() != output_type_->names() || !reader_type->equivalent(*output_type_)) {
+  if (retrieval_candidates_ || source_object_identity_requested_ ||
+      output_type_->containsChild(kPhysicalRowPositionColumnName) ||
+      changelog_mode_ || !delete_filters_.empty() ||
+      !current_partition_values_.empty() || !current_column_mappings_.empty() ||
+      !current_type_promotions_.empty() ||
+      readerType->names() != output_type_->names() ||
+      !readerType->equivalent(*output_type_)) {
     return;
   }
-  std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
-  for (const auto& [column, filter] : dynamic_filters_) {
-    if (column >= output_type_->size()) continue;
-    auto* field = scan_spec.childByName(output_type_->nameOf(column));
-    if (field && !field->filter()) field->setFilter(filter);
+  // Match each unique field once. Do not make an O(width²) name search
+  // for wide schemas, even when no filter has arrived yet.
+  std::unordered_map<std::string_view, size_t> readerCounts;
+  for (const auto& name : readerType->names()) ++readerCounts[name];
+  std::unordered_map<std::string_view, size_t> fileColumns;
+  for (size_t column = 0; column < fileType->size(); ++column) {
+    auto [it, inserted] = fileColumns.emplace(fileType->nameOf(column), column);
+    if (!inserted) it->second = fileType->size();
+  }
+  active_reader_filter_channels_.assign(output_type_->size(), false);
+  for (facebook::velox::column_index_t column = 0; column < output_type_->size(); ++column) {
+    const auto& name = output_type_->nameOf(column);
+    const auto& type = output_type_->childAt(column);
+    const auto fileColumn = fileColumns.find(name);
+    if (!isReaderInteger(*type) || fileColumn == fileColumns.end() ||
+        fileColumn->second == fileType->size() ||
+        !fileType->childAt(fileColumn->second)->equivalent(*type) ||
+        readerCounts.at(name) != 1) {
+      continue;
+    }
+    const auto* field = scanSpec->childByName(name);
+    if (field && field->channel() == column) {
+      active_reader_filter_channels_[column] = true;
+    }
+  }
+  active_reader_scan_spec_ = scanSpec;
+  reader_filter_cursor_ = 0;
+  reader_join_generation_ = 0;
+  refreshReaderDynamicFilters(false);
+#endif
+}
+
+void PangrovaVeloxDataSource::refreshReaderDynamicFilters(bool readerOpened) {
+#if PANGROVA_HAS_VELOX_DWIO
+  if (!active_reader_scan_spec_ ||
+      (reader_filter_cursor_ == reader_filter_candidate_count_.load(std::memory_order_acquire) &&
+       reader_join_generation_ == join_reader_filter_generation_.load(std::memory_order_acquire))) {
+    return;
+  }
+  bool changed = false;
+  auto admit = [&](facebook::velox::column_index_t column,
+                   const std::shared_ptr<facebook::velox::common::Filter>& filter) {
+    if (!filter || !active_reader_filter_channels_[column]) return;
+    auto* field = active_reader_scan_spec_->childByName(output_type_->nameOf(column));
+    const auto* current = field->filter();
+    if (current == filter.get()) return;
+    if (!current || dynamic_cast<const facebook::velox::common::AlwaysFalse*>(filter.get())) {
+      field->setFilter(filter);
+    } else if (dynamic_cast<const facebook::velox::common::BigintRange*>(current) &&
+               dynamic_cast<const facebook::velox::common::BigintRange*>(filter.get())) {
+      // The SDK range/range intersection is exact, including nulls.
+      field->setFilter(current->mergeWith(filter.get()));
+    } else {
+      // Other combinations retain the already-safe predicate and exact
+      // logical residual. In particular never replace a static predicate
+      // or assume a custom/unknown filter's merge implementation.
+      return;
+    }
+    changed = true;
+    ++dwio_reader_filter_updates_;
+  };
+  {
+    std::lock_guard<std::mutex> lock(dynamic_filter_mutex_);
+    for (; reader_filter_cursor_ < reader_filter_candidates_.size(); ++reader_filter_cursor_) {
+      const auto& [column, filter] = reader_filter_candidates_[reader_filter_cursor_];
+      admit(column, filter);
+    }
+    for (facebook::velox::column_index_t column = 0; column < join_reader_filters_.size(); ++column) {
+      const auto& hint = join_reader_filters_[column];
+      if (hint.generation > reader_join_generation_) admit(column, hint.filter);
+    }
+    reader_join_generation_ = join_reader_filter_generation_.load(std::memory_order_relaxed);
+  }
+  if (changed) {
+    active_reader_scan_spec_->resetCachedValues(true);
+    if (readerOpened) {
+      velox_row_reader_->resetFilterCaches();
+      ++dwio_late_filter_refreshes_;
+    }
   }
 #endif
 }
@@ -1707,6 +1903,49 @@ uint64_t PangrovaVeloxDataSource::getCompletedRows() {
 
 uint64_t PangrovaVeloxDataSource::getCompletedBytes() {
   return completed_bytes_;
+}
+
+std::unordered_map<std::string, facebook::velox::RuntimeMetric>
+PangrovaVeloxDataSource::getRuntimeStats() {
+#if PANGROVA_HAS_VELOX_DWIO
+  // Each completed reader contributes exactly once at EOF. Do not add
+  // per-batch cumulative DWIO statistics or label them backend I/O bytes.
+  auto result = dwio_runtime_stats_.toRuntimeMetricMap();
+  if (dwio_reader_filter_updates_ > 0) {
+    result.emplace("pangrovaDwioReaderFilterUpdates",
+        facebook::velox::RuntimeMetric(dwio_reader_filter_updates_));
+  }
+  if (dwio_late_filter_refreshes_ > 0) {
+    result.emplace("pangrovaDwioLateFilterRefreshes",
+        facebook::velox::RuntimeMetric(dwio_late_filter_refreshes_));
+  }
+  if (dwio_reader_filtered_rows_ > 0) {
+    result.emplace("pangrovaDwioReaderFilteredRows",
+        facebook::velox::RuntimeMetric(dwio_reader_filtered_rows_));
+  }
+  return result;
+#else
+  return {};
+#endif
+}
+
+int64_t PangrovaVeloxDataSource::estimatedRowSize() {
+#if PANGROVA_HAS_VELOX_DWIO
+  // Parquet's estimate refers to the file schema. Do not use it for a sparse
+  // projection. Wait for a real row group so empty/all-pruned files never
+  // require a row-group size lookup.
+  if (velox_row_reader_ && !reader_exhausted_ && reader_has_scanned_rows_ &&
+      current_reader_output_type_ && velox_reader_ &&
+      current_reader_output_type_->equivalent(*velox_reader_->rowType()) &&
+      current_reader_output_type_->names() == velox_reader_->rowType()->names()) {
+    const auto estimate = velox_row_reader_->estimatedRowSize();
+    if (estimate && *estimate > 0 &&
+        *estimate <= static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+      return static_cast<int64_t>(*estimate);
+    }
+  }
+#endif
+  return kUnknownRowSize;
 }
 
 // --- PangrovaVeloxConnector ---

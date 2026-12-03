@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.MetricsConfig;
@@ -60,6 +61,52 @@ public final class IcebergDeleteWriter {
         }
     }
 
+    /**
+     * Stages a position delete against the exact current-spec source file observed by CDC.
+     * The partition tuple comes from SDK scan metadata, never from a display path or the after-image.
+     */
+    static DeleteFile buildPositionDeleteFile(Table table, DataFile source, List<Long> positions) {
+        if (source.specId() != table.spec().specId() || positions.isEmpty()) {
+            throw new IllegalArgumentException("CDC position deletes require a current-spec source file");
+        }
+        long previous = -1;
+        for (long position : positions) {
+            if (position <= previous || position >= source.recordCount()) {
+                throw new IllegalArgumentException("CDC position deletes require valid ordered source row positions");
+            }
+            previous = position;
+        }
+        OutputFile output = newDeleteOutputFile(table);
+        try {
+            PositionDeleteWriter<Record> writer = java.util.Objects.requireNonNull(Parquet.writeDeletes(output)
+                    .setAll(table.properties())
+                    .metricsConfig(MetricsConfig.forPositionDelete())
+                    .withSpec(table.spec())
+                    .withPartition(source.partition())
+                    .overwrite()
+                    .buildPositionWriter(), "SDK CDC position delete writer");
+            try (writer) {
+                writePositions(writer, source.path().toString(), positions);
+            }
+            return writer.toDeleteFile();
+        } catch (IOException failure) {
+            var wrapped = new UncheckedIOException("Failed to stage CDC position delete file", failure);
+            discardUnpublishedDelete(table, output, wrapped);
+            throw wrapped;
+        } catch (RuntimeException | Error failure) {
+            discardUnpublishedDelete(table, output, failure);
+            throw failure;
+        }
+    }
+
+    private static void discardUnpublishedDelete(Table table, OutputFile output, Throwable failure) {
+        try {
+            table.io().deleteFile(output.location());
+        } catch (RuntimeException cleanup) {
+            failure.addSuppressed(cleanup);
+        }
+    }
+
     private static PositionDeleteWriter<Record> createPositionWriter(
             OutputFile outputFile, Table table) {
         try {
@@ -94,7 +141,7 @@ public final class IcebergDeleteWriter {
      * <p>Uses Iceberg 1.10.x {@link BaseDVFileWriter} to write a
      * RoaringBitmap of deleted row positions into a Puffin blob.
      * The returned {@link DeleteFile} descriptors carry the Puffin
-     * file path and content type for coordinator-side commit.
+     * file path and content type for coordinator-side commit.</p>
      *
      * @param table        target Iceberg v3 table
      * @param dataFilePath path of the data file whose rows are being deleted
@@ -133,12 +180,12 @@ public final class IcebergDeleteWriter {
      * <p>In Iceberg v3, each data file has at most one active DV. When multiple
      * workers produce DV fragments for the same data file, or when a second
      * DELETE targets a data file that already has a DV, the positions must be
-     * merged (OR'd) into a single bitmap.
+     * merged (OR'd) into a single bitmap.</p>
      *
      * <p>This method combines all position sets into one {@link BaseDVFileWriter}
      * session, which accumulates them into a single RoaringBitmap per data file.
      * The caller is responsible for removing old DV files and committing the
-     * new one via {@code RowDelta}.
+     * new one via {@code RowDelta}.</p>
      *
      * @param table           target Iceberg v3 table
      * @param dataFilePath    path of the data file being deleted from

@@ -60,7 +60,11 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             generatedValueMaterialization;
 
+    private final org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageWrites;
+
     /**
+     * Creates a plan execution factory from its bundled dependencies.
+     *
      * @param ctx bundled dependencies for plan execution
      */
     public PlanExecutionFactory(PlanExecutionFactoryContext ctx) {
@@ -69,6 +73,7 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         this.explainCompiler = checkNotNull(ctx.explainCompiler(), "explainCompiler");
         this.catalogRegistry = ctx.catalogRegistry();
         this.generatedValueMaterialization = ctx.generatedValueMaterialization();
+        this.stageWrites = ctx.stageWrites();
     }
 
     @Override
@@ -114,7 +119,8 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
     }
 
     private CompletionStage<StatementResult> executeDml(Statement statement, StatementExecutionContext ctx) {
-        validateDmlAdmission(statement, ctx.session());
+        validateDmlAdmission(statement, ctx.session(), ctx.session().stageImportWrite().isPresent()
+                ? checkNotNull(ctx.stateMachine(), "Stage DML query state").getSql() : null);
         // The Native write can finish before the dispatcher publishes its bounded
         // control-plane acknowledgement. Keep FINISHED hidden until that endpoint exists.
         checkNotNull(ctx.stateMachine(), "DML query state")
@@ -147,7 +153,11 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
                 mutatedTable, StatementCategory.DML);
     }
 
-    private void validateDmlAdmission(Statement statement, QuerySession querySession) {
+    private void validateDmlAdmission(Statement statement, QuerySession querySession, String originalSql) {
+        if (querySession.stageImportWrite().isPresent()
+                && (!(statement instanceof InsertStatement) || stageWrites == null || catalogRegistry == null)) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException("Stage requires exact kernel INSERT");
+        }
         if (statement instanceof DeleteStatement) return;
         List<List<Expression>> rows = null;
         Optional<List<String>> explicitColumns = Optional.empty();
@@ -178,7 +188,11 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         if (rows != null) {
             List<String> columns = explicitColumns.orElse(table.columns());
             FileColumnMimeValidator.validate(table, columns, rows);
-            ManagedFileWriteGuard.requireSupported(table, columns, rows);
+            if (querySession.stageImportWrite().isPresent()) {
+                stageWrites.require(querySession, originalSql, (InsertStatement) statement, table);
+            } else {
+                ManagedFileWriteGuard.requireSupported(table, columns, rows);
+            }
         }
         GeneratedColumnWriteGuard.requireNativeMaterializationPlan(
                 table, connectorSession, ref, statement.getClass().getSimpleName(),

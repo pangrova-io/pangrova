@@ -4,7 +4,9 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import javax.net.ssl.SSLContext;
 
@@ -35,6 +37,10 @@ import org.pangrova.common.concurrency.NotThreadSafe;
 final class OssHttpTransport implements HttpClient, AutoCloseable {
     private static final int MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
     private static final int POOL_WAIT_MILLIS = 5000;
+    private static final Set<String> SINGLETON_HEADERS = Set.of("content-length", "content-range",
+            "content-encoding", "transfer-encoding", "etag", "last-modified", "x-oss-version-id",
+            "x-oss-delete-marker", "x-oss-server-side-encryption", "x-oss-server-side-encryption-key-id",
+            "x-oss-hash-crc64ecma");
     private final CloseableHttpClient client;
     private final RequestConfig requestConfig;
 
@@ -73,7 +79,13 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
             ClassicHttpResponse response = client.executeOpen(null, outgoing, HttpClientContext.create());
             try {
                 Map<String, String> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-                for (var header : response.getHeaders()) headers.put(header.getName(), header.getValue());
+                for (var header : response.getHeaders()) {
+                    String name = header.getName();
+                    if (headers.containsKey(name) && SINGLETON_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
+                        throw new IOException("OSS response contains duplicate identity or framing headers");
+                    }
+                    headers.put(name, header.getValue());
+                }
                 InputStream content = response.getEntity() == null
                         ? InputStream.nullInputStream() : response.getEntity().getContent();
                 var body = new ResponseBody(content, outgoing, response);

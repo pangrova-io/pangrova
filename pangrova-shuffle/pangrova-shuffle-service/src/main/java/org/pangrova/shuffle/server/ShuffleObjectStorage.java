@@ -7,6 +7,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
+import org.pangrova.filesystem.api.object.VersionedObjectNamespace;
 import org.pangrova.shuffle.checksum.ShuffleChecksums;
 import org.pangrova.shuffle.server.enums.PutResult;
 
@@ -25,23 +26,15 @@ interface ShuffleObjectStorage extends AutoCloseable {
         }
     }
 
-    Optional<ManifestWriteReceipt> manifestWriteReceipt(StoredVersion version);
+    Optional<ManifestWriteReceipt> manifestWriteReceipt(VersionedObjectNamespace.Version version);
 
     void verifyStored(String key, long sizeBytes, byte[] sha256);
 
     byte[] get(String key, long sizeBytes);
 
-    void deleteVersions(List<StoredVersion> versions);
+    void deleteVersions(String retiredDirectory, List<VersionedObjectNamespace.Version> versions);
 
-    VersionPage listVersions(String prefix, int limit);
-
-    record StoredVersion(String key, String versionId, boolean deleteMarker) {}
-
-    record VersionPage(List<StoredVersion> versions, boolean truncated) {
-        public VersionPage {
-            versions = List.copyOf(versions);
-        }
-    }
+    VersionedObjectNamespace.Page listVersions(String prefix, int limit);
 
     record ManifestWriteReceipt(String objectKey, UUID reservationId) {}
 

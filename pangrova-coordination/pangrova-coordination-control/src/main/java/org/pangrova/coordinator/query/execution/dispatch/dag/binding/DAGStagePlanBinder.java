@@ -79,6 +79,7 @@ public final class DAGStagePlanBinder {
         BoundExecutionPlan retrievalPlan = bindRetrieval(
                 readable, input.session().queryId(), plan.stageId(), outputStage,
                 splits.isEmpty(), queryContext, artifacts);
+        compiled.requireResolvedFullText(retrievalPlan);
         List<org.pangrova.protocol.v2.OperatorBinding> operators =
                 new java.util.ArrayList<>(generated.operatorBindings());
         operators.addAll(retrievalPlan.operatorBindings());

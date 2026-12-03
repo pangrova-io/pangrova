@@ -4,12 +4,17 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace pangrova::text::bm25 {
+
+class Bm25CorpusStats;
 
 struct Bm25Posting final {
   uint32_t document{0};
@@ -37,6 +42,49 @@ class Bm25SegmentBuilder final {
   uint64_t posting_count_{0};
 };
 
+/**
+ * One task's prepared query over a retained immutable corpus generation.
+ * Deduplicates terms once in the original contribution order, resolves each
+ * weight only on its first actual local posting, and owns the corpus lease.
+ * This non-copying scoring context is confined to its sequential task; it is
+ * never a process-wide cache or persisted representation.
+ */
+class Bm25PreparedQuery final {
+ public:
+  static Bm25PreparedQuery prepare(
+      const std::vector<std::string>& query_tokens,
+      double k1,
+      double b,
+      std::shared_ptr<const Bm25CorpusStats> corpus_stats);
+
+  Bm25PreparedQuery(Bm25PreparedQuery&&) noexcept = default;
+  Bm25PreparedQuery& operator=(Bm25PreparedQuery&&) noexcept = default;
+  Bm25PreparedQuery(const Bm25PreparedQuery&) = delete;
+  Bm25PreparedQuery& operator=(const Bm25PreparedQuery&) = delete;
+
+ private:
+  friend class Bm25Segment;
+  struct TermWeight final {
+    double document_frequency;
+    double idf;
+  };
+
+  struct Term final {
+    std::string text;
+    std::optional<TermWeight> weight;
+  };
+
+  Bm25PreparedQuery() = default;
+
+  std::shared_ptr<const Bm25CorpusStats> corpus_;
+  uint64_t document_count_{0};
+  uint64_t total_document_length_{0};
+  double average_length_{0.0};
+  double k1_{0.0};
+  double b_{0.0};
+  std::vector<Term> terms_;
+};
+
 /** Compact read-only BM25 segment used by the Native retrieval data plane. */
 class Bm25Segment final {
  public:
@@ -56,12 +104,54 @@ class Bm25Segment final {
       uint64_t limit,
       double k1,
       double b,
-      const class Bm25CorpusStats& corpus_stats) const;
+      const Bm25CorpusStats& corpus_stats) const;
+
+  // Rank source-object candidates by score, then signed physical row position,
+  // before bounded Top-K truncation. The immutable locator order may differ
+  // from the segment's document insertion order.
+  std::vector<Bm25SearchResult> searchPhysicalRows(
+      const std::vector<std::string>& query_tokens,
+      uint64_t limit,
+      double k1,
+      double b,
+      const Bm25CorpusStats& corpus_stats,
+      std::span<const uint64_t> row_positions) const;
+
+  // Reuse the exact corpus-scoped query weights across independent source
+  // objects. Every segment still verifies local corpus/postings consistency.
+  std::vector<Bm25SearchResult> searchPhysicalRows(
+      Bm25PreparedQuery& query,
+      uint64_t limit,
+      std::span<const uint64_t> row_positions) const;
+
+  // Qualified filter-before-Top-K: one explicit 0/1 membership byte for
+  // every indexed document ordinal from the exact source eligibility owner.
+  // Corpus weights remain those of the retained full snapshot (not the mask).
+  std::vector<Bm25SearchResult> searchEligiblePhysicalRows(
+      Bm25PreparedQuery& query,
+      uint64_t limit,
+      std::span<const uint64_t> row_positions,
+      std::span<const uint8_t> document_eligibility) const;
 
   uint64_t documentCount() const;
   uint64_t residentBytes() const;
 
  private:
+  template <bool Filtered>
+  std::vector<Bm25SearchResult> searchPrepared(
+      Bm25PreparedQuery& query,
+      uint64_t limit,
+      std::span<const uint64_t> row_positions,
+      std::span<const uint8_t> document_eligibility) const;
+
+  std::vector<Bm25SearchResult> searchRanked(
+      const std::vector<std::string>& query_tokens,
+      uint64_t limit,
+      double k1,
+      double b,
+      const Bm25CorpusStats& corpus_stats,
+      std::span<const uint64_t> row_positions) const;
+
   std::vector<uint32_t> document_lengths_;
   std::vector<TermEntry> terms_;
   std::vector<Bm25Posting> postings_;

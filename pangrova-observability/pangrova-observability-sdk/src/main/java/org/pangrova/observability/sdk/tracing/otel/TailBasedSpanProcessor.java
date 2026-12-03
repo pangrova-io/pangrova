@@ -16,7 +16,7 @@ import java.util.Objects;
 
 /**
  * Post-hoc span processor that rescues traces which were not head-sampled
- * but match tail-based sampling criteria:
+ * but match tail-based sampling criteria.
  *
  * <ul>
  *   <li><b>Error sampling:</b> any span ending with

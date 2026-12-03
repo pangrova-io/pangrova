@@ -2,6 +2,7 @@ package org.pangrova.common.crypto;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
@@ -14,13 +15,13 @@ import java.util.Objects;
  *
  * <p>Provides convenient methods for computing SHA-256 digests and encoding
  * them as lowercase hexadecimal strings. Also exposes a factory method for
- * obtaining a fresh {@link MessageDigest} instance for streaming use cases.
+ * obtaining a fresh {@link MessageDigest} instance for streaming use cases.</p>
  *
  * <p>This is a stateless utility class — all methods are static, and the class
- * cannot be instantiated or subclassed.
+ * cannot be instantiated or subclassed.</p>
  *
  * <p>Thread safety: all methods are safe for concurrent use. Each invocation
- * creates its own {@link MessageDigest} instance (MessageDigest is not thread-safe).
+ * creates its own {@link MessageDigest} instance (MessageDigest is not thread-safe).</p>
  */
 public final class Sha256Digests {
 
@@ -77,6 +78,14 @@ public final class Sha256Digests {
         return MessageDigest.isEqual(sha256().digest(data), expected);
     }
 
+    /** Compares two canonical lowercase SHA-256 identities without an early exit on a differing digest byte. */
+    public static boolean equalSha256(String left, String right) {
+        if (!isSha256Hex(left) || !isSha256Hex(right)) {
+            return false;
+        }
+        return MessageDigest.isEqual(HexFormat.of().parseHex(left), HexFormat.of().parseHex(right));
+    }
+
     /** Checks canonical, lowercase ASCII SHA-256 text. Null and malformed values return false. */
     public static boolean isSha256Hex(String value) {
         if (value == null || value.length() != 64) {
@@ -91,11 +100,20 @@ public final class Sha256Digests {
         return true;
     }
 
+    /** Adds a length-prefixed UTF-8 field to a digest; null is distinct from empty text. */
+    public static void updateUtf8Frame(MessageDigest digest, String value) {
+        byte[] bytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes == null ? -1 : bytes.length).array());
+        if (bytes != null) {
+            digest.update(bytes);
+        }
+    }
+
     /**
      * Returns a fresh {@link MessageDigest} instance configured for SHA-256.
      *
      * <p>Useful for streaming digest computation where data is fed incrementally
-     * via {@link MessageDigest#update(byte[])}.
+     * via {@link MessageDigest#update(byte[])}.</p>
      *
      * @return a new SHA-256 {@link MessageDigest} instance
      * @throws IllegalStateException if the JVM does not support SHA-256

@@ -86,10 +86,26 @@ operators: the Coordinator only binds stages and never combines rows in its
 JVM. Pipeline consumers may start only after upstream producer task records
 exist, not while that stage is still `SCHEDULING`. The Native shuffle writer's
 compression codec is installed in Velox's Exchange QueryConfig for inter-Worker
-exchange pages. An OUTPUT Driver admits the canonical Arrow batch and prepares
-its standard Flight record message once. A task-owned byte window controls
-ready messages and retained transport buffers. A full window suspends the
-Driver until a buffer is released. Flight sends the display schema and the
+exchange pages. An OUTPUT Driver transfers a task-owned source vector and yields
+until the source's final frame has been admitted. A single serialization pump
+per task runs on the existing Worker executor. Before exporting or serializing
+the source, it reserves free output-window credit; then it validates the complete
+canonical batch and encodes one fitting slice at a time. Ready frames, the active
+serialization reservation and transport-retained payloads share one byte window.
+If a row does not fit currently available credit, the cursor requests a larger
+reservation within its frame ceiling without retaining an unqueued IPC frame.
+An oversized single row, beyond the task and canonical ceiling, fails the
+stream; already delivered rows never become a successful truncated EOF. The
+display schema uses its independently bounded task-owned frame.
+
+This is a serialized-output window, not an RSS quota. Original source vectors
+and Arrow conversion/serialization scratch remain subject to the task allocator;
+the ownership ledger includes deferred sources, active preparation and exported
+buffers, and keeps cancellation from publishing drain early. Each driver may
+hold one source while suspended. Arrow's referenced-range sizing avoids large
+candidate encodes but does not account shared backing allocation capacity; native
+SDK, transport and service allocations require separate resource validation.
+Flight sends the display schema and the
 prepared record messages. Flight checks revocation with a single atomic read
 per authority check. Reader and buffer lifetime transitions still use the
 task's ownership mutex. Successful producer completion seals the queue, and

@@ -34,7 +34,7 @@ import org.pangrova.security.api.authentication.Authenticator;
 /**
  * LDAP-based authenticator with real directory bind and group search.
  *
- * <p>Supports two authentication modes:
+ * <p>Supports two authentication modes:</p>
  * <ol>
  *   <li><b>Search-then-bind</b> (when {@code bindDn} is configured): binds with a service
  *       account first, searches for the user DN via {@code userSearchFilter} under
@@ -46,7 +46,7 @@ import org.pangrova.security.api.authentication.Authenticator;
  * <p>After successful authentication, searches for group membership under
  * {@code groupSearchBase} using {@code groupSearchFilter}.</p>
  *
- * <p>Configuration keys:
+ * <p>Configuration keys:</p>
  * <ul>
  *   <li>{@code ldapUrl} — LDAP server URL (e.g., ldap://localhost:389)</li>
  *   <li>{@code baseDn} — Base DN for user search (search-then-bind mode)</li>

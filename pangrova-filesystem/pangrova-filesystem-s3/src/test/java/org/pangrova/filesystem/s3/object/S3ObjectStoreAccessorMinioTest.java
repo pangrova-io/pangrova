@@ -388,6 +388,91 @@ class S3ObjectStoreAccessorMinioTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void versionedReadRetainsExactHeadVersionAcrossRealReplacement() throws IOException {
+        try (S3Client writer = client()) {
+            String bucket = bucket(writer, true);
+            var location = location(bucket, "exact-range");
+            var accessor = new S3ObjectStoreAccessor(writer);
+            FileStat original = accessor.put(location, "item", stream("original"), 8, null);
+            String version = original.providerVersion();
+            var changed = new java.util.concurrent.atomic.AtomicBoolean();
+            var readVersion = new java.util.concurrent.atomic.AtomicReference<String>();
+            var interceptor = new ExecutionInterceptor() {
+                @Override
+                public void afterExecution(Context.AfterExecution context, ExecutionAttributes attributes) {
+                    if (context.response() instanceof software.amazon.awssdk.services.s3.model.HeadObjectResponse
+                            && changed.compareAndSet(false, true)) {
+                        writer.putObject(request -> request.bucket(bucket).key(location.key("item")),
+                                software.amazon.awssdk.core.sync.RequestBody.fromString("replacement"));
+                    }
+                }
+
+                @Override
+                public void beforeExecution(Context.BeforeExecution context, ExecutionAttributes attributes) {
+                    if (context.request() instanceof GetObjectRequest get) readVersion.set(get.versionId());
+                }
+            };
+            try (S3Client reader = client(interceptor)) {
+                assertThat(read(new S3ObjectStoreAccessor(reader).openRange(
+                        location, "item", 1, 3, version))).isEqualTo("rig");
+            }
+            assertThat(readVersion.get()).isEqualTo(version);
+            assertThat(writer.getObjectAsBytes(request -> request.bucket(bucket).key(location.key("item")))
+                    .asUtf8String()).isEqualTo("replacement");
+        }
+    }
+
+    @Test
+    void exactVersionReclaimVerifiesBytesAndPreservesReplacementAndSibling() throws IOException {
+        try (S3Client writer = client()) {
+            String bucket = bucket(writer, true);
+            var location = location(bucket, "reclaim");
+            var accessor = new S3ObjectStoreAccessor(writer);
+            FileStat original = accessor.put(location, "item", stream("old"), 3, null);
+            String version = original.providerVersion();
+            String sha = java.util.HexFormat.of().formatHex(
+                    org.pangrova.common.crypto.Sha256Digests.sha256().digest("old".getBytes(StandardCharsets.UTF_8)));
+            assertThat(original.etag()).isNotEqualTo(sha);
+            accessor.put(location, "item", stream("new"), 3, null);
+            accessor.put(location, "sibling", stream("keep"), 4, null);
+            var scoped = S3ObjectStoreAccessor.forScopedClient(writer, location.profile());
+            var revision = location.exactRevision(original.path(), original.immutableVersionId(), original.size());
+            assertThatThrownBy(() -> scoped.reclaimRevision(location, revision, "0".repeat(64)))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(writer.getObjectAsBytes(request -> request.bucket(bucket)
+                    .key(location.key("item")).versionId(version)).asUtf8String()).isEqualTo("old");
+            scoped.reclaimRevision(location, revision, sha);
+            scoped.reclaimRevision(location, revision, sha);
+            assertThat(writer.listObjectVersions(request -> request.bucket(bucket).prefix(location.key("item")))
+                    .versions()).noneMatch(entry -> version.equals(entry.versionId()));
+            assertThat(writer.getObjectAsBytes(request -> request.bucket(bucket).key(location.key("item")))
+                    .asUtf8String()).isEqualTo("new");
+            assertThat(writer.getObjectAsBytes(request -> request.bucket(bucket).key(location.key("sibling")))
+                    .asUtf8String()).isEqualTo("keep");
+        }
+    }
+
+    @Test
+    void abortedMultipartNeverPublishesOrReplacesAnImmutableVersion() throws IOException {
+        try (S3Client writer = client()) {
+            String bucket = bucket(writer, true);
+            var location = location(bucket, "multipart-abort");
+            var accessor = new S3ObjectStoreAccessor(writer);
+            FileStat original = accessor.put(location, "item", stream("published"), 9, null);
+            var upload = accessor.beginMultipart(location, "item", null);
+            accessor.uploadPart(upload, 1, stream("draft"), 5);
+            accessor.abortMultipart(upload);
+            assertThat(writer.listMultipartUploads(request -> request.bucket(bucket)
+                    .prefix(location.key("item"))).uploads()).isEmpty();
+            assertThat(writer.listObjectVersions(request -> request.bucket(bucket).prefix(location.key("item")))
+                    .versions()).singleElement().satisfies(version ->
+                            assertThat(version.versionId()).isEqualTo(original.providerVersion()));
+            assertThat(writer.getObjectAsBytes(request -> request.bucket(bucket).key(location.key("item")))
+                    .asUtf8String()).isEqualTo("published");
+        }
+    }
+
     private static String bucket(S3Client client, boolean versioned) {
         String name = "file-plane-" + UUID.randomUUID();
         client.createBucket(request -> request.bucket(name));

@@ -67,6 +67,15 @@ class CatalogRegistryEventDispatchTest {
     }
 
     @Test
+    void duplicateCreateCannotAcknowledgeAnotherCatalog() {
+        var original = internalCatalog("duplicate_create");
+        registry.register(original);
+        assertThat(catchThrowable(() -> registry.register(internalCatalog(original.name()))))
+                .isInstanceOf(org.pangrova.metadata.api.exception.CatalogAlreadyExistsException.class);
+        assertThat(registry.getCatalog(original.name()).getDescriptor()).isEqualTo(original);
+    }
+
+    @Test
     void unregisterCatalogDispatchesCatalogDroppedEvent() throws Exception {
         listener.expectEvents(1);
         registry.register(internalCatalog("to_drop"));
@@ -149,7 +158,8 @@ class CatalogRegistryEventDispatchTest {
                 descriptor -> new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor,
                         new CatalogRegistryConstructorInjectionTest.NoOpConnector() {
                             @Override public void shutdown() { closed.add(descriptor.revision()); }
-                            @Override public void registerCommitListener(org.pangrova.connector.api.index.CommitListener listener) {
+                            @Override public void registerCommitListener(
+                                    org.pangrova.connector.api.index.CommitListener ignored) {
                                 subscribed.add(descriptor.revision());
                             }
                         }), null, null);
@@ -303,6 +313,7 @@ class CatalogRegistryEventDispatchTest {
             return catalogs.stream().filter(d -> d.name().equals(name)).findFirst();
         }
         volatile boolean failDeleteCatalogDescriptor = false;
+
         @Override public boolean deleteCatalogDescriptor(CatalogDeploymentIdentity expected) {
             if (failDeleteCatalogDescriptor) {
                 throw new RuntimeException("simulated cleanup delete failure");

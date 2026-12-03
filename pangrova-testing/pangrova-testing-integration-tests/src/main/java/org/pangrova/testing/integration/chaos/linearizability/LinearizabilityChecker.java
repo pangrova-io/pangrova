@@ -16,7 +16,7 @@ import java.util.function.BiPredicate;
  *
  * <p>The specification is provided as a predicate that determines whether applying an operation
  * to a given state produces the observed result. The state is modeled as a set of existing objects
- * (e.g., table names for metadata operations).
+ * (e.g., table names for metadata operations).</p>
  */
 public final class LinearizabilityChecker {
 

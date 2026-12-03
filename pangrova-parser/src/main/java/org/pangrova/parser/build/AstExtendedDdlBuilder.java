@@ -137,7 +137,9 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return new org.pangrova.parser.api.ast.CreateContinuousQueryStatement(
                 parent.visitQualifiedName(ctx.qualifiedName()),
                 parent.visitQuery(ctx.query()),
-                parsePositiveTargetLag(ctx.STRING_LITERAL()));
+                parsePositiveTargetLag(ctx.STRING_LITERAL()),
+                Optional.ofNullable(ctx.dtRefreshMode()).map(this::visitDtRefreshMode),
+                incrementalStrategy(ctx.incrementalStrategy()));
     }
 
     @Override
@@ -432,7 +434,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public ShowIndexesStatement visitShowIndexes(PangrovaSqlParser.ShowIndexesContext ctx) {
-        return new ShowIndexesStatement(parent.visitQualifiedName(ctx.qualifiedName()));
+        return new ShowIndexesStatement(parent.visitQualifiedName(ctx.qualifiedName()), ctx.STATUS() != null);
     }
 
     @Override
@@ -868,7 +870,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             case "AUTO" -> org.pangrova.parser.api.enums.IncrementalStrategy.AUTO;
             case "APPEND_ONLY" -> org.pangrova.parser.api.enums.IncrementalStrategy.APPEND_ONLY;
             case "PARTITION_REPLACE" ->
-                    org.pangrova.parser.api.enums.IncrementalStrategy.PARTITION_REPLACE;
+                org.pangrova.parser.api.enums.IncrementalStrategy.PARTITION_REPLACE;
             case "AFFECTED_KEY" -> org.pangrova.parser.api.enums.IncrementalStrategy.AFFECTED_KEY;
             case "CDC" -> org.pangrova.parser.api.enums.IncrementalStrategy.CDC;
             default -> throw new IllegalArgumentException("Unknown incremental strategy: " + text);

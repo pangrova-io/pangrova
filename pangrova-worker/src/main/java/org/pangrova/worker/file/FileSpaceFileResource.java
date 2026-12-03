@@ -83,6 +83,11 @@ public final class FileSpaceFileResource implements AutoCloseable {
     /** Creates the endpoint with explicit JSON mapping and clock, for tests and embedding. */
     public FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret,
             ObjectMapper mapper, LongSupplier clock, AuditEventWriter audit) {
+        this(accessors, signingSecret, mapper, clock, audit, new FileReadWatchdog());
+    }
+
+    FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret,
+            ObjectMapper mapper, LongSupplier clock, AuditEventWriter audit, FileReadWatchdog reads) {
         if (signingSecret == null || signingSecret.isBlank()) {
             throw new IllegalArgumentException(
                     "File space endpoint requires a descriptor signing secret");
@@ -92,7 +97,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         this.mapper = java.util.Objects.requireNonNull(mapper, "mapper").copy();
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
         this.audit = java.util.Objects.requireNonNull(audit, "audit");
-        this.reads = new FileReadWatchdog();
+        this.reads = java.util.Objects.requireNonNull(reads, "reads");
     }
 
     /** Releases the owned provider clients when the HTTP endpoint is destroyed or explicitly stopped. */
@@ -160,24 +165,49 @@ public final class FileSpaceFileResource implements AutoCloseable {
         FileAccessDescriptor checked = verified(descriptor, signature);
         RangeRead read = read(checked, offset, length, version,
                 range, ifMatch, ifRange);
-        Response.ResponseBuilder response = readMetadata(read.stat(),
-                read.partial() ? Response.Status.PARTIAL_CONTENT : Response.Status.OK)
-                .entity((jakarta.ws.rs.core.StreamingOutput) output -> {
-                    try (InputStream in = read.stream()) {
-                        long transferred = in.transferTo(output);
-                        if (transferred != read.stat().size()) {
-                            throw new IOException("Object read ended before its declared response length");
-                        }
-                        output.flush();
-                    }
-                    completed(checked, AuditEventType.FILE_DOWNLOADED, read.stat().size());
-                });
-        if (read.partial()) {
-            long end = read.offset() + read.stat().size() - 1;
-            response.header("Content-Range", "bytes " + read.offset() + "-" + end + "/"
-                    + read.totalSize());
+        try {
+            Response.ResponseBuilder response = readMetadata(read.stat(),
+                    read.partial() ? Response.Status.PARTIAL_CONTENT : Response.Status.OK)
+                    .entity((jakarta.ws.rs.core.StreamingOutput) output -> {
+                        deliver(read, output);
+                        completed(checked, AuditEventType.FILE_DOWNLOADED, read.stat().size());
+                    });
+            if (read.partial()) {
+                long end = read.offset() + read.stat().size() - 1;
+                response.header("Content-Range", "bytes " + read.offset() + "-" + end + "/"
+                        + read.totalSize());
+            }
+            return response.build();
+        } catch (RuntimeException | Error failure) {
+            try {
+                read.stream().close();
+            } catch (IOException | RuntimeException | Error closeFailure) {
+                if (closeFailure != failure) failure.addSuppressed(closeFailure);
+            }
+            throw failure;
         }
-        return response.build();
+    }
+
+    static void deliver(RangeRead read, java.io.OutputStream output) throws IOException {
+        var in = (FileTransferDeadline) read.stream();
+        in.beginDelivery();
+        try (in) {
+            byte[] chunk = new byte[64 * 1024];
+            long remaining = read.stat().size();
+            while (remaining > 0) {
+                int count = in.read(chunk, 0, (int) Math.min(chunk.length, remaining));
+                if (count <= 0) throw new IOException("Object read ended before its declared response length");
+                in.requireActive();
+                output.write(chunk, 0, count);
+                remaining -= count;
+            }
+            if (in.read() != -1) throw new IOException("Object read exceeded its declared response length");
+            in.requireActive();
+            output.flush();
+            in.requireActive();
+        } finally {
+            in.finishDelivery();
+        }
     }
 
     /** HEAD does not open a body stream that the HTTP runtime would discard. */
@@ -338,6 +368,18 @@ public final class FileSpaceFileResource implements AutoCloseable {
     private RangeRead read(FileAccessDescriptor descriptor, Long offset, Long length,
             String version, String range, String ifMatch, String ifRange) throws IOException {
         FileAccessDescriptor checked = require(descriptor, "read");
+        var reservation = reads.reserve();
+        try {
+            return openRange(checked, offset, length, version, range, ifMatch, ifRange, reservation);
+        } catch (IOException | RuntimeException | Error failure) {
+            reservation.close();
+            throw failure;
+        }
+    }
+
+    private RangeRead openRange(FileAccessDescriptor checked, Long offset, Long length,
+            String version, String range, String ifMatch, String ifRange,
+            FileReadWatchdog.Reservation reservation) throws IOException {
         ObjectStoreAccessor accessor = accessor(checked);
         ObjectLocation location = location(checked);
         FileStat stat = accessor.head(location, checked.path());
@@ -354,24 +396,47 @@ public final class FileSpaceFileResource implements AutoCloseable {
         FileStat window = new FileStat(stat.path(), requested.length(), stat.lastModified(),
                 stat.etag(), stat.contentType(), stat.providerVersion(), stat.md5());
         require(checked, "read");
-        InputStream stream = accessor.openRange(location, checked.path(), requested.offset(),
-                requested.length(), stat.providerVersion());
-        return new RangeRead(window, admitRead(checked, stream), requested.partial(), total, requested.offset());
+        InputStream stream = openObservedRange(accessor, location, checked.path(), stat, requested);
+        return new RangeRead(window, admitRead(checked, stream, reservation),
+                requested.partial(), total, requested.offset());
+    }
+
+    private static InputStream openObservedRange(ObjectStoreAccessor accessor, ObjectLocation location,
+            String path, FileStat stat, FileReadWindow requested) throws IOException {
+        if (accessor.supportsExactVersionReads() && stat.immutableVersionId() != null) {
+            // This request already selected an immutable generation by HEAD and applied its HTTP
+            // conditions. Reuse that exact receipt; never resolve latest a second time.
+            if (!path.equals(stat.path()) || accessor.storageType() != location.profile().type()) {
+                throw new PangrovaException(PangrovaErrorCode.FILE_OBJECT_PRECONDITION_FAILED,
+                        "File metadata differs from the admitted storage path");
+            }
+            var revision = location.exactRevision(stat.path(), stat.immutableVersionId(), stat.size());
+            return accessor.openRevisionRange(location, revision, requested.offset(), requested.length());
+        }
+        // LOCAL and non-versioned backends retain their existing conditional-read contract.
+        return accessor.openRange(location, path, requested.offset(), requested.length(), stat.providerVersion());
     }
 
     /** Takes ownership of a provider stream before any HTTP success metadata is returned. */
     InputStream admitRead(FileAccessDescriptor checked, InputStream stream) throws IOException {
+        return admitRead(checked, stream, null);
+    }
+
+    private InputStream admitRead(FileAccessDescriptor checked, InputStream stream,
+            FileReadWatchdog.Reservation reservation) throws IOException {
         try {
             require(checked, "read");
         } catch (RuntimeException | Error failure) {
             try {
                 stream.close();
-            } catch (IOException | RuntimeException closeFailure) {
-                failure.addSuppressed(closeFailure);
+            } catch (IOException | RuntimeException | Error closeFailure) {
+                if (reservation != null) reservation.failedCleanup(closeFailure);
+                if (closeFailure != failure) failure.addSuppressed(closeFailure);
             }
             throw failure;
         }
-        return reads.open(stream, checked.expiresAtEpochMillis(), clock);
+        return reservation == null ? reads.open(stream, checked.expiresAtEpochMillis(), clock)
+                : reads.open(stream, checked.expiresAtEpochMillis(), clock, reservation);
     }
 
     void delete(FileAccessDescriptor descriptor, String expectedVersion) {

@@ -1,7 +1,11 @@
 """Check that the pinned container builder stages native bootstrap inputs."""
 
 from pathlib import Path
+import hashlib
+import os
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -56,6 +60,77 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         self.assertLess(compiler_link.index('libunwind-${arch}.a'),
                         compiler_link.index('-Wl,--end-group'))
 
+    def test_libunwind_release_asset_keeps_the_exact_existing_digest(self):
+        script = (ROOT / "deploy/docker/build-static-libunwind.sh").read_text()
+        self.assertIn("sha256=4a6aec666991fb45d0889c44aede8ad6eb108071c3554fcdff671f9c94794976",
+                      script)
+        self.assertIn("https://github.com/libunwind/libunwind/releases/download/"
+                      "v${version}/libunwind-${version}.tar.gz", script)
+        self.assertIn("https://download.savannah.nongnu.org/releases/libunwind/"
+                      "libunwind-${version}.tar.gz", script)
+        self.assertIn("--proto-redir '=https'", script)
+
+    def exercise_pinned_fetch(self, mode):
+        # Controlled transport fixture only: run the actual production
+        # download policy, real sha256sum, and final-file publication.
+        with tempfile.TemporaryDirectory(prefix="pinned-native-fetch-") as directory:
+            root = Path(directory)
+            fixture = root / "fixture"
+            fixture.write_bytes(b"fixed release archive test bytes")
+            log = root / "transports"
+            curl = root / "curl"
+            curl.write_text(
+                "#!/usr/bin/env python3\n"
+                "from pathlib import Path\n"
+                "import os, sys\n"
+                "url=next(arg for arg in sys.argv[1:] if arg.startswith('https://'))\n"
+                "output=Path(sys.argv[sys.argv.index('-o')+1])\n"
+                "with open(os.environ['FETCH_TEST_LOG'], 'a') as stream:\n"
+                "    stream.write(url+'\\n')\n"
+                "mode=os.environ['FETCH_TEST_MODE']\n"
+                "if mode=='unavailable' or (mode=='fallback' and 'primary' in url):\n"
+                "    output.write_bytes(b'partial transport bytes')\n"
+                "    sys.exit(22)\n"
+                "if mode=='corrupt' and 'primary' in url:\n"
+                "    output.write_bytes(b'different archive content')\n"
+                "else:\n"
+                "    output.write_bytes(Path(os.environ['FETCH_TEST_FIXTURE']).read_bytes())\n")
+            curl.chmod(0o755)
+            output = root / "archive.tar.gz"
+            script = ROOT / "deploy/docker/build-static-libunwind.sh"
+            primary = "https://primary.example.invalid/archive"
+            backup = "https://backup.example.invalid/archive"
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ["PATH"],
+                       FETCH_TEST_MODE=mode, FETCH_TEST_LOG=str(log),
+                       FETCH_TEST_FIXTURE=str(fixture))
+            result = subprocess.run(
+                ["bash", "-c", 'source "$1"; fetch_pinned_archive "$2" "$3" "$4" "$5"',
+                 "bash", str(script), str(output),
+                 hashlib.sha256(fixture.read_bytes()).hexdigest(), primary, backup],
+                env=env, capture_output=True, text=True, check=False)
+            self.assertFalse(Path(str(output) + ".part").exists())
+            attempts = log.read_text().splitlines()
+            if mode in ("normal", "fallback"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_bytes(), fixture.read_bytes())
+                self.assertEqual(attempts, [primary] if mode == "normal" else [primary, backup])
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(output.exists())
+                self.assertEqual(attempts, [primary] if mode == "corrupt" else [primary, backup])
+
+    def test_pinned_source_success_uses_verified_bytes_once(self):
+        self.exercise_pinned_fetch("normal")
+
+    def test_transport_failure_uses_verified_alternate_without_partial_file(self):
+        self.exercise_pinned_fetch("fallback")
+
+    def test_digest_mismatch_does_not_try_an_alternate_or_publish_archive(self):
+        self.exercise_pinned_fetch("corrupt")
+
+    def test_all_transport_failures_leave_no_archive(self):
+        self.exercise_pinned_fetch("unavailable")
+
     def test_production_builds_and_link_checks_pic_boost_and_curl(self):
         boost_patch = "pangrova-worker-native/patches/velox-linux-production-pic-boost.patch"
         velox_bootstrap = next(i for i, line in enumerate(self.instructions)
@@ -76,8 +151,24 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         script = (ROOT / "deploy/docker/build-static-system-deps.sh").read_text()
         for package in ("libbz2-dev", "libzstd-dev", "libevent-dev", "libicu-dev", "libxml2-dev"):
             self.assertIn(f"download_source {package}", script)
-        self.assertIn("${source:Package}=${source:Version}", script)
-        self.assertIn('source --only-source "$reference"', script)
+        prepare = (ROOT / "deploy/docker/prepare-static-system-sources.sh").read_text()
+        self.assertIn("${source:Package}=${source:Version}", prepare)
+        self.assertIn('source --download-only --only-source "$reference"', prepare)
+        self.assertIn('sha256sum -c SHA256SUMS', prepare)
+        self.assertIn('dpkg-source -x', prepare)
+        self.assertNotIn("apt-get", script)
+        acquire_index = next(i for i, line in enumerate(self.instructions)
+                             if line.startswith("RUN ") and "apt-get install" in line)
+        acquisition = self.instructions[acquire_index]
+        self.assertLess(acquisition.index("deb-src"), acquisition.index("apt-get update"))
+        self.assertLess(acquisition.index("apt-get update"), acquisition.index("apt-get install"))
+        self.assertLess(acquisition.index("apt-get install"),
+                        acquisition.index("prepare-static-system-sources.sh"))
+        self.assertLess(acquisition.index("prepare-static-system-sources.sh"),
+                        acquisition.index("rm -rf /var/lib/apt/lists"))
+        self.assertIn("COPY deploy/docker/prepare-static-system-sources.sh "
+                      "/workspace/prepare-static-system-sources.sh",
+                      self.instructions[:acquire_index])
         self.assertIn('-Wl,-z,defs,-z,text -Wl,--version-script="$version_map"', script)
         preflight_index = next(i for i, line in enumerate(self.instructions)
                                if line.startswith("RUN bash /workspace/build-static-system-deps.sh"))

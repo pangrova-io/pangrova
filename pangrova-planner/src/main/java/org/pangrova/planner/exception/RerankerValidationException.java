@@ -3,7 +3,7 @@ package org.pangrova.planner.exception;
 /**
  * Thrown when a RERANK BY clause fails validation during query planning.
  *
- * <p>Common causes:
+ * <p>Common causes:</p>
  * <ul>
  *   <li>RERANK BY combined with GROUP BY/HAVING (incompatible)</li>
  *   <li>RERANK BY without any retrieval source (no vector ORDER BY or MATCH())</li>

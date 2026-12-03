@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
@@ -16,6 +17,10 @@ import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.query.SubmitQueryRequest;
+import org.pangrova.common.client.query.SqlSessionSelection;
+import org.pangrova.common.client.query.SqlSessionOpenRequest;
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
+import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
@@ -33,25 +38,22 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Pangrova REST API client SDK.
  * Thread-safe, immutable config, AutoCloseable for resource cleanup.
  *
  * <p>Supports configurable retry with exponential backoff via {@link RetryPolicy}
- * and multi-endpoint failover via {@link ConnectionPoolConfig}.
+ * and multi-endpoint failover via {@link ConnectionPoolConfig}.</p>
  *
- * <p>Usage:
- * <pre>{@code
- * try (PangrovaRestClient client = PangrovaRestClient.builder()
- *         .coordinatorHost("localhost")
- *         .coordinatorPort(8080)
- *         .retryPolicy(RetryPolicy.DEFAULT)
- *         .connectionPoolConfig(ConnectionPoolConfig.singleEndpoint("localhost", 8080))
- *         .build()) {
- *     SubmitQueryResponse resp = client.submitQuery("SELECT 1", Map.of());
- * }
- * }</pre>
+ * <p>Ordinary Coordinator control responses are limited to 16 MiB of received body bytes.
+ * Responses exceeding this limit fail with {@code CONTROL_RESPONSE_LIMIT_EXCEEDED};
+ * they are not retried as connection failures. FILE, Dataset and diagnostic transfers retain
+ * their dedicated limits and streaming contracts.</p>
+ *
+ * <p>Construct with {@link #builder()} and close the client when its queries are complete.</p>
  */
 public final class PangrovaRestClient implements QueryClient, AutoCloseable {
 
@@ -72,8 +74,11 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     private final EndpointSelector routing;
     private final RestResponseHandler responseHandler;
     private final RetryableHttpExecutor executor;
+    private final LiveQueryStatusTransport liveStatus;
 
     /**
+     * Creates a REST client with an optional shared HTTP transport.
+     *
      * @param config         client configuration
      * @param sharedClient   optional shared HttpClient; if null, a new one is created (and owned)
      */
@@ -97,6 +102,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             throw failure;
         }
         this.executor = new RetryableHttpExecutor(httpOwner, retryPolicy, routing, config.requestTimeout());
+        this.liveStatus = new LiveQueryStatusTransport(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders);
     }
 
     private List<String> resolveEndpoints() {
@@ -111,13 +118,19 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
      * Non-idempotent POST: does not retry after the request may have been sent.
      */
     public SubmitQueryResponse submitQuery(String sql, Map<String, String> sessionProperties) {
-        return submitQuery(sql, sessionProperties, routing.current());
+        return submitQuery(sql, sessionProperties, routing.current(), null);
+    }
+
+    /** Submits once with a caller-retained explicit acceptance key; never retries an uncertain POST. */
+    public SubmitQueryResponse submitQuery(String sql, Map<String, String> sessionProperties, String idempotencyKey) {
+        return submitQuery(sql, sessionProperties, routing.current(),
+                SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
     }
 
     @Override
     public QueryExecution beginQuery(String sql, Map<String, String> sessionProperties) {
         var selection = routing.current();
-        var receipt = submitQuery(sql, sessionProperties, selection);
+        var receipt = submitQuery(sql, sessionProperties, selection, null);
         return new OwnerQuery(receipt, routing.owner(selection, receipt.ownerEndpoint()));
     }
 
@@ -128,11 +141,118 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     }
 
     private SubmitQueryResponse submitQuery(String sql, Map<String, String> sessionProperties,
-            EndpointSelector.Selection selection) {
+            EndpointSelector.Selection selection, String idempotencyKey) {
         var properties = new java.util.HashMap<>(branchRoutes);
         if (sessionProperties != null) properties.putAll(sessionProperties);
         var request = new SubmitQueryRequest(sql, properties);
-        return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection);
+        return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection, idempotencyKey);
+    }
+
+    /** Native connector-neutral catalog metadata through this client's existing query/result owner. */
+    public CatalogMetadataClient catalogMetadata() {
+        return new CatalogMetadataClient(this);
+    }
+
+    /** Reads exact Dataset metadata and explicitly admitted result streams through this REST owner. */
+    public DatasetClient trainingDatasets() {
+        return new DatasetClient(new DatasetTransport(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders, this::serializeBody),
+                new DatasetClient.ReadAccess(this::openResult, liveStatus::datasetReader));
+    }
+    /** Reads detached diagnostic history through this existing REST owner. */
+    public QueryDiagnosticsClient queryDiagnostics() {
+        return new QueryDiagnosticsClient(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders);
+    }
+
+    /** Borrows this REST client's owner for the public Stage import lifecycle. */
+    public StageImportClient stageImports() {
+        return new StageImportClient(new StageImportTransport(routing, executor, responseHandler,
+                config.requestTimeout(), this::addRequestHeaders, this::serializeBody));
+    }
+
+    /** Creates an independently scoped streaming FILE facade; close it before this REST owner. */
+    public FileClient files(FileTransportConfig fileConfig) {
+        Objects.requireNonNull(fileConfig, "FILE Worker transport configuration");
+        if ((config.useTls() && fileConfig.allowPlainHttp())
+                || httpOwner.client().followRedirects() != HttpClient.Redirect.NEVER) {
+            throw new IllegalArgumentException("FILE transport must preserve explicit TLS and redirect policy");
+        }
+        return new FileClient(fileConfig, new FileCoordinatorTransport(routing, executor, config.requestTimeout(),
+                this::addRequestHeaders, fileConfig));
+    }
+
+    /** Exact keyed opening. The caller retains its key for retry after an uncertain response. */
+    public SqlSessionRevisionResponse openSqlSession(SqlSessionOpenRequest request, String idempotencyKey) {
+        var receipt = postNonIdempotent("/v1/sql-sessions", Objects.requireNonNull(request, "open request"),
+                SqlSessionRevisionResponse.class, routing.current(),
+                SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
+        if (receipt == null || receipt.revision() != 0) {
+            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+                    "Open did not return revision zero", -1);
+        }
+        return receipt;
+    }
+
+    /** Current active head. This read does not itself admit a query. */
+    public SqlSessionRevisionResponse getSqlSession(UUID sessionId) {
+        return requireSession(get(sqlSessionPath(sessionId), SqlSessionRevisionResponse.class), sessionId);
+    }
+
+    /** A specific accepted SET operation's immutable assignment receipt. */
+    public SqlSessionRevisionResponse getSqlSessionReceipt(UUID sessionId, UUID queryId) {
+        var path = sqlSessionPath(sessionId) + "/receipts/" + Objects.requireNonNull(queryId, "query ID");
+        return requireSession(get(path, SqlSessionRevisionResponse.class), sessionId);
+    }
+
+    /** Monotonic, idempotent SQL session close. */
+    public void closeSqlSession(UUID sessionId) {
+        var selection = routing.current();
+        var builder = HttpRequest.newBuilder().uri(URI.create(selection.baseUrl() + sqlSessionPath(sessionId)))
+                .timeout(config.requestTimeout()).DELETE().header("Accept", "application/json");
+        addRequestHeaders(builder);
+        var response = executor.executeWithRetry(routing.bind(selection, builder.build()));
+        responseHandler.check(response);
+        if (response.statusCode() != HttpStatusCodes.NO_CONTENT || !response.body().isEmpty()) {
+            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE", "Close requires an empty receipt", -1);
+        }
+    }
+
+    /** Uses an exact durable revision with explicit request overrides, never legacy branch routes. */
+    public SubmitQueryResponse submitSessionQuery(String sql, Map<String, String> overrides,
+            SqlSessionSelection sqlSession, String idempotencyKey) {
+        return submitSessionQuery(sql, overrides, sqlSession, idempotencyKey, routing.current());
+    }
+
+    /** Owner-bound execution handle for a selected durable SQL session. */
+    @Override
+    public QueryExecution beginSessionQuery(String sql, Map<String, String> overrides,
+            SqlSessionSelection sqlSession, String idempotencyKey) {
+        var selection = routing.current();
+        var receipt = submitSessionQuery(sql, overrides, sqlSession, idempotencyKey, selection);
+        return new OwnerQuery(receipt, routing.owner(selection, receipt.ownerEndpoint()));
+    }
+
+    private SubmitQueryResponse submitSessionQuery(String sql, Map<String, String> overrides,
+            SqlSessionSelection sqlSession, String idempotencyKey, EndpointSelector.Selection selection) {
+        if (!branchRoutes.isEmpty()) {
+            throw new IllegalStateException("Selected SQL sessions do not support legacy branch routes");
+        }
+        var request = new SubmitQueryRequest(sql, overrides, Objects.requireNonNull(sqlSession, "SQL session"));
+        return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection,
+                SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
+    }
+
+    private static String sqlSessionPath(UUID sessionId) {
+        return "/v1/sql-sessions/" + Objects.requireNonNull(sessionId, "session ID");
+    }
+
+    private static SqlSessionRevisionResponse requireSession(SqlSessionRevisionResponse receipt, UUID expected) {
+        if (receipt == null || !receipt.sessionId().equals(expected)) {
+            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+                    "SQL session receipt changed identity", -1);
+        }
+        return receipt;
     }
 
     /**
@@ -161,16 +281,10 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json");
         addRequestHeaders(builder);
-        addRouteTicket(builder, routeTicket);
+        LiveQueryStatusTransport.addRouteTicket(builder, routeTicket);
         var request = routing.bind(selection, builder.build());
         HttpResponse<String> response = ownerBound ? executor.execute(request) : executor.executeWithRetry(request);
         return parseCancelOutcome(response, queryId);
-    }
-
-    private static void addRouteTicket(HttpRequest.Builder builder, String routeTicket) {
-        if (routeTicket != null) {
-            builder.header(org.pangrova.common.client.query.QueryOwnerEndpoint.ROUTE_HEADER, routeTicket);
-        }
     }
 
     private CancelOutcome parseCancelOutcome(HttpResponse<String> response, String queryId) {
@@ -203,11 +317,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return expected;
     }
 
-
-
-    /**
-     * Lists all catalogs (top-level namespaces) from the coordinator.
-     */
+    /** Lists all catalogs (top-level namespaces) from the coordinator. */
     public List<String> listCatalogs() {
         var node = get("/v1/namespaces", JsonNode.class);
         return CatalogMetadataParser.parseCatalogs(node);
@@ -219,17 +329,13 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return CatalogMetadataParser.parseSchemas(node, catalog);
     }
 
-    /**
-     * Lists tables in a given namespace (catalog).
-     */
+    /** Lists tables in a given namespace (catalog). */
     public List<MetadataTableIdentifier> listTables(String namespace) {
         var node = get("/v1/namespaces/" + UriComponents.encode(namespace) + "/tables", JsonNode.class);
         return CatalogMetadataParser.parseTables(node);
     }
 
-    /**
-     * Loads table metadata including column information.
-     */
+    /** Loads table metadata including column information. */
     public MetadataTableInfo loadTableMetadata(List<String> namespace, String table) {
         if (namespace == null || namespace.isEmpty() || namespace.stream().anyMatch(
                 part -> part == null || part.isEmpty() || part.contains("\u001f"))) {
@@ -267,6 +373,12 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     @Override
     public ResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
         return resultFetcher.open(endpoint, deadlineEpochMs);
+    }
+
+    /** Streams native Arrow IPC to a caller-owned output using the existing result transport and deadline. */
+    public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs,
+            java.nio.channels.WritableByteChannel output) throws java.io.IOException {
+        return resultFetcher.exportArrowIpc(endpoint, deadlineEpochMs, output);
     }
 
     @Override
@@ -338,27 +450,14 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
 
         private QueryStatusResponse readLive(QueryControlRoute selected, QueryWaitTarget target,
                 long deadlineEpochMillis, boolean wait) {
-            long now = System.currentTimeMillis();
-            if (deadlineEpochMillis <= now) throw statusDeadline(null);
-            long remaining = deadlineEpochMillis == Long.MAX_VALUE ? Long.MAX_VALUE : deadlineEpochMillis - now;
-            long configuredMillis = config.requestTimeout().toMillis();
-            long requestMillis = Math.min(configuredMillis, remaining);
-            boolean followVersion = target == QueryWaitTarget.NEXT_VERSION;
-            long waitMillis = !wait || (followVersion && version == null) ? 0
-                    : Math.min(QueryStatusResponse.MAX_WAIT_MILLIS, requestMillis / 2);
-            String path = "/v1/query/" + receipt.queryId() + "/state?afterVersion="
-                    + (version == null ? 0 : version) + "&waitMs=" + waitMillis;
-            if (!followVersion) path += "&until=" + target.name();
-            var builder = HttpRequest.newBuilder(URI.create(selected.selection().baseUrl() + path))
-                    .timeout(Duration.ofMillis(Math.max(1, requestMillis))).GET()
-                    .header("Accept", "application/json")
-                    .header("X-Pangrova-Query-Observer", observer);
-            addRequestHeaders(builder);
-            addRouteTicket(builder, selected.ticket());
-            var response = executeObservation(selected.selection(), builder, remaining);
+            var request = liveStatus.request(selected.selection(), selected.ticket(),
+                    new LiveQueryStatusTransport.Identity(receipt.queryId(), observer, version),
+                    target, deadlineEpochMillis, wait);
+            var response = executeObservation(selected.selection(), request.request(), request.remaining());
             responseHandler.check(response);
-            var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class, "GET " + path);
-            if (!hasCoherentLiveStatus(status)) {
+            var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class,
+                    "GET " + request.path());
+            if (!LiveQueryStatusTransport.coherent(status, receipt.queryId(), version)) {
                 throw new PangrovaProtocolException("QUERY_STATUS_INVALID",
                         "Owner status identity, version, drain evidence or disposition mismatched",
                         response.statusCode());
@@ -397,8 +496,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                     .timeout(Duration.ofMillis(Math.max(1, Math.min(config.requestTimeout().toMillis(), remaining))))
                     .GET().header("Accept", "application/json");
             addRequestHeaders(builder);
-            addRouteTicket(builder, signedReceipt());
-            var response = executeObservation(selected, builder, remaining);
+            LiveQueryStatusTransport.addRouteTicket(builder, signedReceipt());
+            var response = executeObservation(selected, builder.build(), remaining);
             responseHandler.check(response);
             var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class, "GET " + path);
             if (!receipt.queryId().equals(status.queryId()) || !status.recovered()) {
@@ -423,11 +522,12 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         }
 
         private HttpResponse<String> executeObservation(EndpointSelector.Selection selected,
-                HttpRequest.Builder builder, long remaining) {
+                HttpRequest request, long remaining) {
             try {
-                return executor.execute(routing.bind(selected, builder.build()));
+                return executor.execute(routing.bind(selected, request));
             } catch (PangrovaConnectionException failure) {
-                if ("REQUEST_TIMEOUT".equals(failure.errorCode()) && remaining <= config.requestTimeout().toMillis()) {
+                if (deadlineLimitedObservationTimeout(failure.errorCode(), remaining,
+                        config.requestTimeout(), config.connectTimeout())) {
                     throw statusDeadline(failure);
                 }
                 throw failure;
@@ -442,17 +542,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             return receipt.ownerEndpoint() == null ? null : receipt.ownerEndpoint().routeTicket();
         }
 
-        private boolean hasCoherentLiveStatus(QueryStatusResponse status) {
-            return receipt.queryId().equals(status.queryId())
-                    && status.version() != null
-                    && status.version() >= 0
-                    && status.drained() != null
-                    && (version == null || status.version() >= version);
-        }
-
         private PangrovaConnectionException statusDeadline(Throwable cause) {
-            return new PangrovaConnectionException("QUERY_STATUS_DEADLINE_EXCEEDED",
-                    "Query deadline exceeded waiting for state queryId=" + receipt.queryId(), cause);
+            return LiveQueryStatusTransport.statusDeadline(receipt.queryId(), cause);
         }
 
         @Override
@@ -494,6 +585,18 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         }
     }
 
+    // The JDK can report a request-deadline timeout during connection setup as
+    // HttpConnectTimeoutException. Preserve a genuinely shorter connect timeout.
+    static boolean deadlineLimitedObservationTimeout(String errorCode, long remaining,
+            Duration requestTimeout, Duration connectTimeout) {
+        if (remaining > requestTimeout.toMillis()) return false;
+        return switch (errorCode) {
+            case "REQUEST_TIMEOUT" -> true;
+            case "CONNECTION_TIMEOUT" -> remaining <= connectTimeout.toMillis();
+            default -> false;
+        };
+    }
+
     private static boolean canFailOver(PangrovaClientException failure) {
         return failure instanceof PangrovaConnectionException && switch (failure.errorCode()) {
             case "CONNECTION_TIMEOUT", "REQUEST_TIMEOUT", "CONNECTION_REFUSED",
@@ -505,16 +608,16 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     // ---- internal HTTP helpers ----
 
     private <T> T postNonIdempotent(String path, Object body, Class<T> responseType,
-                                   EndpointSelector.Selection selection) {
+            EndpointSelector.Selection selection, String explicitKey) {
         byte[] bodyBytes = serializeBody(body, path);
-        String requestId = java.util.UUID.randomUUID().toString();
+        String requestId = UUID.randomUUID().toString();
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(URI.create(selection.baseUrl() + path))
                 .timeout(config.requestTimeout())
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bodyBytes))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
-                .header("Idempotency-Key", requestId)
+                .header("Idempotency-Key", explicitKey == null ? requestId : explicitKey)
                 .header("X-Pangrova-Request-Id", requestId);
         addRequestHeaders(builder);
         HttpResponse<String> response = executor.execute(routing.bind(selection, builder.build()));

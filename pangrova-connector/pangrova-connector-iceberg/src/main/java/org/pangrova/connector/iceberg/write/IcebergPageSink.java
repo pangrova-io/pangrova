@@ -16,14 +16,30 @@ import java.util.StringJoiner;
  *
  * <p>For unpartitioned tables, writes a single data file. For partitioned
  * tables, buffers records and writes one data file per partition so that
- * each file carries correct partition metadata for pruning and overwrite.
+ * each file carries correct partition metadata for pruning and overwrite.</p>
  */
 public final class IcebergPageSink extends AbstractIcebergPageSink {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergPageSink.class);
+    private final boolean typedEmptyCompletion;
 
     public IcebergPageSink(IcebergWriteContext ctx) {
+        this(ctx, false);
+    }
+
+    private IcebergPageSink(IcebergWriteContext ctx, boolean typedEmptyCompletion) {
         super(ctx);
+        this.typedEmptyCompletion = typedEmptyCompletion;
+    }
+
+    static IcebergPageSink forCdcAppend(IcebergWriteContext ctx) {
+        return new IcebergPageSink(ctx, true);
+    }
+
+    /** Internal Worker exact pre-issued one-file route; the caller owns its reserved FileIO. */
+    public IcebergPageSink(IcebergWriteContext ctx, String issuedObjectUri) {
+        super(IcebergWriteContext.issuedSingleFile(ctx, issuedObjectUri));
+        this.typedEmptyCompletion = false;
     }
 
     @Override
@@ -44,7 +60,7 @@ public final class IcebergPageSink extends AbstractIcebergPageSink {
                 // a path that was never created. An empty append is a no-op;
                 // never publish that descriptor for the coordinator to commit.
                 LOG.debug("event=unpartitioned_append_empty");
-                return new byte[0];
+                return emptyMetadata();
             }
             LOG.debug("event=append_metadata_collected dataFile={}", dataFile.path());
             return serializeDataFiles(List.of(dataFile));
@@ -56,12 +72,18 @@ public final class IcebergPageSink extends AbstractIcebergPageSink {
     private byte[] collectPartitionedMetadata() {
         if (!hasPartitionedData()) {
             LOG.debug("event=partitioned_append_empty");
-            return new byte[0];
+            return emptyMetadata();
         }
 
         List<DataFile> dataFiles = closeAndCollectPartitionFiles();
         LOG.debug("event=partitioned_append_metadata_collected partitions={}", dataFiles.size());
         return serializeDataFiles(dataFiles);
+    }
+
+    private byte[] emptyMetadata() {
+        // A CDC range can be fully traversed with no visible rows. Its actual
+        // append sink distinguishes a completed empty array from no completion.
+        return typedEmptyCompletion ? serializeDataFiles(List.of()) : new byte[0];
     }
 
     /**

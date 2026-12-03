@@ -13,7 +13,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  *
  * <p>A materialization runs as its definer, so the definer's row filters and
  * column masks determine the materialized rows. The evaluator captures those
- * policies at planning time and proves they did not change before publication.
+ * policies at planning time and proves they did not change before publication.</p>
  */
 @Experimental
 public interface PolicyEvaluator {

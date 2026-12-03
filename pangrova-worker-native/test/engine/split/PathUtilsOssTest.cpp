@@ -8,9 +8,10 @@
 namespace pangrova::split {
 namespace {
 
-TEST(PathUtilsOssTest, NormalizeOssToS3) {
-  EXPECT_EQ(normalizeToS3Uri("oss://bucket/data/file.parquet"),
-            "s3://bucket/data/file.parquet");
+TEST(PathUtilsOssTest, RejectOssInsteadOfAliasingToS3) {
+  EXPECT_THROW(normalizeToS3Uri("oss://bucket/data/file.parquet"), std::invalid_argument);
+  EXPECT_THROW(normalizeToS3Uri("OSS://bucket/file"), std::invalid_argument);
+  EXPECT_THROW(normalizeToS3Uri("oSs:bucket"), std::invalid_argument);
 }
 
 TEST(PathUtilsOssTest, NormalizeCosToS3) {
@@ -39,9 +40,9 @@ TEST(PathUtilsOssTest, EmptyStringUnchanged) {
   EXPECT_EQ(normalizeToS3Uri(""), "");
 }
 
-TEST(PathUtilsOssTest, OssWithNestedPath) {
-  EXPECT_EQ(normalizeToS3Uri("oss://my-bucket/warehouse/db/table/part-0.parquet"),
-            "s3://my-bucket/warehouse/db/table/part-0.parquet");
+TEST(PathUtilsOssTest, RejectNestedOssPath) {
+  EXPECT_THROW(normalizeToS3Uri("oss://my-bucket/warehouse/db/table/part-0.parquet"),
+      std::invalid_argument);
 }
 
 TEST(PathUtilsOssTest, StripFilePrefixStillWorks) {
@@ -79,8 +80,7 @@ TEST(PathUtilsOssTest, RejectNonlocalUri) {
 TEST(PathUtilsOssTest, MetadataObjectPathPreservesS3AndDecodesLocalFile) {
   EXPECT_EQ(metadataObjectPath("s3://bucket/manifest.avro"),
       "s3://bucket/manifest.avro");
-  EXPECT_EQ(metadataObjectPath("oss://bucket/manifest.avro"),
-      "s3://bucket/manifest.avro");
+  EXPECT_THROW(metadataObjectPath("oss://bucket/manifest.avro"), std::invalid_argument);
   EXPECT_EQ(metadataObjectPath("file:/tmp/iceberg%20warehouse/manifest.avro"),
       "/tmp/iceberg warehouse/manifest.avro");
   EXPECT_THROW(metadataObjectPath("file:/tmp/bad%2"), std::invalid_argument);

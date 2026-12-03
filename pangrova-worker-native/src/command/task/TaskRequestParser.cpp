@@ -1,7 +1,9 @@
 // Deserializes the canonical v2 TaskRequest into Native executor configuration.
 #include "command/task/TaskRequestParser.h"
-#include "engine/resource/WorkerStorageBinding.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/split/PathUtils.h"
+#include "engine/split/ExactSourceReadGate.h"
+#include "engine/split/ExactSourceIdentity.h"
 #include "velox/common/config/Config.h"
 #include "command/task/PhysicalWriteAdmission.h"
 #include "command/task/WorkerLocalCopyInput.h"
@@ -26,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include <folly/json.h>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
@@ -38,6 +41,8 @@
 
 #include "pangrova/protocol/v2/connector.pb.h"
 #include "pangrova/protocol/v2/task.pb.h"
+#include "pangrova/protocol/v2/plan_extension.pb.h"
+#include "substrait/plan.pb.h"
 
 namespace pangrova::jni {
 
@@ -671,6 +676,13 @@ void parseSchemaEvolution(
 }
 
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request) {
+  // The ordinary DWIO path opens current keys and caches by path. It cannot
+  // honor an exact provider revision, even if the file length still matches.
+  if (pangrova::split::requiresExactSourceReader(split) &&
+      (request.task_kind() != proto::TASK_KIND_READ || !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
+       split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3)) {
+    throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
+  }
   if (split.split_id().empty() || split.connector_id().empty() ||
       split.source_id().empty() || split.source_snapshot().empty() ||
       split.data_object_id().empty() ||
@@ -736,7 +748,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         detail.system_table().iceberg_manifest_list_length() != 0 ||
         !detail.system_table().iceberg_manifest_list_sha256().empty() ||
         detail.system_table().iceberg_child_spec_id() != 0 ||
-        detail.system_table().iceberg_child_content() != 0)) {
+        detail.system_table().iceberg_child_content() != 0 ||
+        detail.system_table().iceberg_readable_metric_fields_size() != 0)) {
       throw std::runtime_error("Non-Iceberg files split has child manifest identity");
     }
     if (!paimonFiles && detail.system_table().has_paimon_files()) {
@@ -841,6 +854,16 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         config.system_table_iceberg_manifest_list_sha256 =
             system.iceberg_manifest_list_sha256();
         config.system_table_iceberg_child_spec_id = system.iceberg_child_spec_id();
+        std::unordered_set<int32_t> metricIds;
+        std::unordered_set<std::string> metricNames;
+        for (const auto& field : system.iceberg_readable_metric_fields()) {
+          if (field.source_field_id() <= 0 || field.name().empty() || field.iceberg_type().empty() ||
+              !metricIds.insert(field.source_field_id()).second || !metricNames.insert(field.name()).second) {
+            throw std::runtime_error("Invalid Iceberg readable metric source field");
+          }
+          config.system_table_iceberg_metric_fields.push_back(
+              {field.source_field_id(), field.name(), field.iceberg_type()});
+        }
         config.system_table_iceberg_child_content = system.iceberg_child_content();
         config.system_table_iceberg_partition_specs = parseManifestPartitionSpecs(system);
         if (std::none_of(config.system_table_iceberg_partition_specs.begin(),
@@ -855,7 +878,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       {
         const auto& system = detail.system_table();
         const auto& context = system.paimon_files();
-        if (split.connector_id() != "paimon" || !split.source_id().ends_with("$files") ||
+        const bool partitions = split.source_id().ends_with("$partitions");
+        if (split.connector_id() != "paimon" || (!partitions && !split.source_id().ends_with("$files")) ||
             split.data_object_id() != split.opaque_location() ||
             split.partition_values_size() != 0 || system.snapshot_id() == 0 ||
             system.snapshot_id() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -866,6 +890,13 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
             split.source_snapshot() != context.snapshot().uri() ||
             split.source_snapshot() == split.opaque_location() || context.ByteSizeLong() > 64 * 1024 * 1024) {
           throw std::runtime_error("Paimon files split identity or kind mismatch");
+        }
+        for (const auto& schema : context.schemas()) {
+          const auto declaration = folly::parseJson(schema.schema_json());
+          const auto* naming = declaration.isObject() ? declaration.get_ptr("partitionDefaultName") : nullptr;
+          if (!declaration.isObject() || (naming != nullptr) != partitions || (naming && !naming->isString())) {
+            throw std::runtime_error("Paimon manifest projection differs from its selected metadata relation");
+          }
         }
         config.system_table = split::SystemTableKind::PAIMON_FILES;
         config.system_table_snapshot_id = system.snapshot_id();
@@ -1254,6 +1285,31 @@ void validateArtifactWrite(
     throw std::runtime_error(
         "OperatorBinding output artifact identity, format or fencing is incomplete");
   }
+  if (output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_UNSPECIFIED &&
+      (output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+       output.artifact_type() != "TABULAR_EXPORT" ||
+       output.work_kind() != proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION ||
+       output.execution_kind() != proto::ARTIFACT_EXECUTION_KIND_EXPORT ||
+       !output.has_storage_authority() || !output.encryption_key_ref().empty())) {
+    throw std::runtime_error("Invalid ordered tabular output cohort admission");
+  }
+  if (output.has_tabular_output_schema() !=
+      (output.tabular_output_cohort() == proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)) {
+    throw std::runtime_error("Ordered tabular export requires its exact frozen output schema");
+  }
+  if (output.has_tabular_output_schema()) {
+    const auto serialized = output.tabular_output_schema().SerializeAsString();
+    const auto digest = hex(sha256(serialized.data(), serialized.size()));
+    if (output.dependencies_size() != 2 ||
+        output.dependencies(0).kind() != "SOURCE_SNAPSHOT" ||
+        output.dependencies(0).id() != output.source_id() ||
+        output.dependencies(0).version() != output.source_snapshot() ||
+        output.dependencies(1).kind() != "TABULAR_OUTPUT_SCHEMA" ||
+        output.dependencies(1).id() != "named-struct-v1" ||
+        output.dependencies(1).version() != digest) {
+      throw std::runtime_error("Frozen tabular output schema is not bound to exact dependency provenance");
+    }
+  }
   std::unordered_set<std::string> expected_source_ids;
   const bool source_map = output.work_kind() ==
       proto::ARTIFACT_WORK_KIND_SOURCE_MAP;
@@ -1472,6 +1528,15 @@ void validateOperatorBindings(
       }
       validateArtifactWrite(
           binding.output_artifact(), policy, request.attempt(), request);
+      if (binding.output_artifact().has_storage_authority()) {
+        const auto& output = binding.output_artifact();
+        if (output.artifact_type() != "TABULAR_EXPORT") {
+          throw std::runtime_error("Scoped storage authority is currently supported only for TABULAR_EXPORT");
+        }
+        config.artifact_output_storage_binding = resource::resolveArtifactStorage(
+            request.worker_local_storage_bindings(), output.storage_authority(),
+            request.security().tenant_id(), output.staging_uri(), true);
+      }
       const auto kind = binding.output_artifact().work_kind();
       const bool source_map = kind == proto::ARTIFACT_WORK_KIND_SOURCE_MAP;
       const bool relational_partition = kind == proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
@@ -1704,7 +1769,7 @@ executor::WriteConfigInfo parseWriteOptions(
         "Lance output operation does not match canonical write_mode");
   }
 
-  executor::WriteConfigInfo::LanceOutputBinding binding;
+  executor::WriteConfigInfo::LanceWriteTarget binding;
   binding.dataset_uri = lance.dataset_uri();
   binding.operation = lance.operation();
   binding.expected_read_version = lance.expected_read_version();
@@ -1929,13 +1994,25 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
   std::unordered_set<std::string> manifest_partitions;
   std::unordered_map<const proto::ObjectStoreExecutionBinding*,
       std::shared_ptr<const facebook::velox::config::ConfigBase>> s3_read_configs;
+  std::unordered_map<const proto::ObjectStoreExecutionBinding*,
+      std::shared_ptr<const proto::ObjectStoreExecutionBinding>> exact_storage;
   for (const auto& split : request.splits()) {
     if (!split_ids.emplace(split.split_id()).second) {
       throw std::runtime_error("TaskRequest contains duplicate DataSplit split_id");
     }
     auto parsed = parseSplit(split, request);
     const auto& detail = split.file_detail();
-    if (split.has_catalog() && parsed.file_format != split::FileFormatType::LANCE
+    if (split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) {
+      const auto source = pangrova::split::requireExactSourceIdentity(split);
+      const auto& tenant = request.security().tenant_id();
+      const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), tenant, source.table_root);
+      (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
+      auto [binding, inserted] = exact_storage.try_emplace(&storage);
+      if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);
+      parsed.exact_source = std::make_shared<const pangrova::split::ExactSourceReadContext>(
+          split, binding->second, request.deadline_epoch_ms());
+    } else if (split.has_catalog() && parsed.file_format != split::FileFormatType::LANCE
         && split::normalizeToS3Uri(parsed.file_path).starts_with("s3://")) {
       const auto& storage = pangrova::resource::requireWorkerLocalStorage(
           request.worker_local_storage_bindings(), split.catalog(), request.security().tenant_id(), parsed.file_path);
@@ -2037,6 +2114,38 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
     if (config.is_result_task && config.resource_limit.max_shuffle_buffer_bytes <= 0) {
       throw std::runtime_error(
           "Serialized output requires a positive serialized-buffer grant");
+    }
+  }
+  config.training_read_admitted =
+      request.task_kind() == proto::TASK_KIND_READ && config.is_result_task &&
+      !request.execution_options().has_write() && !request.execution_options().has_shuffle() &&
+      request.splits_size() == 0 && request.operator_bindings_size() == 0 &&
+      request.exchange_inputs_size() == 0 && request.initial_runtime_filters_size() == 0 &&
+      request.build_key_ordinals_size() == 0 && !request.has_cdc_ingest() &&
+      !request.has_worker_local_copy_input() &&
+      config.resource_limit.max_object_store_read_bytes > 0 &&
+      config.resource_limit.max_memory_bytes > 0;
+  if (config.training_read_admitted && request.worker_local_storage_bindings_size() > 0) {
+    substrait::Plan plan;
+    if (!plan.ParseFromString(request.substrait_plan())) {
+      throw std::runtime_error("Invalid Native result plan");
+    }
+    proto::RelationDetailEnvelope envelope;
+    if (plan.relations_size() == 1 && plan.relations(0).has_root() &&
+        plan.relations(0).root().input().has_extension_leaf() &&
+        plan.relations(0).root().input().extension_leaf().detail().UnpackTo(&envelope) &&
+        envelope.has_training_read() && envelope.training_read().has_storage_authority()) {
+      const auto& read = envelope.training_read();
+      for (const auto& range : read.object_ranges()) {
+        auto resolved = resource::resolveArtifactStorage(request.worker_local_storage_bindings(),
+            read.storage_authority(), request.security().tenant_id(),
+            range.object().opaque_uri(), false);
+        if (!config.training_read_storage_binding.empty() &&
+            config.training_read_storage_binding != resolved) {
+          throw std::runtime_error("Training read spans incompatible storage authorities");
+        }
+        config.training_read_storage_binding = std::move(resolved);
+      }
     }
   }
   if (request.result_column_types_size() > 0 && !config.is_result_task) {

@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap.config;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import org.pangrova.observability.sdk.config.ObservabilityConfig;
 
 import org.pangrova.config.enums.ShuffleMode;
@@ -15,7 +17,7 @@ import java.util.Optional;
  * load-balancer VIP (e.g. {@code http://coordinator-lb:8080}), not a single coordinator instance.
  * Task status reports sent by {@code RemoteTaskStatusReporter} are idempotent (keyed by taskId +
  * reportSequence), so routing through a load balancer is safe and ensures reports reach a surviving
- * coordinator after failover.
+ * coordinator after failover.</p>
  *
  * <p><b>httpHost vs advertisedHost</b>: {@code httpHost} ({@code worker.host}) is a <em>bind</em>
  * address and defaults to the wildcard {@code 0.0.0.0}. {@code advertisedHost} ({@code
@@ -23,7 +25,7 @@ import java.util.Optional;
  * {@code shuffleAdvertisedHost} may select a separate route for peer-to-peer Native
  * Flight shuffle, and defaults to {@code advertisedHost}. Never advertise a wildcard
  * bind address — see {@code
- * WorkerHttpBootstrap#resolveAdvertisedHost}.
+ * WorkerHttpBootstrap#resolveAdvertisedHost}.</p>
  */
 public record WorkerBootstrapConfig(
         String workerId,
@@ -46,7 +48,8 @@ public record WorkerBootstrapConfig(
         NativeFunctionConfig nativeFunctionConfig,
         TransportSecurityConfig transportSecurityConfig,
         String admissionStateDirectory,
-        Optional<Path> pluginDirectory) {
+        Optional<Path> pluginDirectory,
+        FileStorageConfig fileStorageConfig) {
     /** Uses only the bundled connector factories. */
     public WorkerBootstrapConfig(
             String workerId,
@@ -68,14 +71,15 @@ public record WorkerBootstrapConfig(
             String shuffleAdvertisedHost,
             NativeFunctionConfig nativeFunctionConfig,
             TransportSecurityConfig transportSecurityConfig,
-            String admissionStateDirectory) {
+            String admissionStateDirectory,
+            FileStorageConfig fileStorageConfig) {
         this(
                 workerId, httpPort, transportPort, coordinatorUrl,
                 heartbeatIntervalMs, observabilityEnabled, observabilityBootstrapConfig, resourceConfig,
                 resultRetentionSeconds, cdcEnabled, registrationRetryConfig, httpHost,
                 internalAuthSecret, shuffleMode, cacheConfig, advertisedHost,
                 shuffleAdvertisedHost, nativeFunctionConfig, transportSecurityConfig, admissionStateDirectory,
-                Optional.empty());
+                Optional.empty(), fileStorageConfig);
     }
 
     private static final int MAX_TCP_PORT = 65_535;
@@ -85,6 +89,7 @@ public record WorkerBootstrapConfig(
 
     public WorkerBootstrapConfig {
         java.util.Objects.requireNonNull(pluginDirectory, "pluginDirectory");
+        java.util.Objects.requireNonNull(fileStorageConfig, "fileStorageConfig");
         checkWorkerId(workerId);
         if (admissionStateDirectory == null || admissionStateDirectory.isBlank()) {
             throw new IllegalArgumentException("admissionStateDirectory must not be blank");
@@ -100,6 +105,10 @@ public record WorkerBootstrapConfig(
         shuffleMode = orDefault(shuffleMode, ShuffleMode.NATIVE);
         cacheConfig = orDefault(cacheConfig, CacheConfig.defaults());
         nativeFunctionConfig = orDefault(nativeFunctionConfig, NativeFunctionConfig.DEFAULT);
+        if (nativeFunctionConfig.configForPlugin("ai-inference").keySet().stream()
+                .anyMatch(FileStorageConfig::isStorageProperty)) {
+            throw new IllegalArgumentException("Native function FILE storage must use shared FileStorageConfig");
+        }
         transportSecurityConfig =
                 orDefault(transportSecurityConfig, TransportSecurityConfig.disabled());
         if (shuffleAdvertisedHost == null || shuffleAdvertisedHost.isBlank()) {
@@ -107,6 +116,19 @@ public record WorkerBootstrapConfig(
         } else {
             shuffleAdvertisedHost = shuffleAdvertisedHost.trim();
         }
+    }
+
+    /** Resolves the actual function consumer view from the one shared FILE storage configuration. */
+    public NativeFunctionConfig nativeFunctionConfigWithStorage() {
+        var provider = fileStorageConfig.providerProperties();
+        if (!nativeFunctionConfig.autoRegister() || provider.isEmpty()) {
+            return nativeFunctionConfig;
+        }
+        var plugins = new java.util.LinkedHashMap<>(nativeFunctionConfig.pluginConfigs());
+        var ai = new java.util.LinkedHashMap<>(nativeFunctionConfig.configForPlugin("ai-inference"));
+        ai.putAll(provider);
+        plugins.put("ai-inference", java.util.Map.copyOf(ai));
+        return new NativeFunctionConfig(true, plugins);
     }
 
     private static void checkWorkerId(String workerId) {
@@ -146,7 +168,8 @@ public record WorkerBootstrapConfig(
                 null,
                 null,
                 NativeFunctionConfig.DEFAULT,
-                TransportSecurityConfig.disabled(), "data/worker-admission");
+                TransportSecurityConfig.disabled(), "data/worker-admission",
+                FileStorageConfig.unconfigured());
     }
 
     /** Mutual-TLS configuration for Native shuffle and result transport. */

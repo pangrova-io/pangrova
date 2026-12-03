@@ -12,7 +12,7 @@ import org.slf4j.LoggerFactory;
 /**
  * Process entry point for the Pangrova Worker.
  *
- * <p>Loads configuration through the {@link PangrovaConfiguration} pipeline:
+ * <p>Loads configuration through the {@link PangrovaConfiguration} pipeline:</p>
  * <ol>
  *   <li>{@code --config path/to/file.yml} CLI arg → YAML file merged with classpath defaults</li>
  *   <li>{@code PANGROVA_*} environment variable overrides</li>
@@ -20,7 +20,7 @@ import org.slf4j.LoggerFactory;
  *   <li>{@link org.pangrova.config.ConfigOption#defaultValue()} fallback</li>
  * </ol>
  *
- * <p>If no {@code --config} argument is provided, defaults are used.
+ * <p>If no {@code --config} argument is provided, defaults are used.</p>
  */
 public final class PangrovaWorkerMain {
 

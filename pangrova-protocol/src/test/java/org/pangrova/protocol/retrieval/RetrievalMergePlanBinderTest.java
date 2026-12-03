@@ -69,7 +69,7 @@ class RetrievalMergePlanBinderTest {
     @Test
     void bindsMatchingOperatorExecutionContract() {
         NamedStruct schema = candidateSchema();
-        RetrievalMergeBinding binding = binding(
+        RetrievalMergeSpec binding = binding(
                 schema, RetrievalMergeStrategy.RRF);
 
         BoundExecutionPlan bound = RetrievalMergePlanBinder.bindExecution(
@@ -88,7 +88,7 @@ class RetrievalMergePlanBinderTest {
                         .COVERAGE_POLICY_REQUIRE_COMPLETE);
         assertThat(operator.getExecutionPolicy().getApproximation().getCandidateLimit())
                 .isEqualTo(binding.sources().stream()
-                        .mapToLong(RetrievalMergeBinding.Source::candidateLimit)
+                        .mapToLong(RetrievalMergeSpec.Source::candidateLimit)
                         .sum());
         assertThat(operator.getExecutionPolicy().getApproximation().getExactRescoreLimit())
                 .isEqualTo(binding.outputLimit());
@@ -126,7 +126,7 @@ class RetrievalMergePlanBinderTest {
     @Test
     void rejectsPartialNonSingletonAndSchemaDrift() {
         NamedStruct schema = candidateSchema();
-        RetrievalMergeBinding binding = binding(schema, RetrievalMergeStrategy.RRF);
+        RetrievalMergeSpec binding = binding(schema, RetrievalMergeStrategy.RRF);
         assertThatThrownBy(() -> RetrievalMergePlanBinder.bind(
                 exchangePlan(schema, false, ExchangeDistribution.EXCHANGE_DISTRIBUTION_SINGLETON),
                 binding, "merge"))
@@ -147,9 +147,9 @@ class RetrievalMergePlanBinderTest {
                 .hasMessageContaining("schema differs");
     }
 
-    private static RetrievalMergeBinding binding(
+    private static RetrievalMergeSpec binding(
             NamedStruct schema, RetrievalMergeStrategy strategy) {
-        return new RetrievalMergeBinding(
+        return new RetrievalMergeSpec(
                 strategy,
                 1,
                 2,
@@ -158,12 +158,12 @@ class RetrievalMergePlanBinderTest {
                 2,
                 60,
                 List.of(
-                        new RetrievalMergeBinding.Source(
+                        new RetrievalMergeSpec.Source(
                                 "vector",
                                 ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                                 0.7,
                                 40),
-                        new RetrievalMergeBinding.Source(
+                        new RetrievalMergeSpec.Source(
                                 "text",
                                 ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
                                 0.3,

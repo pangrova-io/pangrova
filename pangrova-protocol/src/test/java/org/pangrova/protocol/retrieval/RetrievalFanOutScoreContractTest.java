@@ -45,17 +45,17 @@ class RetrievalFanOutScoreContractTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("ordinal is out of bounds");
     }
 
-    private static RetrievalFanOutBinding sources(Type score, int ordinal, boolean bm25) {
+    private static RetrievalFanOutSpec sources(Type score, int ordinal, boolean bm25) {
         var schema = NamedStruct.newBuilder().addNames("id").addNames("score")
                 .setStruct(Type.Struct.newBuilder().addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
                         .setNullability(Type.Nullability.NULLABILITY_REQUIRED))).addTypes(score)).build();
-        var first = RetrievalTopKBinding.exact(ordinal, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
+        var first = RetrievalTopKSpec.exact(ordinal, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                 List.of(0), schema.toByteArray());
-        var second = bm25 ? RetrievalTopKBinding.artifact(ordinal, 10,
+        var second = bm25 ? RetrievalTopKSpec.artifact(ordinal, 10,
                 ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER, List.of(0), schema.toByteArray(),
-                new RetrievalTopKBinding.PublishedGenerationInput("table", BuiltInCapabilityCatalog.bm25RetrievalPlanRef(),
+                new RetrievalTopKSpec.PublishedGenerationInput("table", BuiltInCapabilityCatalog.bm25RetrievalPlanRef(),
                         List.of(), ArtifactBinding.getDefaultInstance(), "profile", 10, 1.0, 10)) : first;
-        return new RetrievalFanOutBinding(List.of(new RetrievalFanOutBinding.Source("first", first),
-                new RetrievalFanOutBinding.Source("second", second)));
+        return new RetrievalFanOutSpec(List.of(new RetrievalFanOutSpec.Source("first", first),
+                new RetrievalFanOutSpec.Source("second", second)));
     }
 }

@@ -21,7 +21,7 @@ import java.util.UUID;
  *
  * <p>Comparable values are encoded with a type tag byte:
  * 0=null, 1=String, 2=Integer, 3=Long, 4=Double, 5=Float, 6=Short, 7=Byte,
- * 8=BigDecimal, 9=BigInteger, 10=UUID, 11=complete composite index key.
+ * 8=BigDecimal, 9=BigInteger, 10=UUID, 11=complete composite index key.</p>
  */
 public final class SerdeCodec {
 

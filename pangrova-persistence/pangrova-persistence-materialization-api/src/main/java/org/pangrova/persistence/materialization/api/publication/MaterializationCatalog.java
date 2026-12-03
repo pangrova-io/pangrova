@@ -14,7 +14,7 @@ import org.pangrova.materialization.api.domain.TenantId;
  *
  * <p>The catalog is a cache, never the authority. Every entry is derived from
  * the durable repository and carries the registry epoch; plan and result caches
- * must include the epoch in their keys so publication or drop invalidates them.
+ * must include the epoch in their keys so publication or drop invalidates them.</p>
  */
 @Experimental
 public interface MaterializationCatalog {

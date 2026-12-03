@@ -14,7 +14,7 @@ import org.pangrova.shuffle.api.enums.ShuffleCapability;
  * deployment guarantees and the evidence for the particular exchange. An uncommitted exchange,
  * expired retention or an unselected attempt cannot acquire a guarantee from a provider name,
  * local disk, PUSH/PULL transport or this value alone. This value owns no state machine, lease,
- * credential or resource and is not a commit receipt or a decommission authorization.
+ * credential or resource and is not a commit receipt or a decommission authorization.</p>
  *
  * @param capabilities independently supported guarantees; copied, without null elements
  */

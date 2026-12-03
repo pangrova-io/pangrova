@@ -44,9 +44,20 @@ to discover the file data plane, bounded reads, and file transfer contracts.
 rather than storing the entire file payload in every table row. File access,
 table ingestion, and FILE construction have distinct authority and
 qualification requirements; successful access to a Stage is not proof that
-any file can be loaded directly into any table format.
+any file can be loaded directly into any table format. The
+[multimodal Python walkthrough](../getting-started/clients/multimodal-pilot.md)
+shows governed FILE access, bounded ranges and managed import, with the exact
+acceptance limits.
 
-## 4. Manage changes over time
+## 4. Reuse a versioned Dataset
+
+The development-cohort [Python Dataset reader](../getting-started/clients/python-training.md)
+distinguishes retained snapshot SQL from explicit materialized range delivery.
+Snapshot SQL reopens from the beginning; exact ordinal resume applies only to
+materialized versions. Check the supported source and publication contract
+before treating a Dataset as independently reproducible.
+
+## 5. Manage changes over time
 
 Review [versioning](../sql-reference/versioning.md) for time travel, snapshots,
 and format-specific branches and tags. Use [maintenance](../sql-reference/maintenance.md)

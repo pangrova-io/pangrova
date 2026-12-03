@@ -14,13 +14,16 @@ import org.pangrova.materialization.api.port.SourceSnapshotPinner;
 import org.pangrova.connector.api.materialization.PinnedSource;
 
 /**
- * Reclaims source snapshot holds left behind by settled or expired attempts.
+ * Reclaims only recovery-qualified original physical source snapshot holds.
  *
  * <p>Every physical hold is released before its durable pins leave
  * {@code ACQUIRED}, so a provider or database failure is retried on the next
  * maintenance tick instead of forgetting a live hold. Providers must make
  * {@link SourceSnapshotPinner#unpin} idempotent for the attempt-scoped pin owner
  * because a crash can leave a durable row without a matching physical hold.
+ * No elapsed time or logical attempt state can establish eligibility. Until exact
+ * acquisition and drain are recorded for ordinary source pins, the repository
+ * returns no recovery-qualified holds.</p>
  */
 public final class SourcePinSweeper {
 

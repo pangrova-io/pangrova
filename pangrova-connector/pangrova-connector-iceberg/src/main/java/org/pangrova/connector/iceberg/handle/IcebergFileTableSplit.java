@@ -51,6 +51,7 @@ public record IcebergFileTableSplit(IcebergFileTableHandle selection,
                 .setIcebergChildSpecId(manifest.specId())
                 .setIcebergChildContent(manifest.content());
         system.addAllIcebergPartitionSpecs(list.protocolPartitionSpecs());
+        system.addAllIcebergReadableMetricFields(selection.metricFields());
         FileSplitDetail detail = FileSplitDetail.newBuilder()
                 .setFileFormat(FileFormat.FILE_FORMAT_METADATA_AVRO)
                 .setSystemTable(system)

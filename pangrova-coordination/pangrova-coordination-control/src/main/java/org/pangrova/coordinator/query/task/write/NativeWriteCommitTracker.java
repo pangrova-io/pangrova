@@ -4,8 +4,8 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
-import org.pangrova.common.file.CopyFileCommitBinding;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.common.file.CopyFileCommitClaim;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -77,8 +77,8 @@ public class NativeWriteCommitTracker {
                                      byte[] writeOutputBinding,
                                      WriteAuthorizationReceipt authorizationReceipt,
                                      WriteAllocationIntent allocationIntent,
-                                     CopyFileCommitBinding copyFile,
-                                     CdcSourceIdentity cdcSource) {
+                                     CopyFileCommitClaim copyFile,
+                                     CdcSourceCommitIdentity cdcSource) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(catalogName, "catalogName must not be null");
         checkNotNull(outputHandle, "outputHandle must not be null");
@@ -324,16 +324,16 @@ public class NativeWriteCommitTracker {
         private final byte[] writeOutputBinding;
         private final WriteAuthorizationReceipt authorizationReceipt;
         private final WriteAllocationIntent allocationIntent;
-        private final CopyFileCommitBinding copyFile;
-        private final CdcSourceIdentity cdcSource;
+        private final CopyFileCommitClaim copyFile;
+        private final CdcSourceCommitIdentity cdcSource;
         private final List<byte[]> fragments = new ArrayList<>();
         private volatile long lastUpdateTimeMs;
 
         WriteCommitState(String catalogName, ConnectorOutputTableHandle outputHandle,
                          ConnectorSession session, byte[] writeOutputBinding,
                          WriteAuthorizationReceipt authorizationReceipt,
-                         WriteAllocationIntent allocationIntent, CopyFileCommitBinding copyFile,
-                         CdcSourceIdentity cdcSource) {
+                         WriteAllocationIntent allocationIntent, CopyFileCommitClaim copyFile,
+                         CdcSourceCommitIdentity cdcSource) {
             this.catalogName = catalogName;
             this.outputHandle = outputHandle;
             this.session = session;
@@ -376,9 +376,9 @@ public class NativeWriteCommitTracker {
 
         public WriteAllocationIntent allocationIntent() { return allocationIntent; }
 
-        public CopyFileCommitBinding copyFile() { return copyFile; }
+        public CopyFileCommitClaim copyFile() { return copyFile; }
 
-        public CdcSourceIdentity cdcSource() { return cdcSource; }
+        public CdcSourceCommitIdentity cdcSource() { return cdcSource; }
 
         /**
          * Returns an immutable copy of collected fragments.

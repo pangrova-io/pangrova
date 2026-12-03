@@ -12,7 +12,7 @@ import org.slf4j.LoggerFactory;
  * Controls graceful degradation under resource pressure.
  *
  * <p>When the system is under pressure (memory, CPU, or queue depth exceeding thresholds),
- * this controller:
+ * this controller:</p>
  * <ul>
  *   <li>Rejects new queries with a backpressure signal</li>
  *   <li>Prioritizes already-running queries over new admissions</li>

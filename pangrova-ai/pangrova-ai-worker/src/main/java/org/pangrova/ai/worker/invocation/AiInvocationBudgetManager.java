@@ -60,7 +60,7 @@ final class AiInvocationBudgetManager {
                         capability.capabilityId(),
                         capability.resourceLimits().maxConcurrency());
         try {
-            AiTaskBudget.Binding budgets =
+            AiTaskBudget.BudgetReservation budgets =
                     task.reserveLogical(binding, request, capability, reservation);
             return new AiPhysicalInvocationAdmission(
                     task,

@@ -24,6 +24,10 @@ import org.pangrova.parser.build.antlr.PangrovaSqlParser;
 import org.antlr.v4.runtime.Token;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.parser.api.ast.statement.CreateFeatureViewStatement;
+import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.DescribeTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.RetireTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.MaterializeFeatureViewStatement;
 import org.pangrova.parser.api.ast.statement.PublishFeatureViewStatement;
 
@@ -67,6 +71,40 @@ final class AstFeatureViewBuilder extends PangrovaSqlBaseVisitor<Object> {
                 parent.visitQualifiedName(context.qualifiedName()),
                 parsePositiveLong(context.version, "Feature View version"),
                 AstDdlDmlBuilder.stripQuotes(context.snapshot.getText()));
+    }
+
+    @Override
+    public CreateTrainingDatasetStatement visitCreateTrainingDataset(
+            PangrovaSqlParser.CreateTrainingDatasetContext context) {
+        return new CreateTrainingDatasetStatement(
+                parent.visitQualifiedName(context.qualifiedName()),
+                parsePositiveLong(context.version, "Training Dataset version"),
+                context.EXISTS() != null,
+                AstDdlDmlBuilder.stripQuotes(context.definition.getText()));
+    }
+
+    @Override
+    public PublishTrainingDatasetStatement visitPublishTrainingDataset(
+            PangrovaSqlParser.PublishTrainingDatasetContext context) {
+        return new PublishTrainingDatasetStatement(
+                parent.visitQualifiedName(context.qualifiedName()),
+                parsePositiveLong(context.version, "Training Dataset version"));
+    }
+
+    @Override
+    public DescribeTrainingDatasetStatement visitDescribeTrainingDataset(
+            PangrovaSqlParser.DescribeTrainingDatasetContext context) {
+        return new DescribeTrainingDatasetStatement(
+                parent.visitQualifiedName(context.qualifiedName()),
+                parsePositiveLong(context.version, "Training Dataset version"));
+    }
+
+    @Override
+    public RetireTrainingDatasetStatement visitRetireTrainingDataset(
+            PangrovaSqlParser.RetireTrainingDatasetContext context) {
+        return new RetireTrainingDatasetStatement(
+                parent.visitQualifiedName(context.qualifiedName()),
+                parsePositiveLong(context.version, "Training Dataset version"));
     }
 
     private static long parsePositiveLong(Token token, String label) {

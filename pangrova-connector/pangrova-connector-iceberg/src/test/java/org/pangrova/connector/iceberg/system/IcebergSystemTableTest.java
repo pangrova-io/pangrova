@@ -17,6 +17,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 
@@ -79,7 +82,8 @@ class IcebergSystemTableTest {
 
         TypedRow first = rows.get(0);
         assertThat(first.getLong("snapshot_id")).isEqualTo(testTable.currentSnapshot().snapshotId());
-        assertThat(first.getLong("made_current_at")).isGreaterThan(0);
+        assertThat(first.getTimestamp("made_current_at")).isEqualTo(LocalDateTime.ofInstant(
+                Instant.ofEpochMilli(testTable.history().get(0).timestampMillis()), ZoneOffset.UTC));
     }
 
     @Test

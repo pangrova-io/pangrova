@@ -133,4 +133,20 @@ class PaimonPartitionBucketSplitTest {
     private static PaimonPhysicalFile physicalFile() {
         return new PaimonPhysicalFile("/data/file.parquet", "parquet", 4096, 500, 0);
     }
+
+    @Test
+    void reportsAllLsmFilesButNeverPrunesMergeOrChangelogRowsIndependently() {
+        var a = new PaimonPhysicalFile("a", "parquet", 100, 1, 0);
+        var b = new PaimonPhysicalFile("b", "parquet", 120, 2, 0);
+        var level = new PaimonLsmLevel(0, List.of(new PaimonLsmFile(a, 1, 1, null, List.of(), List.of()),
+                new PaimonLsmFile(b, 2, 3, null, List.of(), List.of())), 3);
+        for (String mode : List.of("APPEND", "PRIMARY_KEY", "CHANGELOG", "INCREMENTAL")) {
+            boolean append = mode.equals("APPEND");
+            var split = new PaimonSplit("events", 0, 3, 0, append ? List.of() : List.of("id"),
+                    "AGGREGATION", "NONE", 3, 0, 0, mode, List.of(level), !append, false, Map.of(),
+                    mode.equals("CHANGELOG"), Map.of(), List.of(), List.of(), a, new PaimonMergePolicy(false, false));
+            assertThat(split.dataFilePaths()).containsExactly("a", "b");
+            assertThat(split.indexPruningFilePaths()).isEqualTo(append ? List.of("a", "b") : List.of());
+        }
+    }
 }

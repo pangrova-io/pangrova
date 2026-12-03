@@ -7,7 +7,7 @@ import org.apache.iceberg.exceptions.CommitStateUnknownException;
  * Contains the table identifier and elapsed time for diagnostics.
  *
  * <p>Interruption does not stop a remote catalog commit. Keep the outcome unknown,
- * preserve staged files, and prohibit automatic retries until reconciliation.
+ * preserve staged files, and prohibit automatic retries until reconciliation.</p>
  */
 public final class CommitTimeoutException extends CommitStateUnknownException {
 

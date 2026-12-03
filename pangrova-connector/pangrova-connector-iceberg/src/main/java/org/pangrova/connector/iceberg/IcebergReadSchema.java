@@ -21,6 +21,17 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
         TableIdentity tableIdentity) {
     private static final int MAX_METADATA_FILES = 1024;
 
+    /** V192 attaches the new current snapshot and its original metadata object in the same JDBC commit. */
+    static IcebergReadSchema fromAcceptedPublication(IcebergTableHandle handle, Table table, TableMetadata captured,
+            Snapshot snapshot) {
+        requireLocation(handle, table);
+        if (snapshot == null || captured.currentSnapshot().snapshotId() != snapshot.snapshotId()) {
+            throw new IllegalStateException("Accepted Iceberg declaration differs from original snapshot");
+        }
+        return selected(selectedSchema(handle, captured, snapshot), Optional.of(Map.copyOf(captured.properties())),
+                captured, null);
+    }
+
     static IcebergReadSchema resolve(IcebergTableHandle handle, Table table) {
         return resolve(handle, table, currentMetadata(table), null);
     }
@@ -33,6 +44,7 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
         if (usesBoundCurrentSchema(handle)) {
             var properties = new java.util.LinkedHashMap<>(handle.properties());
             properties.remove(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY);
+            properties.remove(IcebergAcceptedReads.MEMBERSHIP_PROPERTY);
             return selected(schema, Optional.of(Map.copyOf(properties)), captured, currentSchemaJson);
         }
         if (snapshot == null) {
@@ -46,6 +58,19 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
                     captured, currentSchemaJson);
         }
         return selected(schema, creationProperties(table, snapshot, captured), captured, currentSchemaJson);
+    }
+
+    /**
+     * Older engine summaries capture generated/vector declarations, not FILE properties.
+     * Explicit FILE semantic lookup must independently prove the original adjacent metadata commit.
+     */
+    static IcebergReadSchema resolveFileDeclaration(IcebergTableHandle handle, Table table) {
+        var captured = currentMetadata(table);
+        requireLocation(handle, table);
+        var snapshot = historicalSchemaSnapshot(handle, captured);
+        if (snapshot == null) return resolve(handle, table, captured, null);
+        var schema = selectedSchema(handle, captured, snapshot);
+        return selected(schema, exactCreationProperties(table, snapshot, captured), captured, null);
     }
 
     /** Selects the physical projection after split admission has checked the live snapshot. */
@@ -106,6 +131,11 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
 
     private static Optional<Map<String, String>> creationProperties(Table table, Snapshot snapshot,
             TableMetadata captured) {
+        return exactCreationProperties(table, snapshot, captured).map(IcebergSnapshotDeclarations::properties);
+    }
+
+    private static Optional<Map<String, String>> exactCreationProperties(Table table, Snapshot snapshot,
+            TableMetadata captured) {
         var current = captured;
         String uuid = current.uuid();
         var visited = new HashSet<String>();
@@ -127,7 +157,7 @@ record IcebergReadSchema(Schema schema, String schemaJson, Optional<Map<String, 
             if (predecessor.snapshot(snapshot.snapshotId()) == null) {
                 // Only an adjacent persisted predecessor proves where this snapshot was introduced.
                 // Choosing a file by timestamp or the earliest retained log entry is not sufficient.
-                return Optional.of(IcebergSnapshotDeclarations.properties(current.properties()));
+                return Optional.of(Map.copyOf(current.properties()));
             }
             current = predecessor;
         }

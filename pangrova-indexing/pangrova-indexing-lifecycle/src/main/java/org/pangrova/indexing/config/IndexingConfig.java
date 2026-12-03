@@ -5,7 +5,7 @@ package org.pangrova.indexing.config;
  *
  * <p>Organized as a two-level hierarchy to satisfy the ≤4 constructor params
  * governance rule: {@link RuntimeConfig} groups runtime behavior, and
- * {@link LifecycleConfig} groups lifecycle management.
+ * {@link LifecycleConfig} groups lifecycle management.</p>
  *
  * @param baseIndexPath   root path for index file storage (must not be blank)
  * @param checksumEnabled whether CRC32 checksum verification is enabled

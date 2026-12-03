@@ -1,6 +1,7 @@
 // Typed convertArtifactBuild contract conversion.
 #include "engine/velox/plan/VeloxPlanConverter.h"
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
+#include "engine/velox/plan/CanonicalPlanSchema.h"
 #include "engine/velox/plan/CandidateContractValidation.h"
 
 #include <algorithm>
@@ -48,7 +49,8 @@ std::shared_ptr<const facebook::velox::core::PlanNode>
 VeloxPlanConverter::convertArtifactBuild(
     const pangrova::protocol::v2::ArtifactBuildDetail& detail,
     std::shared_ptr<const facebook::velox::core::PlanNode> input,
-    const facebook::velox::RowTypePtr& input_type) {
+    const facebook::velox::RowTypePtr& input_type,
+    const substrait::NamedStruct& input_schema) {
   using namespace pangrova::protocol::v2;
   const auto& logical_input = logicalNodeType(input);
   if (!artifact_build_context_ || !artifact_build_context_->report_state ||
@@ -106,6 +108,17 @@ VeloxPlanConverter::convertArtifactBuild(
         "VeloxPlanConverter: artifact output binding policy mismatch");
   }
   const auto& output = binding.output_artifact();
+  if (output.tabular_output_cohort() != TABULAR_OUTPUT_COHORT_UNSPECIFIED &&
+      (output.tabular_output_cohort() != TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 ||
+       !is_tabular_export || !output.has_storage_authority() ||
+       artifact_build_context_->storage_binding.empty() ||
+       !artifact_build_context_->read_budget || artifact_build_context_->deadline_epoch_ms <= 0)) {
+    throw std::runtime_error("VeloxPlanConverter: invalid ordered tabular cohort context");
+  }
+  if (output.has_tabular_output_schema() !=
+      (output.tabular_output_cohort() == TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)) {
+    throw std::runtime_error("VeloxPlanConverter: ordered tabular export requires exact frozen schema");
+  }
   const bool source_map = output.work_kind() ==
       ARTIFACT_WORK_KIND_SOURCE_MAP;
   const bool dependency_reduce = output.work_kind() ==
@@ -195,6 +208,22 @@ VeloxPlanConverter::convertArtifactBuild(
     if (renamed) {
       input = std::make_shared<facebook::velox::core::ProjectNode>(
           nextNodeId(), std::move(names), std::move(projections), std::move(input));
+    }
+    if (output.has_tabular_output_schema()) {
+      const auto& frozen = output.tabular_output_schema();
+      const auto fields = schema::fields(frozen);
+      const auto expected = convertNamedStruct(frozen);
+      const auto& actual = input->outputType();
+      if (fields.empty() || expected->names() != actual->names() ||
+          !expected->equivalent(*actual) ||
+          frozen.struct_().SerializeAsString() != input_schema.struct_().SerializeAsString() ||
+          frozen.struct_().nullability() != substrait::Type::NULLABILITY_REQUIRED ||
+          std::any_of(fields.begin(), fields.end(), [](const auto& field) {
+            return !field.descendants.empty() || field.type.has_list() || field.type.has_map() ||
+                field.type.has_struct_();
+          })) {
+        throw std::runtime_error("VeloxPlanConverter: frozen tabular schema differs from sink input");
+      }
     }
   }
   for (const auto& argument : detail.invocation().arguments()) {

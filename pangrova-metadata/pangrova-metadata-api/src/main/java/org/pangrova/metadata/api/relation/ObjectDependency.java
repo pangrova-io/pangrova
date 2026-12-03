@@ -6,7 +6,7 @@ import java.util.Objects;
  * A directed dependency edge: {@code child} depends on {@code parent}.
  *
  * <p>Read it as: "{@code child} requires {@code parent} to function." Dropping
- * {@code parent} without CASCADE breaks {@code child}. Examples:
+ * {@code parent} without CASCADE breaks {@code child}. Examples:</p>
  * <ul>
  *   <li>VIEW {@code analytics.user_summary} -> TABLE {@code raw.users} —
  *       parent is {@code raw.users}, child is {@code analytics.user_summary}.</li>
@@ -15,7 +15,7 @@ import java.util.Objects;
  *   <li>DYNAMIC_TABLE {@code stream.dt_orders} -> STREAM {@code kafka_orders}.</li>
  * </ul>
  *
- * <p>Self-edges are rejected: a non-recursive object cannot depend on itself.
+ * <p>Self-edges are rejected: a non-recursive object cannot depend on itself.</p>
  */
 public record ObjectDependency(ObjectRef parent, ObjectRef child) {
 

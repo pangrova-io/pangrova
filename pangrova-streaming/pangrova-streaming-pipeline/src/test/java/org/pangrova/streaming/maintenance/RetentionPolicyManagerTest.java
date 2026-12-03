@@ -13,6 +13,7 @@
  */
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.MaintenanceOutcome;
 import org.pangrova.streaming.enums.RetentionAction;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -37,9 +38,10 @@ class RetentionPolicyManagerTest {
     }
 
     @Test
-    void enforceRetention_noPolicy_returnsNullResult() {
+    void enforceRetention_noPolicy_returnsSkippedResult() {
         SnapshotExpirationResult result = manager.enforceRetention("unknown_table").join();
-        assertThat(result).isNull();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(result.snapshotsExpired()).isEmpty();
         assertThat(spi.expireCalls.get()).isZero();
     }
 
@@ -52,7 +54,8 @@ class RetentionPolicyManagerTest {
 
         assertThat(result).isNotNull();
         assertThat(result.tableName()).isEqualTo("orders");
-        assertThat(result.snapshotsExpired()).isEqualTo(3);
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
+        assertThat(result.snapshotsExpired()).hasValue(3L);
         assertThat(spi.expireCalls.get()).isEqualTo(1);
         assertThat(spi.lastExpireTable).isEqualTo("orders");
         assertThat(spi.lastExpireDuration).isEqualTo(retention);
@@ -106,7 +109,8 @@ class RetentionPolicyManagerTest {
 
         SnapshotExpirationResult result = manager.enforceRetention("temp").join();
 
-        assertThat(result).isNull();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(result.snapshotsExpired()).isEmpty();
         assertThat(spi.expireCalls.get()).isZero();
     }
 
@@ -134,14 +138,14 @@ class RetentionPolicyManagerTest {
         @Override
         public CompletableFuture<CompactionResult> compactAsync(String tableName) {
             return CompletableFuture.completedFuture(
-                new CompactionResult(tableName, 0, 0, 0L));
+                CompactionResult.completed(tableName, 0, 0, 0L));
         }
 
         @Override
         public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(
                 String tableName, Duration olderThan) {
             return CompletableFuture.completedFuture(
-                new OrphanCleanupResult(tableName, 0, 0L));
+                OrphanCleanupResult.completed(tableName, 0, 0L));
         }
 
         @Override
@@ -155,14 +159,12 @@ class RetentionPolicyManagerTest {
                     new RuntimeException("expiration failed"));
             }
             return CompletableFuture.completedFuture(
-                new SnapshotExpirationResult(tableName, 3));
+                SnapshotExpirationResult.completed(tableName, 3));
         }
 
         @Override
         public MaintenanceStatus getMaintenanceStatus(String tableName) {
-            return statuses.getOrDefault(tableName, new MaintenanceStatus(
-                tableName, 0, 0, 0L, 0, 0, 0L, 0,
-                null, null, null));
+            return statuses.getOrDefault(tableName, MaintenanceStatus.unavailable(tableName));
         }
     }
 }

@@ -70,7 +70,7 @@ public final class LateMaterializationRule {
      * Analyzes a projection list and identifies expressions that should be
      * deferred until after filter evaluation (late materialization candidates).
      *
-     * <p>An expression is a late materialization candidate if it:
+     * <p>An expression is a late materialization candidate if it:</p>
      * <ol>
      *   <li>Contains a FILE-consuming function call, AND</li>
      *   <li>References a FILE type column as input</li>

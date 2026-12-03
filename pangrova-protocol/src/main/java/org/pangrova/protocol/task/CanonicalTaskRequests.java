@@ -173,6 +173,8 @@ public final class CanonicalTaskRequests {
         requireTaskKind(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
+        request.getSplitsList().forEach(split -> org.pangrova.protocol.source.ExactSourceReadContract
+                .requireTaskReaderSupported(split, request.getTaskKind()));
         if (request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST) {
             validateCdcIngest(request);
         } else {
@@ -294,6 +296,7 @@ public final class CanonicalTaskRequests {
         var cdc = request.getCdcIngest();
         if (cdc.getStreamId().isBlank() || cdc.getTenantId().isBlank()
                 || cdc.getSourceOwnershipEpoch().isBlank() || cdc.getSourceProvider().isBlank()
+                || cdc.getSourceIncarnation().isBlank()
                 || cdc.getFormatId().isBlank() || cdc.getTargetTableUuid().isBlank()
                 || cdc.getCommitIntentId().isBlank() || cdc.getBaseSnapshotId() < -1) {
             throw new IllegalArgumentException("CDC ingest task is missing its durable source/write identity");

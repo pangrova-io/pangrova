@@ -48,9 +48,9 @@ public final class ShuffleServerRuntime implements AutoCloseable {
     /** Creates all backends, binds an mTLS listener, and starts accepting RPCs. */
     public static ShuffleServerRuntime start(ShuffleServiceConfig config) throws IOException {
         PostgresShuffleStore metadata = PostgresShuffleStore.create(config.database());
-        S3ShuffleObjectStorage objects = null;
+        FilesystemShuffleStorage objects = null;
         try {
-            objects = S3ShuffleObjectStorage.create(config.objectStorage());
+            objects = FilesystemShuffleStorage.create(config.objectStorage());
             metadata.requireObjectNamespace(config.objectStorage());
             ShuffleServiceEngine engine = new ShuffleServiceEngine(config, metadata,
                     metadata.batchStore(), objects,

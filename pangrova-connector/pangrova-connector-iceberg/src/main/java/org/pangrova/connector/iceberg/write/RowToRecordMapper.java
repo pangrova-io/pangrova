@@ -23,9 +23,9 @@ import java.util.Set;
  * (see F-ICEBERG-08). That hid common authoring bugs — typo'd column names,
  * accidentally dropped projections, schema drift after evolution — behind
  * silent NULL writes. This mapper instead validates the column set <em>once</em>
- * (at the first page) and rejects clearly-broken inputs early.
+ * (at the first page) and rejects clearly-broken inputs early.</p>
  *
- * <p>Validation rules (depend on {@link IcebergWriteOptions#strictColumnMapping()}):
+ * <p>Validation rules (depend on {@link IcebergWriteOptions#strictColumnMapping()}):</p>
  * <ul>
  *   <li><b>Strict (default):</b> extra source columns → fail; missing required
  *       (NOT NULL) target columns → fail; missing nullable target columns →
@@ -38,9 +38,9 @@ import java.util.Set;
  *
  * <p>Field IDs from the target schema are recorded for diagnostics so that
  * post-rename schemas surface clearly in error messages even though source
- * rows do not currently carry IDs.
+ * rows do not currently carry IDs.</p>
  *
- * <p>The mapper is single-threaded (one per page sink instance).
+ * <p>The mapper is single-threaded (one per page sink instance).</p>
  */
 final class RowToRecordMapper {
 
@@ -155,7 +155,7 @@ final class RowToRecordMapper {
      *
      * <p>Per-row safety net: if a row drops a column that was present in the
      * validating page (e.g. a malformed batch from a buggy upstream), that
-     * column is treated as missing — required → fail, nullable → NULL.
+     * column is treated as missing — required → fail, nullable → NULL.</p>
      */
     GenericRecord toRecord(TypedRow row) {
         if (!validated) {

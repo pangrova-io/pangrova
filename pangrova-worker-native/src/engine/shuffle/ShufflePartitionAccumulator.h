@@ -40,17 +40,26 @@ class ShufflePartitionAccumulator {
       facebook::velox::RowVectorPtr source_vector,
       std::vector<facebook::velox::vector_size_t> row_indices);
 
+  // Retain an input batch without allocating an identity row-index array.
+  bool accumulateAll(
+      int32_t partition_id, facebook::velox::RowVectorPtr source_vector);
+
   // Flush all remaining accumulated rows. Called at task completion.
   // Returns false if any push timed out.
   bool flushAll(facebook::velox::memory::MemoryPool* pool);
 
  private:
+  bool append(
+      int32_t partition_id,
+      facebook::velox::RowVectorPtr source_vector,
+      std::vector<facebook::velox::vector_size_t> row_indices);
+
   // Serialize and push a single partition's accumulated rows.
-  // Caller must hold mutex_.
+  // Caller must hold the corresponding partition mutex.
   bool flushPartition(int32_t partition_id,
                       facebook::velox::memory::MemoryPool* pool);
 
-  bool pushPages(int32_t partition_id, std::vector<SerializedShuffleSlice> pages);
+  bool pushVector(int32_t partition_id, const facebook::velox::RowVectorPtr& selected);
 
   // Per-partition accumulation state.
   struct PartitionBuffer {
@@ -58,6 +67,7 @@ class ShufflePartitionAccumulator {
     // Multiple vectors may be accumulated when rows come from
     // different consumer callback invocations.
     std::vector<facebook::velox::RowVectorPtr> vectors;
+    // An empty index vector is the deliberate full-source selection.
     std::vector<std::vector<facebook::velox::vector_size_t>> indices;
     int64_t total_rows = 0;
   };

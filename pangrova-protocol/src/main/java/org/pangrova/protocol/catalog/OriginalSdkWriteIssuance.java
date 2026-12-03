@@ -1,0 +1,47 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+
+import java.util.HexFormat;
+
+/** Exact original file allocated before SDK Worker dispatch, independent of final commit fingerprint. */
+@Internal
+public interface OriginalSdkWriteIssuance {
+    String format();
+    SourceCatalogDeployment deployment();
+    String tenant();
+    String qualifiedTable();
+    long baseSnapshot();
+    StorageType provider();
+    CatalogObjectMembership.Scope scope();
+    String outputHandleSha256();
+    String uri();
+    String executionId();
+    String taskId();
+    String generation();
+    String allocationSha256();
+    boolean matchesOriginalOwner(String ownerId, String ownerIncarnation, long fencingToken);
+    boolean matchesCanonicalSeal(byte[] original);
+
+    /** Verifies the persisted original connector handle, without exposing its transport message. */
+    static String originalOutputHandleSha256(byte[] encoded) {
+        try {
+            var binding = WriteOutputBinding.parseFrom(encoded);
+            if (!binding.hasConnector() || !binding.getConnector().hasOutputHandle()) {
+                throw new IllegalArgumentException("Original SDK worker handle unavailable");
+            }
+            var output = binding.getConnector().getOutputHandle();
+            if (!ProtocolChecksums.sha256(output.getPayload()).equals(output.getPayloadChecksum())) {
+                throw new IllegalArgumentException("Original SDK worker handle digest differs");
+            }
+            return HexFormat.of().formatHex(output.getPayloadChecksum().getDigest().toByteArray());
+        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
+            throw new IllegalArgumentException("Malformed original SDK worker handle", invalid);
+        }
+    }
+
+}

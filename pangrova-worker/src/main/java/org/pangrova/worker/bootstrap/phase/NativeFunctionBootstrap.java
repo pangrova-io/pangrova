@@ -24,17 +24,17 @@ import java.util.ServiceLoader;
  * them with the native execution engine.
  *
  * <p>This phase runs after {@link NativeRuntimeBootstrap} and before {@link WorkerTaskBootstrap}.
- * It:
+ * It:</p>
  *
  * <ol>
- *   <li>Discovers {@link FunctionFactory} implementations via ServiceLoader
- *   <li>Collects scalar and aggregate functions from each factory
- *   <li>Registers them in the {@link NativeFunctionCallbacks} for JNI callback dispatch
- *   <li>Stores the callbacks in {@link WorkerComponentRefs} for lifecycle management
+ *   <li>Discovers {@link FunctionFactory} implementations via ServiceLoader</li>
+ *   <li>Collects scalar and aggregate functions from each factory</li>
+ *   <li>Registers them in the {@link NativeFunctionCallbacks} for JNI callback dispatch</li>
+ *   <li>Stores the callbacks in {@link WorkerComponentRefs} for lifecycle management</li>
  * </ol>
  *
  * <p>Registration is fail-closed. A worker must not accept tasks if its Java function catalog
- * cannot be reproduced in the native expression engine.
+ * cannot be reproduced in the native expression engine.</p>
  */
 public final class NativeFunctionBootstrap {
 

@@ -349,6 +349,8 @@ public record IcebergSplit(
         }
         return switch (fileFormat.toUpperCase(Locale.ROOT)) {
             case "ORC" -> FileFormat.FILE_FORMAT_ORC;
+            case "AVRO" -> throw new IllegalArgumentException(
+                    "Iceberg ordinary Avro data files are not qualified for the Native split wire");
             default -> FileFormat.FILE_FORMAT_PARQUET;
         };
     }

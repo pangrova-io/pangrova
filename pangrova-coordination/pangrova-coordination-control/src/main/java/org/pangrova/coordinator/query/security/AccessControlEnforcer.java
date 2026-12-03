@@ -15,6 +15,7 @@ package org.pangrova.coordinator.query.security;
 
 import org.pangrova.planner.enums.PlannedDmlOperation;
 import org.pangrova.planner.analysis.DmlWriteTarget;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -109,24 +110,78 @@ public final class AccessControlEnforcer {
         for (List<String> qualifiedName : tableReferences) {
             QualifiedTableName ref = QualifiedTableName.resolve(qualifiedName);
             QualifiedTableName logical = physicalToLogical.get(ref);
-            if (!internalMaterializationExecution
-                    && isReservedDynamicTableGeneration(ref) && logical == null) {
-                throw new AccessDeniedException("Direct access to a Dynamic Table generation is forbidden");
-            }
+            requireReadOwnership(ref, logical, internalMaterializationExecution);
             QualifiedTableName authorized = logical == null ? ref : logical;
             String table = authorizedReadTable(authorized.table());
-            if (table.equals(authorized.table())) {
-                authorization.requireSelect(authorized.catalog(), authorized.schema(), table);
-                if (policyTargets != null) {
-                    policyTargets.add(new TableReadPolicySource.Target(
-                            authorized.catalog(), authorized.schema(), table));
-                }
-            } else {
-                authorization.requireUnfilteredMetadata(authorized.catalog(), authorized.schema(), table);
-            }
+            authorizeTarget(authorization, new QualifiedTableName(authorized.catalog(), authorized.schema(), table),
+                    !table.equals(authorized.table()), policyTargets);
         }
         if (policyTargets != null) authorization.preparePolicies(policyTargets);
         return authorization;
+    }
+
+    /** Authorizes compiled read relations using the physical owner carried by the typed leaf. */
+    public AccessControl.ReadAuthorization authorizeReadRelations(List<PlanningRelationAuthority> relations,
+            UserIdentity identity, Map<QualifiedTableName, QualifiedTableName> physicalToLogical,
+            boolean internalMaterializationExecution) {
+        return authorizeReadRelations(relations, identity, physicalToLogical,
+                internalMaterializationExecution, Map.of());
+    }
+
+    /** Authorizes selected metadata-only scopes without changing ordinary table relations. */
+    public AccessControl.ReadAuthorization authorizeReadRelations(List<PlanningRelationAuthority> relations,
+            UserIdentity identity, Map<QualifiedTableName, QualifiedTableName> physicalToLogical,
+            boolean internalMaterializationExecution,
+            Map<QualifiedTableName, TableReadPolicySource.MetadataScope> metadataScopes) {
+        rejectAnonymous(identity);
+        var metadataTargets = metadataScopes.entrySet().stream().map(entry -> new TableReadPolicySource.Target(
+                entry.getKey().catalog(), entry.getKey().schema(), entry.getKey().table(),
+                java.util.Optional.of(entry.getValue()))).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var authorization = accessControl.beginReadAuthorization(identity, metadataTargets);
+        var policyTargets = relations.size() > 1 || !metadataScopes.isEmpty()
+                ? new LinkedHashSet<TableReadPolicySource.Target>() : null;
+        var admittedMetadataScopes = new LinkedHashSet<QualifiedTableName>();
+        for (var relation : relations) {
+            var physical = relation.base();
+            var logical = physicalToLogical.get(relation.display());
+            boolean metadata = relation.relation().metadataKind().isPresent();
+            if (metadata && (logical != null || physicalToLogical.containsKey(physical))) {
+                throw new AccessDeniedException("Metadata relation cannot use a logical generation mapping");
+            }
+            requireReadOwnership(physical, logical, internalMaterializationExecution);
+            if (metadataScopes.containsKey(physical)) {
+                if (metadata || logical != null) {
+                    throw new AccessDeniedException(
+                            "Exact selected metadata scope requires its original data relation");
+                }
+                admittedMetadataScopes.add(physical);
+            }
+            authorizeTarget(authorization, logical == null ? physical : logical, metadata, policyTargets);
+        }
+        if (!admittedMetadataScopes.equals(metadataScopes.keySet())) {
+            throw new AccessDeniedException("Exact metadata policy scope differs from the authorized read relations");
+        }
+        if (policyTargets != null) authorization.preparePolicies(policyTargets);
+        return authorization;
+    }
+
+    private static void requireReadOwnership(QualifiedTableName physical, QualifiedTableName logical,
+            boolean internalExecution) {
+        if (!internalExecution && isReservedDynamicTableGeneration(physical) && logical == null) {
+            throw new AccessDeniedException("Direct access to a Dynamic Table generation is forbidden");
+        }
+    }
+
+    private static void authorizeTarget(AccessControl.ReadAuthorization authorization, QualifiedTableName table,
+            boolean metadata, java.util.Set<TableReadPolicySource.Target> policyTargets) {
+        if (metadata) {
+            authorization.requireUnfilteredMetadata(table.catalog(), table.schema(), table.table());
+        } else {
+            authorization.requireSelect(table.catalog(), table.schema(), table.table());
+            if (policyTargets != null) {
+                policyTargets.add(new TableReadPolicySource.Target(table.catalog(), table.schema(), table.table()));
+            }
+        }
     }
 
     /**

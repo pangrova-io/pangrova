@@ -11,7 +11,7 @@ import java.util.logging.Logger;
  * Static utility methods for safely closing resources and shutting down executors.
  *
  * <p>Use {@link #closeAll(Throwable, Runnable...)} when callers must observe failures.
- * Use {@link #present(Object, Consumer)} for partially initialized resources.
+ * Use {@link #present(Object, Consumer)} for partially initialized resources.</p>
  *
  * @see java.lang.AutoCloseable
  * @see java.util.concurrent.ExecutorService
@@ -98,7 +98,7 @@ public final class ResourceCloser {
      * <p>Sequence: {@code shutdown()} → {@code awaitTermination(timeout)} →
      * {@code shutdownNow()} if timeout expires. If interrupted during
      * {@code awaitTermination}, calls {@code shutdownNow()} and restores
-     * the interrupt flag.
+     * the interrupt flag.</p>
      *
      * @param executor the executor to shut down, may be {@code null}
      * @param timeout  the maximum time to wait for termination
@@ -113,7 +113,7 @@ public final class ResourceCloser {
      * <p>Sequence: {@code shutdown()} → {@code awaitTermination(timeout)} →
      * {@code shutdownNow()} if timeout expires. If interrupted during
      * {@code awaitTermination}, calls {@code shutdownNow()} and restores
-     * the interrupt flag.
+     * the interrupt flag.</p>
      *
      * @param executor the executor to shut down, may be {@code null}
      * @param timeout  the maximum time to wait for termination

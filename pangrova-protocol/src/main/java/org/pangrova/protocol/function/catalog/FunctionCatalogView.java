@@ -24,8 +24,8 @@ import java.util.Set;
 
 /** Immutable admitted actual catalogue; contract binding neither instantiates factories nor authenticates a binary. */
 public final class FunctionCatalogView {
-    public record OrderedBinding(RegisteredFunctionContract registration, int signatureOrdinal,
-                                 FunctionSignatureContract signature, FunctionSignatureBinder.Binding binding) {}
+    public record SelectedOverload(RegisteredFunctionContract registration, int signatureOrdinal,
+                                 FunctionSignatureContract signature, FunctionSignatureBinder.ResolvedTypes binding) {}
 
     private final FunctionCatalogManifest manifest;
     private final Map<String, SubstraitFunctionDefinition> definitions;
@@ -108,17 +108,17 @@ public final class FunctionCatalogView {
     }
 
     /** Original raw input types are mandatory; this method cannot reconstruct final-state provenance. */
-    public OrderedBinding bindRawAggregate(FunctionReferenceContract reference, NamedStruct arguments,
+    public SelectedOverload bindRawAggregate(FunctionReferenceContract reference, NamedStruct arguments,
             Set<Integer> constants, boolean intermediateOutput) {
         return bindOrdered(reference, FunctionKind.FUNCTION_KIND_AGGREGATE, arguments, constants, intermediateOutput);
     }
 
-    public OrderedBinding bindWindow(FunctionReferenceContract reference,
+    public SelectedOverload bindWindow(FunctionReferenceContract reference,
                                      NamedStruct arguments, Set<Integer> constants) {
         return bindOrdered(reference, FunctionKind.FUNCTION_KIND_WINDOW, arguments, constants, false);
     }
 
-    private OrderedBinding bindOrdered(FunctionReferenceContract reference, FunctionKind kind,
+    private SelectedOverload bindOrdered(FunctionReferenceContract reference, FunctionKind kind,
             NamedStruct arguments, Set<Integer> constants, boolean intermediateOutput) {
         var registration = direct(reference, kind);
         var positions = call(arguments, constants);
@@ -137,9 +137,9 @@ public final class FunctionCatalogView {
             if (intermediateOutput) {
                 var state = binding.intermediate().orElseThrow(() ->
                         new IllegalArgumentException("Raw aggregate has no actual intermediate contract"));
-                binding = new FunctionSignatureBinder.Binding(state, binding.intermediate());
+                binding = new FunctionSignatureBinder.ResolvedTypes(state, binding.intermediate());
             }
-            return new OrderedBinding(registration, ordinal, signature, binding);
+            return new SelectedOverload(registration, ordinal, signature, binding);
         }
         throw new IllegalArgumentException("No actual ordered signature matches the concrete call");
     }

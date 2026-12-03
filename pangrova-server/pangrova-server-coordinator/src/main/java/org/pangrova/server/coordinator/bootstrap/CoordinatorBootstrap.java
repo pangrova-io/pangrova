@@ -22,8 +22,8 @@ import org.pangrova.metadata.catalog.federation.PluginFederationHandleFactory;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
-import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.persistence.jdbc.datasource.PooledDataSourceFactory;
 import org.pangrova.persistence.streaming.postgresql.JdbcRunningStreamFeed;
 import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
@@ -61,6 +61,7 @@ public final class CoordinatorBootstrap {
     private final org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission lifecycle =
             new org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission();
     private final CountDownLatch shutdownCompleted = new CountDownLatch(1);
+    private final CoordinatorDataCatalog dataCatalog = new CoordinatorDataCatalog();
 
     private ProcessIncarnationStore processStore;
     private SecretResolver secretResolver;
@@ -68,13 +69,13 @@ public final class CoordinatorBootstrap {
     private MetadataBootstrap metadataBootstrap;
     private PluginConnectorHandleFactory connectorHandleFactory;
     private NativeDatasetControlBootstrap nativeDatasetControl;
+    private java.util.Optional<PaimonAuthoritativeCatalogFactory> paimonCatalogFactory = java.util.Optional.empty();
     private DataSource metadataDataSource;
     private org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry coordinatorRegistry;
-    private AiInfrastructureStores aiInfrastructureStores;
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
     private org.pangrova.persistence.coordination.api.provider.CoordinationProvider coordinationProvider;
     private SecurityBootstrap security;
-    private ModuleIntegrationBootstrap moduleWiring;
+    private ModuleIntegrationBootstrap moduleBootstrap;
     private StreamingBootstrap streamingBootstrap;
     private JournaledCdcRuntime cdcRuntime;
     private QueryBootstrap query;
@@ -84,6 +85,12 @@ public final class CoordinatorBootstrap {
     private MaintenanceLeadershipBootstrap maintenanceLeadership;
     private BranchTtlCleanupTask branchTtlCleanupTask;
     private org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority;
+
+    /** Trusted metadata-owner factory only; no public SQL or Worker admission is installed. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.Optional<PaimonAuthoritativeCatalogFactory> paimonCatalogFactory() {
+        return lifecycle.isRunning() ? paimonCatalogFactory : java.util.Optional.empty();
+    }
 
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config) {
         this(config, null);
@@ -134,6 +141,7 @@ public final class CoordinatorBootstrap {
                 source -> new org.pangrova.persistence.workflow.postgresql.security.PostgresTableReadPolicyAuthority(
                         source,
                         metadataBootstrap.catalogRegistry()::requireLocalDeployment,
+                        metadataBootstrap.catalogRegistry()::requireRetainedMetadataPolicyTarget,
                         new org.pangrova.metadata.security.MetadataTableControlPolicyProjections(),
                         org.pangrova.security.rowfilter.RowLevelSecurityFilter::renderPolicies,
                         org.pangrova.security.mask.ColumnMaskingProcessor::renderMasks));
@@ -143,8 +151,8 @@ public final class CoordinatorBootstrap {
         if (config.role().isMaintenance()) {
             startStreamingBootstrap();
             startBranchCleanup();
-            moduleWiring.setStreamingBootstrap(streamingBootstrap);
-            moduleWiring.setBranchTtlCleanupTask(branchTtlCleanupTask);
+            moduleBootstrap.setStreamingBootstrap(streamingBootstrap);
+            moduleBootstrap.setBranchTtlCleanupTask(branchTtlCleanupTask);
             startMaintenanceLeadership();
         }
         if (config.role().isQuery()) {
@@ -163,7 +171,7 @@ public final class CoordinatorBootstrap {
         http = buildHttpBootstrap();
         int boundPort = http.bind();
         ha.start(query, boundPort);
-        var invalidationPoller = moduleWiring.catalogMaintenance().getInvalidationPoller();
+        var invalidationPoller = moduleBootstrap.catalogMaintenance().getInvalidationPoller();
         if (invalidationPoller != null) {
             invalidationPoller.start();
         }
@@ -209,19 +217,20 @@ public final class CoordinatorBootstrap {
     }
 
     private QueryBootstrap buildQueryBootstrap() {
+        var paimonSourceAuthority = paimonCatalogFactory.map(PaimonAuthoritativeCatalogFactory::datasetSourceAuthority);
         return new QueryBootstrap(config,
                 observability.tracingProvider(), observability.metricsProvider(),
                 security.accessControl(),
-                metadataBootstrap, moduleWiring, metadataDataSource, streamingBootstrap,
+                metadataBootstrap, moduleBootstrap, metadataDataSource, streamingBootstrap,
                 ha.haService(),
-                secretResolver, aiInfrastructureStores, modelAuthority);
+                secretResolver, dataCatalog.stores(), modelAuthority, paimonSourceAuthority);
     }
 
     private HttpBootstrap buildHttpBootstrap() {
         return new HttpBootstrap(config,
                 observability.tracingProvider(), security.authenticationManager(),
                 query.taskStatusReceiver(), query, query.workerManager(),
-                moduleWiring.getCdcLifecycleManager(), this,
+                moduleBootstrap.getCdcLifecycleManager(), this,
                 metadataBootstrap != null ? metadataBootstrap.metadataService() : null);
     }
 
@@ -309,7 +318,7 @@ public final class CoordinatorBootstrap {
     private void closeOwnedResources() {
         CoordinatorShutdownSequence.closeOwnedResources(lifecycle, new CoordinatorShutdownSequence.ShutdownOwners(
                 query, ha, maintenanceLeadership, branchTtlCleanupTask, cdcRuntime,
-                http, moduleWiring,
+                http, moduleBootstrap,
                 nativeDatasetControl, metadataBootstrap, connectorHandleFactory, executionAuthority,
                 metadataDataSource, security, observability, coordinationProvider));
     }
@@ -348,24 +357,31 @@ public final class CoordinatorBootstrap {
             SchemaMigrationRunner.migrate(metadataDataSource);
             coordinatorRegistry = java.util.Objects.requireNonNull(coordinationProvider.registry(),
                     "coordinator registry");
-            aiInfrastructureStores = AiInfrastructureStores.jdbc(
-                    metadataDataSource, artifactStores.builds(metadataDataSource));
-            CatalogDeploymentRepository deployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
+            dataCatalog.publish(metadataDataSource, DataCatalogStores.jdbc(
+                    metadataDataSource, artifactStores.builds(metadataDataSource)));
+            var deployments = new PostgresCatalogDeploymentRepository(metadataDataSource);
             var tables = new PostgresTableProjectionRepository(metadataDataSource);
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
             ClassLoader cl = getClass().getClassLoader();
+            var tableStores = loadTableStores(cl, metadataDataSource);
+            paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.discover(metadataDataSource, secretResolver,
+                    modelAuthority, cl, tableStores.control());
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource, modelAuthority);
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory());
+            jdbc.catalogSeedDirectory().ifPresent(directory ->
+                    StartupCatalogs.install(directory, deployments, connectorHandleFactory));
             var cache = jdbc.cache().open(cl);
             try {
                 var federationFactory = new PluginFederationHandleFactory(cl, secretResolver, cache);
                 metadataBootstrap = MetadataBootstrap.initialize(
-                        loadTableStores(cl, metadataDataSource), deployments, tables, projections,
+                        tableStores, deployments, tables, projections,
                                 new PostgresMetadataSyncRepository(metadataDataSource),
-                        connectorHandleFactory, federationFactory,
+                        PaimonAuthoritativeCatalogFactory.withPrivateMetadata(
+                                connectorHandleFactory, paimonCatalogFactory),
+                        federationFactory,
                         new JdbcMaterializationRepository(metadataDataSource),
                         new JdbcMaterializationCatalog(metadataDataSource), cache);
             } catch (RuntimeException | Error failure) {
@@ -383,7 +399,7 @@ public final class CoordinatorBootstrap {
     }
 
     private void startModules() {
-        moduleWiring = new ModuleIntegrationBootstrap();
+        moduleBootstrap = new ModuleIntegrationBootstrap();
         if (config.role().isMaintenance()) {
             org.pangrova.persistence.coordination.api.lease.DistributedLease lease = ensureDistributedLease();
             String processOwner = config.coordinatorId() + "/"
@@ -393,30 +409,30 @@ public final class CoordinatorBootstrap {
                             lease, processOwner);
         }
         if (distributedLease != null) {
-            moduleWiring.setDistributedLease(distributedLease);
+            moduleBootstrap.setDistributedLease(distributedLease);
         }
         if (metadataBootstrap != null) {
-            moduleWiring.setCatalogRegistry(metadataBootstrap.catalogRegistry());
-            moduleWiring.catalogMaintenance().setMetadataSyncDeps(
+            moduleBootstrap.setCatalogRegistry(metadataBootstrap.catalogRegistry());
+            moduleBootstrap.catalogMaintenance().setMetadataSyncDeps(
                     metadataBootstrap.syncService(), metadataBootstrap.catalogRegistry());
         }
         if (config.governanceEnabled()) {
             var metadata = java.util.Objects.requireNonNull(metadataBootstrap, "metadataBootstrap");
-            moduleWiring.startGovernance(config, metadataDataSource, metadata.columnTagEvents());
+            moduleBootstrap.startGovernance(config, metadataDataSource, metadata.columnTagEvents());
             metadata.replayColumnTags();
         }
-        moduleWiring.startResilience(config);
-        moduleWiring.startTenant(config, metadataDataSource);
-        moduleWiring.startOperations(config);
+        moduleBootstrap.startResilience(config);
+        moduleBootstrap.startTenant(config, metadataDataSource);
+        moduleBootstrap.startOperations(config);
         startRoleIndexing();
         if (metadataBootstrap != null) {
-            moduleWiring.catalogMaintenance().setVersionObserver(metadataBootstrap.versionObserver());
+            moduleBootstrap.catalogMaintenance().setVersionObserver(metadataBootstrap.versionObserver());
         }
         // Wire invalidation poller for leader-gated TTL cleanup (Task 1.9)
         if (metadataDataSource != null && metadataBootstrap != null) {
             var invalidationPoller = CoordinatorInvalidationProgress.createPoller(metadataDataSource,
                     metadataBootstrap.metadataCache(), coordinatorRegistry, config.role(), config.coordinatorId());
-            moduleWiring.catalogMaintenance().setInvalidationPoller(invalidationPoller);
+            moduleBootstrap.catalogMaintenance().setInvalidationPoller(invalidationPoller);
             invalidationPoller.validateSchema();
             if (!config.role().isQuery()) {
                 invalidationPoller.start();
@@ -426,7 +442,7 @@ public final class CoordinatorBootstrap {
 
     private void startRoleIndexing() {
         if (config.role().isMaintenance()) {
-            moduleWiring.startStreaming(config, metadataDataSource,
+            moduleBootstrap.startStreaming(config, metadataDataSource,
                     metadataBootstrap != null ? metadataBootstrap.catalogRegistry() : null);
             startMaintenanceIndexing();
         } else if (config.role().isQuery() && config.indexingEnabled() && metadataBootstrap != null) {
@@ -437,7 +453,7 @@ public final class CoordinatorBootstrap {
     private void startMaintenanceIndexing() {
         if (!config.indexingEnabled() || metadataBootstrap == null) return;
         startIndexing();
-        var indexing = moduleWiring.getIndexingBootstrap();
+        var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing == null) {
             throw new IllegalStateException("configured durable indexing/publication failed to initialize");
         }
@@ -475,7 +491,7 @@ public final class CoordinatorBootstrap {
                     observability != null ? observability.metricsProvider() : null;
             org.pangrova.security.api.authorization.AccessControl accessControl =
                     security != null ? security.accessControl() : null;
-            moduleWiring.startIndexing(
+            moduleBootstrap.startIndexing(
                     indexMetadataStore,
                     new JdbcIndexBuildClaimRepository(metadataDataSource),
                     catalogRegistry, metricsProvider, accessControl,
@@ -499,7 +515,7 @@ public final class CoordinatorBootstrap {
                             CoordinatorTableWriteAuthority.create()::requireCurrent);
             org.pangrova.observability.api.metrics.MetricsProvider metricsProvider =
                     observability != null ? observability.metricsProvider() : null;
-            moduleWiring.startIndexQuery(indexMetadataStore, metricsProvider,
+            moduleBootstrap.startIndexQuery(indexMetadataStore, metricsProvider,
                     artifactStores.builds(metadataDataSource));
             LOG.info("event=phase_started phase=index_query");
         } catch (Exception e) {
@@ -527,7 +543,7 @@ public final class CoordinatorBootstrap {
                     "maintenance role requires an independent maintenance lease");
         }
         maintenanceLeadership = new MaintenanceLeadershipBootstrap(
-                maintenanceLeaderElection, moduleWiring);
+                maintenanceLeaderElection, moduleBootstrap);
         if (!config.role().isQuery() && streamingBootstrap != null) {
             startLocalCdcRuntime();
         }
@@ -577,14 +593,23 @@ public final class CoordinatorBootstrap {
         return observability != null ? observability.tracingProvider() : null;
     }
     public MetadataBootstrap getMetadataBootstrap() { return metadataBootstrap; }
-    public AiInfrastructureStores getAiInfrastructureStores() { return aiInfrastructureStores; }
+    /**
+     * Explicit backward-compatible Java access; not assembled or exposed by the storage server runtime.
+     *
+     * @deprecated Retained for existing Java integrations only. New integrations use the public storage catalog
+     *     and SQL APIs rather than the legacy AI infrastructure.
+     */
+    @Deprecated(forRemoval = false)
+    public AiInfrastructureStores getAiInfrastructureStores() {
+        return dataCatalog.legacyView();
+    }
     DataSource metadataDataSource() { return metadataDataSource; }
     TransportServerLifecycle getCoordinatorTransportServer() {
         return query != null ? query.coordinatorTransportServer() : null;
     }
     public CircuitBreakerPolicy getCircuitBreaker() { return query != null ? query.circuitBreaker() : null; }
     public org.pangrova.operations.recovery.RecoveryPlaybook getRecoveryPlaybook() {
-        return moduleWiring != null ? moduleWiring.getRecoveryPlaybook() : null;
+        return moduleBootstrap != null ? moduleBootstrap.getRecoveryPlaybook() : null;
     }
     static TableStores loadTableStores(ClassLoader loader, DataSource source) {
         var factories = new java.util.HashMap<String, TableStoreFactory>();

@@ -12,13 +12,14 @@
 
 #include <cstdint>
 
+#include "engine/velox/connector/ByteTargetBatchPolicy.h"
 #include "velox/type/Type.h"
 
 namespace pangrova::velox {
 
-inline constexpr int64_t kMinBatchRows = 256;
-inline constexpr int64_t kMaxBatchRows = 8192;
-inline constexpr int64_t kDefaultBatchTargetBytes = 4L * 1024 * 1024;
+inline constexpr int64_t kMinBatchRows = ByteTargetBatchPolicy::kMinimumRows;
+inline constexpr int64_t kMaxBatchRows = ByteTargetBatchPolicy::kMaximumRows;
+inline constexpr int64_t kDefaultBatchTargetBytes = ByteTargetBatchPolicy::kDefaultTargetBytes;
 
 // Memory pressure hysteresis thresholds to prevent batch size oscillation.
 // Batch size halves when usage rises above kPressureHighWatermark and
@@ -26,9 +27,8 @@ inline constexpr int64_t kDefaultBatchTargetBytes = 4L * 1024 * 1024;
 inline constexpr double kPressureHighWatermark = 0.85;
 inline constexpr double kPressureLowWatermark = 0.70;
 
-// L2-7: IO latency thresholds for batch size scaling.
-// When IO latency exceeds kHighLatencyThresholdMs (remote storage like S3),
-// batch size is increased by kLatencyScaleFactor to amortize round-trip cost.
+// IO latency can accelerate recovery only within the byte-target row limit
+// and after a low-memory-pressure sample.
 inline constexpr int64_t kHighLatencyThresholdMs = 50;
 inline constexpr double kLatencyScaleFactor = 2.0;
 inline constexpr int64_t kLowLatencyThresholdMs = 5;
@@ -50,26 +50,23 @@ class AdaptiveBatchSizer {
   void adjustForMemoryPressure(double usage_ratio);
 
   // L2-7: Adjust batch size based on IO latency.
-  // High latency (>50ms, e.g., S3) increases batch size to amortize overhead.
-  // Low latency (<5ms, e.g., local SSD) keeps smaller batches for responsiveness.
+  // High latency can accelerate recovery toward the byte-target limit only
+  // if memory pressure permits it.
   void adjustForIOLatency(int64_t latency_ms);
 
-  // Calibrate batch size using actual row width from a real batch.
-  // Called after the first batch is read to replace the schema-based
-  // estimate (which uses fixed 32 bytes for VARCHAR) with the actual
-  // average row width. No-op if actual_flat_bytes or row_count is zero.
+  // Calibrate against observed row widths, retaining the widest observed
+  // average for this split and the original configured target bytes.
   void calibrate(int64_t actual_flat_bytes, int64_t row_count);
 
-  int64_t getCurrentBatchSize() const { return current_batch_size_; }
-  int64_t getOptimalBatchSize() const { return optimal_batch_size_; }
+  void beginSplit() { policy_.beginSplit(); }
+
+  int64_t getCurrentBatchSize() const { return policy_.currentRows(); }
+  int64_t getOptimalBatchSize() const { return policy_.optimalRows(); }
 
   static int64_t estimateRowWidth(const facebook::velox::RowTypePtr& row_type);
 
  private:
-  static int64_t clamp(int64_t value);
-
-  int64_t optimal_batch_size_ = kMinBatchRows;
-  int64_t current_batch_size_ = kMinBatchRows;
+  ByteTargetBatchPolicy policy_;
 };
 
 }  // namespace pangrova::velox

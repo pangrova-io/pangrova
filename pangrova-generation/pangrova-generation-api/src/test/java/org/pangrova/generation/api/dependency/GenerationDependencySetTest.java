@@ -46,6 +46,36 @@ class GenerationDependencySetTest {
     }
 
     @Test
+    void exactSelectedSourceAndPhysicalOwnerAreIndependentCanonicalDependencies() {
+        String source = "cat.db.table";
+        var proof = new GenerationDependencySet.NativeSourceIdentity("actual-selection", "a".repeat(64));
+        var selected = GenerationDependencySet.nativeSourceSnapshot(source, "42", proof);
+        assertThat(selected.dependencies()).containsExactly(
+                dependency("SOURCE_OWNER", source, proof.ownerIdentity()),
+                dependency("SOURCE_SELECTION", source, proof.selectedIdentity()),
+                dependency("SOURCE_SNAPSHOT", source, "42"));
+        assertThat(selected.nativeSourceIdentity(source, "42")).contains(proof);
+        assertThat(selected.nativeSourceIdentity(source, "43")).isEmpty();
+        assertThat(selected.nativeSourceIdentity("other.db.table", "42")).isEmpty();
+        var legacy = GenerationDependencySet.sourceSnapshot(source, "42");
+        assertThat(legacy.nativeSourceIdentity(source, "42")).isEmpty();
+        assertThat(legacy.sha256()).isNotEqualTo(selected.sha256());
+        var selectedOnly = GenerationDependencySet.of(List.of(
+                dependency("SOURCE_SELECTION", source, proof.selectedIdentity()),
+                dependency("SOURCE_SNAPSHOT", source, "42")));
+        assertThat(selectedOnly.nativeSourceIdentity(source, "42")).isEmpty();
+        var unrelated = GenerationDependencySet.of(List.of(
+                dependency("SOURCE_OWNER", "other.db.table", proof.ownerIdentity()),
+                dependency("SOURCE_SELECTION", source, proof.selectedIdentity()),
+                dependency("SOURCE_SNAPSHOT", source, "42")));
+        assertThat(unrelated.nativeSourceIdentity(source, "42")).isEmpty();
+        var otherOwner = GenerationDependencySet.nativeSourceSnapshot(source, "42",
+                new GenerationDependencySet.NativeSourceIdentity(proof.selectedIdentity(), "b".repeat(64)));
+        assertThat(otherOwner).isNotEqualTo(selected);
+        assertThat(otherOwner.sha256()).isNotEqualTo(selected.sha256());
+    }
+
+    @Test
     void rejectsNulC1ControlAndMalformedUnicode() {
         assertThatThrownBy(() -> dependency("SOURCE\u0000SNAPSHOT", "id", "v1"))
                 .hasMessageContaining("control");

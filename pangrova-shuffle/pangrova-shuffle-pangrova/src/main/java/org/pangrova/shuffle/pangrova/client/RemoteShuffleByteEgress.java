@@ -268,7 +268,7 @@ public final class RemoteShuffleByteEgress implements ShuffleProducerSession<Tas
         validateCoverage(endpoints, shuffle.getPartitionCount());
         var commit = binding.getCommitAddress();
         return new RemoteShuffleTaskEgress(
-                new RemoteShuffleTaskEgress.Binding(
+                new RemoteShuffleTaskEgress.EgressPlan(
                         binding.getShuffleId(),
                         endpoints,
                         new ShuffleServiceAddress(

@@ -51,6 +51,35 @@ public final class ProtectedSourceSchemaVerifier {
                 || !historical.typedColumns().equals(currentSchema.typedColumns())) {
             throw invalid("Protected source historical schema is absent or differs from its table identity");
         }
+        compareSchema(expected, historical);
+    }
+
+    /** Verifies the exact historical declaration already bound by this protected compilation. */
+    public static void verifySelected(QualifiedTableName source,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection, AuthorizedRelation compiled) {
+        if (compiled.sourceSchemas().size() != 1) {
+            throw invalid("Authenticated compiler did not provide one exact source scan schema");
+        }
+        verifySelectedMember(source, selection, compiled.sourceSchemas().get(source.toString()));
+    }
+
+    /** Reuses the same exact declaration check for an independently enrolled member of a version vector. */
+    public static void verifySelectedMember(QualifiedTableName source,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection, byte[] expected) {
+        var historical = selection.declaration().metadata();
+        if (expected == null || expected.length == 0
+                || selection.declaration().declarationEvidence()
+                        != org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT
+                || !historical.table().equals(new SchemaTableName(source.schema(), source.table()))
+                || historical.typedColumns().isEmpty()
+                || historical.columns().size() != historical.typedColumns().size()) {
+            throw invalid("Protected source lacks one exact selected historical declaration");
+        }
+        compareSchema(expected, historical);
+    }
+
+    private static void compareSchema(byte[] expected,
+            org.pangrova.connector.api.metadata.table.ConnectorTableMetadata historical) {
         try {
             NamedStruct input = NamedStruct.parseFrom(expected);
             NamedStruct actual = NativeDatasetSchemaCompiler.compile(historical.typedColumns()).schema();

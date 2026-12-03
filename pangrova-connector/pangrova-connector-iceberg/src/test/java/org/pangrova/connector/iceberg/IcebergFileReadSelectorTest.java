@@ -26,6 +26,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.handle.IcebergFileTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergFileTableSplit;
 import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
+import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.SystemTableSplitDetail;
@@ -64,23 +65,19 @@ class IcebergFileReadSelectorTest {
             var name = new SchemaTableName("db", "routed$files");
             var empty = (IcebergFileTableHandle) metadata.getTableHandle(SESSION, name);
             assertThat(empty.manifests()).isEmpty();
-            assertThat(empty.typedColumns()).hasSize(10);
-            assertThat(empty.typedColumns().stream().map(c -> c.name()).toList())
-                    .containsExactly("content", "file_path", "file_format", "spec_id",
-                            "record_count", "file_size_in_bytes", "column_sizes", "split_offsets",
-                            "equality_ids", "sort_order_id");
-            assertThat(metadata.getColumnHandles(SESSION, empty))
-                    .containsKeys("column_sizes", "split_offsets", "equality_ids", "sort_order_id");
-            assertThat(metadata.getColumnHandles(SESSION, empty)).doesNotContainKey("value_counts");
-            metadata.validateColumnAccess(SESSION, empty,
-                    List.of("content", "file_path", "file_format", "spec_id",
-                            "record_count", "file_size_in_bytes", "column_sizes", "split_offsets",
-                            "equality_ids", "sort_order_id"));
+            var files = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table,
+                    org.apache.iceberg.MetadataTableType.FILES);
+            var sdkColumns = files.schema().columns().stream().map(Types.NestedField::name)
+                    .toList();
+            assertThat(empty.typedColumns()).isEqualTo(IcebergTypeMapper.toPangrovaColumns(
+                    files.schema().select(sdkColumns)));
+            assertThat(metadata.getColumnHandles(SESSION, empty)).containsOnlyKeys(sdkColumns);
+            metadata.validateColumnAccess(SESSION, empty, sdkColumns);
             metadata.validateColumnAccess(SESSION, empty, List.of("FILE_PATH"));
             assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, empty,
-                    List.of("value_counts")))
+                    List.of("unknown_metrics")))
                     .isInstanceOf(UnsupportedOperationException.class)
-                    .hasMessageContaining("value_counts");
+                    .hasMessageContaining("unknown_metrics");
 
             var emptySource = manager.getSplits(ConnectorTransactionHandle.empty(), SESSION,
                     empty, DynamicFilter.ALL, Constraint.EMPTY);
@@ -101,6 +98,12 @@ class IcebergFileReadSelectorTest {
                 var splits = source.getNextBatch(10);
                 assertThat(splits).singleElement().isInstanceOf(IcebergFileTableSplit.class);
                 DataSplit split = DataSplit.parseFrom(CanonicalConnectorSplit.from(splits.get(0)).toByteArray());
+                assertThat(DataSplitProtoCodec.fileDetail(split).getSystemTable().getIcebergReadableMetricFieldsList())
+                        .singleElement().satisfies(field -> {
+                            assertThat(field.getSourceFieldId()).isOne();
+                            assertThat(field.getName()).isEqualTo("id");
+                            assertThat(field.getIcebergType()).isEqualTo("long");
+                        });
                 assertThat(split.getSourceSnapshot())
                         .isEqualTo(selected.manifestSelection().manifestListLocation());
                 assertThat(split.getDataObjectId()).isEqualTo(selected.manifests().get(0).uri());
@@ -117,6 +120,31 @@ class IcebergFileReadSelectorTest {
                         .isEqualTo(selected.manifestSelection().manifestListLength());
             } finally {
                 source.close();
+            }
+        }
+    }
+
+    @Test
+    void geospatialTablesKeepTheSdkDeclarationAndRejectUnimplementedMetricReads() throws Exception {
+        var schema = new Schema(Types.NestedField.optional(1, "geom", Types.GeometryType.crs84()),
+                Types.NestedField.optional(2, "geog", Types.GeographyType.crs84()));
+        try (var catalog = catalog()) {
+            Table table = catalog.createTable(TableIdentifier.of("db", "shapes"), schema,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "3"));
+            var metadata = new IcebergMetadata(catalog, "bound");
+            for (var kind : List.of(org.apache.iceberg.MetadataTableType.FILES,
+                    org.apache.iceberg.MetadataTableType.ENTRIES)) {
+                var name = new SchemaTableName("db", "shapes$" + kind.name().toLowerCase(java.util.Locale.ROOT));
+                var handle = (IcebergFileTableHandle) metadata.getTableHandle(SESSION, name);
+                var sdk = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table, kind);
+                assertThat(handle.typedColumns()).isEqualTo(IcebergTypeMapper.toPangrovaColumns(sdk.schema()));
+                var column = kind == org.apache.iceberg.MetadataTableType.FILES ? "file_path" : "data_file";
+                metadata.validateColumnAccess(SESSION, handle, List.of(column));
+                assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, handle, List.of("READABLE_METRICS")))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("GeospatialBound");
+                var all = handle.typedColumns().stream().map(field -> field.name()).toList();
+                assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, handle, all))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("GeospatialBound");
             }
         }
     }
@@ -145,21 +173,12 @@ class IcebergFileReadSelectorTest {
             assertThat(selected.entries()).isTrue();
             assertThat(selected.typedColumns().stream().map(c -> c.name()).toList())
                     .containsExactly("status", "snapshot_id", "sequence_number",
-                            "file_sequence_number", "data_file");
+                            "file_sequence_number", "data_file", "readable_metrics");
             metadata.validateColumnAccess(SESSION, selected, List.of("DATA_FILE"));
-            var file = (RowType) selected.typedColumns().get(4).parameterizedType();
-            assertThat(file.fields().stream().map(field -> field.name())).containsExactly(
-                    "content", "file_path", "file_format", "spec_id", "record_count", "file_size_in_bytes",
-                    "column_sizes", "split_offsets", "equality_ids", "sort_order_id", "first_row_id");
-            assertThat(selected.typedColumns()).isEqualTo(
-                    org.pangrova.connector.iceberg.type.IcebergTypeMapper.toPangrovaColumns(
-                            org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table,
-                                    org.apache.iceberg.MetadataTableType.ENTRIES).schema().select(
-                                            "status", "snapshot_id", "sequence_number", "file_sequence_number",
-                                            "data_file.content", "data_file.file_path", "data_file.file_format",
-                                            "data_file.spec_id", "data_file.record_count", "data_file.file_size_in_bytes",
-                                            "data_file.column_sizes", "data_file.split_offsets", "data_file.equality_ids",
-                                            "data_file.sort_order_id", "data_file.first_row_id")));
+            var entries = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table,
+                    org.apache.iceberg.MetadataTableType.ENTRIES);
+            assertThat(selected.typedColumns()).isEqualTo(IcebergTypeMapper.toPangrovaColumns(
+                    entries.schema()));
             assertThatThrownBy(() -> metadata.validateColumnAccess(SESSION, selected,
                     List.of("record_count"))).isInstanceOf(UnsupportedOperationException.class);
             var binding = metadata.bindRead(SESSION, selected);

@@ -16,6 +16,7 @@ class CapabilityInventoryActualNativeContractTest {
     @Test
     void validatesAndRoundTripsEveryActualNativeCapabilityWithoutRemovingAny() throws IOException {
         var actual = actualInventory();
+        assertThat(actual.getImmutableArtifactCacheCapacityBytes()).isPositive();
         var materializer = materializer(actual);
         assertThat(materializer.getLimits().getMaxCandidateRows()).isZero();
         assertThat(materializer.getLimits().getMaxCandidateBytes()).isZero();

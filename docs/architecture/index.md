@@ -60,7 +60,10 @@ Roadmap material lives in the [public roadmap](../getting-started/roadmap.md).
 | [Indexing](./indexing.md) | Index architecture, vector (ANN) indexes, three-tier pruning, distributed maintenance |
 | [Streaming & CDC](./streaming.md) | CDC, incremental query, streaming writes, watermarks |
 | [Distributed Write](./distributed-writes.md) | Distributed write design, transaction atomicity, two-phase commit |
+| [Exact Iceberg JDBC Publication](./iceberg-exact-jdbc-publication-adr.md) | Private same-database acceptance cohort, transaction invariants and qualification boundaries |
 | [File & Blob Storage](./file-storage.md) | Filesystem artifacts, blob transfer, directory projection, and remaining file-plane gaps |
+| [Large-object Streaming](./large-object-streaming.md) | Bounded streaming, transport ownership and exact versioned access |
+| [Dataset Read Strategy](./training-dataset-read-adr.md) | Logical versions, reference and explicit materialized reads, separate resume qualification |
 
 ### Platform Services
 | Document | Scope |
@@ -74,10 +77,11 @@ Roadmap material lives in the [public roadmap](../getting-started/roadmap.md).
 | [Data Governance](./data-governance.md) | Data lineage, data quality, data classification |
 | [Query Lineage](./query-lineage.md) | Logical query START/terminal publication and ownership |
 
-### AI-Native
+### Retrieval and Derived Data
 | Document | Scope |
 |---|---|
-| [AI-Native Architecture](./ai-native.md) | Bounded vector/text retrieval, governed data and external-provider contracts; target limits are explicit |
+| [Retrieval and Derived Data](./ai-native.md) | Snapshot-aware vector/text search, governed data, optional external-provider contracts, and explicit target limits |
+| [Product Boundary](./product-boundary.md) | Storage ownership, external platform responsibilities, and architecture admission criteria |
 
 ### Internals & Reference
 | Document | Scope |

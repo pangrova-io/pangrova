@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.Optional;
@@ -17,19 +18,48 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
     private final ConnectorSession session;
     private final org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot;
     private final Optional<NativeDatasetControlPlane> control;
+    private final SplitPlanningBudget budget;
+    private final long expectedWorkUnits;
     private final AtomicBoolean fetching = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile boolean finished;
+    private volatile boolean failed;
     private OptionalLong after = OptionalLong.empty();
-    private NativeDatasetScanPage identity;
-    private long enumerated;
+    private NativeDatasetScanPage firstPage;
+    private byte[] catalogIdentity;
+    private long totalPartitions;
+    private long enumeratedPartitions;
+    private long enumeratedRows;
 
     LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot) {
+        this(table, session, control, snapshot, null, -1);
+    }
+
+    LancePartitionSplitSource(LanceSnapshotResolver.Selection selection, ConnectorSession session,
+            Optional<NativeDatasetControlPlane> control, SplitPlanningBudget budget) {
+        this(selection.table(), session, control, selection.publication().orElse(null), budget,
+                selection.workUnits(), selection.firstPage().orElse(null));
+    }
+
+    LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
+            Optional<NativeDatasetControlPlane> control,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
+            long expectedWorkUnits) {
+        this(table, session, control, snapshot, budget, expectedWorkUnits, null);
+    }
+
+    private LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
+            Optional<NativeDatasetControlPlane> control,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
+            long expectedWorkUnits, NativeDatasetScanPage firstPage) {
         this.table = table;
         this.snapshot = snapshot;
-        if ((table.version() == 0) != (snapshot == null)) {
+        this.budget = budget;
+        this.expectedWorkUnits = expectedWorkUnits;
+        this.firstPage = firstPage;
+        if ((table.version() == 0) != (snapshot == null) || (table.version() == 0 && table.rowCount() != 0)) {
             throw new IllegalArgumentException("Scan membership is required");
         }
         this.session = session;
@@ -42,50 +72,101 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
 
     @Override public List<ConnectorSplit> getNextBatch(int maxSize) {
         if (maxSize <= 0) throw new IllegalArgumentException("maxSize must be positive");
-        if (finished || closed.get()) return List.of();
+        if (closed.get() || finished) return List.of();
         if (!fetching.compareAndSet(false, true)) throw new IllegalStateException("Concurrent split enumeration");
         try {
-            var page = control.orElseThrow().scanPartitions(session, snapshot, after, Math.min(maxSize, 256));
-            validate(page);
+            // Recheck under the single-fetch owner: another fetch may have finished between the fast
+            // check above and this CAS (including a terminal failure that must not be retried).
+            if (closed.get() || finished) return List.of();
+            if (failed) throw new IllegalStateException("Lance split enumeration previously failed");
+            int limit = Math.min(maxSize, 256);
+            if (budget != null) {
+                budget.check(enumeratedPartitions);
+                limit = (int) Math.min(limit, budget.remainingSplits() - enumeratedPartitions + 1);
+            }
+            // The resolver's one-descriptor probe is already the first page
+            // of this accepted snapshot. Consume it under the same source
+            // cursor, current budget and identity checks as every other page.
+            var page = firstPage == null
+                    ? control.orElseThrow().scanPartitions(session, snapshot, after, limit)
+                    : firstPage;
+            Progress progress = validate(page, limit);
+            if (budget != null) budget.check(page.totalPartitions());
+            var splits = page.partitions().stream().<ConnectorSplit>map(partition -> new LanceDataSplit(
+                    table, partition, page.serializedCatalogBinding(), page.manifestSha256(), snapshot)).toList();
             if (closed.get()) return List.of();
+            if (budget != null) budget.check(progress.partitions());
+            // Publish cursor state only after the complete page and all returned descriptors are validated.
+            if (catalogIdentity == null) {
+                catalogIdentity = page.serializedCatalogBinding();
+                totalPartitions = page.totalPartitions();
+            }
+            firstPage = null;
+            enumeratedPartitions = progress.partitions();
+            enumeratedRows = progress.rows();
             after = page.nextAfter();
             finished = after.isEmpty();
-            return page.partitions().stream().<ConnectorSplit>map(partition -> new LanceDataSplit(
-                    table, partition, page.serializedCatalogBinding(), page.manifestSha256(), snapshot)).toList();
+            return splits;
+        } catch (RuntimeException | Error failure) {
+            failed = true;
+            throw failure;
         } finally {
             fetching.set(false);
         }
     }
 
-    private void validate(NativeDatasetScanPage page) {
+    private record Progress(long partitions, long rows) {}
+
+    private Progress validate(NativeDatasetScanPage page, int limit) {
+        requireIdentity(page, limit);
+        long rows = validateCursorAndRows(page);
+        long partitions = Math.addExact(enumeratedPartitions, page.partitions().size());
+        requireCoverage(page, partitions, rows);
+        return new Progress(partitions, rows);
+    }
+
+    private void requireIdentity(NativeDatasetScanPage page, int limit) {
         if (!MessageDigest.isEqual(page.manifestSha256(), snapshot.manifestSha256())
                 || page.version() != table.version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), table.schemaFence())) {
             throw new IllegalArgumentException("Scan page differs from the pinned table version/schema");
         }
-        if (identity == null) identity = page;
-        if (identity.totalPartitions() != page.totalPartitions()
-                || !MessageDigest.isEqual(identity.manifestSha256(), page.manifestSha256())
-                || !MessageDigest.isEqual(identity.serializedCatalogBinding(), page.serializedCatalogBinding())) {
+        if (expectedWorkUnits >= 0 && expectedWorkUnits != page.totalPartitions()) {
+            throw new IllegalArgumentException("Manifest partition count differs from the bound source observation");
+        }
+        if (catalogIdentity != null && (totalPartitions != page.totalPartitions()
+                || !MessageDigest.isEqual(catalogIdentity, page.serializedCatalogBinding()))) {
             throw new IllegalArgumentException("Manifest identity changed between scan pages");
         }
-        validateCursor(page);
-        enumerated = Math.addExact(enumerated, page.partitions().size());
-        requireCoverage(page);
+        if (page.partitions().size() > limit) {
+            throw new IllegalArgumentException("Scan page exceeds requested descriptor bound");
+        }
     }
 
-    private void validateCursor(NativeDatasetScanPage page) {
+    private long validateCursorAndRows(NativeDatasetScanPage page) {
         long previous = after.orElse(-1);
+        long rows = enumeratedRows;
         for (var partition : page.partitions()) {
             if (partition.id() <= previous) throw new IllegalArgumentException("Scan partition cursor did not advance");
             previous = partition.id();
+            // The current accepted CREATE/APPEND/OVERWRITE cohort persists the sum of physical fragment
+            // rows during preparation. This is not a logical visible-row assertion for future deletion support.
+            if (partition.physicalRows() > table.rowCount() - rows) {
+                throw new IllegalArgumentException("Scan pages exceed accepted physical row count");
+            }
+            rows += partition.physicalRows();
         }
+        return rows;
     }
 
-    private void requireCoverage(NativeDatasetScanPage page) {
-        if (enumerated > page.totalPartitions()
-                || (page.nextAfter().isEmpty() && enumerated != page.totalPartitions())) {
+    private void requireCoverage(NativeDatasetScanPage page, long partitions, long rows) {
+        boolean terminal = page.nextAfter().isEmpty();
+        if (partitions > page.totalPartitions() || (!terminal && partitions == page.totalPartitions())
+                || (terminal && partitions != page.totalPartitions())) {
             throw new IllegalArgumentException("Scan pages omit or duplicate manifest partitions");
+        }
+        if (terminal && rows != table.rowCount()) {
+            throw new IllegalArgumentException("Scan pages omit accepted physical rows");
         }
     }
 

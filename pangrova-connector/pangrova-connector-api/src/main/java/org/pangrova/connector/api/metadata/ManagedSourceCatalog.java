@@ -1,5 +1,7 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.enums.LogicalRowIdOperation;
+import java.util.OptionalLong;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 
 import org.pangrova.common.api.annotation.Experimental;
@@ -13,6 +15,37 @@ import java.util.Optional;
 public interface ManagedSourceCatalog {
 
     SourceCatalogDeployment deployment();
+
+    /**
+     * Resolves the active managed table and original JDBC metadata pointer, optionally selecting an
+     * earlier committed snapshot of that same physical table. Empty denotes a table without an
+     * enrolled Iceberg publication. A missing snapshot of an enrolled table is an error.
+     */
+    default Optional<RetainedIcebergSnapshot> retainedIcebergSnapshot(SourceTableKey key,
+            OptionalLong snapshot) {
+        return Optional.empty();
+    }
+
+    /** Serializes an SDK rewrite with the first receipt-backed publication of this physical table. */
+    default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
+        return runIcebergRewrite(key, rewrite, snapshot -> {
+            throw new UnsupportedOperationException(
+                    "Iceberg rewrite requires receipt-backed publication for an accepted table");
+        });
+    }
+
+    /** Runs the enrolled branch with its original snapshot while the catalog pointer remains locked. */
+    default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite,
+            java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
+        throw new UnsupportedOperationException("Catalog cannot authorize an Iceberg SDK rewrite");
+    }
+
+    /** Verifies an admitted maintenance run at the selected enrolled Iceberg pointer. */
+    default <T> T runControlledIcebergCompaction(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
+            java.util.function.Supplier<T> rewrite, java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
+        throw new UnsupportedOperationException("Catalog cannot validate an Iceberg compaction lease");
+    }
+
     void createSchema(String tenant, String schema);
     List<String> listSchemas(String tenant);
     List<SchemaTableName> listTables(String tenant);
@@ -20,6 +53,78 @@ public interface ManagedSourceCatalog {
     Optional<SourceTableState> load(SourceTableKey key);
     void drop(SourceTableState expected);
     SourceSnapshot snapshot(SourceTableState selector);
+
+    /** Atomically replaces an empty, never-published table definition under its exact expected head. */
+    default void replaceUnpublishedDefinition(SourceTableState expected, SourceTableState next) {
+        throw new UnsupportedOperationException("Unpublished source schema evolution is unsupported");
+    }
+
+    /** Retains an exact requested schema transition; neither prepares nor publishes a physical manifest. */
+    default void recordSchemaEvolutionIntent(SourceSchemaEvolutionIntent intent) {
+        throw new UnsupportedOperationException("Managed source schema evolution intent is unsupported");
+    }
+
+    /** Metadata only; the connector must supply actual exact-version Native observation before calling. */
+    default void registerExternal(ExternalSourceRegistration registration) {
+        throw new UnsupportedOperationException("External source registration is unsupported");
+    }
+
+    default Optional<ExternalSourceRegistration> loadExternal(SourceTableKey key) {
+        throw new UnsupportedOperationException("External source registration is unsupported");
+    }
+
+    /** Unregisters the exact external descriptor, never deleting source objects. */
+    default void unregisterExternal(ExternalSourceRegistration expected) {
+        throw new UnsupportedOperationException("External source registration is unsupported");
+    }
+
+    /** Holds a positive accepted publication, independently of the lifetime of its SQL head. */
+    default SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Managed source durable holds are unsupported");
+    }
+
+    default SourceSnapshot validateRetainedSnapshot(SourceTableKey key, long version,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Managed source durable holds are unsupported");
+    }
+
+    default void unpinRetainedSnapshot(SourceTableKey key, long version,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Managed source durable holds are unsupported");
+    }
+
+    /** Holds the exact immutable accepted membership, not a lookup by a mutable table incarnation/name. */
+    default SourceSnapshot pinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Exact accepted-publication holds are unsupported");
+    }
+
+    default SourceSnapshot validateRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Exact accepted-publication holds are unsupported");
+    }
+
+    /** Terminally releases only the selected historical accepted membership, even after a same-name replacement. */
+    default void unpinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Exact accepted-publication holds are unsupported");
+    }
+
+    /** Returns the exact current accepted identity only for a qualified, already activated epoch. */
+    default Optional<org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity>
+            retainedLogicalRowIdentity(SourceTableState base) {
+        return Optional.empty();
+    }
+
+    /** Reserve IDs before dispatch; only an exact current execution owner may allocate them. */
+    default LogicalRowIdRange reserveLogicalRowIds(SourceTableState base, String executionId,
+            String logicalWriterId, int rangeSequence, LogicalRowIdOperation operation, long count) {
+        throw new UnsupportedOperationException("Managed logical row identity is unsupported");
+    }
 
     /** Durably allocates the sole candidate address before a Worker prepares any manifest. */
     SourcePublicationReservation reserve(SourceTableState base, List<byte[]> fragments,
@@ -37,6 +142,12 @@ public interface ManagedSourceCatalog {
     void registerObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
             SourceObjectPage page);
 
+    /** Registers a page only from its exact previously joined SDK response and original issuance. */
+    default void registerJoinedObjects(SourcePublicationReservation reservation, PreparedSourcePublication publication,
+            SourceObjectPage page, SourcePrepareInvocation invocation, byte[] joinedResponse) {
+        throw new UnsupportedOperationException("Exact joined source registration is unsupported");
+    }
+
     /** Atomically accepts the prepared manifest, advances the head and commits the exact redo journal. */
     SourceSnapshot accept(SourcePublicationReservation reservation, PreparedSourcePublication publication,
             SourceTableState next);
@@ -50,6 +161,12 @@ public interface ManagedSourceCatalog {
 
     /** Acknowledges actual joined idempotent storage deletion of the exact reserved batch. */
     void completeCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch);
+
+    /** Requires joined exact provider observations in addition to the original typed retirement grant. */
+    default void completeExactCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch,
+            SourceCleanupAbsenceProof proof) {
+        throw new UnsupportedOperationException("Exact source absence acknowledgement is unavailable");
+    }
 
     /** Establishes an exact unpublished barrier; retained objects remain held until producer drain is proved. */
     DistributedWriteAbortReceipt abort(SourcePublicationReservation reservation);

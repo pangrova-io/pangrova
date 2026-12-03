@@ -9,11 +9,12 @@
 #include <memory>
 #include <sstream>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "capabilities/artifact/ArtifactWorkReportState.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/velox/plan/ArtifactInputMemory.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "pangrova/protocol/v2/execution_binding.pb.h"
 #include "indexing/text/bm25/Bm25Segment.h"
 #include "vector/diskann/VamanaGraph.h"
@@ -24,7 +25,10 @@
 
 namespace pangrova::artifact {
 class TabularExportWriter;
+class OrderedTabularChunkWriter;
 }
+
+namespace pangrova::memory { class ColumnarMemoryPool; }
 
 namespace pangrova::velox {
 
@@ -39,6 +43,9 @@ struct ArtifactBuildTaskContext {
   uint64_t max_object_store_write_bytes{0};
   std::shared_ptr<artifact::ArtifactWorkReportState> report_state;
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
+  std::string storage_binding{};
+  int64_t deadline_epoch_ms{0};
+  uint32_t max_threads{1};
 };
 
 enum class ArtifactBuildKind : uint8_t {
@@ -120,17 +127,23 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
 
  private:
   void openExportWriter();
+  bool orderedCohort() const;
+  bool taskStopped() const;
   void appendVectors(const facebook::velox::RowVectorPtr& input);
   void buildAndPublish();
   void mergeBm25Statistics();
 
   const ArtifactBuildConfig config_;
   const facebook::velox::RowTypePtr export_input_type_;
-  std::vector<uint64_t> row_positions_;
-  std::vector<float> vectors_;
-  std::vector<uint8_t> generated_validity_;
+  // Keep the actual leaf owner and its input admission alive longer than
+  // all containers; reallocation/rehash overlaps are charged by the allocator.
+  OperatorMemoryResource input_owner_;
+  ArtifactInputMemory input_memory_;
+  resource::OwnerVector<uint64_t> row_positions_;
+  resource::OwnerVector<float> vectors_;
+  resource::OwnerVector<uint8_t> generated_validity_;
   text::bm25::Bm25SegmentBuilder bm25_;
-  std::unordered_set<uint64_t> unique_row_positions_;
+  resource::OwnerUnorderedSet<uint64_t> unique_row_positions_;
   int64_t dimension_{0};
   uint64_t input_bytes_{0};
   uint64_t export_rows_{0};
@@ -138,6 +151,8 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   std::chrono::steady_clock::time_point export_started_{};
   std::filesystem::path export_scratch_path_;
   std::unique_ptr<pangrova::artifact::TabularExportWriter> export_writer_;
+  std::shared_ptr<memory::ColumnarMemoryPool> export_cohort_pool_;
+  std::unique_ptr<pangrova::artifact::OrderedTabularChunkWriter> export_cohort_writer_;
   bool published_{false};
 };
 

@@ -1,0 +1,71 @@
+{
+  "schemaVersion": 1,
+  "kind": "production-acceptance-plan",
+  "deploymentId": "replace-disposable-campaign",
+  "disposable": true,
+  "platform": "docker",
+  "mode": "sustain",
+  "minimumWorkerHosts": 2,
+  "workload": "REPLACE-workload.json",
+  "dataset": "REPLACE-dataset.json",
+  "binding": "REPLACE-binding.json",
+  "reference": "REPLACE-reference.json",
+  "catalogVerifier": "REPLACE-catalog-verifier.json",
+  "phases": {
+    "baseline": {
+      "sourceRevision": "0000000000000000000000000000000000000000",
+      "imageDigest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "environment": "REPLACE-environment.json",
+      "clientJarInImage": "/opt/pangrova/cli/pangrova-client-cli-REPLACE-exec.jar",
+      "nodes": [
+        {
+          "name": "coordinator-a",
+          "role": "coordinator",
+          "context": "REPLACE-coordinator-a",
+          "endpoint": "https://coordinator-a.example.invalid:8080",
+          "physicalHostId": "REPLACE-physical-coordinator-a",
+          "cpuLimitNanos": 4000000000,
+          "memoryLimitBytes": 8589934592,
+          "service": "coordinator-a",
+          "daemonId": "REPLACE-daemon-coordinator-a"
+        },
+        {
+          "name": "worker-a",
+          "role": "worker",
+          "context": "REPLACE-worker-a",
+          "endpoint": "https://worker-a.example.invalid:8081",
+          "physicalHostId": "REPLACE-physical-worker-a",
+          "cpuLimitNanos": 4000000000,
+          "memoryLimitBytes": 8589934592,
+          "service": "worker-a",
+          "daemonId": "REPLACE-daemon-worker-a"
+        },
+        {
+          "name": "worker-b",
+          "role": "worker",
+          "context": "REPLACE-worker-b",
+          "endpoint": "https://worker-b.example.invalid:8081",
+          "physicalHostId": "REPLACE-physical-worker-b",
+          "cpuLimitNanos": 4000000000,
+          "memoryLimitBytes": 8589934592,
+          "service": "worker-b",
+          "daemonId": "REPLACE-daemon-worker-b"
+        }
+      ]
+    }
+  },
+  "thresholds": {
+    "streams": 32,
+    "durationSeconds": 3600,
+    "minimumSamplesPerTemplate": 1000,
+    "maxClientGapSeconds": 60,
+    "maxP95Ms": 2000,
+    "maxP99Ms": 5000,
+    "minThroughputQps": 10,
+    "maxCpuFraction": 0.9,
+    "maxMemoryFraction": 0.9,
+    "resourceIntervalSeconds": 5,
+    "maxResourceGapSeconds": 30,
+    "queryTimeoutSeconds": 30
+  }
+}

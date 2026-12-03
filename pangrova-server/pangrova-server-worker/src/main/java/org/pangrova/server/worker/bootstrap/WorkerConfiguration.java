@@ -3,7 +3,8 @@ package org.pangrova.server.worker.bootstrap;
 import org.pangrova.observability.sdk.config.ObservabilityConfig;
 
 import java.util.Map;
-import org.pangrova.config.constants.AiFileOptions;
+import org.pangrova.config.constants.AiFileFunctionOptions;
+import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.config.ConfigOption;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
@@ -30,6 +31,7 @@ public final class WorkerConfiguration {
         var obsConfig = ObservabilityConfig.fromDeployment(config).orElse(null);
         var registrationRetryConfig = loadRegistrationRetryConfig(config);
         var cacheConfig = loadCacheConfig(config);
+        var fileStorage = FileStorageConfig.from(config);
 
         return new WorkerBootstrapConfig(
                 workerId, httpPort, transportPort,
@@ -43,7 +45,8 @@ public final class WorkerConfiguration {
                 config.getString(WorkerOptions.SHUFFLE_ADVERTISED_HOST),
                 loadNativeFunctionConfig(config),
                 loadTransportSecurityConfig(config), config.getString(WorkerOptions.ADMISSION_STATE_DIRECTORY),
-                org.pangrova.config.constants.ConnectorOptions.pluginDirectory(config));
+                org.pangrova.config.constants.ConnectorOptions.pluginDirectory(config),
+                fileStorage);
     }
 
     private static WorkerBootstrapConfig.TransportSecurityConfig loadTransportSecurityConfig(
@@ -76,7 +79,7 @@ public final class WorkerConfiguration {
         aiConfig.put(
                 "authorization.max-input-bytes",
                 Long.toString(config.getLong(WorkerOptions.AI_MAX_INPUT_BYTES)));
-        copyAiFileOptions(aiConfig, config);
+        copyAiFileFunctionOptions(aiConfig, config);
         config.toMap().forEach((key, value) -> {
             String prefix = "worker.ai.models.";
             if (key.startsWith(prefix)) {
@@ -87,40 +90,19 @@ public final class WorkerConfiguration {
                 true, Map.of("ai-inference", aiConfig));
     }
 
-    private static void copyAiFileOptions(
+    private static void copyAiFileFunctionOptions(
             Map<String, String> target, PangrovaConfiguration config) {
-        copyAiOption(target, config, AiFileOptions.STORAGE_BACKEND);
-        copyAiOption(target, config, AiFileOptions.STORAGE_STAGING_ROOT);
-        copyAiOption(target, config, AiFileOptions.LOCAL_ROOT);
-        copyAiOption(target, config, AiFileOptions.CAPABILITY_SECRET_REFERENCE);
-        copyAiOption(target, config, AiFileOptions.S3_BUCKET);
-        copyAiOption(target, config, AiFileOptions.S3_REGION);
-        copyAiOption(target, config, AiFileOptions.S3_ENDPOINT);
-        copyAiOption(target, config, AiFileOptions.S3_PREFIX);
-        copyAiOption(target, config, AiFileOptions.S3_SSE);
-        copyAiOption(target, config, AiFileOptions.S3_KMS_KEY_ID);
-        copyAiOption(target, config, AiFileOptions.S3_EXPECTED_BUCKET_OWNER);
-        copyAiOption(target, config, AiFileOptions.S3_PATH_STYLE_ACCESS);
-        copyAiOption(target, config, AiFileOptions.OSS_BUCKET);
-        copyAiOption(target, config, AiFileOptions.OSS_REGION);
-        copyAiOption(target, config, AiFileOptions.OSS_ENDPOINT);
-        copyAiOption(target, config, AiFileOptions.OSS_PREFIX);
-        copyAiOption(target, config, AiFileOptions.OSS_SSE);
-        copyAiOption(target, config, AiFileOptions.OSS_KMS_KEY_ID);
-        copyAiOption(target, config, AiFileOptions.OSS_PATH_STYLE_ACCESS);
-        copyAiOption(target, config, AiFileOptions.OSS_CONNECT_TIMEOUT_MS);
-        copyAiOption(target, config, AiFileOptions.OSS_READ_TIMEOUT_MS);
-        copyAiOption(target, config, AiFileOptions.MAX_BYTES);
-        copyAiOption(target, config, AiFileOptions.ALLOWED_MIME_TYPES);
-        copyAiOption(target, config, AiFileOptions.URL_ALLOWED_HOSTS);
-        copyAiOption(target, config, AiFileOptions.URL_CONNECT_TIMEOUT_MS);
-        copyAiOption(target, config, AiFileOptions.URL_READ_TIMEOUT_MS);
-        copyAiOption(target, config, AiFileOptions.URL_MAX_WIRE_BYTES);
-        copyAiOption(target, config, AiFileOptions.URL_MAX_DECODED_BYTES);
-        copyAiOption(target, config, AiFileOptions.URL_MAX_CONNECTIONS);
-        copyAiOption(target, config, AiFileOptions.URL_MAX_CONNECTIONS_PER_ROUTE);
-        copyAiOption(target, config, AiFileOptions.URL_CONNECTION_TTL_MS);
-        copyAiOption(target, config, AiFileOptions.URL_IDLE_EVICTION_MS);
+        copyAiOption(target, config, AiFileFunctionOptions.MAX_BYTES);
+        copyAiOption(target, config, AiFileFunctionOptions.ALLOWED_MIME_TYPES);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_ALLOWED_HOSTS);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_CONNECT_TIMEOUT_MS);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_READ_TIMEOUT_MS);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_MAX_WIRE_BYTES);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_MAX_DECODED_BYTES);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_MAX_CONNECTIONS);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_MAX_CONNECTIONS_PER_ROUTE);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_CONNECTION_TTL_MS);
+        copyAiOption(target, config, AiFileFunctionOptions.URL_IDLE_EVICTION_MS);
     }
 
     private static <T> void copyAiOption(

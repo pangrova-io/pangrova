@@ -5,7 +5,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
@@ -169,8 +168,7 @@ public final class PaimonNativePhysicalWriteProvider implements NativePhysicalWr
 
     private FileStoreTable load(PaimonOutputTableHandle handle) {
         try {
-            var table = PaimonTableIdentity.loadFresh(catalog,
-                    Identifier.create(handle.schemaName(), handle.tableName()));
+            var table = PaimonTableIdentity.loadPhysical(catalog, handle.schemaName(), handle.tableName());
             return org.pangrova.connector.paimon.handle.PaimonTableIdentity.requireSame(
                     table, handle.tableUuid(), handle.tableLocation(), handle.schemaFingerprint(),
                     "Physical output");

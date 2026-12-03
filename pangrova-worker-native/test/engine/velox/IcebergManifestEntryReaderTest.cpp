@@ -17,6 +17,7 @@
 #include "TestMemoryHelper.h"
 #include "velox/common/file/FileSystems.h"
 #include "engine/velox/connector/IcebergManifestEntryReader.h"
+#include "engine/velox/connector/IcebergMetricBounds.h"
 #include "engine/velox/connector/IcebergManifestListReader.h"
 #include "velox/type/Type.h"
 #include "velox/vector/FlatVector.h"
@@ -325,6 +326,78 @@ TEST(IcebergManifestEntryReaderTest, PreservesNullEmptyAndPopulatedColumnSizes) 
   EXPECT_EQ(maps->mapValues()->asFlatVector<int64_t>()->valueAt(maps->offsetAt(2)), 11);
   EXPECT_EQ(maps->mapKeys()->asFlatVector<int32_t>()->valueAt(maps->offsetAt(2) + 1), 2);
   EXPECT_EQ(maps->mapValues()->asFlatVector<int64_t>()->valueAt(maps->offsetAt(2) + 1), 22);
+}
+
+TEST(IcebergManifestEntryReaderTest, GeospatialMetricsFailOnlyWhenMaterialized) {
+  using namespace facebook::velox;
+  filesystems::registerLocalFileSystem();
+  auto pool = pangrova::test::testLeafPool("IcebergGeospatialMetrics");
+  const auto bytes = container(kChildMapSchema,
+      {{"format-version", "2"}, {"partition-spec-id", "0"}, {"content", "data"}},
+      1, childMapRow("file:/data/geo.parquet", std::nullopt));
+  AvroFile child(bytes);
+  const auto parent = container(kListSchema,
+      {{"format-version", "2"}, {"snapshot-id", "7"}, {"sequence-number", "1"}}, 1, listRow(child, bytes.size()));
+  AvroFile list(parent);
+  IcebergManifestEntryReadUnit unit{{child.path(), bytes.size(), digest(bytes)},
+      {list.path(), parent.size(), digest(parent)}, 7, 1, 2, 0, 0, false, {},
+      {{3, "place", "geography(OGC:CRS84, spherical)"}}};
+  auto output = ROW({"file_path", "readable_metrics"},
+      {VARCHAR(), ROW({"place"}, {ROW({"column_size"}, {BIGINT()})})});
+  IcebergManifestEntryReader reader(unit, output, pool.get());
+  auto batch = reader.next(10);
+  ASSERT_NE(batch, nullptr);
+  EXPECT_EQ(batch->childAt(0)->asFlatVector<StringView>()->valueAt(0).str(), "file:/data/geo.parquet");
+  EXPECT_THROW(batch->childAt(1)->loadedVector(), std::runtime_error);
+}
+
+TEST(IcebergManifestEntryReaderTest, ReadableMetricProjectionUsesSelectedSourceIds) {
+  using namespace facebook::velox;
+  filesystems::registerLocalFileSystem();
+  auto pool = pangrova::test::testLeafPool("IcebergReadableMetricIds");
+  const auto bytes = container(kChildMapSchema,
+      {{"format-version", "2"}, {"partition-spec-id", "0"}, {"content", "data"}},
+      2, childMapRow("file:/data/known.parquet", MetricMap{{3, 12}, {9, 70}})
+          + childMapRow("file:/data/absent.parquet", std::nullopt));
+  AvroFile child(bytes);
+  const auto parent = container(kListSchema,
+      {{"format-version", "2"}, {"snapshot-id", "7"}, {"sequence-number", "1"}}, 1, listRow(child, bytes.size()));
+  AvroFile list(parent);
+  IcebergManifestEntryReadUnit unit{{child.path(), bytes.size(), digest(bytes)},
+      {list.path(), parent.size(), digest(parent)}, 7, 1, 2, 0, 0, false, {},
+      {{3, "renamed", "long"}, {10, "added", "string"}}};
+  const auto metric = ROW({"column_size"}, {BIGINT()});
+  auto output = ROW({"readable_metrics"}, {ROW({"added", "renamed"}, {metric, metric})});
+  IcebergManifestEntryReader reader(unit, output, pool.get());
+  auto batch = reader.next(10);
+  ASSERT_EQ(batch->size(), 2);
+  auto data = batch->childAt(0)->as<RowVector>();
+  auto added = data->childAt(0)->as<RowVector>();
+  auto renamed = data->childAt(1)->as<RowVector>();
+  EXPECT_FALSE(added->isNullAt(0));
+  EXPECT_TRUE(added->childAt(0)->isNullAt(0));
+  EXPECT_EQ(renamed->childAt(0)->asFlatVector<int64_t>()->valueAt(0), 12);
+  EXPECT_TRUE(renamed->childAt(0)->isNullAt(1));
+  unit.metricFields.clear();
+  EXPECT_THROW(IcebergManifestEntryReader(unit, output, pool.get()), std::runtime_error);
+}
+
+TEST(IcebergManifestEntryReaderTest, ReadableBoundsPreserveBinaryEncodingAndPromotions) {
+  using namespace facebook::velox;
+  auto pool = pangrova::test::testLeafPool("IcebergReadableBounds");
+  auto vector = BaseVector::create(BIGINT(), 1, pool.get());
+  validateIcebergMetricType("long", vector->type());
+  setIcebergMetricBound("long", std::string_view("\xF9\xFF\xFF\xFF", 4), vector, 0);
+  EXPECT_EQ(vector->asFlatVector<int64_t>()->valueAt(0), -7);
+  auto number = BaseVector::create(DOUBLE(), 1, pool.get());
+  setIcebergMetricBound("double", std::string_view("\x00\x00\xA0\x3F", 4), number, 0);
+  EXPECT_DOUBLE_EQ(number->asFlatVector<double>()->valueAt(0), 1.25);
+  auto money = BaseVector::create(DECIMAL(6, 2), 1, pool.get());
+  validateIcebergMetricType("decimal(6, 2)", money->type());
+  setIcebergMetricBound("decimal(6, 2)", std::string_view("\xFB\x2E", 2), money, 0);
+  EXPECT_EQ(money->asFlatVector<int64_t>()->valueAt(0), -1234);
+  EXPECT_THROW(setIcebergMetricBound("long", "bad", vector, 0), std::runtime_error);
+  EXPECT_THROW(validateIcebergMetricType("decimal(6, 0)", money->type()), std::runtime_error);
 }
 
 TEST(IcebergManifestEntryReaderTest, RejectsMalformedColumnSizes) {
@@ -685,10 +758,11 @@ TEST(IcebergManifestEntryReaderTest, RejectsUnsupportedNestedProjection) {
   EXPECT_THROW(IcebergManifestEntryReader(IcebergManifestEntryReadUnit{{child.path(), childBytes.size(), digest(childBytes)}, {list.path(), listBytes.size(), digest(listBytes)}, 7, 1, 2, 0, 0, false, {}},
       wrongElementType,
       pool.get()), std::runtime_error);
-  auto entryOnlyField = facebook::velox::ROW({"first_row_id"}, {facebook::velox::BIGINT()});
-  EXPECT_THROW(IcebergManifestEntryReader(IcebergManifestEntryReadUnit{{child.path(), childBytes.size(), digest(childBytes)}, {list.path(), listBytes.size(), digest(listBytes)}, 7, 1, 2, 0, 0, false, {}},
-      entryOnlyField,
-      pool.get()), std::runtime_error);
+  auto rowId = facebook::velox::ROW({"first_row_id"}, {facebook::velox::BIGINT()});
+  IcebergManifestEntryReader reader(IcebergManifestEntryReadUnit{
+      {child.path(), childBytes.size(), digest(childBytes)},
+      {list.path(), listBytes.size(), digest(listBytes)}, 7, 1, 2, 0, 0, false, {}}, rowId, pool.get());
+  EXPECT_TRUE(reader.next(1)->childAt(0)->isNullAt(0));
 }
 
 TEST(IcebergManifestEntryReaderTest, ReadsPositionDeleteManifest) {

@@ -3,7 +3,7 @@
 #include <limits>
 #include <stdexcept>
 
-#include "capabilities/capability/RegisteredFunctionBinding.h"
+#include "capabilities/capability/RegisteredFunctionResolver.h"
 #include "velox/type/Type.h"
 
 namespace pangrova::velox {

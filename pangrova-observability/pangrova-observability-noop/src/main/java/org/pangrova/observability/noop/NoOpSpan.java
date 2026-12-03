@@ -9,7 +9,7 @@ import org.pangrova.observability.api.enums.StatusCode;
  * No-operation {@link Span} implementation.
  *
  * <p>All methods are no-ops or return {@code this}. Thread-safe by design
- * as this class holds no mutable state.
+ * as this class holds no mutable state.</p>
  */
 @Internal
 public final class NoOpSpan implements Span {

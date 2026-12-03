@@ -14,8 +14,10 @@ import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.system.FilesTable;
+import org.apache.paimon.table.system.PartitionsTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.RowDataToObjectArrayConverter;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.types.value.TypedRow;
@@ -44,6 +46,42 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
     @Override
     protected List<ConnectorTestConfig> connectorConfigs() {
         return List.of(ConnectorTestConfig.paimon(CATALOG, "default", paimonWarehouse().toString()));
+    }
+
+    @Test
+    void nativePartitionStatisticsMatchTheSdkForCurrentAndHistoricalSnapshots() throws Exception {
+        String tableName = "partition_statistics_" + UUID.randomUUID().toString().replace("-", "");
+        String qualified = CATALOG + ".default." + tableName + "$partitions";
+        Options options = new Options();
+        options.setString("warehouse", paimonWarehouse().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("default", true);
+            var schema = Schema.newBuilder().column("id", DataTypes.BIGINT()).column("region", DataTypes.STRING())
+                    .partitionKeys("region").option("bucket", "1").option("bucket-key", "id")
+                    .option("file.format", "parquet")
+                    .option(org.apache.paimon.CoreOptions.PARTITION_DEFAULT_NAME.key(), "missing");
+            var id = Identifier.create("default", tableName);
+            catalog.createTable(id, schema.build(), false);
+            var source = (FileStoreTable) catalog.getTable(id);
+            assertThat(executeQuery("SELECT * FROM " + qualified)).isEmpty();
+            write(source, GenericRow.of(1L, BinaryString.fromString("east")), GenericRow.of(2L, null),
+                    GenericRow.of(3L, BinaryString.fromString("west")),
+                    GenericRow.of(5L, BinaryString.fromString("missing")));
+            var first = sdkRows(new PartitionsTable(source));
+            long version = source.latestSnapshot().orElseThrow().id();
+            write(source, GenericRow.of(4L, BinaryString.fromString("east")));
+            var current = sdkRows(new PartitionsTable(source));
+            assertThat(first).hasSize(4);
+            assertThat(first.stream().filter(row -> "region=missing".equals(row.get("partition"))).count())
+                    .as("Null and the literal default name have distinct binary partition identities").isEqualTo(2);
+            assertThat(current).isNotEqualTo(first);
+            assertThat(executeQuery("SELECT * FROM " + qualified)).extracting(TypedRow::toRawMap)
+                    .containsExactlyInAnyOrderElementsOf(current);
+            assertThat(executeQuery("SHOW PARTITIONS FROM " + CATALOG + ".default." + tableName))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(current);
+            assertThat(executeQuery("SELECT * FROM " + qualified + " FOR VERSION AS OF " + version))
+                    .extracting(TypedRow::toRawMap).containsExactlyInAnyOrderElementsOf(first);
+        }
     }
 
     @ParameterizedTest
@@ -227,7 +265,10 @@ class PaimonFilesMetadataE2ETest extends PangrovaE2ETestBase {
     }
 
     private static List<Map<String, Object>> sdkFiles(FileStoreTable table) throws Exception {
-        var files = new FilesTable(table);
+        return sdkRows(new FilesTable(table));
+    }
+
+    private static List<Map<String, Object>> sdkRows(org.apache.paimon.table.Table files) throws Exception {
         var builder = files.newReadBuilder();
         var converter = new RowDataToObjectArrayConverter(files.rowType());
         List<Map<String, Object>> expected = new ArrayList<>();

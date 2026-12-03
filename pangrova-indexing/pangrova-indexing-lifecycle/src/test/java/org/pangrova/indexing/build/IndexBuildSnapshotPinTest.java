@@ -2,6 +2,9 @@ package org.pangrova.indexing.build;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.concurrent.atomic.AtomicReference;
@@ -22,6 +25,7 @@ import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -37,6 +41,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IndexBuildSnapshotPinTest {
     @TempDir Path storage;
+    private static final PhysicalSourceOwner TEST_PHYSICAL_OWNER = new PhysicalSourceOwner("a".repeat(64));
 
     @Test
     void pinFailurePreventsSuccessfulBuildResult() {
@@ -122,51 +127,226 @@ class IndexBuildSnapshotPinTest {
     void durableProviderRecordsExactDrainBeforeSuccessfulFutureCompletesWithoutUnpinning() {
         var provider = new DurableRecordingPinProvider();
         try (var builder = builder(provider)) {
-            assertThat(builder.submitBuildTask(descriptor("opaque-snapshot"), List.of(), null, null).join()
+            assertThat(builder.submitBuildTask(descriptor("opaque-snapshot"), List.of(), null, null,
+                    TEST_PHYSICAL_OWNER, null).join()
                     .isFullySuccessful()).isTrue();
             assertThat(provider.drainedOwner).isEqualTo(provider.owner);
+            assertThat(provider.selectedPhysicalOwner).isEqualTo(TEST_PHYSICAL_OWNER);
             assertThat(provider.drainedSnapshot).isEqualTo("opaque-snapshot");
             assertThat(provider.unpins.get()).isZero();
         }
     }
 
     @Test
-    void successfulNonemptyBuildSealsSourceCursorAndPartialBuildCannotProveDrain() {
-        for (boolean complete : List.of(true, false)) {
-            var provider = new DurableRecordingPinProvider();
-            var captured = new AtomicReference<Iterator<List<Comparable<?>>>>();
-            var delegate = new BloomFilterStrategyProvider();
-            var strategy = new IndexStrategyProvider() {
-                @Override public IndexType supportedType() { return IndexType.BLOOM_FILTER; }
-                @Override public TypeSerializer<?> payloadSerializer() { return delegate.payloadSerializer(); }
-                @Override public IndexData build(Iterator<List<Comparable<?>>> rows, Map<String, String> props) {
-                    captured.set(rows);
-                    return delegate.build(complete ? rows : List.<List<Comparable<?>>>of().iterator(), props);
-                }
-                @Override public IndexEvalResult evaluate(IndexData data, IndexPredicate predicate) {
-                    return delegate.evaluate(data, predicate);
-                }
+    void durableConstructionCannotSubmitWithoutSelectedPhysicalOwner() {
+        var provider = new DurableRecordingPinProvider();
+        try (var builder = builder(provider)) {
+            assertThatThrownBy(() -> builder.submitBuildTask(descriptor("42"), List.of(), null, null))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("physical owner");
+            assertThat(provider.selectedPhysicalOwner).isNull();
+            assertThat(provider.drainedOwner).isNull();
+        }
+    }
+
+    enum DrainScenario {
+        COMPLETE, PARTIAL_STRATEGY, SHORT_SOURCE, EXTRA_SOURCE, STRATEGY_FAILURE,
+        CLOSE_FAILURE, HAS_NEXT_FAILURE, NEXT_FAILURE, OPEN_FAILURE, UNPROVEN_CLOSE,
+        CANCEL_AFTER_OPEN, CANCEL_IN_NEXT, UNKNOWN_THEN_SUCCESS, POSITIVE_FAILURE_THEN_SUCCESS,
+        SWALLOWED_READ_FAILURE, WITNESS_FAILURE
+    }
+
+    @ParameterizedTest
+    @EnumSource(DrainScenario.class)
+    void sourceDrainIsIndependentOfArtifactSuccessButRequiresEveryPositiveCursor(DrainScenario scenario) {
+        var provider = new DurableRecordingPinProvider();
+        var captured = new AtomicReference<Iterator<List<Comparable<?>>>>();
+        var active = new AtomicReference<IndexBuildCoordinator>();
+        var closed = new AtomicInteger();
+        var strategy = scenarioStrategy(scenario, captured);
+        var context = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
+                new IndexEngineRegistry(List.of(strategy)), new IndexStorageManager(),
+                new IndexSerializer(TypeSerializerRegistry.builder()
+                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
+                null, null, provider, null);
+        var reader = scenarioReader(scenario, active, closed);
+        boolean multiple = scenario == DrainScenario.UNKNOWN_THEN_SUCCESS
+                || scenario == DrainScenario.POSITIVE_FAILURE_THEN_SUCCESS;
+        List<DataFileInfo> files = multiple
+                ? List.of(new DataFileInfo("first", 2, 10, "test"), new DataFileInfo("second", 2, 10, "test"))
+                : List.of(new DataFileInfo("first", 2, 10, "test"));
+        try (var builder = new IndexBuildCoordinator(context, null)) {
+            active.set(builder);
+            var result = builder.submitBuildTask(descriptor("42"), files,
+                    new LocalFileSystemAccessor(), reader, TEST_PHYSICAL_OWNER, null).join();
+            assertThat(result.isFullySuccessful()).isEqualTo(scenario == DrainScenario.COMPLETE);
+            boolean expectedDrain = switch (scenario) {
+                case COMPLETE, PARTIAL_STRATEGY, SHORT_SOURCE, EXTRA_SOURCE, STRATEGY_FAILURE,
+                     CANCEL_AFTER_OPEN, CANCEL_IN_NEXT, POSITIVE_FAILURE_THEN_SUCCESS -> true;
+                default -> false;
             };
-            var context = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
-                    new IndexEngineRegistry(List.of(strategy)), new IndexStorageManager(),
-                    new IndexSerializer(TypeSerializerRegistry.builder()
-                            .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
-                    null, null, provider, null);
-            var reader = new ColumnValueReader() {
-                @Override public Iterator<List<Comparable<?>>> readColumns(String path, List<String> columns) {
-                    return List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
-                }
-                @Override public void close() { throw new AssertionError("Borrowed reader must not be closed"); }
-            };
-            try (var builder = new IndexBuildCoordinator(context, null)) {
-                var result = builder.submitBuildTask(descriptor("42"),
-                        List.of(new DataFileInfo("file", 2, 10, "test")),
-                        new LocalFileSystemAccessor(), reader).join();
-                assertThat(result.isFullySuccessful()).isEqualTo(complete);
-                assertThat(provider.drainedOwner != null).isEqualTo(complete);
+            assertThat(provider.drainedOwner != null).isEqualTo(expectedDrain);
+            if (expectedDrain) {
+                assertThat(provider.drainedOwner).isEqualTo(provider.owner);
+                assertThat(provider.drainedSnapshot).isEqualTo("42");
+            }
+            assertThat(provider.unpins.get()).isZero(); // Existing async terminal/owner CAS only.
+            assertThat(closed.get()).isEqualTo(scenario == DrainScenario.OPEN_FAILURE ? 0 : multiple ? 2 : 1);
+            if (captured.get() != null) {
                 assertThatThrownBy(() -> captured.get().hasNext()).hasMessageContaining("cursor has been sealed");
             }
+            if (multiple) {
+                assertThat(result.successCount()).isOne();
+                assertThat(result.failureCount()).isOne();
+            }
+            if (scenario == DrainScenario.CANCEL_AFTER_OPEN || scenario == DrainScenario.CANCEL_IN_NEXT) {
+                assertThat(result.outcome()).isEqualTo(org.pangrova.indexing.enums.IndexBuildOutcome.CANCELLED);
+            }
         }
+    }
+
+    private static IndexStrategyProvider scenarioStrategy(DrainScenario scenario,
+            AtomicReference<Iterator<List<Comparable<?>>>> captured) {
+        var delegate = new BloomFilterStrategyProvider();
+        var calls = new AtomicInteger();
+        return new IndexStrategyProvider() {
+            @Override public IndexType supportedType() { return IndexType.BLOOM_FILTER; }
+            @Override public TypeSerializer<?> payloadSerializer() { return delegate.payloadSerializer(); }
+            @Override public IndexData build(Iterator<List<Comparable<?>>> rows, Map<String, String> props) {
+                captured.set(rows);
+                int call = calls.incrementAndGet();
+                if (scenario == DrainScenario.PARTIAL_STRATEGY) {
+                    return delegate.build(List.<List<Comparable<?>>>of().iterator(), props);
+                }
+                if (scenario == DrainScenario.STRATEGY_FAILURE
+                        || (scenario == DrainScenario.POSITIVE_FAILURE_THEN_SUCCESS && call == 1)) {
+                    rows.next();
+                    throw new IllegalStateException("ordinary strategy failure after a valid row");
+                }
+                if (scenario == DrainScenario.SWALLOWED_READ_FAILURE) {
+                    // An ordinary strategy cannot promote a failed read to
+                    // trusted source evidence by catching its exception.
+                    assertThatThrownBy(rows::next).hasMessageContaining("source read failed");
+                }
+                return delegate.build(rows, props);
+            }
+            @Override public IndexEvalResult evaluate(IndexData data, IndexPredicate predicate) {
+                return delegate.evaluate(data, predicate);
+            }
+        };
+    }
+
+    private static ColumnValueReader scenarioReader(DrainScenario scenario,
+            AtomicReference<IndexBuildCoordinator> active, AtomicInteger closed) {
+        return new ColumnValueReader() {
+            @Override public RowCursor readColumns(String path, List<String> columns) throws IOException {
+                if (scenario == DrainScenario.OPEN_FAILURE) throw new IOException("source open failed");
+                var values = switch (scenario) {
+                    case SHORT_SOURCE -> List.<List<Comparable<?>>>of(List.of(1L)).iterator();
+                    case EXTRA_SOURCE -> List.<List<Comparable<?>>>of(List.of(1L), List.of(2L), List.of(3L)).iterator();
+                    default -> List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
+                };
+                if (scenario == DrainScenario.CANCEL_AFTER_OPEN) active.get().cancelBuild("index-1");
+                return new ScenarioCursor(scenario, path, values, active, closed);
+            }
+            @Override public void close() { throw new AssertionError("Borrowed reader must not be closed"); }
+        };
+    }
+
+    private static final class ScenarioCursor implements ColumnValueReader.RowCursor {
+        private final DrainScenario scenario;
+        private final String path;
+        private final Iterator<List<Comparable<?>>> values;
+        private final AtomicReference<IndexBuildCoordinator> active;
+        private final AtomicInteger closes;
+        private boolean closed;
+        private boolean drained;
+        private int returned;
+
+        private ScenarioCursor(DrainScenario scenario, String path, Iterator<List<Comparable<?>>> values,
+                AtomicReference<IndexBuildCoordinator> active, AtomicInteger closes) {
+            this.scenario = scenario;
+            this.path = path;
+            this.values = values;
+            this.active = active;
+            this.closes = closes;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (scenario == DrainScenario.HAS_NEXT_FAILURE) throw new IllegalStateException("source read failed");
+            return values.hasNext();
+        }
+
+        @Override
+        public List<Comparable<?>> next() {
+            var row = values.next();
+            returned++;
+            if (scenario == DrainScenario.CANCEL_IN_NEXT) active.get().cancelBuild("index-1");
+            if (scenario == DrainScenario.NEXT_FAILURE
+                    || (scenario == DrainScenario.UNKNOWN_THEN_SUCCESS && "first".equals(path))
+                    || (scenario == DrainScenario.SWALLOWED_READ_FAILURE && returned == 1)) {
+                throw new IllegalStateException("source read failed");
+            }
+            return row;
+        }
+
+        @Override
+        public boolean isDrained() {
+            if (scenario == DrainScenario.WITNESS_FAILURE) throw new IllegalStateException("drain observation failed");
+            return drained;
+        }
+
+        @Override
+        public void close() throws IOException {
+            assertThat(closed).isFalse();
+            closed = true;
+            closes.incrementAndGet();
+            if (scenario == DrainScenario.CLOSE_FAILURE) throw new IOException("cursor close failed");
+            drained = scenario != DrainScenario.UNPROVEN_CLOSE;
+        }
+    }
+
+    @Test
+    void sourceDrainObservationPreservesOriginalFailureAndCloseFailure() {
+        var primary = new IllegalStateException("ordinary strategy failure");
+        var closeFailure = new IOException("ordinary close failure");
+        var witnessFailure = new IllegalStateException("ordinary observation failure");
+        var delegate = new BloomFilterStrategyProvider();
+        var strategy = new IndexStrategyProvider() {
+            @Override public IndexType supportedType() { return IndexType.BLOOM_FILTER; }
+            @Override public TypeSerializer<?> payloadSerializer() { return delegate.payloadSerializer(); }
+            @Override public IndexData build(Iterator<List<Comparable<?>>> rows, Map<String, String> props) {
+                rows.next();
+                throw primary;
+            }
+            @Override public IndexEvalResult evaluate(IndexData data, IndexPredicate predicate) {
+                return delegate.evaluate(data, predicate);
+            }
+        };
+        var context = new IndexBuildContext(new IndexingConfig(storage.toString(), true, null, null),
+                new IndexEngineRegistry(List.of(strategy)), new IndexStorageManager(),
+                new IndexSerializer(TypeSerializerRegistry.builder()
+                        .register(IndexType.BLOOM_FILTER, new BloomFilterSerializer()).build()),
+                null, null, new DurableRecordingPinProvider(), null);
+        var reader = new ColumnValueReader() {
+            @Override public RowCursor readColumns(String path, List<String> columns) {
+                var values = List.<List<Comparable<?>>>of(List.of(1L), List.of(2L)).iterator();
+                return new RowCursor() {
+                    @Override public boolean hasNext() { return values.hasNext(); }
+                    @Override public List<Comparable<?>> next() { return values.next(); }
+                    @Override public boolean isDrained() { throw witnessFailure; }
+                    @Override public void close() throws IOException { throw closeFailure; }
+                };
+            }
+            @Override public void close() { throw new AssertionError("Borrowed reader must not be closed"); }
+        };
+        var proof = new IndexFileBuilder.ReadDrain();
+        assertThatThrownBy(() -> new IndexFileBuilder(context, null).build(descriptor("42"),
+                java.util.UUID.randomUUID(), new DataFileInfo("file", 2, 10, "test"),
+                new LocalFileSystemAccessor(), reader, () -> false, proof))
+                .isSameAs(primary).satisfies(failure ->
+                        assertThat(failure.getSuppressed()).containsExactly(closeFailure, witnessFailure));
+        assertThat(proof.proven()).isFalse();
     }
 
     @Test
@@ -196,6 +376,14 @@ class IndexBuildSnapshotPinTest {
             implements ScalarSnapshotPinLifecycle {
         private SnapshotPinOwner drainedOwner;
         private String drainedSnapshot;
+        private PhysicalSourceOwner selectedPhysicalOwner;
+
+        @Override
+        public void pinScalarSnapshot(String catalog, String schema, String table, String snapshot,
+                SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+            selectedPhysicalOwner = physicalOwner;
+            pinSnapshot(catalog, schema, table, snapshot, owner);
+        }
 
         @Override
         public void markBuildDrained(SnapshotPinOwner owner, String snapshot) {

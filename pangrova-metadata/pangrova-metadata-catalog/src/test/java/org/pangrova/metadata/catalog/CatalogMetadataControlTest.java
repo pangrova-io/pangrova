@@ -361,7 +361,7 @@ class CatalogMetadataControlTest {
                 .hasMessageContaining("VARCHAR");
         assertThatThrownBy(() -> service.setTag(session(), ref("orders"), "missing", "classification", "private"))
                 .hasMessageContaining("Column not found");
-        assertThat(registry.tableGovernance().bindingsFor("cat", "db", "orders")).isEmpty();
+        assertThat(registry.tableGovernance().assignmentsFor("cat", "db", "orders")).isEmpty();
     }
 
     @Test
@@ -388,7 +388,7 @@ class CatalogMetadataControlTest {
         connectorMetadata.schemaFingerprint = "";
         assertThatThrownBy(() -> service.setTag(session(), ref("orders"), "id", "classification", "private"))
                 .hasMessageContaining("schema evidence");
-        assertThat(registry.tableGovernance().bindingsFor("cat", "db", "orders")).isEmpty();
+        assertThat(registry.tableGovernance().assignmentsFor("cat", "db", "orders")).isEmpty();
     }
 
     @Test
@@ -401,7 +401,7 @@ class CatalogMetadataControlTest {
                 .hasMessageContaining("identity");
         assertThat(registry.tableControl().findById(original.tableId()).orElseThrow().state())
                 .isEqualTo(org.pangrova.table.api.enums.TableControlState.QUARANTINED);
-        assertThat(registry.tableGovernance().bindingsFor(original.tableId())).isEmpty();
+        assertThat(registry.tableGovernance().assignmentsFor(original.tableId())).isEmpty();
     }
 
     @Test
@@ -418,8 +418,8 @@ class CatalogMetadataControlTest {
                 .hasMessageContaining("ownership");
         var replacement = control.find("cat", "db", "orders").orElseThrow();
         assertThat(replacement.tableId()).isNotEqualTo(original.tableId());
-        assertThat(registry.tableGovernance().bindingsFor(replacement.tableId())).isEmpty();
-        assertThat(registry.tableGovernance().bindingsFor(original.tableId())).isEmpty();
+        assertThat(registry.tableGovernance().assignmentsFor(replacement.tableId())).isEmpty();
+        assertThat(registry.tableGovernance().assignmentsFor(original.tableId())).isEmpty();
     }
 
     @Test
@@ -428,7 +428,7 @@ class CatalogMetadataControlTest {
         connectorMetadata.afterDeclaration = () -> connectorMetadata.schemaFingerprint = "another-schema";
         assertThatThrownBy(() -> service.setTag(session(), ref("orders"), "id", "classification", "private"))
                 .hasMessageContaining("schema evidence");
-        assertThat(registry.tableGovernance().bindingsFor("cat", "db", "orders")).isEmpty();
+        assertThat(registry.tableGovernance().assignmentsFor("cat", "db", "orders")).isEmpty();
     }
 
     private void declareColumns(String table, List<ConnectorTableMetadata.Column> fields) {

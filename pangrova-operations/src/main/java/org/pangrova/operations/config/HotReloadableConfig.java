@@ -14,10 +14,10 @@ import org.slf4j.LoggerFactory;
  *
  * <p>Holds an atomic reference to the current configuration snapshot. When {@link #reload}
  * is called with new properties, the snapshot is atomically replaced and all registered
- * listeners are notified of the change.
+ * listeners are notified of the change.</p>
  *
  * <p>Thread-safe: reads are lock-free via AtomicReference; listeners are stored in a
- * CopyOnWriteArrayList for safe concurrent iteration during notification.
+ * CopyOnWriteArrayList for safe concurrent iteration during notification.</p>
  */
 public final class HotReloadableConfig {
 

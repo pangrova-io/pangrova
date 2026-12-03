@@ -20,10 +20,18 @@ final class ResultTransportClientProvider {
     static ResultTransportClientOwner open(BufferAllocator allocator, Location location,
             ResultTransportSecurity security,
             Consumer<ResultTransportClientOwner> registerOwner) {
+        return open(allocator, location, security, ResultFlightLimits.defaultMessageBytes(allocator.getLimit()),
+                registerOwner);
+    }
+
+    static ResultTransportClientOwner open(BufferAllocator allocator, Location location,
+            ResultTransportSecurity security, int maxFlightMessageBytes,
+            Consumer<ResultTransportClientOwner> registerOwner) {
+        int messageBytes = ResultFlightLimits.checkedMessageBytes(allocator.getLimit(), maxFlightMessageBytes);
         try (InputStream roots = openMaterial(security.rootCaPath());
              InputStream certificate = openMaterial(security.certificateChainPath());
              InputStream key = openMaterial(security.privateKeyPath())) {
-            var builder = new NettyClientBuilder(allocator, location);
+            var builder = new NettyClientBuilder(allocator, location).maxInboundMessageSize(messageBytes);
             if (roots != null) builder.trustedCertificates(roots);
             if (certificate != null) builder.clientCertificate(certificate, key);
             var owner = new ResultTransportClientOwner(builder.build().build());

@@ -175,6 +175,40 @@ class JdbcIndexSchemaEvolutionStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void schemaFencedReservationsRequireAnExplicitCurrentFingerprint() {
+        verifySchemaFencedReservation(dataSource);
+    }
+
+    static void verifySchemaFencedReservation(DataSource dataSource) {
+        var store = new JdbcIndexMetadataStore(dataSource, TableWriteAuthorityFixture.create()::requireCurrent);
+        String currentFingerprint = "v2:" + "b".repeat(64);
+        store.registerIndex(descriptor().withSourceSchemaFingerprint(currentFingerprint));
+        var ready = store.findIndex("index-1").orElseThrow();
+        store.fenceIndexSchemaMismatch(ready, "source_schema_mismatch", NOW).orElseThrow();
+        var stale = store.findIndex(ready.indexId()).orElseThrow();
+        assertThat(store.beginIndexGeneration(stale.indexId(), 1, "snapshot-2", NOW.plusSeconds(1),
+                stale.updatedAt(), stale.state(), stale.generation())).isFalse();
+        assertThat(store.beginIndexGeneration(stale.indexId(), 1, "snapshot-2", NOW.plusSeconds(1),
+                stale.updatedAt(), stale.state(), stale.generation(), FINGERPRINT)).isFalse();
+        assertThat(store.beginNativeIndexGeneration(stale.indexId(), 1, "snapshot-2", NOW.plusSeconds(1),
+                stale.updatedAt(), stale.state(), stale.generation(), null, UUID.randomUUID().toString())).isFalse();
+        assertThat(store.findIndex(stale.indexId())).contains(stale);
+        assertThat(store.findIndexGenerationSnapshotReservation(stale.indexId(), 1, "snapshot-2")).isEmpty();
+        assertThat(store.beginIndexGeneration(stale.indexId(), 1, "snapshot-2", NOW.plusSeconds(2),
+                stale.updatedAt(), stale.state(), stale.generation(), currentFingerprint)).isTrue();
+
+        // V124 deliberately preserved older STALE reasons and timestamps.
+        var legacy = new IndexDescriptor("legacy", "legacy", stale.catalogName(), stale.schemaName(),
+                stale.tableName(), stale.columnNames(), stale.indexType(), Map.of(), IndexState.STALE,
+                "data-change", 0, "snapshot-1", null, NOW, NOW, stale.tenantId());
+        store.registerIndex(legacy);
+        assertThat(store.beginIndexGeneration(legacy.indexId(), 1, "snapshot-2", NOW.plusSeconds(2),
+                legacy.updatedAt(), legacy.state(), legacy.generation())).isFalse();
+        assertThat(store.beginIndexGeneration(legacy.indexId(), 1, "snapshot-2", NOW.plusSeconds(2),
+                legacy.updatedAt(), legacy.state(), legacy.generation(), currentFingerprint)).isTrue();
+    }
+
+    @Test
     void explicitStaleRebuildCanBindTheCurrentSchemaAfterTheScopeIsFree() {
         store.registerIndex(descriptor());
         store.fenceIndexSchemaMismatch(descriptor(), "source_schema_mismatch", NOW);

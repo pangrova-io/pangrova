@@ -21,9 +21,8 @@ namespace pangrova::delete_filter {
 
 namespace {
 
-// Process-level memory pool for delete file reading.
-// Delete files are small (typically < 10 MB) and read infrequently,
-// so a shared leaf pool is acceptable.
+// Process-level memory pool for standalone delete-file inspection only.
+// A live task must decode using its own retained memory pool.
 facebook::velox::memory::MemoryPool& deleteReaderPool() {
   static auto pool =
       facebook::velox::memory::memoryManager()->addLeafPool(
@@ -60,7 +59,7 @@ std::vector<int64_t> DeleteFileReader::readPositions(
     const std::string& deleteFilePath,
     const std::string& dataFilePath,
     const pangrova::velox::MetadataReadContext* reads) {
-  auto& pool = deleteReaderPool();
+  auto& pool = reads ? reads->requireMemoryPool() : deleteReaderPool();
   auto format = resolveDeleteFileFormat(deleteFilePath);
 
   // Open the delete file with Velox native reader.
@@ -105,6 +104,7 @@ std::vector<int64_t> DeleteFileReader::readPositions(
   constexpr uint64_t kBatchSize = 4096;
 
   while (true) {
+    if (reads) reads->checkpoint();
     auto result =
         facebook::velox::BaseVector::create(outputType, 0, &pool);
     uint64_t rowsRead = rowReader->next(kBatchSize, result);
@@ -144,6 +144,7 @@ std::vector<int64_t> DeleteFileReader::readPositions(
     }
   }
 
+  if (reads) reads->checkpoint();
   return positions;
 }
 

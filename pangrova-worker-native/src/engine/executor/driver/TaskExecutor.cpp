@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include "engine/cache/SemanticResultCache.h"
 #include "jni/RuntimeInitializer.h"
 #include "pangrova/protocol/v2/result.pb.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
@@ -45,7 +44,6 @@ TaskExecutor::~TaskExecutor() {
     PANGROVA_LOG(ERROR) << "event=task_destructor_release_failed task_id=" << config_.task_id
                        << " error=" << error.what();
   }
-  cache::SemanticResultCache::instance().releaseTaskUsage(config_.task_id);
 }
 
 void TaskExecutor::start(std::function<void()> on_result_ready) {
@@ -423,14 +421,8 @@ std::optional<protocol::v2::NativeTaskStats> TaskExecutor::collectTaskStats() co
   auto stats = execution_driver_ ? execution_driver_->collectTaskStats() : std::nullopt;
   if (!stats) return std::nullopt;
   if (state() != ExecutorState::FINISHED) stats->clear_build_key_summaries();
-  const auto cache_usage =
-      cache::SemanticResultCache::instance().taskUsage(config_.task_id);
-  stats->set_cache_hit_bytes(cache_usage.hit_bytes);
-  stats->set_cache_miss_bytes(cache_usage.miss_bytes);
-  stats->set_cache_hit_count(cache_usage.hits);
-  stats->set_cache_miss_count(cache_usage.misses);
-  stats->set_cache_eviction_count(cache_usage.evictions);
-  stats->set_cache_admission_rejection_count(cache_usage.admission_rejections);
+  // Preserve the execution driver's own physical storage/cache metrics. No model
+  // response cache participates in Native tasks or overwrites these wire fields.
   stats->set_shuffle_payload_bytes(router_.shufflePayloadBytes());
   return stats;
 }

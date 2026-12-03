@@ -1,0 +1,491 @@
+// Real bounded local file and OpenSSL identity component; no provider SDK.
+#include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+
+#include <array>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <sstream>
+#include <streambuf>
+#include <thread>
+
+#include <sys/resource.h>
+
+using namespace pangrova::resource;
+namespace {
+void require(bool result, const char* reason) {
+  if (!result) throw std::runtime_error(reason);
+}
+
+template <typename Call>
+bool contentRejected(Call&& call) {
+  try {
+    call();
+    return false;
+  } catch (const FileContentError&) {
+    return true;
+  }
+}
+
+std::string hex(std::string_view bytes) {
+  constexpr char digits[] = "0123456789abcdef";
+  std::string result;
+  for (unsigned char byte : bytes) {
+    result.push_back(digits[byte >> 4]);
+    result.push_back(digits[byte & 15]);
+  }
+  return result;
+}
+
+void write(const std::filesystem::path& path, std::string_view bytes,
+    std::ios::openmode mode = std::ios::trunc) {
+  std::ofstream output(path, std::ios::binary | mode);
+  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  output.close();
+  require(static_cast<bool>(output), "Cannot write real local fixture");
+}
+
+void exactLocalPayload() {
+  std::array<char, 4> destination{};
+  std::istringstream good("abcd");
+  readExactFileBytes(good, destination);
+  require(std::string_view(destination.data(), destination.size()) == "abcd", "Exact payload differs");
+  std::istringstream longer("abcde");
+  require(contentRejected([&] { readExactFileBytes(longer, destination); }),
+      "Longer source accepted as exact payload");
+  std::istringstream shorter("abc");
+  require(contentRejected([&] { readExactFileBytes(shorter, destination); }),
+      "Shorter source accepted as exact payload");
+
+  std::istringstream throwingClean("abcd");
+  throwingClean.exceptions(std::ios::eofbit | std::ios::failbit | std::ios::badbit);
+  readExactFileBytes(throwingClean, destination);
+  std::istringstream inspectedClean("abc");
+  inspectedClean.exceptions(std::ios::eofbit | std::ios::failbit | std::ios::badbit);
+  require(inspectFileContent(inspectedClean, destination).size == 3,
+      "Clean EOF with caller stream exceptions lost exact identity");
+
+  FileContentDigest backend;
+  require(contentRejected([&] { backend.appendExact("abc", 4); }),
+      "Short remote returned range accepted into identity");
+  backend.appendExact("abcd", 4);
+  const auto identity = backend.finish();
+  require(identity.size == 4 && hex(identity.sha256) ==
+      "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589",
+      "Returned byte count/digest proof differs");
+}
+
+// A normal read or EOF-probe I/O failure is distinct from a completed file.
+class ReadFault final : public std::streambuf {
+ public:
+  explicit ReadFault(bool failAtEof) : failAtEof_(failAtEof) {}
+
+ protected:
+  std::streamsize xsgetn(char* dst, std::streamsize count) override {
+    if (read_) throw std::ios_base::failure("ordinary fixture disk read failed");
+    read_ = true;
+    std::fill_n(dst, count, 'a');
+    return count;
+  }
+  int_type underflow() override {
+    if (failAtEof_) throw std::ios_base::failure("ordinary fixture EOF read failed");
+    return traits_type::eof();
+  }
+
+ private:
+  bool read_ = false;
+  bool failAtEof_;
+};
+
+void ordinaryReadFailures() {
+  std::array<char, 4> scratch{};
+  ReadFault fault(false);
+  std::istream inspection(&fault);
+  require(contentRejected([&] { (void)inspectFileContent(inspection, scratch); }),
+      "I/O failure became a completed prefix identity");
+  ReadFault throwingFault(false);
+  std::istream throwingInspection(&throwingFault);
+  throwingInspection.exceptions(std::ios::badbit);
+  require(contentRejected([&] { (void)inspectFileContent(throwingInspection, scratch); }),
+      "Throwing I/O source failure lost its content failure classification");
+  ReadFault eofFault(true);
+  std::istream payload(&eofFault);
+  require(contentRejected([&] { readExactFileBytes(payload, scratch); }),
+      "Failed EOF probe was accepted as a clean exact payload");
+
+  std::istringstream good("aaaaaaaa");
+  const auto identity = inspectFileContent(good, scratch);
+  ReadFault copyFault(false);
+  std::istream copy(&copyFault);
+  uint64_t emitted = 0;
+  require(contentRejected([&] {
+    copyExactFileContent(copy, identity, scratch, [&](std::string_view chunk) { emitted += chunk.size(); });
+  }) && emitted == 4, "A failed second chunk became successful or emitted unconfirmed bytes");
+}
+
+void changedRealFile(const std::filesystem::path& path) {
+  std::array<char, 2> scratch{};
+  for (std::string_view changed : {"uvwxyz", "abcdefg", "abc"}) {
+    write(path, "abcdef");
+    std::ifstream source(path, std::ios::binary);
+    const auto identity = inspectFileContent(source, scratch);
+    require(identity.size == 6, "Incorrect real source inspection");
+    write(path, changed);
+    rewindFileContent(source);
+    uint64_t emitted = 0;
+    require(contentRejected([&] {
+      copyExactFileContent(source, identity, scratch, [&](std::string_view chunk) { emitted += chunk.size(); });
+    }), "Changed real file returned original identity");
+    require(emitted <= identity.size, "Changed file exceeded its already inspected write window");
+  }
+}
+
+void originalOpenedFileSurvivesOrdinaryRotation(const std::filesystem::path& path) {
+  std::array<char, 3> scratch{};
+  write(path, "original");
+  std::ifstream source(path, std::ios::binary);
+  const auto identity = inspectFileContent(source, scratch);
+  std::filesystem::rename(path, path.string() + ".previous");
+  write(path, "new-file");
+  rewindFileContent(source);
+  std::string emitted;
+  copyExactFileContent(source, identity, scratch, [&](std::string_view chunk) { emitted.append(chunk); });
+  require(emitted == "original", "Second pass reopened a changed file name");
+}
+
+class ReadStopped final : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
+std::string_view localRange(std::ifstream& source, uint64_t offset, std::span<char> window) {
+  source.seekg(static_cast<std::streamoff>(offset));
+  source.read(window.data(), static_cast<std::streamsize>(window.size()));
+  require(source.gcount() >= 0, "Cannot obtain actual local range length");
+  return {window.data(), static_cast<size_t>(source.gcount())};
+}
+
+void boundedRangeMaterialization(const std::filesystem::path& path,
+    const FileContentIdentity& identity, std::span<char> scratch) {
+  std::ifstream source(path, std::ios::binary);
+  auto budget = std::make_shared<TaskObjectReadBudget>(identity.size);
+  FileContentDigest consumed;
+  {
+    auto materialization = budget->begin(0, TaskObjectReadBudget::Operation::METADATA);
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      auto attempt = budget->begin(window.size());
+      attempt.startCall();
+      const auto bytes = localRange(source, offset, window);
+      attempt.completeCall(bytes.size());
+      return bytes;
+    }, [&](std::string_view bytes) {
+      require(budget->activeReads() == 1, "Local output lost its original task drain owner");
+      consumed.append(bytes);
+    }, [&] {
+      if (budget->stopped()) throw ReadStopped("Current task stopped");
+    });
+  }
+  const auto counts = budget->snapshot();
+  require(consumed.finish() == identity && budget->activeReads() == 0
+      && counts.requested_bytes == identity.size && counts.returned_bytes == identity.size
+      && counts.payload_calls == identity.size / scratch.size()
+      && counts.metadata_calls == 0, "Bounded range copy charged or copied bytes incorrectly");
+
+  rewindFileContent(source);
+  auto cancelling = std::make_shared<TaskObjectReadBudget>(identity.size);
+  auto owner = std::make_optional(cancelling->begin(0, TaskObjectReadBudget::Operation::METADATA));
+  std::atomic_bool drained{false};
+  std::thread drain;
+  bool drainEntered = false;
+  bool rejected = false;
+  uint64_t calls = 0;
+  uint64_t emitted = 0;
+  std::exception_ptr unexpected;
+  try {
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      auto attempt = cancelling->begin(window.size());
+      attempt.startCall();
+      const auto bytes = localRange(source, offset, window);
+      attempt.completeCall(bytes.size());
+      if (++calls == 1) {
+        drain = std::thread([&] {
+          cancelling->stopAndDrain();
+          drained = true;
+        });
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!cancelling->stopped() && std::chrono::steady_clock::now() < until) {
+          std::this_thread::yield();
+        }
+        drainEntered = cancelling->stopped();
+        if (!drainEntered) cancelling->requestCancel();
+      }
+      return bytes;
+    }, [&](std::string_view bytes) { emitted += bytes.size(); }, [&] {
+      if (cancelling->stopped()) throw ReadStopped("Stopped joined local range");
+    });
+  } catch (const ReadStopped&) {
+    rejected = true;
+  } catch (...) {
+    unexpected = std::current_exception();
+  }
+  const bool retained = cancelling->activeReads() == 1 && !drained.load();
+  owner.reset();
+  if (drain.joinable()) drain.join();
+  if (unexpected) std::rethrow_exception(unexpected);
+  const auto stopped = cancelling->snapshot();
+  require(drainEntered && retained && drained && rejected && calls == 1 && emitted == 0
+      && stopped.requested_bytes == scratch.size() && stopped.returned_bytes == scratch.size()
+      && stopped.payload_calls == 1 && stopped.metadata_calls == 0,
+      "Cancellation admitted more ranges, emitted unowned bytes, or drained before its local owner");
+
+  rewindFileContent(source);
+  bool inspectionStopped = false;
+  try {
+    (void)inspectFileContent(source, scratch, [&] {
+      if (source.tellg() >= static_cast<std::streamoff>(scratch.size())) {
+        throw ReadStopped("Cancelled warm verification");
+      }
+    });
+  } catch (const ReadStopped&) {
+    inspectionStopped = true;
+  }
+  rewindFileContent(source);
+  require(inspectionStopped && inspectFileContent(source, scratch) == identity,
+      "A stopped warm verification became corrupt content");
+  std::cout << "PASS exact local range stream, single payload admission, joined cancellation and warm owner\n";
+}
+
+void finalRangePublicationCheckpoint(const std::filesystem::path& path) {
+  write(path, "ordinary");
+  std::ifstream source(path, std::ios::binary);
+  std::array<char, 4> scratch{};
+  const auto identity = inspectFileContent(source, scratch);
+  rewindFileContent(source);
+  bool stopped = false;
+  bool rejected = false;
+  uint64_t copied = 0;
+  try {
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      return localRange(source, offset, window);
+    }, [&](std::string_view bytes) {
+      copied += bytes.size();
+      stopped = copied == identity.size;
+    }, [&] {
+      if (stopped) throw ReadStopped("Stopped before successful range publication");
+    });
+  } catch (const ReadStopped&) {
+    rejected = true;
+  }
+  require(rejected && copied == identity.size, "Last consumed range ignored its final task checkpoint");
+
+  rewindFileContent(source);
+  uint64_t reads = 0;
+  rejected = false;
+  try {
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      ++reads;
+      return localRange(source, offset, window);
+    }, [](std::string_view) {}, [] { throw ReadStopped("Stopped before the first read"); });
+  } catch (const ReadStopped&) {
+    rejected = true;
+  }
+  require(rejected && reads == 0, "Stopped task entered its first local range");
+
+  // An ordinary short/truncated source cannot complete the previously selected
+  // identity even when its first range is still present.
+  write(path, "ord");
+  std::ifstream shortSource(path, std::ios::binary);
+  require(contentRejected([&] {
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      return localRange(shortSource, offset, window);
+    }, [](std::string_view) {}, [] {});
+  }), "Short local range completed its old identity");
+  write(path, "constant");
+  std::ifstream changedSource(path, std::ios::binary);
+  require(contentRejected([&] {
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      return localRange(changedSource, offset, window);
+    }, [](std::string_view) {}, [] {});
+  }), "Changed same-length local ranges completed their old identity");
+  std::cout << "PASS first/last-range cancellation and ordinary truncated/changed exact source\n";
+}
+
+void wholeFileVerification(const std::filesystem::path& path) {
+  constexpr size_t windowBytes = 64 * 1024;
+  const std::string contents(2 * windowBytes + 17, 'q');
+  write(path, contents);
+  std::ifstream source(path, std::ios::binary);
+  std::array<char, windowBytes> scratch{};
+  const auto identity = inspectFileContent(source, scratch);
+
+  // Genuine former per-window admission: a remaining grant that admits the
+  // first window but not the whole file performs an unnecessary prefix read.
+  rewindFileContent(source);
+  auto previous = std::make_shared<TaskObjectReadBudget>(windowBytes + 1);
+  bool oldDenied = false;
+  try {
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      auto attempt = previous->beginCall(window.size());
+      const auto bytes = localRange(source, offset, window);
+      attempt.completeCall(bytes.size());
+      return bytes;
+    }, [](std::string_view) {}, [] {});
+  } catch (const ObjectReadRejected& failure) {
+    oldDenied = failure.reason() == ObjectReadRejected::Reason::EXHAUSTED;
+  }
+  const auto prefix = previous->snapshot();
+  require(oldDenied && prefix.requested_bytes == windowBytes && prefix.returned_bytes == windowBytes
+      && prefix.payload_calls == 1 && previous->activeReads() == 0,
+      "Former local range verification no longer matches its actual prefix accounting");
+
+  // Same production range helper, one prospective owner as TaskBudgetReadFile.
+  // read and checkpoint callbacks hold actual range evidence, not a mock provider.
+  const auto verify = [&](std::ifstream& input, const std::shared_ptr<TaskObjectReadBudget>& budget,
+                          bool stopAfterFirst, uint64_t& calls) {
+    auto verification = budget->begin(identity.size);
+    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+      require(budget->activeReads() == 1 && budget->requestedBytes() == identity.size,
+          "Whole verification lost or duplicated its prospective reservation");
+      verification.startCall();
+      const auto bytes = localRange(input, offset, window);
+      verification.completeCall(bytes.size());
+      ++calls;
+      if (stopAfterFirst && calls == 1) budget->requestCancel();
+      return bytes;
+    }, [](std::string_view) {}, [&] {
+      require(budget->activeReads() == 1, "Whole digest lost its owner before completion");
+      if (budget->stopped()) throw ReadStopped("Whole verification cancelled");
+    });
+  };
+
+  rewindFileContent(source);
+  auto denied = std::make_shared<TaskObjectReadBudget>(windowBytes + 1);
+  uint64_t calls = 0;
+  bool refused = false;
+  try { verify(source, denied, false, calls); }
+  catch (const ObjectReadRejected& failure) {
+    refused = failure.reason() == ObjectReadRejected::Reason::EXHAUSTED;
+  }
+  const auto insufficient = denied->snapshot();
+  require(refused && calls == 0 && insufficient.requested_bytes == 0 && insufficient.returned_bytes == 0
+      && insufficient.payload_calls == 0 && denied->activeReads() == 0
+      && source.tellg() == std::streampos(0), "Insufficient whole grant entered a local window");
+
+  auto admitted = std::make_shared<TaskObjectReadBudget>(identity.size + 4);
+  verify(source, admitted, false, calls);
+  const auto verified = admitted->snapshot();
+  require(calls == 3 && verified.requested_bytes == identity.size && verified.returned_bytes == identity.size
+      && verified.payload_calls == 3 && verified.failed_calls == 0 && admitted->activeReads() == 0,
+      "Complete whole verification lost or duplicated actual joined ranges");
+  {
+    auto next = admitted->beginCall(4);
+    const auto bytes = localRange(source, 0, std::span<char>(scratch.data(), 4));
+    require(bytes == "qqqq", "Subsequent actual local scan differs");
+    next.completeCall(bytes.size());
+  }
+  require(admitted->requestedBytes() == identity.size + 4
+      && admitted->completedReturnedBytes() == identity.size + 4 && admitted->snapshot().payload_calls == 4,
+      "Verification double charged the subsequent admitted scan");
+
+  rewindFileContent(source);
+  auto stopped = std::make_shared<TaskObjectReadBudget>(identity.size);
+  calls = 0;
+  bool cancelled = false;
+  try { verify(source, stopped, true, calls); }
+  catch (const ReadStopped&) { cancelled = true; }
+  const auto cancellation = stopped->snapshot();
+  require(cancelled && calls == 1 && cancellation.requested_bytes == identity.size
+      && cancellation.returned_bytes == windowBytes && cancellation.payload_calls == 1
+      && cancellation.failed_calls == 0 && stopped->activeReads() == 0,
+      "Cancelled verification refunded admitted bytes or started another window");
+
+  source.close();
+  write(path, std::string_view(contents.data(), windowBytes + 7));
+  std::ifstream truncated(path, std::ios::binary);
+  auto partial = std::make_shared<TaskObjectReadBudget>(identity.size);
+  calls = 0;
+  require(contentRejected([&] { verify(truncated, partial, false, calls); }),
+      "Truncated whole verification accepted its original digest");
+  const auto shortRead = partial->snapshot();
+  bool noRefund = false;
+  try { (void)partial->beginCall(1); }
+  catch (const ObjectReadRejected& failure) {
+    noRefund = failure.reason() == ObjectReadRejected::Reason::EXHAUSTED;
+  }
+  require(noRefund && calls == 2 && shortRead.requested_bytes == identity.size
+      && shortRead.returned_bytes == windowBytes + 7 && shortRead.payload_calls == 2
+      && shortRead.failed_calls == 0 && partial->activeReads() == 0,
+      "A genuine short returned range changed its accounting or refunded the original grant");
+  truncated.close();
+  write(path, std::string(contents.size(), 'r'));
+  std::ifstream changed(path, std::ios::binary);
+  auto changedBudget = std::make_shared<TaskObjectReadBudget>(identity.size);
+  calls = 0;
+  require(contentRejected([&] { verify(changed, changedBudget, false, calls); }),
+      "Changed same-length whole verification accepted its original digest");
+  const auto changedRead = changedBudget->snapshot();
+  require(calls == 3 && changedRead.requested_bytes == identity.size && changedRead.returned_bytes == identity.size
+      && changedRead.payload_calls == 3 && changedRead.failed_calls == 0 && changedBudget->activeReads() == 0,
+      "Content mismatch changed actual whole-file read accounting");
+  std::cout << "PASS real 128 KiB + 17 verification: refused grant former prefix=65536 bytes, "
+               "whole admission=0; complete/cancelled/short/changed outcomes retain exact original ownership\n";
+}
+
+void boundedLargeFile(const std::filesystem::path& path) {
+  constexpr size_t chunkBytes = 64 * 1024;
+  constexpr uint64_t chunks = 1536;  // 96 MiB of actual local file bytes.
+  std::array<char, chunkBytes> fixture{};
+  for (size_t i = 0; i < fixture.size(); ++i) fixture[i] = static_cast<char>(i % 251);
+  {
+    std::ofstream output(path, std::ios::binary);
+    for (uint64_t i = 0; i < chunks; ++i) output.write(fixture.data(), fixture.size());
+    output.close();
+    require(static_cast<bool>(output), "Cannot create bounded real large-file fixture");
+  }
+  std::ifstream source(path, std::ios::binary);
+  std::array<char, chunkBytes> scratch{};
+  const auto identity = inspectFileContent(source, scratch);
+  require(identity.size == chunks * chunkBytes && hex(identity.sha256) ==
+      "735f41c5fe8dc25aea3d73a9a9c43ad9540cf0b0774c02967def4a4245ae56e9",
+      "96 MiB source differs from independent SHA-256 golden");
+  rewindFileContent(source);
+  FileContentDigest consumed;
+  uint64_t calls = 0;
+  copyExactFileContent(source, identity, scratch, [&](std::string_view chunk) {
+    require(chunk.size() <= scratch.size(), "Copy exceeded borrowed scratch");
+    consumed.append(chunk);
+    ++calls;
+  });
+  require(calls == chunks && consumed.finish() == identity, "Bounded large-file copy differs");
+  boundedRangeMaterialization(path, identity, scratch);
+  struct rusage usage{};
+  require(getrusage(RUSAGE_SELF, &usage) == 0, "Cannot measure qualification RSS");
+  std::cout << "PASS 96 MiB actual local file, 64 KiB scratch, SHA-256=" << hex(identity.sha256)
+            << ", peak RSS KiB=" << usage.ru_maxrss << '\n';
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc != 2 && (argc != 3 || std::string_view(argv[2]) != "whole-verification")) return 2;
+  try {
+    const std::filesystem::path directory(argv[1]);
+    wholeFileVerification(directory / "whole.bin");
+    if (argc == 3) return 0;
+    exactLocalPayload();
+    ordinaryReadFailures();
+    changedRealFile(directory / "changed.bin");
+    originalOpenedFileSurvivesOrdinaryRotation(directory / "rotated.bin");
+    boundedLargeFile(directory / "large.bin");
+    finalRangePublicationCheckpoint(directory / "final-range.bin");
+    std::cout << "PASS source identity, bounded exact copy, clean EOF, normal I/O failure, rotation and returned range\n";
+  } catch (const std::exception& failure) {
+    std::cerr << failure.what() << '\n';
+    return 1;
+  }
+}

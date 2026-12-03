@@ -5,11 +5,11 @@ package org.pangrova.common.concurrency;
  *
  * <p>Each call to {@link #next()} returns the current backoff value in milliseconds
  * and doubles the internal state, capped at the configured maximum. Call {@link #reset()}
- * to restart the sequence from the initial value.
+ * to restart the sequence from the initial value.</p>
  *
  * <p><strong>NOT thread-safe</strong> — this class is designed for single-thread
  * polling or retry loops. Do not share instances across threads without external
- * synchronization.
+ * synchronization.</p>
  *
  * <h3>Usage examples</h3>
  * <pre>{@code
@@ -42,7 +42,7 @@ public final class BackoffStrategy {
      * Returns the current backoff value and advances the internal state.
      *
      * <p>The returned value is the current backoff in milliseconds. After this call,
-     * the internal value is doubled, capped at {@code maxMs}.
+     * the internal value is doubled, capped at {@code maxMs}.</p>
      *
      * @return the current backoff value in milliseconds
      */
@@ -56,7 +56,7 @@ public final class BackoffStrategy {
      * Resets the backoff to the initial value.
      *
      * <p>After this call, the next invocation of {@link #next()} will return
-     * {@code initialMs}.
+     * {@code initialMs}.</p>
      */
     public void reset() {
         currentMs = initialMs;
@@ -66,7 +66,7 @@ public final class BackoffStrategy {
      * Creates a poll-oriented backoff starting at 1 ms.
      *
      * <p>Suitable for tight polling loops where the initial delay should be
-     * minimal (e.g., native batch polling, shuffle drain).
+     * minimal (e.g., native batch polling, shuffle drain).</p>
      *
      * @param maxMs the maximum backoff value in milliseconds
      * @return a new {@link BackoffStrategy} with {@code initialMs = 1}
@@ -79,7 +79,7 @@ public final class BackoffStrategy {
      * Creates a retry-oriented backoff with explicit initial and maximum values.
      *
      * <p>Suitable for retry loops where the initial delay is meaningful
-     * (e.g., registration retry, status report retry).
+     * (e.g., registration retry, status report retry).</p>
      *
      * @param initialMs the initial backoff value in milliseconds
      * @param maxMs     the maximum backoff value in milliseconds

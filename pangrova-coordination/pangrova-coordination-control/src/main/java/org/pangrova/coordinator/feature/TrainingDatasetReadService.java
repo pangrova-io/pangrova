@@ -1,0 +1,473 @@
+package org.pangrova.coordinator.feature;
+
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.coordinator.query.execution.QueryDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
+import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.execution.api.deadline.StageTaskDeadline;
+import org.pangrova.execution.api.enums.TaskPurpose;
+import org.pangrova.execution.api.stage.TaskStage;
+import org.pangrova.execution.authority.StageExecutionContext;
+import org.pangrova.execution.binding.TaskRequestFactory;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.query.api.lifecycle.QueryOperation;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.submission.QuerySubmissionResult;
+import org.pangrova.query.lifecycle.QueryDispatchOutcome;
+import org.pangrova.query.lifecycle.QueryExecutionPort;
+import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+/** Training range admission borrows the normal query owner and exact Worker issuance/drain path. */
+@Internal
+public final class TrainingDatasetReadService {
+    private final TrainingDatasetStatementService statements;
+    private final TrainingDatasetLifecycleStore lifecycle;
+    private final ReadSubmitter submitRead;
+    private final Consumer<String> cancelRead;
+    private final SnapshotDispatcher dispatchSnapshot;
+    private final java.util.function.Predicate<String> queryRetired;
+    private final Function<String, QueryOperation> enterReadOperation;
+    private final Supplier<WorkerSelector> workerPlacement;
+    private final Supplier<TaskDispatcher> taskDispatch;
+    private final Function<TaskDispatcher, DispatchCanceller> dispatchCanceller;
+    private final Consumer<List<TaskStateEvent>> journal;
+    private final Duration timeout;
+    private final Clock clock;
+    private final ConcurrentHashMap<String, PendingRead> localReads = new ConcurrentHashMap<>();
+
+    /** Narrow admission operation; the normal query owner retains all lifecycle state. */
+    @FunctionalInterface
+    private interface ReadSubmitter {
+        CompletionStage<QuerySubmissionResult> submit(String readId, String label, QuerySession session,
+                QueryExecutionPort.AdmittedRead read);
+    }
+
+    @FunctionalInterface
+    private interface SnapshotDispatcher {
+        CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state, String sql, QuerySession session);
+    }
+
+    private static final class PendingRead {
+        private final ReadRequest request;
+        private boolean drained;
+
+        PendingRead(ReadRequest request) { this.request = request; }
+    }
+
+    /** Binds the durable read lifecycle to the normal admitted query and physical drain owners. */
+    public TrainingDatasetReadService(TrainingDatasetStatementService statements, QueryManager queries,
+            QueryDispatcher execution, CoordinatorTaskTracker tracker,
+            Consumer<List<TaskStateEvent>> journal, Duration timeout, Clock clock) {
+        this.statements = Objects.requireNonNull(statements);
+        lifecycle = this.statements.lifecycle();
+        QueryManager queryOwner = Objects.requireNonNull(queries);
+        QueryDispatcher executionOwner = Objects.requireNonNull(execution);
+        CoordinatorTaskTracker taskOwner = Objects.requireNonNull(tracker);
+        // Retain only the operations this feature owns, not a public bundle of
+        // mutable query, execution or task managers. Method handles capture the
+        // exact owner instances; cancellation is intent, never drain proof.
+        submitRead = queryOwner::submitAdmittedRead;
+        cancelRead = queryOwner::cancelQuery;
+        dispatchSnapshot = executionOwner::dispatchAsync;
+        queryRetired = executionOwner::isQueryRetired;
+        enterReadOperation = taskOwner::enterQueryOperation;
+        workerPlacement = executionOwner::workerSelector;
+        taskDispatch = executionOwner::taskDispatcher;
+        dispatchCanceller = dispatcher -> new DispatchCanceller(dispatcher, taskOwner, executionOwner.cancelRetrier());
+        this.journal = Objects.requireNonNull(journal);
+        this.timeout = Objects.requireNonNull(timeout);
+        this.clock = Objects.requireNonNull(clock);
+        if (timeout.isZero() || timeout.isNegative()) {
+            throw new IllegalArgumentException("Invalid training read timeout");
+        }
+        taskOwner.addExecutionDrainListener(this::localDrained);
+        taskOwner.addQueryRetirementListener(readId -> localReads.computeIfPresent(readId,
+                (id, pending) -> pending.request.strategy() == TrainingDatasetReadStrategy.SNAPSHOT ? pending : null));
+    }
+
+    /** External requests contain exactly version/range/projection, never file locations or execution grants. */
+    public record Range(String catalog, String schema, String name, long version, String manifestSha256,
+            String split, int epoch, String orderVersion, long start, long stop, List<String> columns) {
+        private static final int MAX_PROJECTED_COLUMNS = 4096;
+
+        public Range {
+            if (!component(catalog) || !component(schema) || !component(name) || version <= 0
+                    || manifestSha256 == null || !manifestSha256.matches("[0-9a-f]{64}")
+                    || !"all".equals(split) || epoch != 0
+                    || !TrainingDatasetLifecycleStore.ORDER_VERSION.equals(orderVersion)
+                    || start < 0 || start >= stop) {
+                throw new IllegalArgumentException("Invalid immutable training range");
+            }
+            if (columns == null || columns.isEmpty() || columns.size() > MAX_PROJECTED_COLUMNS
+                    || columns.stream().anyMatch(value -> !component(value))
+                    || new java.util.HashSet<>(columns).size() != columns.size()) {
+                throw new IllegalArgumentException("Training projection must contain unique bounded columns");
+            }
+            columns = List.copyOf(columns);
+        }
+
+        Key key(String tenant) {
+            return new Key(new TrainingDatasetId(tenant, catalog, schema, name), version);
+        }
+
+        private static boolean component(String value) {
+            return value != null && !value.isBlank() && value.length() <= 256
+                    && value.chars().noneMatch(Character::isISOControl);
+        }
+    }
+
+    /** Immutable page discovery metadata only; it carries no execution or object-location authority. */
+    public record NextPage(Range range, long pageStop, long fullObjectBytes, int objectCount) {
+        /** Requires exact nonempty global progress and bounded full-object accounting. */
+        public NextPage {
+            Objects.requireNonNull(range, "range");
+            if (pageStop <= range.start() || pageStop > range.stop()
+                    || fullObjectBytes <= 0 || fullObjectBytes > TrainingDatasetReadPlan.MAX_PAGE_OBJECT_BYTES
+                    || objectCount <= 0 || objectCount > TrainingDatasetReadPlan.MAX_PAGE_OBJECTS) {
+                throw new IllegalArgumentException("Invalid immutable training page");
+            }
+        }
+    }
+
+    public record OpenedRange(Range range, String readId, ResultEndpoint resultEndpoint, long expiresAtEpochMs) { }
+
+    public TrainingDatasetLifecycleStore.Version describe(Key key, QuerySession caller) {
+        return statements.describe(key, caller);
+    }
+
+    /** Authoritative metadata projection; this does not admit a data read. */
+    public TrainingDatasetStatementService.VersionDescription describeVersion(Key key, QuerySession caller) {
+        return statements.describeVersion(key, caller);
+    }
+
+    /** Stateless page discovery reauthorizes the exact retained manifest on every request. */
+    public NextPage nextPage(Range range, QuerySession caller) {
+        var publication = statements.publishedPage(range.key(caller.tenantId()), caller, range.manifestSha256(),
+                range.start(), range.stop(), TrainingDatasetReadPlan.MAX_PAGE_OBJECT_BYTES,
+                TrainingDatasetReadPlan.MAX_PAGE_OBJECTS);
+        var page = TrainingDatasetReadPlan.nextPage(publication, range.start(), range.stop(), range.columns());
+        return new NextPage(range, page.stop(), page.fullObjectBytes(), page.objectCount());
+    }
+
+    /** Reauthorizes and admits one complete bounded page under an exact execution and read lease. */
+    public CompletionStage<OpenedRange> open(Range range, QuerySession caller) {
+        String readId = UUID.randomUUID().toString();
+        // The label is diagnostic only; no client SQL enters this internal dispatch.
+        var submission = submitRead.submit(readId, "TRAINING DATASET RANGE", caller.withQueryId(readId),
+                (state, session) -> {
+                    if (!Objects.equals(caller.tenantId(), session.tenantId())) {
+                        throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
+                                "Training read tenant changed during query admission");
+                    }
+                    return dispatch(range, state, session);
+                });
+        return submission.thenApply(result -> {
+            if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM
+                    || result.resultEndpoint() == null || result.state() == QueryState.FAILED
+                    || result.state() == QueryState.CANCELLED) {
+                cancelRead.accept(readId);
+                throw new IllegalStateException("Training range did not establish a readable result");
+            }
+            var lease = lifecycle.findReadByExecution(readId).orElseThrow();
+            var request = lease.request();
+            if (lease.state() != TrainingDatasetReadState.ACTIVE || !request.expiresAt().isAfter(clock.instant())
+                    || !request.key().equals(range.key(caller.tenantId()))
+                    || !request.principal().equals(caller.userIdentity().principal())
+                    || !request.manifestSha256().equals(range.manifestSha256())
+                    || request.start() != range.start() || request.stop() != range.stop()
+                    || !request.columns().equals(range.columns())) {
+                cancelRead.accept(readId);
+                throw new IllegalStateException("Training range no longer admits a readable endpoint");
+            }
+            return new OpenedRange(range, readId, result.resultEndpoint(), lease.request().expiresAt().toEpochMilli());
+        }).whenComplete((result, failure) -> {
+            if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(readId));
+        });
+    }
+
+    /** Ordinary snapshot SQL stream; deliberately no ordinal range or resumable-split guarantee. */
+    public record OpenedSnapshot(String manifestSha256, String readId, ResultEndpoint resultEndpoint,
+                                 long admissionDeadlineEpochMs) { }
+
+    /** Opens an admitted ordinary SQL query against the exact retained source. */
+    public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller) {
+        if (!key.id().tenantId().equals(caller.tenantId()) || manifestSha256 == null
+                || !manifestSha256.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Invalid Dataset snapshot read identity");
+        }
+        String readId = UUID.randomUUID().toString();
+        return submitRead.submit(readId, "DATASET SNAPSHOT READ", caller.withQueryId(readId),
+                (state, session) -> dispatchSnapshot(key, manifestSha256, state, session))
+                .thenApply(result -> {
+                    if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM
+                            || result.resultEndpoint() == null || result.state() == QueryState.FAILED
+                            || result.state() == QueryState.CANCELLED) {
+                        throw new IllegalStateException("Dataset snapshot did not establish an ordinary query result");
+                    }
+                    // Ordinary SQL publishes its Flight endpoint before the DAG finishes. Activate
+                    // the exact prepared lease under its execution fence before returning that endpoint.
+                    var pending = localReads.get(readId);
+                    if (pending == null) throw new IllegalStateException("Dataset snapshot read is no longer local");
+                    var request = pending.request;
+                    if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || !request.key().equals(key)
+                            || !request.principal().equals(caller.userIdentity().principal())
+                            || !Sha256Digests.equalSha256(request.manifestSha256(), manifestSha256)
+                            || !lifecycle.activateRead(request, clock.instant())) {
+                        throw new IllegalStateException("Dataset snapshot read lost its exact admission");
+                    }
+                    return new OpenedSnapshot(manifestSha256, readId, result.resultEndpoint(),
+                            request.expiresAt().toEpochMilli());
+                }).whenComplete((result, failure) -> {
+                    if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(readId));
+                });
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchSnapshot(Key key, String manifestSha256,
+            QueryStateMachine state, QuerySession session) {
+        var operation = enterReadOperation.apply(session.queryId());
+        try {
+            var anchor = state.journalGrant();
+            if (anchor == null || !state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())) {
+                throw new IllegalStateException("Dataset snapshot read requires an admitted query owner");
+            }
+            var read = statements.snapshotRead(key, session, manifestSha256);
+            Instant now = clock.instant();
+            Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
+                    Math.min(anchor.expiresAt().toEpochMilli(),
+                            read.version().definition().retentionUntil().toEpochMilli())));
+            var request = ReadRequest.snapshot(key, manifestSha256, session.userIdentity().principal(),
+                    session.queryId(), read.version().definition().columns(), anchor.ownerId(),
+                    anchor.ownerIncarnation(), anchor.fencingToken(), expires);
+            var pending = new PendingRead(request);
+            if (localReads.putIfAbsent(session.queryId(), pending) != null) {
+                throw new IllegalStateException("Dataset snapshot read identity was already issued");
+            }
+            if (state.isTerminal()) throw new IllegalStateException("Dataset snapshot read was cancelled");
+            var lease = lifecycle.prepareRead(request, read.intent(), now);
+            if (lease.state() != TrainingDatasetReadState.PREPARING || !lease.request().equals(request)) {
+                throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
+            }
+            // Reuse normal SQL planning, scheduling, Native execution and result ownership.
+            return dispatchSnapshot.dispatch(state, read.sql(), read.session())
+                    .whenComplete((result, failure) -> ResourceCloser.closeAll(failure, operation::close));
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, operation::close);
+            throw failure;
+        }
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatch(Range range, QueryStateMachine state, QuerySession session) {
+        String readId = session.queryId();
+        var operation = enterReadOperation.apply(readId);
+        try {
+            return dispatchOwned(range, state, session).whenComplete((result, failure) ->
+                    ResourceCloser.closeAll(failure, operation::close));
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, operation::close);
+            throw failure;
+        }
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchOwned(
+            Range range, QueryStateMachine state, QuerySession session) {
+        var anchor = state.journalGrant();
+        if (anchor == null || !state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())) {
+            throw new IllegalStateException("Training read requires an admitted durable execution owner");
+        }
+        if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
+        var publication = statements.publishedPage(range.key(session.tenantId()), session, range.manifestSha256(),
+                range.start(), range.stop(), TrainingDatasetReadPlan.MAX_PAGE_OBJECT_BYTES,
+                TrainingDatasetReadPlan.MAX_PAGE_OBJECTS);
+        var plan = TrainingDatasetReadPlan.create(publication, session.queryId(),
+                range.start(), range.stop(), range.columns());
+        var selector = workerPlacement.get().bindStagePlacement(session.tenantId());
+        // Require the actual Native-configured cache ceiling in its admitted
+        // immutable inventory. This is not free bytes or a reservation; Worker
+        // runtime cache admission remains authoritative under concurrent reads.
+        var worker = selector.selectMatching(session.tenantId(), candidate ->
+                canReadPage(candidate.capabilityInventory(), plan.objectBytes()));
+        var grant = selector.computeResourceLimit(1, 1, worker).toBuilder().setCpuSlots(1).build();
+        if (grant.getNativeMemoryBytes() <= 0 || grant.getShuffleBufferBytes() <= 0
+                || grant.getObjectStoreReadBytes() < plan.objectBytes()) {
+            throw new IllegalArgumentException("Training range exceeds its admitted Worker resource grant");
+        }
+        grant = grant.toBuilder().setObjectStoreReadBytes(plan.objectBytes()).setObjectStoreWriteBytes(0).build();
+        Instant now = clock.instant();
+        Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
+                Math.min(anchor.expiresAt().toEpochMilli(),
+                        publication.version().definition().retentionUntil().toEpochMilli())));
+        var leaseRequest = new ReadRequest(range.key(session.tenantId()), range.manifestSha256(),
+                session.userIdentity().principal(), session.queryId(), range.start(), range.stop(), range.columns(),
+                worker.workerId(), worker.workerExecutionIdentity().incarnationId(), anchor.ownerId(),
+                anchor.ownerIncarnation(), anchor.fencingToken(), expires);
+        var pendingRead = new PendingRead(leaseRequest);
+        var request = TaskRequestFactory.buildLeafTaskRequest(new TaskRequestFactory.LeafTask(
+                new StageExecutionContext.Live(session), new TaskRequestFactory.FrozenStagePlan(plan.bytes()),
+                new TaskStage(0, TaskPurpose.OUTPUT), 0, grant, List.of(), null, List.of(),
+                new StageTaskDeadline(expires.toEpochMilli(), now), TaskAttemptDescriptor.of(1, 0),
+                List.of(), null, List.of()));
+        var canonical = request.taskRequest();
+        var exact = request.withBoundTask(canonical.toBuilder().setAttempt(canonical.getAttempt().toBuilder()
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                        .setOwnerIncarnation(anchor.ownerIncarnation())
+                        .setFencingToken(anchor.fencingToken()))).build());
+        if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
+        state.markReadOnlyTaskExecution();
+        var dispatcher = taskDispatch.get();
+        var partitions = new StagePartitionDispatcher(dispatcher,
+                dispatchCanceller.apply(dispatcher), bound -> {
+                    CanonicalTaskRequests.validateForAdmission(bound.taskRequest());
+                    return bound;
+                }, facts -> {
+                    // Register the drain observer before entering the immutable
+                    // task issuance. A concurrent cancel can seal that attempt even
+                    // before the read-lease transaction starts.
+                    journal.accept(facts);
+                    if (localReads.putIfAbsent(session.queryId(), pendingRead) != null) {
+                        throw new IllegalStateException("Training read identity was already issued");
+                    }
+                });
+        var issued = partitions.dispatch(exact, worker, bound -> {
+            // Entering issuance commits the obligation to collect a real Worker
+            // drain proof, including failure or uncertainty during lease creation.
+            // The lock orders a concurrent early cancellation's proof against the
+            // transaction: a sealed read can never be newly prepared afterward.
+            synchronized (pendingRead) {
+                if (pendingRead.drained || state.isTerminal()) {
+                    throw new IllegalStateException("Training read was sealed before its lease");
+                }
+                var prepared = lifecycle.prepareRead(
+                        leaseRequest, publication.version().intent().orElseThrow(), clock.instant());
+                if (prepared.state() != TrainingDatasetReadState.PREPARING || !prepared.request().equals(leaseRequest)
+                        || !prepared.generation().equals(publication.manifest().generation())) {
+                    throw new IllegalStateException("Training read preparation differs from exact issued authority");
+                }
+            }
+        });
+        return issued.acknowledgement().thenApply(ack -> {
+            if (ack.resultEndpoint() == null || ack.shuffleEndpoint() != null
+                    || !worker.workerId().equals(ack.workerId())
+                    || state.isTerminal()
+                    || !lifecycle.activateRead(leaseRequest, clock.instant())) {
+                throw new IllegalStateException("Training read endpoint lost its prepared authority");
+            }
+            if (!state.tryTransition(QueryState.RUNNING) && state.getState() != QueryState.RUNNING) {
+                throw new IllegalStateException("Training query lost its running ownership");
+            }
+            return QueryDispatchOutcome.stream(ack.resultEndpoint());
+        });
+    }
+
+    static boolean canReadPage(CapabilityInventory inventory, long requiredBytes) {
+        return requiredBytes > 0 && inventory.getImmutableArtifactCacheCapacityBytes() >= requiredBytes
+                && WorkerCapabilityMatcher.supports(inventory,
+                        BuiltInCapabilityCatalog.tabularExportPlanRef(), BuiltInCapabilityCatalog.tabularExportFormat())
+                && WorkerCapabilityMatcher.supports(inventory,
+                        BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef(), null);
+    }
+
+    private static CompletionStage<QueryDispatchOutcome> cancelled() {
+        return CompletableFuture.failedFuture(new IllegalStateException("Training read cancelled before dispatch"));
+    }
+
+    /** Persists close intent; only an exact physical drain proof releases the read lease. */
+    public void close(String tenant, String readId, String principal) {
+        var lease = lifecycle.requestClose(tenant, readId, principal, clock.instant());
+        if (lease.isPresent() && lease.orElseThrow().state() != TrainingDatasetReadState.DRAINED) {
+            cancelRead.accept(readId);
+        }
+    }
+
+    /** Observes local close intents and recovers durable retired reads after coordinator loss. */
+    public void pollCloseRequests() {
+        TrainingDatasetReadReconciler.poll(localReads, pending -> pending.request,
+                lifecycle, queryRetired, cancelRead, clock);
+    }
+
+    private void localDrained(TaskReport report) {
+        var pending = localReads.get(report.getAttempt().getQueryOrJobId());
+        if (pending == null || pending.request.strategy() == TrainingDatasetReadStrategy.SNAPSHOT) return;
+        synchronized (pending) {
+            var request = pending.request;
+            verifyDrain(request, report);
+            // Use the store's version-row lock (the same lock as preparation),
+            // not an unlocked existence check. A lost commit response cannot
+            // hide a concurrently committing prepared lease from this proof.
+            // A false response means that no lease exists after serialization.
+            lifecycle.recordDrained(request, clock.instant());
+            pending.drained = true;
+            localReads.remove(request.readId(), pending);
+        }
+    }
+
+    /** The recovery poll calls this only after validating the original exact task admission seal. */
+    public void recoveredDrained(TaskReport report) {
+        var lease = lifecycle.findReadByExecution(report.getAttempt().getQueryOrJobId());
+        lease.filter(value -> value.request().strategy() == TrainingDatasetReadStrategy.MATERIALIZED)
+                .ifPresent(value -> recordDrained(value.request(), report));
+    }
+
+    private void recordDrained(ReadRequest request, TaskReport report) {
+        verifyDrain(request, report);
+        if (!lifecycle.recordDrained(request, clock.instant())) {
+            throw new IllegalStateException("Exact training read drain was not persisted");
+        }
+    }
+
+    static void verifyDrain(ReadRequest request, TaskReport report) {
+        var attempt = report.getAttempt();
+        if (!request.readId().equals(attempt.getQueryOrJobId())
+                || !request.workerIncarnation().equals(attempt.getWorkerExecutionIdentity().getIncarnationId())
+                || request.ownerFence() != attempt.getExecutionOwner().getFencingToken()
+                || !request.ownerId().equals(attempt.getExecutionOwner().getOwnerId())
+                || !request.ownerIncarnation().equals(attempt.getExecutionOwner().getOwnerIncarnation())
+                || attempt.getStageId() != 0 || attempt.getPartitionId() != 0 || attempt.getAttemptId() != 0
+                || attempt.getPlanEpoch() != 1
+                || attempt.getFencingToken() != TaskAttemptDescriptor.of(1, 0).fencingToken()
+                || !nativeDrain(report.getExecutionDrainState())) {
+            throw new IllegalStateException("Training read drain differs from exact issued authority");
+        }
+    }
+
+    private static boolean nativeDrain(ExecutionDrainState state) {
+        return state == ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
+                || state == ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER
+                || state == ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_INCARNATION_RETIRED;
+    }
+}

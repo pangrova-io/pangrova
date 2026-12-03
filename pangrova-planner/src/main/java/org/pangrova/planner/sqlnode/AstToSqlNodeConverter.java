@@ -67,13 +67,16 @@ public final class AstToSqlNodeConverter {
 
     private static final SqlParserPos POS = SqlParserPos.ZERO;
     private final boolean snapshotSelectorsBound;
+    private final java.util.function.Consumer<org.pangrova.parser.api.ast.SystemTableReference> metadataRelation;
 
     public AstToSqlNodeConverter() {
-        this(false);
+        this(false, ignored -> { });
     }
 
-    AstToSqlNodeConverter(boolean snapshotSelectorsBound) {
+    AstToSqlNodeConverter(boolean snapshotSelectorsBound,
+            java.util.function.Consumer<org.pangrova.parser.api.ast.SystemTableReference> metadataRelation) {
         this.snapshotSelectorsBound = snapshotSelectorsBound;
+        this.metadataRelation = java.util.Objects.requireNonNull(metadataRelation);
     }
 
     private final ExpressionToSqlNodeConverter exprConverter = new ExpressionToSqlNodeConverter(this);
@@ -276,16 +279,22 @@ public final class AstToSqlNodeConverter {
             return wrapAlias(subquery, ref.alias());
         }
         Identifier tableName = ref.systemTableRef().map(systemTable -> {
-            String kind = systemTable.systemTableName();
-            if (org.pangrova.connector.api.enums.MetadataTableKind.fromSuffix(kind).isEmpty()) {
-                throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
-                        "System table has no Native reader: " + kind);
-            }
+            var kind = org.pangrova.connector.api.enums.MetadataTableKind.fromSuffix(systemTable.systemTableName())
+                    .orElseThrow(() -> new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                            "System table has no Native reader: " + systemTable.systemTableName()));
+            metadataRelation.accept(systemTable);
             List<String> parts = new ArrayList<>(systemTable.baseTable().parts());
             int last = parts.size() - 1;
-            parts.set(last, parts.get(last) + "$" + kind);
+            parts.set(last, parts.get(last) + "$" + kind.suffix());
             return new Identifier(parts);
-        }).orElse(ref.name());
+        }).orElseGet(() -> {
+            var parts = ref.name().parts();
+            if (parts.get(parts.size() - 1).indexOf('$') >= 0) {
+                throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                        "Literal dollar-bearing SELECT relation is not supported");
+            }
+            return ref.name();
+        });
         SqlNode node = applyTimeTravel(id(tableName), ref);
         // UNPIVOT: wrap table in SqlUnpivot
         if (ref.unpivotClause().isPresent()) {

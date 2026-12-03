@@ -6,9 +6,9 @@ package org.pangrova.common.client.constants;
  * <p>The API version is a single integer that increments whenever a breaking change
  * is introduced to the REST protocol (new required fields, removed endpoints, changed
  * semantics). Non-breaking additions (new optional fields, new endpoints) do NOT
- * require a version bump.
+ * require a version bump.</p>
  *
- * <p>Version negotiation:
+ * <p>Version negotiation:</p>
  * <ul>
  *   <li>Client sends {@link #HEADER_NAME} with its supported API version on every request.</li>
  *   <li>Server reads the header and compares to its own {@link #CURRENT}.</li>
@@ -20,7 +20,7 @@ package org.pangrova.common.client.constants;
  *
  * <p>The server also exposes a {@code /v1/server/info} endpoint that returns the current
  * API version and server metadata, allowing clients to discover compatibility before
- * issuing queries.
+ * issuing queries.</p>
  */
 public final class ApiVersion {
 

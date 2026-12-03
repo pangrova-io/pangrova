@@ -13,9 +13,9 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>Parsed from table properties and passed to connectors via write context.
  * The coordinator resolves key IDs to actual key bytes before passing to the connector,
- * so connectors never need direct access to the key management service.
+ * so connectors never need direct access to the key management service.</p>
  *
- * <p>Table property format:
+ * <p>Table property format:</p>
  * <ul>
  *   <li>{@code encryption.column.keys} — {@code keyId1:col1,col2;keyId2:col3}</li>
  *   <li>{@code encryption.footer.key} — key ID for footer encryption</li>

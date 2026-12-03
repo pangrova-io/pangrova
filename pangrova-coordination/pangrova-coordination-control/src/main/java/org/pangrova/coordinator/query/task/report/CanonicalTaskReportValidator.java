@@ -64,6 +64,8 @@ public final class CanonicalTaskReportValidator {
         validateAttempt(status, report, expectedRequest);
         validateState(status, report);
         CanonicalExecutionDrainReports.validateOrigin(status);
+        CdcEventTimeReceipts.validate(
+                expectedRequest == null ? null : expectedRequest.taskRequest(), status);
         validateCoverage(status, expectedRequest);
         validateTaskUsage(status, expectedRequest);
         validateNativeObjectReads(status);
@@ -181,7 +183,7 @@ public final class CanonicalTaskReportValidator {
     private static void validateState(TaskReport status, TaskStatusReport report) {
         TaskState expected = switch (report.state()) {
             case "PENDING", "RECEIVED", "INITIALIZING", "SCHEDULED" ->
-                    TaskState.TASK_STATE_PENDING;
+                TaskState.TASK_STATE_PENDING;
             case "RUNNING" -> TaskState.TASK_STATE_RUNNING;
             case "FLUSHING", "FINISHING" -> TaskState.TASK_STATE_FLUSHING;
             case "FINISHED" -> TaskState.TASK_STATE_FINISHED;
@@ -524,7 +526,7 @@ public final class CanonicalTaskReportValidator {
         }
         return switch (request.getTaskKind()) {
             case TASK_KIND_READ, TASK_KIND_SHUFFLE_READ, TASK_KIND_SHUFFLE_WRITE ->
-                    "COMPUTE";
+                "COMPUTE";
             case TASK_KIND_WRITE -> "WRITE";
             case TASK_KIND_BACKGROUND_BUILD -> "BACKGROUND_BUILD";
             case TASK_KIND_BACKGROUND_VALIDATE -> "BACKGROUND_VALIDATE";

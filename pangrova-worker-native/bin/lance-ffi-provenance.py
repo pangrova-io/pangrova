@@ -21,11 +21,12 @@ def inputs(root):
     native = root / "pangrova-worker-native"
     crate = native / "lance-ffi"
     files = [crate / name for name in ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
-                                      ".cargo/config.toml", ".cargo/owned-lance-sdk.toml")]
+                                      ".cargo/config.toml", ".cargo/owned-lance-sdk.toml",
+                                      "schema-fence/Cargo.toml")]
     files += [native / "bin/build-lance-ffi.sh", native / "bin/prepare-lance-sdk.sh",
               native / "bin/lance-ffi-provenance.py",
               native / "patches/lance-writer-drain.patch", native / "patches/object-store-s3-delete-version.patch"]
-    for directory in (crate / "src", crate / "include",
+    for directory in (crate / "src", crate / "include", crate / "schema-fence/src",
                       root / "pangrova-protocol/src/main/proto",
                       root / "pangrova-protocol/src/main/proto-imports"):
         if not directory.is_dir():
@@ -86,6 +87,13 @@ def verify_sdk_resolution(root, metadata):
         if (package["source"] is not None or package["version"] != "0.20.0"
                 or Path(package["manifest_path"]).resolve() != expected):
             raise ValueError(f"Expected Cargo to resolve {name} to the verified SDK source")
+
+    codecs = [package for package in metadata["packages"]
+              if package["name"] == "pangrova-lance-schema-fence"]
+    expected_codec = (root / "pangrova-worker-native/lance-ffi/schema-fence/Cargo.toml").resolve()
+    if (len(codecs) != 1 or codecs[0]["source"] is not None or codecs[0]["version"] != "0.1.0"
+            or Path(codecs[0]["manifest_path"]).resolve() != expected_codec):
+        raise ValueError("Expected the exact owned V1 schema fence codec")
 
     objects = [p for p in metadata["packages"] if p["name"] == "object_store"]
     if len(objects) != 2 or {p["version"] for p in objects} != {"0.10.2", "0.11.2"}:

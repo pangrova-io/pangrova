@@ -73,7 +73,9 @@ namespace pangrova::capability { class FunctionCatalogPublication; }
 
 namespace pangrova::velox {
 
+class RetrievalCandidateGrant;
 struct ArtifactBuildTaskContext;
+struct TrainingReadTaskContext;
 
 // Converts Substrait plans to a Velox PlanNode tree.
 // Throws std::runtime_error for unsupported Rel/Expression types.
@@ -83,7 +85,8 @@ class VeloxPlanConverter {
  public:
   explicit VeloxPlanConverter(
       std::shared_ptr<const facebook::velox::exec::FunctionRegistrySnapshot> function_registry,
-      std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog = nullptr);
+      std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog = nullptr,
+      std::shared_ptr<RetrievalCandidateGrant> candidate_grant = nullptr);
   // Convert raw Substrait Plan protobuf bytes into a Velox PlanNode.
   // splits: connector split metadata for table scan operators.
   std::shared_ptr<const facebook::velox::core::PlanNode> convert(
@@ -96,7 +99,8 @@ class VeloxPlanConverter {
       const std::unordered_map<
           std::string, std::vector<split::SplitConfig>>&
           retrieval_split_overrides = {},
-      int32_t shuffle_partition_count = 0);
+      int32_t shuffle_partition_count = 0,
+      std::shared_ptr<const TrainingReadTaskContext> training_read_context = nullptr);
 
   // Reuses a plan whose version was checked before preparing retrieval bindings.
   std::shared_ptr<const facebook::velox::core::PlanNode> convertValidatedPlan(
@@ -107,7 +111,8 @@ class VeloxPlanConverter {
       std::shared_ptr<ArtifactBuildTaskContext> artifact_build_context,
       const std::unordered_map<
           std::string, std::vector<split::SplitConfig>>& retrieval_split_overrides,
-      int32_t shuffle_partition_count);
+      int32_t shuffle_partition_count,
+      std::shared_ptr<const TrainingReadTaskContext> training_read_context = nullptr);
 
   const std::optional<ShuffleOutputSpec>& shuffleOutputSpec() const {
     return shuffle_output_spec_;
@@ -167,6 +172,7 @@ class VeloxPlanConverter {
   void requireFunctionKind(uint32_t anchor, pangrova::protocol::v2::FunctionKind kind) const;
   const std::shared_ptr<const facebook::velox::exec::FunctionRegistrySnapshot> function_registry_;
   const std::shared_ptr<const capability::FunctionCatalogPublication> function_catalog_;
+  const std::shared_ptr<RetrievalCandidateGrant> candidate_grant_;
   // Monotonically increasing node id counter for unique PlanNode ids.
   int next_node_id_ = 0;
   int32_t shuffle_partition_count_ = 0;
@@ -207,6 +213,7 @@ class VeloxPlanConverter {
       operator_bindings_;
   std::unordered_set<std::string> consumed_operator_bindings_;
   std::shared_ptr<ArtifactBuildTaskContext> artifact_build_context_;
+  std::shared_ptr<const TrainingReadTaskContext> training_read_context_;
 
   // Sorting keys associated with RowNumberNodes created from window functions
   // that had ORDER BY clauses. RowNumberNode itself doesn't store sorting keys,
@@ -346,7 +353,8 @@ class VeloxPlanConverter {
   convertArtifactBuild(
       const pangrova::protocol::v2::ArtifactBuildDetail& detail,
       std::shared_ptr<const facebook::velox::core::PlanNode> input,
-      const facebook::velox::RowTypePtr& input_type);
+      const facebook::velox::RowTypePtr& input_type,
+      const substrait::NamedStruct& input_schema);
 
   // Exact generated-value sidecar join expressed through the canonical generic
   // table-function envelope on an ExtensionSingleRel.

@@ -1,7 +1,9 @@
 package org.pangrova.persistence.streaming.postgresql;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.StaleEpochException;
+import org.pangrova.common.exception.StreamQuotaExceededException;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.checkpoint.StreamState;
@@ -34,8 +36,9 @@ import java.util.Optional;
  * checkpoint identity, tenant and epoch
  * on updates/deletion so a stale instance cannot mutate a replacement stream.</p>
  *
- * <p>Concurrency strategy: relies on database-level row locking for
- * atomicity. No in-process mutable state. Map fields (sourceProperties,
+ * <p>Concurrency strategy: database transactions serialize capacity-increasing
+ * lifecycle changes for each tenant and fence exact stream revisions. No in-process
+ * mutable state. Map fields (sourceProperties,
  * streamProperties) are serialized as simple {@code key=value} lines.</p>
  */
 @ThreadSafe
@@ -43,10 +46,33 @@ public final class JdbcStreamStateStore implements StreamStateStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcStreamStateStore.class);
 
+    private static final int DEFAULT_MAX_ACTIVE_STREAMS_PER_TENANT = 10;
+    private static final String ACTIVE_CAPACITY_LOCK = """
+            SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_array(
+                'pangrova.stream.active-capacity', 'ingestion_stream_state'::regclass::oid,
+                CAST(? AS text))::text, 0))
+            """;
+    private static final String ACTIVE_COUNT = """
+            SELECT count(*) FROM ingestion_stream_state
+            WHERE tenant_id = ? AND lifecycle_state IN ('RUNNING', 'CREATING')
+            """;
+
     private final DataSource dataSource;
+    private final int maxActiveStreamsPerTenant;
 
     public JdbcStreamStateStore(DataSource dataSource) {
+        this(dataSource, DEFAULT_MAX_ACTIVE_STREAMS_PER_TENANT);
+    }
+
+    /**
+     * Creates a store with the same active-capacity limit as its peer Coordinators.
+     */
+    public JdbcStreamStateStore(DataSource dataSource, int maxActiveStreamsPerTenant) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
+        if (maxActiveStreamsPerTenant <= 0) {
+            throw new IllegalArgumentException("maxActiveStreamsPerTenant must be positive");
+        }
+        this.maxActiveStreamsPerTenant = maxActiveStreamsPerTenant;
     }
 
     @Override
@@ -59,7 +85,13 @@ public final class JdbcStreamStateStore implements StreamStateStore {
                 + "records_dead_lettered, last_offset_commit_time, created_at, updated_at) "
                 + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 + "ON CONFLICT (stream_name) DO NOTHING";
-        return executeUpdateReturning(sql, ps -> bindState(ps, state)) == 1;
+        return inCapacityTransaction(state.tenantId(), connection -> {
+            boolean created = executeUpdateReturning(connection, sql, ps -> bindState(ps, state)) == 1;
+            if (created && occupiesCapacity(state.lifecycleState())) {
+                requireWithinCapacity(connection, state.tenantId());
+            }
+            return created;
+        });
     }
 
     @Override
@@ -107,13 +139,90 @@ public final class JdbcStreamStateStore implements StreamStateStore {
                 + "records_dead_lettered = ?, last_offset_commit_time = ?, "
                 + "updated_at = ? "
                 + "WHERE stream_name = ? AND epoch = ? AND tenant_id = ? AND checkpoint_id = ?";
-        int affected = executeUpdateReturning(sql,
-                ps -> bindStreamCasUpdate(ps, state, expectedEpoch));
-        if (affected == 0) {
-            throw new StaleEpochException(state.streamName(), expectedEpoch);
+        if (occupiesCapacity(state.lifecycleState())) {
+            inCapacityTransaction(state.tenantId(), connection -> {
+                StreamLifecycleState previous = lockedLifecycle(connection, state, expectedEpoch);
+                requireUpdated(executeUpdateReturning(connection, sql,
+                        ps -> bindStreamCasUpdate(ps, state, expectedEpoch)), state, expectedEpoch);
+                if (!occupiesCapacity(previous)) {
+                    requireWithinCapacity(connection, state.tenantId());
+                }
+                return null;
+            });
+        } else {
+            requireUpdated(executeUpdateReturning(sql, ps -> bindStreamCasUpdate(ps, state, expectedEpoch)),
+                    state, expectedEpoch);
         }
         LOG.info("action=stream_state_cas_save streamName={} state={} expectedEpoch={} newEpoch={}",
                 state.streamName(), state.lifecycleState(), expectedEpoch, state.epoch());
+    }
+
+    private static boolean occupiesCapacity(StreamLifecycleState state) {
+        return state == StreamLifecycleState.RUNNING || state == StreamLifecycleState.CREATING;
+    }
+
+    private static void requireUpdated(int affected, StreamState state, long expectedEpoch) {
+        if (affected != 1) {
+            throw new StaleEpochException(state.streamName(), expectedEpoch);
+        }
+    }
+
+    private static StreamLifecycleState lockedLifecycle(Connection connection, StreamState state, long expectedEpoch)
+            throws SQLException {
+        String sql = """
+                SELECT lifecycle_state FROM ingestion_stream_state
+                WHERE stream_name=? AND epoch=? AND tenant_id=? AND checkpoint_id=?
+                FOR UPDATE
+                """;
+        try (var statement = connection.prepareStatement(sql)) {
+            statement.setString(1, state.streamName());
+            statement.setLong(2, expectedEpoch);
+            statement.setString(3, state.tenantId());
+            statement.setString(4, state.checkpointId());
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) {
+                    throw new StaleEpochException(state.streamName(), expectedEpoch);
+                }
+                return StreamLifecycleState.valueOf(row.getString(1));
+            }
+        }
+    }
+
+    private void requireWithinCapacity(Connection connection, String tenantId) throws SQLException {
+        try (var count = connection.prepareStatement(ACTIVE_COUNT)) {
+            count.setString(1, tenantId);
+            try (var row = count.executeQuery()) {
+                if (!row.next()) {
+                    throw new SQLException("Missing stream capacity count");
+                }
+                if (row.getLong(1) > maxActiveStreamsPerTenant) {
+                    throw new StreamQuotaExceededException(PangrovaErrorCode.STREAM_QUOTA_EXCEEDED,
+                            "Tenant " + tenantId + " exceeds max streams limit: " + maxActiveStreamsPerTenant);
+                }
+            }
+        }
+    }
+
+    private <T> T inCapacityTransaction(String tenantId, JdbcOperations.SqlFunction<Connection, T> operation) {
+        try (var connection = dataSource.getConnection()) {
+            // A waiter must observe the preceding holder's commit, not a pre-lock transaction snapshot.
+            connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            connection.setAutoCommit(false);
+            try {
+                try (var lock = connection.prepareStatement(ACTIVE_CAPACITY_LOCK)) {
+                    lock.setString(1, tenantId);
+                    lock.execute();
+                }
+                T result = operation.apply(connection);
+                connection.commit();
+                return result;
+            } catch (SQLException | RuntimeException | Error failure) {
+                JdbcOperations.rollbackAfterFailure(connection, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new StreamingStoreException("Failed to update stream active capacity", failure);
+        }
     }
 
     private static void bindStreamCasUpdate(PreparedStatement ps, StreamState state,
@@ -316,12 +425,18 @@ public final class JdbcStreamStateStore implements StreamStateStore {
     }
 
     private int executeUpdateReturning(String sql, JdbcOperations.SqlConsumer binder) {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
-            binder.accept(ps);
-            return ps.executeUpdate();
+        try (Connection conn = dataSource.getConnection()) {
+            return executeUpdateReturning(conn, sql, binder);
         } catch (SQLException e) {
             throw new StreamingStoreException("Update failed: " + sql, e);
+        }
+    }
+
+    private static int executeUpdateReturning(Connection connection, String sql, JdbcOperations.SqlConsumer binder)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            binder.accept(statement);
+            return statement.executeUpdate();
         }
     }
 }

@@ -144,13 +144,46 @@ supported by this connector.
 
 ## Metadata Queries
 
+Metadata relations are read-only, connector-specific SQL surfaces. A recognized
+suffix or an upstream SDK system table is not evidence that all columns or
+storage providers are supported.
+
+| Connector | Public metadata read routes | Current limits |
+|---|---|---|
+| [Iceberg](../getting-started/connectors/iceberg.md) | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, `$files`, `$entries` | Files/entries support selected projections; `SHOW BRANCHES` and `SHOW TAGS` are filtered `$refs` listings. The `$history.made_current_at` and `$snapshots.committed_at` columns expose timestamps with time zone. The six `$refs` columns retain their Iceberg 1.12.0 field IDs. |
+| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$partitions`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; the 2.1.1 snapshot schema includes nullable `operation` and `writer_version`. Partition statistics use a selected filesystem snapshot; external catalog attributes and deletion-vector index statistics remain open. |
+| [Lance](../getting-started/connectors/lance.md) | Use its documented managed-dataset and version access routes | The shared Iceberg/Paimon metadata-table listings are not advertised for Lance. |
+
+The routes still require a configured and authorized connector and supported
+provider, schema and Native execution path. Full SDK-schema, provider, and
+distributed qualification is not implied.
+
 ### SHOW SNAPSHOTS
 
 ```sql
 SHOW SNAPSHOTS FROM table_name;
 ```
 
-Returns snapshot history including snapshot_id, timestamp, operation, and summary.
+Returns retained snapshot metadata in the connector's schema. Iceberg exposes
+`snapshot_id`, `committed_at`, `operation` and `summary`; Paimon exposes
+`snapshot_id`, `commit_time`, `commit_kind`, manifest locations and record counts.
+
+Iceberg v2/v3 manifest-backed metadata tables accept a retained numeric snapshot
+ID with `FOR VERSION AS OF`. This selects the manifest list, live files, manifest
+entries or partition aggregates from that snapshot. An unavailable snapshot
+raises an error. Receipt-backed S3 Iceberg tables currently support historical
+data queries only. Their historical manifest metadata queries require original
+manifest versions and are rejected.
+
+```sql
+SELECT path, length
+FROM prod.analytics.orders$manifests FOR VERSION AS OF 123456789;
+```
+
+For Iceberg `$partitions`, the planner binds the `$entries` and `$snapshots`
+inputs declared by the connector to the same physical table as the selected
+metadata relation. Each scan retains its selected connector handle and metadata
+kind through authorization and split planning.
 
 ### SHOW FILES
 
@@ -158,7 +191,9 @@ Returns snapshot history including snapshot_id, timestamp, operation, and summar
 SHOW FILES FROM table_name;
 ```
 
-Returns data files in the current snapshot including path, size, record_count, and partition.
+Returns the connector's file metadata for the selected snapshot. Column names,
+formats and supported projections differ; these rows do not by themselves
+prove that a file is safe to reclaim.
 
 ### SHOW MANIFESTS
 
@@ -166,7 +201,9 @@ Returns data files in the current snapshot including path, size, record_count, a
 SHOW MANIFESTS FROM table_name;
 ```
 
-Returns manifest files in the current snapshot.
+Returns the current Iceberg snapshot's manifest list. Paimon accepted-catalog
+manifest inspection is private and does not establish a public
+`SHOW MANIFESTS` route.
 
 ### SHOW PARTITIONS
 
@@ -174,7 +211,7 @@ Returns manifest files in the current snapshot.
 SHOW PARTITIONS FROM table_name;
 ```
 
-Returns partition information for the table.
+Returns supported Iceberg or Paimon partition statistics for the selected table version.
 
 `SHOW PARTITIONS` is rewritten to the authorized `$partitions` system-table scan.
 `SHOW SNAPSHOTS`, `SHOW FILES`, and `SHOW MANIFESTS` use the authorized
@@ -222,3 +259,66 @@ WHERE event_type = 'purchase';
 - Equal endpoints return an empty result for the selected schema. Unsupported sources and unavailable endpoints fail.
 - `SELECT *` includes `_change_type` with value `INSERT`. Explicit projections can select or filter on this column.
 - The source must be a physical table without a user column named `_change_type` or an active session branch route.
+
+
+---
+
+## Dataset versions
+
+A Dataset version defines a retained, reproducible SQL selection. It is not a
+training job. The legacy SQL name `TRAINING DATASET` is preserved for
+compatibility. Select each source snapshot explicitly using its actual ID from
+`SHOW SNAPSHOTS`. The example uses an illustrative ID and retention deadline.
+
+```sql
+CREATE TRAINING DATASET prod.analytics.event_dataset VERSION 1 AS
+'{"source_snapshots":{"prod.analytics.events":"42"},
+  "source_query":"SELECT event_id, event_type FROM prod.analytics.events",
+  "schema":{"event_id":"BIGINT","event_type":"VARCHAR"},
+  "lineage":["prod.analytics.events"],"retention_until_epoch_ms":1893456000000,
+  "read_strategy":"SNAPSHOT"}';
+
+ALTER TRAINING DATASET prod.analytics.event_dataset PUBLISH VERSION 1;
+DESCRIBE TRAINING DATASET prod.analytics.event_dataset VERSION 1;
+ALTER TRAINING DATASET prod.analytics.event_dataset RETIRE VERSION 1;
+```
+
+Every definition requires an explicit `read_strategy`: `SNAPSHOT` or
+`MATERIALIZED`, together with source query, exact source snapshots, declared
+output schema, lineage and retention deadline. Training labels, split
+configuration and feature overlays belong to external consumers rather than
+this immutable storage definition. Missing strategy and unsupported fields
+are rejected; the service does not infer a materialized export. The compiler validates the actual source and
+projected schema. Client-supplied execution plans or physical object locations
+are not admitted.
+
+- `SNAPSHOT`: publishes the logical retained reference and uses ordinary SQL/
+  Native/Flight execution. One retained source supports deterministic scan,
+  filter and projection. A multi-source definition may declare two to sixteen
+  supported retained sources. List every source in both `source_snapshots`
+  and `lineage` and give joined outputs distinct names. For example,
+  `{"prod.analytics.events":"42","prod.analytics.customers":"71"}` selects
+  those two snapshots independently. Publishing and reopening check every
+  source's current SELECT permission and exact retained owner. A later commit
+  to either table leaves both published selections intact. Snapshot reads
+  provide no global row count, order or resume cursor.
+- `MATERIALIZED`: explicitly creates a reusable checksummed tabular output
+  through the shared Native export path. PUBLISH may return before export
+  completion; wait for durable PUBLISHED state. This strategy requires one source.
+
+The `DESCRIBE TRAINING DATASET` result appends `source_versions_json`, a
+VARCHAR containing the canonical nonempty JSON array of authorized logical
+source IDs, formats and exact snapshots, matching the Dataset status REST
+projection. This is metadata only; it contains no physical locations or
+read grants and does not imply that a version is readable.
+
+Read via the [Dataset REST routes](../getting-started/clients/rest-api.md#versioned-dataset-reads)
+or [Python Dataset reader](../getting-started/clients/python-training.md).
+A version is immutable; publish a new version to change its selection,
+schema or retained source. Retirement rejects new reads but preserves the
+retention promise and all issued execution ownership. Closing a reader does
+not establish physical drain or authorize object deletion.
+
+These are development candidate contracts; the independent-process Native
+and configured-provider qualification is separate. Consult the
+[roadmap](../getting-started/roadmap.md) for acceptance gates.

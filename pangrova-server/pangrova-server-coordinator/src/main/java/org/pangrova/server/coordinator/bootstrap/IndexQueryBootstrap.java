@@ -3,7 +3,6 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.indexing.evaluation.IndexEvalMetrics;
 import org.pangrova.indexing.pruning.IndexEvalConfig;
 import org.pangrova.indexing.pruning.IndexSplitFilter;
-import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -29,24 +28,25 @@ public final class IndexQueryBootstrap implements AutoCloseable {
 
     private final IndexSplitFilter splitFilter;
     private final IndexMetadataStore metadataStore;
-    private final ConnectorAccessorResolver accessorResolver;
     private final Consumer<GenerationJob> snapshotValidator;
+    private final Runnable closeSnapshotCompilation;
 
     IndexQueryBootstrap(IndexMetadataStore metadataStore,
                         MetricsProvider metricsProvider,
                         long evalTimeoutMs,
                         int evalParallelism,
                         CatalogRegistry catalogs,
-                        Consumer<GenerationJob> snapshotValidator) {
+                        Consumer<GenerationJob> snapshotValidator, Runnable closeSnapshotCompilation) {
         if (metadataStore == null) {
             throw new IllegalStateException(
                     "IndexQueryBootstrap requires metadataStore but received null");
         }
         this.metadataStore = metadataStore;
-        this.accessorResolver = new ConnectorAccessorResolver(
-                java.util.Objects.requireNonNull(catalogs, "catalogs"));
+        java.util.Objects.requireNonNull(catalogs, "catalogs");
         this.snapshotValidator = java.util.Objects.requireNonNull(
                 snapshotValidator, "snapshotValidator");
+        this.closeSnapshotCompilation = java.util.Objects.requireNonNull(
+                closeSnapshotCompilation, "closeSnapshotCompilation");
         IndexEvalMetrics evalMetrics = metricsProvider != null
                 ? new IndexEvalMetrics(metricsProvider) : null;
         var evalConfig = new IndexEvalConfig(evalMetrics, evalTimeoutMs, evalParallelism);
@@ -69,16 +69,13 @@ public final class IndexQueryBootstrap implements AutoCloseable {
     org.pangrova.coordinator.indexing.IndexAwareSplitFetcher createSplitFetcher(
             org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
         return new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                catalogs, splitFilter, metadataStore, accessorResolver);
+                catalogs, splitFilter, metadataStore);
     }
 
     @Override
     public void close() {
-        try {
-            splitFilter.close();
-        } catch (Exception e) {
-            LOG.warn("event=index_query_bootstrap_close_failed error={}", e.getMessage());
-        }
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null, splitFilter::close, closeSnapshotCompilation);
         LOG.info("event=index_query_bootstrap_closed");
     }
+
 }

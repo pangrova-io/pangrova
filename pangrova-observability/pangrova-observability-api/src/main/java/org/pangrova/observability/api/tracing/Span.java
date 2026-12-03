@@ -9,9 +9,9 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>Mirrors the core contract of an OpenTelemetry Span but belongs to
  * Pangrova's own SPI layer, keeping the SPI module free of external
- * tracing SDK dependencies.
+ * tracing SDK dependencies.</p>
  *
- * <p>All mutating methods return {@code this} to allow fluent chaining.
+ * <p>All mutating methods return {@code this} to allow fluent chaining.</p>
  */
 @Experimental
 public interface Span {
@@ -55,7 +55,7 @@ public interface Span {
      * Makes this span the current span on the calling thread.
      * Returns a {@link Scope} that, when closed, restores the previously-current span.
      *
-     * <p>Usage:
+     * <p>Usage:</p>
      * <pre>{@code
      * Span span = tracer.startSpan("work");
      * try (Scope ignored = span.makeCurrent()) {

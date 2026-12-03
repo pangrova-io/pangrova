@@ -82,12 +82,16 @@ impl PhysicalWriter {
         let reader = StreamReader::try_new(Cursor::new(&binding.physical_schema), None)
             .map_err(|error| format!("Physical schema metadata is invalid: {error}"))?;
         let schema = reader.schema();
+        crate::blob_contract::require_physical_file_schema(schema.as_ref())?;
         validate_schema(&binding, &schema)?;
         let stage = FileStage::new(
             config.directory,
             config.spill_bytes.min(config.object_write_bytes),
         )?;
-        let object = ObjectWriter::new(stage.store(), stage.object())
+        let mut store = ObjectStore::local();
+        store.inner = Arc::new(stage.bounded_store(store.inner.clone()));
+        store.use_constant_size_upload_parts = true;
+        let object = ObjectWriter::new(&store, stage.object())
             .await
             .map_err(|error| error.to_string())?;
         let writer = FileWriter::new_lazy(

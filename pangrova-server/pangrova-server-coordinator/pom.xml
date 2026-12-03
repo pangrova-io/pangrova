@@ -41,6 +41,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-qwen</artifactId><scope>runtime</scope></dependency>
+
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-openai</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-bootstrap</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-materialization-api</artifactId></dependency>
@@ -130,11 +131,26 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-s3</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-oss</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-persistence-generation-postgresql</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-generation-workflow</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-generation-codec</artifactId>
+            <scope>runtime</scope>
         </dependency>
 
         <dependency>
@@ -434,6 +450,12 @@
         </dependency>
 
         <!-- Test dependencies -->
+        <!-- Real Java SDK round-trip, scoped to coordinator integration tests. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-client-http</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- Actual PG + fixed SDK source-authority fixtures; no production connector dependency. -->
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -466,6 +488,11 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-testing-kit</artifactId>
             <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-security-codec</artifactId>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

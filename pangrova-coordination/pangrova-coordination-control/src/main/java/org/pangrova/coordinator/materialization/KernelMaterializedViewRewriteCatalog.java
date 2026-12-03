@@ -10,6 +10,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import org.pangrova.materialization.api.enums.MaterializationKind;
+import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.planner.mv.MaterializedViewRewriteCatalog;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -21,7 +22,8 @@ import org.slf4j.LoggerFactory;
 /**
  * Durable, authorization-checked source of materialized views for transparent rewrite.
  *
- * <p>Only published materialized views of the authenticated tenant are exposed.
+ * <p>Only active, published materialized views of the authenticated tenant are exposed.
+ * Suspended published heads remain directly readable but are not rewrite candidates.
  * A view is skipped when the requester lacks unfiltered SELECT on it, when the
  * view belongs to another schema (its unqualified definition names would bind to
  * the query's schema), or when its generation is older than the configured
@@ -31,7 +33,7 @@ import org.slf4j.LoggerFactory;
  * cannot drop the physical generation while the query reads it. Groups are not
  * carried by {@link ConnectorSession}; the reconstructed identity can only
  * under-approximate a role-derived grant, so a skipped rewrite is the safe
- * outcome.
+ * outcome.</p>
  */
 public final class KernelMaterializedViewRewriteCatalog implements MaterializedViewRewriteCatalog {
 
@@ -109,7 +111,8 @@ public final class KernelMaterializedViewRewriteCatalog implements MaterializedV
     public List<PublishedView> candidates(Set<String> referencedTables) {
         List<PublishedView> candidates = new ArrayList<>();
         for (PublishedMaterialization published : publications.snapshot().publications()) {
-            if (published.kind() != MaterializationKind.MATERIALIZED_VIEW) {
+            if (published.kind() != MaterializationKind.MATERIALIZED_VIEW
+                    || published.state() != ObjectState.ACTIVE) {
                 continue;
             }
             List<String> parts = published.object().name().parts();

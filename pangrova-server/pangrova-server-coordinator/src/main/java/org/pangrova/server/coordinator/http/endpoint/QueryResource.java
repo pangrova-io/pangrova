@@ -34,6 +34,8 @@ import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.query.SubmitQueryRequest;
+import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
+import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting.Observation;
@@ -48,7 +50,7 @@ import java.util.UUID;
  * JAX-RS resource for query lifecycle operations.
  * Delegates to {@link QueryManager} and {@link ProfilerEndpoint}.
  *
- * <p>Responses use the shared HTTP client DTOs.
+ * <p>Responses use the shared HTTP client DTOs.</p>
  */
 @Path("/v1/query")
 @Produces(MediaType.APPLICATION_JSON)
@@ -91,6 +93,9 @@ public final class QueryResource {
             throw new AuthenticationRequiredException("Query submission requires a principal");
         }
         String key = requestContext.getHeaderString("Idempotency-Key");
+        var sqlSession = request.sqlSession() == null ? null
+                : new SqlSessionState.Selection(request.sqlSession().uuid(), request.sqlSession().revision());
+        if (sqlSession != null) SqlSessionIdempotencyKeys.requireValid(key);
         String queryId = UUID.randomUUID().toString();
         QueryOwnerEndpoint localOwner = ownerEndpoint.get();
         if (queryPeers != null) {
@@ -103,8 +108,10 @@ public final class QueryResource {
                 keyDigest, QueryRequestFingerprint.request(request), localOwner, explicitKey);
         QuerySession session = new QuerySession(
                 queryId, request.sessionProperties(), identity, null, Optional.empty(), traceContexts.capture());
-        queryManager.submitQueryAsync(queryId, request.query(), session, acceptance)
-                .thenApply(QueryResponseMapper::submission)
+        var submission = sqlSession == null
+                ? queryManager.submitQueryAsync(queryId, request.query(), session, acceptance)
+                : queryManager.submitSessionQueryAsync(queryId, request.query(), session, acceptance, sqlSession);
+        submission.thenApply(QueryResponseMapper::submission)
                 .whenComplete((result, failure) -> {
                     if (failure == null) response.resume(Response.ok(result).build());
                     else response.resume(unwrap(failure));

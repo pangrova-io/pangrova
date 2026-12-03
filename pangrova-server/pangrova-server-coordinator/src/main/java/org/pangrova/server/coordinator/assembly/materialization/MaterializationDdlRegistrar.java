@@ -1,9 +1,6 @@
 package org.pangrova.server.coordinator.assembly.materialization;
 
-import java.time.Duration;
-import java.util.Map;
 import java.util.Objects;
-import java.util.Optional;
 import org.pangrova.materialization.extension.MaterializationExtensionRegistry;
 import org.pangrova.coordinator.materialization.KernelDynamicTableService;
 import org.pangrova.coordinator.materialization.KernelMaterializationObservabilityService;
@@ -77,7 +74,14 @@ public final class MaterializationDdlRegistrar {
                 Objects.requireNonNull(metadataDataSource, "metadataDataSource"),
                 accessControl,
                 compiler,
-                MaterializationExtensionRegistry.discover(MaterializationDdlRegistrar.class.getClassLoader()));
+                MaterializationExtensionRegistry.discover(MaterializationDdlRegistrar.class.getClassLoader()),
+                new MaterializationKernelFactory.RetainedAuthorityStores(
+                        new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions(
+                                metadataDataSource),
+                        new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds(
+                                metadataDataSource),
+                        new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadReleases(
+                                metadataDataSource)));
         KernelDynamicTableService dynamicTables = new KernelDynamicTableService(kernels);
         factory.registerTask(CreateDynamicTableStatement.class, dynamicTables::create);
         factory.registerTask(AlterDynamicTableStatement.class, dynamicTables::alter);
@@ -101,17 +105,8 @@ public final class MaterializationDdlRegistrar {
                 observability::listDependencies);
         factory.registerTask(ShowMaterializationGcHistoryStatement.class,
                 observability::listGcHistory);
-        factory.registerTask(CreateContinuousQueryStatement.class, (statement, context) -> {
-            Duration interval = statement.refreshInterval();
-            if (interval.isZero() || interval.isNegative()) {
-                throw new IllegalArgumentException(
-                        "Continuous Query REFRESH EVERY requires a positive interval");
-            }
-            return dynamicTables.create(new CreateDynamicTableStatement(
-                    statement.name(), statement.query(), interval,
-                    Optional.of(org.pangrova.parser.api.enums.RefreshMode.FULL),
-                    Optional.empty(), Map.of(), Optional.empty()), context);
-        });
+        factory.registerTask(CreateContinuousQueryStatement.class,
+                (statement, context) -> dynamicTables.create(statement.asDynamicTable(), context));
         return kernels;
     }
 }

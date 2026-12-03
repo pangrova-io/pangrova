@@ -276,9 +276,9 @@ public final class FilterPredicateExtractor {
         String name = operator.getName().toLowerCase(java.util.Locale.ROOT);
         switch (name) {
             case "st_intersects", "st_within", "st_contains" ->
-                    extractSpatialCoordinates(call, scan, out, name);
+                extractSpatialCoordinates(call, scan, out, name);
             case "array_contains", "array_contains_all" ->
-                    extractArrayElements(call, scan, out, name);
+                extractArrayElements(call, scan, out, name);
             default -> { /* unsupported function — skip silently */ }
         }
     }

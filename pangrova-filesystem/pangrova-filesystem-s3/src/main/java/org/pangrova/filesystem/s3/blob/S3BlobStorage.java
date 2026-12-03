@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.s3.blob;
 
+import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -11,9 +12,8 @@ import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
-import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.S3Configuration;
+import org.pangrova.filesystem.s3.object.S3SdkClients;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
@@ -43,6 +43,7 @@ public final class S3BlobStorage implements ManagedBlobStorage {
             "(?=.{3,63}$)[a-z0-9][a-z0-9.-]*[a-z0-9]");
     private static final Pattern REGION = Pattern.compile("[A-Za-z0-9][A-Za-z0-9-]{0,62}");
     private static final Pattern PREFIX = Pattern.compile("[A-Za-z0-9!_.*'()/=-]*");
+    private static final int NOT_FOUND = 404;
     private static final int PRECONDITION_FAILED = 412;
     private static final int HTTPS_PORT = 443;
     private static final int HTTP_PORT = 80;
@@ -112,6 +113,23 @@ public final class S3BlobStorage implements ManagedBlobStorage {
     }
 
     @Override
+    public void publishMultipart(BlobObjectId object, Path stagedContent,
+            java.util.function.LongConsumer writeAdmission, MultipartObserver observer) throws IOException {
+        new S3ManagedMultipart(client, settings).publish(object, backendIdentitySha256(),
+                objectKey(object.tenantScope(), object.checksum()), stagedContent, writeAdmission, observer,
+                () -> probePublication(object));
+    }
+
+    @Override
+    public void abortMultipart(MultipartHandle handle) throws IOException {
+        if (!backendIdentitySha256().equals(handle.backendSha256())) {
+            throw new IllegalArgumentException("Managed multipart handle differs from the configured backend");
+        }
+        new S3ManagedMultipart(client, settings).abort(
+                objectKey(handle.object().tenantScope(), handle.object().checksum()), handle.uploadId());
+    }
+
+    @Override
     public InputStream open(BlobObjectId object) throws IOException {
         return openInternal(object, null);
     }
@@ -121,6 +139,43 @@ public final class S3BlobStorage implements ManagedBlobStorage {
                             java.util.function.LongConsumer readAdmission) throws IOException {
         var stream = openInternal(object, Objects.requireNonNull(readAdmission, "readAdmission"));
         return new BlobInputStream(stream, stream::abort);
+    }
+
+    @Override
+    public BlobInputStream openRange(BlobObjectId object, long offset, long length,
+            java.util.function.LongConsumer readAdmission) throws IOException {
+        Objects.requireNonNull(object);
+        Objects.requireNonNull(readAdmission);
+        if (offset < 0 || length <= 0 || offset > object.size() || length > object.size() - offset) {
+            throw new IllegalArgumentException("Managed range outside exact content identity");
+        }
+        long end = offset + length - 1;
+        String range = "bytes=" + offset + "-" + end;
+        String expectedRange = "bytes " + offset + "-" + end + "/" + object.size();
+        var request = getRequest(objectKey(object.tenantScope(), object.checksum())).toBuilder().range(range)
+                .overrideConfiguration(config -> config.addPlugin(S3BlobStorage::withoutHiddenPayloadRetries)).build();
+        readAdmission.accept(length);
+        try {
+            var stream = client.getObject(request);
+            try {
+                if (!expectedRange.equals(stream.response().contentRange())
+                        || stream.response().contentLength() == null || stream.response().contentLength() != length) {
+                    throw new IOException("Managed object differs from admitted exact subrange");
+                }
+                verifyMetadata(object.size(), stream.response().metadata(), object.checksum(), object.size());
+                verifyEncryption(stream.response().serverSideEncryption(), stream.response().ssekmsKeyId());
+                return new BlobInputStream(stream, stream::abort);
+            } catch (IOException failure) {
+                try {
+                    stream.abort();
+                } catch (RuntimeException abortFailure) {
+                    failure.addSuppressed(abortFailure);
+                }
+                throw failure;
+            }
+        } catch (SdkException failure) {
+            throw ioFailure("Failed to open governed FILE subrange", failure);
+        }
     }
 
     private ResponseInputStream<GetObjectResponse> openInternal(BlobObjectId object,
@@ -170,7 +225,7 @@ public final class S3BlobStorage implements ManagedBlobStorage {
     }
 
     // A task retry gets a new admission; an SDK retry must not reuse one byte reservation.
-    private static void withoutHiddenPayloadRetries(
+    static void withoutHiddenPayloadRetries(
             software.amazon.awssdk.core.SdkServiceClientConfiguration.Builder config) {
         config.overrideConfiguration(config.overrideConfiguration().toBuilder()
                 .retryPolicy(software.amazon.awssdk.core.retry.RetryPolicy.none()).build());
@@ -222,6 +277,21 @@ public final class S3BlobStorage implements ManagedBlobStorage {
     public void verifyEmptyPublication(BlobObjectId object) throws IOException {
         if (object.size() != 0) throw new IllegalArgumentException("Expected an empty object identity");
         verifyHead(objectKey(object.tenantScope(), object.checksum()), object.checksum(), 0);
+    }
+
+    @Override
+    public ManagedPublicationPresence probePublication(BlobObjectId object) throws IOException {
+        try {
+            var response = client.headObject(headRequest(objectKey(object.tenantScope(), object.checksum())));
+            verifyMetadata(response.contentLength(), response.metadata(), object.checksum(), object.size());
+            verifyEncryption(response.serverSideEncryption(), response.ssekmsKeyId());
+            return ManagedPublicationPresence.PRESENT;
+        } catch (software.amazon.awssdk.services.s3.model.S3Exception failure) {
+            if (failure.statusCode() == NOT_FOUND) return ManagedPublicationPresence.ABSENT;
+            throw ioFailure("Managed publication outcome is unknown", failure);
+        } catch (SdkException failure) {
+            throw ioFailure("Managed publication outcome is unknown", failure);
+        }
     }
 
     private void verifyHead(String key, String checksum, long size) throws IOException {
@@ -347,29 +417,19 @@ public final class S3BlobStorage implements ManagedBlobStorage {
 
     private static S3Client buildClient(Settings settings) {
         Objects.requireNonNull(settings, "settings must not be null");
-        var builder = S3Client.builder()
-                .region(Region.of(settings.region()))
-                .credentialsProvider(DefaultCredentialsProvider.create())
-                .serviceConfiguration(S3Configuration.builder()
-                        .pathStyleAccessEnabled(settings.pathStyleAccess()).build());
-        if (settings.endpoint() != null) {
-            builder.endpointOverride(settings.endpoint());
-        }
-        return builder.build();
+        var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
+                DefaultCredentialsProvider.create());
+        return S3SdkClients.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
+                settings.pathStyleAccess());
     }
 
     private static S3Client buildCopyClient(Settings settings) {
         Objects.requireNonNull(settings, "settings must not be null");
-        var builder = S3Client.builder()
-                .region(Region.of(settings.region()))
-                .credentialsProvider(DefaultCredentialsProvider.create())
-                .serviceConfiguration(S3Configuration.builder()
-                        .pathStyleAccessEnabled(settings.pathStyleAccess()).build());
-        if (settings.endpoint() != null) {
-            builder.endpointOverride(settings.endpoint());
-        }
+        var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
+                DefaultCredentialsProvider.create());
         CopyS3ClientPolicy.configure(builder);
-        return builder.build();
+        return S3SdkClients.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
+                settings.pathStyleAccess());
     }
 
     private static IOException ioFailure(String message, Exception failure) {

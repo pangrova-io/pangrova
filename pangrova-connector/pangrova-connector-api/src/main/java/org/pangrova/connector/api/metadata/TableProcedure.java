@@ -11,10 +11,10 @@ import java.util.Map;
  * <p>A {@code TableProcedure} is invoked via {@code CALL catalog.procedure_name(args...)}
  * syntax. The coordinator resolves the catalog prefix, maps the procedure name through
  * {@link ConnectorMetadata#listTableProcedures()}, and dispatches to
- * {@link ConnectorMetadata#executeProcedure(ConnectorSession, String, Map)}.
+ * {@link ConnectorMetadata#executeProcedure(ConnectorSession, String, Map)}.</p>
  *
  * <p>This is the Pangrova equivalent of Trino's {@code ALTER TABLE ... EXECUTE procedure}
- * and Spark's {@code CALL catalog.system.procedure_name(args...)} convention.
+ * and Spark's {@code CALL catalog.system.procedure_name(args...)} convention.</p>
  *
  * <p>Implementations are typically returned by
  * {@link ConnectorMetadata#listTableProcedures()} so the engine can expose them
@@ -31,7 +31,7 @@ public interface TableProcedure {
      *
      * <p>Examples: {@code "optimize"}, {@code "expire_snapshots"},
      * {@code "remove_orphan_files"}, {@code "rewrite_manifests"},
-     * {@code "rollback_to_snapshot"}, {@code "compact"}.
+     * {@code "rollback_to_snapshot"}, {@code "compact"}.</p>
      */
     String name();
 

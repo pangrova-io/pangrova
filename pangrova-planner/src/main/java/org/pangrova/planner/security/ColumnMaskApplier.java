@@ -38,7 +38,7 @@ import java.util.Optional;
  * and wraps the scan with a {@link LogicalProject} that replaces masked columns
  * with literal mask expressions.
  *
- * <p>Thread-safe: stateless beyond the injected {@code AccessControl} reference.
+ * <p>Thread-safe: stateless beyond the injected {@code AccessControl} reference.</p>
  */
 public final class ColumnMaskApplier {
 

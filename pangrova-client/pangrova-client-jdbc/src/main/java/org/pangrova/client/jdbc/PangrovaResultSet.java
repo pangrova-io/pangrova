@@ -38,7 +38,6 @@ import java.sql.SQLXML;
 import java.sql.Statement;
 import java.sql.Time;
 import java.sql.Timestamp;
-import java.util.Arrays;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.List;
@@ -148,45 +147,112 @@ public final class PangrovaResultSet implements ResultSet {
 
     @Override
     public String getString(int columnIndex) throws SQLException {
-        Object value = getObjectInternal(columnIndex);
-        if (value == null) return null;
-        if (value instanceof float[] vector) return Arrays.toString(vector);
-        if (value instanceof double[] vector) return Arrays.toString(vector);
-        if (value instanceof Float[] vector) return Arrays.toString(vector);
-        if (value instanceof Double[] vector) return Arrays.toString(vector);
-        return value.toString();
+        return JdbcScalarValues.string(getObjectInternal(columnIndex));
     }
 
     @Override
     public boolean getBoolean(int columnIndex) throws SQLException {
-        Object value = getObjectInternal(columnIndex);
-        if (value == null) return false;
-        if (value instanceof Boolean b) return b;
-        return Boolean.parseBoolean(value.toString());
+        return JdbcScalarValues.bool(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public byte getByte(int columnIndex) throws SQLException {
+        return JdbcScalarValues.tinyInt(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public short getShort(int columnIndex) throws SQLException {
+        return JdbcScalarValues.smallInt(getObjectInternal(columnIndex));
     }
 
     @Override
     public int getInt(int columnIndex) throws SQLException {
-        Object value = getObjectInternal(columnIndex);
-        if (value == null) return 0;
-        if (value instanceof Number n) return n.intValue();
-        return Integer.parseInt(value.toString());
+        return JdbcScalarValues.integer(getObjectInternal(columnIndex));
     }
 
     @Override
     public long getLong(int columnIndex) throws SQLException {
-        Object value = getObjectInternal(columnIndex);
-        if (value == null) return 0L;
-        if (value instanceof Number n) return n.longValue();
-        return Long.parseLong(value.toString());
+        return JdbcScalarValues.bigInt(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public float getFloat(int columnIndex) throws SQLException {
+        return JdbcScalarValues.floatValue(getObjectInternal(columnIndex));
     }
 
     @Override
     public double getDouble(int columnIndex) throws SQLException {
-        Object value = getObjectInternal(columnIndex);
-        if (value == null) return 0.0;
-        if (value instanceof Number n) return n.doubleValue();
-        return Double.parseDouble(value.toString());
+        return JdbcScalarValues.doubleValue(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(int columnIndex) throws SQLException {
+        return JdbcScalarValues.decimal(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public byte[] getBytes(int columnIndex) throws SQLException {
+        return JdbcScalarValues.bytes(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Date getDate(int columnIndex) throws SQLException {
+        return JdbcTemporalValues.date(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Date getDate(int columnIndex, Calendar calendar) throws SQLException {
+        return JdbcTemporalValues.date(getObjectInternal(columnIndex), calendar);
+    }
+
+    @Override
+    public Date getDate(String columnLabel) throws SQLException {
+        return getDate(findColumn(columnLabel));
+    }
+
+    @Override
+    public Date getDate(String columnLabel, Calendar calendar) throws SQLException {
+        return getDate(findColumn(columnLabel), calendar);
+    }
+
+    @Override
+    public Time getTime(int columnIndex) throws SQLException {
+        return JdbcTemporalValues.time(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Time getTime(int columnIndex, Calendar calendar) throws SQLException {
+        return JdbcTemporalValues.time(getObjectInternal(columnIndex), calendar);
+    }
+
+    @Override
+    public Time getTime(String columnLabel) throws SQLException {
+        return getTime(findColumn(columnLabel));
+    }
+
+    @Override
+    public Time getTime(String columnLabel, Calendar calendar) throws SQLException {
+        return getTime(findColumn(columnLabel), calendar);
+    }
+
+    @Override
+    public Timestamp getTimestamp(int columnIndex) throws SQLException {
+        return JdbcTemporalValues.timestamp(getObjectInternal(columnIndex));
+    }
+
+    @Override
+    public Timestamp getTimestamp(int columnIndex, Calendar calendar) throws SQLException {
+        return JdbcTemporalValues.timestamp(getObjectInternal(columnIndex), calendar);
+    }
+
+    @Override
+    public Timestamp getTimestamp(String columnLabel) throws SQLException {
+        return getTimestamp(findColumn(columnLabel));
+    }
+
+    @Override
+    public Timestamp getTimestamp(String columnLabel, Calendar calendar) throws SQLException {
+        return getTimestamp(findColumn(columnLabel), calendar);
     }
 
     @Override
@@ -194,14 +260,80 @@ public final class PangrovaResultSet implements ResultSet {
         return getObjectInternal(columnIndex);
     }
 
-    // --- Type getters by column label ---
+    @Override
+    public BigDecimal getBigDecimal(int columnIndex, int scale) throws SQLException {
+        return JdbcScalarValues.decimal(getObjectInternal(columnIndex), scale);
+    }
 
-    @Override public String getString(String columnLabel) throws SQLException { return getString(findColumn(columnLabel)); }
-    @Override public boolean getBoolean(String columnLabel) throws SQLException { return getBoolean(findColumn(columnLabel)); }
-    @Override public int getInt(String columnLabel) throws SQLException { return getInt(findColumn(columnLabel)); }
-    @Override public long getLong(String columnLabel) throws SQLException { return getLong(findColumn(columnLabel)); }
-    @Override public double getDouble(String columnLabel) throws SQLException { return getDouble(findColumn(columnLabel)); }
-    @Override public Object getObject(String columnLabel) throws SQLException { return getObject(findColumn(columnLabel)); }
+    @Override
+    public <T> T getObject(int columnIndex, Class<T> type) throws SQLException {
+        return JdbcScalarValues.object(getObjectInternal(columnIndex), type);
+    }
+
+    @Override
+    public String getString(String columnLabel) throws SQLException {
+        return getString(findColumn(columnLabel));
+    }
+
+    @Override
+    public boolean getBoolean(String columnLabel) throws SQLException {
+        return getBoolean(findColumn(columnLabel));
+    }
+
+    @Override
+    public byte getByte(String columnLabel) throws SQLException {
+        return getByte(findColumn(columnLabel));
+    }
+
+    @Override
+    public short getShort(String columnLabel) throws SQLException {
+        return getShort(findColumn(columnLabel));
+    }
+
+    @Override
+    public int getInt(String columnLabel) throws SQLException {
+        return getInt(findColumn(columnLabel));
+    }
+
+    @Override
+    public long getLong(String columnLabel) throws SQLException {
+        return getLong(findColumn(columnLabel));
+    }
+
+    @Override
+    public float getFloat(String columnLabel) throws SQLException {
+        return getFloat(findColumn(columnLabel));
+    }
+
+    @Override
+    public double getDouble(String columnLabel) throws SQLException {
+        return getDouble(findColumn(columnLabel));
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(String columnLabel) throws SQLException {
+        return getBigDecimal(findColumn(columnLabel));
+    }
+
+    @Override
+    public byte[] getBytes(String columnLabel) throws SQLException {
+        return getBytes(findColumn(columnLabel));
+    }
+
+    @Override
+    public Object getObject(String columnLabel) throws SQLException {
+        return getObject(findColumn(columnLabel));
+    }
+
+    @Override
+    public BigDecimal getBigDecimal(String columnLabel, int scale) throws SQLException {
+        return getBigDecimal(findColumn(columnLabel), scale);
+    }
+
+    @Override
+    public <T> T getObject(String columnLabel, Class<T> type) throws SQLException {
+        return getObject(findColumn(columnLabel), type);
+    }
 
     @Override
     public int findColumn(String columnLabel) throws SQLException {
@@ -255,25 +387,9 @@ public final class PangrovaResultSet implements ResultSet {
 
     // --- Unsupported operations ---
 
-    @Override public byte getByte(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public short getShort(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public float getFloat(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(int columnIndex, int scale) throws SQLException { throw unsupported(); }
-    @Override public byte[] getBytes(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public Date getDate(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public InputStream getAsciiStream(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public InputStream getUnicodeStream(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public InputStream getBinaryStream(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public byte getByte(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public short getShort(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public float getFloat(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(String columnLabel, int scale) throws SQLException { throw unsupported(); }
-    @Override public byte[] getBytes(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public Date getDate(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(String columnLabel) throws SQLException { throw unsupported(); }
     @Override public InputStream getAsciiStream(String columnLabel) throws SQLException { throw unsupported(); }
     @Override public InputStream getUnicodeStream(String columnLabel) throws SQLException { throw unsupported(); }
     @Override public InputStream getBinaryStream(String columnLabel) throws SQLException { throw unsupported(); }
@@ -282,8 +398,6 @@ public final class PangrovaResultSet implements ResultSet {
     @Override public String getCursorName() throws SQLException { throw unsupported(); }
     @Override public Reader getCharacterStream(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Reader getCharacterStream(String columnLabel) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(int columnIndex) throws SQLException { throw unsupported(); }
-    @Override public BigDecimal getBigDecimal(String columnLabel) throws SQLException { throw unsupported(); }
     @Override public boolean isBeforeFirst() throws SQLException { throw unsupported(); }
     @Override public boolean isAfterLast() { return exhausted && rowNumber > 0; }
     @Override public boolean isFirst() { return getRow() == 1; }
@@ -368,12 +482,6 @@ public final class PangrovaResultSet implements ResultSet {
     @Override public Array getArray(String columnLabel) throws SQLException {
         return getArray(findColumn(columnLabel));
     }
-    @Override public Date getDate(int columnIndex, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Date getDate(String columnLabel, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(int columnIndex, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Time getTime(String columnLabel, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(int columnIndex, Calendar cal) throws SQLException { throw unsupported(); }
-    @Override public Timestamp getTimestamp(String columnLabel, Calendar cal) throws SQLException { throw unsupported(); }
     @Override public URL getURL(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public URL getURL(String columnLabel) throws SQLException { throw unsupported(); }
     @Override public void updateRef(int columnIndex, Ref x) throws SQLException { throw unsupported(); }
@@ -431,8 +539,6 @@ public final class PangrovaResultSet implements ResultSet {
     @Override public void updateClob(String columnLabel, Reader reader) throws SQLException { throw unsupported(); }
     @Override public void updateNClob(int columnIndex, Reader reader) throws SQLException { throw unsupported(); }
     @Override public void updateNClob(String columnLabel, Reader reader) throws SQLException { throw unsupported(); }
-    @Override public <T> T getObject(int columnIndex, Class<T> type) throws SQLException { throw unsupported(); }
-    @Override public <T> T getObject(String columnLabel, Class<T> type) throws SQLException { throw unsupported(); }
 
     @Override
     public <T> T unwrap(Class<T> iface) throws SQLException {

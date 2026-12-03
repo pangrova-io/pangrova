@@ -107,6 +107,24 @@ public record PaimonSplit(
         return primaryFile.path();
     }
 
+    @Override
+    public List<String> dataFilePaths() {
+        if (lsmLevels.isEmpty()) return List.of(primaryFile.path());
+        return lsmLevels.stream().flatMap(level -> level.files().stream())
+                .map(file -> file.physical().path()).distinct().toList();
+    }
+
+    @Override
+    public List<String> indexPruningFilePaths() {
+        // An aggregate or partial-update row can satisfy a predicate even when no
+        // individual on-disk row does. A changelog is not a final snapshot either.
+        if (needsMerge || changelogMode || deletionVectorsEnabled || !primaryKeys.isEmpty()
+                || !"APPEND".equalsIgnoreCase(readMode)) {
+            return List.of();
+        }
+        return dataFilePaths();
+    }
+
     private static String emptyIfNull(String value) {
         return value == null ? "" : value;
     }
@@ -322,7 +340,7 @@ public record PaimonSplit(
             case "INPUT" -> PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_INPUT;
             case "LOOKUP" -> PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_LOOKUP;
             case "FULL_COMPACTION" ->
-                    PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_FULL_COMPACTION;
+                PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_FULL_COMPACTION;
             default -> PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE;
         };
     }

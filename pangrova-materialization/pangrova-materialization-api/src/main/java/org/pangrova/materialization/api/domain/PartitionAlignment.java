@@ -16,7 +16,7 @@ import java.util.Set;
  * column, so every source partition column must have exactly one directly
  * derived output column. For an aggregate definition the partition column must
  * also be a grouping key; otherwise a single changed partition could alter
- * groups owned by unaffected partitions.
+ * groups owned by unaffected partitions.</p>
  *
  * @param shape definition shape a partition rewrite can evaluate
  * @param columns source-to-output mappings for directly derived columns

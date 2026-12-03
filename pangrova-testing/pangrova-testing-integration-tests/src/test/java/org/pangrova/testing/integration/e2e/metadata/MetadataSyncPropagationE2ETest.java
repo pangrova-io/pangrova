@@ -14,6 +14,7 @@ import org.pangrova.metadata.api.cache.CacheStats;
 import org.pangrova.metadata.api.object.TableMetadata;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
+import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.junit.jupiter.api.parallel.Execution;
@@ -69,8 +70,8 @@ class MetadataSyncPropagationE2ETest extends SqlE2ETestBase {
     }
 
     @BeforeAll
-    static void setupCatalog() {
-        invalidationDs = MigratedPostgres.create(pgJdbcUrl(), pgUsername(), pgPassword());
+    static void setupCatalog() throws Exception {
+        invalidationDs = MigratedPostgres.createOwnedDatabase(SharedTestContainers.POSTGRES, "metadata_sync");
         registerTestConnectors(List.of(
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
     }

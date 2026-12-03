@@ -28,6 +28,8 @@ public final class AuditWriterFactory {
     private AuditWriterFactory() {}
 
     /**
+     * Creates the configured audit event writer.
+     *
      * @param backend    the selected backend (null defaults to LOG)
      * @param dataSource data source for the JDBC backend; may be null for LOG
      * @return the writer instance

@@ -17,6 +17,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
 import java.sql.SQLTimeoutException;
+import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicReference;
@@ -24,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.assertThatObject;
 
 /**
  * Tests for F-COMMON-04 fix: Statement.execute()/executeUpdate() support
@@ -230,6 +232,7 @@ class PangrovaStatementExecuteAndTransactionTest {
                 assertThat(count).isEqualTo(7);
                 assertThat(stmt.getUpdateCount()).isEqualTo(7);
                 assertThat(stmt.getResultSet()).isNull();
+                assertThatObject(stmt.getWarnings()).isNull();
             }
         }
 
@@ -244,6 +247,18 @@ class PangrovaStatementExecuteAndTransactionTest {
                  Statement stmt = conn.createStatement()) {
                 int count = stmt.executeUpdate("DROP TABLE IF EXISTS t");
                 assertThat(count).isEqualTo(0);
+                SQLWarning first = stmt.getWarnings();
+                assertThatObject(first).isNotNull();
+                assertThat(first.getSQLState()).isEqualTo("01000");
+                assertThat(first.getMessage()).contains("did not report an affected-row count");
+                first.setNextWarning(new SQLWarning("Caller-side warning", "01000"));
+                SQLWarning next = stmt.getWarnings();
+                assertThatObject(next).isNotSameAs(first);
+                assertThat(next.getSQLState()).isEqualTo(first.getSQLState());
+                assertThat(next.getMessage()).isEqualTo(first.getMessage());
+                assertThatObject(next.getNextWarning()).isNull();
+                stmt.clearWarnings();
+                assertThatObject(stmt.getWarnings()).isNull();
             }
         }
 
@@ -345,10 +360,172 @@ class PangrovaStatementExecuteAndTransactionTest {
                  Statement stmt = conn.createStatement()) {
                 stmt.execute("INSERT INTO t VALUES (1)");
                 assertThat(stmt.getUpdateCount()).isEqualTo(2);
-                assertThat(stmt.getMoreResults()).isFalse();
+                assertThatThrownBy(() -> stmt.getMoreResults(Statement.KEEP_CURRENT_RESULT))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> stmt.getMoreResults(-1))
+                        .isInstanceOf(SQLException.class);
+                assertThat(stmt.getUpdateCount()).isEqualTo(2);
+                assertThat(stmt.getMoreResults(Statement.CLOSE_CURRENT_RESULT)).isFalse();
                 assertThat(stmt.getUpdateCount()).isEqualTo(-1);
                 assertThat(stmt.getResultSet()).isNull();
             }
+        }
+    }
+
+    @Test
+    void advancingResultsReportsClosureFailureAndPreservesCancellationOwner() throws Exception {
+        try (var result = new org.pangrova.testing.testkit.result.TestResultEndpoint(42);
+             var peer = new StatementCancellationPeer()) {
+            var query = peer.query("q-close-result", result.endpoint());
+            query.state.set("RUNNING");
+            query.replies.add(new StatementCancellationPeer.Reply(503,
+                    "{\"error_code\":\"UNAVAILABLE\",\"message\":\"Cancellation temporarily unavailable\"}"));
+            var stmt = peer.statement();
+            try (var rows = stmt.executeQuery("SELECT 42")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(42);
+                assertThatThrownBy(stmt::getMoreResults).isInstanceOf(SQLException.class);
+                assertThat(query.cancelRequests).hasValue(1);
+                assertThat(rows.isClosed()).isTrue();
+                stmt.cancel();
+                assertThat(query.cancelRequests).hasValue(2);
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("Explicit JDBC statement options")
+    class StatementOptionTests {
+
+        @Test
+        void unsupportedGeneratedKeysAreRejectedBeforeSubmit() throws Exception {
+            AtomicReference<String> capturedSql = new AtomicReference<>();
+            registerFinishedQueryEndpoint(capturedSql, "q-no-keys");
+            registerStatusWithStats("q-no-keys", 1);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement()) {
+                String sql = "INSERT INTO t VALUES (1)";
+                assertThatThrownBy(() -> stmt.executeUpdate(sql, Statement.RETURN_GENERATED_KEYS))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> stmt.execute(sql, Statement.RETURN_GENERATED_KEYS))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> stmt.executeUpdate(sql, new int[]{1}))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> stmt.executeUpdate(sql, new String[]{"id"}))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> stmt.execute(sql, new int[]{1}))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> stmt.execute(sql, new String[]{"id"}))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> conn.prepareStatement(sql, new int[]{1}))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> conn.prepareStatement(sql, new String[]{"id"}))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> stmt.execute(sql, -1))
+                        .isInstanceOf(SQLException.class);
+                assertThat(capturedSql.get()).isNull();
+                assertThat(stmt.executeUpdate(sql, Statement.NO_GENERATED_KEYS)).isEqualTo(1);
+                assertThat(capturedSql.get()).contains(sql);
+                try (var prepared = conn.prepareStatement(sql, Statement.NO_GENERATED_KEYS)) {
+                    assertThat(prepared.executeUpdate()).isEqualTo(1);
+                }
+            }
+        }
+
+        @Test
+        void supportedResultSetModesMatchMetadata() throws Exception {
+            server.start();
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY,
+                         ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                 var prepared = conn.prepareStatement("SELECT 1", ResultSet.TYPE_FORWARD_ONLY,
+                         ResultSet.CONCUR_READ_ONLY, ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                 Statement defaultMode = conn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+                 var preparedDefault = conn.prepareStatement("SELECT 1", ResultSet.TYPE_FORWARD_ONLY,
+                         ResultSet.CONCUR_READ_ONLY)) {
+                for (var mode : java.util.List.of(stmt, prepared, defaultMode, preparedDefault)) {
+                    assertThat(mode.getResultSetType()).isEqualTo(ResultSet.TYPE_FORWARD_ONLY);
+                    assertThat(mode.getResultSetConcurrency()).isEqualTo(ResultSet.CONCUR_READ_ONLY);
+                    assertThat(mode.getResultSetHoldability()).isEqualTo(ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                }
+                conn.setHoldability(ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                assertThat(conn.getHoldability()).isEqualTo(ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                assertThat(conn.getMetaData().supportsResultSetType(ResultSet.TYPE_FORWARD_ONLY)).isTrue();
+                assertThat(conn.getMetaData().supportsGetGeneratedKeys()).isFalse();
+                assertThatThrownBy(() -> conn.createStatement(ResultSet.TYPE_SCROLL_INSENSITIVE,
+                        ResultSet.CONCUR_READ_ONLY)).isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> conn.prepareStatement("SELECT 1", ResultSet.TYPE_FORWARD_ONLY,
+                        ResultSet.CONCUR_UPDATABLE)).isInstanceOf(SQLFeatureNotSupportedException.class);
+                assertThatThrownBy(() -> conn.createStatement(ResultSet.TYPE_FORWARD_ONLY,
+                        ResultSet.CONCUR_READ_ONLY, ResultSet.HOLD_CURSORS_OVER_COMMIT))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+            }
+        }
+
+        @Test
+        void plainAndPreparedShareOptionValidation() throws Exception {
+            server.start();
+            try (PangrovaConnection conn = createConnection();
+                 Statement stmt = conn.createStatement();
+                 var prepared = conn.prepareStatement("SELECT 1")) {
+                for (Statement option : java.util.List.of(stmt, prepared)) {
+                    option.setQueryTimeout(3);
+                    option.setFetchSize(128);
+                    assertThatThrownBy(() -> option.setQueryTimeout(-1)).isInstanceOf(SQLException.class);
+                    assertThatThrownBy(() -> option.setFetchSize(-1)).isInstanceOf(SQLException.class);
+                    assertThat(option.getQueryTimeout()).isEqualTo(3);
+                    assertThat(option.getFetchSize()).isEqualTo(128);
+                    option.setMaxRows(0);
+                    option.setMaxFieldSize(0);
+                    option.setFetchDirection(ResultSet.FETCH_FORWARD);
+                    assertThat(option.getMaxRows()).isZero();
+                    assertThat(option.getMaxFieldSize()).isZero();
+                    assertThat(option.getFetchDirection()).isEqualTo(ResultSet.FETCH_FORWARD);
+                    assertThatThrownBy(() -> option.setMaxRows(10))
+                            .isInstanceOf(SQLFeatureNotSupportedException.class);
+                    assertThatThrownBy(() -> option.setMaxFieldSize(10))
+                            .isInstanceOf(SQLFeatureNotSupportedException.class);
+                    assertThatThrownBy(() -> option.setMaxRows(-1)).isInstanceOf(SQLException.class);
+                    assertThatThrownBy(() -> option.setMaxFieldSize(-1)).isInstanceOf(SQLException.class);
+                    assertThatThrownBy(option::closeOnCompletion).isInstanceOf(SQLFeatureNotSupportedException.class);
+                    assertThat(option.isCloseOnCompletion()).isFalse();
+                    assertThat(option.isClosed()).isFalse();
+                }
+            }
+        }
+
+        @Test
+        void preparedUnknownCountWarningIsClearedByNextExecution() throws Exception {
+            AtomicInteger requests = new AtomicInteger();
+            server.createContext("/v1/query/submit", exchange -> {
+                String id = requests.incrementAndGet() == 1 ? "q-unknown" : "q-zero";
+                sendJson(exchange, 200, """
+                        {"query_id":"%s","state":"FINISHED","result_disposition":"NONE"}
+                        """.formatted(id));
+            });
+            registerStatusWithoutStats("q-unknown");
+            registerStatusWithStats("q-zero", 0);
+            server.start();
+
+            try (PangrovaConnection conn = createConnection();
+                 var prepared = conn.prepareStatement("UPDATE t SET n = 1")) {
+                assertThat(prepared.executeUpdate()).isZero();
+                SQLWarning first = prepared.getWarnings();
+                assertThatObject(first).isNotNull();
+                assertThat(first.getSQLState()).isEqualTo("01000");
+                first.setNextWarning(new SQLWarning("Caller-side warning", "01000"));
+                SQLWarning next = prepared.getWarnings();
+                assertThatObject(next).isNotSameAs(first);
+                assertThat(next.getMessage()).isEqualTo(first.getMessage());
+                assertThatObject(next.getNextWarning()).isNull();
+                assertThat(prepared.executeUpdate()).isZero();
+                assertThatObject(prepared.getWarnings()).isNull();
+            }
+            assertThat(requests).hasValue(2);
         }
     }
 

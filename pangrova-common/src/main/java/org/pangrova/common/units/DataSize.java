@@ -4,9 +4,9 @@ package org.pangrova.common.units;
  * Byte-size constants and conversion utilities.
  *
  * <p>Replaces scattered {@code 256L * 1024 * 1024} magic expressions with
- * readable constants and factory methods such as {@code DataSize.megabytes(256)}.
+ * readable constants and factory methods such as {@code DataSize.megabytes(256)}.</p>
  *
- * <p>This is a pure utility class with no instances.
+ * <p>This is a pure utility class with no instances.</p>
  */
 public final class DataSize {
 
@@ -45,12 +45,12 @@ public final class DataSize {
      * Formats a byte count into a human-readable string.
      *
      * <p>The output uses the largest unit where the value is {@code >= 1.0},
-     * formatted to one decimal place. Examples:
+     * formatted to one decimal place. Examples:</p>
      * <ul>
-     *   <li>{@code toHumanReadable(0)} returns {@code "0 B"}
-     *   <li>{@code toHumanReadable(1024)} returns {@code "1.0 KB"}
-     *   <li>{@code toHumanReadable(megabytes(256))} returns {@code "256.0 MB"}
-     *   <li>{@code toHumanReadable(gigabytes(2))} returns {@code "2.0 GB"}
+     *   <li>{@code toHumanReadable(0)} returns {@code "0 B"}</li>
+     *   <li>{@code toHumanReadable(1024)} returns {@code "1.0 KB"}</li>
+     *   <li>{@code toHumanReadable(megabytes(256))} returns {@code "256.0 MB"}</li>
+     *   <li>{@code toHumanReadable(gigabytes(2))} returns {@code "2.0 GB"}</li>
      * </ul>
      *
      * @param bytes the byte count (may be zero or positive)

@@ -1,11 +1,18 @@
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Immutable server-compiled relation; never constructed from client execution bytes.
@@ -45,6 +52,27 @@ public record AuthorizedRelation(
     @Override
     public Map<String, byte[]> sourceSchemas() {
         return copySchemas(sourceSchemas);
+    }
+
+    /** Exact, canonical SELECT obligations for deferred work derived from this protected compilation. */
+    public List<TablePermission> requireReadPermissions() {
+        Map<String, TablePermission> permissions = new TreeMap<>();
+        for (var source : sources) {
+            String id = source.qualifiedName();
+            var policy = observedPolicies.get(id);
+            var columns = Set.copyOf(source.tableColumns());
+            if (columns.isEmpty() || columns.size() != source.tableColumns().size() || policy == null
+                    || !columns.equals(policy.columnMasks().keySet()) || permissions.containsKey(id)) {
+                throw new AuthorizationDeniedException("Missing or ambiguous compiled read policy for " + id);
+            }
+            var name = new QualifiedTableName(source.catalogName(), source.schemaName(), source.tableName());
+            permissions.put(id, new TablePermission(name, columns, Privilege.SELECT,
+                    AuthorizedReadMode.SECURITY_TRANSFORMED, policy));
+        }
+        if (permissions.isEmpty() || !permissions.keySet().equals(observedPolicies.keySet())) {
+            throw new AuthorizationDeniedException("Compiled source set differs from observed read policies");
+        }
+        return List.copyOf(permissions.values());
     }
 
     private static Map<String, byte[]> copySchemas(Map<String, byte[]> schemas) {

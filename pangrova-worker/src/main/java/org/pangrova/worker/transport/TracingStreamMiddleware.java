@@ -16,7 +16,7 @@ import org.pangrova.observability.api.tracing.TracingProvider;
  * org.pangrova.observability.api.tracing.TextMapSetter)} to serialize the current thread's
  * trace context into the gRPC metadata, enabling the receiving server's
  * {@link org.pangrova.observability.sdk.tracing.grpc.FlightSpanInterceptor} to extract it
- * and create a child span.
+ * and create a child span.</p>
  */
 final class TracingStreamMiddleware implements FlightClientMiddleware {
 

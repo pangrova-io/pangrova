@@ -405,7 +405,7 @@ def main():
                         / f'slf4j-simple-{logger_version}.jar')
     for dependency in dependencies:
         if not dependency.is_file():
-            raise RuntimeError(f'Missing pinned SpotBugs dependency: {dependency}; run static-analysis first')
+            raise RuntimeError(f'Missing pinned SpotBugs dependency: {dependency}; run spotbugs-analysis first')
     java_home = os.environ.get('JAVA_HOME')
     javac = str(Path(java_home) / 'bin/javac') if java_home else 'javac'
     java = str(Path(java_home) / 'bin/java') if java_home else 'java'

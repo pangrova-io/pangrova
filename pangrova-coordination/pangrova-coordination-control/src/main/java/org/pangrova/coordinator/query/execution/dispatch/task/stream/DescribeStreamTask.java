@@ -28,28 +28,10 @@ public final class DescribeStreamTask implements MetadataTask<DescribeStreamStat
         String tenantId = resolveTenantId(context);
         String streamName = statement.name().parts().get(statement.name().parts().size() - 1);
         Optional<StreamState> state = executor.describe(streamName, tenantId);
-        List<TypedRow> rows = state.map(DescribeStreamTask::toRow)
+        List<TypedRow> rows = state.map(StreamMetadataProjection::description)
                 .map(List::of)
                 .orElse(List.of());
-        return StatementResult.fromRows(rows, null, StatementCategory.STREAM);
-    }
-
-    private static TypedRow toRow(StreamState s) {
-        return TypedRow.builder()
-                .putString("stream_name", s.streamName())
-                .putString("tenant_id", s.tenantId())
-                .putString("state", s.lifecycleState().name())
-                .putString("target_table", s.targetTable())
-                .putString("source_format", s.sourceFormat())
-                .putString("source_properties", s.sourceProperties().toString())
-                .putString("stream_properties", s.streamProperties().toString())
-                .putString("created_at",
-                        s.createdAt() != null ? s.createdAt().toString() : "")
-                .putString("updated_at",
-                        s.updatedAt() != null ? s.updatedAt().toString() : "")
-                .putString("error_message",
-                        s.errorMessage() != null ? s.errorMessage() : "")
-                .build();
+        return new StatementResult(rows, StreamMetadataProjection.DESCRIPTION_COLUMNS, null, StatementCategory.STREAM);
     }
 
     private static String resolveTenantId(StatementExecutionContext ctx) {

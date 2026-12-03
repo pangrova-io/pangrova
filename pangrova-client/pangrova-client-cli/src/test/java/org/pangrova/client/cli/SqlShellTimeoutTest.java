@@ -36,8 +36,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Verifies that SqlShell query polling respects timeout and interrupt semantics.
- * Covers F-COMMON-11: CLI query polling has no timeout and no interrupt-to-cancel mechanism.
+ * Verifies the synchronous shell's paced monotonic observation, timeout and owned interrupt cancellation.
  */
 class SqlShellTimeoutTest {
 
@@ -143,6 +142,7 @@ class SqlShellTimeoutTest {
         // Arrange: a mock client that never returns a terminal state
         AtomicBoolean cancelCalled = new AtomicBoolean(false);
         AtomicReference<String> cancelledQueryId = new AtomicReference<>();
+        AtomicInteger polls = new AtomicInteger();
 
         QueryClient client = new TestQueryClient() {
             @Override
@@ -153,6 +153,7 @@ class SqlShellTimeoutTest {
 
             @Override
             public QueryStatusResponse getQueryStatus(String queryId) {
+                polls.incrementAndGet();
                 return new QueryStatusResponse(queryId, "RUNNING", null, null, ResultDisposition.PENDING, null);
             }
 
@@ -182,6 +183,8 @@ class SqlShellTimeoutTest {
         assertThat(cancelledQueryId.get()).isEqualTo("q-timeout-test");
         assertThat(output).contains("QUERY_TIMEOUT");
         assertThat(output).contains("timed out");
+        // The same monotonic observation owner paces immediate status responses.
+        assertThat(polls.get()).isBetween(1, 100);
     }
 
     @Test
@@ -473,7 +476,7 @@ class SqlShellTimeoutTest {
         return new ResultCursor() {
             @Override
             public List<ColumnDescriptor> columns() {
-                return List.of(new ColumnDescriptor("value", Types.INTEGER, "INTEGER", 10, 0, Optional.empty()));
+                return List.of(new ColumnDescriptor("value", Types.INTEGER, "INTEGER", 10, 0, true, Optional.empty()));
             }
 
             @Override

@@ -17,9 +17,9 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  *
  * <p>Provides metrics (counters and histograms) and tracing spans for write
  * operations crossing the JNI boundary. All metric names follow the
- * conventions defined in {@code docs/metrics-conventions.md}.
+ * conventions defined in {@code docs/metrics-conventions.md}.</p>
  *
- * <p>Metrics emitted:
+ * <p>Metrics emitted:</p>
  * <ul>
  *   <li>{@code pangrova.worker.write.batch.duration} — histogram of per-batch append latency (seconds)</li>
  *   <li>{@code pangrova.worker.write.rows} — counter of total rows written</li>
@@ -30,14 +30,14 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  *   <li>{@code pangrova.worker.write.commit.retries} — counter of commit retry attempts due to OCC conflicts</li>
  * </ul>
  *
- * <p>Tracing spans:
+ * <p>Tracing spans:</p>
  * <ul>
  *   <li>{@code pangrova.worker.write.batch} — wraps each appendSerializedBatch call</li>
  *   <li>{@code pangrova.worker.write.commit} — wraps each commitWrite call</li>
  * </ul>
  *
  * <p>Thread safety: all instruments are immutable after construction. Individual
- * recordings are thread-safe per the OTel/SPI contract.
+ * recordings are thread-safe per the OTel/SPI contract.</p>
  */
 public final class WriteMetrics {
 

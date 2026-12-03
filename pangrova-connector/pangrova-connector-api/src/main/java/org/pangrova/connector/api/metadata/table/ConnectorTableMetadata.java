@@ -41,6 +41,11 @@ public record ConnectorTableMetadata(
         properties = Map.copyOf(checkNotNull(properties, "properties must not be null"));
     }
 
+    /** Resolves the semantic FILE markers of the supplied exact declaration; no media/retention claim. */
+    public List<FileColumnDeclaration> fileColumns() {
+        return FileColumnDeclaration.resolve(this);
+    }
+
     /** Backward-compatible constructor without typed columns. */
     public ConnectorTableMetadata(SchemaTableName table, List<String> columns, Map<String, String> properties) {
         this(table, columns, List.of(), properties);

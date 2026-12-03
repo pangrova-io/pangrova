@@ -5,11 +5,17 @@
 #include "vector/VectorDistanceFunctions.h"
 
 #include <cmath>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "vector/VectorDistance.h"
+#include "vector/VectorDistanceInput.h"
+#include "velox/buffer/Buffer.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/expression/DecodedArgs.h"
 #include "velox/expression/VectorFunction.h"
@@ -25,66 +31,189 @@ namespace {
 
 using namespace facebook::velox;
 
-// Batch-extract arrays into contiguous memory to avoid per-row allocations.
+// The decoded outer array owns the physical offsets. Same-precision flat
+// children can be borrowed for the lifetime of this apply(), including
+// constant/dictionary outer arrays. Encoded or widened children use one
+// pool-accounted row buffer, never a copy of the full selected batch.
 template <typename T>
-struct BatchArrays {
-  std::vector<T> data;           // Contiguous elements for all rows.
-  std::vector<size_t> offsets;   // Per-row offset into data.
-  std::vector<size_t> sizes;     // Per-row dimension count.
-};
+class ArrayInput {
+ public:
+  ArrayInput(const DecodedVector& decoded, const SelectivityVector& rows,
+             memory::MemoryPool* pool)
+      : decoded_(decoded), rows_(rows), pool_(pool) {}
 
-template <typename T>
-BatchArrays<T> batchExtractArrays(
-    const DecodedVector& decoded,
-    const SelectivityVector& rows) {
-  BatchArrays<T> result;
-  auto base = decoded.base()->as<ArrayVector>();
-  auto elements = base->elements();
-  auto elementKind = elements->typeKind();
-  VELOX_USER_CHECK(
-      elementKind == TypeKind::REAL || elementKind == TypeKind::DOUBLE,
-      "Vector distance requires REAL or DOUBLE array elements");
-  DecodedVector decodedElements(*elements);
+  std::span<const T> view(vector_size_t row) {
+    if (!base_) initialize();
+    const auto index = decoded_.index(row);
+    if (lastIndex_ && *lastIndex_ == index) return lastView_;
 
-  // First pass: compute total size needed.
-  size_t total_elements = 0;
-  rows.applyToSelected([&](vector_size_t row) {
-    if (!decoded.isNullAt(row)) {
-      auto index = decoded.index(row);
-      total_elements += base->sizeAt(index);
+    VELOX_USER_CHECK(index >= 0 && index < base_->size(),
+                     "Vector distance array index is invalid");
+    const auto offset = base_->offsetAt(index);
+    const auto size = base_->sizeAt(index);
+    VELOX_USER_CHECK(offset >= 0 && size >= 0 && offset <= elements_->size() &&
+                         size <= elements_->size() - offset,
+                     "Vector distance array element range is invalid");
+    const auto count = static_cast<size_t>(size);
+    if (size == 0) {
+      lastView_ = {};
+    } else if (flat_) {
+      // Velox permits absent values storage only when all elements are null.
+      VELOX_USER_CHECK(flatValues_ != nullptr,
+                       "Vector distance does not accept null elements");
+      auto values = std::span<const T>(flatValues_ + offset, count);
+      if (!validated(index)) {
+        validateFlat(*flat_, offset, size, values);
+        markValidated(index);
+      }
+      lastView_ = values;
+    } else if (widenedReal_) {
+      VELOX_USER_CHECK(realValues_ != nullptr,
+                       "Vector distance does not accept null elements");
+      auto values = std::span<const float>(realValues_ + offset, count);
+      if (!validated(index)) {
+        validateFlat(*widenedReal_, offset, size, values);
+        markValidated(index);
+      }
+      lastView_ = widen(values);
+    } else {
+      lastView_ = gather(offset, size);
     }
-  });
+    lastIndex_ = index;
+    return lastView_;
+  }
 
-  // Pre-allocate contiguous buffer.
-  result.data.reserve(total_elements);
-  result.offsets.resize(rows.end(), 0);
-  result.sizes.resize(rows.end(), 0);
-
-  // Second pass: extract into contiguous memory.
-  rows.applyToSelected([&](vector_size_t row) {
-    if (!decoded.isNullAt(row)) {
-      auto index = decoded.index(row);
-      auto offset = base->offsetAt(index);
-      auto size = base->sizeAt(index);
-      result.offsets[row] = result.data.size();
-      result.sizes[row] = size;
-      for (vector_size_t i = 0; i < size; ++i) {
-        auto elementIndex = offset + i;
-        VELOX_USER_CHECK(
-            !decodedElements.isNullAt(elementIndex),
-            "Vector distance does not accept null elements");
-        const double source = elementKind == TypeKind::REAL
-            ? decodedElements.valueAt<float>(elementIndex)
-            : decodedElements.valueAt<double>(elementIndex);
-        VELOX_USER_CHECK(std::isfinite(source),
-                         "Vector distance requires finite elements");
-        result.data.push_back(static_cast<T>(source));
+ private:
+  void initialize() {
+    // Initialization is lazy: a null constant may have no ArrayVector base.
+    // Its shape is never read, but any selected non-null counterpart is
+    // still validated just as in the previous eager batch extraction.
+    const auto* decodedBase = decoded_.base();
+    VELOX_USER_CHECK(decodedBase != nullptr, "Vector distance requires an array");
+    base_ = decodedBase->as<ArrayVector>();
+    VELOX_USER_CHECK(base_, "Vector distance requires an array");
+    elements_ = base_->elements().get();
+    elementKind_ = elements_->typeKind();
+    VELOX_USER_CHECK(
+        elementKind_ == TypeKind::REAL || elementKind_ == TypeKind::DOUBLE,
+        "Vector distance requires REAL or DOUBLE array elements");
+    constexpr TypeKind target = std::is_same_v<T, float>
+        ? TypeKind::REAL
+        : TypeKind::DOUBLE;
+    if (elementKind_ == target) {
+      flat_ = elements_->asFlatVector<T>();
+    }
+    if constexpr (std::is_same_v<T, double>) {
+      if (elementKind_ == TypeKind::REAL) {
+        widenedReal_ = elements_->asFlatVector<float>();
       }
     }
-  });
+    if (flat_) {
+      flatValues_ = flat_->template rawValues<T>();
+      flatMayHaveNulls_ = flat_->mayHaveNulls();
+    } else if (widenedReal_) {
+      realValues_ = widenedReal_->rawValues<float>();
+      flatMayHaveNulls_ = widenedReal_->mayHaveNulls();
+    } else {
+      decodedElements_.emplace(*elements_);
+      return;
+    }
+    // Dictionary indices may refer to a base much larger than this batch.
+    // Cache successful validations only when the pool-accounted bitmap is
+    // bounded by the selected row count. Constants need only lastIndex_.
+    if (!decoded_.isIdentityMapping() && !decoded_.isConstantMapping()) {
+      const auto count = static_cast<size_t>(base_->size());
+      const auto words = (count + 63) / 64;
+      if (words <= static_cast<size_t>(rows_.countSelected()) / sizeof(uint64_t)) {
+        validatedRows_ = AlignedBuffer::allocate<uint64_t>(words, pool_, uint64_t{0});
+      }
+    }
+  }
 
-  return result;
-}
+  template <typename Element>
+  void validateFlat(const FlatVector<Element>& flat,
+                    vector_size_t offset, vector_size_t size,
+                    std::span<const Element> values) const {
+    if (!flatMayHaveNulls_) {
+      VELOX_USER_CHECK(detail::finiteContiguous(values),
+                       "Vector distance requires finite elements");
+      return;
+    }
+    for (vector_size_t i = 0; i < size; ++i) {
+      VELOX_USER_CHECK(!flat.isNullAt(offset + i),
+                       "Vector distance does not accept null elements");
+      VELOX_USER_CHECK(std::isfinite(values[i]),
+                       "Vector distance requires finite elements");
+    }
+  }
+
+  bool validated(vector_size_t index) const {
+    return validatedRows_ &&
+        (validatedRows_->as<uint64_t>()[index / 64] &
+         (uint64_t{1} << (index % 64))) != 0;
+  }
+
+  void markValidated(vector_size_t index) {
+    if (validatedRows_) {
+      validatedRows_->asMutable<uint64_t>()[index / 64] |=
+          uint64_t{1} << (index % 64);
+    }
+  }
+
+  T* scratch(size_t count) {
+    if (count > scratchCapacity_) {
+      scratch_ = AlignedBuffer::allocate<T>(count, pool_);
+      scratchCapacity_ = count;
+    }
+    return scratch_->asMutable<T>();
+  }
+
+  std::span<const T> widen(std::span<const float> source) {
+    auto* destination = scratch(source.size());
+    if constexpr (std::is_same_v<T, double>) {
+      detail::widenReal(source, destination);
+    } else {
+      // Only a DOUBLE target selects widenedReal_.
+      VELOX_FAIL("Invalid vector distance widening target");
+    }
+    return {destination, source.size()};
+  }
+
+  std::span<const T> gather(vector_size_t offset, vector_size_t size) {
+    const auto count = static_cast<size_t>(size);
+    auto* values = scratch(count);
+    for (vector_size_t i = 0; i < size; ++i) {
+      auto elementIndex = offset + i;
+      VELOX_USER_CHECK(!decodedElements_->isNullAt(elementIndex),
+                       "Vector distance does not accept null elements");
+      const double source = elementKind_ == TypeKind::REAL
+          ? decodedElements_->valueAt<float>(elementIndex)
+          : decodedElements_->valueAt<double>(elementIndex);
+      VELOX_USER_CHECK(std::isfinite(source),
+                       "Vector distance requires finite elements");
+      values[i] = static_cast<T>(source);
+    }
+    return {values, count};
+  }
+
+  const DecodedVector& decoded_;
+  const SelectivityVector& rows_;
+  memory::MemoryPool* pool_;
+  const ArrayVector* base_{nullptr};
+  const BaseVector* elements_{nullptr};
+  TypeKind elementKind_{TypeKind::UNKNOWN};
+  const FlatVector<T>* flat_{nullptr};
+  const T* flatValues_{nullptr};
+  const FlatVector<float>* widenedReal_{nullptr};
+  const float* realValues_{nullptr};
+  bool flatMayHaveNulls_{false};
+  std::optional<DecodedVector> decodedElements_;
+  BufferPtr validatedRows_;
+  BufferPtr scratch_;
+  size_t scratchCapacity_{0};
+  std::optional<vector_size_t> lastIndex_;
+  std::span<const T> lastView_;
+};
 
 using FloatDistanceFn = double (*)(const float*, const float*, size_t);
 using DoubleDistanceFn = double (*)(const double*, const double*, size_t);
@@ -96,23 +225,23 @@ void evaluateRows(
     const DecodedVector& right,
     FlatVector<double>* result,
     double (*distance)(const T*, const T*, size_t),
-    bool similarity) {
-  auto leftArrays = batchExtractArrays<T>(left, rows);
-  auto rightArrays = batchExtractArrays<T>(right, rows);
+    bool similarity,
+    memory::MemoryPool* pool) {
+  ArrayInput<T> leftArrays(left, rows, pool);
+  ArrayInput<T> rightArrays(right, rows, pool);
+  const bool leftMayHaveNulls = left.mayHaveNulls();
+  const bool rightMayHaveNulls = right.mayHaveNulls();
   rows.applyToSelected([&](vector_size_t row) {
-    if (left.isNullAt(row) || right.isNullAt(row)) {
+    const bool leftNull = leftMayHaveNulls && left.isNullAt(row);
+    const bool rightNull = rightMayHaveNulls && right.isNullAt(row);
+    const auto a = leftNull ? std::span<const T>{} : leftArrays.view(row);
+    const auto b = rightNull ? std::span<const T>{} : rightArrays.view(row);
+    if (leftNull || rightNull) {
       result->setNull(row, true);
       return;
     }
-    const auto dimension = leftArrays.sizes[row];
-    validateVectorDimensions(dimension, rightArrays.sizes[row]);
-    const T* leftPtr = leftArrays.data.empty()
-        ? nullptr
-        : leftArrays.data.data() + leftArrays.offsets[row];
-    const T* rightPtr = rightArrays.data.empty()
-        ? nullptr
-        : rightArrays.data.data() + rightArrays.offsets[row];
-    const double value = distance(leftPtr, rightPtr, dimension);
+    validateVectorDimensions(a.size(), b.size());
+    const double value = distance(a.data(), b.data(), a.size());
     VELOX_USER_CHECK(std::isfinite(value),
                      "Vector distance result exceeds DOUBLE range");
     result->set(row, similarity ? 1.0 - value : value);
@@ -120,7 +249,7 @@ void evaluateRows(
 }
 
 // Generic Velox VectorFunction for vector distance computation.
-// Uses batch extraction for SIMD-friendly contiguous memory layout.
+// Borrows flat arrays directly; materializes only one encoded or widened row per operand.
 class VectorDistanceFunction : public exec::VectorFunction {
  public:
   VectorDistanceFunction(
@@ -143,16 +272,14 @@ class VectorDistanceFunction : public exec::VectorFunction {
     auto& decodedLeft = *decodedArgs.at(0);
     auto& decodedRight = *decodedArgs.at(1);
 
-    const auto leftKind = decodedLeft.base()->as<ArrayVector>()
-                              ->elements()->typeKind();
-    const auto rightKind = decodedRight.base()->as<ArrayVector>()
-                               ->elements()->typeKind();
+    const auto leftKind = args[0]->type()->childAt(0)->kind();
+    const auto rightKind = args[1]->type()->childAt(0)->kind();
     if (leftKind == TypeKind::REAL && rightKind == TypeKind::REAL) {
       evaluateRows<float>(rows, decodedLeft, decodedRight, flatResult,
-                          floatFn_, similarity_);
+                          floatFn_, similarity_, context.pool());
     } else {
       evaluateRows<double>(rows, decodedLeft, decodedRight, flatResult,
-                           doubleFn_, similarity_);
+                           doubleFn_, similarity_, context.pool());
     }
 
     context.moveOrCopyResult(localResult, rows, result);

@@ -9,6 +9,7 @@ import org.pangrova.batch.api.page.NativePage;
 import org.pangrova.connector.runtime.codec.ConnectorBinaryPageCodec;
 import org.pangrova.batch.api.page.Page;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -20,6 +21,7 @@ import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.StructLikeWrapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -43,11 +45,11 @@ import java.util.function.Consumer;
  *
  * <p>For unpartitioned tables, rows are written directly to a single data
  * file. For partitioned tables, rows are buffered in memory and grouped
- * by partition key at commit time, producing one data file per partition.
+ * by partition key at commit time, producing one data file per partition.</p>
  *
- * <p>Subclasses provide the metadata collection strategy via {@link #collectCommitMetadata()}.
+ * <p>Subclasses provide the metadata collection strategy via {@link #collectCommitMetadata()}.</p>
  *
- * <p>Not thread-safe: instances are confined to a single writer thread.
+ * <p>Not thread-safe: instances are confined to a single writer thread.</p>
  */
 @NotThreadSafe
 abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
@@ -64,15 +66,18 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     protected final String schemaName;
     protected final String tableName;
     private final Optional<Map<String, String>> encryptionProperties;
+    private final String issuedObjectUri;
 
     /** Writer for unpartitioned tables; null when partitioned. */
     private final DataWriter<Record> writer;
     /** Per-partition writers for streaming partitioned writes; null when unpartitioned. */
-    private final Map<String, DataWriter<Record>> partitionWriters;
+    private final Map<StructLikeWrapper, DataWriter<Record>> partitionWriters;
     /** DataFiles from partition writers closed early due to MAX_OPEN_WRITERS limit. */
     private final List<DataFile> closedPartitionFiles;
     /** Partition key reused for routing; null when unpartitioned. */
     private final PartitionKey partitionKey;
+    private final StructLikeWrapper partitionLookup;
+    private final PartitionData partitionTemplate;
     /** Adapter for partition key evaluation; null when unpartitioned. */
     private final PartitionStructProjection partitionAdapter;
 
@@ -87,6 +92,7 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     private final Set<String> deletedFilePaths = new LinkedHashSet<>();
 
     protected AbstractIcebergPageSink(IcebergWriteContext ctx) {
+        this.issuedObjectUri = ctx.issuedObjectUri().orElse(null);
         this.table = ctx.table();
         this.writeSchema = ctx.writeSchema();
         this.parquetSafeSchema = IcebergValueCoercion.sanitizeSchemaForParquet(writeSchema);
@@ -99,11 +105,15 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
             this.partitionWriters = new LinkedHashMap<>();
             this.closedPartitionFiles = new ArrayList<>();
             this.partitionKey = new PartitionKey(table.spec(), writeSchema);
+            this.partitionLookup = StructLikeWrapper.forType(table.spec().partitionType());
+            this.partitionTemplate = new PartitionData(table.spec().partitionType());
             this.partitionAdapter = new PartitionStructProjection(writeSchema);
         } else {
             this.partitionWriters = null;
             this.closedPartitionFiles = new ArrayList<>();
             this.partitionKey = null;
+            this.partitionLookup = null;
+            this.partitionTemplate = null;
             this.partitionAdapter = null;
         }
     }
@@ -159,17 +169,16 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     private void writeToPartition(GenericRecord record) {
         partitionAdapter.wrap(record);
         partitionKey.partition(partitionAdapter);
-        String path = partitionKey.toPath();
-        DataWriter<Record> pw = partitionWriters.get(path);
+        // Display paths can collide (e.g. NULL and the string 'null'). Use the
+        // SDK's typed partition comparator and persist only deep-copied keys.
+        DataWriter<Record> pw = partitionWriters.get(partitionLookup.set(partitionKey));
         if (pw == null) {
             if (partitionWriters.size() >= MAX_OPEN_WRITERS) {
                 evictLruPartitionWriter();
             }
-            // Create a dedicated key for this partition writer
-            PartitionKey dedicatedKey = new PartitionKey(table.spec(), writeSchema);
-            dedicatedKey.partition(partitionAdapter);
-            pw = initPartitionWriter(dedicatedKey);
-            partitionWriters.put(path, pw);
+            PartitionData partition = partitionTemplate.copyFor(partitionKey);
+            pw = initPartitionWriter(partition);
+            partitionWriters.put(partitionLookup.copyFor(partition), pw);
         }
         pw.write(record);
     }
@@ -193,7 +202,7 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
         }
     }
 
-    private DataWriter<Record> initPartitionWriter(PartitionKey key) {
+    private DataWriter<Record> initPartitionWriter(PartitionData partition) {
         PartitionSpec spec = table.spec();
         String filePath = table.location() + "/data/" + UUID.randomUUID() + ".parquet";
         OutputFile outputFile = table.io().newOutputFile(filePath);
@@ -204,7 +213,7 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
                     .createWriterFunc(GenericParquetWriter::create)
                     .overwrite()
                     .withSpec(spec)
-                    .withPartition(key);
+                    .withPartition(partition);
             applyEncryptionProperties(builder);
             DataWriter<Record> result = builder.build();
             ownedWriterPaths.put(result, filePath);
@@ -245,6 +254,8 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     private void deletePartialFiles() {
         // Do not delete a file until all live writers have actually closed.
         close();
+        // Exact Worker allocation remains held in the durable V156 inventory. No path-only deletion.
+        if (issuedObjectUri != null) return;
         Throwable failure = null;
         for (String path : ownedFilePaths) {
             try {
@@ -307,7 +318,8 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     }
 
     private DataWriter<Record> initUnpartitionedWriter() {
-        String filePath = table.location() + "/data/" + UUID.randomUUID() + ".parquet";
+        String filePath = issuedObjectUri == null
+                ? table.location() + "/data/" + UUID.randomUUID() + ".parquet" : issuedObjectUri;
         OutputFile outputFile = table.io().newOutputFile(filePath);
         try {
             var builder = Parquet.writeData(outputFile)

@@ -415,6 +415,70 @@ Index descriptor caching, mapping persistence orchestration and evaluation metri
 now belong to Indexing Core; the catalog-scoped connector access adapter is separate
 from DDL command handling.
 
+### Durable client SQL session authority
+
+SQL session defaults are not authentication sessions or tenant-wide preferences.
+An explicitly opened client session has a server-issued UUID, authenticated
+tenant/principal scope, finite database-clock lifetime, and a monotonic revision.
+V184 places the head and immutable revisions in the existing PostgreSQL query
+persistence domain. A revision records the exact accepted `SET` query ID and
+assignment; the head advance and receipt commit atomically. A competing
+assignment against the same revision fails; a retry with the same query ID and
+assignment returns the original revision, even after a later assignment or
+closure. No closed identity is reopened.
+
+QueryManager admission accepts an explicit session revision. It
+resolves current authenticated tenant membership, reads that exact active
+revision, and freezes the effective properties (stored defaults overridden by
+the qualified per-request values) before dispatch. The durable query acceptance
+fingerprint includes the resolved tenant, session ID and revision. The existing
+query journal retains only the qualified effective defaults and identity;
+matching retained acceptance replays without rereading a stale session. Subsequent
+`SET` or close does not affect an already admitted read. The current allowed
+properties are `catalog`, `schema`, `timezone`, and `locale`. Generic or
+authority-bearing request properties are not persisted. `SET` is a distinct
+session operation, not catalog DDL or a cluster-wide cache invalidation.
+
+The query composition root creates one PostgreSQL session authority only when
+metadata, authenticated tenant resolution, signed peer routing and the durable
+statement process owner are present. It shares that authority across exact
+query admission, the SET metadata task and the HTTP lifecycle resource.
+New active heads are serialized under tenant quota locks; exact open replay
+and immutable assignment receipts do not consume capacity. A bounded logical
+replay deadline retains historical identity markers rather than reissuing keys.
+
+Local integration executes real HTTP and Coordinator Arrow Flight SET results
+with two signed, authenticated Coordinators and durable execution retirement.
+Stateless SET retains its original explicit unsupported response. Physical
+receipt compaction, independent-host/crash behavior and Native data execution
+with selected sessions remain release qualification work.
+
+### Typed physical and metadata relation authority
+
+The query-local table resolver retains the physical catalog/schema/table
+identity and typed metadata leaf together. Calcite's display spelling
+(such as `orders$snapshots`) is not a physical owner identifier. The
+resolved planning table carries this authority into compiled scan policy
+evaluation and split descriptors. Ordinary physical scan compatibility
+does not infer metadata from a decorated string.
+
+Policy evaluation uses the captured physical base for metadata authorization;
+the split descriptor requires the already-selected metadata declaration,
+and constraint replacement or deduplication retains the same authority.
+The existing canonical Native split wire still uses the qualified relation
+display and selected metadata object receipts. The original local Paimon
+1.4.1, Calcite, RBAC and Coordinator split enumeration qualification verified
+this handoff; the current SDK pin is 2.1.1. Literal
+dollar-bearing SELECT relations and new catalog-owned/cloud metadata routes
+remain gated pending the distinct identity and Native execution qualification.
+The private catalog-owned metadata reader maps the exact accepted snapshot to
+the pinned Paimon 2.1.1 system-table layout, including `operation` and
+`writer_version`. Its direct retained schema path uses the SDK filesystem
+schema manager and the admitted immutable FileIO. Ordinary append manifest
+membership excludes Blob descriptor/view, video, BYTES-as-BLOB and external
+object dependencies; it cannot infer a complete read from those declarations.
+This private local SDK metadata qualification does not open a new Native route.
+
 ## 2. Calcite Integration
 
 ### AST package ownership
@@ -815,6 +879,17 @@ after the corresponding Coordinator task has entered `SCHEDULED` or `RUNNING`.
 Preparing an issued identity alone cannot commit the page. Exact retransmission
 is acknowledged after publication; a new terminal sequence after completion
 cannot commit the page again.
+
+For non-tabular artifact work pages, the same canonical report decoder verifies
+original durable bytes, the exact execution owner, page coordinates, selected
+source and generation before accepting the output projection. The publication
+transaction independently replays the accepted report of each complete page
+through a bounded database cursor before committing the manifest. Input and
+output role/coverage checks are independent of this report provenance. Ordered
+TABULAR_EXPORT additionally retains its physical-schema, chunk and scoped
+revision contracts. Report provenance alone does not establish an original
+object-store version acknowledgement, authorization to reclaim an object, or
+cross-generation artifact membership.
 
 Durable artifact graph and exchange evidence values are independent of JSON and
 JDBC. `GenerationStageGraphCodec` and `GenerationExchangeEvidenceCodec` own their
@@ -1741,7 +1816,13 @@ worker:
     flow-control-window: 4MB
 ```
 
-Design rationale: the Coordinator belongs to the control plane; its sole responsibility is SQL parsing, optimization, and scheduling. All data processing is pushed down to the Workers, ensuring full isolation of the control plane and data plane. The Output Worker has full Velox execution capability, is not restricted by operator type, and has production-grade fault tolerance such as Spill and memory arbitration.
+Design rationale: the Coordinator owns control-plane work, including SQL
+planning, authorization, admission, scheduling and publication coordination.
+Workers own the distributed relational data-plane execution. The Output Worker
+uses supported Velox operators and the same resource-management mechanisms,
+including spill and memory arbitration. These mechanisms can bound resource
+pressure; they do not establish process-loss recovery, independent-host fault
+tolerance or production readiness without separate qualification.
 
 ## 4. Velox Pipeline Execution Model
 
@@ -1790,6 +1871,15 @@ Configuration parameters:
 | `coordinator.scheduler.min-drivers-per-task` | 1 | 1-64 | Minimum number of Drivers per Task |
 | `coordinator.scheduler.max-drivers-per-task` | 16 | 1-256 | Maximum number of Drivers per Task, usually set to the number of Worker CPU cores |
 | `worker.native.thread-pool-size` | number of CPU cores | 1-256 | Velox execution thread pool size, shared by all Tasks |
+
+The Worker resolves its Native logical driver count once before starting the
+Velox task. A valid positive `velox.max_drivers` session property selects that
+count, including 1; absent, zero or invalid values use the existing
+`max(2, granted CPU slots)` default. Invalid values are logged. The task always
+uses Velox parallel execution mode, even with one driver per pipeline. Logical
+drivers are not physical CPU reservations: pipelines may have different driver
+counts and all tasks share the Worker executor. The existing Coordinator CPU
+grant/admission contract is unchanged by this setting.
 
 Parallelism calculation pseudocode:
 ```
@@ -2235,14 +2325,17 @@ reads. Timestamp-based time travel is not available through this syntax.
 
 
 
-The authoritative `TableMaintenance` interface is defined in [streaming.md §2.9](./streaming.md). All maintenance operations are **async and non-blocking**, returning `CompletableFuture<*Result>`. The interface provides:
+The authoritative `TableMaintenance` interface is defined in [streaming.md §2.9](./streaming.md). The interface returns futures, but the current Coordinator adapter executes connector
+procedures synchronously before completing them. Physical cancellation and recovery
+require independent qualification. The interface provides:
 
 | Method | Return Type | Description |
 |--------|-------------|-------------|
 | `compactAsync(tableName)` | `CompletableFuture<CompactionResult>` | Merge small files and equality delete files |
 | `cleanOrphansAsync(tableName, olderThan)` | `CompletableFuture<OrphanCleanupResult>` | Remove files not referenced by any snapshot |
 | `expireSnapshotsAsync(tableName, olderThan)` | `CompletableFuture<SnapshotExpirationResult>` | Expire old snapshots |
-| `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get current maintenance status (synchronous) |
+| `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get explicitly available maintenance metrics and terminal attempt history (synchronous) |
+| `runScheduledMaintenanceAsync(tableName)` | `CompletableFuture<ScheduledMaintenanceOutcome>` | Distinguish compaction completion, other completed operations and a skipped cycle |
 
 The coordinator receives a `TableMaintenance` from the streaming-module wiring;
 `MaintenanceExecutor` invokes it without depending on a connector-specific provider
@@ -2250,14 +2343,20 @@ type. Connector maintenance procedures remain format-specific.
 
 ### 13.3 Request/Result Data Model
 
-Each maintenance operation corresponds to a group of Request/Result DTOs:
+The current scheduler result contract distinguishes procedure completion from a
+skipped operation and exposes only independently reported non-negative integral
+metrics. These internal result objects are separate from format-specific public
+SQL procedure rows.
 
-| Operation | Request key fields | Result key fields |
-|------|-----------------|----------------|
-| Compaction | `table, partitionFilter?, targetFileSizeBytes, minFilesToCompact, maxFilesToCompact, dryRun` | `inputFilesCount, outputFilesCount, inputBytesTotal, outputBytesTotal, duration` |
-| OrphanCleanup | `table, retentionPeriod, location?, dryRun, maxFilesToDelete` | `orphanFilesFound, orphanFilesDeleted, bytesReclaimed` |
-| SnapshotExpire | `table, retentionPeriod, retainCount` | `expiredCount, reclaimedBytes` |
-| DataRewrite | `table, sortOrder, partitionFilter?` | `rewrittenFilesCount, duration` |
+| Operation | Current SPI request | Result fields |
+|---|---|---|
+| Compaction | Table name; existing controlled-table policy | `outcome`, optional `filesCompacted`, `filesProduced`, `bytesRewritten` |
+| Orphan cleanup | Table name and age; controlled-table policy remains authoritative | `outcome`, optional `filesRemoved`, `bytesReclaimed` |
+| Snapshot expiration | Table name and age; format-specific retained history policy | `outcome`, optional `snapshotsExpired` |
+
+Missing metrics are unknown, not zero. A normal procedure result is not
+independent proof of exact physical reclamation. SQL RECLUSTER has its own
+durable publication and result contract.
 
 ### 13.4 Connector Implementation Differences
 
@@ -2442,6 +2541,19 @@ The following metrics from [14 §3](./observability.md) are emitted by query exe
 | `pangrova.task.execution_time_ms` | histogram | TaskExecutor | Per-task execution time |
 | `pangrova.shuffle.bytes_transferred` | counter | ShuffleManager | Shuffle data volume |
 | `pangrova.dynamic_filter.rows_filtered` | counter | DynamicFilterService | Rows eliminated by dynamic filters |
+
+**Native performance interpretation.** The legacy Native task
+`rows_read` and `bytes_read` fields sum operator input across pipelines;
+they describe cumulative operator work, not physical file or object reads.
+Likewise, the legacy task peak-memory field is the largest operator peak,
+not a simultaneous task footprint, and Velox root-pool peak reservation is
+not process RSS. Report these separately from actual scan input, object
+request/returned/HTTP-body bytes, retries, operator CPU and blocked time,
+allocation and copy counters, spill, shuffle payload, wire traffic, and
+Worker process RSS. A benchmark must identify which boundary each measured
+counter covers, including any absent counters; do not infer provider I/O
+from estimated flat vector bytes or physical traffic from accepted shuffle
+payload. The existing wire interpretation is unchanged.
 
 ### 17.2 Tracing Spans
 

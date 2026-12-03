@@ -20,7 +20,7 @@ import java.util.regex.Pattern;
 /**
  * Analyzes a Dynamic Table's defining query for incrementalizability.
  *
- * <p>Two analysis modes:
+ * <p>Two analysis modes:</p>
  * <ul>
  *   <li>{@link #analyzeRelNode(RelNode)} — preferred, operates on the Calcite
  *       logical plan and inspects actual {@link AggregateCall} operators</li>

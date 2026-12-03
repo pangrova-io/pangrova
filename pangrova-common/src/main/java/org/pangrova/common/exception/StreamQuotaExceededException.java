@@ -3,7 +3,7 @@ package org.pangrova.common.exception;
 import org.pangrova.common.enums.PangrovaErrorCode;
 
 /**
- * Thrown when a per-tenant stream limit is exceeded during CREATE STREAM.
+ * Thrown when admitting an active stream would exceed the per-tenant limit.
  */
 public final class StreamQuotaExceededException extends PangrovaException {
 

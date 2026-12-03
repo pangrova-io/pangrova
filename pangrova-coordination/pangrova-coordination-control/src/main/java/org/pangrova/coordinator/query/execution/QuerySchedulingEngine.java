@@ -13,6 +13,10 @@
  */
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
+import org.pangrova.execution.authority.MaterializationScanScope;
+import java.util.Optional;
+
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.execution.write.WriteAuthorityAdmission;
@@ -108,6 +112,12 @@ final class QuerySchedulingEngine {
 
     CompletionStage<DispatchResult> startQuery(QueryStateMachine sm, QuerySession session,
             PlannedQuery plannedQuery, DispatchQueryContext ctx, Statement statement) {
+        return startQuery(sm, session, plannedQuery, ctx, statement, Optional.empty());
+    }
+
+    CompletionStage<DispatchResult> startQuery(QueryStateMachine sm, QuerySession session,
+            PlannedQuery plannedQuery, DispatchQueryContext ctx, Statement statement,
+            Optional<MaterializationInsertAdmission.Prepared> materialization) {
         LOG.info("event=dispatch_query queryId={} user={} sql_preview={}",
                 session.queryId(),
                 session.userIdentity() != null
@@ -120,7 +130,7 @@ final class QuerySchedulingEngine {
         effectiveCtx = enricher.enrichWithReranker(
                 plannedQuery::splitSources, effectiveCtx, statement, session.queryId(), session.tenantId());
         return dispatchToWorker(
-                sm, withPolicyContext(session, plannedQuery), plannedQuery, effectiveCtx);
+                sm, withPolicyContext(session, plannedQuery), plannedQuery, effectiveCtx, materialization);
     }
 
     private static QuerySession withPolicyContext(
@@ -136,15 +146,22 @@ final class QuerySchedulingEngine {
     // ── Worker dispatch ──
 
     private CompletionStage<DispatchResult> dispatchToWorker(QueryStateMachine sm,
-            QuerySession session, PlannedQuery plannedQuery, DispatchQueryContext ctx) {
+            QuerySession session, PlannedQuery plannedQuery, DispatchQueryContext ctx,
+            Optional<MaterializationInsertAdmission.Prepared> materialization) {
         if (!sm.tryTransition(QueryState.SCHEDULING)) {
             return CompletableFuture.completedFuture(null);
         }
         if (ctx.dmlWriteContext().isEmpty()) {
-            return dispatchByTopology(sm, session, plannedQuery, ctx);
+            if (materialization.isPresent()) {
+                throw new IllegalStateException("Materialization admission must belong to the actual protected INSERT");
+            }
+            return dispatchByTopology(sm, session, plannedQuery, ctx, Optional.empty());
         }
-        ensureWriteContextRegistered(session, ctx.dmlWriteContext().orElseThrow());
-        return dispatchByTopology(sm, session, plannedQuery, ctx).thenCompose(result -> {
+        if (materialization.isPresent() && (ctx.rerankerPlan().isPresent() || ctx.vectorSearchNode().isPresent())) {
+            throw new IllegalStateException("Qualified materialization requires ordinary relational execution");
+        }
+        var admitted = ensureWriteContextRegistered(session, ctx.dmlWriteContext().orElseThrow(), materialization);
+        return dispatchByTopology(sm, session, plannedQuery, ctx, admitted).thenCompose(result -> {
             var commit = requireWriteCompletion(sm, session.queryId(), result.taskId());
             deps.dagEngine().armDeadline(commit, deps.dagDispatchTimeoutMs(), () -> new PangrovaException(
                     PangrovaErrorCode.RUNTIME_TASK_FAILED,
@@ -163,6 +180,16 @@ final class QuerySchedulingEngine {
      */
     void ensureWriteContextRegistered(
             QuerySession session, DmlWriteContext dmlCtx) {
+        ensureWriteContextRegistered(session, dmlCtx, Optional.empty());
+    }
+
+    /** The same reservation path owns both ordinary and qualified internal writes. */
+    Optional<MaterializationScanScope> ensureWriteContextRegistered(QuerySession session, DmlWriteContext dmlCtx,
+            Optional<MaterializationInsertAdmission.Prepared> materialization) {
+        if (materialization.isPresent() && (!session.internalMaterializationExecution()
+                || !"INSERT".equals(dmlCtx.writeMode()) || session.stageImportWrite().isPresent())) {
+            throw new IllegalArgumentException("Materialization admission requires its actual internal INSERT");
+        }
         String queryId = session.queryId();
         requireWritePrerequisites(session);
         var observation = dmlCtx.policyObservation().orElseThrow(() ->
@@ -195,6 +222,8 @@ final class QuerySchedulingEngine {
                     tableControl.enforcing()
                             ? resolveTableIdentity(metadata, connectorSession, tableHandle)
                             : java.util.Optional.empty());
+            session.stageImportWrite().ifPresent(permit -> requireStageTarget(permit, dmlCtx, catalogHandle,
+                    metadata, connectorSession, tableHandle));
             requireWriteCapability(metadata, connectorSession, tableHandle, dmlCtx.writeMode(),
                     qualifiedName);
             var deferredAuthority = resolveGeneratedWriteAuthority(
@@ -202,14 +231,21 @@ final class QuerySchedulingEngine {
                     session.internalMaterializationExecution());
             var reservation = writeCommitTracker.reserveWriteContext(queryId);
             if (!reservation.owner()) {
-                requireSameAdmittedWrite(reservation.awaitResult(), connectorSession,
-                        deferredAuthority, allocationIntent);
-                return;
+                if (materialization.isPresent()) {
+                    throw new IllegalStateException(
+                            "Existing write context cannot grant another materialization dispatch");
+                }
+                var existing = reservation.awaitResult();
+                requireSameAdmittedWrite(existing, connectorSession, deferredAuthority, allocationIntent);
+                session.stageImportWrite().ifPresent(permit -> requireStageAllocation(permit, existing.outputHandle()));
+                return Optional.empty();
             }
-            allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession, metadata,
-                    tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent));
+            var admitted = allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession,
+                    metadata, tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
+                    session.stageImportWrite(), materialization));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
+            return admitted;
         } catch (org.pangrova.security.api.exception.AccessDeniedException denied) {
             throw denied;
         } catch (Exception e) {
@@ -223,9 +259,11 @@ final class QuerySchedulingEngine {
             ConnectorMetadata metadata, ConnectorTableHandle table, DmlWriteContext context,
             org.pangrova.metadata.api.catalog.CatalogHandle catalogHandle,
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority,
-            WriteAllocationIntent intent) {}
+            WriteAllocationIntent intent,
+            java.util.Optional<org.pangrova.query.api.session.StageImportWritePermit> stagePermit,
+            Optional<MaterializationInsertAdmission.Prepared> materialization) {}
 
-    private void allocateReservedWrite(
+    private Optional<MaterializationScanScope> allocateReservedWrite(
             NativeWriteCommitTracker.WriteReservation reservation, WriteAdmission admission) {
         ConnectorOutputTableHandle outputHandle = null;
         try {
@@ -233,14 +271,50 @@ final class QuerySchedulingEngine {
             outputHandle = beginWrite(admission.metadata(), admission.session(),
                     admission.table(), admission.context());
             var allocated = outputHandle;
-            byte[] binding = ConnectorWriteBindingFactory.create(admission.catalogHandle(), allocated).toByteArray();
+            admission.stagePermit().ifPresent(permit -> requireStageAllocation(permit, allocated));
+            var issued = ConnectorWriteBindingFactory.create(admission.catalogHandle(), allocated);
+            byte[] binding = issued.toByteArray();
+            var scope = admission.materialization().map(prepared ->
+                    prepared.persist(allocated, issued, admission.authority()));
             reservation.publish(() -> writeCommitTracker.registerWriteContext(
                     admission.queryId(), admission.catalogName(),
                     allocated, admission.session(), binding, admission.authority(), admission.intent(), null,
                     null));
+            return scope;
         } catch (RuntimeException | Error failure) {
             reservation.fail(failure, outputHandle);
             throw failure;
+        }
+    }
+
+    private static void requireStageTarget(org.pangrova.query.api.session.StageImportWritePermit permit,
+            DmlWriteContext context, org.pangrova.metadata.api.catalog.CatalogHandle catalog,
+            ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle) {
+        var target = context.targetTable();
+        var descriptor = catalog.getDescriptor();
+        var identity = metadata.getTableIdentity(session, handle).orElseThrow(() ->
+                new org.pangrova.security.api.exception.AccessDeniedException(
+                        "Stage physical table identity unavailable"));
+        if (!"INSERT".equals(context.writeMode()) || !target.catalog().equals(permit.catalog())
+                || !target.schema().equals(permit.schema()) || !target.table().equals(permit.table())
+                || !descriptor.incarnationId().equals(permit.catalogIncarnation())
+                || descriptor.revision() != permit.catalogRevision()
+                || !identity.formatTableUuid().equals(permit.physicalTableId())) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Stage target changed before allocation");
+        }
+    }
+
+    private static void requireStageAllocation(org.pangrova.query.api.session.StageImportWritePermit permit,
+                                               ConnectorOutputTableHandle handle) {
+        if (handle.tableIdentity().filter(identity -> identity.formatTableUuid()
+                .equals(permit.physicalTableId())).isEmpty()) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException("Stage physical allocation changed");
+        }
+        if (handle.writeBaseSnapshotId().orElse(-1) != permit.baseVersion()) {
+            throw new org.pangrova.common.exception.PangrovaException(
+                    org.pangrova.common.enums.PangrovaErrorCode.DML_CONFLICT_DETECTED,
+                    "Stage destination advanced after its immutable child write binding");
         }
     }
 
@@ -328,7 +402,7 @@ final class QuerySchedulingEngine {
         return switch (context.writeMode()) {
             case "INSERT" -> metadata.beginInsert(session, table);
             case "OVERWRITE", "UPDATE", "DELETE", "MERGE" ->
-                    context.partitionSpec().isEmpty() ? metadata.beginOverwrite(session, table)
+                context.partitionSpec().isEmpty() ? metadata.beginOverwrite(session, table)
                             : metadata.beginOverwrite(session, table, staticPartitionBindings(context.partitionSpec()));
             default -> throw new IllegalArgumentException(
                     "Unsupported distributed write mode: " + context.writeMode());
@@ -352,9 +426,9 @@ final class QuerySchedulingEngine {
             QueryStateMachine sm,
             QuerySession session,
             PlannedQuery plannedQuery,
-            DispatchQueryContext ctx) {
+            DispatchQueryContext ctx, Optional<MaterializationScanScope> materialization) {
         var artifactIntents = retrievalIntents.collectRetrievalArtifactIntents(ctx.vectorSearchNode(),
-                ctx.rerankerPlan(), session.tenantId());
+                ctx.rerankerPlan(), session.tenantId(), plannedQuery.splitSources());
         int workerCount = deps.workerSelector().activeWorkerCount();
         int tasksPerWorker = org.pangrova.coordinator.scheduler.placement.WorkerSelector
                 .MAX_TASKS_PER_WORKER;
@@ -389,7 +463,7 @@ final class QuerySchedulingEngine {
             sm.markReadOnlyTaskExecution();
         }
         var dagQueryContext = new QueryExecutionScope(
-                new org.pangrova.execution.authority.StageExecutionContext.Live(session),
+                new org.pangrova.execution.authority.StageExecutionContext.Live(session, materialization),
                 ctx.snapshotOverrides(), ctx.originalSql(),
                 ctx.preOptColumnNames(), writeConfig,
                 artifactIntents,

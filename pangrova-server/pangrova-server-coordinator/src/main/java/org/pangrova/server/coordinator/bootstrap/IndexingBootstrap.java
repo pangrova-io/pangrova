@@ -469,8 +469,8 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                         }
                     }
                     if (nativeIndexBuildService != null && stillLeader.getAsBoolean()) {
-                        nativeIndexBuildService.adoptLegacySnapshotPins(stillLeader);
                         if (stillLeader.getAsBoolean()) {
+                            nativeIndexBuildService.retrySourceCompilationCleanup();
                             nativeIndexBuildService.recoverUnboundSnapshotPins(stillLeader);
                         }
                         if (stillLeader.getAsBoolean()) {
@@ -694,6 +694,8 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 ResourceCloser.present(commitHandler, resource -> closeResource("CommitHandler", resource)),
                 ResourceCloser.present(splitFilter, resource -> closeResource("SplitFilter", resource)),
                 ResourceCloser.present(buildCoordinator, resource -> closeResource("BuildCoordinator", resource)),
+                ResourceCloser.present(nativeIndexBuildService,
+                        org.pangrova.coordinator.indexing.ddl.DurableIndexBuildService::close),
                 () -> {
                     if (leaderElection != null && configuredLeaderElection == null) {
                         leaderElection.release();

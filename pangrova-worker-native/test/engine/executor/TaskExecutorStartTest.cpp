@@ -10,7 +10,6 @@
 #include <thread>
 #include <vector>
 
-#include "engine/cache/SemanticResultCache.h"
 #include "engine/executor/driver/TaskExecutor.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
@@ -265,38 +264,26 @@ TEST(TaskExecutorStartTest, ValuesPlanMissingNullabilityFailsWithoutPublishingRo
   EXPECT_TRUE(exec.isExecutionReleased());
 }
 
-TEST(TaskExecutorStartTest, StatsExposeSemanticCacheUsageBeforeRelease) {
-  auto& cache = cache::SemanticResultCache::instance();
-  cache.invalidateAll();
+TEST(TaskExecutorStartTest, OrdinaryDataExecutionDoesNotAdvertiseModelResponseReuse) {
   auto config = makeConfig(buildValuesPlan());
   TaskExecutor exec(config);
   exec.start();
   ASSERT_TRUE(waitForTerminal(exec, milliseconds(2000)));
   ASSERT_EQ(exec.state(), ExecutorState::FINISHED);
 
-  cache::ReuseIdentity identity{
-      "tenant-a", "alice", "policy-v1", "model@1#digest",
-      "text-generation@1#digest", "ai_complete", "VARCHAR", "temperature=0",
-      "orders", "snapshot-1"};
-  cache::ReusePolicy policy{60'000, 100, 1024 * 1024, 0.98, 256};
-  const auto key = cache::SemanticResultCache::requestKey("hello", 256);
-  EXPECT_FALSE(cache.lookup(identity, key, policy, config.task_id).has_value());
-  ASSERT_TRUE(cache.put(
-      identity, key, std::string("world"), policy, config.task_id));
-  EXPECT_TRUE(cache.lookup(identity, key, policy, config.task_id).has_value());
-  auto too_small = policy;
-  too_small.max_bytes = 1;
-  EXPECT_FALSE(cache.put(
-      identity, key, std::string("not admitted"), too_small, config.task_id));
-
+  // Wire cache metrics remain compatible, but an ordinary VALUES execution
+  // cannot invent response-cache activity from an unrelated model or task.
   const auto report_stats = exec.collectTaskStats();
   ASSERT_TRUE(report_stats.has_value());
   const auto& stats = *report_stats;
-  EXPECT_EQ(stats.cache_hit_count(), 1);
-  EXPECT_EQ(stats.cache_miss_count(), 1);
-  EXPECT_GT(stats.cache_hit_bytes(), 0);
-  EXPECT_GT(stats.cache_miss_bytes(), 0);
-  EXPECT_EQ(stats.cache_admission_rejection_count(), 1);
+  EXPECT_EQ(stats.cache_hit_count(), 0);
+  EXPECT_EQ(stats.cache_miss_count(), 0);
+  EXPECT_EQ(stats.cache_hit_bytes(), 0);
+  EXPECT_EQ(stats.cache_miss_bytes(), 0);
+  EXPECT_EQ(stats.cache_eviction_count(), 0);
+  EXPECT_EQ(stats.cache_admission_rejection_count(), 0);
+  exec.release();
+  EXPECT_TRUE(exec.isExecutionReleased());
 }
 
 TEST(TaskExecutorStartTest, ValuesPlanBatchIsReadable) {

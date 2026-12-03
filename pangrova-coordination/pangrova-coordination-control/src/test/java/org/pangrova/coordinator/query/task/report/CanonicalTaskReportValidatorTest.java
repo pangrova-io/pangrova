@@ -180,8 +180,16 @@ class CanonicalTaskReportValidatorTest {
 
     @Test
     void acceptsWorkerExecutedCdcCompletionReceipt() {
-        SubmitTaskRequest request = request("CDC_INGEST", List.of());
-        TaskReport status = TaskReport.newBuilder()
+        var base = request("CDC_INGEST", List.of()).taskRequest();
+        var range = org.pangrova.protocol.v2.CdcSourceRange.newBuilder().setTopic("orders")
+                .setPartition(0).setStartOffset(0).setEndOffset(1).build();
+        var binding = org.pangrova.protocol.v2.CdcIngestBinding.newBuilder().setSourceProvider("kafka")
+                .setSourceIncarnation("incarnation").setFormatId("canal-json").addRanges(range);
+        SubmitTaskRequest request = SubmitTaskRequest.from(base.toBuilder().setCdcIngest(binding).build());
+        var observed = org.pangrova.protocol.v2.CdcEventTimeReport.newBuilder().setSourceProvider("kafka")
+                .setSourceIncarnation("incarnation").setFormatId("canal-json")
+                .addRanges(org.pangrova.protocol.v2.CdcRangeEventTime.newBuilder().setRange(range));
+        TaskReport status = TaskReport.newBuilder().setCdcEventTime(observed)
                 .setReportOrigin(org.pangrova.protocol.v2.TaskReportOrigin
                         .TASK_REPORT_ORIGIN_WORKER_EXECUTED)
                 .setAttempt(nativeAttempt())
@@ -191,8 +199,21 @@ class CanonicalTaskReportValidatorTest {
                 .setCoverage(completeCoverage())
                 .build();
 
-        assertThat(validator.validate(report(request, status), request))
-                .contains(status);
+        assertThat(validator.validate(report(request, status), request)).contains(status);
+        var missing = status.toBuilder().clearCdcEventTime().build();
+        assertThatThrownBy(() -> validator.validate(report(request, missing), request))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("event-time receipt");
+        var different = status.toBuilder().setCdcEventTime(observed.clone().setSourceIncarnation("other")).build();
+        assertThatThrownBy(() -> validator.validate(report(request, different), request))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exact issued source ranges");
+        var wrongRange = status.toBuilder().setCdcEventTime(observed.clone().setRanges(0,
+                observed.getRanges(0).toBuilder().setRange(range.toBuilder().setEndOffset(2)))).build();
+        assertThatThrownBy(() -> validator.validate(report(request, wrongRange), request))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exact issued source ranges");
+        var badCounts = status.toBuilder().setCdcEventTime(observed.clone().setRanges(0,
+                observed.getRanges(0).toBuilder().setConsumedRecords(2))).build();
+        assertThatThrownBy(() -> validator.validate(report(request, badCounts), request))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Invalid CDC commit range");
     }
 
     @Test

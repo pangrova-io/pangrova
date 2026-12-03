@@ -16,7 +16,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
  * and an open, engine-issued query authority. Session properties cannot provide that authority.
  * The operation permit prevents terminal cleanup from releasing pins while acquisition is still
  * in flight. The query lifecycle must use the same leases instance for renewal and release.
- * This adapter borrows both authorities and owns neither service.
+ * This adapter borrows both authorities and owns neither service.</p>
  */
 public final class MaterializationReadPin implements Consumer<PublishedMaterialization> {
 

@@ -57,6 +57,19 @@ class DefaultWorkerSelectorMemoryFitTest {
     }
 
     @Test
+    void capabilityFilterRetainsMemoryAdmissionAndFindsAnotherEligibleWorker() {
+        WorkerManager wm = buildWorkerManager();
+        wm.registerWorker(worker("incompatible", MIN_TASK_MEMORY_BYTES * 2));
+        wm.registerWorker(worker("tiny-compatible", MIN_TASK_MEMORY_BYTES - 1));
+        wm.registerWorker(worker("compatible", MIN_TASK_MEMORY_BYTES));
+        var selector = newSelector(wm);
+        assertThat(selector.selectMatching(null, candidate -> !candidate.workerId().equals("incompatible"))
+                .workerId()).isEqualTo("compatible");
+        assertThatThrownBy(() -> selector.selectMatching(null, candidate -> candidate.workerId().equals("tiny-compatible")))
+                .isInstanceOf(NoAvailableWorkerException.class);
+    }
+
+    @Test
     void selectExcludingAppliesMemoryFloorToo() {
         WorkerManager wm = buildWorkerManager();
         wm.registerWorker(worker("tiny", MIN_TASK_MEMORY_BYTES - 1));

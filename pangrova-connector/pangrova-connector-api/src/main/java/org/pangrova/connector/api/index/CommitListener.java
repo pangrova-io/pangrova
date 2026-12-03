@@ -7,7 +7,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>The indexing module registers a {@code CommitListener} with each
  * connector to receive notifications about data file changes, enabling
- * incremental index maintenance.
+ * incremental index maintenance.</p>
  */
 @Experimental
 @FunctionalInterface

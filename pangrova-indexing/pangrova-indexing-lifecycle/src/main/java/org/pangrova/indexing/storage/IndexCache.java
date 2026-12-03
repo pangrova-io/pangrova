@@ -13,23 +13,24 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * High-concurrency cache for loaded index data, keyed by (indexId, dataFilePath, generation).
+ * High-concurrency cache for loaded index data, keyed by index, data file, generation and exact artifact URI.
  *
  * <p>Backed by Caffeine with {@code maximumWeight} + {@code weigher} for byte-based
  * eviction (W-TinyLFU policy). Replaces the previous hand-written LRU implementation
  * that used {@code ConcurrentLinkedDeque} with manual compaction.</p>
  *
- * <p>Caffeine handles all eviction, concurrency, and access-order tracking internally.
- * No locks are held during eviction callbacks. Two secondary indexes enable O(k)
- * invalidation: {@code indexIdIndex} by indexId, {@code dataFileIndex} by dataFilePath.</p>
- *
- * <p>Concurrency strategy: Caffeine cache handles thread-safe access internally.
- * Both secondary indexes use ConcurrentHashMap with ConcurrentHashMap.newKeySet().</p>
+ * <p>Membership changes update both reverse lookups under the primary key's atomic Caffeine
+ * computation. Automatic evictions use the synchronous eviction listener. Empty buckets are
+ * removed in the same per-scope map operation that removes the last key. Hits are lock-free;
+ * an invalidation enumerates only the affected resident keys.</p>
  */
 @ThreadSafe
 public final class IndexCache {
 
     private static final Logger LOG = LoggerFactory.getLogger(IndexCache.class);
+
+    // Charge retained identifiers and a minimum metadata allowance even for empty index data.
+    private static final int ENTRY_ALLOWANCE = 96;
 
     private final Cache<CacheKey, IndexData> cache;
     private final ConcurrentHashMap<String, Set<CacheKey>> indexIdIndex;
@@ -46,23 +47,10 @@ public final class IndexCache {
         this.dataFileIndex = new ConcurrentHashMap<>();
         this.cache = Caffeine.newBuilder()
                 .maximumWeight(maxSizeBytes)
-                .weigher((CacheKey key, IndexData data) -> {
-                    long sizeBytes = data.estimatedSizeInBytes();
-                    if (sizeBytes <= Integer.MAX_VALUE) {
-                        return (int) sizeBytes;
-                    }
-                    return Integer.MAX_VALUE;
-                })
+                .weigher((CacheKey key, IndexData data) -> (int) weight(key, data))
                 .evictionListener((CacheKey key, IndexData value, RemovalCause cause) -> {
                     if (key != null) {
-                        Set<CacheKey> idKeys = indexIdIndex.get(key.indexId());
-                        if (idKeys != null) {
-                            idKeys.remove(key);
-                        }
-                        Set<CacheKey> fileKeys = dataFileIndex.get(key.dataFilePath());
-                        if (fileKeys != null) {
-                            fileKeys.remove(key);
-                        }
+                        unlink(key);
                         LOG.debug("event=index_cache_eviction indexId={} dataFilePath={} "
                                         + "generation={} cause={} sizeBytes={}",
                                 key.indexId(), key.dataFilePath(), key.generation(),
@@ -80,10 +68,14 @@ public final class IndexCache {
      * indexId+dataFilePath to prevent stale data from persisting.</p>
      */
     public IndexData get(String indexId, String dataFilePath, int generation) {
-        CacheKey key = new CacheKey(indexId, dataFilePath, generation);
+        return get(new CacheKey(indexId, dataFilePath, generation, ""));
+    }
+
+    /** Resolves an exact immutable artifact; a hit for a different URI is not a hit for this key. */
+    public IndexData get(CacheKey key) {
         IndexData result = cache.getIfPresent(key);
         if (result == null) {
-            invalidateOlderGenerations(indexId, dataFilePath, generation);
+            invalidateOlderGenerations(key.indexId(), key.dataFilePath(), key.generation());
         }
         return result;
     }
@@ -97,18 +89,62 @@ public final class IndexCache {
      * <p>Caffeine handles eviction automatically via maximumWeight policy.</p>
      */
     public void put(String indexId, String dataFilePath, int generation, IndexData data) {
-        if (data.estimatedSizeInBytes() > Integer.MAX_VALUE) {
-            LOG.warn("event=index_cache_skip_oversized indexId={} sizeBytes={} maxWeighable={}",
-                    indexId, data.estimatedSizeInBytes(), Integer.MAX_VALUE);
+        put(new CacheKey(indexId, dataFilePath, generation, ""), data);
+    }
+
+    /** Admits one provider-prepared immutable artifact under its exact identity. */
+    public void put(CacheKey key, IndexData data) {
+        long retained = weight(key, data);
+        if (retained > maxSizeBytes || retained > Integer.MAX_VALUE) {
+            remove(key);
             return;
         }
-        CacheKey key = new CacheKey(indexId, dataFilePath, generation);
-        indexIdIndex.computeIfAbsent(indexId,
-                ignored -> ConcurrentHashMap.newKeySet()).add(key);
-        dataFileIndex.computeIfAbsent(dataFilePath,
-                ignored -> ConcurrentHashMap.newKeySet()).add(key);
-        cache.put(key, data);
+        cache.asMap().compute(key, (resident, previous) -> {
+            if (previous == null) {
+                addMember(indexIdIndex, resident.indexId(), resident);
+                addMember(dataFileIndex, resident.dataFilePath(), resident);
+            }
+            return data;
+        });
     }
+
+    private static long weight(CacheKey key, IndexData data) {
+        long value = data.estimatedSizeInBytes();
+        if (value < 0) throw new IllegalArgumentException("Negative index cache entry size");
+        long chars = (long) key.indexId().length() + key.dataFilePath().length() + key.artifactPath().length();
+        long overhead = ENTRY_ALLOWANCE + 2L * chars;
+        return value > Long.MAX_VALUE - overhead ? Long.MAX_VALUE : value + overhead;
+    }
+
+    private static void addMember(ConcurrentHashMap<String, Set<CacheKey>> index, String scope, CacheKey key) {
+        index.compute(scope, (ignored, current) -> {
+            var members = current == null ? ConcurrentHashMap.<CacheKey>newKeySet() : current;
+            members.add(key);
+            return members;
+        });
+    }
+
+    private static void removeMember(ConcurrentHashMap<String, Set<CacheKey>> index, String scope, CacheKey key) {
+        index.computeIfPresent(scope, (ignored, members) -> {
+            members.remove(key);
+            return members.isEmpty() ? null : members;
+        });
+    }
+
+    private void unlink(CacheKey key) {
+        removeMember(indexIdIndex, key.indexId(), key);
+        removeMember(dataFileIndex, key.dataFilePath(), key);
+    }
+
+    private void remove(CacheKey key) {
+        cache.asMap().computeIfPresent(key, (resident, value) -> {
+            unlink(resident);
+            return null;
+        });
+    }
+
+    // Exposes only the count for invariant tests; it is not a live reference to either index.
+    int retainedScopes() { return indexIdIndex.size() + dataFileIndex.size(); }
 
     /**
      * Removes all cached entries for the given index.
@@ -116,17 +152,8 @@ public final class IndexCache {
      * Also cleans up {@code dataFileIndex} references for removed keys.
      */
     public void invalidateIndex(String indexId) {
-        Set<CacheKey> keys = indexIdIndex.remove(indexId);
-        if (keys == null) {
-            return;
-        }
-        cache.invalidateAll(keys);
-        for (CacheKey key : keys) {
-            Set<CacheKey> fileKeys = dataFileIndex.get(key.dataFilePath());
-            if (fileKeys != null) {
-                fileKeys.remove(key);
-            }
-        }
+        var members = indexIdIndex.get(indexId);
+        if (members != null) Set.copyOf(members).forEach(this::remove);
     }
 
     /**
@@ -135,17 +162,8 @@ public final class IndexCache {
      * Also cleans up {@code indexIdIndex} references for removed keys.
      */
     public void invalidateDataFile(String dataFilePath) {
-        Set<CacheKey> keys = dataFileIndex.remove(dataFilePath);
-        if (keys == null) {
-            return;
-        }
-        cache.invalidateAll(keys);
-        for (CacheKey key : keys) {
-            Set<CacheKey> idKeys = indexIdIndex.get(key.indexId());
-            if (idKeys != null) {
-                idKeys.remove(key);
-            }
-        }
+        var members = dataFileIndex.get(dataFilePath);
+        if (members != null) Set.copyOf(members).forEach(this::remove);
     }
 
     /** Returns the current number of cached entries. */
@@ -217,12 +235,18 @@ public final class IndexCache {
             if (key.generation() < currentGeneration
                     && key.indexId().equals(indexId)
                     && key.dataFilePath().equals(dataFilePath)) {
-                cache.invalidate(key);
-                indexKeys.remove(key);
-                fileKeys.remove(key);
+                remove(key);
             }
         }
     }
 
-    record CacheKey(String indexId, String dataFilePath, int generation) {}
+    /** Path is part of the identity: a retried or republished writer must never alias another artifact. */
+    public record CacheKey(String indexId, String dataFilePath, int generation, String artifactPath) {
+        public CacheKey {
+            java.util.Objects.requireNonNull(indexId, "indexId");
+            java.util.Objects.requireNonNull(dataFilePath, "dataFilePath");
+            java.util.Objects.requireNonNull(artifactPath, "artifactPath");
+            if (generation < 0) throw new IllegalArgumentException("Negative index generation");
+        }
+    }
 }

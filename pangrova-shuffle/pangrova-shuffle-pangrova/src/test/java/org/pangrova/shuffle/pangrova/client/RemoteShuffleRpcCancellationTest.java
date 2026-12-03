@@ -87,7 +87,7 @@ class RemoteShuffleRpcCancellationTest {
             long deadline = System.currentTimeMillis() + 60_000;
             var capability = ShuffleAccessCapability.newBuilder().setToken(ByteString.copyFromUtf8("write"))
                     .setExpiresAtEpochMs(deadline).build();
-            var binding = new RemoteShuffleTaskEgress.Binding("shuffle",
+            var binding = new RemoteShuffleTaskEgress.EgressPlan("shuffle",
                     List.of(new ShuffleServerEndpoint(address.host(), address.port(), 0, 1, "")), address, attempt(), deadline,
                     CompressionCodec.COMPRESSION_CODEC_NONE, capability, TaskAdmissionSealRequest.getDefaultInstance());
             var producer = new RemoteShuffleTaskEgress(binding, pool);

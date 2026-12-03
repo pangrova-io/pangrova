@@ -35,10 +35,10 @@ import java.util.Set;
  *
  * <p>Schema is initialized by the canonical Schema Migrations bundle. Mutations are atomic at
  * the row level; idempotent INSERTs are guarded by primary-key collisions and duplicate keys are
- * reported as {@code false} return values rather than thrown exceptions.
+ * reported as {@code false} return values rather than thrown exceptions.</p>
  *
  * <p>Per naming rule C13 this is {@code Persistent*} because {@code pangrova-security} is a policy
- * module rather than the owning persistence module.
+ * module rather than the owning persistence module.</p>
  */
 public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStore, ReadAuthorizationSubjectSource {
 
@@ -63,8 +63,17 @@ public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStor
 
     @Override
     public Subject read(String principal, Set<String> groups) {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement statement = conn.prepareStatement(READ_SUBJECT)) {
+        try (Connection conn = dataSource.getConnection()) {
+            return read(conn, principal, groups);
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Failed resolving the read authorization subject", failure);
+        }
+    }
+
+    /** Reads the same effective roles and grants on the authority owner's guarded transaction. */
+    @org.pangrova.common.api.annotation.Internal
+    public static Subject read(Connection conn, String principal, Set<String> groups) throws SQLException {
+        try (PreparedStatement statement = conn.prepareStatement(READ_SUBJECT)) {
             var groupNames = conn.createArrayOf("text", groups.toArray(String[]::new));
             try {
                 statement.setString(1, principal);
@@ -84,8 +93,6 @@ public final class JdbcRoleStore extends JdbcPolicyStoreBase implements RoleStor
             } finally {
                 groupNames.free();
             }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Failed resolving the read authorization subject", failure);
         }
     }
 

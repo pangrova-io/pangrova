@@ -42,12 +42,12 @@ public record SplitCompletedEvent(
         failureMessage = failureMessage == null ? Optional.empty() : failureMessage;
     }
 
-    /** @return true when the split completed successfully */
+    /** {@return true when the split completed successfully} */
     public boolean succeeded() {
         return failureMessage.isEmpty();
     }
 
-    /** @return wall-clock duration in milliseconds */
+    /** {@return wall-clock duration in milliseconds} */
     public long durationMillis() {
         return endTimeEpochMillis - startTimeEpochMillis;
     }

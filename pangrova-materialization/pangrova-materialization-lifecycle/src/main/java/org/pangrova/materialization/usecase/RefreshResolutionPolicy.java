@@ -17,7 +17,7 @@ import org.pangrova.materialization.api.port.PlannedDefinition;
  *
  * <p>INCREMENTAL never degrades to FULL: a configured strategy must be
  * supported by the planned definition, and AUTO only selects among registered
- * incremental strategies.
+ * incremental strategies.</p>
  */
 final class RefreshResolutionPolicy {
 
@@ -74,7 +74,7 @@ final class RefreshResolutionPolicy {
      *
      * <p>Creation always bootstraps a full generation, but an object configured
      * for incremental refresh must be able to resolve an incremental strategy
-     * now; otherwise the configuration could never take effect.
+     * now; otherwise the configuration could never take effect.</p>
      */
     void requireConfiguration(RefreshMode mode, Optional<StrategyId> strategy,
             Set<RefreshKind> supportedRefreshKinds) {

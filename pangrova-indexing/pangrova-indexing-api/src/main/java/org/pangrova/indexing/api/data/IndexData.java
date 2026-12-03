@@ -7,7 +7,7 @@ import org.pangrova.indexing.api.enums.IndexType;
  * Opaque container for loaded index data. Each {@link IndexType} has its own
  * concrete record implementation.
  *
- * <p>Implementations reside in domain-specific sub-packages:
+ * <p>Implementations reside in domain-specific sub-packages:</p>
  * <ul>
  *   <li>{@code data} — BTree, BloomFilter, Hash (general-purpose)</li>
  *   <li>{@code data.text} — NGramBloom, Gin, Prefix (text pruning)</li>

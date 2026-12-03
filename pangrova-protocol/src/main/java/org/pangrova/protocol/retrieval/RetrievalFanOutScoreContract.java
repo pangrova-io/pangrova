@@ -10,7 +10,7 @@ import io.substrait.proto.Type;
 final class RetrievalFanOutScoreContract {
     private RetrievalFanOutScoreContract() {}
 
-    static void validate(RetrievalFanOutBinding fanOut) throws InvalidProtocolBufferException {
+    static void validate(RetrievalFanOutSpec fanOut) throws InvalidProtocolBufferException {
         boolean bm25 = fanOut.sources().stream().anyMatch(source ->
                 BuiltInCapabilityIdentifiers.BM25_RETRIEVAL_ID.equals(
                         source.binding().capability().getCapabilityId()));

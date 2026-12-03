@@ -2,8 +2,10 @@
 set -euo pipefail
 
 : "${PANGROVA_DEPS_PREFIX:?Set the production native dependency prefix}"
-[[ $# == 1 ]] || { echo "Usage: $0 JNI_VERSION_MAP" >&2; exit 1; }
+[[ $# == 2 ]] || { echo "Usage: $0 JNI_VERSION_MAP SOURCE_ROOT" >&2; exit 1; }
 version_map="$1"
+source_root="$2"
+source "$(dirname "${BASH_SOURCE[0]}")/prepare-static-system-sources.sh"
 test -s "$version_map"
 prefix="$PANGROVA_DEPS_PREFIX"
 jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-1}"
@@ -11,29 +13,11 @@ work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 chmod 755 "$work"
 
-# Fetch the exact Ubuntu source versions corresponding to the installed
-# development packages. APT verifies their signed index and content hashes.
-sed -n -E 's/^deb[[:space:]]+/deb-src /p' /etc/apt/sources.list > "$work/sources.list"
-test -s "$work/sources.list"
-mkdir "$work/lists"
-apt_sources=(
-  -o "Dir::Etc::sourcelist=$work/sources.list"
-  -o Dir::Etc::sourceparts=-
-  -o "Dir::State::lists=$work/lists"
-)
-apt-get "${apt_sources[@]}" update
-
-download_source() (
-  package="$1"
-  reference=$(dpkg-query -W -f='${source:Package}=${source:Version}' "$package")
-  mkdir "$work/$package"
-  cd "$work/$package"
-  chown _apt .
-  apt-get "${apt_sources[@]}" source --only-source "$reference" >&2
-  sources=(*/)
-  [[ ${#sources[@]} == 1 && -d "${sources[0]}" ]]
-  printf '%s/%s\n' "$PWD" "${sources[0]%/}"
-)
+# Extract only the archive staged alongside its exact installed binary version.
+# A failed assignment must stop the build, including inside command substitution.
+download_source() {
+  extract_static_system_source "$1" "$source_root" "$work/$1"
+}
 
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 mkdir -p "$prefix/lib" "$prefix/include"

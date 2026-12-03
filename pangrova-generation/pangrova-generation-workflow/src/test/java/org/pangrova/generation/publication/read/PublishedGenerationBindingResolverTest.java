@@ -1,14 +1,14 @@
 package org.pangrova.generation.publication.read;
 
-
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
-import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver.GenerationResolutionIntent;
 import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.generation.api.page.GenerationLease;
@@ -67,6 +67,42 @@ class PublishedGenerationBindingResolverTest {
                 .containsExactly("DISKANN_GRAPH", "RAW_VECTORS", "ROW_LOCATORS");
         assertThat(store.requestedSources).containsExactly("object-a");
         PublishedGenerationBindingChecksum.verify(artifact);
+    }
+
+    @Test
+    void selectedSourceDependencyMustMatchBeforeRangeOrDispatchHydration() {
+        var expected = GenerationDependencySet.nativeSourceSnapshot("catalog.schema.table", "snapshot-1",
+                new NativeSourceIdentity("exact-selected-source", "a".repeat(64)));
+        var request = new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7",
+                "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION,
+                Optional.of(expected));
+        var splits = List.of(split("object-a", "snapshot-1"));
+
+        var historical = new StoreStub(outputs("object-a"));
+        assertThat(new PublishedGenerationBindingResolver(historical).resolveTemplate(request, splits)).isEmpty();
+        assertThat(historical.rangeReads).isZero();
+        assertThat(historical.dispatchReads).isZero();
+
+        var anotherSource = new StoreStub(outputs("object-a"), false,
+                GenerationDependencySet.nativeSourceSnapshot("catalog.schema.table", "snapshot-1",
+                        new NativeSourceIdentity("other", "a".repeat(64))));
+        assertThat(new PublishedGenerationBindingResolver(anotherSource).resolveTemplate(request, splits)).isEmpty();
+        assertThat(anotherSource.rangeReads).isZero();
+        assertThat(anotherSource.dispatchReads).isZero();
+
+        var anotherOwner = new StoreStub(outputs("object-a"), false,
+                GenerationDependencySet.nativeSourceSnapshot("catalog.schema.table", "snapshot-1",
+                        new NativeSourceIdentity("exact-selected-source", "b".repeat(64))));
+        assertThat(new PublishedGenerationBindingResolver(anotherOwner).resolveTemplate(request, splits)).isEmpty();
+        assertThat(anotherOwner.rangeReads).isZero();
+        assertThat(anotherOwner.dispatchReads).isZero();
+
+        var selected = new StoreStub(outputs("object-a"), false, expected);
+        var resolved = new PublishedGenerationBindingResolver(selected).resolveTemplate(request, splits).orElseThrow();
+        assertThat(resolved.binding().getDependenciesList()).extracting(value -> value.getKind())
+                .containsExactly("SOURCE_OWNER", "SOURCE_SELECTION", "SOURCE_SNAPSHOT");
+        assertThat(selected.rangeReads).isEqualTo(1);
+        assertThat(selected.dispatchReads).isEqualTo(1);
     }
 
     @Test
@@ -176,12 +212,12 @@ class PublishedGenerationBindingResolverTest {
 
     private static GenerationResolutionIntent intent() {
         return new GenerationResolutionIntent(TENANT, "index-1", "VECTOR_INDEX", "7",
-                "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION);
+                "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION, Optional.empty());
     }
 
     private static GenerationResolutionIntent bm25Intent() {
         return new GenerationResolutionIntent(TENANT, "index-1", "TEXT_INDEX", "7",
-                "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION);
+                "catalog.schema.table", "snapshot-1", GenerationSourceCoverage.COMPLETE_GENERATION, Optional.empty());
     }
 
     private static DataSplit split(String objectId, String snapshot) {
@@ -235,6 +271,9 @@ class PublishedGenerationBindingResolverTest {
     private static final class StoreStub implements GenerationJobStore {
         private final List<GenerationOutput> outputs;
         private final boolean bm25;
+        private final GenerationDependencySet dependencies;
+        private int rangeReads;
+        private int dispatchReads;
         private Set<String> requestedSources = Set.of();
 
         private StoreStub(List<GenerationOutput> outputs) {
@@ -242,8 +281,13 @@ class PublishedGenerationBindingResolverTest {
         }
 
         private StoreStub(List<GenerationOutput> outputs, boolean bm25) {
+            this(outputs, bm25, GenerationDependencySet.sourceSnapshot("catalog.schema.table", "snapshot-1"));
+        }
+
+        private StoreStub(List<GenerationOutput> outputs, boolean bm25, GenerationDependencySet dependencies) {
             this.outputs = List.copyOf(outputs);
             this.bm25 = bm25;
+            this.dependencies = dependencies;
         }
 
         @Override
@@ -260,8 +304,7 @@ class PublishedGenerationBindingResolverTest {
                     bm25 ? "TEXT_INDEX" : "VECTOR_INDEX", "7",
                     "catalog.schema.table", "snapshot-1",
                     org.pangrova.generation.api.enums.GenerationExecutionKind.BUILD,
-                    org.pangrova.generation.api.dependency.GenerationDependencySet.sourceSnapshot(
-                            "catalog.schema.table", "snapshot-1"),
+                    dependencies,
                     org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy.FORBID,
                     bm25 ? BuiltInCapabilityIdentifiers.BM25_ARTIFACT_FORMAT_ID
                             : BuiltInCapabilityIdentifiers.DISKANN_ARTIFACT_FORMAT_ID,
@@ -272,7 +315,8 @@ class PublishedGenerationBindingResolverTest {
                             (bm25 ? BuiltInCapabilityCatalog.bm25ArtifactFormat()
                                     : BuiltInCapabilityCatalog.diskAnnArtifactFormat())
                                     .getSchemaSha256().toByteArray()),
-                    BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID,
+                    (bm25 ? BuiltInCapabilityCatalog.bm25ArtifactFormat()
+                            : BuiltInCapabilityCatalog.diskAnnArtifactFormat()).getWriterBuildId(),
                     "metadata://artifact-generation/" + SHA, SHA,
                     Math.max(3, outputs.size()), 10, 300, PUBLISHED_AT));
         }
@@ -283,6 +327,7 @@ class PublishedGenerationBindingResolverTest {
             if (!TENANT.equals(tenantId)) {
                 return Optional.empty();
             }
+            dispatchReads++;
             ArtifactWriteBinding output = ArtifactWriteBinding.newBuilder()
                     .setArtifactId("index-1")
                     .setArtifactType(bm25 ? "TEXT_INDEX" : "VECTOR_INDEX")
@@ -295,18 +340,15 @@ class PublishedGenerationBindingResolverTest {
                     .setRowLocator(BuiltInCapabilityCatalog.physicalRowLocatorContract())
                     .setExecutionKind(org.pangrova.protocol.v2.ArtifactExecutionKind
                             .ARTIFACT_EXECUTION_KIND_BUILD)
-                    .addDependencies(org.pangrova.protocol.v2.ArtifactDependency.newBuilder()
-                            .setKind("SOURCE_SNAPSHOT")
-                            .setId("catalog.schema.table")
-                            .setVersion("snapshot-1"))
+                    .addAllDependencies(dependencies.dependencies().stream().map(dependency ->
+                            org.pangrova.protocol.v2.ArtifactDependency.newBuilder().setKind(dependency.kind())
+                                    .setId(dependency.id()).setVersion(dependency.version()).build()).toList())
                     .setDependencySetChecksum(org.pangrova.protocol.v2.Checksum.newBuilder()
                             .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm
                                     .ALGORITHM_SHA256)
                             .setDigest(com.google.protobuf.ByteString.copyFrom(
                                     java.util.HexFormat.of().parseHex(
-                                            org.pangrova.generation.api.dependency.GenerationDependencySet
-                                                    .sourceSnapshot("catalog.schema.table",
-                                                            "snapshot-1").sha256()))))
+                                            dependencies.sha256()))))
                     .setEmptyPartitionPolicy(org.pangrova.protocol.v2
                             .ArtifactEmptyPartitionPolicy
                             .ARTIFACT_EMPTY_PARTITION_POLICY_FORBID)
@@ -355,6 +397,7 @@ class PublishedGenerationBindingResolverTest {
         public java.util.Map<String, org.pangrova.generation.api.page.GenerationSplit>
                 loadPublishedSourceSplits(String tenantId, String jobId,
                         java.util.Set<String> sourceObjectIds) {
+            rangeReads++;
             return outputs.stream()
                     .filter(output -> output.scope() == GenerationOutputScope.SOURCE_OBJECT)
                     .map(GenerationOutput::sourceObjectId).distinct().filter(sourceObjectIds::contains)
@@ -367,6 +410,8 @@ class PublishedGenerationBindingResolverTest {
                 List<GenerationPage> pages) { throw unsupported(); }
         @Override public List<GenerationJobKey> listRunnableJobs(
                 int limit, Instant now) { throw unsupported(); }
+        @Override public boolean deferUnqualifiedRunnableJob(
+                GenerationJob observed, Instant available, String reason, Instant now) { throw unsupported(); }
         @Override public List<GenerationJobKey> listReadyForPublication(
                 int limit, Instant now) { throw unsupported(); }
         @Override public Optional<GenerationLease> claimNextPage(
@@ -438,11 +483,6 @@ class PublishedGenerationBindingResolverTest {
                 claimSnapshotPinRecovery(String tenantId, String pinOwner, Instant retryCutoff, Instant now) {
             throw unsupported();
         }
-        @Override public List<org.pangrova.persistence.generation.api.job.SnapshotPinIntent>
-                listSnapshotPinsForAdoption(int limit) {
-            throw unsupported();
-        }
-
         private static UnsupportedOperationException unsupported() {
             return new UnsupportedOperationException("not used by test");
         }

@@ -6,7 +6,7 @@ import java.util.Objects;
  * Validates that observability signals are captured during chaos scenarios.
  *
  * <p>Checks that traces, metrics, and audit events are all present
- * in the given {@link ObservabilitySnapshot}.
+ * in the given {@link ObservabilitySnapshot}.</p>
  */
 public final class ChaosObservabilityValidator {
 

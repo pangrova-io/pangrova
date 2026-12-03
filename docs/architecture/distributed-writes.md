@@ -111,6 +111,15 @@ speculative winner may replace the original physical task and retire that
 task's execution evidence before this continuation resumes; waiting on the
 original task ID would incorrectly fail a committed write.
 
+The Worker stages the original opaque write fragment under the canonical task ID.
+The actual Native join and connector resource release transfer that fragment to
+the task's retained completion record, not to the status poller. A failed release
+or transfer is retryable without repeating the writer's finish. Successful terminal
+delivery retries reuse the retained exact fragment; unsuccessful logical terminal
+outcomes discard their transient JVM fragment, including cancellation after a
+successful physical write. This does not release or delete any durable issued
+object, establish catalog publication, or prove physical garbage collection.
+
 Current implementation anchors:
 
 | Area | Status | Code anchor |
@@ -147,6 +156,59 @@ is recorded, recovery requires the exact published snapshot marker. If the
 marker is absent, the intent remains pending for reconciliation. An abort
 receipt establishes the logical outcome and leaves physical object cleanup to
 its own authority.
+
+The private authoritative Paimon SDK append session owns the one original
+catalog transport outside the SDK's writer/commit lifetime. The SDK receives a
+borrowed snapshot callback. The original Paimon 1.4.1 qualification observed
+the SDK closing that callback during `FileStoreCommitImpl.close`. The current
+Paimon 2.1.1 implementation retains this ownership separation: borrowed close
+does not close the actual catalog transport or swallow its failure. Entered prepare/commit and sealed-wire
+replay complete under the host owner; once host close starts, no new callback,
+commit or replay is admitted. Host close joins entered work once and preserves
+its failure for repeated close. Reconciliation uses a newly authorized owner and
+the exact durable sealed request, not a reopened SDK callback or new physical
+write. This lifecycle proof alone does not qualify Native or real object-cloud
+publication.
+
+A Paimon physical submission is distinct from its logical snapshot outcome.
+Reservation and first-submit authorization still require the unsealed pending
+append under the original current parent. A genuine provider acknowledgement
+may arrive after its preparation seals or a competing publication advances the
+head. The original receipt can still be retained, observed and independently
+verified under the same authoritative journal operation, currently fenced and
+authorized execution, exact table deployment/root and locked reservation. This
+records only the original immutable version and digest; it does not change the
+sealed membership, publish or rebase the logical snapshot, issue another PUT,
+or grant physical cleanup. An unknown started submission without the original
+acknowledgement remains held. A moved deployment, revoked authorization or
+untrusted owner still cannot establish a receipt.
+
+The private issued Paimon Worker path (V217) additionally qualifies one
+unpartitioned, append-only Parquet file per nonempty winning attempt. Its exact
+NETWORK task, authorized table root, parent revision and schema seed come from
+the original coordinator plan, and the immutable V156 issuance precedes any
+provider PUT. The official Paimon SDK writes a bounded, process-owned local
+draft; its `DataFileMeta.rename` changes only the logical filename to the
+pre-issued object. The opposite rename must reproduce the original SDK message
+bytes exactly. The Worker submits the unchanged draft once through the shared
+filesystem SPI and returns the original immutable provider version, content
+digest and canonical SDK commit message. An empty, cancelled, over-budget or
+unacknowledged attempt cannot create a winning receipt.
+
+The Coordinator accepts only the elected journal fragments and exact original
+issued owner. V217 adopts the originating ACK into the existing V183 slot
+ledger, including a terminal task whose immutable V156 inventory has already
+archived. It independently reads the acknowledged version and verifies its
+digest before the SDK commits those same messages, not reconstructed row data.
+Every selected original slot must occur in the accepted manifest closure. The
+same parent CAS and sealed-wire replay rules apply; errors never authorize
+another PUT, an SDK rebase or physical deletion. The original row ingress
+cannot rewrite issued winners. The initial qualification used the Java Worker
+Arrow write adapter, Paimon 1.4.1, PostgreSQL and the OSS Java V2 SDK through
+an isolated TLS provider fixture. The current pin is Paimon 2.1.1; that
+historical result is not a qualification of every current write path. It is not general task admission, a Native
+C++ writer or production cloud qualification. Partitioned, MOR, multi-file,
+large single-file and maintenance paths require their own bounded qualification.
 
 For a Native physical Paimon append, the Coordinator resolves the table and
 durable binding once. Before a replacement attempt is issued, the Coordinator
@@ -185,7 +247,7 @@ and writer exit, plus reconciliation of the catalog publication and every
 protected reference. No age-based expiry applies. Older issued tasks lack this
 inventory. An empty result for those tasks leaves file ownership unknown.
 
-Paimon output handle version 5 binds a distinct SDK staging allocation. The
+Paimon output handle version 6 binds a distinct SDK staging allocation. The
 handle preserves the catalog's data and changelog filename prefixes with an
 allocation-specific suffix. Each INSERT, OVERWRITE, DELETE, and CDC SDK
 sink uses those exact names from its dispatched handle. The versioned fragment
@@ -206,6 +268,35 @@ record identities for data and changelog files. If an SDK message also publishes
 separate index or a data-file sidecar, recovery retains the entire set, including the
 observed data files. Version 3 can verify and remove a present matching file and
 defers for an absent file.
+
+The authoritative object-store append cohort additionally seals its original V215
+SDK schema bytes, exact table scope, parent revision, and (for a positive parent)
+V178 accepted publication identity in the same connector output handle. It never
+reselects a newer snapshot or combines that authority with a Native physical
+allocation. Before transport, the original SDK allocation and its positive
+Paimon parent enter the existing V156/V170 task-issuance transaction. V221
+extends the same typed task read-root ledger to exact Paimon publications;
+the prior Lance root and drainage semantics are unchanged. The retained SDK
+parent request and bounded member pages can be restored using only the exact
+active original task root and current owner. No secondary pin ledger, complete
+membership in each task handle, current-key lookup, or premature physical
+cleanup is required. Logical finish does not release a root; actual Worker
+drain and execution retirement are both required. This private JVM/SDK
+qualification is not a public Worker transport, Native route or cloud guarantee.
+
+For the explicitly qualified in-process SDK Worker, the existing catalog
+deployment client authenticates to the existing catalog-deployment endpoint.
+The same tenant, unresolved fingerprint, locally resolved credential route and
+counted Worker catalog lease are used for ordinary and private resources.
+Only the private host installs the Paimon task read authority. It restores the
+original V156 issuance and V221 positive parent before admitting the task, and
+checks that authority again before opening the one-use SDK sink. Bounded member
+pages are borrowed from that same task root; the ordinary mutable catalog is
+not opened. The actual Worker Arrow write and resource release still produce
+the original receipt, not a Native drain receipt. The default Worker bootstrap
+does not install this authority and the object-store route remains unavailable
+to it. Cross-process task admission, Native execution and real-cloud acceptance
+remain separate gates.
 
 ### Problem Statement
 
@@ -326,7 +417,14 @@ ConnectorOutputTableHandle deserialize(int codecVersion, byte[] payload);
 
 ### Orphaned File Cleanup
 
-When writes fail after file materialization but before commit, data files remain unreferenced. Periodic cleanup scans for orphaned files older than retention period (24h default). Iceberg provides `RemoveOrphanFilesAction`; Paimon has `ExpireSnapshotsAction`.
+A failed or ambiguous write may leave staged data objects. Keep the original
+receipts while publication is uncertain. Age and a path listing cannot establish
+safe reclamation: the exact object revision, complete retained reachability,
+current authority and physical reader/writer drain must be proven before a
+production collector may release bytes. The current Iceberg and Paimon local
+cleanup paths do not establish that full contract. Iceberg snapshot expiration
+is metadata-only and is not authorization to delete referenced files. See
+[maintenance](../sql-reference/maintenance.md) for the current limits.
 
 ### Write Transaction Journal
 

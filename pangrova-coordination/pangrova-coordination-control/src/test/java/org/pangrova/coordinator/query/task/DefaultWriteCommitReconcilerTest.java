@@ -20,7 +20,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.junit.jupiter.api.Test;
@@ -78,7 +78,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
     }
 
     private static WriteCommitEntry pending(String tableName, List<byte[]> fragments, String writeMode,
-            CdcSourceIdentity cdcSource) {
+            CdcSourceCommitIdentity cdcSource) {
         byte[] binding = ConnectorWriteBindingFactory.create(
                 catalog(new RecordingMetadata()),
                 new TestOutputHandle(new SchemaTableName("sales", "orders"), writeMode, false))
@@ -121,8 +121,8 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         var metadata = new RecordingMetadata();
         var reconciler = new DefaultWriteCommitReconciler(
                 new InMemoryWriteCommitJournal(), ignored -> catalog(metadata));
-        var source = new CdcSourceIdentity("orders", "checkpoint-1",
-                List.of(new CdcSourceIdentity.OffsetRange("orders", 0, 10, 11)));
+        var source = new CdcSourceCommitIdentity("orders", "checkpoint-1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11)), Optional.empty(), Optional.empty(), Optional.empty());
 
         var outcome = reconciler.reconcile(pending(TABLE, List.of(new byte[]{1}), "MERGE", source), 0L);
 
@@ -149,7 +149,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
     }
 
     @Test
-    void connectorCannotRehydrate_quarantined() {
+    void connectorCannotRehydrateQuarantined() {
         RecordingMetadata md = new RecordingMetadata();
         md.codecUnavailable = true;
         var reconciler = new DefaultWriteCommitReconciler(
@@ -212,7 +212,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
     }
 
     @Test
-    void legacyUnparseableIdentity_quarantined() {
+    void legacyUnparseableIdentityQuarantined() {
         RecordingMetadata md = new RecordingMetadata();
         var reconciler = new DefaultWriteCommitReconciler(
                 new InMemoryWriteCommitJournal(), c -> catalog(md));
@@ -226,7 +226,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
     }
 
     @Test
-    void unknownCatalog_quarantined() {
+    void unknownCatalogQuarantined() {
         var reconciler = new DefaultWriteCommitReconciler(
                 new InMemoryWriteCommitJournal(), c -> null);
 
@@ -255,9 +255,11 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         var execution = org.pangrova.connector.lance.LanceManagedSourceTestExecution.append(directory);
         var accepted = execution.accept();
         var actual = actualCatalog(execution);
-        var intent = execution.intent(); var output = execution.output();
+        var intent = execution.intent();
+        var output = execution.output();
         var binding = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(intent.writeOutputBinding());
-        assertThat(binding.hasLance()).isTrue(); assertThat(binding.getLance().hasBaseSnapshot()).isTrue();
+        assertThat(binding.hasLance()).isTrue();
+        assertThat(binding.getLance().hasBaseSnapshot()).isTrue();
         var decoded = DefaultWriteCommitReconciler.decodeExactHandle(intent, output.targetTable().orElseThrow(), actual);
         assertThat(decoded).usingRecursiveComparison().isEqualTo(output);
         assertThat(actual.getOutputHandleCodec().serialize(decoded)).isEqualTo(actual.getOutputHandleCodec().serialize(output));
@@ -272,7 +274,8 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
     @Test
     void nativeBindingCannotSubstituteAllocationEvenWhenJournalFingerprintMatches() throws Exception {
         var execution = org.pangrova.connector.lance.LanceManagedSourceTestExecution.append(directory);
-        var actual = actualCatalog(execution); var entry = execution.intent();
+        var actual = actualCatalog(execution);
+        var entry = execution.intent();
         var canonical = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding());
         var changed = canonical.toBuilder().setLance(canonical.getLance().toBuilder()
                 .setDatasetUri("file:///warehouse/another-table")).build();
@@ -302,9 +305,13 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
     private ConnectorCatalogHandle actualCatalog(org.pangrova.connector.lance.LanceManagedSourceTestExecution execution) throws Exception {
         var properties = new java.util.Properties();
         try (var input = java.nio.file.Files.newInputStream(execution.databaseConnectionFile(
-                directory.resolve("reconciler-database.properties")))) { properties.load(input); }
-        var dataSource = new org.postgresql.ds.PGSimpleDataSource(); dataSource.setURL(properties.getProperty("url"));
-        dataSource.setUser(properties.getProperty("user")); dataSource.setPassword(properties.getProperty("password"));
+                directory.resolve("reconciler-database.properties")))) {
+            properties.load(input);
+        }
+        var dataSource = new org.postgresql.ds.PGSimpleDataSource();
+        dataSource.setURL(properties.getProperty("url"));
+        dataSource.setUser(properties.getProperty("user"));
+        dataSource.setPassword(properties.getProperty("password"));
         var descriptor = new org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository(dataSource)
                 .getCatalogDescriptor(execution.catalog().getCatalogName()).orElseThrow();
         return new ConnectorCatalogHandle(descriptor, execution.connector());

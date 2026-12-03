@@ -230,7 +230,7 @@ public final class ConfiguredAiProviderRegistry implements AutoCloseable {
 
     private VersionedEmbeddingProvider createEmbedding(AiModelDescriptor model) {
         EmbeddingProvider delegate = factories.require(model.provider(), model.name())
-                .createEmbedding(model, resolveSecret(model));
+                .createEmbedding(model, resolveSecret(model), blobLoaderFor(model));
         Set<AiCapabilityDescriptor> capabilities = capabilitiesFor(
                 model, AiOperation.EMBEDDING);
         return VersionedAiProviders.embedding(
@@ -282,8 +282,10 @@ public final class ConfiguredAiProviderRegistry implements AutoCloseable {
     private Optional<Function<BlobReference, byte[]>> blobLoaderFor(
             AiModelDescriptor model) {
         boolean multimodal = model.capabilities().stream().anyMatch(capability ->
-                capability.operation()
-                        == AiOperation.MULTIMODAL_GENERATION);
+                capability.operation() == AiOperation.MULTIMODAL_GENERATION
+                        || (capability.operation() == AiOperation.EMBEDDING
+                                && capability.modalities().stream().anyMatch(modality ->
+                                        modality != org.pangrova.ai.api.enums.Modality.TEXT)));
         if (!multimodal) {
             return Optional.empty();
         }

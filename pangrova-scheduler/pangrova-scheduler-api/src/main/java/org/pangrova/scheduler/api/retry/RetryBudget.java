@@ -11,7 +11,7 @@ import org.pangrova.common.api.annotation.Experimental;
  *
  * <p>A {@code RetryBudget} is bound to a {@link FaultTolerancePolicy} and governs
  * how aggressively the scheduler retries failed tasks or stages before giving up
- * and failing the query. It describes limits at three granularities:
+ * and failing the query. It describes limits at three granularities:</p>
  * <ul>
  *   <li><b>Per-task:</b> maximum attempts for a single task instance.</li>
  *   <li><b>Per-stage:</b> maximum total task retries across all tasks in one stage.</li>

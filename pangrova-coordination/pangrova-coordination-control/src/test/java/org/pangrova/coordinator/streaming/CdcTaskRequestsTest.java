@@ -67,6 +67,7 @@ class CdcTaskRequestsTest {
                 .setStreamId("stream-1")
                 .setTenantId("tenant-a")
                 .setSourceOwnershipEpoch("epoch-1")
+                .setSourceIncarnation("fixture-physical-source")
                 .setSourceProvider("kafka")
                 .setFormatId("debezium-json")
                 .setTargetTableUuid("00000000-0000-0000-0000-000000000001")

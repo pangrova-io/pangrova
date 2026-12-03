@@ -9,16 +9,12 @@ import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.materialization.api.domain.CommandId;
-import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
-import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.Principal;
-import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.enums.SecurityMode;
 import org.pangrova.materialization.api.domain.TargetLag;
 import org.pangrova.materialization.api.enums.TriggerKind;
-import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.materialization.usecase.CreateMaterialization;
 import org.pangrova.materialization.usecase.DropMaterialization;
 import org.pangrova.materialization.usecase.MaterializationService;
@@ -45,11 +41,11 @@ import org.pangrova.types.value.TypedRow;
  *
  * <p>A materialized view is a kernel object: {@code CREATE} publishes the first
  * generation, {@code REFRESH} recomputes and republishes, {@code ALTER} manages
- * scheduling without touching the definition, and show/describe read only the
- * published read model. Omitting {@code TARGET_LAG} means manual refresh; a
+ * scheduling without touching the definition, and show/describe read one fresh durable status snapshot.
+ * Omitting {@code TARGET_LAG} means manual refresh; a
  * positive lag creates a durable schedule and {@code REFRESH_MODE = AUTO}
  * persists incremental refresh. No statement touches a physical table directly
- * or performs coordinator-side row processing.
+ * or performs coordinator-side row processing.</p>
  */
 public final class KernelMaterializedViewService {
 
@@ -116,7 +112,7 @@ public final class KernelMaterializedViewService {
         var action = statement.action();
         if (action instanceof AlterMaterializedViewAction.Refresh) {
             service.refresh(new RefreshMaterialization(
-                    object, principal, TriggerKind.MANUAL, command(context)));
+                    object, principal, TriggerKind.MANUAL, command(context), java.util.Optional.empty()));
             return result("Materialized View " + object.name() + " refreshed",
                     object.name().toString());
         }
@@ -169,7 +165,7 @@ public final class KernelMaterializedViewService {
         MaterializationId object = object(statement.name(), context);
         Principal principal = MaterializationKernelFactory.principal(context);
         kernels.service(context).refresh(new RefreshMaterialization(
-                object, principal, TriggerKind.MANUAL, command(context)));
+                object, principal, TriggerKind.MANUAL, command(context), java.util.Optional.empty()));
         return result("Materialized View " + object.name() + " refreshed",
                 object.name().toString());
     }
@@ -200,20 +196,8 @@ public final class KernelMaterializedViewService {
      */
     public StatementResult show(ShowMaterializedViewsStatement statement,
             StatementExecutionContext context) {
-        List<TypedRow> rows = kernels.catalog()
-                .listPublished(MaterializationKernelFactory.tenant(context)).stream()
-                .filter(published -> published.kind() == MaterializationKind.MATERIALIZED_VIEW)
-                .filter(published -> kernels.mayRead(context, published.object()))
-                .filter(published -> matchesLike(
-                        published.object().name().toString(), statement.pattern()))
-                .map(published -> scheduleRow(published,
-                        materialization(published.object()), schedule(published.object()))
-                        .putString("published_table", published.physicalTable().qualifiedName())
-                        .build())
-                .toList();
-        return new StatementResult(rows, List.of("mv_name", "tenant_id", "state",
-                "refresh_mode", "schedule_state", "target_lag", "last_refresh_time",
-                "published_table", "revision"), null, StatementCategory.DYNAMIC_TABLE);
+        return kernels.statusReader().published(context, MaterializationKind.MATERIALIZED_VIEW,
+                java.util.Optional.ofNullable(statement.pattern()));
     }
 
     /**
@@ -226,63 +210,7 @@ public final class KernelMaterializedViewService {
     public StatementResult describe(DescribeMaterializedViewStatement statement,
             StatementExecutionContext context) {
         MaterializationId object = object(statement.name(), context);
-        kernels.requireRead(context, object);
-        PublishedMaterialization published = kernels.catalog().findPublished(object)
-                .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
-        TypedRow row = scheduleRow(published,
-                materialization(object), schedule(object))
-                .putString("published_table", published.physicalTable().qualifiedName())
-                .build();
-        return new StatementResult(List.of(row), List.copyOf(row.columnNames()),
-                null, StatementCategory.DYNAMIC_TABLE);
-    }
-
-    private MaterializationObject materialization(MaterializationId object) {
-        return kernels.repository().findObject(object)
-                .orElseThrow(() -> new IllegalStateException(
-                        "materialization " + object.canonicalName() + " has no object header"));
-    }
-
-    private Schedule schedule(MaterializationId object) {
-        return kernels.repository().findSchedule(object)
-                .orElseThrow(() -> new IllegalStateException(
-                        "materialization " + object.canonicalName() + " has no durable schedule"));
-    }
-
-    private static TypedRow.Builder scheduleRow(PublishedMaterialization published,
-            MaterializationObject object, Schedule schedule) {
-        return TypedRow.builder()
-                .putString("mv_name", published.object().name().toString())
-                .putString("tenant_id", published.object().tenant().value())
-                .putString("state", object.state().stateName())
-                .putString("refresh_mode", published.refreshKind().strategyId().value())
-                .putString("schedule_state", schedule.state().name())
-                .putString("target_lag", schedule.targetLag()
-                        .map(lag -> lag.value().toString()).orElse(""))
-                .putString("last_refresh_time", published.publishedAt().toString())
-                .putLong("revision", published.definitionRevision());
-    }
-
-    private static boolean matchesLike(String value, String pattern) {
-        if (pattern == null) {
-            return true;
-        }
-        StringBuilder regex = new StringBuilder();
-        int literalStart = 0;
-        for (int i = 0; i < pattern.length(); i++) {
-            char current = pattern.charAt(i);
-            if (current == '%' || current == '_') {
-                if (i > literalStart) {
-                    regex.append(java.util.regex.Pattern.quote(pattern.substring(literalStart, i)));
-                }
-                regex.append(current == '%' ? ".*" : ".");
-                literalStart = i + 1;
-            }
-        }
-        if (literalStart < pattern.length()) {
-            regex.append(java.util.regex.Pattern.quote(pattern.substring(literalStart)));
-        }
-        return value.matches(regex.toString());
+        return kernels.describeStatus(context, MaterializationKind.MATERIALIZED_VIEW, object);
     }
 
     private static MaterializationId object(Identifier name, StatementExecutionContext context) {

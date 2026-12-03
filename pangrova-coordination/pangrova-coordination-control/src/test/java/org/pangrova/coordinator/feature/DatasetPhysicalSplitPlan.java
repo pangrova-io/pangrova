@@ -1,0 +1,446 @@
+package org.pangrova.coordinator.feature;
+
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.InvalidProtocolBufferException;
+import com.google.protobuf.Message;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.regex.Pattern;
+import java.util.TreeMap;
+import java.util.function.Function;
+import java.util.function.Consumer;
+import org.pangrova.connector.api.metadata.ConnectorSplit;
+import org.pangrova.connector.api.enums.FileGranularity;
+import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
+import org.pangrova.coordinator.query.execution.split.SplitFetcher;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.query.api.session.QuerySession;
+
+/**
+ * Content-addressed preparation of a narrow stable physical plan. A content commitment is not a
+ * provider lease: dispatch must independently enforce every exact object revision in the actual reader.
+ * No public stable-split capability is registered.
+ */
+@Internal
+public final class DatasetPhysicalSplitPlan {
+    static final String ORDER = "physical-locator-asc-v1";
+    private static final int MAX_SPLITS = SplitPlanningBudget.DEFAULT_MAX_SPLITS;
+    private static final int MAX_DESCRIPTOR_DEPTH = 48;
+    private static final int MAX_DESCRIPTOR_BYTES = 256 * 1024;
+    private static final long MAX_PLAN_BYTES = 64L * 1024 * 1024;
+
+    /** The admitted provider revision travels inside the canonical Native descriptor, not as a sidecar-only hint. */
+    public record QualifiedFile(GenerationSplit encoded, ExactObjectRevision revision) {
+        public QualifiedFile(DataSplit descriptor, ExactObjectRevision revision) {
+            this(qualify(descriptor, revision), revision);
+        }
+
+        public QualifiedFile {
+            Objects.requireNonNull(encoded);
+            Objects.requireNonNull(revision);
+            if (encoded.canonicalSplitBase64().length() > MAX_DESCRIPTOR_BYTES * Character.BYTES) {
+                throw new IllegalArgumentException("Oversized encoded physical split");
+            }
+            DataSplit descriptor = parse(encoded);
+            // Restored execution bytes must already contain the exact receipt;
+            // never silently upgrade a path-only descriptor after its commitment.
+            if (!revision.equals(ExactSourceReadContract.require(descriptor))) {
+                throw new IllegalArgumentException("Physical split receipt differs from its retained revision");
+            }
+            if (!encoded.dataObjectId().equals(descriptor.getDataObjectId())
+                    || !Arrays.equals(encoded.canonicalSplitBytes(), canonical(descriptor))) {
+                throw new IllegalArgumentException("Physical split bytes are not canonical");
+            }
+        }
+
+        private static GenerationSplit qualify(DataSplit descriptor, ExactObjectRevision revision) {
+            var exact = ExactSourceReadContract.attach(descriptor, revision);
+            return GenerationSplit.of(exact.getDataObjectId(), canonical(exact));
+        }
+
+        /** Decode independent immutable execution bytes; the plan owns no live plugin or builder. */
+        public DataSplit descriptor() { return parse(encoded); }
+
+        private static DataSplit parse(GenerationSplit encoded) {
+            try {
+                return DataSplit.parseFrom(encoded.canonicalSplitBytes());
+            } catch (InvalidProtocolBufferException failure) {
+                throw new IllegalArgumentException("Invalid physical split descriptor", failure);
+            }
+        }
+    }
+
+    /** Testable exact logical context issued only from an already-authorized, retained Dataset version. */
+    record Context(String manifestSha256, String schemaSha256, String planSha256,
+            String qualifiedSource, String snapshot, String sourceIdentity, String catalogSha256,
+            String storageScopeSha256) {
+        Context {
+            for (String digest : List.of(manifestSha256, schemaSha256, planSha256, catalogSha256,
+                    storageScopeSha256)) {
+                if (!Sha256Digests.isSha256Hex(digest)) throw new IllegalArgumentException("Missing exact digest");
+            }
+            if (qualifiedSource == null || qualifiedSource.isBlank() || snapshot == null || snapshot.isBlank()
+                    || sourceIdentity == null || sourceIdentity.isBlank()) {
+                throw new IllegalArgumentException("Missing physical source selection");
+            }
+        }
+    }
+
+    /** Only the returned opaque SHA token identifies a member; descriptors never come back from a client. */
+    public record Member(String id, QualifiedFile file) {}
+
+    /**
+     * Application-confirmed progress in one exact immutable plan member, not a server receipt or authorization.
+     * Physical gaps are allowed; there is no global row offset. A short confirmed page exhausts the member.
+     */
+    public record Checkpoint(String planSha256, String memberId, long confirmedPosition, boolean exhausted) {
+        private static final String PREFIX = "physical-locator-checkpoint-v1:";
+        private static final Pattern TOKEN = Pattern.compile(PREFIX
+                + "([0-9a-f]{64}):([0-9a-f]{64}):(-1|0|[1-9][0-9]{0,18}):([01])");
+
+        /** Preserve the existing private start/position constructor as a non-exhausted checkpoint. */
+        public Checkpoint(String planSha256, String memberId, long confirmedPosition) {
+            this(planSha256, memberId, confirmedPosition, false);
+        }
+
+        public Checkpoint {
+            if (!Sha256Digests.isSha256Hex(planSha256) || !Sha256Digests.isSha256Hex(memberId)
+                    || confirmedPosition < -1) {
+                throw new IllegalArgumentException("Invalid physical Dataset checkpoint");
+            }
+        }
+
+        /** Canonical opaque token shared with the Python storage client; contains no read ticket or credentials. */
+        public String token() {
+            return PREFIX + planSha256 + ":" + memberId + ":" + confirmedPosition + ":" + (exhausted ? "1" : "0");
+        }
+
+        /** Restore only the exact canonical token version, never a permissive or path-based selector. */
+        public static Checkpoint fromToken(String token) {
+            if (token == null) throw new IllegalArgumentException("Missing physical Dataset checkpoint");
+            var match = TOKEN.matcher(token);
+            if (!match.matches()) throw new IllegalArgumentException("Invalid physical Dataset checkpoint token");
+            return new Checkpoint(match.group(1), match.group(2), Long.parseLong(match.group(3)),
+                    "1".equals(match.group(4)));
+        }
+    }
+
+    private final Context context;
+    private final String sha256;
+    private final List<Member> members;
+
+    private DatasetPhysicalSplitPlan(Context context, String sha256, List<Member> members) {
+        this.context = context;
+        this.sha256 = sha256;
+        this.members = List.copyOf(members);
+    }
+
+    public String sha256() { return sha256; }
+
+    public List<Member> members() { return members; }
+
+    /**
+     * Reuse the ordinary guarded split enumeration; the exact revision resolver must return independently
+     * admitted immutable membership receipts, never infer versions from a current object HEAD.
+     * This prepares descriptors only; the normal Dataset read lifetime still owns any future dispatch.
+     */
+    public static DatasetPhysicalSplitPlan prepare(TrainingDatasetLifecycleStore.Version version,
+            QuerySession guarded, AuthorizedRelation relation, CatalogRegistry registry, ObjectLocation route,
+            Function<DataSplit, ExactObjectRevision> acceptedRevision, Instant now) {
+        var fence = guarded.snapshotReadFence().orElseThrow(
+                () -> new IllegalStateException("Dataset split plan requires its admitted query fence"));
+        var context = context(version, fence, route, now);
+        RetainedScanEvidence.requireComplete(fence, relation.sources());
+        requireCompilation(context, relation);
+        return prepareIncrementally(context, route, MAX_PLAN_BYTES, visitor ->
+                SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
+                        relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor), acceptedRevision);
+    }
+
+    private static Context context(TrainingDatasetLifecycleStore.Version version,
+            QuerySession.SnapshotReadFence fence, ObjectLocation route, Instant now) {
+        var definition = version.definition();
+        if (version.state() != TrainingDatasetState.PUBLISHED
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                || definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || !definition.retentionUntil().isAfter(now) || !"ICEBERG".equals(definition.source().format())) {
+            throw new IllegalStateException("Dataset source is not qualified for physical locator pages");
+        }
+        if (fence.sourceCount() != 1 || !definition.source().id().equals(fence.source())
+                || !definition.source().snapshot().equals(Long.toString(fence.snapshot()))
+                || !definition.sourceCatalogSha256().equals(fence.catalogSha256())
+                || !version.snapshot().orElseThrow().sourceReadIdentity().equals(fence.sourceIdentity())) {
+            throw new IllegalStateException("Dataset split plan differs from its immutable source selection");
+        }
+        return new Context(version.snapshot().orElseThrow().manifestSha256(), definition.outputSchemaSha256(),
+                fence.planSha256(), fence.source(), definition.source().snapshot(), fence.sourceIdentity(),
+                fence.catalogSha256(), route.revisionScopeSha256());
+    }
+
+    /** Exact prepared page, still awaiting a version-specific Native reader and normal admitted execution. */
+    public record PreparedPage(Member member, Checkpoint from, byte[] planBytes) {
+        public PreparedPage {
+            Objects.requireNonNull(member);
+            Objects.requireNonNull(from);
+            planBytes = planBytes.clone();
+        }
+        @Override public byte[] planBytes() { return planBytes.clone(); }
+    }
+
+    /** Recheck the exact protected plan before forming the next bounded physical page. */
+    public PreparedPage preparePage(Checkpoint from, AuthorizedRelation current, int maxRows) {
+        var member = requireCheckpoint(from);
+        if (from.exhausted()) throw new IllegalStateException("Physical Dataset checkpoint member is exhausted");
+        requireCompilation(context, current);
+        return new PreparedPage(member, from,
+                PhysicalLocatorPagePlan.create(current, from.confirmedPosition(), maxRows));
+    }
+
+    private static void requireCompilation(Context context, AuthorizedRelation relation) {
+        if (relation.sources().size() != 1 || !relation.splitIndependent()
+                || relation.stageGraph().stages().size() != 1 || !relation.stageGraph().transfers().isEmpty()
+                || !context.planSha256().equals(Sha256Digests.sha256Hex(relation.planBytes()))) {
+            throw new IllegalStateException("Dataset protected locator plan differs from immutable definition");
+        }
+        var source = relation.sources().get(0);
+        var selection = source.readBinding().orElseThrow();
+        if (!context.qualifiedSource().equals(source.qualifiedName())
+                || !context.sourceIdentity().equals(selection.sourceIdentity()) || selection.snapshotId().isEmpty()
+                || !context.snapshot().equals(Long.toString(selection.snapshotId().orElseThrow()))) {
+            throw new IllegalStateException("Dataset locator source differs from its admitted selection");
+        }
+    }
+
+    @FunctionalInterface
+    interface SplitEnumeration {
+        void visit(Consumer<ConnectorSplit> visitor);
+    }
+
+    /** Own one bounded accumulator; a failed visit/close cannot expose even a partial plan. */
+    static DatasetPhysicalSplitPlan prepareIncrementally(Context context, ObjectLocation route, long maxBytes,
+            SplitEnumeration enumeration, Function<DataSplit, ExactObjectRevision> acceptedRevision) {
+        Objects.requireNonNull(enumeration, "split enumeration");
+        Objects.requireNonNull(acceptedRevision, "accepted revision resolver");
+        var plan = new Accumulator(context, route, maxBytes);
+        enumeration.visit(file -> {
+            try {
+                plan.requireCapacity();
+                var descriptor = CanonicalConnectorSplit.from(file);
+                plan.add(new QualifiedFile(descriptor, acceptedRevision.apply(descriptor)));
+            } catch (RuntimeException | Error failure) {
+                plan.fail();
+                throw failure;
+            }
+        });
+        return plan.finish();
+    }
+
+    static DatasetPhysicalSplitPlan prepare(Context context, ObjectLocation route, List<QualifiedFile> files) {
+        if (files.size() > MAX_SPLITS) throw new IllegalArgumentException("Physical split plan exceeds its bound");
+        var plan = new Accumulator(context, route, MAX_PLAN_BYTES);
+        for (var file : files) plan.add(file);
+        return plan.finish();
+    }
+
+    private static final class Accumulator {
+        private final Context context;
+        private final ObjectLocation route;
+        private final long limit;
+        private final TreeMap<String, QualifiedFile> ordered = new TreeMap<>();
+        private final HashSet<String> keys = new HashSet<>();
+        private long bytes;
+        private boolean failed;
+
+        private Accumulator(Context context, ObjectLocation route, long limit) {
+            if (!ExactSourceReadContract.REVISION_PROFILE.equals(route.profile().name())
+                    || !context.storageScopeSha256().equals(route.revisionScopeSha256())) {
+                throw new IllegalArgumentException("Physical split route differs from its ordinary exact source scope");
+            }
+            if (limit <= 0 || limit > MAX_PLAN_BYTES) {
+                throw new IllegalArgumentException("Invalid physical split plan byte bound");
+            }
+            this.context = context;
+            this.route = route;
+            this.limit = limit;
+        }
+
+        void fail() { failed = true; }
+
+        void requireCapacity() {
+            if (failed) throw new IllegalStateException("Physical split plan has a failed qualification");
+            if (ordered.size() >= MAX_SPLITS) {
+                throw new IllegalArgumentException("Physical split plan exceeds its bound");
+            }
+        }
+
+        void add(QualifiedFile file) {
+            requireCapacity();
+            requireQualified(context, route, file);
+            long cost = (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
+                    + utf8(file.revision().objectKey()).length + utf8(file.revision().versionId()).length;
+            if (cost > limit - bytes || !keys.add(file.revision().objectKey())) {
+                throw new IllegalArgumentException("Physical split plan is oversized or repeats an object");
+            }
+            bytes += cost;
+            var hash = Sha256Digests.sha256();
+            field(hash, "dataset-physical-member-v2");
+            field(hash, context.manifestSha256());
+            field(hash, file.revision().provider().name());
+            field(hash, file.revision().scopeSha256());
+            field(hash, file.revision().objectKey());
+            field(hash, file.revision().versionId());
+            field(hash, Long.toString(file.revision().sizeBytes()));
+            field(hash, file.encoded().canonicalSplitBytes());
+            if (ordered.put(hex(hash), file) != null) throw new IllegalArgumentException("Duplicate physical split");
+        }
+
+        DatasetPhysicalSplitPlan finish() {
+            if (failed) throw new IllegalStateException("Physical split plan has a failed qualification");
+            var hash = Sha256Digests.sha256();
+            for (String value : List.of("dataset-physical-plan-v2", ORDER, context.manifestSha256(),
+                    context.schemaSha256(), context.planSha256(), context.qualifiedSource(), context.snapshot(),
+                    context.sourceIdentity(), context.catalogSha256(), context.storageScopeSha256(),
+                    Integer.toString(ordered.size()))) {
+                field(hash, value);
+            }
+            var members = new ArrayList<Member>(ordered.size());
+            ordered.forEach((id, file) -> {
+                field(hash, id);
+                members.add(new Member(id, file));
+            });
+            return new DatasetPhysicalSplitPlan(context, hex(hash), members);
+        }
+    }
+
+    /** The first canonical member, or no work for a completely empty exact plan. */
+    public Optional<Checkpoint> begin() {
+        return initialMember(0);
+    }
+
+    /**
+     * Resume an application-confirmed checkpoint only in the same complete immutable plan. A confirmed
+     * exhausted member advances to the next canonical member; the final one has no further read.
+     * This performs no I/O and never authorizes a source or asserts prior member consumption.
+     */
+    public Optional<Checkpoint> resume(Checkpoint checkpoint) {
+        int index = requireMemberIndex(checkpoint);
+        return checkpoint.exhausted() ? initialMember(index + 1) : Optional.of(checkpoint);
+    }
+
+    private Optional<Checkpoint> initialMember(int index) {
+        if (index >= members.size()) return Optional.empty();
+        return Optional.of(new Checkpoint(sha256, members.get(index).id(), -1));
+    }
+
+    /** Resolve an opaque member only inside the exact complete plan carried by the checkpoint. */
+    public Member requireCheckpoint(Checkpoint checkpoint) {
+        return members.get(requireMemberIndex(checkpoint));
+    }
+
+    private int requireMemberIndex(Checkpoint checkpoint) {
+        if (!sha256.equals(checkpoint.planSha256())) {
+            throw new IllegalStateException("Checkpoint belongs to another Dataset plan");
+        }
+        int low = 0;
+        int high = members.size() - 1;
+        while (low <= high) {
+            int mid = low + (high - low) / 2;
+            var member = members.get(mid);
+            int order = member.id().compareTo(checkpoint.memberId());
+            if (order == 0) return mid;
+            if (order < 0) {
+                low = mid + 1;
+            } else {
+                high = mid - 1;
+            }
+        }
+        throw new IllegalStateException("Checkpoint does not address an admitted member");
+    }
+
+    private static void requireQualified(Context context, ObjectLocation route, QualifiedFile file) {
+        var split = file.descriptor();
+        var revision = file.revision();
+        if (!"iceberg".equals(split.getConnectorId()) || !context.qualifiedSource().equals(split.getSourceId())
+                || !context.snapshot().equals(split.getSourceSnapshot()) || !split.hasCatalog()
+                || !"iceberg".equals(split.getCatalog().getConnectorProvider())
+                || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))
+                || !context.storageScopeSha256().equals(revision.scopeSha256())) {
+            throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");
+        }
+        // Shape, snapshot mode and immutable object length are already enforced
+        // by the shared protocol contract in QualifiedFile.
+        String provider = revision.provider().name().toLowerCase(java.util.Locale.ROOT);
+        var uri = StorageObjectScope.canonical(provider, split.getOpaqueLocation());
+        route.requireRevisionPath(revision.provider(), revision);
+        if (!route.profile().bucket().equals(uri.getHost())
+                || !uri.getPath().substring(1).equals(revision.objectKey())) {
+            throw new IllegalArgumentException("Exact revision does not address the physical split object");
+        }
+    }
+
+    private static byte[] canonical(DataSplit split) {
+        if (split.getSerializedSize() > MAX_DESCRIPTOR_BYTES || !known(split, 0)) {
+            throw new IllegalArgumentException("Unsupported physical split descriptor bytes");
+        }
+        byte[] bytes = new byte[split.getSerializedSize()];
+        var out = CodedOutputStream.newInstance(bytes);
+        out.useDeterministicSerialization();
+        try {
+            split.writeTo(out);
+            out.checkNoSpaceLeft();
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+        return bytes;
+    }
+
+    private static boolean known(Message value, int depth) {
+        if (depth > MAX_DESCRIPTOR_DEPTH || !value.getUnknownFields().asMap().isEmpty()) return false;
+        for (Object field : value.getAllFields().values()) {
+            if (field instanceof Message nested && !known(nested, depth + 1)) return false;
+            if (field instanceof List<?> entries) {
+                for (Object entry : entries) {
+                    if (entry instanceof Message nested && !known(nested, depth + 1)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static void field(MessageDigest hash, String value) {
+        field(hash, utf8(value));
+    }
+    private static byte[] utf8(String value) { return value.getBytes(StandardCharsets.UTF_8); }
+
+    private static void field(MessageDigest hash, byte[] bytes) {
+        hash.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+        hash.update(bytes);
+    }
+    private static String hex(MessageDigest hash) { return HexFormat.of().formatHex(hash.digest()); }
+}

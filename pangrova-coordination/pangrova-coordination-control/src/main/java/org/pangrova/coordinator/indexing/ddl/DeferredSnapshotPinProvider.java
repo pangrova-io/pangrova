@@ -9,6 +9,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinReference;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.build.ScalarSnapshotPinLifecycle;
 import org.pangrova.persistence.indexing.api.metadata.ScalarSnapshotPins.ScalarPin;
@@ -43,12 +44,27 @@ public final class DeferredSnapshotPinProvider implements ScalarSnapshotPinLifec
         String indexId = owner.indexId();
         indexes.withIndexLifecycleLock(indexId, () -> {
             var descriptor = requireDescriptor(indexId);
+            if (!IndexDdlExecutor.requiresNativeArtifact(descriptor.indexType())) {
+                throw new IllegalArgumentException("Scalar construction pin requires its selected physical owner");
+            }
+            requireProvider(catalog, schema, table, descriptor).pinSnapshot(catalog, schema, table, snapshot, owner);
+        });
+    }
+
+    @Override
+    public void pinScalarSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
+        Objects.requireNonNull(physicalOwner, "physicalOwner");
+        indexes.withIndexLifecycleLock(owner.indexId(), () -> {
+            var descriptor = requireDescriptor(owner.indexId());
+            if (IndexDdlExecutor.requiresNativeArtifact(descriptor.indexType())) {
+                throw new IllegalArgumentException("Native pin uses its generation owner ledger");
+            }
             var provider = requireProvider(catalog, schema, table, descriptor);
-            if (!IndexDdlExecutor.requiresNativeArtifact(descriptor.indexType())
-                    && !indexes.reserveScalarSnapshotPin(descriptor, snapshot, owner, Instant.now())) {
+            if (!indexes.reserveScalarSnapshotPin(descriptor, snapshot, owner, physicalOwner, Instant.now())) {
                 throw new IllegalStateException("Scalar snapshot pin attempt is no longer reserved: " + owner.id());
             }
-            provider.pinSnapshot(catalog, schema, table, snapshot, owner);
+            provider.pinScalarSnapshot(catalog, schema, table, snapshot, owner, physicalOwner);
         });
     }
 
@@ -57,31 +73,28 @@ public final class DeferredSnapshotPinProvider implements ScalarSnapshotPinLifec
                               SnapshotPinOwner owner) {
         var descriptor = requireDescriptor(owner.indexId());
         var provider = requireProvider(catalog, schema, table, descriptor);
-        if (builds != null && descriptor.indexType().requiresNativeArtifact()) {
-            var intent = builds.findSnapshotPin(descriptor.tenantId(), owner.id());
-            if (intent.isPresent()) {
-                if (!intent.get().sourceSnapshot().equals(snapshot)) {
-                    throw new IllegalStateException("Native snapshot pin differs from its durable source snapshot");
-                }
-                releaseDurablePin(descriptor, intent.get(), provider, catalog, schema, table, snapshot, owner);
-                return;
+        if (IndexDdlExecutor.requiresNativeArtifact(descriptor.indexType())) {
+            if (builds == null) {
+                throw new IllegalStateException("Native snapshot pin requires its durable owner ledger");
             }
-        }
-        if (!IndexDdlExecutor.requiresNativeArtifact(descriptor.indexType())) {
-            var scalar = indexes.findScalarSnapshotPin(owner);
-            if (scalar.isPresent()) {
-                ScalarPin pin = scalar.orElseThrow();
-                requireExactScalarScope(pin, descriptor, snapshot);
-                if ("RELEASED".equals(pin.state())) {
-                    return;
-                }
-                ScalarPin claimed = indexes.claimScalarSnapshotPinCleanup(owner, Instant.now()).orElseThrow(
-                        () -> new IllegalStateException("Scalar snapshot pin lacks durable drain/terminal proof"));
-                releaseClaimedScalarPin(claimed, provider);
-                return;
+            var intent = builds.findSnapshotPin(descriptor.tenantId(), owner.id()).orElseThrow(
+                    () -> new IllegalStateException("Native snapshot pin has no durable owner: " + owner.id()));
+            if (!intent.sourceSnapshot().equals(snapshot)) {
+                throw new IllegalStateException("Native snapshot pin differs from its durable source snapshot");
             }
+            releaseDurablePin(descriptor, intent, provider, catalog, schema, table, snapshot, owner);
+            return;
         }
-        provider.unpinSnapshot(catalog, schema, table, snapshot, owner);
+        ScalarPin pin = indexes.findScalarSnapshotPin(owner).orElseThrow(
+                () -> new IllegalStateException("Scalar snapshot pin has no durable owner: " + owner.id()));
+        requireExactScalarScope(pin, descriptor, snapshot);
+        PhysicalSourceOwner physicalOwner = requirePhysicalOwner(pin);
+        if ("RELEASED".equals(pin.state())) {
+            return;
+        }
+        ScalarPin claimed = indexes.claimScalarSnapshotPinCleanup(owner, physicalOwner, Instant.now()).orElseThrow(
+                () -> new IllegalStateException("Scalar snapshot pin lacks durable drain/terminal proof"));
+        releaseClaimedScalarPin(claimed, provider);
     }
 
     @Override
@@ -102,7 +115,8 @@ public final class DeferredSnapshotPinProvider implements ScalarSnapshotPinLifec
                     if (!stillLeader.getAsBoolean()) {
                         return;
                     }
-                    var pin = indexes.claimScalarSnapshotPinCleanup(candidate.owner(), Instant.now());
+                    var pin = indexes.claimScalarSnapshotPinCleanup(
+                            candidate.owner(), requirePhysicalOwner(candidate), Instant.now());
                     if (pin.isPresent()) {
                         ScalarPin claimed = pin.orElseThrow();
                         var descriptor = requireDescriptor(claimed.owner().indexId());
@@ -125,9 +139,16 @@ public final class DeferredSnapshotPinProvider implements ScalarSnapshotPinLifec
     }
 
     private void releaseClaimedScalarPin(ScalarPin pin, SnapshotPinProvider provider) {
-        provider.unpinSnapshot(pin.catalog(), pin.schema(), pin.table(), pin.snapshot(), pin.owner());
-        indexes.markScalarSnapshotPinReleased(pin.owner(), pin.snapshot(), Instant.now());
+        var physicalOwner = requirePhysicalOwner(pin);
+        provider.unpinScalarSnapshot(pin.catalog(), pin.schema(), pin.table(),
+                pin.snapshot(), pin.owner(), physicalOwner);
+        indexes.markScalarSnapshotPinReleased(pin.owner(), pin.snapshot(), physicalOwner, Instant.now());
         LOG.info("event=scalar_snapshot_pin_released owner={} snapshot={}", pin.owner().id(), pin.snapshot());
+    }
+
+    private static PhysicalSourceOwner requirePhysicalOwner(ScalarPin pin) {
+        return pin.physicalOwner().orElseThrow(() ->
+                new IllegalStateException("Scalar snapshot pin has no original physical owner evidence"));
     }
 
     private static void requireExactScalarScope(ScalarPin pin,

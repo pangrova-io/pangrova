@@ -7,6 +7,19 @@ use crate::canonical::pangrova::protocol::v2::{
     CatalogExecutionBinding, ObjectStoreExecutionBinding as Binding,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PublishedFormat { Iceberg, Paimon }
+
+impl PublishedFormat {
+    pub(crate) fn connector(self) -> &'static str {
+        match self { Self::Iceberg => "iceberg", Self::Paimon => "paimon" }
+    }
+
+    fn revision_profile(self) -> &'static str {
+        match self { Self::Iceberg => "iceberg-warehouse", Self::Paimon => "paimon-retained-source-v1" }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StorageContext {
     catalog: CatalogExecutionBinding,
@@ -38,6 +51,11 @@ impl StorageContext {
             Binding::decode(bytes).map_err(|_| "Malformed Worker-local storage binding")?;
         if binding.catalog.is_none() || binding.tenant_id.trim().is_empty() {
             return Err("Worker-local storage binding requires catalog and tenant".into());
+        }
+        // A typed OSS binding is not an S3 or local binding. Keep this closed until
+        // the native OSS provider can honor the same scoped version/range contract.
+        if binding.oss.is_some() || binding.warehouse_uri.starts_with("oss://") {
+            return Err("Native OSS storage is not supported".into());
         }
         normalized(&binding.warehouse_uri)?;
         let mut options = HashMap::new();
@@ -115,7 +133,73 @@ impl StorageContext {
         Ok(())
     }
 
+    /// The source scope is the original literal provider namespace, not a credential.
+    /// Match the canonical ObjectLocation route proof independently at the C ABI.
+    pub(crate) fn require_source_revision_scope(&self, dataset_uri: &str, scope: &[u8]) -> Result<(), String> {
+        if scope.is_empty() { return Ok(()); } // historical source authority
+        self.require_uri(dataset_uri, None)?;
+        self.require_exact_scope("managed-source-v2", dataset_uri, scope)
+    }
+
+    // The profile and its root are fixed by the original receipt authority.
+    // Initially qualify only literal path-style S3 origins. The custom SDK's
+    // virtual-host endpoint semantics and Native OSS need independent proof.
+    pub(crate) fn require_file_revision_scope(&self, uri: &str, scope: &[u8], publication: Option<(PublishedFormat, &str)>)
+            -> Result<(), String> {
+        self.require_uri(uri, None)?;
+        if scope.len() != 32 || uri.contains('%') || !uri.starts_with("s3://")
+            || self.options.get("aws_virtual_hosted_style_request").map(String::as_str) != Some("false") {
+            return Err("Ordinary exact read requires its canonical path-style S3 route".into());
+        }
+        let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact source endpoint")?;
+        let origin = url::Url::parse(endpoint).map_err(|_| "Invalid exact source endpoint")?;
+        if origin.path() != "/" || endpoint.ends_with('/') || origin.host().is_none()
+            || !origin.username().is_empty() || origin.password().is_some()
+            || origin.query().is_some() || origin.fragment().is_some() {
+            return Err("Ordinary exact read requires a literal S3 origin".into());
+        }
+        match publication {
+            Some((format, root)) => {
+                self.require_uri(root, None)?;
+                if root.ends_with('/') || !uri.strip_prefix(root).is_some_and(|suffix|
+                    suffix.starts_with('/') && suffix.len() > 1 && !suffix.contains("//")) {
+                    return Err("File is outside its original publication root".into());
+                }
+                self.require_exact_scope(format.revision_profile(), root, scope)
+            }
+            None => self.require_exact_scope("ordinary-source-file-v1", &self.warehouse, scope),
+        }
+    }
+
+    fn require_exact_scope(&self, profile: &str, root_uri: &str, scope: &[u8]) -> Result<(), String> {
+        let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact source endpoint")?;
+        let region = self.options.get("aws_region").ok_or("Missing exact source region")?;
+        let path_style = match self.options.get("aws_virtual_hosted_style_request").map(String::as_str) {
+            Some("true") => "false", Some("false") => "true",
+            _ => return Err("Missing exact source path style".into()),
+        };
+        crate::exact_version_range::require_s3_scope(profile, root_uri, endpoint, region, path_style, scope)
+    }
+
+    pub(crate) async fn open_exact_version_reader(&self, uri: &str, version: &str, size: u64)
+            -> Result<crate::exact_version_range::ExactVersionReader, String> {
+        let (store, path) = self.artifact_s3(uri)?;
+        let region = self.options.get("aws_region").ok_or("Missing exact object region")?;
+        crate::exact_version_range::ExactVersionReader::s3(&store, &path, region, version, size).await
+    }
+
     pub(crate) fn versioned_s3(&self, dataset_uri: &str, tenant: &str)
+            -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
+        self.s3_backend(dataset_uri, tenant, false)
+    }
+
+    // A task's bounded admission must not silently fund SDK payload retries.
+    pub(crate) fn artifact_s3(&self, uri: &str)
+            -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
+        self.s3_backend(uri, &self.tenant, true)
+    }
+
+    fn s3_backend(&self, dataset_uri: &str, tenant: &str, artifact: bool)
             -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
         self.require_uri(dataset_uri, Some(tenant))?;
         let uri = url::Url::parse(dataset_uri).map_err(|_| "Invalid versioned S3 dataset URI")?;
@@ -125,6 +209,10 @@ impl StorageContext {
             .with_bucket_name(uri.host_str().ok_or("Missing versioned S3 bucket")?);
         for (key, value) in &self.options {
             builder = builder.with_config(key.parse().map_err(|_| "Invalid Worker S3 option")?, value);
+        }
+        if artifact {
+            builder = builder.with_conditional_put(object_store::aws::S3ConditionalPut::ETagMatch)
+                .with_retry(object_store::RetryConfig { max_retries: 0, ..Default::default() });
         }
         Ok((builder.build().map_err(|e| e.to_string())?, base))
     }
@@ -213,7 +301,42 @@ mod tests {
             tenant_id: "tenant-a".into(),
             warehouse_uri: warehouse.into(),
             s3: None,
+            oss: None,
         }
+    }
+
+    #[test]
+    fn exact_managed_source_scope_matches_shared_filesystem_golden() {
+        let mut value = binding("s3://bucket/warehouse");
+        value.s3 = Some(S3Settings { endpoint: "https://localhost:9000".into(),
+            region: "us-east-1".into(), path_style_access: true, tls_enabled: true,
+            access_key: "fixture".into(), secret_key: "fixture-secret".into(), ..Default::default() });
+        let storage = StorageContext::decode(&value.encode_to_vec()).unwrap();
+        let scope = (0..64).step_by(2).map(|offset| u8::from_str_radix(
+            &"56aaf95b6811e83b88dbb1dad273dca29b8f865825ea433be3049c6b9a46804c"[offset..offset+2], 16).unwrap())
+            .collect::<Vec<_>>();
+        storage.require_source_revision_scope("s3://bucket/warehouse/table.lance", &scope).unwrap();
+        assert!(storage.require_source_revision_scope("s3://bucket/warehouse/other", &scope).is_err());
+        value.s3.as_mut().unwrap().region = "us-west-1".into();
+        let changed = StorageContext::decode(&value.encode_to_vec()).unwrap();
+        assert!(changed.require_source_revision_scope("s3://bucket/warehouse/table.lance", &scope).is_err());
+        assert!(changed.require_source_revision_scope("s3://bucket/warehouse/table.lance", &[]).is_ok());
+    }
+
+    #[test]
+    fn rejects_oss_even_when_another_provider_is_present() {
+        for uri in ["/warehouse", "s3://bucket/warehouse", "oss://bucket/warehouse"] {
+            let mut value = binding(uri);
+            value.oss = Some(Default::default());
+            for s3 in [None, Some(S3Settings::default())] {
+                value.s3 = s3;
+                assert_eq!(
+                    StorageContext::decode(&value.encode_to_vec()).err().as_deref(),
+                    Some("Native OSS storage is not supported")
+                );
+            }
+        }
+        assert!(StorageContext::decode(&binding("oss://bucket/warehouse").encode_to_vec()).is_err());
     }
 
     #[test]

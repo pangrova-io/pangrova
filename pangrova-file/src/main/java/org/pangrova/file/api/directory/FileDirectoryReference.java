@@ -6,11 +6,12 @@ import java.util.UUID;
 
 import org.pangrova.common.api.annotation.Experimental;
 
-/** Immutable namespace identity and definition revision for a directory scan. */
+/** Exact Stage definition and published directory observation generation. */
 @Experimental
-public record FileDirectoryReference(UUID spaceId, Instant definitionRevision) {
+public record FileDirectoryReference(UUID spaceId, Instant definitionRevision, UUID generationId) {
     public FileDirectoryReference {
         Objects.requireNonNull(spaceId, "spaceId");
         Objects.requireNonNull(definitionRevision, "definitionRevision");
+        Objects.requireNonNull(generationId, "generationId");
     }
 }

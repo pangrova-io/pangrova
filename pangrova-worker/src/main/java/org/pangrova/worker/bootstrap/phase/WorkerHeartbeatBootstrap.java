@@ -104,7 +104,8 @@ public final class WorkerHeartbeatBootstrap {
                         refs.taskManager().workerExecutionIdentity(),
                         config.shuffleMode() == org.pangrova.config.enums.ShuffleMode.REMOTE
                                 ? config.resourceConfig().shuffleProvider().id() : null,
-                        refs.taskManager().cdcIngestSupported());
+                        refs.taskManager().cdcIngestSupported(),
+                        refs.httpServer() == null ? null : refs.httpServer().stagePreparationCapability().orElse(null));
         long coordinatorEpoch;
         try {
             coordinatorEpoch = attemptRegistration(client, request, config);

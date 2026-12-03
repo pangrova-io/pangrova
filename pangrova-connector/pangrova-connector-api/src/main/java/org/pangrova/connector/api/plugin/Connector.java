@@ -88,7 +88,7 @@ public interface Connector {
      *
      * <p>Connectors that cannot prove snapshot identity must keep the default
      * empty value; the kernel then rejects materializations that read them
-     * instead of planning against a movable current snapshot.
+     * instead of planning against a movable current snapshot.</p>
      *
      * @return source contract, or empty if the connector cannot serve one
      */
@@ -132,8 +132,9 @@ public interface Connector {
 
     /**
      * Shuts down this connector and releases any held resources.
-     *
-     * <p>The default implementation is a no-op.</p>
+     * <p>A failed invocation leaves cleanup ownership with the caller. Implementations
+     * must permit a sequential retry and preserve progress on resources already closed.
+     * The default implementation is a no-op.</p>
      */
     default void shutdown() {
     }

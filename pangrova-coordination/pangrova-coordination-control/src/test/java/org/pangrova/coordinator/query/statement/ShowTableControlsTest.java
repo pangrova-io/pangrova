@@ -6,6 +6,16 @@ import org.pangrova.metadata.testinfra.TestCatalogRegistry;
 
 import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.coordinator.query.execution.dispatch.task.ShowTableControlsTask;
+import org.pangrova.coordinator.result.CoordinatorResultBuffer;
+import org.pangrova.coordinator.result.CoordinatorResultService;
+import org.pangrova.coordinator.result.CoordinatorResultTestAccess;
+import org.pangrova.coordinator.result.CoordinatorResultWriter;
+import org.pangrova.query.dispatch.StatementResult;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -38,9 +48,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.pangrova.coordinator.query.statement.StatementTestSessions.context;
+import static org.pangrova.coordinator.query.statement.StatementTestSessions.executionContext;
 
 class ShowTableControlsTest {
 
@@ -156,6 +170,55 @@ class ShowTableControlsTest {
         TypedRow gone = rows.get(1);
         assertThat(gone.getString("ownership_mode")).isEqualTo("MANAGED");
         assertThat(gone.getString("state")).isEqualTo("ACTIVE");
+    }
+
+    @Test
+    void emptyAndPopulatedTableControlsKeepActualArrowTypes() throws Exception {
+        var task = new ShowTableControlsTask(executor);
+        var all = statement("SHOW TABLE CONTROLS");
+        assertArrowSchema(task.execute(all, executionContext()), List.of(), List.of());
+
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version("orders")));
+        registry.tableStatistics().record("test_cat", "default", "orders",
+                new TableStatistics(7, 700), "ANALYZE");
+        assertArrowSchema(task.execute(all, executionContext()), List.of(7L), List.of(700L));
+        var scoped = statement("SHOW TABLE CONTROLS IN test_cat.default");
+        assertArrowSchema(task.execute(scoped, executionContext()), List.of(-1L, 7L), List.of(-1L, 700L));
+    }
+
+    private static void assertArrowSchema(StatementResult result, List<Long> expectedRows,
+            List<Long> expectedBytes) throws Exception {
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var buffer = new CoordinatorResultBuffer(scheduler, 60_000L);
+        try (var allocator = new RootAllocator();
+                var service = new CoordinatorResultService(buffer, new CoordinatorResultWriter(allocator),
+                        new ResultEndpoint("localhost", 9091, "fixture", "grpc"), ignored -> () -> {})) {
+            String query = UUID.randomUUID().toString();
+            service.dispatchControlPlaneRows(query, result.rows(), result.columnNames(), result.columnTypes());
+            try (var reader = buffer.claim(query)) {
+                var root = CoordinatorResultTestAccess.streamedRoot(reader::streamTo);
+                assertThat(root.getSchema().getFields()).extracting(field -> field.getName()).containsExactly(
+                        "catalog_name", "schema_name", "table_name", "ownership_mode", "state",
+                        "table_id", "format", "format_table_uuid", "version_token",
+                        "metadata_revision", "provenance", "updated_at",
+                        "stats_version", "stats_row_count", "stats_data_size", "stats_computed_at");
+                var numeric = Set.of("metadata_revision", "stats_version", "stats_row_count", "stats_data_size");
+                assertThat(root.getSchema().getFields()).allSatisfy(field ->
+                        assertThat(field.getType()).as("Arrow type of %s", field.getName()).isEqualTo(
+                                numeric.contains(field.getName()) ? new ArrowType.Int(64, true) : ArrowType.Utf8.INSTANCE));
+                assertThat(root.getRowCount()).isEqualTo(expectedRows.size());
+                var rowCounts = (BigIntVector) root.getVector("stats_row_count");
+                var dataSizes = (BigIntVector) root.getVector("stats_data_size");
+                for (int index = 0; index < root.getRowCount(); index++) {
+                    assertThat(rowCounts.get(index)).isEqualTo(expectedRows.get(index));
+                    assertThat(dataSizes.get(index)).isEqualTo(expectedBytes.get(index));
+                }
+            }
+        } finally {
+            scheduler.shutdownNow();
+            assertThat(scheduler.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     private ShowTableControlsStatement statement(String sql) {

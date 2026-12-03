@@ -1,0 +1,586 @@
+package org.pangrova.ai.control.feature;
+
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.api.job.GenerationDispatchSpec;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.page.GenerationPage;
+import org.pangrova.generation.api.publication.GenerationManifest;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+import static org.pangrova.common.validation.Preconditions.requireText;
+
+/** The independent durable Training Dataset lifecycle, not a second export engine. */
+@Internal
+public interface TrainingDatasetLifecycleStore {
+    String ORDER_VERSION = "artifact-manifest-order-v1";
+    int MAX_INDEX_PAGE_OBJECTS = 256;
+
+    /** Immutable per-source release admission; returned only after all durable read/export fences drain. */
+    record SourceReleaseClaim(Key key, DatasetSourceHold hold, java.util.UUID claimId,
+                              TrainingDatasetReleaseAction action, Instant claimedAt) {
+        public SourceReleaseClaim {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(hold);
+            Objects.requireNonNull(claimId);
+            Objects.requireNonNull(action);
+            Objects.requireNonNull(claimedAt);
+        }
+    }
+
+    record Key(TrainingDatasetId id, long version) {
+        public Key {
+            Objects.requireNonNull(id);
+            if (version <= 0) {
+                throw new IllegalArgumentException("Training Dataset version must be positive");
+            }
+        }
+    }
+
+    /** Exact connector identity captured by the authenticated compiler, not a caller-provided URI. */
+    record Source(String id, String snapshot, String format, String uuid, String location, String schemaFingerprint) {
+        public Source {
+            requireText(id, "source id");
+            requireText(snapshot, "source snapshot");
+            requireText(format, "source format");
+            requireText(uuid, "source UUID");
+            requireText(location, "source location");
+            requireText(schemaFingerprint, "source schema fingerprint");
+        }
+    }
+
+    record Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
+                      String outputSchemaSha256, Instant retentionUntil, String pinOwner,
+                      TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
+                          privateSingletonQualification,
+                      boolean publicSnapshotVector) {
+        public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
+                String outputSchemaSha256, Instant retentionUntil, String pinOwner,
+                TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
+                    privateSingletonQualification) {
+            this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
+                    strategy, sourceCatalogSha256, privateSingletonQualification, false);
+        }
+
+        /** Preserves existing ordinary and multi-member definitions without inferring a private singleton. */
+        public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
+                String outputSchemaSha256, Instant retentionUntil, String pinOwner,
+                TrainingDatasetReadStrategy strategy, String sourceCatalogSha256) {
+            this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
+                    strategy, sourceCatalogSha256, false);
+        }
+
+        public Definition {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(source);
+            columns = List.copyOf(columns);
+            requireColumns(columns);
+            requireText(outputSchemaBase64, "output schema");
+            requireDigest(outputSchemaSha256);
+            byte[] schema = java.util.Base64.getDecoder().decode(outputSchemaBase64);
+            if (schema.length == 0 || !Sha256Digests.matchesSha256(schema, outputSchemaSha256)) {
+                throw new IllegalArgumentException("Training Dataset output schema checksum differs");
+            }
+            Objects.requireNonNull(retentionUntil);
+            requireText(pinOwner, "pin owner");
+            Objects.requireNonNull(strategy);
+            requireDigest(sourceCatalogSha256);
+            if (publicSnapshotVector && (privateSingletonQualification
+                || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
+                throw new IllegalArgumentException("Public source vectors require ordinary SNAPSHOT definitions");
+            }
+            if (privateSingletonQualification && (strategy != TrainingDatasetReadStrategy.SNAPSHOT
+                    || !"PAIMON".equals(source.format()))) {
+                throw new IllegalArgumentException(
+                        "Private singleton qualification requires retained Paimon snapshot metadata");
+            }
+        }
+
+        /** A singleton is a qualification only with its immutable positive definition mode. */
+        public boolean qualifiesMemberCount(int count) {
+            return !publicSnapshotVector && (privateSingletonQualification
+                    ? count == 1 : count >= 2 && count <= DatasetSourceHold.MAX_SOURCES);
+        }
+    }
+
+    record Intent(String principal, DeferredAuthorizationScope authorizationScope) {
+        public Intent {
+            requireText(principal, "publication principal");
+            Objects.requireNonNull(authorizationScope);
+        }
+    }
+
+    record Export(String artifactId, String generation, String jobId, String storageAuthorityBase64) {
+        public Export {
+            requireText(artifactId, "artifact id");
+            requireText(generation, "generation");
+            requireText(jobId, "job id");
+            requireText(storageAuthorityBase64, "storage authority");
+            if (java.util.Base64.getDecoder().decode(storageAuthorityBase64).length == 0) {
+                throw new IllegalArgumentException("Training Dataset export requires exact storage authority");
+            }
+        }
+    }
+
+    record Published(String manifestSha256, String schemaSha256, long rowCount,
+                     long objectCount, long totalBytes, Instant publishedAt) {
+        public Published {
+            requireDigest(manifestSha256);
+            requireDigest(schemaSha256);
+            if (rowCount < 0 || objectCount < 0 || totalBytes < 0) {
+                throw new IllegalArgumentException("Invalid published row/object/byte counts");
+            }
+            Objects.requireNonNull(publishedAt);
+        }
+    }
+
+    /** Logical reference publication has no object/row counts or artifact realization. */
+    record SnapshotPublication(String manifestSha256, String sourceReadIdentity, Instant publishedAt) {
+        private static final int MAX_SOURCE_READ_IDENTITY_LENGTH = 2048;
+
+        public SnapshotPublication {
+            requireDigest(manifestSha256);
+            requireText(sourceReadIdentity, "source read identity");
+            if (sourceReadIdentity.length() > MAX_SOURCE_READ_IDENTITY_LENGTH) {
+                throw new IllegalArgumentException("Source read identity is oversized");
+            }
+            Objects.requireNonNull(publishedAt);
+        }
+    }
+
+    /** Canonical logical reference identity; format-specific physical manifests stay separate. */
+    static String snapshotManifestSha256(Definition definition, TrainingDatasetVersion version,
+            String principal, String authorizationSha256, String sourceReadIdentity) {
+        if (definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || definition.privateSingletonQualification()
+                || !definition.key().equals(new Key(version.id(), version.version()))
+                || !version.sourceSnapshots().equals(
+                        java.util.Map.of(definition.source().id(), definition.source().snapshot()))) {
+            throw new IllegalArgumentException(
+                    "Snapshot fingerprint requires its exact scalar logical Dataset definition");
+        }
+        requireDigest(authorizationSha256);
+        requireText(sourceReadIdentity, "source read identity");
+        var source = definition.source();
+        var key = definition.key();
+        var fields = List.of("snapshot-dataset-v1", key.id().tenantId(), key.id().catalogName(),
+                key.id().schemaName(), key.id().datasetName(), Long.toString(key.version()), source.id(),
+                source.snapshot(), source.format(), source.uuid(), source.location(), source.schemaFingerprint(),
+                definition.sourceCatalogSha256(), sourceReadIdentity, definition.outputSchemaSha256(),
+                version.definitionSha256(), version.normalizedPlanSha256(), principal, authorizationSha256,
+                Long.toString(definition.retentionUntil().toEpochMilli()));
+        var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+        for (String field : fields) {
+            byte[] bytes = field.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+            digest.update(bytes);
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
+    /**
+     * Complete logical version-vector identity for internal multi-member planning. This is deliberately
+     * domain-separated from the original scalar publication, and does not assert an atomic cross-table cut.
+     */
+    static String snapshotCandidateManifestSha256(Definition definition, TrainingDatasetVersion version,
+            Intent intent, String authorizationSha256, List<DatasetSourceHold> holds) {
+        if (!definition.qualifiesMemberCount(holds.size())) {
+            throw new IllegalArgumentException("Private planning requires its immutable qualification cohort");
+        }
+        return memberManifest(definition, version, intent, authorizationSha256, holds);
+    }
+
+    /** Manifest identity for a public reference to a canonical set of independent retained snapshots. */
+    static String publishedVectorManifest(Definition definition, TrainingDatasetVersion version, Intent intent,
+            String authorizationSha256, List<DatasetSourceHold> holds) {
+        if (!definition.publicSnapshotVector() || holds.size() < 2 || holds.size() > DatasetSourceHold.MAX_SOURCES) {
+            throw new IllegalArgumentException("Public snapshot manifest requires a complete enrolled vector");
+        }
+        return memberManifest(definition, version, intent, authorizationSha256, holds);
+    }
+
+    private static String memberManifest(Definition definition, TrainingDatasetVersion version,
+            Intent intent, String authorizationSha256, List<DatasetSourceHold> holds) {
+        if (definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || !definition.key().equals(new Key(version.id(), version.version()))
+                || !version.ownerPrincipal().equals(intent.principal())
+                || !Sha256Digests.matchesSha256(version.normalizedPlan(), version.normalizedPlanSha256())) {
+            throw new IllegalArgumentException("Planning identity requires an exact immutable qualified definition");
+        }
+        requireDigest(authorizationSha256);
+        var ordered = DatasetSourceHold.validate(holds, definition, version.sourceSnapshots());
+        DatasetSourceHold.requireAuthority(ordered, definition, intent);
+        var key = definition.key();
+        String domain = definition.publicSnapshotVector() ? "snapshot-dataset-public-vector-v1"
+                : definition.privateSingletonQualification()
+                ? "snapshot-dataset-private-paimon-singleton-v1" : "snapshot-dataset-member-vector-v1";
+        var fields = new java.util.ArrayList<>(List.of(domain,
+                key.id().tenantId(), key.id().catalogName(), key.id().schemaName(), key.id().datasetName(),
+                Long.toString(key.version()), definition.outputSchemaSha256(), version.definitionSha256(),
+                version.normalizedPlanSha256(), intent.principal(), authorizationSha256,
+                Long.toString(definition.retentionUntil().toEpochMilli()), Integer.toString(ordered.size())));
+        for (var hold : ordered) {
+            var source = hold.source();
+            fields.addAll(List.of(source.id(), source.snapshot(), source.format(), source.uuid(),
+                    source.location(), source.schemaFingerprint(), hold.catalogSha256(),
+                    hold.readIdentity(), hold.owner()));
+        }
+        var digest = Sha256Digests.sha256();
+        for (String field : fields) {
+            byte[] bytes = field.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+            digest.update(bytes);
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
+    record Version(Definition definition, TrainingDatasetState state, TrainingDatasetPinState pinState,
+            Optional<Intent> intent,
+                   Optional<Export> export, Optional<Published> published, Optional<SnapshotPublication> snapshot) {
+        public Version(Definition definition, TrainingDatasetState state, TrainingDatasetPinState pinState,
+                Optional<Intent> intent,
+                Optional<Export> export, Optional<Published> published) {
+            this(definition, state, pinState, intent, export, published, Optional.empty());
+        }
+        public Version {
+            Objects.requireNonNull(definition);
+            Objects.requireNonNull(state);
+            Objects.requireNonNull(pinState);
+            Objects.requireNonNull(intent);
+            Objects.requireNonNull(export);
+            Objects.requireNonNull(published);
+            Objects.requireNonNull(snapshot);
+            boolean reference = definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT;
+            if (definition.privateSingletonQualification() && (state == TrainingDatasetState.PUBLISHED
+                    || export.isPresent() || published.isPresent() || snapshot.isPresent())) {
+                throw new IllegalArgumentException("Private singleton qualification has no public publication");
+            }
+            if ((reference && (export.isPresent() || published.isPresent())) || (!reference && snapshot.isPresent())) {
+                throw new IllegalArgumentException("Dataset publication differs from its read strategy");
+            }
+            if (state == TrainingDatasetState.PUBLISHED && (pinState != TrainingDatasetPinState.PINNED
+                || intent.isEmpty()
+                    || (reference ? snapshot.isEmpty() : export.isEmpty() || published.isEmpty()))) {
+                throw new IllegalArgumentException("Published Training Dataset authority is incomplete");
+            }
+        }
+
+        public Optional<String> readManifestSha256() {
+            return definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
+                    ? snapshot.map(SnapshotPublication::manifestSha256) : published.map(Published::manifestSha256);
+        }
+    }
+
+    record ReadRequest(Key key, String manifestSha256, String principal, String readId,
+                       Long start, Long stop, List<String> columns, String workerId,
+                       String workerIncarnation, String ownerId, String ownerIncarnation,
+                       long ownerFence, Instant expiresAt, TrainingDatasetReadStrategy strategy) {
+        public ReadRequest(Key key, String manifestSha256, String principal, String readId, long start, long stop,
+                List<String> columns, String workerId, String workerIncarnation, String ownerId,
+                String ownerIncarnation, long ownerFence, Instant expiresAt) {
+            this(key, manifestSha256, principal, readId, start, stop, columns, workerId, workerIncarnation,
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, TrainingDatasetReadStrategy.MATERIALIZED);
+        }
+
+        public static ReadRequest snapshot(Key key, String manifestSha256, String principal, String readId,
+                List<String> columns, String ownerId, String ownerIncarnation, long ownerFence, Instant expiresAt) {
+            return new ReadRequest(key, manifestSha256, principal, readId, null, null, columns, null, null,
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, TrainingDatasetReadStrategy.SNAPSHOT);
+        }
+        public ReadRequest {
+            Objects.requireNonNull(key);
+            requireDigest(manifestSha256);
+            requireText(principal, "read principal");
+            requireText(readId, "read id");
+            Objects.requireNonNull(strategy);
+            if (strategy == TrainingDatasetReadStrategy.MATERIALIZED) {
+                requireText(workerId, "worker id");
+                requireText(workerIncarnation, "worker incarnation");
+                if (start == null || stop == null || start < 0 || stop < start) {
+                    throw new IllegalArgumentException("Invalid materialized read bounds");
+                }
+            } else if (start != null || stop != null || workerId != null || workerIncarnation != null) {
+                throw new IllegalArgumentException("Snapshot read cannot claim materialized range or Worker identity");
+            }
+            requireText(ownerId, "execution owner");
+            requireText(ownerIncarnation, "execution owner incarnation");
+            if (ownerFence <= 0) {
+                throw new IllegalArgumentException("Invalid Training Dataset read bounds");
+            }
+            columns = List.copyOf(columns);
+            requireColumns(columns);
+            Objects.requireNonNull(expiresAt);
+        }
+    }
+
+    record ReadLease(ReadRequest request, String generation, TrainingDatasetReadState state) {
+        public ReadLease {
+            Objects.requireNonNull(request);
+            if (request.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
+                requireText(generation, "generation");
+            } else if (generation != null) {
+                throw new IllegalArgumentException("Snapshot read has no artifact generation");
+            }
+            Objects.requireNonNull(state);
+        }
+    }
+
+    /** Enrolls every retained source atomically with the immutable catalog version. */
+    Version createWithSources(TrainingDatasetVersion version, Definition definition,
+            List<DatasetSourceHold> holds, boolean ifNotExists, Instant now);
+
+    record SourceHoldStatus(DatasetSourceHold hold, TrainingDatasetPinState state) {
+        public SourceHoldStatus {
+            Objects.requireNonNull(hold);
+            Objects.requireNonNull(state);
+        }
+    }
+
+    /** The complete nonempty canonical bounded list of retained sources. */
+    List<SourceHoldStatus> sourceHolds(Key key);
+
+    /** Metadata-only planning receipt reconstructed from one locked, complete retained member set. */
+    record SnapshotPlanningReceipt(Version version, TrainingDatasetVersion logical,
+            List<SourceHoldStatus> members, String manifestSha256) {
+        public SnapshotPlanningReceipt {
+            Objects.requireNonNull(version);
+            Objects.requireNonNull(logical);
+            members = List.copyOf(members);
+            requireDigest(manifestSha256);
+            if (version.state() != TrainingDatasetState.PUBLISHING
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                    || version.pinState() != TrainingDatasetPinState.PINNED || version.intent().isEmpty()
+                    || version.snapshot().isPresent() || !version.definition().qualifiesMemberCount(members.size())
+                    || members.stream().anyMatch(member -> member.state() != TrainingDatasetPinState.PINNED)) {
+                throw new IllegalStateException("Dataset planning requires every confirmed source hold");
+            }
+            var holds = members.stream().map(SourceHoldStatus::hold).toList();
+            if (!version.definition().key().equals(new Key(logical.id(), logical.version()))
+                    || !DatasetSourceHold.validate(holds, version.definition(), logical.sourceSnapshots())
+                            .equals(holds)) {
+                throw new IllegalStateException("Dataset planning member set is not canonical");
+            }
+        }
+    }
+
+    /**
+     * Inspects metadata while the parent lifecycle lock excludes retirement. The callback is synchronous,
+     * must validate live connector owners, and must not issue data-read tasks. The receipt is neither a
+     * publication nor a durable execution/read lease; it cannot authorize dispatch after this call.
+     */
+    default <T> T inspectSnapshotPlanning(Key key, Intent intent, Instant now,
+            java.util.function.Function<SnapshotPlanningReceipt, T> inspect) {
+        throw new UnsupportedOperationException("Dataset multi-source planning unavailable");
+    }
+
+    /** Immutable metadata qualification; a singleton is admitted only by the positive locked definition. */
+    record SnapshotQualificationReceipt(String manifestSha256, String coverageSha256,
+            int memberCount, Instant plannedAt) {
+        public SnapshotQualificationReceipt {
+            requireDigest(manifestSha256);
+            requireDigest(coverageSha256);
+            if (memberCount < 1 || memberCount > DatasetSourceHold.MAX_SOURCES) {
+                throw new IllegalArgumentException("Invalid qualified Dataset member count");
+            }
+            Objects.requireNonNull(plannedAt);
+        }
+    }
+
+    /** Explicit private qualification port. Public admission, discovery and activation are separate. */
+    interface SnapshotQualifications {
+        /** Runs actual metadata inspection under the original parent lock before recording the vector proof. */
+        SnapshotQualificationReceipt recordQualification(Key key, Intent intent, Instant now,
+                java.util.function.Function<SnapshotPlanningReceipt, String> inspectCoverage);
+
+        /** Rechecks current exact coverage and the actual query owner; a private lease never activates data. */
+        ReadLease prepareQualification(ReadRequest request, Intent intent, Instant now,
+                java.util.function.Function<SnapshotPlanningReceipt, String> inspectCoverage);
+
+        Optional<ReadLease> findQualification(String tenantId, String readId);
+
+        /** Closing is only intent. Actual query retirement is still required. */
+        boolean closeQualification(ReadRequest request, Instant now);
+
+        /** Whole-query durable retirement only. There is deliberately no private activation API. */
+        boolean reconcileQualification(ReadRequest request, Instant now);
+    }
+
+    default SnapshotQualifications snapshotQualifications() {
+        throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
+    }
+
+    /** Holding one source does not make a multi-source publication readable. */
+    Version confirmSourceHold(Key key, Intent intent, DatasetSourceHold hold,
+            java.util.function.Consumer<DatasetSourceHold> effect, Instant now);
+
+    Optional<Version> find(Key key);
+
+    record ArtifactReclaim(String jobId, String pageId, String objectId, String uri, long sizeBytes,
+                           String checksumSha256, String s3VersionId, Optional<ExactObjectRevision> exactRevision) {
+        public ArtifactReclaim(String jobId, String pageId, String objectId, String uri, long sizeBytes,
+                String checksumSha256, String s3VersionId) {
+            this(jobId, pageId, objectId, uri, sizeBytes, checksumSha256, s3VersionId, Optional.empty());
+        }
+
+        public ArtifactReclaim {
+            requireText(jobId, "job id");
+            requireText(pageId, "page id");
+            requireText(objectId, "object id");
+            requireText(uri, "object uri");
+            requireText(s3VersionId, "backend version");
+            requireDigest(checksumSha256);
+            if (sizeBytes <= 0 || !uri.startsWith("s3://") || s3VersionId.equals("null")) {
+                throw new IllegalArgumentException("Artifact reclaim requires an exact version receipt");
+            }
+            java.util.Objects.requireNonNull(exactRevision, "exactRevision");
+            exactRevision.ifPresent(revision -> {
+                if (revision.provider() != StorageType.S3 || !revision.versionId().equals(s3VersionId)
+                        || revision.sizeBytes() != sizeBytes) {
+                    throw new IllegalArgumentException("Artifact reclaim revision differs from legacy write receipt");
+                }
+            });
+        }
+    }
+
+    /**
+     * Reads a bounded set of original receipts after source and execution drain. A published manifest
+     * supplies the full authentication evidence for initial indexing of a historical export.
+     */
+    List<ArtifactReclaim> artifactReclaimCandidates(Key key, int limit, Instant now,
+            Optional<GenerationManifest> publishedManifest);
+
+    /** Records only the exact verified deleted version; idempotent after transport uncertainty. */
+    boolean recordArtifactReclaimed(Key key, ArtifactReclaim receipt, Instant now);
+
+    /** Completes retirement only after all proven objects are reclaimed, with no ambiguous prior attempts. */
+    Version finishRetirement(Key key, Instant now);
+
+    /** Prevents one unresolved hold from starving other bounded maintenance candidates. */
+    void deferRetention(Key key, Instant nextAttempt);
+
+    /** Exact registered generic export; never routes a caller-supplied URI. */
+    Optional<Version> findExport(String tenantId, String jobId);
+
+    /** Bounded generic export completions awaiting their independent catalog publication. */
+    List<Key> publicationCandidates(int limit, Instant now);
+
+    void deferPublication(Key key, Instant nextAttempt);
+
+    /** Bounded expired lifecycle cohort; includes unresolved external effects for operator visibility. */
+    List<Key> retentionCandidates(int limit, Instant now);
+
+    /** Claims all eligible source members durably; retry returns their original claim IDs and actions. */
+    List<SourceReleaseClaim> claimSourceReleases(Key key, Instant now);
+
+    /** Acknowledges only the exact completed connector effect; artifact reclaim remains separate. */
+    Version acknowledgeSourceRelease(SourceReleaseClaim claim, Instant now);
+
+    /** Persist the exact reauthorized intent before any connector effect. */
+    Version reservePublication(Key key, Intent intent, Instant now);
+
+    /** Atomically binds the exact PINNED intent, generic export job, graph, and catalog association. */
+    Version bindExport(Key key, CatalogExportRequest request, GenerationJob job,
+                       GenerationDispatchSpec dispatch, List<GenerationPage> pages,
+                       String storageAuthorityBase64, Instant now);
+
+    /** Publishes a retained logical source identity without creating a physical realization. */
+    Version markSnapshotPublished(Key key, SnapshotPublication publication, Intent intent, Instant now);
+
+    /**
+     * Publishes the exact generic manifest and verifies its scoped output receipts while
+     * building the immutable range index under the lifecycle and publication locks.
+     * The validator must be pure (no external calls); already indexed identical
+     * publications do not re-enumerate the receipt cohort.
+     */
+    Version markPublished(Key key, GenerationManifest manifest, Intent intent,
+                          java.util.function.Consumer<GenerationOutput> requireOutput, Instant now);
+
+    /** One bounded verified page; offsets are local half-open intervals in exact immutable objects. */
+    record IndexedRange(GenerationOutput output, long start, long stop) {
+        public IndexedRange {
+            Objects.requireNonNull(output);
+            if (start < 0 || stop <= start || stop > output.rowCount()) {
+                throw new IllegalArgumentException("Invalid indexed Training Dataset range");
+            }
+        }
+    }
+
+    record IndexedPage(long stop, long fullObjectBytes, List<IndexedRange> ranges) {
+        public IndexedPage {
+            ranges = List.copyOf(ranges);
+            if (stop < 0 || fullObjectBytes <= 0 || ranges.isEmpty()
+                    || ranges.stream().mapToLong(range -> range.output().sizeBytes())
+                            .reduce(0, Math::addExact) != fullObjectBytes) {
+                throw new IllegalArgumentException("Invalid indexed Training Dataset page");
+            }
+        }
+    }
+
+    /** Revalidates current publication and retrieves only one bounded contiguous immutable page. */
+    IndexedPage indexedPage(Key key, GenerationManifest manifest, Intent intent, long start, long stop,
+                            long maxBytes, int maxObjects, Instant now);
+
+    Version markFailed(Key key, String jobId, Instant now);
+
+    /** Stops new reads. Existing leases and the retention promise remain live. */
+    Version retire(Key key, Instant now);
+
+    /** Authorizes and acquires the exact live version, serialized against retirement. */
+    ReadLease prepareRead(ReadRequest request, Intent intent, Instant now);
+
+    Optional<ReadLease> findRead(String tenantId, String readId);
+
+    /** Reconciles exact ordinary query retirement; absence only counts after a fenced durable read admission. */
+    boolean reconcileSnapshotRead(ReadRequest request, Instant now);
+
+    /**
+     * Bounded recovery of durable public snapshot receipts after ordinary-query retirement.
+     * Returns the number of reconciled candidates, including a concurrent identical drain.
+     * Never reconciles materialized or private qualification reads and never releases a source pin.
+     */
+    int reconcileRetiredSnapshotReads(int limit, Instant now);
+
+    /** Internal recovered-drain lookup of the server-generated globally unique execution ID. */
+    Optional<ReadLease> findReadByExecution(String readId);
+
+    /** Makes a prepared worker response visible only while its read is still open. */
+    boolean activateRead(ReadRequest request, Instant now);
+
+    /** Idempotent client request. Never implies physical drain. */
+    Optional<ReadLease> requestClose(String tenantId, String readId, String principal, Instant now);
+
+    /**
+     * Accepts exact authenticated Worker drain or local proven no-send retirement only.
+     * False means no lease exists after the same version-row serialization as prepare;
+     * a mismatched existing lease is rejected, never treated as absence.
+     */
+    boolean recordDrained(ReadRequest request, Instant now);
+
+    private static void requireColumns(List<String> columns) {
+        if (columns.isEmpty() || columns.stream().anyMatch(String::isBlank)
+                || new java.util.HashSet<>(columns).size() != columns.size()) {
+            throw new IllegalArgumentException("Training Dataset columns must be non-empty and unique");
+        }
+    }
+
+    private static void requireDigest(String digest) {
+        if (digest == null || !digest.matches("[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Training Dataset digest must be canonical SHA-256");
+        }
+    }
+}

@@ -13,9 +13,9 @@ import java.time.Duration;
  * <p>All options are defined as {@code public static final ConfigOption<T>} constants
  * using the {@link ConfigOptions#key(String)} fluent builder. Indexing, security
  * and tenant flags require explicit activation; other feature flags default to
- * {@code true}.
+ * {@code true}.</p>
  *
- * <p>This class is not instantiable — it serves as a namespace for coordinator config keys.
+ * <p>This class is not instantiable — it serves as a namespace for coordinator config keys.</p>
  */
 public final class CoordinatorOptions {
 
@@ -278,6 +278,10 @@ public final class CoordinatorOptions {
             .build();
 
     // ---- Metadata ----
+
+    public static final ConfigOption<String> METADATA_CATALOG_SEED_DIRECTORY =
+            ConfigOptions.key("metadata.catalog-seed-directory").stringType()
+                    .withDescription("Optional directory of operator-selected, one-time catalog declarations").build();
 
     public static final ConfigOption<String> METADATA_JDBC_URL = ConfigOptions.key("metadata.jdbc-url")
             .stringType()

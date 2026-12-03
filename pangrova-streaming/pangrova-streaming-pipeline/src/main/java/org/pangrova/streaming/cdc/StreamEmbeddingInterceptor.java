@@ -42,6 +42,8 @@ public final class StreamEmbeddingInterceptor {
     private final Consumer<EmbeddingWorkRequest> embeddingEnqueuer;
 
     /**
+     * Creates an interceptor using configured embedding columns and a work callback.
+     *
      * @param enabledTables    map of fully-qualified table name to embedding config
      * @param embeddingEnqueuer callback that receives the full embedding work context
      */

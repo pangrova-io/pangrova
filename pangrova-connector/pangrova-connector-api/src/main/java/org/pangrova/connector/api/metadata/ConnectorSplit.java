@@ -20,9 +20,9 @@ public interface ConnectorSplit {
      * Returns split metadata as key-value pairs for native engine serialization.
      *
      * <p>Standard keys: file_path, file_format, start_offset, length, connector_id.
-     * Connector-specific keys are prefixed (e.g., iceberg.snapshot_id, paimon.bucket_id).
+     * Connector-specific keys are prefixed (e.g., iceberg.snapshot_id, paimon.bucket_id).</p>
      *
-     * <p>Compatibility: additive default method — no migration required for existing implementations.
+     * <p>Compatibility: additive default method — no migration required for existing implementations.</p>
      */
     default Map<String, String> splitProperties() {
         return Map.of();
@@ -101,6 +101,15 @@ public interface ConnectorSplit {
         } catch (Exception e) {
             return List.of();
         }
+    }
+
+    /**
+     * Files whose independent row sets conservatively represent this split for file-level pruning.
+     * A connector must return an empty list for merged, retracting, or change-logical reads
+     * where evaluating physical files independently cannot prove the logical result.
+     */
+    default List<String> indexPruningFilePaths() {
+        return dataFilePaths();
     }
 
     private static long parseLong(String value, long defaultValue) {

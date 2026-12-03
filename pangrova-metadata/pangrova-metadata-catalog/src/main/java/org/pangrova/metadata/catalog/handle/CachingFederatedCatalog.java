@@ -84,7 +84,7 @@ public final class CachingFederatedCatalog implements FederatedCatalog {
      *
      * <p>The shared {@link TieredMetadataCache} interface is intentionally kept minimal
      * (table metadata only); statistics live next to the federation adapter so DML
-     * doesn't need to invalidate the structural schema cache.
+     * doesn't need to invalidate the structural schema cache.</p>
      */
     @Override
     public TableStatistics getTableStatistics(String schema, String table) {

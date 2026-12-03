@@ -7,9 +7,8 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
-#include <unordered_map>
 
-#include "capabilities/artifact/RowLocatorSidecar.h"
+#include "capabilities/artifact/RowLocatorIndex.h"
 #include "vector/VectorDistance.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 
@@ -38,27 +37,29 @@ double rescore(
   }
   input.clear();
   input.seekg(static_cast<std::streamoff>(node * row_bytes));
-  // One bulk read per candidate instead of one per dimension. Rescoring runs for
-  // every candidate, so at dimension 1536 the per-float loop dominated the exact
-  // rerank cost. The file stores little-endian floats, so decode explicitly.
+  // Reuse the owner-charged full-precision buffer directly. No heap byte
+  // vector and no second copy per candidate. The companion is canonical
+  // little-endian IEEE FLOAT32 even on a different host byte order.
+  static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559);
   const size_t vector_bytes = scratch.size() * sizeof(float);
-  std::vector<unsigned char> raw(vector_bytes);
-  input.read(reinterpret_cast<char*>(raw.data()),
+  input.read(reinterpret_cast<char*>(scratch.data()),
              static_cast<std::streamsize>(vector_bytes));
   if (input.gcount() != static_cast<std::streamsize>(vector_bytes)) {
     throw std::runtime_error("ANN raw vector is truncated or non-finite");
   }
-  for (size_t index = 0; index < scratch.size(); ++index) {
-    const auto* word = raw.data() + index * 4;
-    const uint32_t bits = static_cast<uint32_t>(word[0]) |
-        (static_cast<uint32_t>(word[1]) << 8) |
-        (static_cast<uint32_t>(word[2]) << 16) |
-        (static_cast<uint32_t>(word[3]) << 24);
-    const float value = std::bit_cast<float>(bits);
-    if (!std::isfinite(value)) {
-      throw std::runtime_error("ANN raw vector is truncated or non-finite");
+  if constexpr (std::endian::native != std::endian::little) {
+    auto* raw = reinterpret_cast<unsigned char*>(scratch.data());
+    for (size_t index = 0; index < scratch.size(); ++index) {
+      const auto* word = raw + index * sizeof(float);
+      const uint32_t bits = static_cast<uint32_t>(word[0]) |
+          (static_cast<uint32_t>(word[1]) << 8) |
+          (static_cast<uint32_t>(word[2]) << 16) |
+          (static_cast<uint32_t>(word[3]) << 24);
+      scratch[index] = std::bit_cast<float>(bits);
     }
-    scratch[index] = value;
+  }
+  if (std::any_of(scratch.begin(), scratch.end(), [](float v) { return !std::isfinite(v); })) {
+    throw std::runtime_error("ANN raw vector is truncated or non-finite");
   }
   const double result = vector::l2Distance(query.data(), scratch.data(), query.size());
   if (!std::isfinite(result)) {
@@ -109,8 +110,8 @@ std::vector<float> ArtifactVectorSearch::boundQuery(
 }
 
 struct ArtifactVectorSearch::State {
-  explicit State(pangrova::resource::OwnerMemoryResource& owner)
-      : resource(owner), positions(&owner), position_to_node(&owner), eligible(&owner) {}
+  explicit State(pangrova::resource::OwnerMemoryResource& owner, LocatorMode mode)
+      : resource(owner), locator_mode(mode), row_locators(owner), eligible(&owner) {}
   using Roles = std::array<const protocol::v2::ArtifactObject*, 3>;
   Roles validateBundle(std::span<const protocol::v2::ArtifactObject> objects) {
     Roles roles{};
@@ -157,8 +158,11 @@ struct ArtifactVectorSearch::State {
     dimension = query_dimension;
     index = vector::diskann::DiskAnnIndexCache::instance().getOrLoad(
         graph.local_path, dimension);
-    if (!index || index->dimension() != dimension ||
-        index->numVectors() <= 0 ||
+    if (!index) {
+      throw std::runtime_error("ANN graph failed immutable format, memory, or medoid reachability validation; "
+          "rebuild disconnected legacy index generations");
+    }
+    if (index->dimension() != dimension || index->numVectors() <= 0 ||
         static_cast<uint64_t>(index->numVectors()) != roles[0]->row_count()) {
       throw std::runtime_error("ANN graph differs from its signed source bundle");
     }
@@ -170,30 +174,24 @@ struct ArtifactVectorSearch::State {
     }
   }
   void loadLocators(uint64_t count, const std::function<void()>& checkpoint) {
-    positions.resize(count);
-    eligible.resize(count, 0);
-    const uint64_t actual_count = RowLocatorSidecar::visitPhysicalRowPositions(
-        locators.local_path, count, [&](uint64_t node, uint64_t position) {
-          checkpoint();
-          if (position > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
-              !position_to_node.emplace(position, node).second) {
-            throw std::runtime_error("ANN physical locator is invalid or duplicated");
-          }
-          positions.at(node) = position;
-        });
-    if (actual_count != count) {
-      throw std::runtime_error("ANN row-locator count differs from the graph");
+    row_locators.load(locators.local_path, count,
+        locator_mode == LocatorMode::TRACK_ELIGIBILITY
+            ? RowLocatorIndex::Lookup::BIDIRECTIONAL
+            : RowLocatorIndex::Lookup::FORWARD_ONLY,
+        checkpoint);
+    if (locator_mode == LocatorMode::TRACK_ELIGIBILITY) {
+      eligible.resize(row_locators.size(), 0);
     }
   }
   pangrova::resource::OwnerMemoryResource& resource;
+  const LocatorMode locator_mode;
   std::string object_id;
   int64_t dimension = 0;
   MaterializedArtifact graph;
   MaterializedArtifact raw;
   MaterializedArtifact locators;
   std::shared_ptr<vector::diskann::VamanaIndex> index;
-  pangrova::resource::OwnerVector<uint64_t> positions;
-  pangrova::resource::OwnerUnorderedMap<uint64_t, uint64_t> position_to_node;
+  RowLocatorIndex row_locators;
   pangrova::resource::OwnerVector<uint8_t> eligible;
   uint64_t eligible_count = 0;
   uint64_t downloaded = 0;
@@ -205,8 +203,8 @@ ArtifactVectorSearch::ArtifactVectorSearch(
     uint64_t remaining_read_bytes,
     pangrova::resource::OwnerMemoryResource& resource,
     const std::function<void()>& checkpoint,
-    std::shared_ptr<pangrova::resource::TaskObjectReadBudget> task_budget)
-    : state_(std::make_unique<State>(resource)) {
+    std::shared_ptr<pangrova::resource::TaskObjectReadBudget> task_budget, LocatorMode locatorMode)
+    : state_(std::make_unique<State>(resource, locatorMode)) {
   if (objects.size() != 3 || dimension <= 0 || dimension > 65'536 || !checkpoint) {
     throw std::invalid_argument("ANN search requires a complete bounded source bundle");
   }
@@ -219,16 +217,19 @@ ArtifactVectorSearch::ArtifactVectorSearch(
 ArtifactVectorSearch::~ArtifactVectorSearch() = default;
 
 void ArtifactVectorSearch::addEligible(uint64_t physical_position) {
-  const auto node = state_->position_to_node.find(physical_position);
-  if (node == state_->position_to_node.end() || state_->eligible.at(node->second)) {
+  if (state_->locator_mode != LocatorMode::TRACK_ELIGIBILITY) {
+    throw std::logic_error("Unfiltered ANN does not admit eligibility mutation");
+  }
+  const auto node = state_->row_locators.nodeForPosition(physical_position);
+  if (!node || state_->eligible.at(*node)) {
     throw std::runtime_error("ANN eligibility locator is unknown or duplicated");
   }
-  state_->eligible[node->second] = 1;
+  state_->eligible[*node] = 1;
   ++state_->eligible_count;
 }
 
 uint64_t ArtifactVectorSearch::eligibleCount() const { return state_->eligible_count; }
-uint64_t ArtifactVectorSearch::rowCount() const { return state_->positions.size(); }
+uint64_t ArtifactVectorSearch::rowCount() const { return state_->row_locators.size(); }
 const std::string& ArtifactVectorSearch::sourceObjectId() const { return state_->object_id; }
 uint64_t ArtifactVectorSearch::downloadedBytes() const { return state_->downloaded; }
 std::array<MaterializedArtifact, 3> ArtifactVectorSearch::materializedObjects() const {
@@ -248,30 +249,39 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::searchUnfiltered
     throw std::invalid_argument("ANN unfiltered work differs from its bound query");
   }
   checkpoint();
-  auto candidates = state_->index->search(query.data(), candidate_limit,
-      std::min<uint64_t>(64, search_list_size), search_list_size);
+  auto candidates = state_->index->searchCandidates(query.data(), candidate_limit,
+      search_list_size, state_->resource, checkpoint);
   std::ifstream raw(state_->raw.local_path, std::ios::binary);
   if (!raw) {
     throw std::runtime_error("Cannot open the pinned ANN raw-vector object");
   }
   pangrova::resource::OwnerVector<float> scratch(query.size(), &state_->resource);
   pangrova::resource::OwnerVector<ExactCandidate> scored(&state_->resource);
-  scored.reserve(candidates.size());
+  // The output limit bounds exact scored retention independently of the
+  // larger exploration and candidate budgets.
+  scored.reserve(static_cast<size_t>(std::min<uint64_t>(candidates.size(), exact_rescore_limit)));
   for (const auto& candidate : candidates) {
     checkpoint();
     if (candidate.nodeId < 0 ||
-        static_cast<uint64_t>(candidate.nodeId) >= state_->positions.size()) {
+        static_cast<uint64_t>(candidate.nodeId) >= state_->row_locators.size()) {
       throw std::runtime_error("ANN candidate has no physical locator");
     }
-    scored.push_back({state_->positions.at(static_cast<size_t>(candidate.nodeId)),
-        rescore(raw, candidate.nodeId, query, scratch)});
+    ExactCandidate item{state_->row_locators.positionForNode(static_cast<size_t>(candidate.nodeId)),
+        rescore(raw, candidate.nodeId, query, scratch)};
+    if (scored.size() < exact_rescore_limit) {
+      scored.push_back(item);
+      std::push_heap(scored.begin(), scored.end(), better);
+    } else if (better(item, scored.front())) {
+      std::pop_heap(scored.begin(), scored.end(), better);
+      scored.back() = item;
+      std::push_heap(scored.begin(), scored.end(), better);
+    }
   }
   std::sort(scored.begin(), scored.end(), better);
   pangrova::resource::OwnerVector<uint64_t> output(&state_->resource);
-  for (size_t ordinal = 0; ordinal < std::min<uint64_t>(scored.size(), exact_rescore_limit);
-       ++ordinal) {
-    output.push_back(scored[ordinal].position);
-  }
+  output.reserve(scored.size());
+  for (const auto& item : scored) output.push_back(item.position);
+  checkpoint();
   return output;
 }
 
@@ -280,6 +290,9 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
     const VectorSearchWork& work,
     VectorSearchUsage& usage,
     const std::function<void()>& checkpoint) {
+  if (state_->locator_mode != LocatorMode::TRACK_ELIGIBILITY) {
+    throw std::logic_error("ANN eligibility was not admitted for this source");
+  }
   if (query.size() != static_cast<size_t>(state_->dimension) || !checkpoint ||
       work.output_limit == 0 || work.max_expanded == 0 ||
       work.max_rescored < work.output_limit) {
@@ -309,7 +322,7 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
           throw std::runtime_error("ANN exact-rescore grant exhausted");
         }
         ++usage.rescored;
-        ExactCandidate candidate{state_->positions.at(static_cast<size_t>(node)),
+        ExactCandidate candidate{state_->row_locators.positionForNode(static_cast<size_t>(node)),
             rescore(raw, static_cast<uint64_t>(node), query, scratch)};
         if (heap.size() < work.output_limit) {
           heap.push_back(candidate);
@@ -324,10 +337,9 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
   const auto wanted = static_cast<size_t>(
       std::min<uint64_t>(work.output_limit, state_->eligible_count));
   if (heap.size() < wanted) {
-    // Deleted nodes and selective allowlists can make part of the eligible
-    // population unreachable from the graph. Return what exists and surface the
-    // gap to the operator instead of failing an otherwise valid query.
-    usage.recall_shortfall += wanted - heap.size();
+    // Cardinality shortfall only. A full candidate list can still miss
+    // nearer eligible rows outside the bounded graph walk.
+    usage.candidate_shortfall += wanted - heap.size();
   }
   std::sort(heap.begin(), heap.end(), better);
   for (const auto& candidate : heap) {

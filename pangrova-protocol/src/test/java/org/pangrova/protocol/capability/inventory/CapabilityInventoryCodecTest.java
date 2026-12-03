@@ -130,6 +130,32 @@ class CapabilityInventoryCodecTest {
                 .hasMessageContaining("materializer capabilities are missing their typed relation contract");
     }
 
+    @Test
+    void configuredArtifactCacheCapacityRequiresExactReadinessAndSignedAccounting() throws Exception {
+        var materializer = validCapability().toBuilder()
+                .setRef(BuiltInCapabilityCatalog.generatedValuesOverlayPlanRef().toBuilder()
+                        .setImplementationBuildId("native-test"))
+                .setKind(CapabilityKind.CAPABILITY_KIND_MATERIALIZER)
+                .setLimits(org.pangrova.protocol.v2.CapabilityLimits.newBuilder()
+                        .setMaxInputBytes(1_048_576).setMaxOutputBytes(1_048_576))
+                .build();
+        // This targeted field contract is independent of the actual Native
+        // golden inventory, which must be genuinely recaptured after descriptor changes.
+        var inventory = CapabilityInventory.newBuilder().addCapabilities(materializer)
+                .setImmutableArtifactCacheCapacityBytes(64L * 1024 * 1024).build();
+        var roundTrip = CapabilityInventory.parseFrom(inventory.toByteArray());
+        assertThat(roundTrip).isEqualTo(inventory);
+        CapabilityInventoryCodec.validateImmutableArtifactCache(roundTrip);
+        CapabilityInventoryCodec.validateImmutableArtifactCache(roundTrip.toBuilder()
+                .clearImmutableArtifactCacheCapacityBytes().build());
+        assertThatThrownBy(() -> CapabilityInventoryCodec.validateImmutableArtifactCache(inventory.toBuilder()
+                .clearCapabilities().build())).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overlay readiness");
+        assertThatThrownBy(() -> CapabilityInventoryCodec.validateImmutableArtifactCache(inventory.toBuilder()
+                .setImmutableArtifactCacheCapacityBytes(-1).build())).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("signed accounting");
+    }
+
     @ParameterizedTest
     @EnumSource(value = CapabilityKind.class, names = {"CAPABILITY_KIND_RETRIEVAL_SOURCE",
             "CAPABILITY_KIND_RETRIEVAL_MERGE", "CAPABILITY_KIND_RERANK"})

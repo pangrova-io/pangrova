@@ -20,7 +20,7 @@ public interface ConnectorOutputTableHandle {
      * recovering coordinator record a structured, rehydratable identity in the write-commit
      * journal (instead of a lossy {@code toString()}), so the write can be re-driven after a crash.
      *
-     * <p>Default empty; connector handles that know their table override this.
+     * <p>Default empty; connector handles that know their table override this.</p>
      */
     default Optional<SchemaTableName> targetTable() {
         return Optional.empty();

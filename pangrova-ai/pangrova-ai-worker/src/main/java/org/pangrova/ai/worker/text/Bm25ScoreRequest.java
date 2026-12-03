@@ -6,11 +6,11 @@ package org.pangrova.ai.worker.text;
 /**
  * Immutable request describing a BM25 batch scoring invocation.
  *
- * <p>Input layout:
+ * <p>Input layout:</p>
  * <ul>
- *   <li>{@code idfs}: IDF values per term, length = numTerms
- *   <li>{@code termFreqs}: term frequency matrix [numTerms][numDocs] flattened row-major
- *   <li>{@code docLengths}: document lengths, length = numDocs
+ *   <li>{@code idfs}: IDF values per term, length = numTerms</li>
+ *   <li>{@code termFreqs}: term frequency matrix [numTerms][numDocs] flattened row-major</li>
+ *   <li>{@code docLengths}: document lengths, length = numDocs</li>
  * </ul>
  *
  * @param idfs         IDF values per term (length = numTerms)

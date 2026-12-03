@@ -47,7 +47,13 @@ Start with the [quickstart](quickstart.md) and
 
 Pangrova focuses on the data and query foundation. Application-specific model
 orchestration, training loops, and application policies are not part of that
-foundation. SQL, indexes, runtime components, and format capabilities must be
+foundation. The [product boundary](../architecture/product-boundary.md) defines
+storage ownership and the external integration contract. Reference Dataset reads
+reuse retained source versions rather than requiring a full copy; explicit
+materialization has a separate delivery contract. Both depend on the eligible
+format and read strategy described in the
+[Python Dataset reader](clients/python-training.md). SQL, indexes, runtime
+components, and format capabilities must be
 evaluated independently. Review the [production checklist](../deployment/production-checklist.md)
 before accepting deployment or comparative performance claims.
 

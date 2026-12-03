@@ -7,7 +7,7 @@ import org.pangrova.security.api.enums.AuthenticatorHealthStatus;
  * Immutable snapshot of authentication metrics for a single authenticator.
  *
  * <p>Captures success/failure counts, cumulative latency, and current health status.
- * Instances are created by {@link AuthenticationManager} and exposed for monitoring.
+ * Instances are created by {@link AuthenticationManager} and exposed for monitoring.</p>
  *
  * @param authenticatorName unique name of the authenticator
  * @param successCount      total successful authentications

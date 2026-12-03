@@ -35,17 +35,24 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
         this.source = Objects.requireNonNull(source, "source");
     }
 
-    /** Resolves an already authorized Stage definition to its immutable scan identity. */
+    /** Resolves a positive publication of the already authorized Stage definition. */
     @Override
     public FileDirectoryReference reference(FileSpace space) {
-        return transaction(connection -> reference(connection, space));
+        return transaction(connection -> {
+            UUID generation = lockDefinition(connection, space);
+            if (generation == null) {
+                throw invalid("Stage directory has no qualified published generation");
+            }
+            return new FileDirectoryReference(space.id(), space.updatedAt(), generation);
+        });
     }
 
-    private static FileDirectoryReference reference(Connection connection, FileSpace space) throws SQLException {
+    private static UUID lockDefinition(Connection connection, FileSpace space) throws SQLException {
         if (space.type() != FileSpaceType.STAGE || !space.directoryEnabled()) {
             throw invalid("Stage directory is not enabled");
         }
-        try (var query = connection.prepareStatement("SELECT file_space_id,updated_at FROM file_space_registry "
+        try (var query = connection.prepareStatement(
+                "SELECT published_directory_generation_id FROM file_space_registry "
                 + "WHERE space_type='STAGE' AND catalog_name=? AND schema_name=? AND space_name=? "
                 + "AND directory_enabled AND created_at=? AND updated_at=? AND file_space_id=? FOR SHARE")) {
             query.setString(1, space.catalog());
@@ -56,8 +63,7 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
             query.setObject(6, space.id());
             try (var row = query.executeQuery()) {
                 if (!row.next()) throw invalid("Stage definition changed before directory binding");
-                return new FileDirectoryReference(row.getObject(1, UUID.class),
-                        JdbcOperations.getInstant(row, "updated_at"));
+                return row.getObject(1, UUID.class);
             }
         }
     }
@@ -164,6 +170,19 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
                 insert.setObject(1, token.spaceId());
                 count = insert.executeLargeUpdate();
             }
+            // The registry row is already locked by lockProgress. A complete full refresh
+            // establishes the first generation; a scoped refresh cannot qualify untouched
+            // historical observations. Once qualified, every publication replaces the identity.
+            try (var update = connection.prepareStatement("""
+                    UPDATE file_space_registry SET published_directory_generation_id =
+                        CASE WHEN ?='' OR published_directory_generation_id IS NOT NULL THEN ? ELSE NULL END
+                    WHERE file_space_id=?
+                    """)) {
+                update.setString(1, progress.subpath());
+                update.setObject(2, token.refreshId());
+                update.setObject(3, token.spaceId());
+                if (update.executeUpdate() != 1) throw invalid("Stage changed before directory publication");
+            }
             deleteRefresh(connection, token.spaceId());
             return count;
         });
@@ -192,7 +211,7 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
         return transaction(connection -> {
             // Hold the captured definition through this diagnostic page. A same-name
             // replacement must not receive authority from the caller's old FileSpace.
-            reference(connection, space);
+            lockDefinition(connection, space);
             List<FileStat> files = new ArrayList<>();
             try (var query = connection.prepareStatement("SELECT * FROM file_directory_index "
                     + "WHERE file_space_id=? AND relative_path > ? ORDER BY relative_path LIMIT ?")) {

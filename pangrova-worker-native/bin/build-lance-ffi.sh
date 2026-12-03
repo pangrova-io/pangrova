@@ -138,6 +138,14 @@ build_target() {
     die "Lance compilation emitted warnings; diagnostics retained at ${build_log}"
   fi
   rm -- "$build_log"
+  # The exact Native S3 transport uses the same pinned SDK and production
+  # FFI sources. Execute its real loopback HTTP tests on the host build;
+  # cross-target archives cannot execute on this runner.
+  if [[ ("${CI:-}" == "true" || "${CI:-}" == "1") && "${target}" == "$(detect_host_target)" ]]; then
+    cargo --config "$SDK_CONFIG" test --color never --locked --release --target "$target" --lib exact_version_range::tests
+    cargo --config "$SDK_CONFIG" test --color never --locked --release --target "$target" --lib \
+      artifact_storage_ffi::tests::original_source_lease_fences_scope_and_tenant_then_reads_actual_original_version
+  fi
   local lib_path="target/${target}/release/liblance_c_ffi.a"
   if [ -f "${lib_path}" ]; then
     python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" seal \
@@ -174,6 +182,20 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Fast independent compatibility gate for the persisted V1 schema digest
+# and shared Native Arrow C Data output/terminal-read contract.
+# This does not change the production SDK or build a second Native runtime.
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+  (
+    cd "${LANCE_FFI_DIR}"
+    export CARGO_TARGET_DIR="${LANCE_FFI_DIR}/target/schema-fence-proof"
+    host_target="$(detect_host_target)"
+    cargo test --locked --target "$host_target" --manifest-path schema-fence/Cargo.toml
+    cargo test --locked --target "$host_target" --manifest-path sdk-tests/reader-output-legacy/Cargo.toml
+    cargo test --locked --target "$host_target" --manifest-path sdk-tests/modern-catalog/Cargo.toml --no-default-features --features arrow-fence
+  )
+fi
 
 # Execute builds
 if [ "${BUILD_ALL}" = true ]; then

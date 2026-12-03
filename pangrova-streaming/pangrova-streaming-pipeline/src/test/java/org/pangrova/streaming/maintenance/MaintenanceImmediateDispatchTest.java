@@ -98,26 +98,24 @@ class MaintenanceImmediateDispatchTest {
             executionLatch.countDown();
             multiLatch.countDown();
             return CompletableFuture.completedFuture(
-                new CompactionResult(tableName, 5, 1, 1000L));
+                CompactionResult.completed(tableName, 5, 1, 1000L));
         }
 
         @Override
         public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
             return CompletableFuture.completedFuture(
-                new OrphanCleanupResult(tableName, 0, 0L));
+                OrphanCleanupResult.completed(tableName, 0, 0L));
         }
 
         @Override
         public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
             return CompletableFuture.completedFuture(
-                new SnapshotExpirationResult(tableName, 0));
+                SnapshotExpirationResult.completed(tableName, 0));
         }
 
         @Override
         public MaintenanceStatus getMaintenanceStatus(String tableName) {
-            return new MaintenanceStatus(
-                tableName, 0, 10, 500L, 3, 0, 0L, 0,
-                null, null, null);
+            return MaintenanceStatus.reported(tableName, 0, 10, 500L, 3, 0, 0L, 0);
         }
     }
 }

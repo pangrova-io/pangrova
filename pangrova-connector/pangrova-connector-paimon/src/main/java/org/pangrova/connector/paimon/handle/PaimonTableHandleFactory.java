@@ -19,7 +19,7 @@ import java.util.UUID;
  * instances from Paimon SDK objects.
  *
  * <p>This factory extracts immutable metadata snapshots from live Paimon Table objects,
- * ensuring that handles contain only serializable, immutable data.
+ * ensuring that handles contain only serializable, immutable data.</p>
  */
 public final class PaimonTableHandleFactory {
 
@@ -160,7 +160,8 @@ public final class PaimonTableHandleFactory {
                 rowTypeJson,
                 new PaimonOutputTableHandle.Layout(primaryKeys, partitionKeys),
                 new PaimonOutputTableHandle.WriteSemantics(overwritePartition, mode,
-                        latestSnapshot == null ? -1L : latestSnapshot, stagedFileNames, Optional.empty()));
+                        latestSnapshot == null ? -1L : latestSnapshot, stagedFileNames,
+                        Optional.empty(), Optional.empty()));
     }
 
     /**

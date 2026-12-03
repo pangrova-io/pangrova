@@ -179,6 +179,12 @@ public record AuthorizedStageGraph(StageTerminalPurpose terminalPurpose,
         return AuthorizedStageExchangeBinder.bindLive(stageId, consumer, incoming, producerPlans);
     }
 
+    /** Verifies the live hybrid reducer's exact tagged producer schema before merge binding. */
+    public static CompiledStagePlan bindLiveHybridRetrievalInput(int stageId, CompiledStagePlan consumer,
+            List<StageTransfer> incoming, Map<Integer, List<ByteString>> producerPlans) {
+        return AuthorizedStageExchangeBinder.bindLiveHybrid(stageId, consumer, incoming, producerPlans);
+    }
+
     /** Returns a stable digest covering stage payloads, scheduling coordinates, exact sources and exchanges. */
     public String sha256() {
         try {

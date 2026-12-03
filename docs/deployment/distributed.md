@@ -88,23 +88,57 @@ pangrova hard nproc 65536
 EOF
 ```
 
-### 1.4 Build Pangrova from Source
+### 1.4 Install a Matching Host Distribution or Build from Source {#install-host-distribution}
 
-The host-based instructions below use a built source checkout at
-`/opt/pangrova` on each node. Use the same source revision on all nodes. Follow
+The release pipeline assembles architecture-qualified host archives named
+`pangrova-<tag-version>-<classifier>.tar.gz` for `linux-x86_64`,
+`linux-aarch_64`, `osx-x86_64` and `osx-aarch_64`. Use these assets only when
+a verified release containing them has actually been published. Choose the same
+release and the matching classifier for every node. Check the archive digest
+against the release `SHA256SUMS`, then extract it into a clean directory and check
+its internal file manifest:
+
+```bash
+# Example Linux x86_64 archive; set VERSION to the actual published version.
+CLASSIFIER=linux-x86_64
+ARCHIVE="pangrova-${VERSION}-${CLASSIFIER}.tar.gz"
+grep -F "  ${ARCHIVE}" SHA256SUMS | sha256sum -c -
+tar -xzf "$ARCHIVE"
+cd "pangrova-${VERSION}-${CLASSIFIER}"
+sha256sum -c SHA256SUMS
+bin/pangrova-coordinator.sh --help
+bin/pangrova-worker.sh --help
+```
+
+On macOS use `shasum -a 256 -c` for SHA-256 verification. Install the directory
+as `/opt/pangrova` and make its log directory writable (or set
+`PANGROVA_LOG_DIR`). The archive contains ordered role classpaths, CLI and
+Shuffle executables, launchers, default configuration and a source provenance
+record. No Maven repository or source checkout is required for launch.
+
+The Coordinator classpath includes the generation metadata codec for table declarations
+and the security codec for revalidating durable authorization scopes.
+
+The pipeline still runs complete reusable CI before packaging. macOS archives
+reuse the exact tested same-run Native classifier and raw library. Linux retains
+the pinned self-contained production Docker build and ABI checks rather than
+substituting the dev-release Native binary. Each extracted platform archive
+checks the packaged Java entry points and invokes the real Worker Native loader;
+the raw library and classifier resource must be byte-identical. This is
+packaging and load evidence, not full database or cross-platform deployment
+qualification of those separately built Linux binaries. SHA-256 manifests are
+integrity receipts, not signed attestations. Perform the remaining production
+gates, including real SQL, object storage, failover and upgrade/rollback, for the
+actual candidate. A manual Release workflow dispatch assembles and retains the
+verified artifacts without publishing them; only a tag push may publish.
+
+If no compatible release archive is available, use
 [Build from Source](../getting-started/quickstart.md#build-from-source) for the
-pinned Iceberg SDK, native runtime, and Maven packages. Keep the checkout,
-module `target/` outputs, and Maven runtime dependencies available to the
-`pangrova` service user: the launchers use the packaged module JARs and their
-resolved dependency paths. Copying just the JARs or a native library is not
-sufficient. Make the checkout's `logs/` writable by the service user, or set
-`PANGROVA_LOG_DIR` to a writable location.
-
-The release workflow does not assemble a runnable `pangrova-<version>.tar.gz`.
-For a container-based evaluation instead, see
-[Docker Deployment](docker.md#docker--build-image-from-source) for the
-Buildx/Bake source build and Compose instructions. That path is separate from
-the host-based setup below and does not qualify HA or production readiness.
+official pinned Iceberg dependency, Native runtime and Maven packages at one source revision.
+Keep the source checkout, module `target/` outputs and Maven runtime dependencies
+available to the service user. Copying just the JARs or a native library is not
+sufficient. For container-based evaluation, see
+[Docker Deployment](docker.md#docker--build-image-from-source).
 
 ```bash
 # Create directories
@@ -158,81 +192,37 @@ cp /opt/pangrova/etc/catalog/s3-iceberg.yml /etc/pangrova/catalog/lakehouse.yml
 Edit `/etc/pangrova/catalog/lakehouse.yml`:
 
 ```yaml
+# Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
+# same literal storage routing for Coordinator and Native Worker.
+# Use secret references only for credentials; set literal warehouse/endpoint/region.
 connector: iceberg
 properties:
-  type: hadoop
+  type: jdbc
+  uri: "jdbc:postgresql://postgres:5432/pangrova_iceberg"
+  jdbc.user: "${ENV:ICEBERG_JDBC_USER}"
+  jdbc.password: "${ENV:ICEBERG_JDBC_PASSWORD}"
+  jdbc.schema-version: "V1"
   warehouse: "s3://my-lakehouse-bucket/warehouse"
-  s3.region: "us-east-1"
-  s3.access-key-id: "${AWS_ACCESS_KEY_ID}"
-  s3.secret-access-key: "${AWS_SECRET_ACCESS_KEY}"
+  native.storage.s3.endpoint: "https://s3.us-east-1.amazonaws.com"
+  native.storage.s3.region: "us-east-1"
+  native.storage.s3.path-style-access: "false"
+  native.storage.s3.tls-enabled: "true"
+  native.storage.s3.access-key: "${ENV:AWS_ACCESS_KEY_ID}"
+  native.storage.s3.secret-key: "${ENV:AWS_SECRET_ACCESS_KEY}"
+  # Optional temporary credential:
+  # native.storage.s3.security-token: "${ENV:AWS_SESSION_TOKEN}"
 ```
 
-**IAM Role alternative** (recommended for AWS deployments):
-
-```bash
-# No static credentials needed. Attach an IAM role to your EC2 instances:
-# {
-#   "Effect": "Allow",
-#   "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket"],
-#   "Resource": [
-#     "arn:aws:s3:::my-lakehouse-bucket",
-#     "arn:aws:s3:::my-lakehouse-bucket/*"
-#   ]
-# }
-```
+Scoped Iceberg S3 requires explicit catalog credentials; an ambient IAM role
+does not establish immutable Native storage authority.
 
 ### Option B: Alibaba Cloud OSS
 
-```bash
-# /etc/pangrova/pangrova-env.sh (on all nodes)
-export ALIBABA_CLOUD_ACCESS_KEY_ID="<your-access-key-id>"
-export ALIBABA_CLOUD_ACCESS_KEY_SECRET="<your-access-key-secret>"
-```
-
-Create the catalog config:
-
-```bash
-cp /opt/pangrova/etc/catalog/oss-iceberg.yml /etc/pangrova/catalog/lakehouse.yml
-```
-
-Edit `/etc/pangrova/catalog/lakehouse.yml`:
-
-```yaml
-connector: iceberg
-properties:
-  type: hadoop
-  warehouse: "s3://my-oss-bucket/warehouse"
-  s3.endpoint: "https://oss-cn-hangzhou-internal.aliyuncs.com"
-  s3.region: "cn-hangzhou"
-  s3.path-style-access: "false"
-  s3.access-key-id: "${ALIBABA_CLOUD_ACCESS_KEY_ID}"
-  s3.secret-access-key: "${ALIBABA_CLOUD_ACCESS_KEY_SECRET}"
-```
-
-**OSS Endpoint selection**:
-- Same region VPC: `https://oss-{region}-internal.aliyuncs.com` (no bandwidth fee)
-- Cross-region or public: `https://oss-{region}.aliyuncs.com`
-
-**RAM policy** (minimum permissions):
-
-```json
-{
-  "Version": "1",
-  "Statement": [
-    {
-      "Effect": "Allow",
-      "Action": [
-        "oss:GetObject", "oss:PutObject", "oss:DeleteObject",
-        "oss:ListObjects", "oss:ListObjectsV2", "oss:GetBucketLocation"
-      ],
-      "Resource": [
-        "acs:oss:*:*:my-oss-bucket",
-        "acs:oss:*:*:my-oss-bucket/*"
-      ]
-    }
-  ]
-}
-```
+The OSS provider is separate from Native Iceberg table storage. This scoped
+Iceberg deployment does not qualify OSS-backed reads/writes or exact-version
+Training Dataset artifacts. Native OSS locations are rejected rather than
+translated into S3 by the Worker, including metadata and prefetch. Provider
+connectivity alone does not establish Native SQL read/write acceptance.
 
 ### Option C: MinIO (Self-Hosted)
 
@@ -251,15 +241,25 @@ cp /opt/pangrova/etc/catalog/minio-iceberg.yml /etc/pangrova/catalog/lakehouse.y
 Edit `/etc/pangrova/catalog/lakehouse.yml`:
 
 ```yaml
+# Scoped Iceberg S3 uses one explicit JDBC metadata catalog and the exact
+# same literal storage routing for Coordinator and Native Worker.
+# Use secret references only for credentials; set literal warehouse/endpoint/region.
 connector: iceberg
 properties:
-  type: hadoop
+  type: jdbc
+  uri: "jdbc:postgresql://postgres:5432/pangrova_iceberg"
+  jdbc.user: "${ENV:ICEBERG_JDBC_USER}"
+  jdbc.password: "${ENV:ICEBERG_JDBC_PASSWORD}"
+  jdbc.schema-version: "V1"
   warehouse: "s3://pangrova-data/warehouse"
-  s3.endpoint: "http://minio.internal:9000"
-  s3.path-style-access: "true"
-  s3.region: "us-east-1"
-  s3.access-key-id: "${MINIO_ACCESS_KEY}"
-  s3.secret-access-key: "${MINIO_SECRET_KEY}"
+  native.storage.s3.endpoint: "http://minio.internal:9000"
+  native.storage.s3.region: "us-east-1"
+  native.storage.s3.path-style-access: "true"
+  native.storage.s3.tls-enabled: "false"
+  native.storage.s3.access-key: "${ENV:MINIO_ACCESS_KEY}"
+  native.storage.s3.secret-key: "${ENV:MINIO_SECRET_KEY}"
+  # Optional temporary credential:
+  # native.storage.s3.security-token: "${ENV:AWS_SESSION_TOKEN}"
 ```
 
 **Pre-create the MinIO bucket**:

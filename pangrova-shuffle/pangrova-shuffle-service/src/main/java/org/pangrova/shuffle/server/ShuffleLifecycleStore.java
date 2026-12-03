@@ -209,7 +209,7 @@ final class ShuffleCleanupCoordinator {
                 store.settleVisibleManifestWrites(shuffleId, receipts);
             }
         }
-        objects.deleteVersions(page.versions());
+        objects.deleteVersions(shuffleId + "/", page.versions());
         return page.truncated();
     }
 

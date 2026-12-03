@@ -21,6 +21,7 @@ import java.net.http.HttpResponse;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -70,6 +71,62 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException(
                         "Worker recluster diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
+    void scopedSqlAcrossWorkerProcessesPreservesUnselectedRowsAndCoverage() throws Exception {
+        try (var processes = new IndependentLocalProcesses(false)) {
+            processes.startCoordinatorAndFirstWorker();
+            processes.createSourceCatalog();
+            processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", FLIGHT);
+            processes.command("CREATE TABLE " + TABLE + " (id BIGINT, payload VARCHAR) PARTITIONED BY (payload)", FLIGHT);
+            processes.command("INSERT INTO " + TABLE + " VALUES (3, 'blue'), (1, 'blue'), (2, 'red')", FLIGHT);
+            processes.query("ALTER TABLE " + TABLE + " SET CLUSTERING ORDER (id, payload) MODE INTERLEAVE", FLIGHT);
+            for (String group : java.util.List.of("blue", "red")) {
+                assertThat(processes.query("RECLUSTER TABLE " + TABLE + " WHERE payload = '" + group + "'",
+                        FLIGHT).output()).contains("RECLUSTER SUCCEEDED");
+            }
+            assertThat(processes.query("SHOW CLUSTERING STATUS FOR TABLE " + TABLE, FLIGHT).output())
+                    .contains("100.00%");
+            assertThat(processes.query("SELECT SUM(id) AS retained_total FROM " + TABLE, FLIGHT).output())
+                    .contains("6");
+        }
+    }
+
+    @Test
+    void scopedSqlRecoversAfterCoordinatorRestartAndPreservesOtherPartitions() throws Exception {
+        try (var processes = new IndependentLocalProcesses(false)) {
+            try {
+                prepareScopedTable(processes);
+                rejectCompletion(processes);
+                var failed = processes.executeSql("RECLUSTER TABLE " + TABLE
+                        + " WHERE payload = 'blue'", FLIGHT);
+                assertThat(failed.exitCode()).isNotZero();
+                var pending = latestRun(processes);
+                assertThat(pending.state()).isEqualTo("RUNNING");
+                var published = replacementSnapshot(processes);
+                assertThat(published).isNotEqualTo(pending.base());
+                verifyScopedWinnerFiles(processes);
+
+                dropCompletionRejection(processes);
+                processes.restartQueryCoordinator();
+                assertThat(processes.query("SHOW CLUSTERING STATUS FOR TABLE " + TABLE, FLIGHT).output())
+                        .contains("CLUSTERED", "SUCCEEDED");
+                var recovered = latestRun(processes);
+                assertThat(recovered.id()).isEqualTo(pending.id());
+                assertThat(recovered.state()).isEqualTo("SUCCEEDED");
+                assertThat(recovered.snapshot()).isEqualTo(published);
+                assertThat(replacementSnapshot(processes)).isEqualTo(published);
+                verifyScopedWinnerFiles(processes);
+                assertThat(processes.query("SELECT payload, SUM(id) AS retained_total FROM " + TABLE
+                        + " GROUP BY payload ORDER BY payload", FLIGHT).output())
+                        .contains("blue", "4", "red", "2");
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Scoped clustering diagnostics retained at " + processes.retainDiagnostics()));
                 throw failure;
             }
         }
@@ -175,6 +232,42 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
         }
     }
 
+    private static void prepareScopedTable(IndependentLocalProcesses processes) throws Exception {
+        processes.startCoordinatorAndFirstWorker();
+        processes.createSourceCatalog();
+        processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", FLIGHT);
+        processes.command("CREATE TABLE " + TABLE
+                + " (id BIGINT, payload VARCHAR) PARTITIONED BY (payload)", FLIGHT);
+        processes.command("INSERT INTO " + TABLE
+                + " VALUES (3, 'blue'), (1, 'blue'), (2, 'red')", FLIGHT);
+        processes.query("ALTER TABLE " + TABLE
+                + " SET CLUSTERING ORDER (id, payload) MODE INTERLEAVE", FLIGHT);
+    }
+
+    private static void verifyScopedWinnerFiles(IndependentLocalProcesses processes) throws Exception {
+        try (var catalog = ProcessInputSnapshot.openCatalog(processes.warehouse(), processes.hostJdbcUrl())) {
+            var table = catalog.loadTable(TableIdentifier.of("default", "clustered_orders"));
+            var snapshot = table.currentSnapshot();
+            assertThat(snapshot.addedDataFiles(table.io())).isNotEmpty().allSatisfy(file -> {
+                assertThat(file.partition().get(0, String.class)).isEqualTo("blue");
+                assertThat(file.path().toString()).contains("recluster-");
+            });
+            assertThat(snapshot.removedDataFiles(table.io())).isNotEmpty().allSatisfy(file ->
+                    assertThat(file.partition().get(0, String.class)).isEqualTo("blue"));
+            var ids = new ArrayList<Long>();
+            for (var file : snapshot.addedDataFiles(table.io())) {
+                try (CloseableIterable<Record> records =
+                        Parquet.read(table.io().newInputFile(file.path().toString()))
+                                .project(table.schema())
+                                .createReaderFunc(schema -> GenericParquetReaders.buildReader(table.schema(), schema))
+                                .build()) {
+                    records.forEach(row -> ids.add((Long) row.getField("id")));
+                }
+            }
+            assertThat(ids).containsExactlyInAnyOrder(1L, 3L);
+        }
+    }
+
     private static void prepareTable(IndependentLocalProcesses processes) throws Exception {
         processes.startCoordinatorAndFirstWorker();
         processes.createSourceCatalog();
@@ -195,10 +288,7 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
         assertThat(pending.state()).isEqualTo("RUNNING");
         var published = replacementSnapshot(processes);
         assertThat(published).isNotEqualTo(pending.base());
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER reject_recluster_completion ON table_control_maintenance_run");
-        }
+        dropCompletionRejection(processes);
 
         processes.restartQueryCoordinator();
         assertThat(processes.query("SHOW CLUSTERING STATUS FOR TABLE " + TABLE, FLIGHT).output())
@@ -235,6 +325,13 @@ class IndependentClusteringE2ETest extends ContainerTestBase {
                     CREATE TRIGGER reject_recluster_completion BEFORE UPDATE ON table_control_maintenance_run
                     FOR EACH ROW EXECUTE FUNCTION reject_recluster_completion()
                     """);
+        }
+    }
+
+    private static void dropCompletionRejection(IndependentLocalProcesses processes) throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute("DROP TRIGGER reject_recluster_completion ON table_control_maintenance_run");
         }
     }
 

@@ -27,7 +27,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  * Stage entity: wraps an immutable {@link StageNode} plan with a
  * {@link StageStateMachine}, task tracking, and retry policy.
  *
- * <p>Thread-safe: task tracking uses ConcurrentHashMap; retry count uses AtomicInteger.
+ * <p>Thread-safe: task tracking uses ConcurrentHashMap; retry count uses AtomicInteger.</p>
  */
 @ThreadSafe
 public final class Stage {

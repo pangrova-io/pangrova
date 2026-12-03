@@ -65,7 +65,7 @@ public final class GeneratedValueGenerationBindingResolver {
                                 GenerationOutputTypeIds.GENERATED_COLUMN_VALUES,
                                 reference.generation(), reference.sourceId(),
                                 reference.sourceSnapshot(),
-                                GenerationSourceCoverage.QUERY_SOURCE_SUBSET),
+                                GenerationSourceCoverage.QUERY_SOURCE_SUBSET, Optional.empty()),
                         splits)
                 .orElseThrow(() -> new IllegalStateException(
                         "Published generated values do not exactly cover the query source objects"));

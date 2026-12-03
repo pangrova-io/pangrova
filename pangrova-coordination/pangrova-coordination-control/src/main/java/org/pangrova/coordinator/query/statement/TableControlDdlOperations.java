@@ -9,7 +9,7 @@ import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.table.api.enums.OwnershipMode;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.table.policy.TableControlPolicyBinder;
+import org.pangrova.table.policy.TablePolicyAssignmentService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.resolution.MetadataService;
@@ -126,11 +126,11 @@ final class TableControlDdlOperations {
         catalogRegistry.tableStatistics().purge(record.tableId());
     }
 
-    void requireBindable(QualifiedTableName ref) {
+    void requireAssignableTable(QualifiedTableName ref) {
         if (!catalogRegistry.tableControl().enabled()) {
             return;
         }
-        requireBinder().requireBindable(ref.catalog(), ref.schema(), ref.table());
+        requirePolicyAssignmentService().requireAssignableTable(ref.catalog(), ref.schema(), ref.table());
     }
 
     /**
@@ -189,7 +189,7 @@ final class TableControlDdlOperations {
         }
     }
 
-    private TableControlPolicyBinder requireBinder() {
+    private TablePolicyAssignmentService requirePolicyAssignmentService() {
         return catalogRegistry.tableGovernance();
     }
 

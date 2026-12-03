@@ -19,7 +19,7 @@ public interface StatementParser {
     /**
      * Returns a unique name identifying this statement parser extension.
      *
-     * <p>Used for diagnostics and duplicate-registration detection.
+     * <p>Used for diagnostics and duplicate-registration detection.</p>
      *
      * @return a non-null, non-empty name
      */
@@ -41,7 +41,7 @@ public interface StatementParser {
      *
      * <p>This method must be cheap (typically a prefix/keyword check) and
      * must not have side effects. It is called on every parse invocation
-     * to determine which extension parser, if any, should handle the input.
+     * to determine which extension parser, if any, should handle the input.</p>
      *
      * @param sql the SQL text to test, never null, already validated for length
      * @return {@code true} if this parser can handle the SQL
@@ -54,7 +54,7 @@ public interface StatementParser {
      * <p>Called only after {@link #canParse(String)} has returned {@code true}.
      * The {@code parentParser} is provided so extensions can delegate back to
      * the core parser for sub-expressions (e.g., parsing a SELECT query embedded
-     * in a custom statement).
+     * in a custom statement).</p>
      *
      * @param sql          the SQL text to parse
      * @param parentParser the core parser, available for delegating sub-expression parsing

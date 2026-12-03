@@ -1,13 +1,14 @@
 package org.pangrova.coordinator.query.task.report;
 
-import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
 
-import java.security.MessageDigest;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -43,10 +44,15 @@ final class GenerationTaskReportValidator {
         ArtifactWorkReport work = status.getArtifactWork();
         validateTargetProvenance(output);
         validateReportIdentity(work, expected, output);
-        validateReportChecksum(work);
-        validateOutputs(work, output);
+        GenerationArtifactReportEvidence.requireWorkChecksum(work);
+        var cohort = TabularOutputCohortContract.fromBinding(output);
+        if (cohort.isPresent()) {
+            TabularOutputCohortContract.requireReportBytes(status.getSerializedSize());
+            cohort.orElseThrow().requireReportSchema(work);
+        }
+        validateOutputs(work, output, cohort);
         validateUsage(work, expected.taskRequest().hasResourceGrant()
-                ? expected.taskRequest().getResourceGrant() : null);
+                ? expected.taskRequest().getResourceGrant() : null, cohort.isPresent());
     }
 
     private static void requireArtifactReportForSuccessfulBackgroundTask(
@@ -141,19 +147,9 @@ final class GenerationTaskReportValidator {
         };
     }
 
-    private static void validateReportChecksum(ArtifactWorkReport work) {
-        if (!isSha256(work.getReportChecksum())) {
-            throw invalid("artifact report checksum is not SHA-256");
-        }
-        byte[] claimed = work.getReportChecksum().getDigest().toByteArray();
-        byte[] unsigned = work.toBuilder().clearReportChecksum().build().toByteArray();
-        if (!MessageDigest.isEqual(claimed, Sha256Digests.sha256().digest(unsigned))) {
-            throw invalid("artifact report checksum mismatch");
-        }
-    }
-
     private static void validateOutputs(
-            ArtifactWorkReport work, ArtifactWriteBinding target) {
+            ArtifactWorkReport work, ArtifactWriteBinding target,
+            java.util.Optional<TabularOutputCohortContract> cohort) {
         if (work.getOutputsCount() == 0) {
             throw invalid("artifact report has no immutable outputs");
         }
@@ -165,12 +161,14 @@ final class GenerationTaskReportValidator {
         Set<String> locations = new HashSet<>();
         Set<Integer> ordinals = new HashSet<>();
         for (ArtifactObject object : work.getOutputsList()) {
-            validateOutput(object, target, objectIds, locations, ordinals);
+            validateOutput(object, target, objectIds, locations, ordinals, cohort.isPresent());
             if (object.getScope()
                     == ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT) {
                 actualSources.add(object.getSourceObjectId());
             }
         }
+        cohort.ifPresent(contract -> contract.requireOutputs(target.getWorkUnitId(),
+                work.getOutputsList().stream().map(GenerationArtifactReportEvidence::output).toList()));
         if (!actualSources.equals(expectedSources)) {
             throw invalid("artifact report source coverage differs from its work page");
         }
@@ -181,13 +179,13 @@ final class GenerationTaskReportValidator {
             case ARTIFACT_WORK_KIND_SOURCE_MAP -> target.getOutputScopeId().isEmpty()
                     && target.getExpectedSourceObjectIdsCount() > 0;
             case ARTIFACT_WORK_KIND_DEPENDENCY_REDUCE ->
-                    target.getExpectedSourceObjectIdsCount() == 0
+                target.getExpectedSourceObjectIdsCount() == 0
                     && target.getOutputScopeId().equals(target.getWorkUnitId());
             case ARTIFACT_WORK_KIND_GENERATION_FINALIZE ->
-                    target.getExpectedSourceObjectIdsCount() == 0
+                target.getExpectedSourceObjectIdsCount() == 0
                     && target.getOutputScopeId().equals(target.getGeneration());
             case ARTIFACT_WORK_KIND_RELATIONAL_PARTITION ->
-                    target.getExpectedSourceObjectIdsCount() == 0
+                target.getExpectedSourceObjectIdsCount() == 0
                     && target.getOutputScopeId().equals(target.getWorkUnitId())
                     && !target.getWorkUnitId().isBlank()
                     && !target.hasRowLocator()
@@ -204,7 +202,7 @@ final class GenerationTaskReportValidator {
 
     private static void validateOutput(
             ArtifactObject object, ArtifactWriteBinding target,
-            Set<String> objectIds, Set<String> locations, Set<Integer> ordinals) {
+            Set<String> objectIds, Set<String> locations, Set<Integer> ordinals, boolean ordered) {
         String prefix = target.getStagingUri().endsWith("/")
                 ? target.getStagingUri() : target.getStagingUri() + "/";
         if (!hasValidOutputIdentity(object, prefix)
@@ -216,7 +214,7 @@ final class GenerationTaskReportValidator {
         }
         validateOutputScopeIdentity(object, target);
         if (target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION
-                && (!object.getObjectRole().equals("TABULAR_DATA") || object.getOrdinal() != 0
+                && (!object.getObjectRole().equals("TABULAR_DATA") || (!ordered && object.getOrdinal() != 0)
                         || object.getScope() != ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)) {
             throw invalid("relational partition must publish the exact terminal TABULAR_DATA work-unit role");
         }
@@ -239,25 +237,46 @@ final class GenerationTaskReportValidator {
                         == org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy
                                 .ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
                 && isSha256(object.getChecksum())
-                && object.getEncryptionKeyRef().equals(target.getEncryptionKeyRef());
+                && object.getEncryptionKeyRef().equals(target.getEncryptionKeyRef())
+                && validS3Version(object, target);
+    }
+
+    private static boolean validS3Version(ArtifactObject object, ArtifactWriteBinding target) {
+        String version = object.getS3VersionId();
+        if (target.hasStorageAuthority()) {
+            var authority = target.getStorageAuthority();
+            ArtifactStorageAuthorityContract.validate(authority);
+            if (!ArtifactStorageAuthorityContract.contains(
+                    authority, object.getOpaqueUri(), false)) {
+                return false;
+            }
+        }
+        if (version.isEmpty()) {
+            return !target.hasStorageAuthority() || !target.getStorageAuthority().getRequireS3Version();
+        }
+        return target.hasStorageAuthority() && target.getStorageAuthority().getRequireS3Version()
+                && object.getOpaqueUri().startsWith("s3://") && !version.isBlank()
+                && object.getSizeBytes() <= ArtifactStorageAuthorityContract.MAX_VERSIONED_OBJECT_BYTES
+                && !version.equals("null") && object.getS3VersionIdBytes().size() <= 1024
+                && version.chars().noneMatch(Character::isISOControl);
     }
 
     private static void validateOutputScopeIdentity(
             ArtifactObject object, ArtifactWriteBinding target) {
         boolean valid = switch (object.getScope()) {
             case ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT ->
-                    target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
+                target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
                     && target.getExpectedSourceObjectIdsList()
                             .contains(object.getSourceObjectId());
             case ARTIFACT_OBJECT_SCOPE_WORK_UNIT ->
-                    (target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
+                (target.getWorkKind() == ArtifactWorkKind.ARTIFACT_WORK_KIND_SOURCE_MAP
                     || target.getWorkKind()
                     == ArtifactWorkKind.ARTIFACT_WORK_KIND_DEPENDENCY_REDUCE
                     || target.getWorkKind()
                     == ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION)
                     && object.getSourceObjectId().equals(target.getWorkUnitId());
             case ARTIFACT_OBJECT_SCOPE_GENERATION ->
-                    target.getWorkKind()
+                target.getWorkKind()
                     == ArtifactWorkKind.ARTIFACT_WORK_KIND_GENERATION_FINALIZE
                     && object.getSourceObjectId().equals(target.getGeneration());
             case ARTIFACT_OBJECT_SCOPE_UNSPECIFIED, UNRECOGNIZED -> false;
@@ -268,13 +287,21 @@ final class GenerationTaskReportValidator {
     }
 
     private static void validateUsage(
-            ArtifactWorkReport work, StageResourceGrant grant) {
+            ArtifactWorkReport work, StageResourceGrant grant, boolean ordered) {
         if (grant == null) {
             throw invalid("artifact report has no matching resource grant");
         }
         var usage = work.getUsage();
         if (!CanonicalTaskRequests.usageWithinGrant(usage, grant)) {
             throw invalid("artifact report exceeds its dispatched resource grant");
+        }
+        if (ordered) {
+            long bytes = work.getOutputsList().stream().mapToLong(ArtifactObject::getSizeBytes)
+                    .reduce(0L, Math::addExact);
+            if (bytes > grant.getSpillBytes() || bytes > grant.getObjectStoreWriteBytes()
+                    || bytes > usage.getSpillBytes() || bytes > usage.getObjectStoreWriteBytes()) {
+                throw invalid("Ordered tabular artifact receipts exceed actual bounded transfer/spill evidence");
+            }
         }
     }
 

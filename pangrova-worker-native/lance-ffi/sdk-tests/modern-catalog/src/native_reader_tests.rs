@@ -1,0 +1,817 @@
+use super::*;
+use crate::{
+    control_metadata::observe,
+    fixture_scope::{load_fixture_scope, number},
+};
+use arrow_array::{ffi, Array, Int32Array, StringArray};
+use object_store::{local::LocalFileSystem, ObjectStore};
+use serde_json::{json, Value};
+use std::path::{Path as FsPath, PathBuf};
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+fn root(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var(name).expect("Generate official pinned SDK fixtures first"))
+}
+fn hash(value: &Value) -> [u8; 32] {
+    let value = value.as_str().unwrap();
+    assert_eq!(value.len(), 64);
+    std::array::from_fn(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).unwrap())
+}
+async fn input(root: &FsPath, fixture: &Value, store: &Arc<dyn ObjectStore>) -> SnapshotReadInput {
+    let (manifest, objects, directories) = load_fixture_scope(root, fixture, store).await;
+    let entry = &fixture["manifest"];
+    let location =
+        Path::from_absolute_path(directories[&None].join(entry["path"].as_str().unwrap())).unwrap();
+    let receipt = observe(store.as_ref(), &location, None).await.unwrap();
+    assert_eq!(receipt.size, number(&entry["size"]));
+    SnapshotReadInput {
+        membership: ReadMembership::SdkFixture(fixture["label"].as_str().unwrap().to_owned()),
+        version: number(&fixture["version"]),
+        manifest_sha256: hash(&entry["sha256"]),
+        manifest: ExactObject::new(store.clone(), receipt, METADATA_BUDGET as usize).unwrap(),
+        dataset_root: objects.base_roots[&None].clone(),
+        bases: manifest
+            .base_paths
+            .iter()
+            .map(|(&id, base)| {
+                (
+                    id,
+                    AuthorizedBase {
+                        recorded_uri: base.path.clone(),
+                        path: objects.base_roots[&Some(id)].clone(),
+                        is_dataset_root: base.is_dataset_root,
+                    },
+                )
+            })
+            .collect(),
+        objects: objects.receipts,
+    }
+}
+async fn open(input: SnapshotReadInput) -> Result<SnapshotReadSession> {
+    SnapshotReadSession::open(input, 1_048_576, METADATA_BUDGET, METADATA_BUDGET as usize).await
+}
+fn import(pair: ExportedBatch) -> RecordBatch {
+    let (array, schema) = pair;
+    let data = unsafe { ffi::from_ffi(array, &schema) }.unwrap();
+    RecordBatch::from(StructArray::from(data))
+}
+fn scalar(array: &dyn Array, row: usize) -> Value {
+    if array.is_null(row) {
+        return Value::Null;
+    }
+    match array.data_type() {
+        DataType::Int32 => json!(array
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Int64 => json!(array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(row)),
+        DataType::Utf8 => json!(array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(row)),
+        other => panic!("Unexpected fixture scalar type {other}"),
+    }
+}
+
+#[test]
+fn native_partition_contract_reads_all_real_history_with_exact_physical_holes_and_c_data() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT");
+        let doc: Value = serde_json::from_slice(
+            &std::fs::read(root.join("schema-evolution-fixtures.json")).unwrap(),
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let mut saw_hole = false;
+        let mut exported_batches = 0;
+        for fixture in doc["snapshots"].as_array().unwrap() {
+            let session = open(input(&root, fixture, &store).await).await.unwrap();
+            let schema = session.schema();
+            let schema_sha = legacy_digest(&schema).unwrap();
+            let manifest_sha = hash(&fixture["manifest"]["sha256"]);
+            let mut columns = schema
+                .fields()
+                .iter()
+                .filter(|field| !matches!(field.data_type(), DataType::Struct(_)))
+                .map(|field| field.name().as_str())
+                .collect::<Vec<_>>();
+            columns.reverse();
+            columns.insert(1, ROW_POSITION);
+            for fragment in fixture["fragments"].as_array().unwrap() {
+                let id = number(&fragment["id"]);
+                let physical_rows = number(&fragment["rows"]);
+                let mut rows = fixture["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| number(&row["_rowaddr"]) >> 32 == id)
+                    .collect::<Vec<_>>();
+                rows.sort_by_key(|row| number(&row["_rowaddr"]));
+                saw_hole |= rows.len() as u64 != physical_rows;
+                assert!(session
+                    .partition(id, physical_rows + 1, manifest_sha, schema_sha)
+                    .is_err());
+                assert!(session
+                    .partition(id, physical_rows, [0; 32], schema_sha)
+                    .is_err());
+                assert!(session
+                    .partition(id, physical_rows, manifest_sha, [0; 32])
+                    .is_err());
+                let mut reader = session
+                    .partition(id, physical_rows, manifest_sha, schema_sha)
+                    .unwrap();
+                assert!(reader.set_projection(&["not-an-accepted-field"]).is_err());
+                assert!(reader
+                    .set_projection(&[ROW_POSITION, ROW_POSITION])
+                    .is_err());
+                reader.set_projection(&columns).unwrap();
+                assert!(reader
+                    .next(crate::reader_output::MAX_BATCH_ROWS + 1)
+                    .await
+                    .is_err());
+                let mut pairs = Vec::new();
+                for request in [1, 2, 0].into_iter().cycle() {
+                    let Some(pair) = reader.next(request).await.unwrap() else {
+                        break;
+                    };
+                    pairs.push((request, pair));
+                    assert!(reader.set_projection(&columns).is_err());
+                }
+                assert!(reader.next(7).await.unwrap().is_none());
+                drop(reader); // C Data still owns buffers after reader closes.
+                let mut position = 0;
+                for (request, pair) in pairs {
+                    let batch = import(pair);
+                    exported_batches += 1;
+                    assert!(
+                        batch.num_rows() > 0
+                            && (request == 0 || batch.num_rows() as u64 <= request)
+                    );
+                    assert_eq!(
+                        batch
+                            .schema()
+                            .fields()
+                            .iter()
+                            .map(|f| f.name().as_str())
+                            .collect::<Vec<_>>(),
+                        columns
+                    );
+                    for row in 0..batch.num_rows() {
+                        let expected = rows[position];
+                        position += 1;
+                        for (idx, name) in columns.iter().enumerate() {
+                            let value = if *name == ROW_POSITION {
+                                json!(number(&expected["_rowaddr"]) & u64::from(u32::MAX))
+                            } else {
+                                expected[*name].clone()
+                            };
+                            assert_eq!(
+                                scalar(batch.column(idx).as_ref(), row),
+                                value,
+                                "{} field {name}",
+                                fixture["label"]
+                            );
+                        }
+                    }
+                }
+                assert_eq!(position, rows.len());
+                // The existing Native metadata projection can read only row
+                // positions; it must not load ordinary carrier columns.
+                let mut only = session
+                    .partition(id, physical_rows, manifest_sha, schema_sha)
+                    .unwrap();
+                only.set_projection(&[ROW_POSITION]).unwrap();
+                let mut actual = Vec::new();
+                while let Some(pair) = only.next(1_048_576).await.unwrap() {
+                    let batch = import(pair);
+                    assert_eq!(batch.num_columns(), 1);
+                    let positions = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    actual.extend(positions.values().iter().map(|value| *value as u64));
+                }
+                assert_eq!(
+                    actual,
+                    rows.iter()
+                        .map(|row| number(&row["_rowaddr"]) & u64::from(u32::MAX))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        assert!(saw_hole && exported_batches > 40);
+    });
+}
+
+#[test]
+fn native_private_contract_fences_manifest_base_and_failed_stream() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT");
+        let doc: Value = serde_json::from_slice(
+            &std::fs::read(root.join("schema-evolution-fixtures.json")).unwrap(),
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let fixture = &doc["snapshots"][0];
+        let mut wrong = input(&root, fixture, &store).await;
+        wrong.manifest_sha256[0] ^= 1;
+        assert!(open(wrong).await.is_err());
+        let mut wrong = input(&root, fixture, &store).await;
+        wrong.version += 1;
+        assert!(open(wrong).await.is_err());
+        let mut wrong = input(&root, fixture, &store).await;
+        wrong.dataset_root = Path::from("not-approved");
+        assert!(open(wrong).await.is_err());
+        let fixture = doc["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["label"] == "stable-clone")
+            .unwrap();
+        let mut wrong = input(&root, fixture, &store).await;
+        let base = wrong.bases.values_mut().next().unwrap();
+        base.recorded_uri.push_str("-different");
+        assert!(open(wrong).await.is_err());
+        // Missing accepted ordinary carrier is never discovered or skipped.
+        // This real initial snapshot has inline row IDs (lineage admission
+        // does not depend on the ordinary data file). Failure is terminal.
+        let fixture = &doc["snapshots"][0];
+        let mut absent = input(&root, fixture, &store).await;
+        absent.objects.retain(|_, _| false);
+        let session = open(absent).await.unwrap();
+        let id = number(&fixture["fragments"][0]["id"]);
+        let rows = number(&fixture["fragments"][0]["rows"]);
+        let mut reader = session
+            .partition(
+                id,
+                rows,
+                hash(&fixture["manifest"]["sha256"]),
+                legacy_digest(&session.schema()).unwrap(),
+            )
+            .unwrap();
+        reader.set_projection(&["key"]).unwrap();
+        assert!(reader.next(1).await.is_err());
+        assert!(reader.next(1).await.is_err());
+        assert!(reader.set_projection(&[ROW_POSITION]).is_err());
+    });
+}
+
+#[test]
+fn native_private_blob_contract_streams_actual_historical_managed_ranges_and_refuses_external() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(root.join("blob-fixtures.json")).unwrap())
+                .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let mut owned = 0;
+        let mut saw_packed_offset = false;
+        for fixture in doc.as_array().unwrap() {
+            let session = open(input(&root, fixture, &store).await).await.unwrap();
+            // A modern semantic schema is not silently converted to the old
+            // Native ordinary C Data contract just because it has Struct type.
+            assert!(legacy_digest(&session.schema()).is_err());
+            assert!(session.blob(u64::MAX, "payload").await.is_err());
+            for row in fixture["rows"].as_array().unwrap() {
+                let result = session.blob(number(&row["row_id"]), "payload").await;
+                if row["descriptor"].is_null() {
+                    assert!(result.unwrap().is_none());
+                } else if number(&row["descriptor"]["kind"]) == 3 {
+                    assert!(result.is_err());
+                } else {
+                    let blob = result.unwrap().unwrap();
+                    assert_eq!(blob.size(), number(&row["size"]));
+                    let mut stream = blob.stream_range(0..blob.size(), 17).await.unwrap();
+                    let mut bytes = 0;
+                    let mut digest = Sha256::new();
+                    while let Some(chunk) = stream.try_next().await.unwrap() {
+                        assert!(chunk.len() <= 17);
+                        bytes += chunk.len() as u64;
+                        digest.update(chunk);
+                    }
+                    assert_eq!(bytes, number(&row["size"]));
+                    assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&row["sha256"]));
+                    let start = number(&row["sample_start"]);
+                    let sample: Vec<u8> = serde_json::from_value(row["sample"].clone()).unwrap();
+                    let end = start + sample.len() as u64;
+                    let mut selected = blob.stream_range(start..end, 5).await.unwrap();
+                    let mut actual = Vec::new();
+                    while let Some(bytes) = selected.try_next().await.unwrap() {
+                        assert!(!bytes.is_empty() && bytes.len() <= 5);
+                        actual.extend_from_slice(&bytes);
+                    }
+                    assert_eq!(actual, sample);
+                    let size = blob.size();
+                    let mut eof = blob.stream_range(size..size, 5).await.unwrap();
+                    assert!(eof.try_next().await.unwrap().is_none());
+                    assert!(blob.stream_range(size..u64::MAX, 5).await.is_err());
+                    assert!(blob.stream_range((size + 1)..size, 5).await.is_err());
+                    saw_packed_offset |= number(&row["descriptor"]["kind"]) == 1
+                        && number(&row["descriptor"]["position"]) > 0;
+                    owned += 1;
+                }
+            }
+        }
+        assert_eq!(owned, 20);
+        assert!(saw_packed_offset);
+    });
+}
+
+#[test]
+fn native_managed_membership_uses_actual_prepared_manifest_path_tag_and_frozen_bytes() {
+    runtime().block_on(async {
+        use lance_table::io::commit::write_manifest_file_to_path;
+        let root = root("PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT");
+        let doc: Value = serde_json::from_slice(
+            &std::fs::read(root.join("schema-evolution-fixtures.json")).unwrap(),
+        )
+        .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let fixture = &doc["snapshots"][0];
+        let id = "a".repeat(64);
+        let (real, _, _) = load_fixture_scope(&root, fixture, &store).await;
+        let legacy_sha = legacy_digest(&Schema::from(&real.schema)).unwrap();
+        let mut tagged = real.clone();
+        tagged.tag = Some(id.clone());
+        let mut accepted = input(&root, fixture, &store).await;
+        let path = accepted
+            .dataset_root
+            .clone()
+            .join("_pangrova")
+            .join("prepared")
+            .join(format!("{id}.manifest"));
+        // Actual official table-layer serialization of the historical manifest
+        // with the existing Pangrova intent tag, in an isolated memory store.
+        // This is not a PostgreSQL acceptance or a newly published Dataset.
+        let sdk = LanceStore::memory();
+        write_manifest_file_to_path(&sdk, &mut tagged, None, &path, None)
+            .await
+            .unwrap();
+        let receipt = observe(sdk.inner.as_ref(), &path, None).await.unwrap();
+        let exact = ExactObject::new(sdk.inner.clone(), receipt, METADATA_BUDGET as usize).unwrap();
+        let mut stream = exact.stream_range(0..exact.size(), 4096).await.unwrap();
+        let mut digest = Sha256::new();
+        while let Some(chunk) = stream.try_next().await.unwrap() {
+            digest.update(chunk);
+        }
+        let sha: [u8; 32] = digest.finalize().into();
+        accepted.manifest_sha256 = sha;
+        accepted.membership = ReadMembership::CatalogV1 {
+            id: id.clone(),
+            schema_sha256: legacy_sha,
+        };
+        accepted.manifest = exact.clone();
+
+        let mut wrong = input(&root, fixture, &store).await;
+        wrong.membership = ReadMembership::CatalogV1 {
+            id: id.clone(),
+            schema_sha256: legacy_sha,
+        };
+        assert!(open(wrong).await.is_err()); // _versions is never a managed fallback.
+        let mut wrong = input(&root, fixture, &store).await;
+        wrong.manifest_sha256 = sha;
+        wrong.membership = ReadMembership::CatalogV1 {
+            id: "b".repeat(64),
+            schema_sha256: legacy_sha,
+        };
+        wrong.manifest = exact;
+        assert!(open(wrong).await.is_err());
+
+        let mut wrong = input(&root, fixture, &store).await;
+        wrong.manifest_sha256 = sha;
+        wrong.manifest = accepted.manifest.clone();
+        wrong.membership = ReadMembership::CatalogV1 {
+            id: id.clone(),
+            schema_sha256: [0; 32],
+        };
+        assert!(open(wrong).await.is_err());
+
+        let session = open(accepted).await.unwrap();
+        let fragment = &fixture["fragments"][0];
+        let mut reader = session
+            .partition(
+                number(&fragment["id"]),
+                number(&fragment["rows"]),
+                sha,
+                legacy_digest(&session.schema()).unwrap(),
+            )
+            .unwrap();
+        reader.set_projection(&["key", ROW_POSITION]).unwrap();
+        let first = import(reader.next(1).await.unwrap().unwrap());
+        assert_eq!(scalar(first.column(0).as_ref(), 0), json!(0));
+        assert_eq!(scalar(first.column(1).as_ref(), 0), json!(0));
+
+        // Same admitted path and digest of a newly produced byte sequence
+        // with a different embedded intent tag must still fail.
+        let mut wrong_tag = real;
+        wrong_tag.tag = Some("b".repeat(64));
+        let alternate = LanceStore::memory();
+        write_manifest_file_to_path(&alternate, &mut wrong_tag, None, &path, None)
+            .await
+            .unwrap();
+        let receipt = observe(alternate.inner.as_ref(), &path, None)
+            .await
+            .unwrap();
+        let exact =
+            ExactObject::new(alternate.inner.clone(), receipt, METADATA_BUDGET as usize).unwrap();
+        let mut stream = exact.stream_range(0..exact.size(), 4096).await.unwrap();
+        let mut digest = Sha256::new();
+        while let Some(chunk) = stream.try_next().await.unwrap() {
+            digest.update(chunk);
+        }
+        let mut wrong = input(&root, fixture, &store).await;
+        wrong.manifest = exact;
+        wrong.manifest_sha256 = digest.finalize().into();
+        wrong.membership = ReadMembership::CatalogV1 {
+            id,
+            schema_sha256: legacy_sha,
+        };
+        assert!(open(wrong).await.is_err());
+    });
+}
+
+fn partition_fixtures() -> (PathBuf, Value) {
+    let root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT");
+    let fixtures =
+        serde_json::from_slice(&std::fs::read(root.join("partition-fixtures.json")).unwrap())
+            .unwrap();
+    (root, fixtures)
+}
+
+#[test]
+fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carriers() {
+    runtime().block_on(async {
+        let (root, fixtures) = partition_fixtures();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        for fixture in fixtures.as_array().unwrap() {
+            let selected = &fixture["fragments"][0];
+            let id = number(&selected["id"]);
+            let physical_rows = number(&selected["rows"]);
+            let total = number(&fixture["total_physical_rows"]);
+            assert!(total > physical_rows);
+            if fixture["stable"] == true {
+                assert!(total > MAX_PARTITION_ROWS);
+            }
+            // Positive inventory contains only this actual partition's file
+            // and deletion receipts, not any unselected partition/lineage.
+            let accepted = input(&root, fixture, &store).await;
+            assert_eq!(
+                accepted.objects.len(),
+                fixture["objects"].as_array().unwrap().len()
+            );
+            let session = SnapshotReadSession::open(
+                accepted,
+                physical_rows,
+                METADATA_BUDGET,
+                METADATA_BUDGET as usize,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                session.manifest.uses_stable_row_ids(),
+                fixture["stable"].as_bool().unwrap()
+            );
+            assert!(session.stable_rows.get().is_none());
+            let manifest_sha = hash(&fixture["manifest"]["sha256"]);
+            let schema_sha = legacy_digest(&session.schema()).unwrap();
+            for other in fixture["all_partitions"].as_array().unwrap() {
+                if number(&other["id"]) != id {
+                    // The read-unit budget applies to the selected physical
+                    // partition, never the table or an unrelated fragment.
+                    assert!(number(&other["rows"]) > physical_rows);
+                    assert!(session
+                        .partition(
+                            number(&other["id"]),
+                            number(&other["rows"]),
+                            manifest_sha,
+                            schema_sha
+                        )
+                        .is_err());
+                }
+            }
+
+            let mut columns = fixture["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|column| column.as_str().unwrap())
+                .collect::<Vec<_>>();
+            columns.reverse();
+            columns.insert(1, ROW_POSITION);
+            let mut reader = session
+                .partition(id, physical_rows, manifest_sha, schema_sha)
+                .unwrap();
+            reader.set_projection(&columns).unwrap();
+            assert_eq!(reader.metadata.remaining(), METADATA_BUDGET);
+            let mut expected = fixture["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>();
+            expected.sort_by_key(|row| number(&row["_rowaddr"]));
+            let mut observed = 0;
+            let mut remaining_after_open = None;
+            let mut pages = 0;
+            for request in [257, 4096, 0, 1024].into_iter().cycle() {
+                let Some(pair) = reader.next(request).await.unwrap() else {
+                    break;
+                };
+                let batch = import(pair);
+                pages += 1;
+                assert_eq!(
+                    reader
+                        .projection
+                        .as_ref()
+                        .unwrap()
+                        .ordinary
+                        .as_ref()
+                        .unwrap()
+                        .carrier_count(),
+                    selected["files"].as_array().unwrap().len()
+                );
+                let remaining = reader.metadata.remaining();
+                if let Some(after_open) = remaining_after_open {
+                    assert_eq!(
+                        remaining, after_open,
+                        "SDK metadata must not reopen for later pages"
+                    );
+                } else {
+                    assert!(remaining < METADATA_BUDGET);
+                    remaining_after_open = Some(remaining);
+                }
+                assert!(batch.num_rows() > 0 && batch.num_rows() <= PAGE_ROWS);
+                for row in 0..batch.num_rows() {
+                    let expected = expected[observed];
+                    observed += 1;
+                    for (index, name) in columns.iter().enumerate() {
+                        let wanted = if *name == ROW_POSITION {
+                            json!(number(&expected["_rowaddr"]) & u64::from(u32::MAX))
+                        } else {
+                            expected[*name].clone()
+                        };
+                        assert_eq!(scalar(batch.column(index).as_ref(), row), wanted);
+                    }
+                }
+                assert!(session.stable_rows.get().is_none());
+            }
+            assert_eq!(observed, expected.len());
+            assert!(pages >= 3);
+            assert!(reader.next(1).await.unwrap().is_none());
+            assert_eq!(reader.metadata.remaining(), remaining_after_open.unwrap());
+            println!(
+                "Official SDK {}: {observed}/{physical_rows} visible physical rows in {pages} pages, {} metadata bytes once, {} selected exact receipts of {total} table physical rows",
+                fixture["label"],
+                METADATA_BUDGET - reader.metadata.remaining(),
+                fixture["objects"].as_array().unwrap().len(),
+            );
+            drop(reader);
+            // An explicit global stable-ID lookup cannot misuse the ordinary
+            // partition scan as evidence of a unique logical stable ID.
+            let error = session.blob(0, "key").await.err().unwrap().to_string();
+            if fixture["stable"] == true {
+                assert!(error.contains("Stable-row index exceeds"), "{error}");
+            } else {
+                assert!(
+                    error.contains("Unsupported or unbounded stable row scope"),
+                    "{error}"
+                );
+            }
+            assert!(session.stable_rows.get().is_none());
+
+            let mut position_only = input(&root, fixture, &store).await;
+            let deletion = selected["deletion"]["path"].as_str().unwrap();
+            position_only
+                .objects
+                .retain(|(_, path), _| path.as_ref().ends_with(deletion));
+            assert_eq!(position_only.objects.len(), 1);
+            let only = SnapshotReadSession::open(
+                position_only,
+                physical_rows,
+                METADATA_BUDGET,
+                METADATA_BUDGET as usize,
+            )
+            .await
+            .unwrap();
+            let mut reader = only
+                .partition(id, physical_rows, manifest_sha, schema_sha)
+                .unwrap();
+            reader.set_projection(&[ROW_POSITION]).unwrap();
+            let mut positions = Vec::new();
+            while let Some(pair) = reader.next(4096).await.unwrap() {
+                let batch = import(pair);
+                assert!(reader.projection.as_ref().unwrap().ordinary.is_none());
+                let offsets = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                positions.extend(offsets.values().iter().map(|value| *value as u64));
+            }
+            assert_eq!(
+                positions,
+                expected
+                    .iter()
+                    .map(|row| number(&row["_rowaddr"]) & u64::from(u32::MAX))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                METADATA_BUDGET - reader.metadata.remaining(),
+                number(&selected["deletion"]["size"])
+            );
+        }
+    });
+}
+
+struct IsolatedPartitionCopy(PathBuf);
+impl Drop for IsolatedPartitionCopy {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            if !std::thread::panicking() {
+                panic!("Failed to clean independent partition fixture: {error}");
+            }
+        }
+    }
+}
+
+impl IsolatedPartitionCopy {
+    fn new(root: &FsPath, fixture: &Value) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "pangrova-partition-reader-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let directory = fixture["root"].as_str().unwrap();
+        let source = root.join(directory);
+        let target = path.join(directory);
+        for entry in
+            std::iter::once(&fixture["manifest"]).chain(fixture["objects"].as_array().unwrap())
+        {
+            assert!(entry["base"].is_null());
+            let key = entry["path"].as_str().unwrap();
+            let destination = target.join(key);
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            std::fs::copy(source.join(key), destination).unwrap();
+        }
+        Self(path)
+    }
+
+    fn replace_same_size(&self, fixture: &Value, key: &str) {
+        let file = self.0.join(fixture["root"].as_str().unwrap()).join(key);
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[0] ^= 1;
+        let replacement = file.with_extension("replacement");
+        std::fs::write(&replacement, &bytes).unwrap();
+        std::fs::rename(replacement, &file).unwrap();
+        assert_eq!(std::fs::metadata(file).unwrap().len(), bytes.len() as u64);
+    }
+}
+
+#[test]
+fn reused_partition_reader_rejects_replaced_exact_manifest_deletion_or_carrier() {
+    runtime().block_on(async {
+        let (root, fixtures) = partition_fixtures();
+        let fixture = &fixtures.as_array().unwrap()[0];
+        let selected = &fixture["fragments"][0];
+        let id = number(&selected["id"]);
+        let physical_rows = number(&selected["rows"]);
+        let manifest_sha = hash(&fixture["manifest"]["sha256"]);
+        let file = selected["files"][0]["path"].as_str().unwrap();
+        for key in [
+            fixture["manifest"]["path"].as_str().unwrap().to_owned(),
+            selected["deletion"]["path"].as_str().unwrap().to_owned(),
+            format!("data/{file}"),
+        ] {
+            // Each test owns a fresh copy; the actual official corpus is not
+            // modified while other fixtures run concurrently.
+            let copied = IsolatedPartitionCopy::new(&root, fixture);
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let session = SnapshotReadSession::open(
+                input(&copied.0, fixture, &store).await,
+                physical_rows,
+                METADATA_BUDGET,
+                METADATA_BUDGET as usize,
+            )
+            .await
+            .unwrap();
+            let mut reader = session
+                .partition(
+                    id,
+                    physical_rows,
+                    manifest_sha,
+                    legacy_digest(&session.schema()).unwrap(),
+                )
+                .unwrap();
+            reader
+                .set_projection(&["key", "derived", ROW_POSITION])
+                .unwrap();
+            assert_eq!(import(reader.next(2).await.unwrap().unwrap()).num_rows(), 2);
+            copied.replace_same_size(fixture, &key);
+            assert!(
+                reader.next(2).await.is_err(),
+                "reused reader followed replaced {key}"
+            );
+            assert!(reader.next(2).await.is_err(), "failed reader resumed");
+        }
+    });
+}
+
+#[test]
+fn partition_page_cannot_move_to_another_fragment_or_receipt_admission() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT");
+        let doc: Value = serde_json::from_slice(
+            &std::fs::read(root.join("schema-evolution-fixtures.json")).unwrap(),
+        )
+        .unwrap();
+        let fixture = &doc["snapshots"][0];
+        let first_fragment = &fixture["fragments"][0];
+        let second_fragment = &fixture["fragments"][1];
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let first_session = open(input(&root, fixture, &store).await).await.unwrap();
+        let other_admission = open(input(&root, fixture, &store).await).await.unwrap();
+        assert_eq!(
+            first_session.manifest_sha256,
+            other_admission.manifest_sha256
+        );
+        let manifest_sha = first_session.manifest_sha256;
+        let schema_sha = legacy_digest(&first_session.schema()).unwrap();
+        let mut first = first_session
+            .partition(
+                number(&first_fragment["id"]),
+                number(&first_fragment["rows"]),
+                manifest_sha,
+                schema_sha,
+            )
+            .unwrap();
+        let mut second = first_session
+            .partition(
+                number(&second_fragment["id"]),
+                number(&second_fragment["rows"]),
+                manifest_sha,
+                schema_sha,
+            )
+            .unwrap();
+        let mut other = other_admission
+            .partition(
+                number(&first_fragment["id"]),
+                number(&first_fragment["rows"]),
+                manifest_sha,
+                schema_sha,
+            )
+            .unwrap();
+        for reader in [&mut first, &mut second, &mut other] {
+            reader.set_projection(&["key"]).unwrap();
+            assert!(reader.next(1).await.unwrap().is_some());
+        }
+        let page = first.visibility.as_ref().unwrap().page(0, 1).await.unwrap();
+        let correct = first
+            .projection
+            .as_ref()
+            .unwrap()
+            .ordinary
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            correct
+                .read_ordered(&page, METADATA_BUDGET as usize)
+                .await
+                .unwrap()
+                .num_rows(),
+            1
+        );
+        let wrong_partition = second
+            .projection
+            .as_ref()
+            .unwrap()
+            .ordinary
+            .as_ref()
+            .unwrap();
+        assert!(wrong_partition
+            .read_ordered(&page, METADATA_BUDGET as usize)
+            .await
+            .is_err());
+        let wrong_admission = other
+            .projection
+            .as_ref()
+            .unwrap()
+            .ordinary
+            .as_ref()
+            .unwrap();
+        assert!(wrong_admission
+            .read_ordered(&page, METADATA_BUDGET as usize)
+            .await
+            .is_err());
+    });
+}

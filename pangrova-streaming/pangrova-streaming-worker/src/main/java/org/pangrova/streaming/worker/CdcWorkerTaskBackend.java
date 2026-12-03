@@ -1,5 +1,6 @@
 package org.pangrova.streaming.worker;
 
+import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.protocol.task.WorkerTerminalTaskReports;
 import org.pangrova.protocol.v2.CdcIngestBinding;
@@ -84,6 +85,7 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
         if (!binding.getTenantId().equals(request.getSecurity().getTenantId())
                 || binding.getStreamId().isBlank()
                 || binding.getSourceOwnershipEpoch().isBlank()
+                || binding.getSourceProvider().isBlank() || binding.getSourceIncarnation().isBlank()
                 || binding.getRangesCount() == 0
                 || binding.getAllowedOperationsCount() == 0) {
             throw new IllegalArgumentException(
@@ -103,7 +105,8 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
                     range.getStartOffset(), range.getEndOffset()));
         }
         return new CdcRangeIngestSpec(binding.getStreamId(),
-                binding.getSourceOwnershipEpoch(), ranges,
+                binding.getSourceOwnershipEpoch(),
+                new CdcSourceIncarnation(binding.getSourceProvider(), binding.getSourceIncarnation()), ranges,
                 options.maxRecordsPerPoll(), options.pollTimeout(), options.idleTimeout());
     }
 
@@ -236,6 +239,9 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
             try {
                 CdcRangeIngestResult result;
                 try (var opened = resources.open(request)) {
+                    if (!opened.converter().formatId().equals(request.getCdcIngest().getFormatId())) {
+                        throw new IllegalArgumentException("CDC Worker converter differs from its admitted format");
+                    }
                     Set<CdcWriteOperation> allowed = Set.copyOf(request.getCdcIngest().getAllowedOperationsList());
                     result = new CdcRangeIngestor(spec, opened.sourceReader(), opened.converter(), envelopes -> {
                         for (var envelope : envelopes) {
@@ -249,8 +255,8 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
                         return opened.writer().writeBatch(envelopes);
                     }, cancelled::get).ingest(opened.writer().requiresSingleRange());
                 }
+                report = WorkerTerminalTaskReports.workerExecuted(request, CdcWorkerEventTimeReport.from(result));
                 fragments = result.commitFragments();
-                report = WorkerTerminalTaskReports.workerExecuted(request);
                 LOG.info("event=worker_cdc_task_completed stream={} records={} fragments={}",
                         spec.streamId(), result.consumedRecordCount(), fragments.size());
             } catch (CdcIngestCancelledException cancelledTask) {

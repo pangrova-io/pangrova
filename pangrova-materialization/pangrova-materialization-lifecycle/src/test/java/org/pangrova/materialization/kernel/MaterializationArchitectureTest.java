@@ -26,17 +26,23 @@ class MaterializationArchitectureTest {
                     type -> type.getPackageName().startsWith("org.pangrova.connector.")
                             && !type.getPackageName().startsWith("org.pangrova.connector.api"));
 
-    /** Query identity is shared by reader pins and journaled events across domains. */
-    private static DescribedPredicate<JavaClass> contractsAndQueryId(String... packages) {
+    /**
+     * Shared immutable execution identity and exact retained read scope are canonical contracts.
+     * Do not grant the rest of execution-api or any coordinator/runtime implementation packages.
+     */
+    private static DescribedPredicate<JavaClass> contractsAndSharedIdentity(String... packages) {
         return JavaClass.Predicates.resideInAnyPackage(packages)
-                .or(JavaClass.Predicates.equivalentTo(org.pangrova.execution.api.identity.QueryId.class));
+                .or(JavaClass.Predicates.equivalentTo(org.pangrova.execution.api.identity.QueryId.class))
+                .or(JavaClass.Predicates.equivalentTo(org.pangrova.execution.api.stage.MaterializationReadScope.class))
+                .or(JavaClass.Predicates.equivalentTo(
+                        org.pangrova.execution.api.stage.MaterializationReadScope.AppendMember.class));
     }
 
     @Test
     void kernelDependsOnlyOnJdkCommonAndContractPackages() {
         classes()
                 .that().resideInAPackage("org.pangrova.materialization..")
-                .should().onlyDependOnClassesThat(contractsAndQueryId(
+                .should().onlyDependOnClassesThat(contractsAndSharedIdentity(
                         "java..",
                         "org.pangrova.materialization..",
                         "org.pangrova.persistence.materialization.api..",
@@ -72,7 +78,7 @@ class MaterializationArchitectureTest {
     void domainDoesNotDependOnPortsOrExtensions() {
         classes()
                 .that().resideInAPackage("org.pangrova.materialization.api.domain..")
-                .should().onlyDependOnClassesThat(contractsAndQueryId(
+                .should().onlyDependOnClassesThat(contractsAndSharedIdentity(
                         "java..", "org.pangrova.common..", "org.pangrova.connector.api..",
                         "org.pangrova.materialization.api.domain..", "org.pangrova.materialization.api.enums..",
                         "org.pangrova.materialization.api.identity..", "org.pangrova.materialization.api.exception.."))
@@ -83,7 +89,7 @@ class MaterializationArchitectureTest {
     void publicContractsDoNotDependOnPersistenceOrRegistry() {
         classes()
                 .that().resideInAPackage("org.pangrova.materialization.api..")
-                .should().onlyDependOnClassesThat(contractsAndQueryId(
+                .should().onlyDependOnClassesThat(contractsAndSharedIdentity(
                         "java..", "org.pangrova.common..", "org.pangrova.connector.api..",
                         "org.pangrova.materialization.api.."))
                 .check(KERNEL);

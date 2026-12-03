@@ -45,6 +45,8 @@ class TaskIdentityRegistryDrainContractTest {
         assertThatThrownBy(() -> registry.remove("task")).hasMessageContaining("without actual drain evidence");
         assertThatThrownBy(() -> registry.requireQueryDrained("query")).hasMessageContaining("lacks its exact");
         registry.recordExecutionDrain(request, receipt(request));
+        assertThat(registry.tryClaimQueryCleanup("query")).isFalse();
+        completeNotification(registry);
         assertThat(registry.tryClaimQueryCleanup("query")).isTrue();
         registry.requireQueryDrained("query");
         registry.retireQuery("query");
@@ -170,6 +172,7 @@ class TaskIdentityRegistryDrainContractTest {
         var drained = receipt(request);
         registry.recordExecutionDrain(request, drained);
         registry.recordExecutionDrain(request, drained);
+        completeNotification(registry);
         registry.retireQuery("query");
         assertThat(registry.placementLoad(target, 0)).isZero();
     }
@@ -206,6 +209,8 @@ class TaskIdentityRegistryDrainContractTest {
         assertThat(registry.tryClaimQueryCleanup("query")).isFalse();
         registry.recordExecutionDrain(request, receipt(request));
         assertThat(registry.pendingOutputsOnSupersededWorkers(java.util.List.of(replacement))).isEmpty();
+        assertThat(registry.tryClaimQueryCleanup("query")).isFalse();
+        completeNotification(registry);
         assertThat(registry.tryClaimQueryCleanup("query")).isTrue();
     }
 
@@ -263,7 +268,7 @@ class TaskIdentityRegistryDrainContractTest {
         assertThat(registry.acknowledgesDrain(retry)).isFalse();
         // This is the actual publication lease/acceptance/exit contract, not Native drain proof.
         AtomicBoolean operationExitObserved = new AtomicBoolean();
-        try (var publication = registry.enterReport(request, retry, false, () -> { }, () -> {
+        try (var publication = registry.enterReport(request, retry, false, () -> completeNotification(registry), () -> {
             assertThat(registry.queryOperationsDrained("query")).isTrue();
             operationExitObserved.set(true);
         })) {
@@ -295,7 +300,7 @@ class TaskIdentityRegistryDrainContractTest {
         TaskReport actual = receipt(request);
         registry.recordExecutionDrain(request, actual);
         var report = projection(request, actual);
-        var publication = registry.enterReport(request, report, false, () -> { }, () -> { });
+        var publication = registry.enterReport(request, report, false, () -> completeNotification(registry), () -> { });
         registry.remove("task");
         assertThat(registry.request("task")).isEqualTo(request);
         publication.accepted();
@@ -322,6 +327,8 @@ class TaskIdentityRegistryDrainContractTest {
         assertThat(registry.acknowledgesDrain(delayed)).isFalse();
 
         registry.compactDrainedTask("task", request, actual);
+        assertThat(registry.acknowledgesDrain(delayed)).isFalse();
+        completeNotification(registry);
         assertThat(registry.acknowledgesDrain(delayed)).isTrue();
         var changed = new TaskStatusReport("task", "query", 0, 0, "OUTPUT", "other-worker", "FINISHED",
                 null, null, null, 1L, 1000L, null, null,
@@ -344,6 +351,7 @@ class TaskIdentityRegistryDrainContractTest {
         var envelope = projection(request, notice);
         registry.recordExecutionDrain(request, released);
         assertThat(registry.supersedesResultNotice(envelope)).isFalse();
+        completeNotification(registry);
         registry.sealQuery("query");
         registry.retireQuery("query");
 
@@ -376,6 +384,8 @@ class TaskIdentityRegistryDrainContractTest {
         assertThat(registry.acknowledgesDrain(failedProjection(request, reconciled))).isFalse();
         registry.recordExecutionDrain(request, reconciled);
         registry.compactDrainedTask("task", request, reconciled);
+        assertThat(registry.acknowledgesDrain(failedProjection(request, reconciled))).isFalse();
+        completeNotification(registry);
         assertThat(registry.acknowledgesDrain(failedProjection(request, reconciled))).isTrue();
         assertThat(registry.acknowledgesDrain(failedProjection(request,
                 reconciled.toBuilder().setError(reconciled.getError().toBuilder()
@@ -428,4 +438,10 @@ class TaskIdentityRegistryDrainContractTest {
                 null, null, null, 1L, 1000L, null, null,
                 TaskAttemptDescriptor.from(request.taskRequest().getAttempt()), actual.toByteArray());
     }
+    private static void completeNotification(TaskIdentityRegistry registry) {
+        var exact = registry.claimDrainNotification("task");
+        assertThat(exact).isNotNull();
+        registry.finishDrainNotification(exact, true);
+    }
+
 }

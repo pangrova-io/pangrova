@@ -6,7 +6,7 @@ import java.util.Objects;
  * Immutable typed configuration key with default value, description, and type class.
  * Inspired by Flink's ConfigOption pattern for type-safe configuration definitions.
  *
- * <p>Instances are created via the fluent builder API:
+ * <p>Instances are created via the fluent builder API:</p>
  * <pre>{@code
  * ConfigOption<Integer> port = ConfigOptions.key("server.port")
  *     .intType()

@@ -29,7 +29,8 @@ public final class RecallEstimator {
 
     /**
      * Computes Recall@K: the fraction of ground-truth top-K results
-     * that appear in the ANN result set.
+     * that appear among the first K returned positions. Duplicate results consume a position
+     * but never earn extra credit.
      *
      * @param annRowIds    row IDs returned by the ANN search
      * @param groundTruth  row IDs returned by brute-force search (the baseline)
@@ -37,24 +38,27 @@ public final class RecallEstimator {
      * @return recall in [0.0, 1.0]
      */
     public static double recallAtK(List<Long> annRowIds, List<Long> groundTruth, int k) {
-        if (k <= 0) {
-            throw new IllegalArgumentException("k must be positive, got: " + k);
+        return measure(annRowIds, groundTruth, k, k);
+    }
+
+    /** Recall of the entire candidate pool before final ranking, not final-result Recall@K. */
+    public static double candidateRecall(List<Long> candidates, List<Long> groundTruth, int k) {
+        return measure(candidates, groundTruth, k, Integer.MAX_VALUE);
+    }
+
+    private static double measure(List<Long> results, List<Long> truth, int k, int limit) {
+        if (k <= 0 || truth == null || results == null) {
+            throw new IllegalArgumentException("positive k, ground truth and results are required");
         }
-        if (groundTruth == null) {
-            throw new IllegalArgumentException("groundTruth must not be null");
+        int size = Math.min(k, truth.size());
+        if (size == 0) return 1.0;
+        Set<Long> unmatched = new HashSet<>(truth.subList(0, size));
+        if (unmatched.size() != size || unmatched.contains(null)) {
+            throw new IllegalArgumentException("ground-truth top K requires unique non-null row IDs");
         }
-        if (groundTruth.isEmpty()) {
-            return 1.0;
-        }
-        int effectiveK = Math.min(k, groundTruth.size());
-        Set<Long> truthSet = new HashSet<>(groundTruth.subList(0, effectiveK));
-        int hits = 0;
-        for (int i = 0; i < annRowIds.size(); i++) {
-            if (truthSet.contains(annRowIds.get(i))) {
-                hits++;
-            }
-        }
-        return (double) hits / effectiveK;
+        int end = Math.min(limit, results.size());
+        for (int i = 0; i < end; i++) unmatched.remove(results.get(i));
+        return (double) (size - unmatched.size()) / size;
     }
 
     /**

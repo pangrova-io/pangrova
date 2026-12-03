@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.security.MessageDigest;
 import java.util.UUID;
@@ -60,12 +61,7 @@ final class JdbcSourcePreparationInvocations {
             + "WHERE invocation_id=? FOR UPDATE")) {
             statement.setString(1, invocation.invocationId());
             try (var result = statement.executeQuery()) {
-                if (!result.next() || !invocation.executionId().equals(result.getString("execution_id"))
-                    || !invocation.fingerprint().equals(result.getString("fingerprint"))
-                    || invocation.pageIndex() != result.getInt("page_index")
-                    || !invocation.afterPath().equals(result.getString("after_path"))
-                    || !invocation.workerEndpoint().equals(result.getString("worker_endpoint"))
-                    || !MessageDigest.isEqual(invocation.requestSha256(), result.getBytes("request_sha256"))) {
+                if (!result.next() || !sameIssuance(invocation, result)) {
                     throw new IllegalArgumentException("SDK join receipt has no exact durable issuance");
                 }
                 if (result.getString("state").equals("DRAINED")) {
@@ -83,6 +79,46 @@ final class JdbcSourcePreparationInvocations {
             statement.setString(2, invocation.invocationId());
             if (statement.executeUpdate() != 1) throw new IllegalStateException("SDK join receipt lost its issuance");
         }
+    }
+
+    /** Binds the current page to the same durable invocation and original joined response digest. */
+    static void requireJoinedPage(Connection connection, SourcePublicationReservation reservation,
+            org.pangrova.connector.api.metadata.SourceObjectPage page, SourcePrepareInvocation invocation,
+            byte[] responseSha256) throws SQLException {
+        if (!reservation.fingerprint().equals(invocation.fingerprint())
+                || !reservation.executionId().equals(invocation.executionId())
+                || page.index() != invocation.pageIndex() || !page.afterPath().equals(invocation.afterPath())
+                || responseSha256 == null || responseSha256.length != 32) {
+            throw new IllegalArgumentException("Source page differs from its joined SDK invocation");
+        }
+        requireJoinedResponse(connection, invocation, responseSha256);
+    }
+
+    /** One original response contract shared by legacy page registration and private complete closure admission. */
+    static void requireJoinedResponse(Connection connection, SourcePrepareInvocation invocation, byte[] responseSha256)
+            throws SQLException {
+        if (responseSha256 == null || responseSha256.length != 32) {
+            throw new IllegalArgumentException("Joined response requires exact SHA-256");
+        }
+        try (var query = connection.prepareStatement("SELECT * FROM managed_source_prepare_invocations "
+                + "WHERE invocation_id=? FOR SHARE")) {
+            query.setString(1, invocation.invocationId());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !"DRAINED".equals(row.getString("state")) || !sameIssuance(invocation, row)
+                        || !MessageDigest.isEqual(responseSha256, row.getBytes("response_sha256"))) {
+                    throw new IllegalStateException("Source has no original joined producer acknowledgment");
+                }
+            }
+        }
+    }
+
+    private static boolean sameIssuance(SourcePrepareInvocation invocation, ResultSet row) throws SQLException {
+        return invocation.fingerprint().equals(row.getString("fingerprint"))
+                && invocation.executionId().equals(row.getString("execution_id"))
+                && invocation.pageIndex() == row.getInt("page_index")
+                && invocation.afterPath().equals(row.getString("after_path"))
+                && invocation.workerEndpoint().equals(row.getString("worker_endpoint"))
+                && MessageDigest.isEqual(invocation.requestSha256(), row.getBytes("request_sha256"));
     }
 
     static void requireJoinedPage(Connection connection, SourcePublicationReservation reservation,

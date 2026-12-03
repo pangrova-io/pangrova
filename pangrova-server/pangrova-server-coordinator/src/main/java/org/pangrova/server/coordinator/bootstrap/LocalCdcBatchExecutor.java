@@ -1,16 +1,18 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
+import org.pangrova.common.cdc.CdcWatermarkPolicy;
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
 import org.pangrova.coordinator.query.task.write.WriteCommitRecoveryService;
-import org.pangrova.coordinator.streaming.CdcStreamExecution;
 import org.pangrova.coordinator.streaming.CdcTaskPlanner.CdcTaskPlan;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
 import org.pangrova.coordinator.streaming.CdcWriteCommitCoordinator;
 import org.pangrova.coordinator.streaming.CdcWriteIntentFactory;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.transaction.WriteCommitQuarantineStore;
@@ -27,6 +29,7 @@ import org.pangrova.streaming.cdc.CdcTaskRange;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BooleanSupplier;
 
 /** Stages exact CDC ranges in a maintenance-only process and publishes through the durable write journal. */
@@ -53,19 +56,23 @@ final class LocalCdcBatchExecutor {
 
     void execute(StreamState stream, CatalogHandle catalog, ConnectorSession session,
             CdcSourceReader reader, CdcWriteAuthority.CdcWritePlan writePlan, CdcTaskPlan plan,
-            CdcSourceIdentity source, ExecutionAnchor anchor, BooleanSupplier stagingCancelled, Runnable fence,
-            CdcWriteCommitCoordinator.Publisher publisher, CdcStreamExecution.OffsetCommitter acknowledge) {
+            ExecutionAnchor anchor, BooleanSupplier stagingCancelled, Runnable fence,
+            CdcWriteCommitCoordinator.Publisher publisher, CdcWriteCommitCoordinator.OffsetAcker acknowledge,
+            Optional<CdcWatermarkPolicy> watermarkEnrollment) {
+        var admitted = plan.sourceIdentity(stream); // Validate original stream revision before staging.
         var converter = converters.get(stream.sourceFormat());
         var writer = new BoundCdcPageSinkWriter(catalog.getPageSinkProvider(), session, writePlan.outputHandle());
         var allowed = CdcWriteAuthority.privileges(stream);
         var fragments = new ArrayList<byte[]>();
+        var evidence = new ArrayList<RangeEvidence>();
         for (var task : plan.tasks()) {
             var ranges = task.getCdcIngest().getRangesList().stream().map(range -> new CdcTaskRange(
                     range.getTopic(), range.getPartition(), range.getStartOffset(), range.getEndOffset())).toList();
-            var spec = new CdcRangeIngestSpec(stream.streamName(), stream.checkpointId(), ranges,
+            var spec = new CdcRangeIngestSpec(stream.streamName(), stream.checkpointId(),
+                    admitted.physicalSource().orElseThrow(), ranges,
                     MAX_RECORDS_PER_POLL, POLL_TIMEOUT, IDLE_TIMEOUT);
             // Only private files are staged here. Check durable ownership again before recording the intent.
-            fragments.addAll(new CdcRangeIngestor(spec, reader, converter, envelopes -> {
+            var ingested = new CdcRangeIngestor(spec, reader, converter, envelopes -> {
                 envelopes.forEach(envelope -> {
                     Privilege operation = Privilege.valueOf(envelope.operation().name());
                     if (!allowed.contains(operation)) {
@@ -75,14 +82,24 @@ final class LocalCdcBatchExecutor {
                 return writer.writeBatch(envelopes);
             }, () -> Thread.currentThread().isInterrupted() || stagingCancelled.getAsBoolean()
                     || System.currentTimeMillis() >= task.getDeadlineEpochMs())
-                    .ingest(writer.requiresSingleRange()).commitFragments());
+                    .ingest(writer.requiresSingleRange());
+            fragments.addAll(ingested.commitFragments());
+            evidence.addAll(ingested.eventTimeEvidence().ranges());
         }
         fence.run();
+        CdcSourceInventory after = reader.exactInventory().orElseThrow(() ->
+                new IllegalStateException("CDC post-staging physical source observation is unavailable"));
+        fence.run();
+        CdcSourceCommitIdentity source = plan.sourceWithEventTime(stream, evidence, watermarkEnrollment, after);
         var intent = CdcWriteIntentFactory.create(anchor.executionId(), stream, session, writePlan, source,
                 fragments, writePlan.outputHandle().writeBaseSnapshotId().orElse(-1L), System.currentTimeMillis(),
                 anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken());
         new CdcWriteCommitCoordinator(journal, publisher,
-                (actual, fingerprint) -> acknowledge.commit(actual, plan.endOffsets(), fingerprint)).commit(intent);
+                (actual, fingerprint) -> {
+                    plan.requireCommittedSource(actual);
+                    acknowledge.acknowledge(actual, fingerprint);
+                })
+                .commit(intent);
     }
 
     void recover(CdcWriteCheckpoint checkpoint, Runnable fence) {

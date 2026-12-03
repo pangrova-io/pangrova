@@ -31,6 +31,8 @@ public final class DynamicTableRewriter {
     }
 
     /**
+     * Creates a dynamic-table rewriter with an explicit generation-access policy.
+     *
      * @param allowDirectGenerationAccess true only for kernel-authored
      *        materialization execution, which must read its pinned base
      *        generation; ordinary client SQL must never set this

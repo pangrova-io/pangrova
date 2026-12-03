@@ -100,10 +100,12 @@ public final class CompilationPhase implements QueryExecutionPhase {
                 .toConnectorSession(context.session());
         TimeTravelResult timeTravel = context.metadataQuery() == null
                 ? timeTravelExtractor.extract(context.parsedSql(), context.session()) : null;
-        Map<String, Long> overrides = timeTravel == null ? Map.of() : timeTravel.snapshotOverrides();
+        Map<String, Long> overrides = mergeSnapshotOverrides(context.session().sourceSnapshots(),
+                timeTravel == null ? Map.of() : timeTravel.snapshotOverrides());
         SqlCompiler currentCompiler = snapshot.forSession(overrides.isEmpty() ? session
                 : org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.bind(
-                        session, overrides, timeTravel.discoveries()), context.session().publicationRevision());
+                        session, overrides, timeTravel == null ? Map.of() : timeTravel.discoveries()),
+                context.session().publicationRevision());
 
         // Schema, name caches and statistics belong to this authenticated query.
         // Authorize and transform expressions before optimization; policy results must never be cached.
@@ -118,6 +120,7 @@ public final class CompilationPhase implements QueryExecutionPhase {
                 plannedQuery, context.session());
         plannedQuery = currentCompiler.optimizeProtectedQuery(protectedPlan.plan(),
                 rewriteIsProven(protectedPlan, overrides, context.session()));
+        verifySnapshotReadFence(context.session(), plannedQuery, currentCompiler);
 
         context.stateMachine().bindLineageMetadata(lineageCapture.captureLineageInfo(
                 context.session().queryId(), context.originalSql(), plannedQuery));
@@ -125,6 +128,22 @@ public final class CompilationPhase implements QueryExecutionPhase {
                 context.session().queryId(), preOptNames, plannedQuery);
         return new PhaseResult.Continue(context.withCompilation(currentCompiler, plannedQuery, preOptNames,
                 timeTravel == null ? null : timeTravel.parsedSql(), overrides));
+    }
+
+    static Map<String, Long> mergeSnapshotOverrides(Map<String, Long> trusted, Map<String, Long> sql) {
+        var merged = new java.util.HashMap<>(trusted);
+        sql.forEach((source, snapshot) -> {
+            Long existing = merged.putIfAbsent(source, snapshot);
+            if (existing != null && !existing.equals(snapshot)) {
+                throw new IllegalArgumentException("SQL cannot override an engine-pinned source snapshot");
+            }
+        });
+        return Map.copyOf(merged);
+    }
+
+    private static void verifySnapshotReadFence(QuerySession session, PlannedQuery plan, SqlCompiler compiler) {
+        session.snapshotReadFence().ifPresent(fence ->
+                org.pangrova.coordinator.query.execution.split.RetainedScanEvidence.requirePlan(fence, plan, compiler));
     }
 
     @Override

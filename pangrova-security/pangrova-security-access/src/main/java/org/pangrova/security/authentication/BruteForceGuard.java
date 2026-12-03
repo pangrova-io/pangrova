@@ -13,11 +13,9 @@ import org.slf4j.LoggerFactory;
  *
  * <p>After {@code maxAttempts} failed authentication attempts within the lockout window,
  * subsequent attempts from the same IP are blocked until the window expires.
- * A successful authentication resets the counter for that IP immediately.
+ * A successful authentication resets the counter for that IP immediately.</p>
  *
- * <p>Thread-safe: Caffeine provides concurrent access guarantees internally.
- *
- * @ThreadSafe
+ * <p>Thread-safe: Caffeine provides concurrent access guarantees internally.</p>
  */
 public final class BruteForceGuard {
 

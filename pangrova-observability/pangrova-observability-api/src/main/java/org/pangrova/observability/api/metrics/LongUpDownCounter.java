@@ -6,7 +6,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * A counter that can both increase and decrease, recording {@code long} values.
  *
  * <p>Up-down counters are used to measure values that fluctuate,
- * such as the number of active connections or in-flight requests.
+ * such as the number of active connections or in-flight requests.</p>
  */
 @Experimental
 public interface LongUpDownCounter {
