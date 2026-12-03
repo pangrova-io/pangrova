@@ -31,6 +31,36 @@ class NativeIncludeGraphTest(unittest.TestCase):
         self.assertEqual(1, result.returncode)
         self.assertIn("engine -> command: engine/runner.cpp:1 includes command/resource/HandleRegistry.h", result.stderr)
 
+    def test_forbidden_owner_cannot_leak_through_an_intermediate_header(self):
+        for origin, target, bridge in (
+                ("engine", "command", "jni"), ("udf", "command", "jni"),
+                ("lance", "command", "storage"), ("lance", "jni", "engine"),
+                ("lance", "capabilities", "engine")):
+            with self.subTest(origin=origin, target=target):
+                entry = f"{origin}/runner.cpp"
+                intermediate = f"{bridge}/callback.h"
+                forbidden = f"{target}/owner.h"
+                result = self.scan({
+                    entry: f'#include "{intermediate}"\n',
+                    intermediate: f'#include "{forbidden}"\n',
+                    forbidden: "",
+                })
+                self.assertEqual(1, result.returncode)
+                self.assertIn(f"Forbidden transitive Native dependency {origin} -> {target}:", result.stderr)
+                self.assertIn(f"{entry}:1 includes {intermediate}", result.stderr)
+                self.assertIn(f"{intermediate}:1 includes {forbidden}", result.stderr)
+
+    def test_jni_implementation_can_assemble_without_exposing_command_headers(self):
+        result = self.scan({
+            "engine/runner.cpp": '#include "jni/callback.h"\n',
+            "udf/impl.cpp": '#include "jni/callback.h"\n',
+            "jni/callback.h": "",
+            "jni/entry.cpp": '#include "jni/callback.h"\n#include "command/owner.h"\n',
+            "command/owner.h": "",
+        })
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("4 local edges, 0 cycles", result.stdout)
+
     def test_lance_cannot_load_command_headers_for_storage_authorization(self):
         result = self.scan({"command/task/Storage.h": "",
                             "lance/control.cpp": '#include <command/task/Storage.h>\n'})

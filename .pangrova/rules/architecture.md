@@ -163,7 +163,11 @@ Red lines:
   `engine/memory/PangrovaAllocationListener.h`, `engine/shuffle/ShuffleEgressExecutor.h`,
   `engine/write/NativeWriteExecutor.h`, `engine/velox/runtime/NativeEngineLifecycle.h`
   and `udf/JvmScalarFunction.h`.
-- Lance must not depend on command, JNI, or capability-owned headers.
+- Engine and UDF must not include command-owned headers, directly or transitively.
+  JNI entry-point implementations assemble handles; their shared declarations
+  must not expose the command registry to callback consumers.
+- Lance must not depend on command, JNI, or capability-owned headers, including
+  through an intermediate header.
 - No local include cycles and no new edges inside a cyclic component group; remove a
   resolved edge from `check-native-boundaries.sh` in the same change. Inspect edges
   with `python3 .pangrova/scripts/check-native-includes.py pangrova-worker-native/src --components`.
