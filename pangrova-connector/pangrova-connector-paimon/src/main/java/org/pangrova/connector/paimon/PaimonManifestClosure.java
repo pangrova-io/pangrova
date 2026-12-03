@@ -21,6 +21,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -104,9 +105,16 @@ final class PaimonManifestClosure {
 
     /** The primary data-file subset comes from SDK manifest entries, not filename conventions. */
     record DataFile(String uri, long bytes, long rows, long schemaId, BinaryRow partition,
-            int bucket, int totalBuckets, List<CatalogObjectMembership.Required> alignedObjects) {
+            int bucket, int totalBuckets, String physicalFingerprint,
+            List<CatalogObjectMembership.Required> alignedObjects) {
         DataFile {
+            partition = Objects.requireNonNull(partition).copy();
             alignedObjects = List.copyOf(alignedObjects);
+        }
+
+        @Override
+        public BinaryRow partition() {
+            return partition.copy();
         }
     }
 
@@ -175,12 +183,18 @@ final class PaimonManifestClosure {
     }
 
     private void requireOrdinaryCompaction() {
-        var options = table.coreOptions();
-        if (options.rowTrackingEnabled() || options.dataEvolutionEnabled()
-                || options.deletionVectorsEnabled()
-                || options.changelogProducer() != CoreOptions.ChangelogProducer.NONE) {
-            throw unsupported();
-        }
+        if (!ordinaryCompaction(table.coreOptions())) throw unsupported();
+    }
+
+    static boolean ordinaryCompaction(CoreOptions options) {
+        return !options.rowTrackingEnabled() && !options.dataEvolutionEnabled()
+                && !options.deletionVectorsEnabled()
+                && options.changelogProducer() == CoreOptions.ChangelogProducer.NONE;
+    }
+
+    /** Exact SDK file identifier, not a digest of all sequence or statistics metadata. */
+    static String physicalFingerprint(ManifestEntry entry) {
+        return HexFormat.of().formatHex(PaimonFileIdentifier.digest(entry));
     }
 
     static boolean ordinaryStorage(CoreOptions options) {
@@ -294,7 +308,7 @@ final class PaimonManifestClosure {
         }
         String primary = members.get(0).toString();
         dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
-                entry.partition().copy(), entry.bucket(), entry.totalBuckets(), aligned));
+                entry.partition(), entry.bucket(), entry.totalBuckets(), physicalFingerprint(entry), aligned));
     }
 
     private org.apache.paimon.io.DataFilePathFactory requireFile(ManifestEntry entry) {
@@ -367,11 +381,8 @@ final class PaimonManifestClosure {
 
     private boolean add(Path path, long bytes) {
         checkpoint.run();
-        String root = table.location().toString();
         String uri = path.toString();
-        var parsed = path.toUri();
-        if (!uri.startsWith(root + "/") || !parsed.normalize().equals(parsed) || parsed.getQuery() != null
-                || parsed.getFragment() != null || uri.indexOf('%') >= 0 || uri.indexOf('\\') >= 0) throw unsupported();
+        if (!localPath(table, path)) throw unsupported();
         var item = new CatalogObjectMembership.Required(uri, bytes);
         var previous = selected.get(uri);
         if (previous != null) {
@@ -393,9 +404,21 @@ final class PaimonManifestClosure {
     }
 
     private void name(String name) {
-        if (name == null || name.isBlank() || name.equals(".") || name.equals("..")
-                || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('%') >= 0
-                || name.indexOf('?') >= 0 || name.indexOf('#') >= 0) throw unsupported();
+        if (!localName(name)) throw unsupported();
+    }
+
+    static boolean localName(String name) {
+        return name != null && !name.isBlank() && !name.equals(".") && !name.equals("..")
+                && name.indexOf('/') < 0 && name.indexOf('\\') < 0 && name.indexOf('%') < 0
+                && name.indexOf('?') < 0 && name.indexOf('#') < 0;
+    }
+
+    static boolean localPath(FileStoreTable table, Path path) {
+        String uri = path.toString();
+        var parsed = path.toUri();
+        return uri.startsWith(table.location() + "/") && parsed.normalize().equals(parsed)
+                && parsed.getQuery() == null && parsed.getFragment() == null
+                && uri.indexOf('%') < 0 && uri.indexOf('\\') < 0;
     }
 
     private IllegalArgumentException unsupported() {

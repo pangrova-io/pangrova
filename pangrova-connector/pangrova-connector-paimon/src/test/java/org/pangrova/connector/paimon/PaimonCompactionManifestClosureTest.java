@@ -58,12 +58,24 @@ class PaimonCompactionManifestClosureTest {
             var files = table.newReadBuilder().newScan().plan().splits().stream()
                     .map(split -> (DataSplit) split).flatMap(split -> split.dataFiles().stream()).toList();
             var task = new AppendCompactTask(BinaryRow.EMPTY_ROW, files);
+            var originalGroup = List.copyOf(original.dataFiles().values());
+            PaimonCompactionStageMessage.requireOriginalInputs(
+                    table, parent, originalGroup, BinaryRow.EMPTY_ROW, 0, -1, files);
+            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
             String owner = table.coreOptions().createCommitUser();
             try (var spill = new IOManagerImpl(directory.resolve("spill").toString());
                  var writer = table.newWrite(owner);
                  var commit = table.newCommit(owner)) {
                 writer.withIOManager(spill);
                 var message = task.doCompact(table, (BaseAppendFileStoreWrite) writer.getWrite());
+                var staged = PaimonCompactionStageMessage.encode(table, parent, originalGroup, message);
+                var restored = PaimonCompactionStageMessage.decode(table, parent, originalGroup, staged.wire());
+                assertThat(restored.wire()).isEqualTo(staged.wire());
+                assertThat(restored.digest()).isEqualTo(staged.digest());
+                assertThat(restored.removed()).hasSize(3);
+                assertThat(restored.produced()).hasSize(1);
+                assertThat(restored.produced().get(0).alignedObjects())
+                        .extracting(CatalogObjectMembership.Required::uri).anyMatch(path -> path.endsWith(".index"));
                 commit.commit(List.of(message));
             }
             table.snapshotManager().invalidateCache();
@@ -151,13 +163,25 @@ class PaimonCompactionManifestClosureTest {
             var partition = east.get(0).partition().copy();
             var files = east.stream().flatMap(split -> split.dataFiles().stream()).toList();
             assertThat(files).hasSize(2);
+            var originalGroup = original.dataFiles().values().stream()
+                    .filter(file -> file.partition().equals(partition)).toList();
+            PaimonCompactionStageMessage.requireOriginalInputs(
+                    table, parent, originalGroup, partition, 0, -1, files);
+            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
             String owner = table.coreOptions().createCommitUser();
             try (var spill = new IOManagerImpl(directory.resolve("partitioned-spill").toString());
                  var writer = table.newWrite(owner);
                  var commit = table.newCommit(owner)) {
                 writer.withIOManager(spill);
                 var task = new AppendCompactTask(partition, files);
-                commit.commit(List.of(task.doCompact(table, (BaseAppendFileStoreWrite) writer.getWrite())));
+                var message = task.doCompact(table, (BaseAppendFileStoreWrite) writer.getWrite());
+                var staged = PaimonCompactionStageMessage.encode(table, parent, originalGroup, message);
+                assertThat(staged.removed()).hasSize(2).allMatch(file -> file.partition().equals(partition));
+                assertThat(staged.produced()).hasSize(1).allMatch(file -> file.partition().equals(partition));
+                var exactPartition = staged.removed().get(0);
+                assertThat(exactPartition.partition()).isEqualTo(partition).isNotSameAs(partition);
+                assertThat(exactPartition.partition()).isNotSameAs(exactPartition.partition());
+                commit.commit(List.of(message));
             }
             table.snapshotManager().invalidateCache();
             var current = table.snapshotManager().latestSnapshot();

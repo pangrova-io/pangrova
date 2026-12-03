@@ -1,0 +1,227 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.io.DataFilePathFactory;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+
+/**
+ * Private ordinary append-only COMPACT Worker-message proof. Matches actual SDK
+ * before/after files in one exact original layout, with SDK-aligned sidecars.
+ * It neither reserves a physical output nor turns the message into a publication.
+ */
+final class PaimonCompactionStageMessage {
+    private static final int MIN_FILES = 2;
+    private static final int MAX_FILES = 1024;
+
+    private PaimonCompactionStageMessage() {}
+
+    record Encoded(byte[] wire, String digest, List<PaimonManifestClosure.DataFile> removed,
+            List<PaimonManifestClosure.DataFile> produced) {
+        Encoded {
+            wire = wire.clone();
+            removed = List.copyOf(removed);
+            produced = List.copyOf(produced);
+        }
+
+        @Override public byte[] wire() { return wire.clone(); }
+    }
+
+    static Encoded encode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            CommitMessage message) throws IOException {
+        var verified = inspect(table, parent, expected, message);
+        byte[] wire = PaimonCommitMessageCodec.encode(message);
+        return new Encoded(wire, Sha256Digests.sha256Hex(wire), verified.removed(), verified.produced());
+    }
+
+    /** Revalidate the same original SDK wire and layout when reading an admitted Worker receipt. */
+    static Encoded decode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            byte[] wire) throws IOException {
+        var decoded = PaimonCommitMessageCodec.decode(wire);
+        var verified = encode(table, parent, expected, decoded);
+        if (!Arrays.equals(wire, verified.wire())) {
+            throw new IOException("Paimon compact message differs from its canonical SDK wire");
+        }
+        return verified;
+    }
+
+    private record Delta(List<PaimonManifestClosure.DataFile> removed,
+            List<PaimonManifestClosure.DataFile> produced) {}
+
+    /** Verifies the planned SDK input descriptors before opening any compaction writer. */
+    static void requireOriginalInputs(FileStoreTable table, Snapshot parent,
+            List<PaimonManifestClosure.DataFile> expected, BinaryRow partition, int bucket, int totalBuckets,
+            List<DataFileMeta> files) throws IOException {
+        inspectInputs(table, parent, expected, partition, bucket, totalBuckets, files);
+    }
+
+    private record Original(List<PaimonManifestClosure.DataFile> files, Set<String> objects,
+            long rows, DataFilePathFactory layout) {}
+
+    private static Original inspectInputs(FileStoreTable table, Snapshot parent,
+            List<PaimonManifestClosure.DataFile> expected, BinaryRow partition, int bucket, Integer totalBuckets,
+            List<DataFileMeta> inputs) throws IOException {
+        requirePlainParent(table, parent);
+        // SDK AppendCompactTask requires more than one input without deletion vectors.
+        if (expected.size() < MIN_FILES || expected.size() > MAX_FILES || inputs.size() != expected.size()) {
+            throw new IOException("Unsupported original Paimon compact group size");
+        }
+        var remaining = originalGroup(expected, partition, bucket, totalBuckets);
+        var removed = new ArrayList<PaimonManifestClosure.DataFile>();
+        var originalObjects = new HashSet<String>();
+        long inputRows = 0;
+        long inputPathBytes = 0;
+        var layout = table.store().pathFactory().createDataFilePathFactory(partition, bucket);
+        if (layout.isExternalPath()) throw new IOException("Paimon compaction does not own an external file layout");
+        for (var file : inputs) {
+            var actual = descriptor(table, parent, partition, bucket, totalBuckets, layout, file);
+            if (!actual.equals(remaining.remove(actual.uri()))) {
+                throw new IOException("Paimon compact before file differs from its original admitted descriptor");
+            }
+            inputPathBytes = addObjects(actual, originalObjects, inputPathBytes);
+            inputRows = Math.addExact(inputRows, actual.rows());
+            removed.add(actual);
+        }
+        if (!remaining.isEmpty()) {
+            throw new IOException("Paimon compaction inputs do not cover their exact original group");
+        }
+        return new Original(List.copyOf(removed), Set.copyOf(originalObjects), inputRows, layout);
+    }
+
+    private static void requirePlainParent(FileStoreTable table, Snapshot parent) throws IOException {
+        if (parent.version() != 3 || parent.commitKind() != Snapshot.CommitKind.APPEND
+                || parent.schemaId() != table.schema().id() || !table.primaryKeys().isEmpty()
+                || !PaimonManifestClosure.ordinaryStorage(table.coreOptions())
+                || !PaimonManifestClosure.ordinarySchema(table.rowType())
+                || !PaimonManifestClosure.ordinaryCompaction(table.coreOptions())) {
+            throw new IOException("Unsupported original Paimon compact parent");
+        }
+    }
+
+    private static HashMap<String, PaimonManifestClosure.DataFile> originalGroup(
+            List<PaimonManifestClosure.DataFile> expected, BinaryRow partition, int bucket, Integer totalBuckets)
+            throws IOException {
+        var sample = expected.get(0);
+        var selectedPartition = sample.partition();
+        if (sample.bucket() != 0 || sample.totalBuckets() != -1
+                || !partition.equals(selectedPartition) || bucket != sample.bucket()
+                || !Objects.equals(totalBuckets, sample.totalBuckets())) {
+            throw new IOException("Paimon compact group differs from its original physical layout");
+        }
+        var remaining = new HashMap<String, PaimonManifestClosure.DataFile>();
+        for (var file : expected) {
+            if (!file.partition().equals(selectedPartition) || file.bucket() != sample.bucket()
+                    || file.totalBuckets() != sample.totalBuckets()
+                    || remaining.putIfAbsent(file.uri(), file) != null) {
+                throw new IOException("Paimon compact group does not have one exact original layout");
+            }
+        }
+        return remaining;
+    }
+
+    private static Delta inspect(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            CommitMessage message) throws IOException {
+        if (!(message instanceof CommitMessageImpl compact) || !compact.newFilesIncrement().isEmpty()
+                || (compact.checkFromSnapshot() != null && compact.checkFromSnapshot() != parent.id())) {
+            throw new IOException("Unsupported original Paimon compact message");
+        }
+        var effects = compact.compactIncrement();
+        if (effects.compactAfter().isEmpty() || effects.compactAfter().size() > MAX_FILES
+                || !effects.changelogFiles().isEmpty() || !effects.newIndexFiles().isEmpty()
+                || !effects.deletedIndexFiles().isEmpty()) {
+            throw new IOException("Paimon compact message contains unsupported file effects");
+        }
+        var original = inspectInputs(table, parent, expected, compact.partition(), compact.bucket(),
+                compact.totalBuckets(), effects.compactBefore());
+        var produced = new ArrayList<PaimonManifestClosure.DataFile>();
+        var outputObjects = new HashSet<String>();
+        long outputRows = 0;
+        long outputPathBytes = 0;
+        for (var file : effects.compactAfter()) {
+            var actual = descriptor(table, parent, compact.partition(), compact.bucket(), compact.totalBuckets(),
+                    original.layout(), file);
+            outputPathBytes = addObjects(actual, outputObjects, outputPathBytes);
+            outputRows = Math.addExact(outputRows, actual.rows());
+            produced.add(actual);
+        }
+        if (original.rows() != outputRows || !Collections.disjoint(original.objects(), outputObjects)) {
+            throw new IOException("Paimon compact message does not conserve its exact original group");
+        }
+        return new Delta(original.files(), produced);
+    }
+
+    private static long addObjects(PaimonManifestClosure.DataFile file, Set<String> objects, long pathBytes)
+            throws IOException {
+        for (var member : file.alignedObjects()) {
+            long bytes = member.uri().getBytes(StandardCharsets.UTF_8).length;
+            if (bytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES - pathBytes
+                    || objects.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS || !objects.add(member.uri())) {
+                throw new IOException("Paimon compact message has unbounded or repeated aligned objects");
+            }
+            pathBytes += bytes;
+        }
+        return pathBytes;
+    }
+
+    private static PaimonManifestClosure.DataFile descriptor(FileStoreTable table, Snapshot parent,
+            BinaryRow partition, int bucket, int totalBuckets, DataFilePathFactory path, DataFileMeta file)
+            throws IOException {
+        requirePlainFile(parent, file);
+        var members = file.collectFiles(path);
+        if (members.isEmpty() || !members.get(0).equals(path.toPath(file))) {
+            throw new IOException("Paimon compact file lacks its aligned primary path");
+        }
+        var objects = new ArrayList<CatalogObjectMembership.Required>();
+        for (int i = 0; i < members.size(); i++) {
+            if (!PaimonManifestClosure.localPath(table, members.get(i))) {
+                throw new IOException("Paimon compact file differs from its original table root");
+            }
+            objects.add(new CatalogObjectMembership.Required(members.get(i).toString(),
+                    i == 0 ? file.fileSize() : -1));
+        }
+        var entry = ManifestEntry.create(FileKind.ADD, partition, bucket, totalBuckets, file);
+        return new PaimonManifestClosure.DataFile(members.get(0).toString(), file.fileSize(), file.rowCount(),
+                file.schemaId(), partition, bucket, totalBuckets,
+                PaimonManifestClosure.physicalFingerprint(entry), objects);
+    }
+
+    private static void requirePlainFile(Snapshot parent, DataFileMeta file) throws IOException {
+        if (!"parquet".equals(file.fileFormat()) || file.fileSize() <= 0 || file.rowCount() <= 0
+                || !SimpleStats.EMPTY_STATS.equals(file.keyStats()) || file.schemaId() != parent.schemaId()
+                || !localFileLayout(file) || !unchangedRowLayout(file)) {
+            throw new IOException("Paimon compact file is outside the plain append cohort");
+        }
+    }
+
+    private static boolean localFileLayout(DataFileMeta file) {
+        return file.externalPath().isEmpty() && PaimonManifestClosure.localName(file.fileName())
+                && file.extraFiles().size() < PaimonManifestClosure.Budget.MAX_OBJECTS
+                && file.extraFiles().stream().allMatch(PaimonManifestClosure::localName);
+    }
+
+    private static boolean unchangedRowLayout(DataFileMeta file) {
+        return file.firstRowId() == null && file.deleteRowCount().orElse(0L) == 0
+                && (file.writeCols() == null || file.writeCols().isEmpty())
+                && (file.writeColsSequences() == null || file.writeColsSequences().length == 0);
+    }
+
+}
