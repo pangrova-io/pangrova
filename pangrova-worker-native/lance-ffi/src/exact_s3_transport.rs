@@ -9,9 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use url::Url;
 
-pub(crate) async fn route(
-    store: &AmazonS3, path: &Path, version: &str,
-) -> Result<(Url, Arc<AwsCredential>), String> {
+pub(crate) fn require_version(version: &str) -> Result<(), String> {
     if version.trim().is_empty()
         || version == "null"
         || version.len() > 1024
@@ -19,6 +17,13 @@ pub(crate) async fn route(
     {
         return Err("Invalid exact object version".into());
     }
+    Ok(())
+}
+
+pub(crate) async fn route(
+    store: &AmazonS3, path: &Path, version: &str,
+) -> Result<(Url, Arc<AwsCredential>), String> {
+    require_version(version)?;
     let credential = store
         .credentials()
         .get_credential()

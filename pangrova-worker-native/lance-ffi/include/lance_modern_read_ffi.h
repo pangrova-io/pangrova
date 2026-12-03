@@ -75,6 +75,27 @@ typedef struct LanceCModernS3ReadRoute {
   uint32_t tls;
 } LanceCModernS3ReadRoute;
 
+/* One admitted managed root and credential generation own one actual SDK
+ * client/HTTP connection pool, never shared across tasks or tenants. The
+ * seed is the original admitted manifest route. Member opening copies only
+ * the original exact revision. The caller serializes session lifetime;
+ * readers retain the shared pool even after the session itself closes. */
+typedef struct LanceCModernS3ReadSession LanceCModernS3ReadSession;
+typedef struct LanceCModernS3ReadOriginal {
+  LanceCModernText object_key;
+  LanceCModernText version;
+  uint8_t scope_sha256[32];
+  uint64_t object_size;
+} LanceCModernS3ReadOriginal;
+
+LanceCModernS3ReadSession* lance_modern_s3_managed_session_open(
+    const LanceCModernS3ReadRoute* manifest_seed);
+LanceCVersionReader* lance_modern_s3_managed_session_reader_open(
+    const LanceCModernS3ReadSession* session,
+    const LanceCModernS3ReadOriginal* original);
+void lance_modern_s3_managed_session_close(LanceCModernS3ReadSession** session);
+
+/* Single-object callers use the same session implementation. */
 LanceCVersionReader* lance_modern_s3_managed_version_reader_open(
     const LanceCModernS3ReadRoute* route);
 

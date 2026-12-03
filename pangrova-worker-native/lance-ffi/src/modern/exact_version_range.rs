@@ -27,14 +27,29 @@ pub(crate) struct ExactVersionReader {
 }
 
 impl ExactVersionReader {
+    #[cfg(test)]
     pub(crate) async fn s3(
         store: &AmazonS3, path: &Path, region: &str, version: &str, object_size: u64,
     ) -> Result<Self, String> {
         let (url, credential) = exact_s3_transport::route(store, path, version).await?;
-        // The original no-proxy/no-redirect/no-retry policy is shared. Use
-        // the SDK's actual http::Request adapter, not a second SigV4 signer.
         let client = HttpClient::new(exact_s3_transport::client(&url)?);
         Ok(Self { client, url, credential, region: region.to_owned(),
+            version: version.to_owned(), object_size })
+    }
+
+    /// One admitted provider route and its official HTTP connection pool are
+    /// shared across original members. Only the immutable version and key
+    /// differ per reader; the caller retains its existing task/lease owner.
+    pub(crate) async fn in_session(
+        store: &AmazonS3, client: &HttpClient, path: &Path, region: &str,
+        version: &str, object_size: u64, tls: bool,
+    ) -> Result<Self, String> {
+        let (url, credential) = exact_s3_transport::route(store, path, version).await?;
+        let expected_scheme = if tls { "https" } else { "http" };
+        if url.scheme() != expected_scheme {
+            return Err("Exact original differs from its admitted S3 transport".into());
+        }
+        Ok(Self { client: client.clone(), url, credential, region: region.to_owned(),
             version: version.to_owned(), object_size })
     }
 

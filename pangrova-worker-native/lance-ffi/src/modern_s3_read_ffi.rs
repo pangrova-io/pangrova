@@ -4,11 +4,13 @@
 //! existing synchronous stat/read/close contract, without a new signer.
 use std::{ffi::c_char, ptr, slice, time::Duration};
 
-use object_store::{aws::AmazonS3Builder, path::Path, RetryConfig};
+use object_store::{
+    aws::{AmazonS3, AmazonS3Builder}, client::HttpClient, path::Path, RetryConfig,
+};
 use url::Url;
 
 use crate::{
-    exact_s3_transport::require_s3_scope,
+    exact_s3_transport::{self, require_s3_scope},
     exact_version_range::{ExactStatFailure, ExactVersionReader, MAX_RANGE_BYTES},
     joined_owner::native_owner::LanceCObjectStat,
     modern_read_ffi::{ffi, lance_modern_read_last_error, runtime, set_error, LanceCModernText},
@@ -49,37 +51,49 @@ fn credential(value: String) -> Result<String, String> {
     Ok(value)
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn lance_modern_s3_managed_version_reader_open(
-    route: *const LanceCModernS3ReadRoute,
-) -> *mut LanceCVersionReader {
-    ffi(ptr::null_mut(), || {
-        let route = unsafe { route.as_ref() }.ok_or("Missing admitted S3 exact route")?;
-        if route.path_style > 1 || route.tls > 1
-            || route.object_size == 0 || route.object_size > i64::MAX as u64
-        {
+#[repr(C)]
+pub struct LanceCModernS3ReadOriginal {
+    object_key: LanceCModernText,
+    version: LanceCModernText,
+    scope_sha256: [u8; 32],
+    object_size: u64,
+}
+
+impl LanceCModernS3ReadRoute {
+    fn original(&self) -> LanceCModernS3ReadOriginal {
+        LanceCModernS3ReadOriginal {
+            object_key: self.object_key, version: self.version,
+            scope_sha256: self.scope_sha256, object_size: self.object_size,
+        }
+    }
+}
+
+pub struct LanceCModernS3ReadSession {
+    root_key: String,
+    region: String,
+    scope_sha256: [u8; 32],
+    store: AmazonS3,
+    client: HttpClient,
+    tls: bool,
+}
+
+impl LanceCModernS3ReadSession {
+    unsafe fn open(route: &LanceCModernS3ReadRoute) -> Result<Self, String> {
+        if route.path_style > 1 || route.tls > 1 {
             return Err("Invalid admitted S3 exact route".into());
         }
         let root = unsafe { route.root_uri.copy(8192)? };
         let bucket = unsafe { route.bucket.copy(255)? };
-        let key = unsafe { route.object_key.copy(1024)? };
         let endpoint = unsafe { route.endpoint.copy(2048)? };
         let region = unsafe { route.region.copy(256)? };
-        let version = unsafe { route.version.copy(1024)? };
         let root_key = root.strip_prefix("s3://").and_then(|uri| uri.split_once('/'))
             .filter(|(original_bucket, prefix)| *original_bucket == bucket
                 && !prefix.is_empty() && !prefix.ends_with('/'))
             .map(|(_, prefix)| prefix)
-            .ok_or("Original managed root differs from S3 route")?;
-        if !key.strip_prefix(root_key).is_some_and(|suffix| {
-            suffix.starts_with('/') && suffix.len() > 1
-        }) {
-            return Err("Exact object differs from its original managed root".into());
-        }
-        let path = Path::parse(&key).map_err(|_| "Invalid original S3 object key")?;
-        if path.as_ref() != key {
-            return Err("Exact S3 object key must not be normalized".into());
-        }
+            .ok_or("Original managed root differs from S3 route")?.to_owned();
+        // The original manifest is the existing admitted seed, not a grant.
+        let original = route.original();
+        unsafe { Self::require_original(&root_key, &route.scope_sha256, &original)?; }
         let origin = Url::parse(&endpoint).map_err(|_| "Invalid admitted S3 endpoint")?;
         if origin.path() != "/" || endpoint.ends_with('/') || origin.host().is_none()
             || !origin.username().is_empty() || origin.password().is_some()
@@ -109,9 +123,89 @@ pub unsafe extern "C" fn lance_modern_s3_managed_version_reader_open(
             builder = builder.with_token(token);
         }
         let store = builder.build().map_err(|_| "Cannot initialize admitted S3 provider")?;
-        let reader = runtime()?.block_on(ExactVersionReader::s3(
-            &store, &path, &region, &version, route.object_size))?;
-        Ok(Box::into_raw(Box::new(LanceCVersionReader { reader })))
+        // The one-attempt raw HTTP policy is identical to the existing path.
+        // Clone the SDK's HttpClient (Arc-backed) per original reader, not a
+        // new reqwest client or connection pool per selected object.
+        let client = HttpClient::new(exact_s3_transport::client(&origin)?);
+        Ok(Self { root_key, region, scope_sha256: route.scope_sha256, store, client,
+            tls: route.tls == 1 })
+    }
+
+    // Borrowed FFI views must be valid for the synchronous call.
+    unsafe fn require_original(
+        root_key: &str, scope: &[u8; 32], original: &LanceCModernS3ReadOriginal,
+    ) -> Result<(Path, String), String> {
+        if &original.scope_sha256 != scope || original.object_size == 0
+            || original.object_size > i64::MAX as u64
+        {
+            return Err("Invalid admitted S3 exact original".into());
+        }
+        let key = unsafe { original.object_key.copy(1024)? };
+        let version = unsafe { original.version.copy(1024)? };
+        if !key.strip_prefix(root_key).is_some_and(|suffix| {
+            suffix.starts_with('/') && suffix.len() > 1
+        }) {
+            return Err("Exact object differs from its original managed root".into());
+        }
+        let path = Path::parse(&key).map_err(|_| "Invalid original S3 object key")?;
+        if path.as_ref() != key {
+            return Err("Exact S3 object key must not be normalized".into());
+        }
+        exact_s3_transport::require_version(&version)?;
+        Ok((path, version))
+    }
+
+    unsafe fn reader(&self, original: &LanceCModernS3ReadOriginal) -> Result<LanceCVersionReader, String> {
+        let (path, version) = unsafe { Self::require_original(
+            &self.root_key, &self.scope_sha256, original)? };
+        let reader = runtime()?.block_on(ExactVersionReader::in_session(
+            &self.store, &self.client, &path, &self.region, &version, original.object_size, self.tls))?;
+        Ok(LanceCVersionReader { reader })
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_modern_s3_managed_session_open(
+    route: *const LanceCModernS3ReadRoute,
+) -> *mut LanceCModernS3ReadSession {
+    ffi(ptr::null_mut(), || {
+        let route = unsafe { route.as_ref() }.ok_or("Missing admitted S3 exact route")?;
+        let session = unsafe { LanceCModernS3ReadSession::open(route)? };
+        Ok(Box::into_raw(Box::new(session)))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_modern_s3_managed_session_reader_open(
+    session: *const LanceCModernS3ReadSession, original: *const LanceCModernS3ReadOriginal,
+) -> *mut LanceCVersionReader {
+    ffi(ptr::null_mut(), || {
+        let session = unsafe { session.as_ref() }.ok_or("Missing admitted S3 read session")?;
+        let original = unsafe { original.as_ref() }.ok_or("Missing exact S3 original")?;
+        Ok(Box::into_raw(Box::new(unsafe { session.reader(original)? })))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_modern_s3_managed_session_close(slot: *mut *mut LanceCModernS3ReadSession) {
+    ffi((), || {
+        let slot = unsafe { slot.as_mut() }.ok_or("Missing admitted S3 session slot")?;
+        if !slot.is_null() {
+            drop(unsafe { Box::from_raw(*slot) });
+            *slot = ptr::null_mut();
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_modern_s3_managed_version_reader_open(
+    route: *const LanceCModernS3ReadRoute,
+) -> *mut LanceCVersionReader {
+    ffi(ptr::null_mut(), || {
+        let route = unsafe { route.as_ref() }.ok_or("Missing admitted S3 exact route")?;
+        let session = unsafe { LanceCModernS3ReadSession::open(route)? };
+        Ok(Box::into_raw(Box::new(unsafe { session.reader(&route.original())? })))
     })
 }
 
