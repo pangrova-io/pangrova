@@ -86,7 +86,9 @@ class MaterializedViewMaterializationE2ETest extends SqlE2ETestBase {
         List<TypedRow> shown = sqlRunner.execute("SHOW MATERIALIZED VIEWS");
         assertThat(shown).anySatisfy(row -> {
             assertThat(row.getString("mv_name")).isEqualTo(logical);
-            assertThat(row.getString("refresh_mode")).isEqualTo("FULL");
+            assertThat(row.getString("requested_refresh_mode")).isEqualTo("FULL");
+            assertThat(row.getString("published_refresh_kind")).isEqualTo("FULL");
+            assertThat(row.getString("effective_refresh_kind")).isNull();
             assertThat(row.getString("schedule_state")).isEqualTo("DISABLED");
             assertThat(row.getString("published_table"))
                     .isEqualTo(first.physicalTable().qualifiedName());
@@ -96,7 +98,7 @@ class MaterializedViewMaterializationE2ETest extends SqlE2ETestBase {
         assertThat(described).hasSize(1);
         assertThat(described.get(0).getString("published_table"))
                 .isEqualTo(first.physicalTable().qualifiedName());
-        assertThat(described.get(0).getLong("revision")).isEqualTo(1L);
+        assertThat(described.get(0).getLong("published_definition_revision")).isEqualTo(1L);
 
         sqlRunner.execute("INSERT INTO " + source + " VALUES (3)");
         assertIds(logical, 1L, 2L);
@@ -182,6 +184,21 @@ class MaterializedViewMaterializationE2ETest extends SqlE2ETestBase {
         assertThat(scheduled.get(0).getString("mv_name")).isEqualTo(logical);
         assertThat(scheduled.get(0).getString("schedule_state")).isEqualTo("ACTIVE");
         assertThat(scheduled.get(0).getString("target_lag")).isEqualTo("PT2M");
+
+        sqlRunner.executeDdl("ALTER MATERIALIZED VIEW " + logical + " SUSPEND");
+        assertThat(published(logical).state()).isEqualTo(ObjectState.SUSPENDED);
+        assertThat(published(logical).generation()).isEqualTo(replaced.generation());
+        assertIds(logical, 2L);
+        assertThat(sqlRunner.executeExpectingError("REFRESH MATERIALIZED VIEW " + logical).message())
+                .isNotBlank();
+        var paused = sqlRunner.execute("DESCRIBE MATERIALIZED VIEW " + logical);
+        assertThat(paused).singleElement().satisfies(row -> {
+            assertThat(row.getString("state")).isEqualTo("SUSPENDED");
+            assertThat(row.getString("schedule_state")).isEqualTo("SUSPENDED");
+        });
+        sqlRunner.executeDdl("ALTER MATERIALIZED VIEW " + logical + " RESUME");
+        assertThat(published(logical).generation()).isEqualTo(replaced.generation());
+        assertThat(published(logical).state()).isEqualTo(ObjectState.ACTIVE);
 
         sqlRunner.executeDdl("ALTER MATERIALIZED VIEW " + logical
                 + " SET REFRESH_MODE = INCREMENTAL");

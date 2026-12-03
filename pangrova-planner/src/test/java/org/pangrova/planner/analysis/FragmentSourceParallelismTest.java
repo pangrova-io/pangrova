@@ -21,7 +21,7 @@ import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.Frameworks;
 import org.apache.calcite.tools.RelBuilder;
 import org.junit.jupiter.api.Test;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -142,11 +142,11 @@ class FragmentSourceParallelismTest {
         var schema = Frameworks.createRootSchema(true);
         var metadata = new ConnectorTableMetadata(new SchemaTableName("db", "bound"),
                 List.of("id"), List.of(), Map.of());
-        var binding = new ConnectorReadBinding(new SourceHandle(),
+        var binding = new ConnectorReadSelection(new SourceHandle(),
                 new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                 new TableStatistics(rows, bytes, sourceUnits, Map.of()),
                 rows == 0 ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT,
-                rows == 0 ? OptionalLong.empty() : OptionalLong.of(1), "selected", java.util.Optional.empty(), java.util.Optional.empty());
+                rows == 0 ? OptionalLong.empty() : OptionalLong.of(1), "selected", java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
         schema.add("bound", new AbstractTable() {
             @Override
             public RelDataType getRowType(RelDataTypeFactory factory) {

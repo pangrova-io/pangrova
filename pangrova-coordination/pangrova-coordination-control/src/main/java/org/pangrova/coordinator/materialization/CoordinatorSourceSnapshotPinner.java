@@ -1,6 +1,11 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.materialization.api.exception.MaterializationException;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.materialization.api.port.SourceSnapshotPinner;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.connector.api.materialization.ChangeProof;
@@ -12,15 +17,58 @@ import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.Function;
+
 /** Resolves the owning connector of each source and delegates exact snapshot holds. */
 final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
 
     private final CatalogRegistry catalogs;
+    private final Optional<OriginalFullAuthority> originalFull;
     private final java.util.Set<String> validatedCapabilities =
             java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs) {
-        this.catalogs = java.util.Objects.requireNonNull(catalogs, "catalogs");
+        this(catalogs, Optional.empty());
+    }
+
+    CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs, Optional<OriginalFullAuthority> originalFull) {
+        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
+        this.originalFull = Objects.requireNonNull(originalFull, "originalFull");
+    }
+
+    record OriginalFullAuthority(CoordinatorRetainedReadHolds holds, Function<String, ExecutionAnchor> owner) {
+        OriginalFullAuthority {
+            Objects.requireNonNull(holds, "holds");
+            Objects.requireNonNull(owner, "owner");
+        }
+    }
+
+    @Override
+    public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
+        var members = attempt.sourceVector().snapshots();
+        boolean exact = members.entrySet().stream().anyMatch(member ->
+                provider(member.getKey()).recognizesExactReadToken(member.getValue()));
+        if (!exact) return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
+        if (originalFull.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
+                || attempt.baseGeneration().isPresent() || members.size() != 1
+                || !attempt.requesting().equals(attempt.definer())
+                || !"iceberg".equals(members.keySet().iterator().next().connectorId())) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Exact source requires a qualified original retained FULL");
+        }
+        return SourceRetentionMode.ORIGINAL_FULL_TARGET;
+    }
+
+    @Override
+    public MaterializationRetainedReadHolds.Acquired acquireOriginalFull(RefreshAttempt attempt) {
+        if (selectRetention(attempt) != SourceRetentionMode.ORIGINAL_FULL_TARGET) {
+            throw MaterializationException.capabilityUnavailable("Original retained FULL was not selected");
+        }
+        var authority = originalFull.orElseThrow();
+        return authority.holds().acquireOriginalFull(attempt,
+                authority.owner().apply(attempt.fence().executionAnchor()));
     }
 
     @Override
@@ -33,9 +81,9 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
 
     @Override
     public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
-        if (!from.source().equals(to.source())) {
+        if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
             throw MaterializationException.requestRejected(
-                    "a change set requires two pinned snapshots of the same source");
+                    "a change set requires two pinned snapshots of the same source and tenant");
         }
         SourceProvider provider = provider(from.source());
         MaterializationCapabilities capabilities = capabilities(provider, from.source());
@@ -48,8 +96,9 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
-        return provider(plan.source()).verify(plan);
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+        plan.requirePinnedEndpoints(from, to);
+        return provider(plan.source()).verify(from, to, plan);
     }
 
     @Override

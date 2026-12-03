@@ -1,6 +1,15 @@
 package org.pangrova.connector.paimon;
 
 import org.junit.jupiter.api.Test;
+import org.apache.paimon.data.Decimal;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
+import org.apache.paimon.fs.local.LocalFileIO;
+import java.math.BigDecimal;
 import org.pangrova.connector.api.enums.SnapshotRelation;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.SnapshotDataFile;
@@ -9,6 +18,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -43,8 +57,8 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         createTable(true, true);
         writeRows(new StoredRow(1, "east", "first", "one"),
                 new StoredRow(2, "west", "first", "two"));
-        var support = new PaimonMetadata(catalog, "index_catalog", new org.pangrova.connector.paimon.PaimonSplitRegistry())
-                .getIndexSupport().orElseThrow();
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var support = metadata.getIndexSupport().orElseThrow();
         var snapshot = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
         String first = snapshot.currentSnapshotId().orElseThrow();
         writeRows(new StoredRow(3, "east", "second", "three"));
@@ -57,16 +71,21 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         List<SnapshotDataFile> files = advance.targetFiles();
         assertThat(files).hasSize(3).isEqualTo(snapshot.listFilesAtSnapshot(last));
         assertThat(snapshot.observeAdvance(last, first).targetFiles()).isEmpty();
-        ColumnValueReader reader = support.getColumnValueReader().orElseThrow();
+        var source = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION,
+                new SchemaTableName(DATABASE, TABLE_NAME)));
+        assertThat(support.selectedScalarFiles(source)).hasValue(files);
         List<Long> ids = new ArrayList<>();
-        for (SnapshotDataFile file : files) {
-            var rows = reader.readColumns(file.path(), List.of("id", "payload"));
-            List<List<Comparable<?>>> values = new ArrayList<>();
-            rows.forEachRemaining(values::add);
-            assertThat(values).hasSize((int) file.rowCount());
-            for (List<Comparable<?>> row : values) {
-                ids.add((Long) row.get(0));
-                assertThat(row.get(1)).isIn("one", "two", "three");
+        try (var reader = support.getColumnValueReader(source, files).orElseThrow()) {
+            for (SnapshotDataFile file : files) {
+                try (var rows = reader.readColumns(file.path(), List.of("id", "payload"))) {
+                    List<List<Comparable<?>>> values = new ArrayList<>();
+                    rows.forEachRemaining(values::add);
+                    assertThat(values).hasSize((int) file.rowCount());
+                    for (List<Comparable<?>> row : values) {
+                        ids.add((Long) row.get(0));
+                        assertThat(row.get(1)).isIn("one", "two", "three");
+                    }
+                }
             }
         }
         assertThat(ids).containsExactlyInAnyOrder(1L, 2L, 3L);
@@ -101,12 +120,233 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
         createTable(false, true);
         writeRows(new StoredRow(1, "east", "first", "one"));
         var metadata = new PaimonMetadata(catalog, "index_catalog", new org.pangrova.connector.paimon.PaimonSplitRegistry());
-        var snapshot = metadata.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
-        String realFile = snapshot.listFilesAtSnapshot(
-                snapshot.currentSnapshotId().orElseThrow()).get(0).path();
-        var reader = metadata.getColumnValueReader().orElseThrow();
-        assertThatThrownBy(() -> reader.readColumns(realFile + ".missing", List.of("id")))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Failed to read columns");
+        var source = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION,
+                new SchemaTableName(DATABASE, TABLE_NAME)));
+        var support = metadata.getIndexSupport().orElseThrow();
+        var files = support.selectedScalarFiles(source).orElseThrow();
+        assertThat(files).hasSize(1);
+        var real = files.get(0);
+        var missing = new SnapshotDataFile(real.path() + ".missing", real.rowCount(), real.sizeBytes(), real.format());
+        assertThatThrownBy(() -> support.getColumnValueReader(source, List.of(missing)))
+                .isInstanceOf(IllegalArgumentException.class);
+        try (var reader = support.getColumnValueReader(source, files).orElseThrow()) {
+            assertThatThrownBy(() -> reader.readColumns(missing.path(), List.of("id")))
+                    .isInstanceOf(IOException.class).hasMessageContaining("Failed to read columns");
+        }
+    }
+
+    @Test
+    void selectedReaderRetainsHistoricalPhysicalFilesAcrossCompaction() throws Exception {
+        createTable(rowSchema().option("bucket", "1").option("bucket-key", "id")
+                .option(org.apache.paimon.CoreOptions.WRITE_ONLY.key(), "false")
+                .option(org.apache.paimon.CoreOptions.COMPACTION_MIN_FILE_NUM.key(), "16")
+                .option(org.apache.paimon.CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true").build());
+        writeRows(new StoredRow(1, "east", "first", "one"));
+        writeRows(new StoredRow(2, "west", "first", "two"));
+        writeRows(new StoredRow(3, "east", "second", "three"));
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var support = metadata.getIndexSupport().orElseThrow();
+        var snapshotMetadata = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        String historicalSnapshot = snapshotMetadata.currentSnapshotId().orElseThrow();
+        var historicalFiles = snapshotMetadata.listFilesAtSnapshot(historicalSnapshot);
+        assertThat(historicalFiles).hasSizeGreaterThanOrEqualTo(2);
+        var name = new SchemaTableName(DATABASE, TABLE_NAME);
+        var captured = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION, name));
+
+        new PaimonProcedureExecutor(catalog, warehouse.resolve("compaction-spill").toString())
+                .execute("compact", Map.of("arg0", DATABASE + "." + TABLE_NAME));
+        String currentSnapshot = snapshotMetadata.currentSnapshotId().orElseThrow();
+        assertThat(currentSnapshot).isNotEqualTo(historicalSnapshot);
+        var latestFiles = snapshotMetadata.listFilesAtSnapshot(currentSnapshot);
+        var latestPaths = latestFiles.stream().map(SnapshotDataFile::path)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var removed = historicalFiles.stream().map(SnapshotDataFile::path)
+                .filter(path -> !latestPaths.contains(path)).toList();
+        assertThat(removed).isNotEmpty();
+
+        var handle = metadata.getPhysicalTableHandle(SESSION, name);
+        var historical = metadata.bindRead(SESSION, handle.withTimeTravelSnapshot(historicalSnapshot));
+        var latest = metadata.bindRead(SESSION, handle);
+        assertThat(support.selectedScalarFiles(historical)).hasValue(historicalFiles);
+        assertThat(support.selectedScalarFiles(latest)).hasValue(latestFiles);
+        assertThat(support.canReuseScalarMappingValues(historical, latest, historicalFiles)).isFalse();
+        try (var old = support.getColumnValueReader(historical, historicalFiles).orElseThrow();
+             var selected = support.getColumnValueReader(captured, historicalFiles).orElseThrow();
+             var current = support.getColumnValueReader(latest, latestFiles).orElseThrow()) {
+            assertThat(readIds(old, historicalFiles)).isEqualTo(Set.of(1L, 2L, 3L));
+            assertThat(readIds(selected, historicalFiles)).isEqualTo(Set.of(1L, 2L, 3L));
+            assertThat(readIds(current, latestFiles)).isEqualTo(Set.of(1L, 2L, 3L));
+            assertThatThrownBy(() -> current.readColumns(removed.get(0), List.of("id")))
+                    .isInstanceOf(IOException.class);
+        }
+        // A small increment retains only its requested file, not the entire snapshot.
+        try (var subset = support.getColumnValueReader(historical, List.of(historicalFiles.get(0))).orElseThrow()) {
+            assertThat(readIds(subset, List.of(historicalFiles.get(0)))).hasSize(1);
+            assertThatThrownBy(() -> subset.readColumns(historicalFiles.get(1).path(), List.of("id")))
+                    .isInstanceOf(IOException.class);
+        }
+        var wrong = historicalFiles.get(0);
+        var changed = new SnapshotDataFile(wrong.path(), wrong.rowCount() + 1, wrong.sizeBytes(), wrong.format());
+        assertThatThrownBy(() -> support.getColumnValueReader(historical, List.of(changed)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> support.getColumnValueReader(historical, List.of(wrong, wrong)))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> support.getColumnValueReader(latest, historicalFiles))
+                .isInstanceOf(IllegalArgumentException.class);
+        try (var empty = support.getColumnValueReader(latest, List.of()).orElseThrow()) {
+            assertThatThrownBy(() -> empty.readColumns(latestFiles.get(0).path(), List.of("id")))
+                    .isInstanceOf(IOException.class);
+            assertThatThrownBy(() -> empty.readColumns(removed.get(0), List.of("id")))
+                    .isInstanceOf(IOException.class);
+        }
+    }
+
+    @Test
+    void mergedPrimaryKeySourceIsNotAdmittedAsIndependentScalarFiles() throws Exception {
+        createTable(false, false, Map.of("write-only", "true"));
+        writeRows(new StoredRow(17, "east", "first", "old"));
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var name = new SchemaTableName(DATABASE, TABLE_NAME);
+        var support = metadata.getIndexSupport().orElseThrow();
+        var prior = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION, name));
+        var priorFiles = support.selectedScalarFiles(prior).orElseThrow();
+        writeRows(new StoredRow(17, "east", "first", "updated"));
+        assertThat(readRows()).containsExactly(new StoredRow(17, "east", "first", "updated"));
+        var snapshot = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        var selected = metadata.bindRead(SESSION, metadata.getPhysicalTableHandle(SESSION, name));
+        var files = snapshot.listFilesAtSnapshot(snapshot.currentSnapshotId().orElseThrow());
+        assertThat(files).hasSizeGreaterThanOrEqualTo(2);
+        assertThat(support.selectedScalarFiles(selected)).hasValue(files);
+        assertThat(support.canReuseScalarMappingValues(prior, selected, priorFiles)).isFalse();
+        assertThatThrownBy(() -> support.getColumnValueReader(selected, files))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("merged or deletion-vector");
+    }
+
+    @Test
+    void selectedDecimalValuesKeepEveryDigitAndUnsupportedBinaryCannotBecomeNull() throws Exception {
+        createTable(Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("amount", DataTypes.DECIMAL(38, 10)).column("raw", DataTypes.BYTES())
+                .option("bucket", "-1").build());
+        var a = new BigDecimal("12345678901234567890.1234567890");
+        var b = new BigDecimal("12345678901234567890.1234567891");
+        var c = new BigDecimal("-98765432109876543210.0000000001");
+        writeRecords(GenericRow.of(1L, Decimal.fromBigDecimal(a, 38, 10), new byte[] {1, 2}),
+                GenericRow.of(2L, Decimal.fromBigDecimal(b, 38, 10), new byte[] {3, 4}),
+                GenericRow.of(3L, Decimal.fromBigDecimal(c, 38, 10), new byte[] {5, 6}),
+                GenericRow.of(4L, null, null));
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var support = metadata.getIndexSupport().orElseThrow();
+        var snapshot = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow();
+        var selected = metadata.bindRead(SESSION,
+                metadata.getPhysicalTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE_NAME)));
+        var files = snapshot.listFilesAtSnapshot(snapshot.currentSnapshotId().orElseThrow());
+        var amounts = new java.util.HashMap<Long, BigDecimal>();
+        try (var reader = support.getColumnValueReader(selected, files).orElseThrow()) {
+            for (var file : files) {
+                try (var rows = reader.readColumns(file.path(), List.of("amount", "id"))) {
+                    while (rows.hasNext()) {
+                        var row = rows.next();
+                        amounts.put((Long) row.get(1), (BigDecimal) row.get(0));
+                    }
+                }
+            }
+        }
+        assertThat(amounts).containsEntry(1L, a).containsEntry(2L, b).containsEntry(3L, c).containsEntry(4L, null);
+        try (var reader = support.getColumnValueReader(selected, files).orElseThrow()) {
+            for (var file : files) {
+                try (var rows = reader.readColumns(file.path(), List.of("raw"))) {
+                    assertThatThrownBy(() -> {
+                        while (rows.hasNext()) rows.next();
+                    }).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Unqualified non-null");
+                    assertThat(rows.hasNext()).isFalse();
+                }
+            }
+        }
+    }
+
+    @Test
+    void partialCursorCloseReleasesActualPaimonFileStreamsAndAllowsAnotherSelectedRead() throws Exception {
+        createTable(false, true, Map.of("file.format", "parquet"));
+        writeRows(LongStream.range(0, 128)
+                .mapToObj(i -> new StoredRow(i, "east", "day", "value")).toArray(StoredRow[]::new));
+        var io = new TrackingDataIo();
+        try (var tracked = new FileSystemCatalog(io, new Path(warehouse.toString()));
+                var registry = new PaimonSplitRegistry()) {
+            var metadata = new PaimonMetadata(tracked, "index_catalog", registry);
+            var selected = metadata.bindRead(SESSION,
+                    metadata.getPhysicalTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE_NAME)));
+            var support = metadata.getIndexSupport().orElseThrow();
+            var files = support.selectedScalarFiles(selected).orElseThrow();
+            assertThat(files).hasSize(1).allSatisfy(file -> assertThat(file.rowCount()).isEqualTo(128));
+            String path = files.get(0).path();
+            try (var reader = support.getColumnValueReader(selected, files).orElseThrow()) {
+                try (var rows = reader.readColumns(path, List.of("id"))) {
+                    assertThat(rows.next()).hasSize(1);
+                    assertThat(io.open.get()).isGreaterThan(io.closed.get());
+                    assertThat(rows.isDrained()).isFalse();
+                    rows.close();
+                    assertThat(rows.isDrained()).isTrue();
+                    assertThat(io.closed.get()).isEqualTo(io.open.get());
+                    assertThat(rows.hasNext()).isFalse();
+                    assertThatThrownBy(rows::next).isInstanceOf(java.util.NoSuchElementException.class);
+                }
+                assertThat(io.closed.get()).isEqualTo(io.open.get());
+                int firstRead = io.open.get();
+                try (var rows = reader.readColumns(path, List.of("id"))) {
+                    var ids = new ArrayList<Long>();
+                    rows.forEachRemaining(row -> ids.add((Long) row.get(0)));
+                    assertThat(rows.isDrained()).isTrue();
+                    assertThat(ids).containsExactlyInAnyOrderElementsOf(LongStream.range(0, 128).boxed().toList());
+                }
+                assertThat(io.open.get()).isGreaterThan(firstRead);
+                assertThat(io.closed.get()).isEqualTo(io.open.get());
+            }
+        }
+    }
+
+    /** Records ownership of genuine Parquet data streams, not metadata or fabricated rows. */
+    private static final class TrackingDataIo extends LocalFileIO {
+        private final AtomicInteger open = new AtomicInteger();
+        private final AtomicInteger closed = new AtomicInteger();
+
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            var stream = super.newInputStream(path);
+            if (!path.getName().endsWith(".parquet")) return stream;
+            open.incrementAndGet();
+            return new SeekableInputStream() {
+                private boolean released;
+                @Override public void seek(long position) throws IOException { stream.seek(position); }
+                @Override public long getPos() throws IOException { return stream.getPos(); }
+                @Override public int read() throws IOException { return stream.read(); }
+                @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                    return stream.read(buffer, offset, length);
+                }
+                @Override public void close() throws IOException {
+                    if (released) return;
+                    released = true;
+                    stream.close();
+                    closed.incrementAndGet();
+                }
+            };
+        }
+    }
+
+    private static Set<Long> readIds(ColumnValueReader reader, List<SnapshotDataFile> files) throws IOException {
+        var ids = new java.util.HashSet<Long>();
+        for (var file : files) {
+            try (var rows = reader.readColumns(file.path(), List.of("id", "payload"))) {
+                long count = 0;
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    assertThat(ids.add((Long) row.get(0))).isTrue();
+                    assertThat(row.get(1)).isIn("one", "two", "three");
+                    count++;
+                }
+                assertThat(count).isEqualTo(file.rowCount());
+            }
+        }
+        return Set.copyOf(ids);
     }
 }

@@ -6,6 +6,7 @@ option java_multiple_files = true;
 
 import "pangrova/protocol/v2/capability.proto";
 import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/execution_binding.proto";
 import "pangrova/protocol/v2/model.proto";
 import "substrait/algebra.proto";
 import "substrait/type.proto";
@@ -152,6 +153,34 @@ message AggregatePhaseMeasure {
   substrait.NamedStruct original_raw_arguments = 2;
 }
 
+// Server-owned published TABULAR_EXPORT object and a half-open row range.
+// The object is selected from the exact generation manifest, never a client URI.
+message TrainingReadObjectRange {
+  ArtifactObject object = 1;
+  uint64 start_row = 2;
+  uint64 stop_row = 3;
+}
+
+// One fixed-order, single-task read of a retained Training Dataset publication.
+// TaskRequest supplies tenant, principal, attempt/owner/Worker fences and deadline.
+// The immutable manifest/source schema digests are distinct from format signature.
+message TrainingReadDetail {
+  string plan_node_id = 1;
+  string read_id = 2;
+  string generation = 3;
+  bytes manifest_sha256 = 4;
+  bytes schema_sha256 = 5;
+  uint64 split_row_count = 6;
+  uint64 range_start = 7;
+  uint64 range_stop = 8;
+  substrait.NamedStruct source_schema = 9;
+  substrait.NamedStruct output_schema = 10;
+  repeated string projection = 11;
+  repeated TrainingReadObjectRange object_ranges = 12;
+  ArtifactFormatRef format = 13;
+  ArtifactStorageAuthority storage_authority = 14;
+}
+
 message RelationDetailEnvelope {
   uint32 schema_version = 1;
   oneof detail {
@@ -164,5 +193,6 @@ message RelationDetailEnvelope {
     TableFunctionDetail table_function = 16;
     ArtifactBuildDetail artifact_build = 17;
     EnforceSingleRowDetail enforce_single_row = 18;
+    TrainingReadDetail training_read = 19;
   }
 }

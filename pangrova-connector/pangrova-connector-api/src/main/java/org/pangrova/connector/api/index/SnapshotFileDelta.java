@@ -15,9 +15,9 @@ public record SnapshotFileDelta(
     /** Computes the change from two duplicate-free complete inventories keyed by data-file path. */
     public static SnapshotFileDelta between(
             Map<String, SnapshotDataFile> from, Map<String, SnapshotDataFile> to) {
-        var added = to.values().stream().filter(file -> !from.containsKey(file.path()))
+        var added = to.values().stream().filter(file -> !file.equals(from.get(file.path())))
                 .sorted(Comparator.comparing(SnapshotDataFile::path)).toList();
-        var removed = from.keySet().stream().filter(path -> !to.containsKey(path)).sorted().toList();
+        var removed = from.keySet().stream().filter(path -> !from.get(path).equals(to.get(path))).sorted().toList();
         return new SnapshotFileDelta(added, removed);
     }
 

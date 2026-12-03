@@ -54,6 +54,19 @@ class MaterializationObjectTest {
     }
 
     @Test
+    void publishingWhileSuspendedPreservesThePause() {
+        MaterializationObject suspended = creating().publish(GENERATION, 0, LATER)
+                .transitionTo(ObjectState.SUSPENDED, 1, LATER);
+        GenerationId replacement = GenerationId.random();
+
+        MaterializationObject published = suspended.publish(replacement, 2, LATER);
+
+        assertThat(published.revision()).isEqualTo(3);
+        assertThat(published.publishedGeneration()).contains(replacement);
+        assertThat(published.state()).isEqualTo(ObjectState.SUSPENDED);
+    }
+
+    @Test
     void staleHeadRevisionRejectsEveryMutation() {
         MaterializationObject published = creating().publish(GENERATION, 0, LATER);
 

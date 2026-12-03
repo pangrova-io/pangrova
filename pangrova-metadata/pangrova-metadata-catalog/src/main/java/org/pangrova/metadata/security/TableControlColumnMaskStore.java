@@ -45,7 +45,7 @@ public final class TableControlColumnMaskStore implements EnrichedColumnMaskStor
                     "Tag-derived masks are read from their stable tag authority; use SET/UNSET TAG");
         }
         TableControlRecord record = mask.tableId() == null
-                ? tables.requireBindable(mask.catalogName(), mask.schemaName(), mask.tableName())
+                ? tables.requireAssignableTable(mask.catalogName(), mask.schemaName(), mask.tableName())
                 : tables.find(mask.catalogName(), mask.schemaName(), mask.tableName()).orElseThrow(
                         () -> new AccessDeniedException("Mask target identity is no longer registered"));
         if (mask.tableId() != null && !record.tableId().equals(mask.tableId())) {
@@ -78,11 +78,11 @@ public final class TableControlColumnMaskStore implements EnrichedColumnMaskStor
             throw new AccessDeniedException("Mask read requires an ACTIVE controlled table");
         }
         return project(target.tableId(), catalog, schema, table, masks,
-                tables.bindingsFor(target.tableId()));
+                tables.assignmentsFor(target.tableId()));
     }
     /** Pure projection shared with durable publication's transaction-bound security observation. */
     public static List<ColumnMask> project(UUID tableId, String catalog, String schema, String table,
-            List<ColumnMask> masks, List<org.pangrova.table.api.policy.GovernanceBinding> bindings) {
+            List<ColumnMask> masks, List<org.pangrova.table.api.policy.TablePolicyAssignment> bindings) {
         if (masks.stream().anyMatch(mask -> mask.tableId() == null)) {
             throw new AccessDeniedException("Mask has no proven stable table binding; explicitly rebind the policy");
         }
@@ -91,7 +91,7 @@ public final class TableControlColumnMaskStore implements EnrichedColumnMaskStor
         masks.stream().filter(mask -> tableId.equals(mask.tableId()))
                 .filter(mask -> !mask.maskName().startsWith("auto_pii_")).forEach(result::add);
         for (var binding : bindings) {
-            if (binding.bindingType() != org.pangrova.table.api.enums.GovernanceBindingType.COLUMN_TAG
+            if (binding.bindingType() != org.pangrova.table.api.enums.TablePolicyAssignmentType.COLUMN_TAG
                     || !"pii_type".equals(binding.config().get("tagKey"))) continue;
             String column = Objects.requireNonNull(binding.config().get("column"), "Tag column");
             String expression = org.pangrova.governance.runtime.classification.TagBasedSecurityPolicy

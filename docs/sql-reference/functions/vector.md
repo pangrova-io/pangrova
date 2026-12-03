@@ -111,8 +111,8 @@ original `REAL` values. Indexed execution and result accuracy require the
 separate Native/Worker end-to-end checks.
 
 - **SIMD optimization:** AVX-512 (16 floats/iter), AVX2 (8 floats/iter), ARM NEON, scalar fallback
-- **Automatic dispatch:** Compiled for the best available instruction set
-- **Index integration:** When a VECTOR index exists with matching metric, the planner routes to ANN search
+- **SIMD selection:** Float kernels are selected at compile time for the supported instruction set; DOUBLE uses a separate path.
+- **Index integration:** A matching metric alone is insufficient; verify eligible SQL syntax and immutable artifact binding.
 - **Thread safety:** All functions are stateless and thread-safe
 
 ---

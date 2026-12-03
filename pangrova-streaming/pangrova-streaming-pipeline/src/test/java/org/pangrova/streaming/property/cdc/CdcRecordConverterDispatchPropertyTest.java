@@ -1,5 +1,9 @@
 package org.pangrova.streaming.property.cdc;
 
+import org.pangrova.streaming.api.source.SourceRecord;
+
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+
 import net.jqwik.api.*;
 import net.jqwik.api.constraints.IntRange;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
@@ -132,15 +136,15 @@ class CdcRecordConverterDispatchPropertyTest {
             }
 
             @Override
-            public CdcEnvelope deserialize(byte[] payload) {
-                return new CdcEnvelope(
+            public CdcDecodedRecord decode(SourceRecord record) {
+                return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(
                         CdcOperation.INSERT,
                         "stub-table",
                         null,
                         CdcRow.of(Map.of()),
-                        Instant.EPOCH,
+                        java.util.Optional.of(Instant.EPOCH),
                         0,
-                        Map.of());
+                        Map.of())));
             }
         };
     }

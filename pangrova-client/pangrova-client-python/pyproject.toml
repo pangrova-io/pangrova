@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pangrova"
+version = "0.1.0.dev0"
+description = "Python client for Pangrova distributed SQL"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+readme = "README.md"
+
+[project.optional-dependencies]
+arrow = ["pyarrow>=20,<21"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

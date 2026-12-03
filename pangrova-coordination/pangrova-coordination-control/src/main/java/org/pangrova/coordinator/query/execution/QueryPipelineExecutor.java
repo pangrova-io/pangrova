@@ -1,5 +1,8 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.security.api.authorization.TableReadPolicySource;
+import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 
@@ -28,7 +31,10 @@ import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.coordinator.query.audit.QueryLineageCapture;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
+import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.observability.sdk.tracing.QueryTracer;
@@ -44,6 +50,7 @@ import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.observability.api.tracing.Span;
 import org.pangrova.planner.analysis.PlannedQuery;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -163,8 +170,69 @@ final class QueryPipelineExecutor {
     /** Compiles reusable read intent through the current authenticated query authority. */
     AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session) {
         requireAuthorizedSession(session);
-        SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
-                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
+        return compileAuthorizedRelation(sql, session, Map.of(), Map.of());
+    }
+
+    /** Server-owned exact metadata selections use the ordinary protected compiler without catalog fallback. */
+    AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
+        requireAuthorizedSession(session);
+        var exact = Map.copyOf(selections);
+        var metadata = Map.copyOf(metadataOnlyDeployments);
+        if (!exact.keySet().containsAll(metadata.keySet())) {
+            throw new IllegalArgumentException("Metadata-only deployment is outside the exact source vector");
+        }
+        if (exact.isEmpty() || catalogRegistry == null || !session.sourceIncrementalRanges().isEmpty()) {
+            throw new IllegalArgumentException("Selected compilation requires complete physical source snapshots");
+        }
+        var owner = session.queryAuthority().orElseThrow(() ->
+                new IllegalStateException("Selected compilation requires its live query owner"));
+        try (var operation = owner.enterOperation()) {
+            var deployments = selectedDeployments(session, exact.keySet(), metadata);
+            var relation = compileAuthorizedRelation(sql, session, exact, metadata);
+            if (!deployments.equals(selectedDeployments(session, exact.keySet(), metadata)) || owner.isClosed()) {
+                throw new IllegalStateException("Selected compilation lost its current owner or catalog deployment");
+            }
+            return relation;
+        }
+    }
+
+    private Map<String, CatalogDeploymentIdentity> selectedDeployments(QuerySession session,
+            java.util.Set<QualifiedTableName> sources, Map<QualifiedTableName, SourceCatalogDeployment> metadata) {
+        var deployments = new java.util.HashMap<String, CatalogDeploymentIdentity>();
+        for (var table : sources) {
+            securityPolicyApplier.requireBranchRead(table.catalog(), table.schema(), table.table(), session);
+            var expected = metadata.get(table);
+            var descriptor = expected == null
+                    ? catalogRegistry.requireVisibleDescriptor(table.catalog(), session.tenantId())
+                    : catalogRegistry.requireRetainedSourceDescriptor(table.catalog(), session.tenantId());
+            if (descriptor.state() != CatalogState.ACTIVE) {
+                throw new IllegalStateException("Exact selected catalog is not active: " + table.catalog());
+            }
+            if (expected != null && (!"paimon".equals(descriptor.provider())
+                    || !expected.catalog().equals(table.catalog())
+                    || !expected.incarnation().equals(descriptor.incarnationId())
+                    || expected.revision() != descriptor.revision())) {
+                throw new IllegalStateException("Exact metadata-only catalog deployment changed");
+            }
+            var previous = deployments.putIfAbsent(table.catalog(), descriptor.identity());
+            if (previous != null && !previous.equals(descriptor.identity())) {
+                throw new IllegalStateException("Exact selected catalog changed within the source vector");
+            }
+        }
+        return deployments;
+    }
+
+    private AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
+        var connectorSession = SessionContextConverter.toConnectorSession(session);
+        if (!selections.isEmpty()) {
+            connectorSession = PlanningSnapshotSelectors.bindExactSources(connectorSession,
+                    session.sourceSnapshots(), selections, metadataOnlyDeployments);
+        }
+        SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(connectorSession,
                 session.publicationRevision());
         var parsed = TimeTravelSqlClauses.extract(sql);
         var statement = parsed.statement();
@@ -173,7 +241,8 @@ final class QueryPipelineExecutor {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent must be a read-only query");
         }
-        var normalized = extractTimeTravelFromSql(parsed, session);
+        var normalized = selections.isEmpty() ? extractTimeTravelFromSql(parsed, session)
+                : TimeTravelExtractor.extract(parsed, session, null);
         if (!normalized.snapshotOverrides().isEmpty()) {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent cannot override its explicit source snapshot");
@@ -183,13 +252,39 @@ final class QueryPipelineExecutor {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent cannot contain a write operation");
         }
-        var protectedResult = securityPolicyApplier.applyPoliciesObserved(result.toPlannedQuery(), session);
+        Map<QualifiedTableName, TableReadPolicySource.MetadataScope> metadataPolicyScopes =
+                new java.util.LinkedHashMap<>();
+        metadataOnlyDeployments.forEach((table, deployment) -> metadataPolicyScopes.put(table,
+                new TableReadPolicySource.MetadataScope(deployment, session.tenantId(),
+                        selections.get(table).schemaIdentity().orElseThrow(() ->
+                                new IllegalArgumentException("Exact metadata read requires physical schema identity"))
+                                .tableIdentity())));
+        var protectedResult = securityPolicyApplier.applyPoliciesObserved(result.toPlannedQuery(), session,
+                metadataPolicyScopes);
         PlannedQuery plan = compiler.optimizeProtectedQuery(protectedResult.plan());
+        if (!selections.isEmpty()) requireExactSources(plan, selections);
         byte[] bytes = plan.serializeValidated(compiler);
         return new AuthorizedRelation(bytes, plan.splitSources(), plan.columnNames(),
                 plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(),
                 plan.isSplitIndependent(), CompiledScanSchemas.extract(bytes), protectedResult.policies(),
                 plan.serializeAuthorizedStageGraph(compiler, 0));
+    }
+
+    private static void requireExactSources(PlannedQuery plan,
+            Map<QualifiedTableName, ConnectorReadSelection> declared) {
+        var found = new java.util.HashSet<QualifiedTableName>();
+        for (var scan : plan.splitSources()) {
+            var source = scan.relationAuthority().base();
+            var expected = declared.get(source);
+            if (scan.relationAuthority().relation().metadataKind().isPresent() || expected == null
+                    || scan.readBinding().filter(expected::equals).isEmpty()) {
+                throw new IllegalArgumentException("Compiled scan differs from the exact source vector");
+            }
+            found.add(source);
+        }
+        if (!found.equals(declared.keySet())) {
+            throw new IllegalArgumentException("Compiled relation differs from the exact authenticated source set");
+        }
     }
 
     private static void requireAuthorizedSession(QuerySession session) {
@@ -230,6 +325,16 @@ final class QueryPipelineExecutor {
      */
     CompletionStage<DispatchResult> startDmlStatement(QueryStateMachine sm,
             org.pangrova.parser.api.ast.Statement stmt, QuerySession session) {
+        return startDmlStatement(sm, stmt, session, java.util.Optional.empty());
+    }
+
+    CompletionStage<DispatchResult> startDmlStatement(QueryStateMachine sm, Statement stmt, QuerySession session,
+            java.util.Optional<MaterializationInsertAdmission> materialization) {
+        if (materialization.isPresent()
+                && !(stmt instanceof org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement insert
+                        && !insert.overwrite())) {
+            throw new IllegalArgumentException("Qualified materialization requires a plain protected INSERT SELECT");
+        }
         SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
@@ -254,18 +359,24 @@ final class QueryPipelineExecutor {
             }
         }
 
-        var observed = securityPolicyApplier.applyPoliciesObserved(
-                compiler.compileStatementToPlannedQuery(stmt), session);
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
+                materialization.map(admission -> admission.prepare(session, prepared.plan(), compiler)));
+    }
+
+    record ProtectedDml(PlannedQuery plan, DispatchQueryContext context) {}
+
+    /** Single protected DML compilation used at real dispatch and before obtaining an output reservation. */
+    static ProtectedDml compileProtectedDml(SecurityPolicyApplier security, SqlCompiler compiler,
+            Statement stmt, QuerySession session) {
+        var observed = security.applyPoliciesObserved(compiler.compileStatementToPlannedQuery(stmt), session);
         PlannedQuery plan = observed.plan();
-        // Keep the source dialect in the dispatch context for retries and diagnostics.
         String sqlForRetry = new org.pangrova.parser.format.AstPrinter().print(stmt);
-        DispatchQueryContext ctx = new DispatchQueryContext(
-                Map.of(), sqlForRetry, compiler);
+        DispatchQueryContext ctx = new DispatchQueryContext(Map.of(), sqlForRetry, compiler);
         ctx = enrichWithDmlWriteContext(plan, ctx);
         ctx = withWriteObservation(ctx, WritePolicyObservation.capture(observed, compiler, stmt));
         ctx = adjustNativeDmlWriteMode(stmt, ctx);
-
-        return schedulingEngine.startQuery(sm, session, plan, ctx, stmt);
+        return new ProtectedDml(plan, ctx);
     }
 
     private static DispatchQueryContext adjustNativeDmlWriteMode(

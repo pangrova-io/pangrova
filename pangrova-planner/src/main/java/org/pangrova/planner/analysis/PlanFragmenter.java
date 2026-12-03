@@ -13,7 +13,7 @@
  */
 package org.pangrova.planner.analysis;
 
-import org.pangrova.planner.exchange.AggregateExchangeBinding;
+import org.pangrova.planner.exchange.DistributedAggregateSignature;
 import org.pangrova.planner.exchange.DecimalAggregateExchange;
 import org.pangrova.planner.exchange.StageAggregate;
 import org.pangrova.planner.enums.DistributionType;
@@ -421,7 +421,7 @@ final class PlanFragmenter {
         }
 
         private static RelNode reduceDecimalBeforeExchange(LogicalAggregate aggregate,
-                List<AggregateExchangeBinding> bindings) {
+                List<DistributedAggregateSignature> bindings) {
             var input = aggregate.getInput();
             var typeFactory = aggregate.getCluster().getTypeFactory();
             var stateType = typeFactory.createTypeWithNullability(
@@ -849,7 +849,7 @@ final class PlanFragmenter {
                     join.getLeft(), exchange, join.getCondition(), join.getVariablesSet(), join.getJoinType()));
         }
 
-        private static Optional<org.pangrova.connector.api.metadata.table.ConnectorReadBinding> directBuildRead(
+        private static Optional<org.pangrova.connector.api.metadata.table.ConnectorReadSelection> directBuildRead(
                 RelNode node) {
             if (node instanceof Project project
                     && project.getProjects().stream().allMatch(RexInputRef.class::isInstance)) {
@@ -902,7 +902,7 @@ final class PlanFragmenter {
             return count;
         }
 
-        private record ProbeColumn(org.pangrova.connector.api.metadata.table.ConnectorReadBinding read,
+        private record ProbeColumn(org.pangrova.connector.api.metadata.table.ConnectorReadSelection read,
                                    int fieldId, String name) {}
 
         private static Optional<ProbeColumn> directProbeColumn(RelNode node, int ordinal, SqlTypeName type) {
@@ -927,7 +927,7 @@ final class PlanFragmenter {
                             .findFirst().map(field -> new ProbeColumn(read, field.fieldId().orElseThrow(), name)));
         }
 
-        private static Optional<org.pangrova.connector.api.metadata.table.ConnectorReadBinding> selectedRead(
+        private static Optional<org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selectedRead(
                 TableScan scan) {
             var table = PlanTable.require(scan).unwrap(MetadataResolvedTable.class);
             return table == null ? Optional.empty() : table.selectedReadBinding();

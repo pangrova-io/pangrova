@@ -49,7 +49,7 @@ class QuerySchedulingTenantPlacementTest {
     @Test
     @Tag("integration")
     void stageCohortReadsTheJdbcTenantOnceAndNextStageObservesPoolChanges() throws Exception {
-        var source = SharedPostgresContainer.migratedDataSource("stage_placement");
+        var source = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("stage_placement");
         var writer = new JdbcTenantStore(source);
         writer.createTenant(tenant(TenantStatus.ACTIVE, "pool-a"));
         var reads = new AtomicInteger();
@@ -59,10 +59,9 @@ class QuerySchedulingTenantPlacementTest {
                 return super.getConnection();
             }
         };
-        var postgres = SharedPostgresContainer.instance();
-        counted.setURL(postgres.getJdbcUrl());
-        counted.setUser(postgres.getUsername());
-        counted.setPassword(postgres.getPassword());
+        counted.setURL(source.getURL());
+        counted.setUser(source.getUser());
+        counted.setPassword(source.getPassword());
         try (var connection = source.getConnection()) {
             counted.setCurrentSchema(connection.getSchema());
         }

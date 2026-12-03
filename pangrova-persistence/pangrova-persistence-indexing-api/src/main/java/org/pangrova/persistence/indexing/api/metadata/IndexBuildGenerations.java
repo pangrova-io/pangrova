@@ -16,6 +16,8 @@ public interface IndexBuildGenerations {
      * descriptor generation. The compare-and-set fences concurrent coordinators
      * by descriptor timestamp, state, and active generation. Queries therefore
      * continue to use the active manifest while the new generation is built.
+     * No-fingerprint reservations are automatic maintenance and may not
+     * discharge stale schema-identity fences.
      */
     boolean beginIndexGeneration(
             String indexId,
@@ -115,6 +117,40 @@ public interface IndexBuildGenerations {
      */
     default List<IndexBuildCandidate> findIndexBuildRecoveryCandidates() {
         throw new UnsupportedOperationException("Durable index build recovery lookup is required");
+    }
+
+    /**
+     * Reads at most {@code limit} eligible scalar recovery candidates strictly before
+     * the fixed cutoff, ordered by index ID and recovery generation. A null cursor
+     * starts a scan; subsequent pages exclude the previous last position. This is
+     * an observation only: abandonment and cleanup must still recheck their fences.
+     * The cursor advances over all observed rows, even when legacy wall-clock
+     * heartbeat ambiguity requires an exact post-read filter. Candidates
+     * changed behind the cursor are reconsidered by the next scan.
+     */
+    default IndexBuildRecoveryPage loadScalarBuildRecoveryPage(
+            Instant cutoff, IndexBuildRecoveryCursor after, int limit) {
+        throw new UnsupportedOperationException("Bounded scalar index build recovery lookup is required");
+    }
+
+    /** Stable keyset position, independent of changing heartbeat or recovery timestamps. */
+    record IndexBuildRecoveryCursor(String indexId, int generation) {
+        public IndexBuildRecoveryCursor {
+            if (indexId == null || indexId.isBlank() || generation < 0) {
+                throw new IllegalArgumentException("A valid index build recovery position is required");
+            }
+        }
+    }
+
+    /** A bounded recovery observation; a filtered-empty page may still have a successor. */
+    record IndexBuildRecoveryPage(
+            List<IndexBuildCandidate> candidates, IndexBuildRecoveryCursor lastScanned, boolean exhausted) {
+        public IndexBuildRecoveryPage {
+            candidates = List.copyOf(candidates);
+            if (lastScanned == null && (!exhausted || !candidates.isEmpty())) {
+                throw new IllegalArgumentException("A nonterminal recovery page requires its scan position");
+            }
+        }
     }
 
     /**

@@ -25,6 +25,7 @@
 #include "engine/velox/exchange/PangrovaExchangeSource.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/plan/GenerateSeriesOperator.h"
+#include "capabilities/artifact/TrainingReadOperator.h"
 #include "engine/velox/plan/LateralTableFunctionOperator.h"
 #include "engine/velox/plan/RetrievalMergeOperator.h"
 #include "engine/velox/plan/FilteredArtifactRetrievalOperator.h"
@@ -356,6 +357,7 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
 
   // Register custom table function operators with Velox's execution framework.
   pangrova::velox::registerGenerateSeriesOperator();
+  pangrova::artifact::registerTrainingReadOperator();
   pangrova::velox::registerLateralTableFunctionOperator();
   pangrova::velox::registerRetrievalMergeOperator();
   pangrova::velox::registerFilteredArtifactRetrievalOperator();
@@ -625,9 +627,8 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   ssd_cache_.reset();
 #endif
 
-  if (pangrova::vector::diskann::DiskAnnIndexCache::instance().enabled()) {
-    pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
-  }
+  // A previous shutdown may have fenced admissions without yet draining loads.
+  pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
   if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
     pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
   }

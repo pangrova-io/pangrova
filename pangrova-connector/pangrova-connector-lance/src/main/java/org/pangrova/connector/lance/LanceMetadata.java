@@ -12,11 +12,13 @@ import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
+import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
@@ -24,7 +26,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -36,20 +37,33 @@ public final class LanceMetadata implements ConnectorMetadata {
     private final Supplier<LanceCatalogStore> store;
     private final Optional<NativeDatasetControlPlane> controlPlane;
     private final LanceSnapshotResolver snapshots;
-    private volatile org.pangrova.connector.api.index.CommitListener commitListener;
-
-    /** Registers only the durable event append callback, not a source-row processor. */
-    void registerCommitListener(org.pangrova.connector.api.index.CommitListener listener) {
-        commitListener = java.util.Objects.requireNonNull(listener, "listener");
-    }
+    private final Supplier<Optional<CommitListener>> commitListener;
 
     LanceMetadata(String catalog, String warehouse, Supplier<LanceCatalogStore> store,
             Optional<NativeDatasetControlPlane> controlPlane) {
+        this(catalog, warehouse, store, controlPlane, Optional::empty);
+    }
+
+    LanceMetadata(String catalog, String warehouse, Supplier<LanceCatalogStore> store,
+            Optional<NativeDatasetControlPlane> controlPlane,
+            Supplier<Optional<CommitListener>> commitListener) {
+        this(catalog, warehouse, store, controlPlane, commitListener,
+                new LanceSnapshotResolver(store, controlPlane, catalog, warehouse));
+    }
+
+    LanceMetadata(String catalog, String warehouse, Supplier<LanceCatalogStore> store,
+            Optional<NativeDatasetControlPlane> controlPlane, Supplier<Optional<CommitListener>> commitListener,
+            LanceSnapshotResolver snapshots) {
         this.catalog = catalog;
         this.warehouse = warehouse;
         this.store = store;
         this.controlPlane = controlPlane;
-        this.snapshots = new LanceSnapshotResolver(store, controlPlane, catalog, warehouse);
+        this.commitListener = java.util.Objects.requireNonNull(commitListener, "commitListener");
+        this.snapshots = java.util.Objects.requireNonNull(snapshots);
+    }
+
+    boolean ownsReadContext(LanceSnapshotResolver expected) {
+        return snapshots == expected;
     }
     @Override public List<String> listSchemaNames(ConnectorSession session) {
         String tenant = LanceSessionIdentity.tenant(session);
@@ -73,20 +87,26 @@ public final class LanceMetadata implements ConnectorMetadata {
     @Override
     public java.util.Optional<org.pangrova.connector.api.metadata.table.TableIdentity> getTableIdentity(
             ConnectorSession session, ConnectorTableHandle table) {
-        var live = requireTable(session, table);
+        var live = requireDefinition(session, table);
         return java.util.Optional.of(new org.pangrova.connector.api.metadata.table.TableIdentity(
                 "LANCE", live.tableId(), live.datasetUri(), LanceTableHandle.hex(live.schemaFence())));
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+            ConnectorSession session) {
+        return controlPlane.map(control ->
+                new LanceRetainedSnapshotPinProvider(catalog, warehouse, session, store, control));
+    }
+
+    @Override
     public Optional<TableVersionToken> observeVersion(
             ConnectorSession session, ConnectorTableHandle table) {
-        return Optional.of(version(requireTable(session, table)));
+        return Optional.of(version(requireDefinition(session, table)));
     }
 
     private static TableVersionToken version(LanceTableHandle table) {
-        return TableVersionToken.of(
-                "LANCE", table.tableId(), Long.toString(table.version()), Long.toString(table.revision()));
+        return LanceReadSelection.version(table);
     }
 
     @Override
@@ -101,8 +121,11 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
 
     private static ConnectorTableMetadata declaration(LanceTableHandle pinned) {
-        return new ConnectorTableMetadata(pinned.table(), pinned.columns().stream().map(LanceColumn::name).toList(),
-                pinned.columns().stream().map(LanceColumn::metadata).toList(), pinned.properties());
+        return LanceReadSelection.declaration(pinned);
+    }
+    @Override
+    public List<FileColumnDeclaration> getFileColumnDeclarations(ConnectorSession session, ConnectorTableHandle table) {
+        return getTableReadMetadata(session, table).requireExactDeclaration().fileColumns();
     }
     @Override public ConnectorTableReadMetadata getTableReadMetadata(ConnectorSession session, ConnectorTableHandle table) {
         return new ConnectorTableReadMetadata(getTableMetadata(session, table),
@@ -115,46 +138,29 @@ public final class LanceMetadata implements ConnectorMetadata {
         return java.util.Collections.unmodifiableMap(columns);
     }
     @Override public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-        return new TableStatistics(snapshots.resolve(session, requireTable(session, table)).rowCount(),
-                -1, -1, java.util.Map.of());
+        return LanceReadSelection.statistics(snapshots.select(session, requireTable(session, table)));
     }
-    @Override public ConnectorReadBinding bindRead(
-            ConnectorSession session, ConnectorTableHandle table) {
-        var selected = snapshots.resolve(session, requireTable(session, table));
-        return new ConnectorReadBinding(selected,
-                new ConnectorTableReadMetadata(declaration(selected), TableDeclarationEvidence.EXACT),
-                new TableStatistics(selected.rowCount(), -1, -1, java.util.Map.of()),
-                selected.version() == 0
-                        ? org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY
-                        : org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT,
-                selected.version() == 0 ? OptionalLong.empty() : OptionalLong.of(selected.version()),
-                selected.tableId() + ":" + selected.version(), Optional.empty(), Optional.of(version(selected)));
+    @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+        return LanceReadSelection.capture(snapshots.select(session, requireTable(session, table)));
     }
-    @Override public void validateReadBinding(ConnectorSession session,
-            org.pangrova.connector.api.metadata.table.ConnectorReadBinding binding) {
-        var selected = requireTable(session, binding.handle());
-        LanceSessionIdentity.requireTenant(session, selected.tenantId());
-        if (!binding.sourceIdentity().equals(selected.tableId() + ":" + selected.version())) {
-            throw new IllegalStateException("Selected dataset identity differs");
-        }
-        var current = store.get().load(catalog, selected.tenantId(), selected.table());
-        if (current == null || !current.tableId().equals(selected.tableId())
-                || !current.datasetUri().equals(selected.datasetUri())) {
-            throw new IllegalStateException("Selected dataset was dropped or replaced");
-        }
-        if (binding.state() != org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY) {
-            snapshots.resolve(session, selected);
-        }
+
+    @Override public void validateReadBinding(ConnectorSession session, ConnectorReadSelection binding) {
+        LanceReadSelection.requireSame(snapshots.select(session, requireTable(session, binding.handle())), binding);
     }
+
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
         String tenant = LanceSessionIdentity.tenant(session);
+        requireManagedDeclaration(metadata);
         if (metadata.typedColumns().isEmpty() || metadata.columns().size() != metadata.typedColumns().size()) {
             throw new IllegalArgumentException("Lance CREATE requires exact ordered typed columns");
         }
         List<LanceColumn> columns = metadata.typedColumns().stream().map(LanceColumn::from).toList();
+        columns.forEach(column -> LanceSchemaEvolutionPlan.requireUserColumnName(column.name()));
         if (!columns.stream().map(LanceColumn::name).toList().equals(metadata.columns())) {
             throw new IllegalArgumentException("Lance CREATE column order differs from typed schema");
         }
+        columns.forEach(LanceColumn::requireManagedWriteSupported);
+        LanceFileDeclaration.requireExact(columns, metadata.properties());
         byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns());
         String tableId = UUID.randomUUID().toString();
         var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
@@ -162,6 +168,119 @@ public final class LanceMetadata implements ConnectorMetadata {
         store.get().create(table);
         return allocate(table, NativeWriteOperation.CREATE, "INSERT");
     }
+    /** CREATE allocates a fresh managed dataset, never attaches existing files. */
+    private static void requireManagedDeclaration(ConnectorTableMetadata metadata) {
+        for (String property : metadata.properties().keySet()) {
+            if ("location".equalsIgnoreCase(property) || "external".equalsIgnoreCase(property)) {
+                throw new IllegalArgumentException(
+                        "Lance CREATE supports managed tables only; external location registration is not supported");
+            }
+        }
+    }
+
+    @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table, String name,
+            org.pangrova.types.enums.PangrovaType type) {
+        addColumn(session, table, name, type, null);
+    }
+
+    @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table, String name,
+            org.pangrova.types.enums.PangrovaType type, Object defaultValue) {
+        switch (type) {
+            case DECIMAL, ARRAY, MAP, STRUCT, VECTOR -> throw new IllegalArgumentException(
+                    "Lance ADD requires the exact parameterized column declaration");
+            default -> addColumn(session, table, new ConnectorTableMetadata.Column(name, type), Map.of(), defaultValue);
+        }
+    }
+
+    @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        var current = unpublished(session, table);
+        LanceSchemaEvolutionPlan.requireUserColumnName(column.name());
+        if (defaultValue != null) throw new UnsupportedOperationException("Lance ADD COLUMN DEFAULT is unsupported");
+        if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
+            throw new IllegalArgumentException("Lance column already exists");
+        }
+        var added = LanceColumn.from(column);
+        added.requireManagedWriteSupported();
+        var columns = new java.util.ArrayList<>(current.columns());
+        columns.add(added);
+        var properties = new LinkedHashMap<>(current.properties());
+        addStructuralProperties(properties, column.name(), structuralProperties);
+        replaceUnpublishedColumns(session, current, columns, properties);
+    }
+
+    @Override public void changeColumnType(ConnectorSession session, ConnectorTableHandle table, String name,
+            org.pangrova.types.enums.PangrovaType type) {
+        changeColumnType(session, table, new ConnectorTableMetadata.Column(name, type), Map.of());
+    }
+
+    @Override public void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties) {
+        var current = unpublished(session, table);
+        if (current.columns().stream().noneMatch(value -> value.name().equals(column.name()))) {
+            throw new IllegalArgumentException("Lance CHANGE TYPE requires an existing column");
+        }
+        if (column.parameterizedType() == null) {
+            switch (column.type()) {
+                case DECIMAL, ARRAY, MAP, STRUCT, VECTOR -> throw new IllegalArgumentException(
+                        "Lance CHANGE TYPE requires the exact parameterized column declaration");
+                default -> { }
+            }
+        }
+        var replacement = LanceColumn.from(column);
+        replacement.requireManagedWriteSupported();
+        var columns = current.columns().stream()
+                .map(value -> value.name().equals(column.name()) ? replacement : value).toList();
+        var properties = new LinkedHashMap<>(current.properties());
+        LanceSchemaEvolutionPlan.STRUCTURAL_COLUMN_PROPERTIES.forEach(
+                prefix -> properties.remove(prefix + column.name()));
+        addStructuralProperties(properties, column.name(), structuralProperties);
+        replaceUnpublishedColumns(session, current, columns, properties);
+    }
+
+    private static void addStructuralProperties(Map<String, String> properties, String column,
+            Map<String, String> structuralProperties) {
+        for (var entry : structuralProperties.entrySet()) {
+            if (LanceSchemaEvolutionPlan.STRUCTURAL_COLUMN_PROPERTIES.stream()
+                    .noneMatch(prefix -> entry.getKey().equals(prefix + column))
+                    || properties.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
+                throw new IllegalArgumentException("Lance column structural property differs from exact declaration");
+            }
+        }
+    }
+
+    @Override public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String column) {
+        var current = unpublished(session, table);
+        var next = LanceSchemaEvolutionPlan.drop(current, column);
+        replaceUnpublishedColumns(session, current, next.columns(), next.properties());
+    }
+
+    @Override public void renameColumn(ConnectorSession session, ConnectorTableHandle table, String from, String to) {
+        var current = unpublished(session, table);
+        var next = LanceSchemaEvolutionPlan.rename(current, from, to);
+        replaceUnpublishedColumns(session, current, next.columns(), next.properties());
+    }
+
+    private LanceTableHandle unpublished(ConnectorSession session, ConnectorTableHandle table) {
+        var selected = requireTable(session, table);
+        if (selected.version() != 0 || selected.rowCount() != 0) {
+            throw new UnsupportedOperationException(
+                    "Lance published schema evolution requires a qualified Native commit");
+        }
+        var current = store.get().load(selected.catalog(), selected.tenantId(), selected.table());
+        return LanceSnapshotResolver.requireExactEmptyDefinition(current, selected);
+    }
+
+    private void replaceUnpublishedColumns(ConnectorSession session, LanceTableHandle current,
+            List<LanceColumn> columns, Map<String, String> properties) {
+        LanceFileDeclaration.requireExact(columns, properties);
+        byte[] schema = nativeControl().schemaFingerprint(session,
+                columns.stream().map(LanceColumn::metadata).toList());
+        var next = new LanceTableHandle(catalog, current.tenantId(), current.table(), current.tableId(),
+                current.datasetUri(), columns, properties, schema, 0, Math.addExact(current.revision(), 1), 0);
+        store.get().replaceUnpublishedDefinition(current, next);
+    }
+
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
         return allocate(pinned, pinned.version() == 0
@@ -237,15 +356,15 @@ public final class LanceMetadata implements ConnectorMetadata {
 
     private void notifyCommitted(LanceOutputHandle output, DistributedWriteCommitContext context,
                                  NativeWriteFinalization publication) {
-        var listener = commitListener;
-        if (listener == null) {
+        var listener = commitListener.get();
+        if (listener.isEmpty()) {
             return;
         }
         var type = output.allocation().operation() == NativeWriteOperation.OVERWRITE
                 ? org.pangrova.connector.api.enums.CommitEventType.OVERWRITE
                 : org.pangrova.connector.api.enums.CommitEventType.APPEND;
         // Dataset partitions are not file paths. Preserve their exact version without inventing FileSplits.
-        listener.onCommit(new org.pangrova.connector.api.index.CommitEvent(context.tenantId(), catalog,
+        listener.orElseThrow().onCommit(new org.pangrova.connector.api.index.CommitEvent(context.tenantId(), catalog,
                 output.table().table().schema(), output.table().table().table(), List.of(), List.of(),
                 java.time.Instant.now(), Long.toString(publication.publishedVersion()), type,
                 context.commitFingerprint()));
@@ -263,8 +382,18 @@ public final class LanceMetadata implements ConnectorMetadata {
         LanceSessionIdentity.requireTenant(session, lance.tenantId());
         return lance;
     }
+    private LanceTableHandle requireDefinition(ConnectorSession session, ConnectorTableHandle table) {
+        var selector = requireTable(session, table);
+        return snapshots.catalogDefinition(session, selector);
+    }
+
     private LanceOutputHandle allocate(LanceTableHandle table,
             NativeWriteOperation operation, String mode) {
+        table.columns().forEach(LanceColumn::requireManagedWriteSupported);
+        if (table.version() == 0) {
+            var current = store.get().load(table.catalog(), table.tenantId(), table.table());
+            LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
+        }
         String writeId = UUID.randomUUID().toString();
         return new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),

@@ -194,7 +194,9 @@ class LanceManagedSourceTestAuthority final {
       const bool parsed = result.ParseFromArray(output.data, output.len); lance_ffi_buffer_free(output);
       if (!parsed || !result.sdk_joined() || result.cleanup_id() != request.cleanup_id()
           || result.deleted_count() != static_cast<uint32_t>(request.objects_size())
-          || result.objects_sha256().SerializeAsString() != request.objects_sha256().SerializeAsString()) fail("SDK deletion differs from the PG batch");
+          || result.objects_sha256().SerializeAsString() != request.objects_sha256().SerializeAsString()
+          || result.has_exact_receipt_sha256() || result.exact_absences_size() != 0
+          || result.has_exact_absence_sha256()) fail("SDK deletion differs from the PG batch");
       rpc(folly::dynamic::object("operation", "deleted")("execution", identity)("result", encode(result.SerializeAsString())));
     }
     fail("Cleanup exceeded the production page bound");

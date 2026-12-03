@@ -36,6 +36,18 @@ another running deployment. After a crash, Coordinator-hosted results remain
 unavailable and their execution reservations stay held until the same-domain
 replacement publishes exit proof and normal recovery verifies physical drain.
 
+### Durable SQL sessions
+
+Query-serving Coordinators install the [SQL session API](../sql-reference/session.md)
+only with PostgreSQL metadata, `security.enabled=true` and a non-NOOP client
+authenticator, `tenant.enabled=true`, a configured `coordinator.query-peer-key`
+and an active exclusive `coordinator.admission.state-directory` process owner.
+Use the same authoritative metadata database and signed peer key across
+query-serving Coordinators, with independent persistent process directories.
+The service uses the existing durable query acceptance and retirement journal.
+If these prerequisites are not met, no SQL session lifecycle endpoint is
+installed; legacy request-scoped settings remain available.
+
 ## coordinator.transport
 
 These keys configure bounded statement acknowledgements, not relational query
@@ -274,7 +286,7 @@ request, returns structured HTTP 413 rather than HTTP 500.
 
 ## Example
 
-Production-oriented `coordinator.yml` (only real keys; provision the issuer and privileges before deployment):
+Starter coordinator.yml fragment. Provision the issuer, database and privileges; it is not a production qualification profile. Enable indexes only with an explicitly authorized shared artifact root and Worker cache. Native writes require an explicitly provisioned positive spill budget.
 
 ```yaml
 coordinator:
@@ -282,9 +294,7 @@ coordinator:
   host: "0.0.0.0"
   port: 8080
   internal-auth-secret: "${PANGROVA_INTERNAL_AUTH_SECRET}"
-  ha:
-    enabled: true
-    # Leader election uses the metadata DataSource; no separate HA database.
+  # Coordination uses the metadata DataSource.
   query:
     timeout: "10m"
     max-concurrent: 200
@@ -311,7 +321,7 @@ streaming:
 tenant:
   enabled: false
 indexing:
-  enabled: true
+  enabled: false
 operations:
   enabled: true
 observability:

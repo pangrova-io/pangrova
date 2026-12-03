@@ -1,5 +1,6 @@
 package org.pangrova.persistence.query.api.commit;
 
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.common.api.annotation.Stable;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -15,7 +16,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 @Stable(since = "1.0")
 public record WriteCommitReceipt(String queryId, String tenantId, String catalogName, String tableName,
         String writeMode, long baseSnapshotId, String commitFingerprint, WriteCommitState state,
-        long finalizedAtMs, boolean copyWrite, boolean cdcWrite, CdcSourceIdentity cdcSource,
+        long finalizedAtMs, boolean copyWrite, boolean cdcWrite, CdcSourceCommitIdentity cdcSource,
         NativeWriteFinalization publication) {
 
     public WriteCommitReceipt {

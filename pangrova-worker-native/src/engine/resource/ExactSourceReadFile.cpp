@@ -1,0 +1,180 @@
+#include "engine/resource/ExactSourceReadFile.h"
+#include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/TaskReadBuffer.h"
+#include "engine/resource/WorkerStorageAuthority.h"
+
+#include <stdexcept>
+#include <utility>
+
+namespace pangrova::resource {
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v2::TaskRequest& task,
+    size_t splitIndex, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+    const ScopedSourceReaderFactory& ossProvider) {
+  if (splitIndex >= static_cast<size_t>(task.splits_size())) {
+    throw std::invalid_argument("Exact source requires an admitted, live task owner");
+  }
+  const auto& selected = task.splits(static_cast<int>(splitIndex));
+  const auto& tenant = task.security().tenant_id();
+  const auto& storage = selectWorkerLocalStorageAuthority(task.worker_local_storage_bindings(),
+      selected.catalog(), tenant);
+  return open(selected, storage, tenant, task.deadline_epoch_ms(), std::move(budget),
+      std::move(pool), std::move(cancellation), ossProvider);
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v2::DataSplit& selected,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant, uint64_t deadlineEpochMs,
+    std::shared_ptr<TaskObjectReadBudget> budget, std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    folly::CancellationToken cancellation, const ScopedSourceReaderFactory& ossProvider) {
+  if (!budget || !pool || tenant.empty() || cancellation.isCancellationRequested()) {
+    throw std::invalid_argument("Exact source requires an admitted, live task owner");
+  }
+  auto source = split::requireExactSourceIdentity(selected);
+  auto deadline = budget->exactReadDeadline(deadlineEpochMs);
+  if (!deadline || !deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  // No network call at opening; keep the same task's drain fence through
+  // provider construction and the final authority/deadline checkpoint.
+  auto opening = budget->begin(0, TaskObjectReadBudget::Operation::METADATA);
+  if (cancellation.isCancellationRequested() || budget->stopped()) {
+    throw ScopedRangeReadError(RangeStatus::REVOKED);
+  }
+  if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  auto reader = ScopedArtifactStorage::openSourceReader(selected, storage, tenant, ossProvider);
+  auto result = std::shared_ptr<ExactSourceReadFile>(new ExactSourceReadFile(
+      std::move(reader), std::move(source.read_name), source.size, std::move(budget), std::move(pool),
+      std::move(cancellation), std::move(deadline)));
+  result->checkpoint();
+  return result;
+}
+
+ExactSourceReadFile::ExactSourceReadFile(std::unique_ptr<ScopedObjectVersionReader> reader,
+    std::string name, uint64_t size, std::shared_ptr<TaskObjectReadBudget> budget,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+    std::shared_ptr<const ScopedTaskReadDeadline> deadline)
+    : reader_(std::move(reader)), name_(std::move(name)), size_(size), deadline_(std::move(deadline)),
+      budget_(std::move(budget)), pool_(std::move(pool)), cancellation_(std::move(cancellation)) {}
+
+ScopedTaskReadDeadline::Deadline ExactSourceReadFile::checkpoint() const {
+  if (cancellation_.isCancellationRequested() || budget_->stopped()) {
+    throw ScopedRangeReadError(RangeStatus::REVOKED);
+  }
+  const auto until = deadline_->callDeadline();
+  if (!until) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  return *until;
+}
+
+uint64_t ExactSourceReadFile::getNaturalReadSize() const { return kExactReadRangeBytes; }
+
+void ExactSourceReadFile::readChunk(uint64_t offset, uint64_t length, char* destination,
+    TaskObjectReadBudget::Attempt& attempt) const {
+  ScopedRangeReadContext context;
+  context.deadline = checkpoint();
+  context.stopped = [this] { return cancellation_.isCancellationRequested() || budget_->stopped(); };
+  context.beforeCall = [this, &attempt] {
+    checkpoint();
+    attempt.startCall();
+  };
+  reader_->readRange(offset, length, destination, context);
+  attempt.completeCall(length);
+  checkpoint();
+}
+
+void ExactSourceReadFile::readRange(uint64_t offset, uint64_t length, char* destination,
+    TaskObjectReadBudget::Attempt& attempt) const {
+  forEachExactReadRange(size_, offset, length, [&](uint64_t start, uint64_t count) {
+    readChunk(start, count, destination + (start - offset), attempt);
+  });
+}
+
+std::string ExactSourceReadFile::pread(uint64_t offset, uint64_t length,
+    const facebook::velox::FileIoContext&) const {
+  checkpoint();
+  requireExactReadRange(size_, offset, length);
+  if (length > kExactReadRangeBytes) {
+    throw std::invalid_argument("Exact source owning string read exceeds bounded payload");
+  }
+  if (length == 0) return {};
+  auto attempt = budget_->begin(length);
+  bytesRead_ += length;
+  std::string result(static_cast<size_t>(length), '\0');
+  readRange(offset, length, result.data(), attempt);
+  checkpoint();
+  return result;
+}
+
+std::string_view ExactSourceReadFile::pread(uint64_t offset, uint64_t length, void* buffer,
+    const facebook::velox::FileIoContext&) const {
+  checkpoint();
+  requireExactReadRange(size_, offset, length);
+  if (length == 0) return {};
+  if (!buffer || length > SIZE_MAX) throw std::invalid_argument("Invalid exact source read destination");
+  auto attempt = budget_->begin(length);
+  bytesRead_ += length;
+  auto* destination = static_cast<char*>(buffer);
+  readRange(offset, length, destination, attempt);
+  checkpoint();
+  return {destination, static_cast<size_t>(length)};
+}
+
+uint64_t ExactSourceReadFile::preadv(uint64_t offset, const std::vector<folly::Range<char*>>& buffers,
+    const facebook::velox::FileIoContext&) const {
+  checkpoint();
+  uint64_t logical = 0;
+  uint64_t payload = 0;
+  // Velox null ranges are skips. Validate the complete vector before any
+  // provider call and charge only the explicitly requested payload bytes.
+  for (const auto& buffer : buffers) {
+    logical = exactReadAdd(logical, buffer.size());
+    if (buffer.data()) payload = exactReadAdd(payload, buffer.size());
+  }
+  requireExactReadRange(size_, offset, logical);
+  auto attempt = budget_->begin(payload);
+  bytesRead_ += payload;
+  for (const auto& buffer : buffers) {
+    checkpoint();
+    if (buffer.data()) readRange(offset, buffer.size(), buffer.data(), attempt);
+    offset += buffer.size();
+  }
+  checkpoint();
+  return logical;
+}
+
+uint64_t ExactSourceReadFile::preadv(folly::Range<const facebook::velox::common::Region*> regions,
+    folly::Range<folly::IOBuf*> buffers, const facebook::velox::FileIoContext&) const {
+  checkpoint();
+  if (regions.size() != buffers.size()) {
+    throw std::invalid_argument("Exact source vector requires one output per region");
+  }
+  uint64_t payload = 0;
+  for (const auto& region : regions) {
+    requireExactReadRange(size_, region.offset, region.length);
+    payload = exactReadAdd(payload, region.length);
+  }
+  // One drain owner covers the entire logical vector, the output ownership
+  // transfer, and all bounded backend calls. No coalesced gaps or async lease.
+  auto attempt = budget_->begin(payload);
+  bytesRead_ += payload;
+  std::vector<std::unique_ptr<folly::IOBuf>> completed;
+  completed.reserve(regions.size());
+  for (const auto& region : regions) {
+    checkpoint();
+    std::unique_ptr<folly::IOBuf> output;
+    forEachExactReadRange(size_, region.offset, region.length, [&](uint64_t offset, uint64_t count) {
+      auto owner = std::make_unique<TaskReadBuffer>(pool_, count);
+      readChunk(offset, count, owner->data(), attempt);
+      auto part = takeTaskReadBuffer(std::move(owner));
+      if (!output) output = std::move(part);
+      else output->appendToChain(std::move(part));
+    });
+    completed.push_back(output ? std::move(output) : folly::IOBuf::create(0));
+  }
+  // The final pre-publication checkpoint is this successful batch's
+  // linearization point; moving the already complete outputs cannot fail.
+  checkpoint();
+  if (!publishCompletedReadBuffers(buffers, completed)) {
+    throw std::logic_error("Incomplete task read output batch");
+  }
+  return payload;
+}
+
+}  // namespace pangrova::resource

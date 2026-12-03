@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.apache.iceberg.BlobMetadata;
@@ -110,9 +111,11 @@ final class IcebergStatisticsCollector {
         Map<Integer, Comparable<?>> lowerBounds = new HashMap<>();
         Map<Integer, Comparable<?>> upperBounds = new HashMap<>();
 
+        var specs = icebergTable.specs();
         for (org.apache.iceberg.ManifestFile manifest : snapshot.dataManifests(icebergTable.io())) {
+            IcebergManifestCompatibility.requireManifest(specs, manifest);
             try (org.apache.iceberg.ManifestReader<org.apache.iceberg.DataFile> reader =
-                         org.apache.iceberg.ManifestFiles.read(manifest, icebergTable.io())) {
+                         org.apache.iceberg.ManifestFiles.read(manifest, icebergTable.io(), specs)) {
                 for (org.apache.iceberg.DataFile dataFile : reader) {
                     aggregateNullCounts(nullCounts, dataFile);
                     aggregateBounds(lowerBounds, upperBounds, dataFile, schema);

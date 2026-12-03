@@ -11,6 +11,7 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
@@ -177,7 +178,9 @@ abstract class PostgresGenerationJobStoreTransitions extends PostgresGenerationJ
         String sql = "INSERT INTO artifact_build_outputs "
                 + "(tenant_id,job_id,page_id,object_id,opaque_uri,"
                 + "object_role,source_object_id,object_ordinal,object_scope,size_bytes,row_count,"
-                + "checksum_sha256,encryption_key_ref) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)";
+                + "checksum_sha256,encryption_key_ref,s3_version_id,"
+                + "exact_revision_provider,exact_revision_scope_sha256,"
+                + "exact_revision_key,exact_revision_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             int parameter = 1;
             statement.setString(parameter++, tenantId);
@@ -193,7 +196,13 @@ abstract class PostgresGenerationJobStoreTransitions extends PostgresGenerationJ
             statement.setLong(parameter++, output.rowCount());
             statement.setString(parameter++, output.checksumSha256()
                     .toLowerCase(java.util.Locale.ROOT));
-            statement.setString(parameter, output.encryptionKeyRef());
+            statement.setString(parameter++, output.encryptionKeyRef());
+            statement.setString(parameter++, output.s3VersionId().isEmpty() ? null : output.s3VersionId());
+            var revision = output.exactRevision();
+            statement.setString(parameter++, revision.map(value -> value.provider().name()).orElse(null));
+            statement.setString(parameter++, revision.map(ExactObjectRevision::scopeSha256).orElse(null));
+            statement.setString(parameter++, revision.map(ExactObjectRevision::objectKey).orElse(null));
+            statement.setString(parameter, revision.map(ExactObjectRevision::versionId).orElse(null));
             statement.executeUpdate();
         }
     }

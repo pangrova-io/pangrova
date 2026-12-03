@@ -24,6 +24,10 @@ import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.BackfillColumnStatement;
 import org.pangrova.parser.api.ast.statement.CancelBackfillStatement;
 import org.pangrova.parser.api.ast.statement.CreateFeatureViewStatement;
+import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.DescribeTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.RetireTrainingDatasetStatement;
 import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
 import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
 import org.pangrova.parser.api.ast.statement.CreateSemanticViewStatement;
@@ -189,6 +193,14 @@ final class StatementPrinter {
                         s -> semanticFeaturePrinter.printPublishFeatureView((PublishFeatureViewStatement) s)),
                 Map.entry(MaterializeFeatureViewStatement.class,
                         s -> semanticFeaturePrinter.printMaterializeFeatureView((MaterializeFeatureViewStatement) s)),
+                Map.entry(CreateTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printCreateTrainingDataset((CreateTrainingDatasetStatement) s)),
+                Map.entry(PublishTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printPublishTrainingDataset((PublishTrainingDatasetStatement) s)),
+                Map.entry(DescribeTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printDescribeTrainingDataset((DescribeTrainingDatasetStatement) s)),
+                Map.entry(RetireTrainingDatasetStatement.class,
+                        s -> semanticFeaturePrinter.printRetireTrainingDataset((RetireTrainingDatasetStatement) s)),
                 // DML
                 Map.entry(InsertStatement.class, s -> printInsert((InsertStatement) s)),
                 Map.entry(InsertSelectStatement.class, s -> printInsertSelect((InsertSelectStatement) s)),
@@ -199,15 +211,13 @@ final class StatementPrinter {
                 // Show/Describe
                 Map.entry(ShowTablesStatement.class, s -> printShowTables((ShowTablesStatement) s)),
                 Map.entry(ShowSchemasStatement.class, s -> printShowSchemas((ShowSchemasStatement) s)),
-                Map.entry(DescribeTableStatement.class, s -> "DESCRIBE " + printer.printId(((
-                        DescribeTableStatement) s).tableName())),
+                Map.entry(DescribeTableStatement.class, s -> printDescribeTable((DescribeTableStatement) s)),
                 Map.entry(ShowSemanticViewsStatement.class,
                         s -> semanticFeaturePrinter.printShowSemanticViews((ShowSemanticViewsStatement) s)),
                 // Index DDL
                 Map.entry(CreateIndexStatement.class, s -> indexPrinter.printCreateIndex((CreateIndexStatement) s)),
                 Map.entry(DropIndexStatement.class, s -> indexPrinter.printDropIndex((DropIndexStatement) s)),
-                Map.entry(ShowIndexesStatement.class, s -> "SHOW INDEXES ON " + printer.printId(((
-                        ShowIndexesStatement) s).tableName())),
+                Map.entry(ShowIndexesStatement.class, s -> printShowIndexes((ShowIndexesStatement) s)),
                 Map.entry(AlterIndexStatement.class, s -> indexPrinter.printAlterIndex((AlterIndexStatement) s)),
                 // Clustering DDL
                 Map.entry(SetClusteringOrderStatement.class, s -> printSetClusteringOrder((
@@ -283,9 +293,11 @@ final class StatementPrinter {
     }
 
     private String printCreateContinuousQuery(CreateContinuousQueryStatement s) {
-        return "CREATE CONTINUOUS QUERY " + printer.printId(s.name())
-                + " REFRESH EVERY '" + s.refreshInterval() + "' AS "
-                + printer.printQuery(s.query());
+        var sb = new StringBuilder("CREATE CONTINUOUS QUERY ").append(printer.printId(s.name()))
+                .append(" REFRESH EVERY '").append(s.refreshInterval()).append("'");
+        s.refreshMode().ifPresent(mode -> sb.append(" REFRESH_MODE = ").append(mode.name()));
+        s.incrementalStrategy().ifPresent(strategy -> sb.append(" INCREMENTAL_STRATEGY = ").append(strategy.name()));
+        return sb.append(" AS ").append(printer.printQuery(s.query())).toString();
     }
 
     private String printCreateMaterializedView(CreateMaterializedViewStatement s) {
@@ -630,6 +642,17 @@ final class StatementPrinter {
         });
         sb.append(" VALUES (").append(printer.joinExprs(i.values())).append(")");
         return sb.toString();
+    }
+
+    private String printDescribeTable(DescribeTableStatement statement) {
+        String relation = statement.systemTableRef().map(printer::printSystemTableReference)
+                .orElseGet(() -> printer.printId(statement.tableName()));
+        return "DESCRIBE " + relation + (statement.extended() ? " EXTENDED" : "");
+    }
+
+    private String printShowIndexes(ShowIndexesStatement statement) {
+        return "SHOW INDEXES ON " + printer.printId(statement.tableName())
+                + (statement.withStatus() ? " WITH STATUS" : "");
     }
 
     private String printShowTables(ShowTablesStatement s) {

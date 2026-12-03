@@ -1,0 +1,137 @@
+package org.pangrova.generation.codec.format;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.generation.api.enums.GenerationOutputScope;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.protocol.rest.task.TaskStatusReport;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactWorkReport;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
+
+import java.security.MessageDigest;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+
+/** Replays original canonical page evidence, independently of an artifact format or storage provider. */
+public final class GenerationArtifactReportEvidence {
+    public static final int MAX_REPORT_BYTES = TaskStatusReport.MAX_CANONICAL_BYTES;
+
+    private GenerationArtifactReportEvidence() {}
+
+    /** Exact durable execution, selected source and attempt owner. */
+    public record Identity(String executionId, String pageId, String generation, String sourceId,
+                           String sourceSnapshot, long fence, long ownerEpoch, GenerationExecutionOwner owner) {}
+
+    /** Verified metadata, not a storage receipt or an authorization to reclaim objects. */
+    public record VerifiedReport(int stageId, int partitionId, int attemptId, String tabularOutputSchemaSha256,
+                                 long spillBytes, long objectStoreWriteBytes, List<GenerationOutput> outputs) {
+        public VerifiedReport {
+            outputs = List.copyOf(outputs);
+        }
+
+        /** Matches the actual persisted page allocation and winning attempt. */
+        public void requirePageCoordinates(int expectedStage, int expectedPartition, int expectedAttempt) {
+            if (stageId != expectedStage || partitionId != expectedPartition || attemptId != expectedAttempt) {
+                throw invalid("Artifact report differs from its exact durable page coordinates");
+            }
+        }
+
+        /** Non-tabular roles have fixed ordinals. Compare the projection in that canonical order. */
+        public void requireOutputProjection(List<GenerationOutput> persisted) {
+            var order = Comparator.comparingInt(GenerationOutput::ordinal);
+            if (!outputs.stream().sorted(order).toList().equals(persisted.stream().sorted(order).toList())) {
+                throw invalid("Artifact output projection differs from its original durable report");
+            }
+        }
+    }
+
+    /** Checks original bytes, report digest and immutable execution/source identity. */
+    public static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected) {
+        if (bytes == null || bytes.length == 0 || bytes.length > MAX_REPORT_BYTES) {
+            throw invalid("Artifact report exceeds its durable metadata budget");
+        }
+        if (!Sha256Digests.matchesSha256(bytes, reportSha256)) {
+            throw invalid("Artifact durable report checksum differs");
+        }
+        TaskReport report;
+        try {
+            report = TaskReport.parseFrom(bytes);
+        } catch (InvalidProtocolBufferException invalid) {
+            throw invalid("Artifact durable report is not canonical TaskReport evidence");
+        }
+        requireExactReportIdentity(report, expected);
+        var work = report.getArtifactWork();
+        requireWorkChecksum(work);
+        var attempt = report.getAttempt();
+        return new VerifiedReport(attempt.getStageId(), attempt.getPartitionId(), attempt.getAttemptId(),
+                HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()),
+                work.getUsage().getSpillBytes(), work.getUsage().getObjectStoreWriteBytes(),
+                work.getOutputsList().stream().map(GenerationArtifactReportEvidence::output).toList());
+    }
+
+    /** Shared canonical work digest used both at receipt validation and durable replay. */
+    public static void requireWorkChecksum(ArtifactWorkReport work) {
+        if (work.getReportChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || work.getReportChecksum().getDigest().size() != 32) {
+            throw invalid("artifact report checksum is not SHA-256");
+        }
+        if (!MessageDigest.isEqual(work.getReportChecksum().getDigest().toByteArray(),
+                Sha256Digests.sha256().digest(work.toBuilder().clearReportChecksum().build().toByteArray()))) {
+            throw invalid("artifact report checksum mismatch");
+        }
+    }
+
+    /** The current wire projection retains the actual version string, but cannot invent a typed route receipt. */
+    public static GenerationOutput output(ArtifactObject object) {
+        if (object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                || object.getChecksum().getDigest().size() != 32) {
+            throw invalid("Artifact object checksum must be SHA-256");
+        }
+        GenerationOutputScope scope = switch (object.getScope()) {
+            case ARTIFACT_OBJECT_SCOPE_SOURCE_OBJECT -> GenerationOutputScope.SOURCE_OBJECT;
+            case ARTIFACT_OBJECT_SCOPE_WORK_UNIT -> GenerationOutputScope.WORK_UNIT;
+            case ARTIFACT_OBJECT_SCOPE_GENERATION -> GenerationOutputScope.GENERATION;
+            default -> throw invalid("Artifact object scope must be explicit");
+        };
+        return new GenerationOutput(object.getObjectId(), object.getOpaqueUri(), object.getObjectRole(),
+                object.getSourceObjectId(), object.getOrdinal(), scope, object.getSizeBytes(), object.getRowCount(),
+                HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray()),
+                object.getEncryptionKeyRef(), object.getS3VersionId());
+    }
+
+    private static void requireExactReportIdentity(TaskReport report, Identity expected) {
+        if (!report.hasAttempt() || !report.getAttempt().hasExecutionOwner() || !report.hasArtifactWork()
+                || report.getState() != TaskState.TASK_STATE_FINISHED || report.getArtifactWork().hasError()) {
+            throw invalid("Artifact page requires a finished exact owner report");
+        }
+        var attempt = report.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        if (!attempt.getQueryOrJobId().equals(expected.executionId())
+                || attempt.getFencingToken() != expected.fence() || attempt.getControlEpoch() != expected.ownerEpoch()
+                || !owner.getOwnerId().equals(expected.owner().ownerId())
+                || !owner.getOwnerIncarnation().equals(expected.owner().ownerIncarnation())
+                || owner.getFencingToken() != expected.owner().fencingToken()) {
+            throw invalid("Artifact page report differs from its durable attempt owner");
+        }
+        requireExactWorkIdentity(report.getArtifactWork(), expected);
+    }
+
+    private static void requireExactWorkIdentity(ArtifactWorkReport work, Identity expected) {
+        if (!work.getJobId().equals(expected.executionId()) || !work.getPageId().equals(expected.pageId())
+                || work.getFencingToken() != expected.fence()
+                || !work.getStagingGeneration().equals(expected.generation())
+                || !work.getSourceId().equals(expected.sourceId())
+                || !work.getSourceSnapshot().equals(expected.sourceSnapshot())) {
+            throw invalid("Artifact page report differs from its exact pinned source or generation");
+        }
+    }
+
+    private static IllegalArgumentException invalid(String message) {
+        return new IllegalArgumentException(message);
+    }
+}

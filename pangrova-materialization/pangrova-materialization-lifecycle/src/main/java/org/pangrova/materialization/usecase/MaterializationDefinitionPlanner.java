@@ -19,6 +19,10 @@ final class MaterializationDefinitionPlanner {
         this.planner = planner;
     }
 
+    String canonicalDefinitionSql(String sql) {
+        return planner.canonicalDefinitionSql(sql);
+    }
+
     PlannedDefinition plan(CreateMaterialization command, long revision) {
         return planner.plan(new PlanningRequest(command.object(), command.kind(),
                 command.definitionSql(), command.definer(), command.definerGroups(), revision,

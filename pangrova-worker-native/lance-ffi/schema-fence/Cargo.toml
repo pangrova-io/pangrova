@@ -1,0 +1,27 @@
+[package]
+name = "pangrova-lance-schema-fence"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Durable V1 Lance physical schema fingerprint"
+
+[dependencies]
+# The schema-only crate has no chrono or Arrow array/runtime dependencies, so
+# the V1 digest remains usable inside a future modern Lance SDK cohort.
+arrow-schema = { version = "=53.4.1", features = ["ffi"] }
+flatbuffers = { version = "=24.12.23", default-features = false }
+sha2 = "=0.10.9"
+
+[dev-dependencies]
+# Independent exact original SDK oracle, excluded from the production graph.
+arrow-ipc = "=53.4.1"
+# The modern schema-only C interface coexists without conflicting chrono.
+arrow-schema-modern = { package = "arrow-schema", version = "=58.4.0", features = ["ffi"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

@@ -1,4 +1,5 @@
 """Launcher tests: select the actual role closure without scanning unrelated target JARs."""
+import hashlib
 import json
 import os
 import sys
@@ -152,6 +153,57 @@ class RuntimeClasspathTest(unittest.TestCase):
                 other = make_jar("other.jar", module, entries)
                 with self.assertRaisesRegex(ValueError, message):
                     stage.check_contents("standalone", other, self.home / "server.jar", contents)
+
+    def test_stager_uses_the_checked_in_official_release_cohort(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        release = stage.IcebergRelease(ROOT)
+        self.assertEqual(7, len(release.required))
+        self.assertEqual(10, len(release.digests))
+        release.require_runtime("worker", release.required)
+        release.require_runtime("coordinator", release.digests)
+        incomplete = release.required - {next(name for name in release.required if name.startswith("iceberg-core-"))}
+        with self.assertRaisesRegex(ValueError, "missing=.*iceberg-core"):
+            release.require_runtime("worker", incomplete)
+        with self.assertRaisesRegex(ValueError, "unexpected=.*iceberg-core"):
+            release.require_runtime("worker", release.required | {"iceberg-core-other.jar"})
+
+    def test_stager_checks_the_actual_copied_iceberg_bytes(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        # Small fixture lock tests the staging mechanism, not the publisher's
+        # release identity. The checked-in lock has a separate real Maven gate.
+        version = "fixture-1"
+        (self.home / "pom.xml").write_text(
+            "<project><properties><iceberg.version>" + version + "</iceberg.version></properties></project>")
+        lock = self.home / ".pangrova/scripts/iceberg-release.sha512"
+        lock.parent.mkdir(parents=True)
+        staged = self.home / "staged"
+        staged.mkdir()
+        lines = []
+        for module in ("api", "core", "common", "bundled-guava", "aws", "parquet", "orc", "data"):
+            artifact = staged / f"iceberg-{module}-{version}.jar"
+            with ZipFile(artifact, "w") as jar:
+                jar.writestr("fixture.txt", module)
+            lines.append(f"{hashlib.sha512(artifact.read_bytes()).hexdigest()}  "
+                         f"org/apache/iceberg/iceberg-{module}/{version}/{artifact.name}")
+        lock.write_text("\n".join(lines) + "\n")
+        release = stage.IcebergRelease(self.home)
+        release.require_runtime("standalone", {path.name for path in staged.iterdir()})
+        for artifact in staged.iterdir():
+            release.verify("standalone", artifact)
+        # An ordinary wrong package file must not be accepted as the locked
+        # release just because its filename is correct.
+        wrong = staged / f"iceberg-core-{version}.jar"
+        with ZipFile(wrong, "w") as jar:
+            jar.writestr("fixture.txt", "different artifact")
+        with self.assertRaisesRegex(ValueError, "publisher checksum mismatch"):
+            release.verify("standalone", wrong)
+        lock.write_text("\n".join(lines + [lines[0]]) + "\n")
+        with self.assertRaisesRegex(ValueError, "Duplicate Iceberg checksum"):
+            stage.IcebergRelease(self.home)
 
     def test_unbuilt_role_fails_with_actionable_build_command(self):
         result = self.resolve('coordinator')

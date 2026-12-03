@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import org.pangrova.query.runtime.QueryManager;
 
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
@@ -23,12 +24,12 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
-import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.CommitRecovery;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
@@ -70,6 +71,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private final CommitRecovery recovery;
     private final GenerationGarbageCollector collector;
     private final SourcePinSweeper sourcePins;
+    private final CoordinatorRetainedReadRelease retainedReads;
     private final MaterializationScheduler scheduler;
     private final ScheduledExecutorService ticker;
     private final ExecutorService controlExecutor;
@@ -79,6 +81,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private final AtomicBoolean controlScheduled = new AtomicBoolean();
     private final AtomicBoolean schedulesScheduled = new AtomicBoolean();
     private volatile ScheduledFuture<?> tickTask;
+    private boolean retainedExtraBudget;
 
     /**
      * Creates the maintenance loops.
@@ -105,9 +108,9 @@ public final class MaterializationMaintenance implements AutoCloseable {
                 kernels.clock());
         this.sourcePins = new SourcePinSweeper(repository, dependencies.sourcePinning(),
                 kernels.clock());
+        this.retainedReads = kernels.retainedReadRelease();
         this.settings = dependencies.settings();
-        this.scheduler = new MaterializationScheduler(repository, this::refresh,
-                kernels.clock(), settings.scheduler());
+        this.scheduler = new MaterializationScheduler(repository, this::refresh, settings.scheduler());
         this.ticker = dependencies.ticker();
         this.controlExecutor = dependencies.controlExecutor();
         this.refreshExecutor = dependencies.refreshExecutor();
@@ -188,7 +191,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
             return;
         }
         reconcile();
-        sweepSourcePins();
+        sweepSourceReads();
         try {
             var report = collector.runOnce(settings.gcPolicy());
             if (report.collected() > 0 || report.failed() > 0) {
@@ -217,7 +220,12 @@ public final class MaterializationMaintenance implements AutoCloseable {
                         failure.getMessage(), failure);
                 return;
             }
-            if (run.deferred()) {
+            if (run.settlementStatus() == ScheduleSettlementStatus.CLAIM_LOST) {
+                LOG.warn("event=materialization_schedule_claim_lost object={} refreshSucceeded={} "
+                        + "refreshDeferred={} error={}",
+                        run.claimed().object().canonicalName(), run.succeeded(), run.deferred(),
+                        run.failure() == null ? "none" : run.failure().getMessage());
+            } else if (run.deferred()) {
                 LOG.debug("event=materialization_schedule_deferred object={}",
                         run.claimed().object().canonicalName());
             } else if (!run.succeeded()) {
@@ -228,9 +236,43 @@ public final class MaterializationMaintenance implements AutoCloseable {
         }
     }
 
-    private void sweepSourcePins() {
+    record SourceReadBudget(int ordinaryAttempts, int retainedMembers) {
+        static SourceReadBudget allocate(int capacity, boolean retainedExtra) {
+            if (capacity < 1) throw new IllegalArgumentException("Source read maintenance capacity must be positive");
+            int half = capacity / 2;
+            int extra = capacity % 2;
+            return new SourceReadBudget(half + (retainedExtra ? 0 : extra), half + (retainedExtra ? extra : 0));
+        }
+    }
+
+    private void sweepSourceReads() {
+        int capacity = settings.sourcePinsPerTick();
+        var budget = SourceReadBudget.allocate(capacity, retainedExtraBudget);
+        if (capacity % 2 != 0) retainedExtraBudget = !retainedExtraBudget;
+        // Share the existing per-tick capacity; even capacity=1 alternates the two populations.
+        if (budget.ordinaryAttempts() > 0 && running.get() && isElected()) {
+            sweepSourcePins(budget.ordinaryAttempts());
+        }
+        if (budget.retainedMembers() > 0 && running.get() && isElected()) {
+            sweepRetainedReads(budget.retainedMembers());
+        }
+    }
+
+    private void sweepRetainedReads(int budget) {
         try {
-            var report = sourcePins.sweep(settings.recoveryGrace(), settings.sourcePinsPerTick());
+            var report = retainedReads.sweep(budget);
+            if (report.examined() > 0) {
+                LOG.info("event=materialization_retained_reads_swept examined={} confirmed={} failed={}",
+                        report.examined(), report.confirmed(), report.failed());
+            }
+        } catch (RuntimeException failure) {
+            LOG.warn("event=materialization_retained_read_sweep_failed error={}", failure.getMessage(), failure);
+        }
+    }
+
+    private void sweepSourcePins(int budget) {
+        try {
+            var report = sourcePins.sweep(settings.recoveryGrace(), budget);
             if (report.examined() > 0) {
                 LOG.info("event=materialization_source_pins_swept examined={} released={} failed={}",
                         report.examined(), report.released(), report.failed());
@@ -268,19 +310,16 @@ public final class MaterializationMaintenance implements AutoCloseable {
     }
 
     /**
-     * Runs one scheduled or manual refresh through the query execution path.
+     * Runs one exact scheduled refresh through the query execution path.
      *
-     * @param object target materialization
-     * @param commandId idempotency key
-     * @param trigger attempt origin
+     * @param claim original durable scheduling claim
      */
-    void refresh(MaterializationId object, CommandId commandId, TriggerKind trigger) {
+    void refresh(ScheduleClaim claim) {
+        MaterializationId object = claim.object();
+        CommandId commandId = claim.commandId();
         MaterializationObject header = repository.findObject(object)
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
-        if (header.state() != ObjectState.ACTIVE) {
-            throw MaterializationException.invalidStateTransition(
-                    "refresh requires an active materialization, found " + header.state());
-        }
+        claim.requireHeader(header);
         DefinitionRevision definition = repository
                 .findDefinition(object, header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
@@ -301,7 +340,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
             StatementExecutionContext context = new StatementExecutionContext(
                     state, queryId, session);
             kernels.service(context).refresh(new RefreshMaterialization(
-                    object, header.definer(), trigger, commandId));
+                    object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim)));
             // Nothing else owns this query: no StatementDispatcher will publish an
             // acknowledgement, so the refresh itself performs the terminal transition
             // after publication and hands the query to terminal cleanup.

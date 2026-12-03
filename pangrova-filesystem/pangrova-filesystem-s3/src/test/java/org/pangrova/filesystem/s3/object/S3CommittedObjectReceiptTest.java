@@ -40,6 +40,7 @@ class S3CommittedObjectReceiptTest {
     private String headEtag = writeEtag;
     private boolean includeModified = true;
     private int headStatus = 200;
+    private int headSize = 4;
     private volatile String headQuery;
     private volatile String headCondition;
 
@@ -100,6 +101,21 @@ class S3CommittedObjectReceiptTest {
     }
 
     @Test
+    void versionlessAcknowledgementCannotPromoteCurrentHeadVersionToAuthoredReceipt() {
+        writeVersion = null;
+        assertUnverified();
+        assertThat(heads.get()).isEqualTo(1);
+        assertThat(headQuery).isNull();
+    }
+
+    @Test
+    void acknowledgedVersionStillRequiresCompleteDeclaredLength() {
+        headSize = 3;
+        assertUnverified();
+        assertThat(heads.get()).isEqualTo(1);
+    }
+
+    @Test
     void mismatchedEntityTagCannotProduceAReceipt() {
         headEtag = "\"other\"";
         assertUnverified();
@@ -144,7 +160,7 @@ class S3CommittedObjectReceiptTest {
                 heads.incrementAndGet();
                 headQuery = exchange.getRequestURI().getRawQuery();
                 headCondition = exchange.getRequestHeaders().getFirst("If-Match");
-                headers.set("Content-Length", "4");
+                headers.set("Content-Length", Integer.toString(headSize));
                 if (includeModified) headers.set("Last-Modified", "Tue, 1 Jan 2030 00:00:00 GMT");
                 if (headVersion != null) headers.set("x-amz-version-id", headVersion);
                 if (headEtag != null) headers.set("ETag", headEtag);

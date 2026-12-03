@@ -41,7 +41,7 @@ public record DefinitionRevision(
         MaterializationId object,
         long revision,
         String sql,
-        Binding binding,
+        DefinitionFingerprint binding,
         OutputSchema outputSchema,
         Set<SourceRef> sources,
         Set<Dependency> dependencies,
@@ -57,7 +57,7 @@ public record DefinitionRevision(
                     .thenComparing(dependency -> dependency.kind().name());
 
     /** Creates a revision whose definer carries no group identity. */
-    public DefinitionRevision(MaterializationId object, long revision, String sql, Binding binding,
+    public DefinitionRevision(MaterializationId object, long revision, String sql, DefinitionFingerprint binding,
             OutputSchema outputSchema, Set<SourceRef> sources, Set<Dependency> dependencies,
             PolicySnapshot policySnapshot, SecurityMode securityMode, Principal definer,
             Map<String, String> sessionProperties, Instant createdAt) {
@@ -91,7 +91,7 @@ public record DefinitionRevision(
         }
     }
 
-    private static void requirePayload(Binding binding, OutputSchema outputSchema,
+    private static void requirePayload(DefinitionFingerprint binding, OutputSchema outputSchema,
             Set<SourceRef> sources, Set<Dependency> dependencies, PolicySnapshot policySnapshot) {
         if (binding == null || outputSchema == null || policySnapshot == null) {
             throw new IllegalArgumentException(

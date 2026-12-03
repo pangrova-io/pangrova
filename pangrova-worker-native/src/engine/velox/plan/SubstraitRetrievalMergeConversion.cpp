@@ -256,6 +256,8 @@ VeloxPlanConverter::convertRetrievalMerge(
         "VeloxPlanConverter: linear weights contain an unknown source");
   }
 
+  const auto requested_bytes = operator_binding.resources().candidate_bytes();
+  const auto byte_limit = pangrova::capability::kRetrievalMergeMaxCandidateBytes;
   RetrievalMergeConfig config{
       is_rrf ? RetrievalMergeKind::kRrf : RetrievalMergeKind::kLinear,
       score_channel,
@@ -263,12 +265,14 @@ VeloxPlanConverter::convertRetrievalMerge(
       std::move(stable_key_channels),
       std::move(sources),
       detail.output_limit(),
-      pangrova::capability::kRetrievalMergeMaxCandidateRows,
-      pangrova::capability::kRetrievalMergeMaxCandidateBytes,
+      std::min(pangrova::capability::kRetrievalMergeMaxCandidateRows,
+               execution_policy.approximation().candidate_limit()),
+      requested_bytes == 0 ? byte_limit : std::min(byte_limit, requested_bytes),
       detail.max_fan_in(),
       rrf_k,
       output_contract.identity_kind() ==
-          pangrova::protocol::v2::CANDIDATE_IDENTITY_KIND_PHYSICAL_SOURCE_ROW};
+          pangrova::protocol::v2::CANDIDATE_IDENTITY_KIND_PHYSICAL_SOURCE_ROW,
+      candidate_grant_};
   return std::make_shared<RetrievalMergeNode>(
       detail.plan_node_id(), std::move(config), std::move(input));
 }

@@ -78,6 +78,16 @@ class PreparedStatementBindingAdmissionTest {
     }
 
     @Test
+    void setSessionStringPreservesLogicalQuoteInSqlLiteral() throws Exception {
+        try (var connection = connection(); var statement = statement(connection, "SET schema = ?")) {
+            statement.setString(1, "team's_sales");
+            assertThat(statement.substituteParameters()).isEqualTo("SET schema = 'team''s_sales'");
+            statement.setNull(1, Types.VARCHAR);
+            assertThat(statement.substituteParameters()).isEqualTo("SET schema = NULL");
+        }
+    }
+
+    @Test
     void clearingClosedStatementIsRejected() throws Exception {
         try (var connection = connection(); var statement = statement(connection, "SELECT ?")) {
             statement.close();

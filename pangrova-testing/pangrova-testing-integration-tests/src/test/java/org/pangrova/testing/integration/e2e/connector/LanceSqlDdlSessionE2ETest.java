@@ -46,6 +46,60 @@ class LanceSqlDdlSessionE2ETest extends PangrovaE2ETestBase {
     }
 
     @Test
+    void unsupportedMapNeverCreatesAnEmptyTableInTheManagedCatalog() {
+        String schema = "ddl_" + UUID.randomUUID().toString().replace("-", "");
+        executeDdl("CREATE SCHEMA " + CATALOG + "." + schema);
+        var session = authenticatedCatalogSession(CATALOG);
+        var metadata = metadataBootstrap.catalogRegistry().getCatalog(CATALOG).getMetadata(session);
+        for (String type : List.of("MAP(VARCHAR, INT)", "ARRAY(MAP(VARCHAR, INT))",
+                "STRUCT(attributes MAP(VARCHAR, INT))")) {
+            String name = CATALOG + "." + schema + ".unsupported";
+            assertThat(executeExpectingError("CREATE TABLE " + name + " (payload " + type + ")"))
+                    .contains("does not support MAP");
+            assertThat(metadata.getTableHandle(session, new SchemaTableName(schema, "unsupported"))).isNull();
+        }
+        assertThat(executeQuery("SHOW TABLES FROM " + CATALOG + "." + schema)).isEmpty();
+    }
+
+    @Test
+    void externalLocationDeclarationDoesNotCreateAnUnrelatedManagedTable() {
+        String schema = "location_" + UUID.randomUUID().toString().replace("-", "");
+        String name = CATALOG + "." + schema + ".existing";
+        executeDdl("CREATE SCHEMA " + CATALOG + "." + schema);
+        var session = authenticatedCatalogSession(CATALOG);
+        var metadata = metadataBootstrap.catalogRegistry().getCatalog(CATALOG).getMetadata(session);
+        for (String properties : List.of("'location' = '/external/dataset.lance'", "'external' = 'true'")) {
+            assertThat(executeExpectingError("CREATE TABLE " + name + " (id BIGINT) WITH (" + properties + ")"))
+                    .contains("external location registration is not supported");
+            assertThat(metadata.getTableHandle(session, new SchemaTableName(schema, "existing"))).isNull();
+        }
+        assertThat(executeQuery("SHOW TABLES FROM " + CATALOG + "." + schema)).isEmpty();
+    }
+
+    @Test
+    void snapshotCtasCopiesRowsIntoAnIndependentManagedDataset() {
+        String schema = "copy_" + UUID.randomUUID().toString().replace("-", "");
+        String source = CATALOG + "." + schema + ".source_rows";
+        String target = CATALOG + "." + schema + ".copied_rows";
+        executeDdl("CREATE SCHEMA " + CATALOG + "." + schema);
+        executeDdl("CREATE TABLE " + source + " (id BIGINT)");
+        executeDml("INSERT INTO " + source + " VALUES (7)");
+        executeDml("INSERT INTO " + source + " VALUES (8)");
+        executeDdl("CREATE TABLE " + target + " AS SELECT id FROM " + source + " FOR SYSTEM_VERSION AS OF 1");
+        var session = authenticatedCatalogSession(CATALOG);
+        var metadata = metadataBootstrap.catalogRegistry().getCatalog(CATALOG).getMetadata(session);
+        var sourceHandle = metadata.getTableHandle(session, new SchemaTableName(schema, "source_rows"));
+        var targetHandle = metadata.getTableHandle(session, new SchemaTableName(schema, "copied_rows"));
+        var sourceIdentity = metadata.getTableIdentity(session, sourceHandle);
+        var targetIdentity = metadata.getTableIdentity(session, targetHandle);
+        assertThat(sourceIdentity).isPresent();
+        assertThat(targetIdentity).isPresent().isNotEqualTo(sourceIdentity);
+        executeDdl("DROP TABLE " + source);
+        assertThat(executeQuery("SELECT id FROM " + target)).extracting(row -> row.getLong("id")).containsExactly(7L);
+        executeDdl("DROP TABLE " + target);
+    }
+
+    @Test
     void ctasUsesTheSameAuthorityForSchemaCreationCompilationAndNativeWrite() {
         String schema = "ctas_" + UUID.randomUUID().toString().replace("-", "");
         String source = CATALOG + "." + schema + ".source_rows";

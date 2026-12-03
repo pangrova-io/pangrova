@@ -5,6 +5,7 @@ import org.pangrova.streaming.api.enums.CdcOperation;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Strong-typed immutable domain model wrapping a full CDC event.
@@ -20,7 +21,7 @@ public final class CdcEnvelope {
     private final String tableName;
     private final CdcRow before;
     private final CdcRow after;
-    private final Instant eventTime;
+    private final Optional<Instant> eventTime;
     private final int schemaVersion;
     private final Map<String, String> sourceInfo;
 
@@ -31,13 +32,13 @@ public final class CdcEnvelope {
      * @param tableName    fully qualified table name, must not be null
      * @param before       row state before the change (nullable: null for INSERT)
      * @param after        row state after the change (nullable: null for DELETE)
-     * @param eventTime    event timestamp, must not be null
+     * @param eventTime    actual source event time, empty if not evidenced
      * @param schemaVersion schema version for field evolution tracking (0 if unknown)
      * @param sourceInfo   immutable source metadata from Debezium, must not be null
      */
     public CdcEnvelope(CdcOperation operation, String tableName,
                        CdcRow before, CdcRow after,
-                       Instant eventTime, int schemaVersion,
+                       Optional<Instant> eventTime, int schemaVersion,
                        Map<String, String> sourceInfo) {
         this.operation = Objects.requireNonNull(operation, "operation must not be null");
         this.tableName = Objects.requireNonNull(tableName, "tableName must not be null");
@@ -64,7 +65,7 @@ public final class CdcEnvelope {
         return after;
     }
 
-    public Instant eventTime() {
+    public Optional<Instant> eventTime() {
         return eventTime;
     }
 

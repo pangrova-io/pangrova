@@ -4,18 +4,20 @@
 #include "indexing/text/bm25/Bm25CorpusStats.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <limits>
-#include <memory>
-#include <optional>
 #include <queue>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
+
+#include "engine/resource/OwnerMemoryResource.h"
 
 namespace pangrova::text::bm25 {
 namespace {
@@ -26,6 +28,8 @@ constexpr uint64_t kIndexStride = 256;
 constexpr uint64_t kHeaderBytes = 8 * sizeof(uint64_t);
 constexpr uint64_t kMaxTermBytes = 1ULL << 20;
 constexpr size_t kMaxMergeFanIn = 64;
+constexpr size_t kMergeStreamBufferBytes = 8192;
+using OwnerString = std::basic_string<char, std::char_traits<char>, resource::OwnerAllocator<char>>;
 
 struct Header final {
   uint64_t document_count{0};
@@ -67,40 +71,43 @@ void validateHeader(const Header& header) {
   }
 }
 
-void writeU32(std::ostream& output, uint32_t value) {
-  for (int shift = 0; shift < 32; shift += 8) {
-    output.put(static_cast<char>((value >> shift) & 0xff));
+template <typename UInt>
+void writeLittleEndian(std::ostream& output, UInt value) {
+  std::array<char, sizeof(UInt)> bytes{};
+  for (size_t index = 0; index < bytes.size(); ++index) {
+    bytes[index] = static_cast<char>((value >> (index * 8)) & 0xff);
   }
+  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+}
+
+template <typename UInt>
+UInt readLittleEndian(std::istream& input, const char* context) {
+  std::array<char, sizeof(UInt)> bytes{};
+  input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  if (!input) {
+    throw std::runtime_error(std::string("Truncated BM25 statistics: ") + context);
+  }
+  UInt value = 0;
+  for (size_t index = 0; index < bytes.size(); ++index) {
+    value |= static_cast<UInt>(static_cast<unsigned char>(bytes[index])) << (index * 8);
+  }
+  return value;
+}
+
+void writeU32(std::ostream& output, uint32_t value) {
+  writeLittleEndian(output, value);
 }
 
 void writeU64(std::ostream& output, uint64_t value) {
-  for (int shift = 0; shift < 64; shift += 8) {
-    output.put(static_cast<char>((value >> shift) & 0xff));
-  }
+  writeLittleEndian(output, value);
 }
 
 uint32_t readU32(std::istream& input, const char* context) {
-  uint32_t value = 0;
-  for (int shift = 0; shift < 32; shift += 8) {
-    const int byte = input.get();
-    if (byte == std::char_traits<char>::eof()) {
-      throw std::runtime_error(std::string("Truncated BM25 statistics: ") + context);
-    }
-    value |= static_cast<uint32_t>(static_cast<unsigned char>(byte)) << shift;
-  }
-  return value;
+  return readLittleEndian<uint32_t>(input, context);
 }
 
 uint64_t readU64(std::istream& input, const char* context) {
-  uint64_t value = 0;
-  for (int shift = 0; shift < 64; shift += 8) {
-    const int byte = input.get();
-    if (byte == std::char_traits<char>::eof()) {
-      throw std::runtime_error(std::string("Truncated BM25 statistics: ") + context);
-    }
-    value |= static_cast<uint64_t>(static_cast<unsigned char>(byte)) << shift;
-  }
-  return value;
+  return readLittleEndian<uint64_t>(input, context);
 }
 
 void writeHeader(
@@ -149,27 +156,9 @@ uint64_t streamOffset(std::ostream& output, const char* context) {
   return static_cast<uint64_t>(position);
 }
 
-std::pair<std::string, uint64_t> readTerm(
-    std::istream& input,
-    const std::string& previous,
-    uint64_t document_count) {
-  const uint32_t length = readU32(input, "term length");
-  if (length == 0 || length > kMaxTermBytes) {
-    throw std::runtime_error("BM25 statistics term length is outside safe bounds");
-  }
-  std::string term(length, '\0');
-  input.read(term.data(), static_cast<std::streamsize>(length));
-  const uint64_t frequency = readU64(input, "document frequency");
-  if (!input || (!previous.empty() && term <= previous) ||
-      frequency == 0 || frequency > document_count) {
-    throw std::runtime_error("BM25 statistics term entry is invalid");
-  }
-  return {std::move(term), frequency};
-}
-
 void writeTerm(
     std::ostream& output,
-    const std::string& term,
+    std::string_view term,
     uint64_t frequency) {
   if (term.empty() || term.size() > kMaxTermBytes ||
       term.size() > std::numeric_limits<uint32_t>::max()) {
@@ -210,71 +199,107 @@ void finalizeFile(
 
 class ShardReader final {
  public:
-  explicit ShardReader(const std::string& path)
-      : input_(path, std::ios::binary) {
-    if (!input_) {
+  ShardReader(const std::string& path, resource::OwnerMemoryResource& owner)
+      : term_buffer_(kMergeStreamBufferBytes, &owner),
+        index_buffer_(kMergeStreamBufferBytes, &owner),
+        current_(&owner), next_(&owner) {
+    // Independent sequential cursors validate the serialized sparse index as
+    // each block starts. Retain no per-shard index proportional to vocabulary.
+    input_.rdbuf()->pubsetbuf(term_buffer_.data(), term_buffer_.size());
+    index_.rdbuf()->pubsetbuf(index_buffer_.data(), index_buffer_.size());
+    input_.open(path, std::ios::binary);
+    index_.open(path, std::ios::binary);
+    if (!input_ || !index_) {
       throw std::runtime_error("Cannot open BM25 statistics shard: " + path);
     }
     header_ = readHeader(input_);
-    blocks_.reserve(header_.block_count);
+    if (header_.index_offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+      throw std::runtime_error("BM25 statistics sparse index offset is outside safe bounds");
+    }
+    index_.seekg(static_cast<std::streamoff>(header_.index_offset), std::ios::beg);
+    if (!index_) {
+      throw std::runtime_error("Cannot locate BM25 statistics sparse index");
+    }
     advance();
   }
 
   const Header& header() const { return header_; }
-  bool hasValue() const { return current_.has_value(); }
-  const std::pair<std::string, uint64_t>& value() const {
-    return current_.value();
-  }
+  bool hasValue() const { return has_value_; }
+  std::string_view term() const { return {current_.data(), current_.size()}; }
+  uint64_t frequency() const { return frequency_; }
 
   void advance() {
     if (read_count_ == header_.term_count) {
-      current_.reset();
-      validateSerializedIndex();
+      has_value_ = false;
+      if (term_offset_ != header_.index_offset
+          || streamOffset(input_, "term section") != term_offset_
+          || index_.peek() != std::char_traits<char>::eof() || index_.bad()) {
+        throw std::runtime_error("BM25 statistics sparse index or trailing bytes are invalid");
+      }
       return;
     }
-    const uint64_t offset = streamOffset(input_, "term entry");
-    current_ = readTerm(input_, previous_, header_.document_count);
-    if (read_count_ % kIndexStride == 0) {
-      blocks_.push_back(IndexEntry{current_->first, offset});
+    // The term cursor only performs exact sequential reads. Derive the
+    // current offset from those admitted bytes instead of seeking/telling
+    // the buffered file stream for each vocabulary entry. The serialized
+    // sparse index and actual final stream position independently verify it.
+    const uint64_t offset = term_offset_;
+    constexpr uint64_t fixed_bytes = sizeof(uint32_t) + sizeof(uint64_t);
+    if (offset > header_.index_offset || header_.index_offset - offset <= fixed_bytes) {
+      throw std::runtime_error("BM25 statistics term length is outside safe bounds");
     }
-    previous_ = current_->first;
+    const auto length = readU32(input_, "term length");
+    if (length == 0 || length > kMaxTermBytes
+        || static_cast<uint64_t>(length) > header_.index_offset - offset - fixed_bytes) {
+      throw std::runtime_error("BM25 statistics term length is outside safe bounds");
+    }
+    next_.resize(length);
+    input_.read(next_.data(), static_cast<std::streamsize>(length));
+    frequency_ = readU64(input_, "document frequency");
+    if (!input_ || (!current_.empty() && next_ <= current_)
+        || frequency_ == 0 || frequency_ > header_.document_count) {
+      throw std::runtime_error("BM25 statistics term entry is invalid");
+    }
+    current_.swap(next_);
+    if (read_count_ % kIndexStride == 0) validateBlock(offset);
+    term_offset_ = offset + fixed_bytes + length;
     ++read_count_;
+    has_value_ = true;
   }
 
  private:
-  void validateSerializedIndex() {
-    if (validated_) {
-      return;
+  void validateBlock(uint64_t expected_offset) {
+    const uint32_t length = readU32(index_, "index term length");
+    if (length != current_.size()) {
+      throw std::runtime_error("BM25 statistics sparse index term is inconsistent");
     }
-    if (streamOffset(input_, "term section") != header_.index_offset ||
-        blocks_.size() != header_.block_count) {
-      throw std::runtime_error("BM25 statistics sparse index offset is invalid");
-    }
-    for (const auto& expected : blocks_) {
-      const uint32_t length = readU32(input_, "index term length");
-      if (length == 0 || length > kMaxTermBytes) {
-        throw std::runtime_error("BM25 statistics sparse index term is invalid");
-      }
-      std::string term(length, '\0');
-      input_.read(term.data(), static_cast<std::streamsize>(length));
-      const uint64_t offset = readU64(input_, "index file offset");
-      if (!input_ || term != expected.first_term || offset != expected.file_offset) {
+    // Compare in fixed chunks even for a long term, without another large
+    // string allocation or retaining previous sparse-index blocks.
+    std::array<char, 4096> buffer{};
+    for (size_t consumed = 0; consumed < length;) {
+      const auto count = std::min(buffer.size(), static_cast<size_t>(length) - consumed);
+      index_.read(buffer.data(), static_cast<std::streamsize>(count));
+      if (!index_ || std::memcmp(buffer.data(), current_.data() + consumed, count) != 0) {
         throw std::runtime_error("BM25 statistics sparse index is inconsistent");
       }
+      consumed += count;
     }
-    if (input_.peek() != std::char_traits<char>::eof()) {
-      throw std::runtime_error("BM25 statistics shard contains trailing bytes");
+    if (readU64(index_, "index file offset") != expected_offset) {
+      throw std::runtime_error("BM25 statistics sparse index offset is inconsistent");
     }
-    validated_ = true;
   }
 
+  // External buffers are owned for the entire lifetime of their streams.
+  resource::OwnerVector<char> term_buffer_;
+  resource::OwnerVector<char> index_buffer_;
   std::ifstream input_;
+  std::ifstream index_;
   Header header_;
+  OwnerString current_;
+  OwnerString next_;
   uint64_t read_count_{0};
-  std::string previous_;
-  std::optional<std::pair<std::string, uint64_t>> current_;
-  std::vector<IndexEntry> blocks_;
-  bool validated_{false};
+  uint64_t term_offset_{kHeaderBytes};
+  uint64_t frequency_{0};
+  bool has_value_{false};
 };
 
 uint64_t readMappedInteger(
@@ -336,6 +361,67 @@ MappedTerm readMappedTerm(
   return MappedTerm{term, frequency};
 }
 
+uint64_t sparseResidentBase(const Header& header, size_t entry_bytes, uint64_t limit) {
+  if (header.block_count > std::numeric_limits<uint64_t>::max() / entry_bytes) {
+    throw std::runtime_error("BM25 sparse index size overflows");
+  }
+  const uint64_t resident = checkedAdd(sizeof(Bm25CorpusStats),
+      header.block_count * entry_bytes, "sparse index entries");
+  if (resident > limit || header.block_count > std::numeric_limits<size_t>::max()) {
+    throw std::runtime_error("BM25 corpus statistics exceed memory reservation");
+  }
+  return resident;
+}
+
+// Both the pre-admission sizing pass and the admitted load validate the exact
+// immutable body and serialized sparse index. Only the latter owns block keys.
+template <typename BlockConsumer>
+uint64_t inspectMappedCorpus(const uint8_t* data, size_t size, const Header& header,
+    uint64_t resident, uint64_t limit, BlockConsumer&& acceptBlock) {
+  uint64_t term_offset = kHeaderBytes;
+  uint64_t index_offset = header.index_offset;
+  uint64_t blocks = 0;
+  std::string_view previous;
+  for (uint64_t ordinal = 0; ordinal < header.term_count; ++ordinal) {
+    const uint64_t entry_offset = term_offset;
+    const auto entry = readMappedTerm(data, header.index_offset, term_offset,
+        header.document_count);
+    if (!previous.empty() && entry.term <= previous) {
+      throw std::runtime_error("BM25 statistics terms are not strictly ordered");
+    }
+    if (ordinal % kIndexStride == 0) {
+      resident = checkedAdd(resident, entry.term.size(), "sparse index term");
+      if (resident > limit) {
+        throw std::runtime_error("BM25 corpus statistics exceed memory reservation");
+      }
+      const uint64_t length = readMappedInteger(
+          data, size, index_offset, 4, "index term length");
+      if (length == 0 || length > kMaxTermBytes ||
+          index_offset > size || length > size - index_offset) {
+        throw std::runtime_error("BM25 statistics sparse index term is invalid");
+      }
+      std::string_view indexed_term(
+          reinterpret_cast<const char*>(data + index_offset), static_cast<size_t>(length));
+      index_offset += length;
+      const uint64_t file_offset = readMappedInteger(
+          data, size, index_offset, 8, "index file offset");
+      if (indexed_term != entry.term || file_offset != entry_offset) {
+        throw std::runtime_error("BM25 statistics sparse index is inconsistent");
+      }
+      acceptBlock(entry.term, entry_offset, ordinal);
+      ++blocks;
+    }
+    previous = entry.term;
+  }
+  if (term_offset != header.index_offset || blocks != header.block_count) {
+    throw std::runtime_error("BM25 statistics term section is inconsistent");
+  }
+  if (index_offset != size) {
+    throw std::runtime_error("BM25 corpus statistics contain trailing bytes");
+  }
+  return resident;
+}
+
 std::runtime_error systemFailure(const std::string& action) {
   return std::runtime_error(action + ": " + std::strerror(errno));
 }
@@ -382,67 +468,149 @@ void Bm25CorpusStats::writeShard(
 void Bm25CorpusStats::mergeSortedShards(
     const std::vector<std::string>& input_paths,
     const std::string& output_path) {
-  if (input_paths.empty() || input_paths.size() > kMaxMergeFanIn) {
-    throw std::invalid_argument("BM25 statistics merge fan-in must be between 1 and 64");
+  // Standalone component callers use the same implementation. Native task
+  // adapters supply their existing owner, grants and cancellation checkpoint.
+  mergeSortedShards(input_paths, output_path, resource::standaloneHeapResource(),
+      std::numeric_limits<uint64_t>::max(), [] {});
+}
+
+void Bm25CorpusStats::mergeSortedShards(
+    const std::vector<std::string>& input_paths,
+    const std::string& output_path,
+    resource::OwnerMemoryResource& owner,
+    uint64_t max_output_bytes,
+    const std::function<void()>& checkpoint) {
+  max_output_bytes = std::min(max_output_bytes,
+      static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()));
+  if (input_paths.empty() || input_paths.size() > kMaxMergeFanIn || !checkpoint
+      || max_output_bytes < kHeaderBytes) {
+    throw std::invalid_argument("BM25 statistics merge requires bounded fan-in, output and checkpoint");
   }
-  std::vector<std::unique_ptr<ShardReader>> readers;
+  checkpoint();
+  resource::OwnerVector<ShardReader> readers(&owner);
   readers.reserve(input_paths.size());
   uint64_t document_count = 0;
   uint64_t total_document_length = 0;
   for (const auto& path : input_paths) {
-    auto reader = std::make_unique<ShardReader>(path);
-    document_count = checkedAdd(
-        document_count, reader->header().document_count, "document count");
-    total_document_length = checkedAdd(
-        total_document_length, reader->header().total_document_length,
+    checkpoint();
+    auto& reader = readers.emplace_back(path, owner);
+    document_count = checkedAdd(document_count, reader.header().document_count, "document count");
+    total_document_length = checkedAdd(total_document_length, reader.header().total_document_length,
         "document length");
-    readers.push_back(std::move(reader));
   }
 
-  using QueueEntry = std::pair<std::string, size_t>;
-  std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<>> queue;
+  // Queue ordinals rather than copying every input term. The popped reader
+  // is the only reader advanced; all queued keys are immutable until popped.
+  const auto later = [&](size_t left, size_t right) {
+    const auto first = readers[left].term();
+    const auto second = readers[right].term();
+    return first > second || (first == second && left > right);
+  };
+  resource::OwnerVector<size_t> pending(&owner);
+  pending.reserve(readers.size());
+  std::priority_queue<size_t, resource::OwnerVector<size_t>, decltype(later)> queue(
+      later, std::move(pending));
   for (size_t index = 0; index < readers.size(); ++index) {
-    if (readers[index]->hasValue()) {
-      queue.emplace(readers[index]->value().first, index);
-    }
+    if (readers[index].hasValue()) queue.push(index);
   }
-  std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
+  resource::OwnerVector<char> output_buffer(kMergeStreamBufferBytes, &owner);
+  std::ofstream output;
+  output.rdbuf()->pubsetbuf(output_buffer.data(), output_buffer.size());
+  output.open(output_path, std::ios::binary | std::ios::trunc);
   if (!output) {
     throw std::runtime_error("Cannot create merged BM25 statistics: " + output_path);
   }
   writeHeader(output, document_count, total_document_length, 0, 0, 0);
-  std::vector<IndexEntry> index;
   uint64_t term_count = 0;
+  uint64_t body_bytes = kHeaderBytes;
+  uint64_t index_bytes = 0;
+  OwnerString term(&owner);
   while (!queue.empty()) {
-    const std::string term = queue.top().first;
+    checkpoint();
+    const auto first = readers[queue.top()].term();
+    term.assign(first.data(), first.size());
+    const std::string_view word(term.data(), term.size());
     uint64_t frequency = 0;
-    while (!queue.empty() && queue.top().first == term) {
-      const size_t reader_index = queue.top().second;
+    while (!queue.empty() && readers[queue.top()].term() == word) {
+      checkpoint();
+      const size_t reader_index = queue.top();
       queue.pop();
-      frequency = checkedAdd(
-          frequency, readers[reader_index]->value().second,
-          "document frequency");
-      readers[reader_index]->advance();
-      if (readers[reader_index]->hasValue()) {
-        queue.emplace(readers[reader_index]->value().first, reader_index);
-      }
+      frequency = checkedAdd(frequency, readers[reader_index].frequency(), "document frequency");
+      readers[reader_index].advance();
+      if (readers[reader_index].hasValue()) queue.push(reader_index);
     }
-    if (frequency > document_count) {
-      throw std::runtime_error("Merged BM25 document frequency exceeds corpus size");
+    if (frequency > document_count || term_count == std::numeric_limits<uint32_t>::max()) {
+      throw std::runtime_error("Merged BM25 statistics exceed the corpus or vocabulary bound");
     }
-    if (term_count % kIndexStride == 0) {
-      index.push_back(IndexEntry{term, streamOffset(output, "term entry")});
+    const uint64_t entry_bytes = sizeof(uint32_t) + word.size() + sizeof(uint64_t);
+    const auto next_body_bytes = checkedAdd(body_bytes, entry_bytes, "term output bytes");
+    const auto next_index_bytes = term_count % kIndexStride == 0
+        ? checkedAdd(index_bytes, entry_bytes, "sparse index output bytes") : index_bytes;
+    // Reserve the final index byte contribution as soon as its block enters
+    // the output, not after writing the body or uploading an oversized file.
+    if (next_body_bytes > max_output_bytes || next_index_bytes > max_output_bytes - next_body_bytes) {
+      throw std::runtime_error("Merged BM25 statistics exceed their output byte grant");
     }
-    writeTerm(output, term, frequency);
-    term_count = checkedAdd(term_count, 1, "term count");
+    writeTerm(output, word, frequency);
+    if (!output) throw std::runtime_error("Cannot write merged BM25 statistics");
+    body_bytes = next_body_bytes;
+    index_bytes = next_index_bytes;
+    ++term_count;
   }
-  finalizeFile(
-      output, document_count, total_document_length, term_count, index);
+  output.flush();
+  if (!output || streamOffset(output, "merged term section") != body_bytes) {
+    throw std::runtime_error("Cannot finish merged BM25 statistics term section");
+  }
+
+  // The complete term section is already in caller-owned scratch. Replay it
+  // sequentially to append exactly the original v2 sparse-index bytes.
+  // Non-block terms are skipped from the buffered stream. This uses no
+  // vocabulary-sized vector, map, temporary sidecar or extra spill file.
+  readers.clear();
+  checkpoint();
+  resource::OwnerVector<char> replay_buffer(kMergeStreamBufferBytes, &owner);
+  std::ifstream replay;
+  replay.rdbuf()->pubsetbuf(replay_buffer.data(), replay_buffer.size());
+  replay.open(output_path, std::ios::binary);
+  replay.seekg(kHeaderBytes, std::ios::beg);
+  if (!replay) throw std::runtime_error("Cannot replay merged BM25 statistics");
+  uint64_t offset = kHeaderBytes;
+  for (uint64_t ordinal = 0; ordinal < term_count; ++ordinal) {
+    checkpoint();
+    const auto length = readU32(replay, "replayed term length");
+    if (length == 0 || length > kMaxTermBytes || offset > body_bytes
+        || 12 + static_cast<uint64_t>(length) > body_bytes - offset) {
+      throw std::runtime_error("Merged BM25 statistics replay term is invalid");
+    }
+    if (ordinal % kIndexStride == 0) {
+      term.resize(length);
+      replay.read(term.data(), static_cast<std::streamsize>(length));
+      writeU32(output, length);
+      output.write(term.data(), static_cast<std::streamsize>(length));
+      writeU64(output, offset);
+    } else {
+      replay.ignore(static_cast<std::streamsize>(length));
+    }
+    const auto frequency = readU64(replay, "replayed frequency");
+    if (!replay || !output || frequency == 0 || frequency > document_count) {
+      throw std::runtime_error("Cannot replay merged BM25 statistics term");
+    }
+    offset += 12 + static_cast<uint64_t>(length);
+  }
+  if (offset != body_bytes || streamOffset(replay, "merged replay end") != body_bytes
+      || streamOffset(output, "merged index end") != body_bytes + index_bytes) {
+    throw std::runtime_error("Merged BM25 statistics output accounting is inconsistent");
+  }
+  checkpoint();
+  output.seekp(0, std::ios::beg);
+  writeHeader(output, document_count, total_document_length, term_count, body_bytes,
+      expectedBlockCount(term_count));
+  output.close();
+  if (!output) throw std::runtime_error("Cannot finish merged BM25 statistics");
+  checkpoint();
 }
 
-Bm25CorpusStats Bm25CorpusStats::load(
-    const std::string& path,
-    uint64_t max_resident_bytes) {
+Bm25CorpusStats Bm25CorpusStats::mapFile(const std::string& path) {
   const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (descriptor < 0) {
     throw systemFailure("Cannot open BM25 corpus statistics");
@@ -469,76 +637,25 @@ Bm25CorpusStats Bm25CorpusStats::load(
   result.file_descriptor_ = descriptor;
   result.mapped_data_ = static_cast<const uint8_t*>(mapping);
   result.mapped_size_ = size;
-  try {
-    const Header header = readMappedHeader(result.mapped_data_, size);
-    if (header.block_count >
-        std::numeric_limits<uint64_t>::max() / sizeof(BlockEntry)) {
-      throw std::runtime_error("BM25 sparse index size overflows");
-    }
-    uint64_t resident = checkedAdd(
-        sizeof(Bm25CorpusStats),
-        header.block_count * sizeof(BlockEntry), "sparse index entries");
-    if (resident > max_resident_bytes ||
-        header.block_count > std::numeric_limits<size_t>::max()) {
-      throw std::runtime_error("BM25 corpus statistics exceed memory reservation");
-    }
-    result.blocks_.reserve(static_cast<size_t>(header.block_count));
-    uint64_t offset = kHeaderBytes;
-    std::string_view previous;
-    for (uint64_t ordinal = 0; ordinal < header.term_count; ++ordinal) {
-      const uint64_t term_offset = offset;
-      MappedTerm entry = readMappedTerm(
-          result.mapped_data_, header.index_offset, offset,
-          header.document_count);
-      if (!previous.empty() && entry.term <= previous) {
-        throw std::runtime_error("BM25 statistics terms are not strictly ordered");
-      }
-      if (ordinal % kIndexStride == 0) {
-        resident = checkedAdd(resident, entry.term.size(), "sparse index term");
-        if (resident > max_resident_bytes) {
-          throw std::runtime_error(
-              "BM25 corpus statistics exceed memory reservation");
-        }
-        result.blocks_.push_back(BlockEntry{
-            std::string(entry.term), term_offset, ordinal});
-      }
-      previous = entry.term;
-    }
-    if (offset != header.index_offset ||
-        result.blocks_.size() != header.block_count) {
-      throw std::runtime_error("BM25 statistics term section is inconsistent");
-    }
-    for (const auto& expected : result.blocks_) {
-      const uint64_t length = readMappedInteger(
-          result.mapped_data_, size, offset, 4, "index term length");
-      if (length == 0 || length > kMaxTermBytes ||
-          offset > size || length > size - offset) {
-        throw std::runtime_error("BM25 statistics sparse index term is invalid");
-      }
-      std::string_view term(
-          reinterpret_cast<const char*>(result.mapped_data_ + offset),
-          static_cast<size_t>(length));
-      offset += length;
-      const uint64_t file_offset = readMappedInteger(
-          result.mapped_data_, size, offset, 8, "index file offset");
-      if (term != expected.first_term ||
-          file_offset != expected.file_offset) {
-        throw std::runtime_error("BM25 statistics sparse index is inconsistent");
-      }
-    }
-    if (offset != size) {
-      throw std::runtime_error("BM25 corpus statistics contain trailing bytes");
-    }
-    result.document_count_ = header.document_count;
-    result.total_document_length_ = header.total_document_length;
-    result.term_count_ = header.term_count;
-    result.resident_bytes_ = resident;
-    ::madvise(mapping, size, MADV_RANDOM);
-    return result;
-  } catch (...) {
-    result.release();
-    throw;
-  }
+  return result;
+}
+
+Bm25CorpusStats Bm25CorpusStats::load(
+    const std::string& path,
+    uint64_t max_resident_bytes) {
+  auto result = mapFile(path);
+  const Header header = readMappedHeader(result.mapped_data_, result.mapped_size_);
+  const uint64_t base = sparseResidentBase(header, sizeof(BlockEntry), max_resident_bytes);
+  result.blocks_.reserve(static_cast<size_t>(header.block_count));
+  result.resident_bytes_ = inspectMappedCorpus(result.mapped_data_, result.mapped_size_,
+      header, base, max_resident_bytes, [&](std::string_view term, uint64_t offset, uint64_t ordinal) {
+        result.blocks_.push_back(BlockEntry{std::string(term), offset, ordinal});
+      });
+  result.document_count_ = header.document_count;
+  result.total_document_length_ = header.total_document_length;
+  result.term_count_ = header.term_count;
+  ::madvise(const_cast<uint8_t*>(result.mapped_data_), result.mapped_size_, MADV_RANDOM);
+  return result;
 }
 
 uint64_t Bm25CorpusStats::documentCountFromDisk(const std::string& path) {
@@ -550,8 +667,15 @@ uint64_t Bm25CorpusStats::documentCountFromDisk(const std::string& path) {
 }
 
 uint64_t Bm25CorpusStats::residentBytesFromDisk(const std::string& path) {
-  return Bm25CorpusStats::load(
-      path, std::numeric_limits<uint64_t>::max()).residentBytes();
+  // ParsedArtifactCache has not yet reserved the payload's memory at this point.
+  // Validate and size the same file without allocating the sparse block vector
+  // or its copied terms. The admitted load builds that payload separately.
+  auto mapped = mapFile(path);
+  const Header header = readMappedHeader(mapped.mapped_data_, mapped.mapped_size_);
+  constexpr uint64_t limit = std::numeric_limits<uint64_t>::max();
+  const uint64_t base = sparseResidentBase(header, sizeof(BlockEntry), limit);
+  return inspectMappedCorpus(mapped.mapped_data_, mapped.mapped_size_, header, base, limit,
+      [](std::string_view, uint64_t, uint64_t) {});
 }
 
 Bm25CorpusStats::~Bm25CorpusStats() {

@@ -1,9 +1,15 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.RelationDetailEnvelope;
+import org.pangrova.protocol.v2.TrainingReadDetail;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
 import java.util.Optional;
 
@@ -16,20 +22,24 @@ public final class WorkerNativeStorageTasks {
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
-        var bindings = bindings(request);
+        request.getSplitsList().forEach(split ->
+                ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
+        var trainingRead = directTrainingRead(request);
+        var bindings = bindings(request, trainingRead);
         if (bindings.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
         for (var entry : bindings.entrySet()) {
             try (var lease = catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue())) {
-                requireLocations(request, entry.getKey(), lease);
+                requireLocations(request, trainingRead, entry.getKey(), lease);
                 local.addWorkerLocalStorageBindings(lease.storageBinding());
             }
         }
         return local.build();
     }
 
-    private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings(TaskRequest request) {
+    private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings(
+            TaskRequest request, Optional<TrainingReadDetail> trainingRead) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         var bindings = new LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>>();
         if (output.hasLance()) bindings.put(output.getLance().getCatalog(), Optional.of(output));
@@ -37,25 +47,111 @@ public final class WorkerNativeStorageTasks {
         for (var split : request.getSplitsList()) {
             if (split.hasCatalog()) bindings.putIfAbsent(split.getCatalog(), Optional.empty());
         }
+        for (var operator : request.getOperatorBindingsList()) {
+            if (operator.getOutputArtifact().hasStorageAuthority()) {
+                var authority = operator.getOutputArtifact().getStorageAuthority();
+                ArtifactStorageAuthorityContract.validate(authority);
+                bindings.putIfAbsent(authority.getCatalog(), Optional.empty());
+            }
+        }
+        trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read -> {
+            ArtifactStorageAuthorityContract.validate(read.getStorageAuthority());
+            bindings.putIfAbsent(read.getStorageAuthority().getCatalog(), Optional.empty());
+        });
         return bindings;
     }
 
-    private static void requireLocations(TaskRequest request, CatalogExecutionBinding catalog,
-            CatalogControlLease lease) {
+    private static void requireLocations(TaskRequest request, Optional<TrainingReadDetail> trainingRead,
+            CatalogExecutionBinding catalog, CatalogControlLease lease) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (output.hasLance() && output.getLance().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getLance().getDatasetUri());
+            if (output.getLance().hasBaseSnapshot()) {
+                WorkerStorageRevisionScope.requireSourceSnapshot(output.getLance().getBaseSnapshot(),
+                        lease.storageBinding());
+            }
         }
         if (output.hasPhysical() && output.getPhysical().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getPhysical().getAllocationPrefix());
             lease.requireDatasetLocation(output.getPhysical().getAttemptPrefix());
             output.getPhysical().getFilesList().forEach(file -> lease.requireDatasetLocation(file.getOpaqueLocation()));
         }
+        for (var operator : request.getOperatorBindingsList()) {
+            var artifact = operator.getOutputArtifact();
+            if (artifact.hasStorageAuthority() && artifact.getStorageAuthority().getCatalog().equals(catalog)) {
+                var authority = artifact.getStorageAuthority();
+                lease.requireDatasetLocation(authority.getRootUri());
+                requireRevisionScope(authority, lease.storageBinding());
+                lease.requireDatasetLocation(artifact.getStagingUri());
+                requireArtifactChild(authority, artifact.getStagingUri(), true);
+            }
+        }
+        trainingRead.filter(read -> read.hasStorageAuthority()
+                && read.getStorageAuthority().getCatalog().equals(catalog)).ifPresent(read -> {
+                    var authority = read.getStorageAuthority();
+                    lease.requireDatasetLocation(authority.getRootUri());
+                    requireRevisionScope(authority, lease.storageBinding());
+                    read.getObjectRangesList().forEach(range -> {
+                        lease.requireDatasetLocation(range.getObject().getOpaqueUri());
+                        requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
+                    });
+                });
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
+                if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()
+                        && split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) {
+                    WorkerStorageRevisionScope.requireSourceSnapshot(
+                            split.getFileDetail().getScanPartition().getAcceptedSnapshot(), lease.storageBinding());
+                }
+                if (split.hasIcebergExactTableRoot() || split.hasPaimonExactTableRoot()) {
+                    WorkerStorageRevisionScope.sourceFileLocation(split, lease.storageBinding());
+                }
                 requirePhysicalFiles(split, lease);
             }
+        }
+    }
+
+    /** Compare the frozen non-secret route with the actual admitted Worker-local deployment. */
+    static void requireRevisionScope(ArtifactStorageAuthority authority, ObjectStoreExecutionBinding storage) {
+        ArtifactStorageAuthorityContract.validate(authority);
+        if (!authority.getCatalog().equals(storage.getCatalog())) {
+            throw new SecurityException("Artifact revision scope differs from its local deployment");
+        }
+        WorkerStorageRevisionScope.require(ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                authority.getRootUri(), authority.getExactRevisionScopeSha256(), storage);
+    }
+
+    private static Optional<TrainingReadDetail> directTrainingRead(TaskRequest request) {
+        // The internal range carrier is a complete direct result task only.
+        // Do not parse ordinary scans or write tasks a second time.
+        if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
+                || !request.getExecutionOptions().getDirectResultOutput()
+                || request.getSplitsCount() != 0 || request.getOperatorBindingsCount() != 0
+                || request.getExchangeInputsCount() != 0 || request.getSubstraitPlan().isEmpty()) {
+            return Optional.empty();
+        }
+        try {
+            var plan = io.substrait.proto.Plan.parseFrom(request.getSubstraitPlan());
+            if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()
+                    || !plan.getRelations(0).getRoot().getInput().hasExtensionLeaf()) {
+                return Optional.empty();
+            }
+            var detail = plan.getRelations(0).getRoot().getInput().getExtensionLeaf().getDetail();
+            if (!detail.is(RelationDetailEnvelope.class)) return Optional.empty();
+            var envelope = detail.unpack(RelationDetailEnvelope.class);
+            if (!envelope.hasTrainingRead()) return Optional.empty();
+            var read = envelope.getTrainingRead();
+            org.pangrova.protocol.substrait.TrainingReadContract.validate(read);
+            return Optional.of(read);
+        } catch (com.google.protobuf.InvalidProtocolBufferException error) {
+            throw new IllegalArgumentException("Malformed Native result relation", error);
+        }
+    }
+
+    private static void requireArtifactChild(ArtifactStorageAuthority authority, String uri, boolean equal) {
+        if (!ArtifactStorageAuthorityContract.contains(authority, uri, equal)) {
+            throw new IllegalArgumentException("Artifact location escapes its admitted generation root");
         }
     }
 

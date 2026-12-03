@@ -1,13 +1,23 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.List;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ServiceLoader;
 
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
+import org.pangrova.filesystem.local.blob.LocalBlobStorageFactory;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
+import org.pangrova.worker.function.NativeFunctionConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -53,6 +63,61 @@ class WorkerHttpBootstrapTest {
     }
 
     @Test
+    void privateCopyHostUsesSharedStorageEvenWhenAiPluginIsDisabled() {
+        var defaults = WorkerBootstrapConfig.withDefaults("file-worker");
+        var files = new FileStorageConfig(Map.of("file.storage-backend", "local",
+                "file.storage-staging-root", "/fixture/staging", "file.storage.local.root", "/fixture/root"));
+        var tls = new WorkerBootstrapConfig.TransportSecurityConfig(
+                true, "/cert.pem", "/key.pem", "/ca.pem", "file-worker", 8443);
+        var configured = new WorkerBootstrapConfig(defaults.workerId(), 0, 0, "http://127.0.0.1:1",
+                defaults.heartbeatIntervalMs(), false, null, defaults.resourceConfig(),
+                defaults.resultRetentionSeconds(), false, defaults.registrationRetryConfig(), "localhost", "fixture",
+                defaults.shuffleMode(), defaults.cacheConfig(), "localhost", "localhost",
+                NativeFunctionConfig.DISABLED, tls, defaults.admissionStateDirectory(), files);
+        assertThat(configured.nativeFunctionConfig().configForPlugin("ai-inference")).isEmpty();
+        assertThat(configured.nativeFunctionConfigWithStorage().configForPlugin("ai-inference")).isEmpty();
+        // The actual installed LOCAL factory is selected from shared storage, then the existing
+        // governed COPY eligibility rejects it (there is still no public managed LOCAL route).
+        assertThatThrownBy(() -> WorkerHttpBootstrap.copyStageLeases(configured, List.of(new LocalBlobStorageFactory())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not support managed COPY");
+    }
+
+    @Test
+    void programmaticWorkerCannotConfigureStorageThroughNativeFunctionPolicy() {
+        var defaults = WorkerBootstrapConfig.withDefaults("file-worker");
+        var storage = new FileStorageConfig(Map.of("file.storage-backend", "local"));
+        var functions = new NativeFunctionConfig(true, Map.of("ai-inference",
+                Map.of("file.storage-backend", "oss")));
+        assertThatThrownBy(() -> new WorkerBootstrapConfig(defaults.workerId(), 0, 0, null,
+                defaults.heartbeatIntervalMs(), false, null, defaults.resourceConfig(),
+                defaults.resultRetentionSeconds(), false, defaults.registrationRetryConfig(), null, null,
+                defaults.shuffleMode(), defaults.cacheConfig(), null, null, functions,
+                defaults.transportSecurityConfig(), defaults.admissionStateDirectory(), storage))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("shared FileStorageConfig");
+    }
+
+    @Test
+    void sharedStorageProjectionSelectsRealLocalProviderWithoutAiPolicy(@TempDir Path folder) throws Exception {
+        Path root = Files.createDirectory(folder.resolve("root"));
+        Path staging = Files.createDirectory(folder.resolve("staging"));
+        byte[] content = {1, 2, 3, 4};
+        Path draft = Files.write(staging.resolve("draft"), content);
+        var files = new FileStorageConfig(Map.of("file.storage-backend", "local",
+                "file.storage-staging-root", staging.toString(), "file.storage.local.root", root.toString(),
+                "file.stage-import.max-bytes", "123456789"));
+        var selected = BlobStorageFactory.select(files.providerProperties(), List.of(new LocalBlobStorageFactory()));
+        var id = new BlobObjectId(Sha256Digests.sha256Hex("fixture"), Sha256Digests.sha256Hex(content), content.length);
+        try (var storage = selected.create(files.providerProperties())) {
+            storage.publish(id, draft);
+            try (var reader = storage.open(id)) {
+                assertThat(reader.readAllBytes()).containsExactly(content);
+            }
+        }
+        assertThat(files.stageImportMaxBytes()).isEqualTo(123456789);
+        assertThat(files.providerProperties()).doesNotContainKey("file.stage-import.max-bytes");
+    }
+
+    @Test
     void partialEndpointStartupPreservesPrimaryFailureAndReleasesEarlierOwners() {
         var failure = new IllegalArgumentException("file-space provider discovery");
         var cleanup = new IOException("close copy staging");
@@ -71,7 +136,8 @@ class WorkerHttpBootstrapTest {
                 WorkerBootstrapConfig.DEFAULT_RESULT_RETENTION_SECONDS,
                 false, null, httpHost, null, null, null, advertisedHost,
                 null,
-                null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
     }
 
     @Test

@@ -33,6 +33,11 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-client-http</artifactId>
         </dependency>
+        <!-- Pure FILE metadata contract returned by the public HTTP SDK. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-api</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-transport-client</artifactId>
@@ -44,10 +49,40 @@
             <artifactId>pangrova-common</artifactId>
         </dependency>
 
+        <!-- Strict canonical Stage request JSON decoding. -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-core</artifactId>
+        </dependency>
+
         <!-- SLF4J for logging -->
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
+        </dependency>
+
+        <!-- Real ephemeral TLS identities for the independent Worker transport tests. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-testing-kit</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <!-- Keep the Flight transport and IPC implementation in the attached executable. -->
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>flight-core</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-vector</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-memory-core</artifactId>
+            <scope>runtime</scope>
         </dependency>
 
         <!-- Test dependencies -->

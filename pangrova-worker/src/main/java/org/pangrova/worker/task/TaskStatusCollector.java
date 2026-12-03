@@ -30,17 +30,12 @@ final class TaskStatusCollector {
     private final TaskStatusReporter reporter;
     private final String workerId;
     private final TaskMemoryAllocator memoryAllocator;
-    private volatile org.pangrova.worker.write.NativeWriteExecutor writeExecutor;
 
     TaskStatusCollector(TaskStatusReporter reporter, String workerId,
                         TaskMemoryAllocator memoryAllocator) {
         this.reporter = reporter;
         this.workerId = workerId;
         this.memoryAllocator = memoryAllocator;
-    }
-
-    void setWriteExecutor(org.pangrova.worker.write.NativeWriteExecutor executor) {
-        this.writeExecutor = executor;
     }
 
     void reportStatus(TaskInfo info, String state, ErrorDetail error) {
@@ -350,48 +345,13 @@ final class TaskStatusCollector {
         }
         long totalRows = info.outputBatches();
         long totalBytes = info.outputBytes();
-        byte[] metadata = retainedCommitMetadata(info, state);
+        // Only the successful logical terminal outcome may publish a commit fragment. The
+        // joined resource-release owner has already retained its exact original bytes in TaskInfo.
+        boolean finished = "FINISHED".equals(state);
+        byte[] metadata = finished ? info.commitMetadata() : null;
         return new WriteResultDescriptor(List.of(), totalRows, totalBytes,
                 metadata != null ? metadata : new byte[0],
                 info.isWorkerExecuted() ? info.terminalCommitFragments() : List.of());
-    }
-
-    private byte[] retainedCommitMetadata(TaskInfo info, String state) {
-        byte[] metadata = info.commitMetadata();
-        if (!"FINISHED".equals(state) || (metadata != null && metadata.length > 0)) {
-            return metadata;
-        }
-        // Cache the fragment before reporting. Retries and subsequent terminal
-        // reports must carry the identical payload; in-progress reports never drain it.
-        synchronized (info) {
-            metadata = info.commitMetadata();
-            if (metadata == null || metadata.length == 0) {
-                metadata = drainCommitMetadata(info);
-                if (metadata != null && metadata.length > 0) {
-                    info.setCommitMetadata(metadata);
-                }
-            }
-            return metadata;
-        }
-    }
-
-    /**
-     * Drains commit metadata from the write executor for the given task,
-     * logging a warning when no executor is configured.
-     */
-    private byte[] drainCommitMetadata(TaskInfo info) {
-        org.pangrova.worker.write.NativeWriteExecutor executor = writeExecutor;
-        if (executor == null) {
-            LOG.warn("event=collect_write_result_no_executor taskId={}", info.taskId());
-            return null;
-        }
-        SubmitTaskRequest req = info.request();
-        String taskId = req != null
-                ? req.taskRequest().getAttempt().getTaskId() : info.taskId();
-        byte[] metadata = executor.drainCommitMetadataForTask(taskId);
-        LOG.debug("event=collect_write_result_drained taskId={} bytes={}",
-                taskId, metadata.length);
-        return metadata;
     }
 
     private void logStatusReport(TaskInfo info, String state, long seq) {

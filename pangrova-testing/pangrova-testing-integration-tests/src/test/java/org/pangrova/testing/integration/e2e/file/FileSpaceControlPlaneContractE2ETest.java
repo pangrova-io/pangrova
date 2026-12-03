@@ -14,7 +14,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.UUID;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -24,6 +23,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.StreamingOutput;
 import org.junit.jupiter.api.BeforeEach;
+import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -72,15 +72,11 @@ class FileSpaceControlPlaneContractE2ETest {
 
     @BeforeEach
     void setUp() throws Exception {
-        var source = new org.postgresql.ds.PGSimpleDataSource();
-        source.setURL(POSTGRES.getJdbcUrl());
-        source.setUser(POSTGRES.getUsername());
-        source.setPassword(POSTGRES.getPassword());
-        String schema = "file_issuer_" + UUID.randomUUID().toString().replace("-", "");
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        source.setCurrentSchema(schema);
+        var administrator = new org.postgresql.ds.PGSimpleDataSource();
+        administrator.setURL(POSTGRES.getJdbcUrl());
+        administrator.setUser(POSTGRES.getUsername());
+        administrator.setPassword(POSTGRES.getPassword());
+        var source = PostgresTestDatabases.create(administrator, "file_issuer");
         org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner.migrate(source);
         var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source);
 

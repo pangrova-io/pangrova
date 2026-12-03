@@ -48,7 +48,7 @@ class MetadataTagOperationsTest {
                 name -> new CatalogDeploymentIdentity(descriptor.incarnationId(), descriptor.revision()),
                 new TableControlSettings(true, true, Set.of()));
         catalogs.setTableControlService(control);
-        catalogs.setGovernanceBindingStore(new PostgresTablePolicyRepository(source));
+        catalogs.setTablePolicyRepository(new PostgresTablePolicyRepository(source));
         tags = new ColumnTagAuthority(catalogs.tableGovernance());
         create("orders");
         create("customers");
@@ -197,7 +197,7 @@ class MetadataTagOperationsTest {
     }
 
     private org.pangrova.table.api.ownership.TableControlRecord current(QualifiedTableRef table) {
-        return catalogs.tableGovernance().requireBindable(table.catalog(), table.schema(), table.table());
+        return catalogs.tableGovernance().requireAssignableTable(table.catalog(), table.schema(), table.table());
     }
 
     private void create(String table) {

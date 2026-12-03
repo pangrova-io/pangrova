@@ -9,7 +9,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import org.testcontainers.containers.GenericContainer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -91,10 +93,10 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
                 }
             })) {
                 var managed = managed(objects, managedBucket);
-                var stager = new S3VersionedCopyStager(overwriteAfterHead, managed,
+                var stager = new VersionedCopyStager(managed,
                         temporaryDirectory.resolve("drafts"), 1024);
 
-                var result = stager.stage(profile(bucket),
+                var result = stager.stage(S3ObjectStoreAccessor.forScopedClient(overwriteAfterHead, profile(bucket)), profile(bucket),
                         "s3://" + bucket + "/data/part.parquet", "tenant-one", budget());
 
                 assertThat(replaced.get()).isTrue();
@@ -115,14 +117,14 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             objects.createBucket(request -> request.bucket(bucket));
             objects.putObject(request -> request.bucket(bucket).key("data/part.parquet"),
                     RequestBody.fromBytes(new byte[] {1, 2, 3}));
-            var stager = new S3VersionedCopyStager(objects,
+            var stager = new VersionedCopyStager(
                     managed(objects, bucket),
                     temporaryDirectory.resolve("drafts"), 1024);
 
-            assertThatThrownBy(() -> stager.stage(profile(bucket),
+            assertThatThrownBy(() -> stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket),
                     "s3://" + bucket + "/data/part.parquet", "tenant-one", budget()))
                     .isInstanceOf(IOException.class)
-                    .hasMessageContaining("non-null object version");
+                    .hasMessageContaining("exact COPY source version");
         }
     }
 
@@ -137,12 +139,12 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             String version = objects.putObject(request -> request.bucket(bucket)
                     .key("data/part.parquet"), RequestBody.fromBytes(bytes)).versionId();
             var managed = managed(objects, managedBucket);
-            var stager = new S3VersionedCopyStager(objects, managed,
+            var stager = new VersionedCopyStager(managed,
                     temporaryDirectory.resolve("drafts"), 1024);
             String url = "s3://" + bucket + "/data/part.parquet";
 
-            var first = stager.stage(profile(bucket), url, "tenant-one", budget());
-            var second = stager.stage(profile(bucket), url, "tenant-one", budget());
+            var first = stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket), url, "tenant-one", budget());
+            var second = stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket), url, "tenant-one", budget());
 
             assertThat(first).isEqualTo(second);
             assertThat(first.sourceVersionId()).isEqualTo(version);
@@ -164,9 +166,9 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
                     .key("data/part.parquet"), RequestBody.fromBytes(bytes)).versionId();
             var managed = managed(objects, managedBucket);
             String url = "s3://" + bucket + "/data/part.parquet";
-            var first = new S3VersionedCopyStager(objects, managed,
+            var first = new VersionedCopyStager(managed,
                     temporaryDirectory.resolve("first-draft"), 1024)
-                    .stage(profile(bucket), url, "tenant-one", budget());
+                    .stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket), url, "tenant-one", budget());
             assertThat(first.sourceVersionId()).isEqualTo(version);
             assertThat(first.managedObjectUri()).isEqualTo("s3://" + managedBucket + "/" + managedKey(first));
 
@@ -175,7 +177,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             assertThatThrownBy(() -> objects.headObject(request -> request.bucket(bucket)
                     .key("data/part.parquet"))).isInstanceOf(RuntimeException.class);
 
-            var restarted = new S3VersionedCopyStager(objects, managed,
+            var restarted = new VersionedCopyStager(managed,
                     temporaryDirectory.resolve("retry-draft"), 1024);
             assertThat(restarted.resume(profile(bucket), url, "tenant-one", first, budget())).isEqualTo(first);
             Path verifiedPath;
@@ -186,7 +188,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             assertThat(verifiedPath).doesNotExist();
             assertThatThrownBy(() -> restarted.resume(profile(bucket), url, "tenant-two", first, budget()))
                     .isInstanceOf(AccessDeniedException.class);
-            var redirected = new S3VersionedCopyStager.StagedSource(first.profileName(),
+            var redirected = new VersionedCopyStager.StagedSource(first.profileName(),
                     first.sourceUrl(), first.sourceVersionId(),
                     "s3://" + bucket + "/" + managedKey(first), first.tenantScope(),
                     first.contentSha256(), first.contentSize());
@@ -208,10 +210,10 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             objects.putObject(request -> request.bucket(bucket).key("data/part.parquet"),
                     RequestBody.fromBytes(original));
             var managed = managed(objects, managedBucket);
-            var stager = new S3VersionedCopyStager(objects, managed,
+            var stager = new VersionedCopyStager(managed,
                     temporaryDirectory.resolve("drafts"), 1024);
             String url = "s3://" + bucket + "/data/part.parquet";
-            var staged = stager.stage(profile(bucket), url, "tenant-one", budget());
+            var staged = stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket), url, "tenant-one", budget());
             String key = managedKey(staged);
             objects.putObject(PutObjectRequest.builder().bucket(managedBucket).key(key)
                     .serverSideEncryption(ServerSideEncryption.AES256)
@@ -219,7 +221,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
                             "content-length", Long.toString(staged.contentSize())))
                     .build(), RequestBody.fromBytes(corrupted));
 
-            assertThatThrownBy(() -> stager.stage(profile(bucket), url, "tenant-one", budget()))
+            assertThatThrownBy(() -> stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket), url, "tenant-one", budget()))
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("byte integrity verification");
             assertThatThrownBy(() -> stager.resume(profile(bucket), url, "tenant-one", staged, budget()))
@@ -240,10 +242,10 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             objects.createBucket(request -> request.bucket(managedBucket));
             objects.putObject(request -> request.bucket(bucket).key("data/part.parquet"),
                     RequestBody.fromBytes(new byte[5]));
-            var stager = new S3VersionedCopyStager(objects, managed(objects, managedBucket),
+            var stager = new VersionedCopyStager(managed(objects, managedBucket),
                     temporaryDirectory.resolve("drafts"), 4);
 
-            assertThatThrownBy(() -> stager.stage(profile(bucket),
+            assertThatThrownBy(() -> stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket),
                     "s3://" + bucket + "/data/part.parquet", "tenant-one", budget()))
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("exceeds the staging limit");
@@ -257,13 +259,13 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             createVersionedBucket(objects, bucket);
             objects.putObject(request -> request.bucket(bucket).key("private/part.parquet"),
                     RequestBody.fromBytes(new byte[] {1}));
-            var stager = new S3VersionedCopyStager(objects, managed(objects, bucket),
+            var stager = new VersionedCopyStager(managed(objects, bucket),
                     temporaryDirectory.resolve("drafts"), 1024);
 
-            assertThatThrownBy(() -> stager.stage(profile(bucket),
+            assertThatThrownBy(() -> stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket),
                     "s3://" + bucket + "/private/part.parquet", "tenant-one", budget()))
                     .isInstanceOf(AccessDeniedException.class);
-            assertThatThrownBy(() -> stager.stage(profile(bucket),
+            assertThatThrownBy(() -> stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket),
                     "s3://" + bucketName() + "/data/part.parquet", "tenant-one", budget()))
                     .isInstanceOf(AccessDeniedException.class);
         }
@@ -280,8 +282,8 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             objects.putObject(request -> request.bucket(bucket).key("data/part.parquet"),
                     RequestBody.fromBytes(bytes));
             String url = "s3://" + bucket + "/data/part.parquet";
-            var staged = new S3VersionedCopyStager(objects, managed(objects, managedBucket),
-                    temporaryDirectory.resolve("stage"), 1024).stage(profile(bucket), url, "tenant-one", budget());
+            var staged = new VersionedCopyStager(managed(objects, managedBucket),
+                    temporaryDirectory.resolve("stage"), 1024).stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket), url, "tenant-one", budget());
             var gets = new java.util.concurrent.atomic.AtomicInteger();
             var owner = new java.util.concurrent.atomic.AtomicReference<VerifiedLocalCopySource>();
             try (S3Client counted = client(new ExecutionInterceptor() {
@@ -295,7 +297,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
                     }
                 }
             })) {
-                var stager = new S3VersionedCopyStager(objects, managed(counted, managedBucket),
+                var stager = new VersionedCopyStager(managed(counted, managedBucket),
                         temporaryDirectory.resolve("native"), 1024);
                 var denied = new CopyTaskReadBudget(0);
                 assertThatThrownBy(() -> stager.materialize(profile(bucket), url, "tenant-one", staged,
@@ -304,7 +306,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
                 assertThat(gets.get()).isZero();
                 assertThat(denied.requestedBytes()).isZero();
                 assertThatThrownBy(() -> managed(counted, managedBucket).open(new BlobObjectId(staged.tenantScope(),
-                        staged.contentSha256(), 0), denied::reserve))
+                        Sha256Digests.sha256Hex(new byte[0]), 0), denied::reserve))
                         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("positive byte range");
                 assertThat(gets.get()).isZero();
                 var accepted = new CopyTaskReadBudget(bytes.length);
@@ -334,10 +336,10 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
             createVersionedBucket(objects, bucket);
             objects.createBucket(request -> request.bucket(managedBucket));
             objects.putObject(request -> request.bucket(bucket).key("data/part.parquet"), RequestBody.fromBytes(bytes));
-            var stager = new S3VersionedCopyStager(objects, managed(objects, managedBucket),
+            var stager = new VersionedCopyStager(managed(objects, managedBucket),
                     temporaryDirectory.resolve("private-inputs"), 1024);
             String url = "s3://" + bucket + "/data/part.parquet";
-            var proof = stager.stage(profile(bucket), url, "tenant-one", budget());
+            var proof = stager.stage(S3ObjectStoreAccessor.forScopedClient(objects, profile(bucket)), profile(bucket), url, "tenant-one", budget());
             objects.putObject(PutObjectRequest.builder().bucket(managedBucket).key(managedKey(proof))
                     .serverSideEncryption(ServerSideEncryption.AES256)
                     .metadata(Map.of("sha256", proof.contentSha256(), "content-length", Long.toString(bytes.length)))
@@ -353,7 +355,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
         }
     }
 
-    private static String managedKey(S3VersionedCopyStager.StagedSource staged) {
+    private static String managedKey(VersionedCopyStager.StagedSource staged) {
         return "copy-managed/tenants/" + staged.tenantScope() + "/sha256/"
                 + staged.contentSha256().substring(0, 2) + "/" + staged.contentSha256();
     }
@@ -373,7 +375,7 @@ class S3VersionedCopyStagerMinioTest extends ContainerTestBase {
 
     private static StorageProfile profile(String bucket) {
         return new StorageProfile("versioned-source", StorageType.S3, bucket,
-                "data/", "", "us-east-1", Map.of(), Map.of());
+                "data/", "http://" + MINIO.getHost() + ":" + MINIO.getMappedPort(9000), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
     }
 
     private static S3Client client() {

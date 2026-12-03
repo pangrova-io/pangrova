@@ -50,15 +50,22 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
             int partitions, long recoveryDelayMs) throws SQLException {
         String sql = """
                 WITH admission AS MATERIALIZED (
-                    SELECT clock_timestamp() AS started, e.expires_at
-                    FROM public.execution_anchor e WHERE e.execution_id = ?
+                    SELECT clock_timestamp() AS started, e.expires_at, e.owner_id, e.owner_incarnation,
+                           e.fencing_token, a.allocation_incarnation AS instance
+                    FROM public.execution_anchor e JOIN shuffle_allocation a ON a.query_id=e.execution_id
+                    WHERE e.execution_id = ? AND a.shuffle_id = ?
                       AND NOT EXISTS (SELECT 1 FROM shuffle_cleanup_intent WHERE query_id = e.execution_id)
                 ), permit AS MATERIALIZED (
-                    SELECT started, LEAST(expires_at, started + ? * INTERVAL '1 millisecond') AS allowed_until
+                    SELECT admission.*, LEAST(expires_at, started + ? * INTERVAL '1 millisecond') AS allowed_until
                     FROM admission
                 ), reserved AS (
-                    INSERT INTO shuffle_write_intent (reservation_id, shuffle_id, object_key, recovery_after)
-                    SELECT ?::uuid, ?, ?, allowed_until + ? * INTERVAL '1 millisecond'
+                    INSERT INTO shuffle_write_intent (reservation_id,shuffle_id,object_key,admission_until,
+                            admission_allocation,admission_owner,admission_incarnation,admission_fence,recovery_after)
+                    SELECT ?::uuid, ?, ?, CASE WHEN instance IS NOT NULL THEN allowed_until END, instance,
+                           CASE WHEN instance IS NOT NULL THEN owner_id END,
+                           CASE WHEN instance IS NOT NULL THEN owner_incarnation END,
+                           CASE WHEN instance IS NOT NULL THEN fencing_token END,
+                           allowed_until + ? * INTERVAL '1 millisecond'
                     FROM permit WHERE allowed_until > started
                     RETURNING reservation_id
                 )
@@ -68,11 +75,12 @@ final class PostgresShuffleBatchStore implements ShuffleBatchStore {
         String reservation = UUID.randomUUID().toString();
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, attempt.getQueryOrJobId());
-            statement.setLong(2, ShuffleWriteSession.WINDOW_MILLIS);
-            statement.setString(3, reservation);
-            statement.setString(4, shuffleId);
-            statement.setString(5, reservationKey(shuffleId, attempt));
-            statement.setLong(6, recoveryDelayMs);
+            statement.setString(2, shuffleId);
+            statement.setLong(3, ShuffleWriteSession.WINDOW_MILLIS);
+            statement.setString(4, reservation);
+            statement.setString(5, shuffleId);
+            statement.setString(6, reservationKey(shuffleId, attempt));
+            statement.setLong(7, recoveryDelayMs);
             try (ResultSet row = statement.executeQuery()) {
                 if (!row.next()) {
                     throw new SecurityException("shuffle write admission is expired or terminally fenced");

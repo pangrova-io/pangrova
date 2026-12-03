@@ -6,7 +6,6 @@ import org.pangrova.governance.api.quality.QualityExecutionIdentity;
 import org.pangrova.governance.api.quality.DataQualityRule;
 import org.flywaydb.core.Flyway;
 
-import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -15,6 +14,7 @@ import org.pangrova.governance.api.quality.QualityCheckResult;
 import org.pangrova.governance.api.enums.Severity;
 import org.pangrova.governance.runtime.quality.RuleBasedWriteQualityGate;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import java.sql.Connection;
@@ -22,14 +22,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcQualityRuleStoreIntegrationTest extends ContainerTestBase {
 
-    private String schema;
     private PGSimpleDataSource dataSource;
 
     private static JdbcQualityRuleStore initializedStore(PGSimpleDataSource source) {
@@ -38,23 +36,8 @@ class JdbcQualityRuleStoreIntegrationTest extends ContainerTestBase {
     }
 
     @BeforeEach
-    void createIsolatedSchema() throws SQLException {
-        schema = "quality_" + UUID.randomUUID().toString().replace("-", "");
-        try (Connection connection = adminDataSource().getConnection();
-             Statement statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        dataSource = dataSource(schema);
-    }
-
-    @AfterEach
-    void dropIsolatedSchema() throws SQLException {
-        if (schema != null) {
-            try (Connection connection = adminDataSource().getConnection();
-                 Statement statement = connection.createStatement()) {
-                statement.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
-            }
-        }
+    void createIsolatedDatabase() throws SQLException {
+        dataSource = (PGSimpleDataSource) SharedPostgresContainer.isolatedDataSource("quality");
     }
 
     @Test
@@ -178,18 +161,4 @@ class JdbcQualityRuleStoreIntegrationTest extends ContainerTestBase {
                 Instant.parse("2026-01-03T00:00:00Z"), false, 10, 2, 17, "bad rows", null);
     }
 
-    private static PGSimpleDataSource adminDataSource() {
-        return dataSource(null);
-    }
-
-    private static PGSimpleDataSource dataSource(String currentSchema) {
-        PGSimpleDataSource source = new PGSimpleDataSource();
-        source.setURL(org.pangrova.testing.testkit.postgres.SharedPostgresContainer.jdbcUrl());
-        source.setUser("pangrova");
-        source.setPassword("pangrova");
-        if (currentSchema != null) {
-            source.setCurrentSchema(currentSchema);
-        }
-        return source;
-    }
 }

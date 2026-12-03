@@ -127,7 +127,7 @@ public final class CdcWriteAuthority {
                 String queryId,
                 String catalogName,
                 ConnectorSession session,
-                org.pangrova.persistence.query.api.commit.CdcSourceIdentity source) {
+                org.pangrova.connector.api.commit.CdcSourceCommitIdentity source) {
             tracker.registerWriteContext(queryId, catalogName, outputHandle, session,
                     writeBinding.toByteArray(), authorizationReceipt, allocationIntent,
                     null, source);

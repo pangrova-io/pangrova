@@ -420,6 +420,7 @@ proto::PrepareDistributedWriteResult LanceDatasetPublication::prepareWrite(
       candidate.dataset_uri() == binding.dataset_uri() && candidate.version() == binding.expected_read_version() + 1 &&
       candidate.membership_id() == request.commit_fingerprint() &&
       candidate.accepted_origin_catalog_revision() == binding.catalog().catalog_revision() &&
+      candidate.exact_revision_scope_sha256() == request.reservation().exact_revision_scope_sha256() &&
       candidate.manifest_relative_path() == request.reservation().manifest_relative_path() &&
       candidate.size_bytes() > 0 && checksum(candidate.manifest_sha256()) &&
       canonical(candidate.physical_schema_sha256()) == canonical(binding.schema_fence_sha256()) &&
@@ -436,6 +437,8 @@ proto::CleanupSourceObjectsResult LanceDatasetPublication::cleanupObjects(
     const proto::CleanupSourceObjectsRequest& request, const std::string& storageBinding) {
   validateKnownFields(request); validateSecurity(request.security()); validateCatalog(request.catalog());
   validateOwner(request.execution_owner()); validateDeadline(request.deadline_epoch_ms());
+  require(request.exact_revision_scope_sha256().empty() && request.exact_revisions_size() == 0 &&
+      !request.has_exact_receipt_sha256(), "Typed winner cleanup requires shared filesystem exact reclaim");
   require(request.objects_size() > 0 && request.objects_size() <= 512 && request.control_epoch() > 0 &&
       text(request.execution_id()) && request.commit_fingerprint().size() == 64 && request.cleanup_id().size() == 32 &&
       checksum(request.objects_sha256()), "Incomplete authoritative source cleanup");

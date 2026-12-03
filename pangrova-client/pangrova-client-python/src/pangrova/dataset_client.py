@@ -1,0 +1,398 @@
+"""Authenticated Dataset manifest discovery, page planning and exact range streaming."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from re import fullmatch
+from datetime import datetime, timezone
+from time import monotonic
+from urllib.parse import quote
+
+from .client import Client, QueryBatchStream
+from .errors import ProtocolError
+from .models import ResultEndpoint, integer, object_value, text
+from .dataset import (
+    DatasetRangeExpired,
+    DatasetRangeRequest,
+    DatasetRangeSession,
+    DatasetReadError,
+    DatasetSourceVersion,
+    DatasetVersionStatus,
+    MaterializedDatasetManifest,
+    SnapshotDatasetManifest,
+    _MAX_SOURCE_VERSIONS,
+    _canonical_source_versions,
+    _check_expiry,
+    _epoch_ms,
+    _projection,
+)
+
+_ORDER_VERSION = "artifact-manifest-order-v1"
+_MAX_PAGE_OBJECTS = 256
+_MAX_PAGE_BYTES = 64 * 1024 * 1024
+_MAX_BATCH_ROWS = 65_536
+_MAX_BATCH_BYTES = 64 * 1024 * 1024
+
+
+def _component(value: str) -> str:
+    if (type(value) is not str or not value.strip() or value in (".", "..")
+            or any(c in "/\\?#" or ord(c) < 32 or ord(c) == 127 for c in value)):
+        raise ValueError("dataset identifier must be one nonempty path component")
+    return quote(value, safe="")
+
+
+def _version_path(catalog: str, schema: str, name: str, version: int) -> str:
+    if type(version) is not int or version <= 0:
+        raise ValueError("dataset version must be a positive integer")
+    return "/v1/training-datasets/" + "/".join(_component(x) for x in (catalog, schema, name)) + f"/versions/{version}"
+
+
+def _source_versions(response: dict) -> tuple[DatasetSourceVersion, ...]:
+    # Every current public lifecycle response must include its enrolled
+    # authorized source set, even before publication or after retirement.
+    wire = response.get("sourceVersions")
+    if not isinstance(wire, list) or not 1 <= len(wire) <= _MAX_SOURCE_VERSIONS:
+        raise ProtocolError("Dataset source versions must be a bounded nonempty list")
+    try:
+        versions = []
+        for item in wire:
+            if not isinstance(item, dict) or set(item) != {"sourceId", "format", "snapshot"}:
+                raise ValueError("Invalid Dataset source version fields")
+            versions.append(DatasetSourceVersion(item["sourceId"], item["format"], item["snapshot"]))
+        return _canonical_source_versions(versions)
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("Invalid Dataset source version set") from exc
+
+
+def get_dataset_version_status(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
+    """Inspect any retained lifecycle state, including pending/failed/retired versions."""
+    _, response = client._request_json("GET", _version_path(catalog, schema, name, version))
+    if (response.get("catalog"), response.get("schema"), response.get("name"), response.get("version")) != (
+        catalog, schema, name, version
+    ) or type(response.get("version")) is not int:
+        raise ProtocolError("Dataset identity differs from requested version")
+    state = response.get("state")
+    if state not in ("DEFINED", "PUBLISHING", "PUBLISHED", "FAILED", "RETIRING", "RETIRED"):
+        raise ProtocolError("Unknown Dataset lifecycle state")
+    strategy, capability = response.get("readStrategy"), response.get("readCapability")
+    if (strategy, capability) not in (("SNAPSHOT", "SNAPSHOT_SQL"), ("MATERIALIZED", "MATERIALIZED_RANGE")):
+        raise ProtocolError("Unknown Dataset read strategy or capability")
+    manifest, schema_digest = response.get("manifestSha256"), response.get("schemaSha256")
+    if (not isinstance(schema_digest, str) or fullmatch(r"[0-9a-f]{64}", schema_digest) is None
+            or (manifest is not None and (not isinstance(manifest, str) or fullmatch(r"[0-9a-f]{64}", manifest) is None))
+            or (state == "PUBLISHED" and manifest is None)):
+        raise ProtocolError("Invalid Dataset manifest or schema digest")
+    if not isinstance(response.get("columns"), list):
+        raise ProtocolError("Dataset columns must be ordered names")
+    try:
+        columns = _projection(response["columns"])
+        retention = integer(response.get("retentionUntilEpochMs"), "Dataset retention")
+        _epoch_ms(retention, "Dataset retention")
+    except (TypeError, ValueError) as exc:
+        raise ProtocolError("Invalid Dataset columns or retention") from exc
+    order, epoch, counts = response.get("orderVersion"), response.get("epoch"), response.get("splitRowCounts")
+    generation, job = response.get("generation"), response.get("jobId")
+    rows = None
+    if strategy == "SNAPSHOT":
+        if any(value is not None for value in (order, epoch, counts, generation, job)):
+            raise ProtocolError("Logical snapshot cannot advertise materialized row order or objects")
+    else:
+        if order != _ORDER_VERSION or type(epoch) is not int or epoch != 0:
+            raise ProtocolError("Unsupported dataset manifest ordering contract")
+        if counts is not None:
+            if not isinstance(counts, dict) or set(counts) != {"all"}:
+                raise ProtocolError("Expected all Dataset row count")
+            rows = integer(counts["all"], "Dataset row count")
+            if rows < 0:
+                raise ProtocolError("Invalid Dataset row count")
+        if any(value is not None and (not isinstance(value, str) or not value.strip()) for value in (generation, job)):
+            raise ProtocolError("Invalid Dataset generation identity")
+        if state == "PUBLISHED" and (rows is None or generation is None or job is None):
+            raise ProtocolError("Published materialization lacks complete generation metadata")
+    return DatasetVersionStatus(catalog, schema, name, version, state, strategy, capability, manifest,
+                                schema_digest, columns, retention, _source_versions(response),
+                                row_count=rows, order_version=order, generation=generation, job_id=job)
+
+
+def _published(client: Client, catalog: str, schema: str, name: str, version: int) -> DatasetVersionStatus:
+    status = get_dataset_version_status(client, catalog, schema, name, version)
+    if status.state != "PUBLISHED":
+        raise ProtocolError("Dataset version is not published")
+    return status
+
+
+def get_snapshot_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> SnapshotDatasetManifest:
+    """Load one logical Dataset reference, not an ordered materialized range."""
+    status = _published(client, catalog, schema, name, version)
+    if status.read_strategy != "SNAPSHOT":
+        raise ProtocolError("Dataset is not a logical snapshot")
+    manifest = SnapshotDatasetManifest(catalog, schema, name, version, status.manifest_sha256,
+                                       status.schema_sha256, status.columns, status.retention_until_epoch_ms)
+    _check_expiry(manifest.retention_until)
+    return manifest
+
+
+def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> MaterializedDatasetManifest:
+    """Load an explicitly versioned ordered materialization, never a mutable latest alias."""
+    status = _published(client, catalog, schema, name, version)
+    if status.read_strategy != "MATERIALIZED":
+        raise ProtocolError("Dataset is not an ordered materialization")
+    manifest = MaterializedDatasetManifest(catalog, schema, name, version, status.manifest_sha256,
+        status.schema_sha256, status.order_version, status.columns, status.row_count, status.retention_until_epoch_ms)
+    _check_expiry(manifest.retention_until)
+    return manifest
+
+
+@contextmanager
+def _open_dataset_query_stream(client: Client, read_id: str, endpoint_wire: dict,
+                               expires: datetime) -> Iterator[QueryBatchStream]:
+    """Use the existing admitted query authority for either Dataset read strategy."""
+    _check_expiry(expires)
+    endpoint = ResultEndpoint.from_wire(endpoint_wire)
+    remaining = min(client.query_timeout, (expires - datetime.now(timezone.utc)).total_seconds())
+    if remaining <= 0:
+        raise DatasetRangeExpired("Dataset read expired before Flight open")
+    # readId is the server's exact ordinary query execution. These receipts do
+    # not carry a signed HA owner route: never invent one, follow a replacement
+    # ingress, or replay a consumed Flight result after owner unavailability.
+    query = client.resume_query({"query_id": read_id, "state": "RUNNING",
+                                 "result_disposition": "STREAM", "result_endpoint": endpoint_wire})
+    deadline = monotonic() + remaining
+    with client.open_result(endpoint, timeout=remaining) as flight:
+        _check_expiry(expires)
+        with QueryBatchStream(query, flight, deadline, None) as stream:
+            yield stream
+
+
+@contextmanager
+def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest) -> Iterator[QueryBatchStream]:
+    """Stream the full defined snapshot projection through an ordinary SQL query.
+
+    No stable row count/order or ordinal resume is implied. The current ingress
+    must confirm terminal query success after Flight EOF. No fabricated HA route
+    ticket, automatic retry or fallback to a new snapshot is used.
+    """
+    _check_expiry(manifest.retention_until)
+    path = _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version)
+    _, response = client._request_json("POST", path + "/open-snapshot",
+                                      body={"manifestSha256": manifest.manifest_sha256})
+    read_id = text(response.get("readId"), "dataset read ID")
+    close_path = "/v1/training-datasets/reads/" + _component(read_id)
+    primary = None
+    try:
+        if response.get("manifestSha256") != manifest.manifest_sha256:
+            raise ProtocolError("Snapshot read receipt differs from the immutable manifest")
+        try:
+            expires = _epoch_ms(integer(response.get("admissionDeadlineEpochMs"), "snapshot read deadline"),
+                                "snapshot read deadline")
+        except ValueError as exc:
+            raise ProtocolError("Invalid snapshot read deadline") from exc
+        if expires > manifest.retention_until:
+            raise ProtocolError("Snapshot read deadline exceeds immutable retention")
+        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
+            if tuple(stream.schema.names) != manifest.columns:
+                raise ProtocolError("Snapshot result schema differs from the defined projection")
+            yield stream
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            client._request_json("DELETE", close_path, accepted=(204,))
+        except Exception as cleanup:
+            if primary is None or isinstance(primary, GeneratorExit):
+                raise
+            raise primary from cleanup
+
+
+def _wire_range(request: DatasetRangeRequest) -> dict:
+    identity = request.manifest
+    if identity.order_version != _ORDER_VERSION:
+        raise ValueError("Only the published all split and immutable order version are supported in phase one")
+    return {
+        "catalog": identity.catalog, "schema": identity.schema, "name": identity.name,
+        "version": identity.version, "manifestSha256": identity.manifest_sha256,
+        "split": "all", "epoch": 0, "orderVersion": identity.order_version,
+        "start": request.start, "stop": request.stop, "columns": list(request.columns),
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetPage:
+    """The immutable prefix and full referenced storage bytes of one page."""
+
+    request: DatasetRangeRequest
+    full_object_bytes: int
+    object_count: int
+
+
+def next_dataset_page(client: Client, request: DatasetRangeRequest) -> DatasetPage:
+    """Plan one bounded page in a logical shard without opening a read lease.
+
+    The Coordinator chooses deterministic immutable manifest segment boundaries
+    using full object sizes, count and admitted storage limits. No raw object
+    URI, version identity or Flight ticket is part of this metadata exchange.
+    """
+    body = _wire_range(request)
+    _check_expiry(request.manifest.retention_until)
+    _, response = client._request_json("POST", "/v1/training-datasets/next-page", body=body)
+    if set(response) != {"range", "pageStop", "fullObjectBytes", "objectCount"}:
+        raise ProtocolError("Dataset page planner returned invalid metadata fields")
+    echo = object_value(response.get("range"), "dataset page request echo")
+    if echo != body or any(type(echo.get(field)) is not int for field in ("version", "epoch", "start", "stop")):
+        raise ProtocolError("Dataset page receipt differs from the exact immutable range")
+    page_stop = integer(response.get("pageStop"), "dataset page stop")
+    full_bytes = integer(response.get("fullObjectBytes"), "dataset page full object bytes")
+    object_count = integer(response.get("objectCount"), "dataset page object count")
+    if not request.start < page_stop <= request.stop:
+        raise ProtocolError("Dataset page does not make contiguous progress within its logical range")
+    if not 0 < full_bytes <= _MAX_PAGE_BYTES or not 0 < object_count <= _MAX_PAGE_OBJECTS:
+        raise ProtocolError("Dataset page exceeds the immutable storage metadata bounds")
+    _check_expiry(request.manifest.retention_until)
+    return DatasetPage(replace(request, stop=page_stop), full_bytes, object_count)
+
+
+def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeRequest, expires: datetime):
+    """Verify the transport page itself, including direct SDK callers.
+
+    Earlier delivered batches cannot be recalled after a later failure. The
+    final batch is withheld until clean EOF proves the exact page cardinality
+    and the authoritative live query confirms FINISHED. This iterator retains
+    only the current Arrow batch and the final EOF/status probe.
+    """
+    position = request.start
+    while position < request.stop:
+        _check_expiry(expires)
+        try:
+            batch = next(stream)
+        except StopIteration as error:
+            raise DatasetReadError("dataset stream ended before the exact requested range") from error
+        _check_expiry(expires)
+        rows = batch.num_rows
+        retained = batch.get_total_buffer_size()
+        if type(rows) is not int or not 0 < rows <= _MAX_BATCH_ROWS:
+            raise DatasetReadError("dataset batch row count is empty, invalid or exceeds its bound")
+        if type(retained) is not int or not 0 <= retained <= _MAX_BATCH_BYTES:
+            raise DatasetReadError("dataset batch exceeds its byte bound")
+        if tuple(batch.schema.names) != request.columns:
+            raise DatasetReadError("dataset batch schema differs from the exact projection order")
+        end = position + rows
+        if end > request.stop:
+            raise DatasetReadError("dataset stream exceeds the exact requested range")
+        if end == request.stop:
+            try:
+                next(stream)
+            except StopIteration:
+                terminal = stream.terminal_status
+                if terminal is None or terminal.state != "FINISHED":
+                    raise DatasetReadError("dataset stream lacks confirmed successful terminal EOF")
+            else:
+                raise DatasetReadError("dataset stream contains extra rows after the requested range")
+            _check_expiry(expires)
+        yield batch
+        position = end
+
+
+@contextmanager
+def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator[DatasetRangeSession]:
+    """Open exactly one admitted page; own its receipt until idempotent close.
+
+    Direct callers receive streaming bounded batches; the last one is not
+    exposed until exact cardinality, clean Flight EOF and the exact query's
+    terminal FINISHED status are verified. A successful DELETE acknowledges
+    close/cancel intent; physical Worker drain
+    remains the server's responsibility. No request or expired ticket is retried.
+    """
+    body = _wire_range(request)
+    _check_expiry(request.manifest.retention_until)
+    _, response = client._request_json("POST", "/v1/training-datasets/open-range", body=body)
+    # Once an ID has been returned, release that exact read even if its other
+    # receipt fields are malformed or the Flight stream cannot be opened.
+    read_id = text(response.get("readId"), "dataset read ID")
+    close_path = "/v1/training-datasets/reads/" + _component(read_id)
+    primary = None
+    try:
+        echo = object_value(response.get("range"), "dataset range echo")
+        if echo != body or any(type(echo.get(field)) is not int for field in ("version", "epoch", "start", "stop")):
+            raise ProtocolError("Dataset read receipt differs from the exact immutable range")
+        try:
+            expires = _epoch_ms(integer(response.get("expiresAtEpochMs"), "dataset read expiry"), "dataset read expiry")
+        except ValueError as exc:
+            raise ProtocolError("Invalid dataset read expiry") from exc
+        if expires > request.manifest.retention_until:
+            raise ProtocolError("Dataset read expiry exceeds immutable manifest retention")
+        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
+            if tuple(stream.schema.names) != request.columns:
+                raise ProtocolError("Dataset result schema differs from the exact projection")
+            yield DatasetRangeSession(request, expires, _verified_page_batches(stream, request, expires))
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            client._request_json("DELETE", close_path, accepted=(204,))
+        except Exception as cleanup:
+            # On primary failure preserve both the original error and failed
+            # close. GeneratorExit is invisible to callers of generator.close(),
+            # so a failed cleanup must explicitly surface on that path instead.
+            if primary is None or isinstance(primary, GeneratorExit):
+                raise
+            raise primary from cleanup
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetClientReader:
+    """Process-local Client factory for paged reads.
+
+    Supply a callable that builds a fresh Client for each page (and
+    obtains current authorization locally). Never serialize a live Client or
+    an old read token.
+    """
+
+    client_factory: Callable[[], Client]
+
+    @contextmanager
+    def __call__(self, request: DatasetRangeRequest) -> Iterator[DatasetRangeSession]:
+        with self.client_factory() as client:
+            page = next_dataset_page(client, request)
+            with open_dataset_range(client, page.request) as session:
+                yield session
+
+@contextmanager
+def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRangeRequest):
+    """Read a logical range as verified contiguous pages and Arrow batches.
+
+    Each result is (start, stop, batch) in immutable global ordinal order.
+    Consumers persist their own next ordinal after consuming a batch. No
+    training topology, checkpoint or automatic retry is managed here.
+    """
+    reader = DatasetClientReader(client_factory)
+
+    def batches():
+        position = request.start
+        while position < request.stop:
+            with reader(replace(request, start=position)) as session:
+                for batch in session.batches:
+                    end = position + batch.num_rows
+                    yield position, end, batch
+                    position = end
+                if position != session.request.stop:
+                    raise DatasetReadError("dataset page did not cover its exact range")
+
+    stream = batches()
+    primary = None
+    try:
+        yield stream
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            stream.close()
+        except Exception as cleanup:
+            if primary is None or isinstance(primary, GeneratorExit):
+                raise
+            if cleanup is not primary:
+                raise primary from cleanup

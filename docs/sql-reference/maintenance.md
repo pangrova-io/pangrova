@@ -11,15 +11,19 @@ Maintenance syntax and catalog procedures have different execution paths.
 
 | Surface | Default behavior |
 |---|---|
-| `COMPACT` / `OPTIMIZE` / `VACUUM` | Registered and executed through `ControlledTableMaintenance`: ACTIVE LINKED/MANAGED records only, policy-checked, under a distributed lease |
+| `COMPACT` / `OPTIMIZE` / `VACUUM` | Routed through `ControlledTableMaintenance`: ACTIVE LINKED/MANAGED records only, policy-checked, under a distributed lease. Connector-specific physical cleanup is not production-qualified. |
 | Automatic scan | Maintenance leader only; scans ACTIVE LINKED/MANAGED records, runs due policy operations, records `AUTOMATIC` history |
 | `ANALYZE` | Collects connector statistics for ACTIVE LINKED/MANAGED tables and persists them against the stable table ID and observed version |
 | Catalog-qualified `CALL` | Enforces ownership, maintenance policy, identity and a distributed lease before connector execution |
 | Clustering / `RECLUSTER` | Bounded Iceberg v2 rewrite through the controlled maintenance path |
 
-**A successful standalone maintenance response does not prove that maintenance ran.**
-Every statement either executes a policy-authorized connector operation or fails
-explicitly. OBSERVED tables are rejected before the connector is touched, LINKED
+**A successful standalone maintenance response does not prove complete physical cleanup.**
+Admission rejects unsupported or unauthorized operations before connector execution.
+The current Iceberg orphan-cleanup path can report procedure success after an
+individual file deletion failed; counts describe the observed outcome, not a
+complete exact-version deletion receipt. Do not qualify physical reclamation for
+production until exact ownership, reachability and drain are independently proven.
+OBSERVED tables are rejected before the connector is touched, LINKED
 tables run only operations enabled by their policy, and OBSERVED/LINKED tables
 cannot be written or dropped through Pangrova. Procedure availability and
 semantics depend on the connector, authenticated context, and storage configuration.
@@ -41,7 +45,10 @@ in this order:
 Due-ness is measured from the last terminal run (success, failure, or skip) for
 that operation, so a failed destructive operation is not retried on every scan.
 MANAGED tables inherit the ownership defaults (all three operations); LINKED
-tables run only what ADOPT explicitly authorized.
+tables run only what ADOPT explicitly authorized. Those defaults describe the
+implementation, not safe physical-reclamation qualification. Review the
+maintenance policy before deployment; the current orphan-cleanup path is not a
+production-qualified exact-version collector.
 
 Automatic runs use the same `ControlledTableMaintenance` path as a manual
 statement: distributed lease keyed by `table_id`, identity fence, double version
@@ -55,6 +62,7 @@ Maintenance requires matching physical identity evidence before and after the
 connector operation. A same-name replacement quarantines the old control record
 even if its reported version is unchanged. Rejection before the connector runs
 is `SKIPPED`; a failed identity check after execution begins is `FAILED`.
+These control-plane statuses do not independently prove physical file release.
 
 `expire_snapshots` arguments are format-specific. Iceberg receives the retain
 count plus a time horizon computed from `snapshot_retention`; Paimon receives the
@@ -70,6 +78,8 @@ automatic maintenance.
 
 Iceberg compaction validates its rewrite against the snapshot used for planning.
 A concurrent delete that affects a file selected for rewrite invalidates the attempt.
+This does not establish all delete-file modes or distributed rewrite
+qualification; see the connector's feature boundaries.
 
 ### COMPACT TABLE
 
@@ -93,8 +103,11 @@ OPTIMIZE prod.analytics.orders;
 
 ### VACUUM TABLE
 
-Runs orphan-file cleanup using the policy's orphan-file age. It does not expire
-snapshots; use an explicitly authorized connector procedure for snapshot expiration.
+Routes to connector orphan-file cleanup using the policy's orphan-file age; it
+does not expire snapshots. Age and path enumeration are not enough to prove
+exact physical reclamation. The current implementation is not qualified for
+production physical deletion; keep unsupported or uncertain cleanup outside a
+production acceptance claim.
 
 ```sql
 VACUUM prod.analytics.events;
@@ -183,15 +196,61 @@ table records a successful run without publishing a snapshot.
 RECLUSTER TABLE prod.analytics.events;
 ```
 
-**Planned partition filtering:**
+**Partition filtering (qualified Iceberg v2 shapes):**
 
-The task component rejects a `WHERE` predicate until it can bind and publish
-a constrained connector rewrite.
+The connector admits exact constraints on current identity partition columns:
+typed equality, `IS NULL`, and ordered integer, long, date, decimal or
+timezone-free microsecond TIMESTAMP bounds (`<`, `<=`, `>`, `>=`, or `BETWEEN`).
+Conjunctions may use at most one lower and one upper bound per column. Identity
+timestamps retain exact signed microseconds, including pre-epoch values. A
+non-null timestamp identity predicate can be combined with other qualified
+identity terms; it cannot be mixed with transformed-range scopes.
+
+A DATE or timezone-free microsecond TIMESTAMP source with a single Iceberg
+year, month or day transform also supports a nonempty half-open interval
+(`>=` and `<`, with matching typed literals) when both bounds are exactly
+aligned to that transform. The actual SDK must prove
+identical strict and inclusive partition cutoffs. Negative historical transformed
+ranges, non-aligned bounds, conservative historical projections, other transforms,
+and timezone-bearing or nanosecond timestamp predicates fail closed. Hour
+transforms are not admitted because their integer partition values can wrap
+across the supported timestamp domain. For example, on a table partitioned by
+`MONTH(event_date)`:
 
 ```sql
 RECLUSTER TABLE prod.analytics.events
-WHERE event_time >= TIMESTAMP '2024-06-01 00:00:00';
+WHERE event_date >= DATE '2024-06-01'
+  AND event_date < DATE '2024-07-01';
+
+-- For a table partitioned by DAY(event_time):
+RECLUSTER TABLE prod.analytics.events
+WHERE event_time >= TIMESTAMP '2024-06-01 00:00:00'
+  AND event_time < TIMESTAMP '2024-06-02 00:00:00';
+
+-- For an identity partition on event_time:
+RECLUSTER TABLE prod.analytics.events
+WHERE event_time >= TIMESTAMP '1969-12-31 23:59:59.999999'
+  AND event_time <= TIMESTAMP '1970-01-01 00:00:00.000001';
 ```
+
+Only whole selected partitions are rewritten; unproved historical partition
+specs are rejected. Unmatched partitions and historical snapshots are
+unchanged. A qualified range matching no files is a successful no-op.
+
+Identity range revisions use version p2; aligned transformed DATE ranges
+use p3; aligned transformed timezone-free microsecond TIMESTAMP ranges use p4.
+Non-null timezone-free microsecond TIMESTAMP identity constraints use p5, including
+equality. The original p1 through p4 layouts remain unchanged: other equality-only
+revisions and `IS NULL` retain p1. Older Workers that do not understand a revision
+reject the attempt rather than rewriting the whole table. Bring the Coordinator and Workers to a compatible
+version before range maintenance. Before rollback, resolve all pending range
+runs using a compatible Coordinator; older Coordinators cannot confirm
+unknown revisions and leave such runs pending. The integration suite verifies
+normal independent JVM exit and recovery at the staged/unpublished and
+published/unacknowledged gaps using local Iceberg Parquet and PostgreSQL
+maintenance history and lease epochs. Abnormal termination, independent
+hosts, authenticated Worker HTTP, mixed-version rollout and cloud deployments
+remain separate release qualification.
 
 ### SHOW CLUSTERING STATUS
 
@@ -242,7 +301,7 @@ CALL prod_iceberg.compact('analytics.events');
 -- Expire snapshots within the table policy (retain at least 10 by default)
 CALL prod_iceberg.expire_snapshots('analytics.events', 10, 1704067200000);
 
--- Warm the table cache (engine-level, available for any catalog)
+-- Warm the table cache where supported by the connector
 CALL prod_iceberg.warmup_table('analytics.events');
 ```
 
@@ -250,18 +309,44 @@ CALL prod_iceberg.warmup_table('analytics.events');
 
 | Procedure | Arguments | Description |
 |-----------|-----------|-------------|
-| `compact` | `table_name` | Rewrite data files and apply deletes |
-| `expire_snapshots` | `table_name [, retain_last] [, older_than_millis] [, dry_run]` | Expire old snapshots; `retain_last` defaults to 10 |
-| `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Remove unreferenced files; the cutoff must be at least 24 hours old |
+| `compact` | `table_name` | Rewrite data files for supported delete-file modes; full distributed qualification remains open |
+| `expire_snapshots` | `table_name [, retain_last] [, older_than_millis] [, dry_run]` | Expire snapshot metadata only; `retain_last` defaults to 10 |
+| `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Candidate enumeration and existing physical cleanup path; minimum cutoff age 24 hours. Physical deletion and complete outcome reporting remain unqualified. |
 | `rewrite_manifests` | `table_name` | Compact small manifests |
+
+For a managed S3 Iceberg table with a receipt-backed JDBC publication, `COMPACT`
+and `OPTIMIZE` plan compaction using the original versions of the current
+snapshot's manifests. If the official Iceberg planner finds no work, the command
+returns zero files and zero bytes rewritten. The catalog holds the selected
+pointer through this check. The maintenance run records its tenant and original
+lease holder and epoch. Before it returns a successful result, PostgreSQL
+confirms that the same actor, run, table and unexpired lease are still active. A compaction that requires new files or a
+`rewrite_manifests` call rejects the rewrite before creating files or advancing
+the catalog pointer. Published snapshots remain readable by version. A private
+SDK compaction stage can author replacement data, manifests and metadata under
+original object-version receipts. Public SQL requires a separate atomic
+maintenance publication before it can expose those replacements. Tables without a receipt-backed publication use the SDK
+rewrite procedures shown above. For data compaction, rewritten files use the
+original planning snapshot's data sequence number so later delete files still apply.
+
+Iceberg expiration is metadata-only. Dry runs use the official SDK planner on
+an immutable observed metadata base, including retained tags, branches and
+retention defaults. A successful mutation reports the number of expired
+snapshots in the acknowledged exact metadata commit, not a later catalog read.
+Both dry run and execution return `cleanup_mode = METADATA_ONLY` and
+`deleted_file_count = 0`; no file deletion or cache-removal receipt is implied.
+The connector rejects automatic metadata-file deletion during this operation.
+Physical reclamation requires its own complete reachability and ownership
+proof; expiration does not authorize that deletion. Local Hadoop behavior and
+JDBC metadata CAS have separate qualification boundaries.
 
 **Paimon procedures:**
 
 | Procedure | Arguments | Description |
 |-----------|-----------|-------------|
 | `compact` | `table_name` | Compact table files |
-| `expire_snapshots` | `table_name [, retain_max] [, retain_min] [, dry_run]` | Expire old snapshots; defaults come from the table policy (10 snapshots by default) |
-| `remove_orphan_files` | `table_name [, older_than_ms] [, dry_run]` | Remove unreferenced files; the cutoff must be at least 24 hours old |
+| `expire_snapshots` | `table_name [, retain_max] [, retain_min] [, dry_run]` | Local SDK expiry (may remove files); defaults come from the table policy (10 snapshots by default). Dry-run snapshot counts are estimates. Exact physical reclamation remains unqualified. |
+| `remove_orphan_files` | `table_name [, older_than_ms] [, dry_run]` | Local SDK cleanup path; minimum cutoff age 24 hours. Exact-version physical reclamation is not production-qualified. |
 
 Snapshot rollback, cherry-pick, branch and tag mutation through CALL have no
 maintenance-policy contract and are rejected. Use the dedicated authorized SQL
@@ -283,9 +368,12 @@ Such a failure does not prove that the format commit rolled back: inspect the
 table state before retrying. External engines remain outside Pangrova's lease,
 so format-level concurrency checks and the LINKED version checks still apply.
 
-Destructive procedures are conservative by default and accept `dry_run = true`
-to report what would be removed without committing anything. Procedures that
-are not implemented for a connector fail with an unsupported-operation error
+Where a procedure documents a positional `dry_run` argument, it accepts a
+Boolean preview flag. Iceberg candidate counts and Paimon SDK preview results
+are non-destructive inspection, not an exact immutable deletion grant. This is
+neither named-argument syntax nor a universal maintenance option. The existing
+physical-cleanup routes require separate correctness and production qualification.
+Procedures that are not implemented for a connector fail with an unsupported-operation error
 instead of reporting a no-op success; `merge_branch`, `repair`,
 `rewrite_file_index`, `reset_consumer`, and `rescale_bucket` are currently
 unsupported on Paimon.

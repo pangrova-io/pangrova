@@ -560,5 +560,52 @@ TEST_F(LanceFilterExecutionTest, PhysicalPositionsPreserveProjectionFilterAndBat
   EXPECT_THROW(reader.lastBatchRowStart(), std::runtime_error);
 }
 
+TEST_F(LanceFilterExecutionTest, SparsePhysicalLocatorPagesRemainStableAcrossBatchBoundaries) {
+  const auto path = writeSimpleDataset(10);
+  ASSERT_EQ(partitions(path).size(), 1);  // One admitted physical locator namespace.
+  const std::string position(pangrova::velox::kPhysicalRowPositionColumnName);
+  const auto schema = ROW({"id", "name", position}, {BIGINT(), VARCHAR(), BIGINT()});
+  auto page = [&](int64_t after, int64_t count, uint32_t batch_rows) {
+    auto visible = predicate(1,
+        predicate(1, predicate(0, field(0), integer(2)), predicate(0, field(0), integer(5))),
+        predicate(0, field(0), integer(8)));
+    // Match the Java-generated shape: protected Read/Filter/Project, hidden position first,
+    // exclusive locator predicate, one ascending Sort followed immediately by bounded Fetch.
+    auto plan = filterPlan(schema, visible, {"equal", "or", "gt"});
+    auto* root = plan.mutable_relations(0)->mutable_root();
+    root->clear_names();
+    root->add_names(position);
+    root->add_names("id");
+    substrait::Rel protected_input = root->input();
+    auto* fetch = root->mutable_input()->mutable_fetch();
+    fetch->mutable_offset_expr()->mutable_literal()->set_i64(0);
+    fetch->mutable_count_expr()->mutable_literal()->set_i64(count);
+    auto* sort = fetch->mutable_input()->mutable_sort();
+    sort->add_sorts()->mutable_expr()->CopyFrom(field(0));
+    sort->mutable_sorts(0)->set_direction(substrait::SortField::SORT_DIRECTION_ASC_NULLS_LAST);
+    auto* filter = sort->mutable_input()->mutable_filter();
+    auto* projection = filter->mutable_input()->mutable_project();
+    projection->mutable_input()->CopyFrom(protected_input);
+    projection->mutable_common()->mutable_emit()->add_output_mapping(2);
+    projection->mutable_common()->mutable_emit()->add_output_mapping(0);
+    filter->mutable_condition()->CopyFrom(predicate(2, field(0), integer(after)));
+    std::vector<std::pair<int64_t, int64_t>> result;
+    for (const auto& batch : execute(path, plan, batch_rows)) {
+      DecodedVector locators(*batch->childAt(0));
+      DecodedVector ids(*batch->childAt(1));
+      for (vector_size_t row = 0; row < batch->size(); ++row) {
+        result.emplace_back(locators.valueAt<int64_t>(row), ids.valueAt<int64_t>(row));
+      }
+    }
+    return result;
+  };
+  const std::vector<std::pair<int64_t, int64_t>> first{{1, 2}, {4, 5}};
+  EXPECT_EQ(page(-1, 2, 1), first);
+  EXPECT_EQ(page(-1, 2, 3), first);
+  EXPECT_EQ(page(4, 2, 3), (std::vector<std::pair<int64_t, int64_t>>{{7, 8}}));
+  EXPECT_TRUE(page(7, 2, 1).empty());
+}
+
+
 }  // namespace
 }  // namespace pangrova::lance::test

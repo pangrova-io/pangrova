@@ -6,8 +6,17 @@ import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
+import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.table.AppendOnlyFileStoreTable;
+import org.apache.paimon.table.PrimaryKeyFileStoreTable;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.paimon.fs.PaimonColumnValueReader;
+import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.pangrova.connector.paimon.index.PaimonSnapshotAwareMetadata;
 
 import java.util.List;
 import java.util.Optional;
@@ -32,8 +41,68 @@ final class PaimonIndexCapabilities implements ConnectorIndexCapabilities {
     }
 
     @Override
-    public Optional<ColumnValueReader> getColumnValueReader() {
-        return metadata.getColumnValueReader();
+    public Optional<ColumnValueReader> getColumnValueReader(
+            ConnectorReadSelection source, List<SnapshotDataFile> requestedFiles) {
+        if (!(source.handle() instanceof PaimonTableHandle handle)
+                || source.state() != ReadSnapshotState.SNAPSHOT || source.schemaIdentity().isEmpty()
+                || handle.incrementalRange().isPresent()) {
+            return Optional.empty();
+        }
+        var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
+        if (!(table instanceof AppendOnlyFileStoreTable) && !(table instanceof PrimaryKeyFileStoreTable)) {
+            return Optional.empty();
+        }
+        var snapshot = PaimonReadBinder.validateSelected(table, handle, source.sourceIdentity());
+        if (snapshot == null || snapshot.id() != source.snapshotId().orElseThrow()) {
+            throw new IllegalStateException("Selected Paimon scalar source identity differs");
+        }
+        return Optional.of(new PaimonColumnValueReader(
+                PaimonSnapshotScanView.open(table, handle, snapshot), snapshot.id(), requestedFiles));
+    }
+
+    @Override
+    public Optional<List<SnapshotDataFile>> selectedScalarFiles(ConnectorReadSelection source) {
+        if (!(source.handle() instanceof PaimonTableHandle handle)
+                || (source.state() != ReadSnapshotState.SNAPSHOT && source.state() != ReadSnapshotState.EMPTY)
+                || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
+            return Optional.empty();
+        }
+        var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
+        if (!(table instanceof AppendOnlyFileStoreTable) && !(table instanceof PrimaryKeyFileStoreTable)) {
+            return Optional.empty();
+        }
+        if (source.state() == ReadSnapshotState.EMPTY) {
+            PaimonReadBinder.validate(catalog, source);
+            return Optional.of(List.of());
+        }
+        var snapshot = PaimonReadBinder.validateSelected(table, handle, source.sourceIdentity());
+        if (snapshot == null || snapshot.id() != source.snapshotId().orElseThrow()) {
+            throw new IllegalStateException("Selected Paimon scalar source identity differs");
+        }
+        return Optional.of(PaimonSnapshotAwareMetadata.selectedFiles(
+                PaimonSnapshotScanView.open(table, handle, snapshot), snapshot.id()));
+    }
+
+    @Override
+    public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
+        if (!(source.handle() instanceof PaimonTableHandle handle)
+                || source.physicalOwner().isEmpty()
+                || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
+                || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
+            return Optional.empty();
+        }
+        var table = PaimonReadBinder.requireSelectedTable(PaimonReadBinder.load(catalog, handle), handle);
+        // The existing empty transcript contains no independent branch token.
+        // Do not infer authority across arbitrary branch namespaces.
+        if (!"main".equals(table.snapshotManager().branch())) return Optional.empty();
+        PaimonReadBinder.validate(catalog, source);
+        return source.physicalOwner();
+    }
+
+    @Override
+    public boolean canReuseScalarMappingValues(ConnectorReadSelection prior, ConnectorReadSelection target,
+            List<SnapshotDataFile> retainedFiles) {
+        return PaimonAppendScalarReuse.proves(catalog, prior, target, retainedFiles);
     }
 
     @Override

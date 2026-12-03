@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "CanonicalTaskExecution.h"
-#include "capabilities/capability/RegisteredFunctionBinding.h"
+#include "capabilities/capability/RegisteredFunctionResolver.h"
 #include "velox/common/serialization/Serializable.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/Expressions.h"

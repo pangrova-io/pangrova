@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/velox/plan/RetrievalCandidateMemory.h"
 #include "indexing/retrieval/RetrievalFusion.h"
 
 #include "velox/core/PlanNode.h"
@@ -31,6 +32,7 @@ struct RetrievalMergeConfig {
   uint32_t max_fan_in;
   uint64_t rrf_k;
   bool physical_identity = false;
+  std::shared_ptr<RetrievalCandidateGrant> task_candidate_grant{};
 };
 
 /** Unary Native relation that globally fuses canonical candidate rows. */
@@ -97,6 +99,7 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
   facebook::velox::RowVectorPtr getOutput() override;
   void noMoreInput() override;
   bool isFinished() override;
+  void close() override;
   facebook::velox::exec::BlockingReason isBlocked(
       facebook::velox::ContinueFuture* future) override;
 
@@ -106,18 +109,41 @@ class RetrievalMergeOperator final : public facebook::velox::exec::Operator {
     facebook::velox::vector_size_t row;
   };
 
-  std::string encodeStableKey(
+  struct RetainedBatch {
+    RetainedBatch(facebook::velox::RowVectorPtr batch, RetrievalCandidateMemory& memory, uint64_t bytes)
+        : rows(std::move(batch)), memory(memory), bytes(bytes) {
+      memory.acquire(bytes);
+    }
+    ~RetainedBatch() {
+      rows.reset();
+      memory.release(bytes);
+    }
+    RetainedBatch(const RetainedBatch&) = delete;
+    RetainedBatch& operator=(const RetainedBatch&) = delete;
+    facebook::velox::RowVectorPtr rows;
+    RetrievalCandidateMemory& memory;
+    const uint64_t bytes;
+  };
+
+  struct SelectedRow {
+    std::shared_ptr<RetainedBatch> input;
+    facebook::velox::vector_size_t row;
+    double score;
+  };
+
+  retrieval::CandidateString encodeStableKey(
       const facebook::velox::RowVectorPtr& input,
-      facebook::velox::vector_size_t row) const;
+      facebook::velox::vector_size_t row);
+  void checkpoint() const;
   void materializeFusion();
   facebook::velox::RowVectorPtr buildOutputBatch(size_t begin, size_t count);
 
   const RetrievalMergeConfig config_;
-  std::vector<facebook::velox::RowVectorPtr> input_batches_;
-  std::vector<RowReference> row_references_;
-  std::vector<pangrova::retrieval::Candidate> candidates_;
-  std::vector<pangrova::retrieval::FusedCandidate> fused_;
-  uint64_t candidate_bytes_{0};
+  RetrievalCandidateMemory memory_;
+  resource::OwnerVector<std::shared_ptr<RetainedBatch>> input_batches_;
+  resource::OwnerVector<RowReference> row_references_;
+  resource::OwnerVector<retrieval::PooledCandidate> candidates_;
+  resource::OwnerVector<SelectedRow> selected_;
   size_t output_offset_{0};
   bool fusion_materialized_{false};
 };

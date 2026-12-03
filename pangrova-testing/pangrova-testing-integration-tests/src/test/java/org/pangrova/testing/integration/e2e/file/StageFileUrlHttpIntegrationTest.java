@@ -14,7 +14,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import org.eclipse.jetty.server.Server;
@@ -65,6 +64,7 @@ import org.pangrova.file.api.space.FileSpaceDefinition;
 import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.testing.testkit.E2ETest;
+import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
 import org.pangrova.worker.file.FileSpaceFileResource;
 import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 import org.pangrova.worker.http.endpoint.InternalAuthFilter;
@@ -100,15 +100,11 @@ class StageFileUrlHttpIntegrationTest {
 
     @BeforeEach
     void setup() throws Exception {
-        source = new PGSimpleDataSource();
-        source.setURL(POSTGRES.getJdbcUrl());
-        source.setUser(POSTGRES.getUsername());
-        source.setPassword(POSTGRES.getPassword());
-        String schema = "stage_url_" + UUID.randomUUID().toString().replace("-", "");
-        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        source.setCurrentSchema(schema);
+        var administrator = new PGSimpleDataSource();
+        administrator.setURL(POSTGRES.getJdbcUrl());
+        administrator.setUser(POSTGRES.getUsername());
+        administrator.setPassword(POSTGRES.getPassword());
+        source = PostgresTestDatabases.create(administrator, "stage_url");
         SchemaMigrationRunner.migrate(source);
         var tenants = new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(source);
 

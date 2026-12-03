@@ -1,6 +1,5 @@
 package org.pangrova.persistence.materialization.postgresql;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -260,7 +259,82 @@ final class JdbcMaterializationWrites {
         }
     }
 
-    static void recordCommand(Connection connection, CommandRecord record) throws SQLException {
+    static void updateObjectHeader(Connection connection, MaterializationObject object, long expectedRevision)
+            throws SQLException {
+        if (object.revision() != expectedRevision + 1) {
+            throw MaterializationException.invalidDefinition(
+                    "an updated object header must advance exactly one revision");
+        }
+        int updated;
+        try (PreparedStatement statement = connection.prepareStatement(
+                "UPDATE materialization.objects SET definition_revision=?, revision=?, "
+                        + "published_generation_id=?, state=?, refresh_mode=?, "
+                        + "incremental_strategy=?, updated_at=? "
+                        + "WHERE tenant_id=? AND object_name=? AND revision=?")) {
+            statement.setLong(1, object.definitionRevision());
+            statement.setLong(2, object.revision());
+            if (object.publishedGeneration().isPresent()) {
+                statement.setObject(3, object.publishedGeneration().orElseThrow().value());
+            } else {
+                statement.setNull(3, java.sql.Types.OTHER);
+            }
+            statement.setString(4, object.state().name());
+            statement.setString(5, object.refreshMode().name());
+            if (object.incrementalStrategy().isPresent()) {
+                statement.setString(6, object.incrementalStrategy().orElseThrow().value());
+            } else {
+                statement.setNull(6, java.sql.Types.VARCHAR);
+            }
+            setInstant(statement, 7, object.updatedAt());
+            JdbcMaterializationRows.bindObjectId(statement, 8, object.id());
+            statement.setLong(10, expectedRevision);
+            updated = statement.executeUpdate();
+        }
+        if (updated != 1) {
+            throw MaterializationException.concurrentPublication(
+                    "object header for " + object.id().canonicalName()
+                            + " is no longer at revision " + expectedRevision);
+        }
+    }
+
+    static void updateSchedule(Connection connection, Schedule schedule, long expectedVersion) throws SQLException {
+        if (schedule.version() != expectedVersion + 1) {
+            throw MaterializationException.requestRejected(
+                    "an updated schedule must advance exactly one version");
+        }
+        try (PreparedStatement statement = connection.prepareStatement(
+                     "UPDATE materialization.schedules SET target_lag_ms=?, next_due_at=?, "
+                             + "last_success_at=?, consecutive_failures=?, state=?, lease_owner=?, "
+                             + "lease_expires_at=?, version=? WHERE tenant_id=? AND object_name=? "
+                             + "AND version=?")) {
+            if (schedule.targetLag().isPresent()) {
+                statement.setLong(1, schedule.targetLag().orElseThrow().value().toMillis());
+            } else {
+                statement.setNull(1, java.sql.Types.BIGINT);
+            }
+            setNullableInstant(statement, 2, schedule.nextDueAt().orElse(null));
+            setNullableInstant(statement, 3, schedule.lastSuccessAt().orElse(null));
+            statement.setInt(4, schedule.consecutiveFailures());
+            statement.setString(5, schedule.state().name());
+            if (schedule.lease().isPresent()) {
+                statement.setString(6, schedule.lease().orElseThrow().owner());
+                setInstant(statement, 7, schedule.lease().orElseThrow().expiresAt());
+            } else {
+                statement.setNull(6, java.sql.Types.VARCHAR);
+                statement.setNull(7, java.sql.Types.TIMESTAMP_WITH_TIMEZONE);
+            }
+            statement.setLong(8, schedule.version());
+            JdbcMaterializationRows.bindObjectId(statement, 9, schedule.object());
+            statement.setLong(11, expectedVersion);
+            if (statement.executeUpdate() != 1) {
+                throw MaterializationException.concurrentPublication(
+                        "schedule for " + schedule.object().canonicalName()
+                                + " is no longer at version " + expectedVersion);
+            }
+        }
+    }
+
+    static boolean recordCommand(Connection connection, CommandRecord record) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "INSERT INTO materialization.commands (tenant_id, command_id, result_reference, "
                         + "created_at) VALUES (?,?,?,?) ON CONFLICT (tenant_id, command_id) DO NOTHING")) {
@@ -268,32 +342,8 @@ final class JdbcMaterializationWrites {
             statement.setString(2, record.commandId().value());
             statement.setString(3, record.resultReference());
             setInstant(statement, 4, record.createdAt());
-            statement.executeUpdate();
+            return statement.executeUpdate() == 1;
         }
-    }
-
-    /**
-     * Records the terminal publication result, replacing the admission receipt a
-     * create or refresh command wrote before execution started.
-     */
-    static void recordPublicationCommand(Connection connection, CommandRecord record)
-            throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO materialization.commands (tenant_id, command_id, result_reference, "
-                        + "created_at) VALUES (?,?,?,?) ON CONFLICT (tenant_id, command_id) "
-                        + "DO UPDATE SET result_reference=EXCLUDED.result_reference")) {
-            statement.setString(1, record.tenant().value());
-            statement.setString(2, record.commandId().value());
-            statement.setString(3, record.resultReference());
-            setInstant(statement, 4, record.createdAt());
-            statement.executeUpdate();
-        }
-    }
-
-    static boolean isPublicationReceipt(CommandRecord receipt) {
-        JsonNode reference = MaterializationJson.tree(receipt.resultReference());
-        return reference != null && reference.path("object").isTextual()
-                && reference.path("generation").isTextual();
     }
 
     static long currentDefinitionRevision(Connection connection, MaterializationId object)

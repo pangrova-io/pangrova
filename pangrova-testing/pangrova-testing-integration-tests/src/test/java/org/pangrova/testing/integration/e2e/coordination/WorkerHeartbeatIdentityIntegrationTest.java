@@ -1,5 +1,7 @@
 package org.pangrova.testing.integration.e2e.coordination;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -97,7 +99,8 @@ class WorkerHeartbeatIdentityIntegrationTest extends ContainerTestBase {
                     var bootstrap = new WorkerBootstrapConfig(old.workerId(), 0, 0, url, 25,
                             false, null, null, 300, false, null, null, secret, null, null,
                             "192.0.2.10", null, null, null,
-                            org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                            org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                            FileStorageConfig.unconfigured());
                     WorkerHeartbeatBootstrap.startHeartbeat(bootstrap, refs);
                     org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10))
                             .until(() -> refs.heartbeatSender().isFenced());

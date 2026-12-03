@@ -1,0 +1,222 @@
+package org.pangrova.coordinator.feature;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+
+import java.lang.reflect.Proxy;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.function.Consumer;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class TrainingDatasetReadReconcilerTest {
+    private static final Instant NOW = Instant.parse("2026-01-01T01:00:00Z");
+    private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+    private static final String MANIFEST = "a".repeat(64);
+    private static final Key KEY = new Key(new TrainingDatasetId("tenant", "cat", "db", "dataset"), 1L);
+
+    private final ConcurrentMap<String, Pending> pending = new ConcurrentSkipListMap<>();
+    private final Store store = new Store();
+    private final Set<String> retired = new HashSet<>();
+    private final List<String> cancelled = new ArrayList<>();
+    private final Map<String, RuntimeException> cancelFailures = new HashMap<>();
+
+    /** A local registration is identity-based; two entries may contain the same request. */
+    private static final class Pending {
+        private final ReadRequest request;
+
+        Pending(ReadRequest request) {
+            this.request = request;
+        }
+    }
+
+    private Pending add(String id, TrainingDatasetReadStrategy strategy, Instant expires, TrainingDatasetReadState state) {
+        var request = strategy == TrainingDatasetReadStrategy.MATERIALIZED
+                ? new ReadRequest(KEY, MANIFEST, "trainer", id, 0, 10, List.of("id"),
+                        "worker", "worker-incarnation", "owner", "owner-incarnation", 43, expires)
+                : ReadRequest.snapshot(KEY, MANIFEST, "trainer", id, List.of("id"),
+                        "owner", "owner-incarnation", 43, expires);
+        var entry = new Pending(request);
+        pending.put(id, entry);
+        if (state != null) store.leases.put(id, lease(request, state));
+        return entry;
+    }
+
+    private static ReadLease lease(ReadRequest request, TrainingDatasetReadState state) {
+        return new ReadLease(request, request.strategy() == TrainingDatasetReadStrategy.SNAPSHOT ? null : "generation", state);
+    }
+
+    private void poll() {
+        TrainingDatasetReadReconciler.poll(pending, entry -> entry.request, store.api(),
+                retired::contains, readId -> {
+                    var failure = cancelFailures.get(readId);
+                    if (failure != null) throw failure;
+                    cancelled.add(readId);
+                }, CLOCK);
+    }
+
+    @Test
+    void laterClosingAndDrainedReadersProgressEvenWhenFirstLookupFails() {
+        var failed = add("a-failed", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        add("b-closing", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        add("c-drained", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.DRAINED);
+        var failure = new IllegalStateException("temporary lookup failure");
+        store.lookupFailures.put("a-failed", failure);
+
+        var pollFailure = assertThrows(IllegalStateException.class, this::poll);
+        assertTrue(pollFailure.getMessage().contains("a-failed"));
+        assertSame(failure, pollFailure.getCause());
+        assertEquals(List.of("a-failed", "b-closing", "c-drained"), store.lookups);
+        assertEquals(List.of("b-closing"), cancelled);
+        assertSame(failed, pending.get("a-failed"));
+        assertTrue(pending.containsKey("b-closing"));
+        assertFalse(pending.containsKey("c-drained"));
+        assertEquals(1, store.recoveryCalls);
+
+        // The failed read is retried; only its separately proved drain forgets it.
+        store.lookupFailures.clear();
+        store.leases.put("a-failed", lease(failed.request, TrainingDatasetReadState.DRAINED));
+        poll();
+        assertFalse(pending.containsKey("a-failed"));
+        assertTrue(pending.containsKey("b-closing"));
+        assertEquals(2, store.recoveryCalls);
+    }
+
+    @Test
+    void retirementAndCancelFailuresDoNotAbandonLaterReadsOrRecovery() {
+        add("a-snapshot", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("b-cancel", TrainingDatasetReadStrategy.MATERIALIZED, NOW.minusSeconds(1), TrainingDatasetReadState.ACTIVE);
+        add("c-snapshot", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        retired.addAll(List.of("a-snapshot", "c-snapshot"));
+        store.provenRetired.add("c-snapshot");
+        var reconciliation = new IllegalStateException("retirement lookup failed");
+        var cancellation = new IllegalStateException("cancel request failed");
+        var recovery = new IllegalStateException("durable recovery failed");
+        store.reconcileFailures.put("a-snapshot", reconciliation);
+        cancelFailures.put("b-cancel", cancellation);
+        store.recoveryFailure = recovery;
+
+        var failure = assertThrows(IllegalStateException.class, this::poll);
+        assertSame(reconciliation, failure.getCause());
+        assertEquals(2, failure.getSuppressed().length);
+        assertSame(cancellation, failure.getSuppressed()[0].getCause());
+        assertSame(recovery, failure.getSuppressed()[1]);
+        assertEquals(List.of("a-snapshot", "c-snapshot"), store.reconciled);
+        assertEquals(Set.of("a-snapshot", "b-cancel"), pending.keySet());
+        assertEquals(1, store.recoveryCalls);
+    }
+
+    @Test
+    void exactProofRulesRetainUnprovenReadsAndRemoveOnlyTheObservedEntry() {
+        add("a-active", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("b-expired", TrainingDatasetReadStrategy.MATERIALIZED, NOW, null);
+        add("c-closing", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        add("d-unproved", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("e-proved", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("f-absent-retired", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), null);
+        var replaced = add("g-replaced", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.DRAINED);
+        var replacement = new Pending(replaced.request);
+        store.beforeLookup = readId -> {
+            if ("g-replaced".equals(readId)) pending.put(readId, replacement);
+        };
+        retired.addAll(List.of("d-unproved", "e-proved", "f-absent-retired"));
+        store.provenRetired.add("e-proved");
+
+        poll();
+
+        assertEquals(List.of("b-expired", "c-closing"), cancelled);
+        assertEquals(List.of("d-unproved", "e-proved"), store.reconciled);
+        assertEquals(Set.of("a-active", "b-expired", "c-closing", "d-unproved", "g-replaced"),
+                pending.keySet());
+        assertSame(replacement, pending.get("g-replaced"));
+        assertEquals(1, store.recoveryCalls);
+    }
+
+    @Test
+    void reusedFailureInstanceIsReportedWithoutSelfSuppression() {
+        add("a-first", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("b-second", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        var sharedFailure = new IllegalStateException("dependency unavailable");
+        store.lookupFailures.put("a-first", sharedFailure);
+        store.lookupFailures.put("b-second", sharedFailure);
+        store.recoveryFailure = sharedFailure;
+
+        var failure = assertThrows(IllegalStateException.class, this::poll);
+        assertSame(sharedFailure, failure.getCause());
+        assertSame(sharedFailure, failure.getSuppressed()[0].getCause());
+        assertSame(sharedFailure, failure.getSuppressed()[1]);
+        assertEquals(2, pending.size());
+        assertEquals(1, store.recoveryCalls);
+    }
+
+    /**
+     * Deterministic in-memory adapter of the real lifecycle SPI. Unexpected
+     * operations (including recordDrained) fail: polling owns no drain authority.
+     */
+    private static final class Store {
+        private final Map<String, ReadLease> leases = new HashMap<>();
+        private final Map<String, RuntimeException> lookupFailures = new HashMap<>();
+        private final Map<String, RuntimeException> reconcileFailures = new HashMap<>();
+        private final Set<String> provenRetired = new HashSet<>();
+        private final List<String> lookups = new ArrayList<>();
+        private final List<String> reconciled = new ArrayList<>();
+        private Consumer<String> beforeLookup = ignored -> { };
+        private RuntimeException recoveryFailure;
+        private int recoveryCalls;
+
+        TrainingDatasetLifecycleStore api() {
+            return (TrainingDatasetLifecycleStore) Proxy.newProxyInstance(
+                    TrainingDatasetLifecycleStore.class.getClassLoader(),
+                    new Class<?>[]{TrainingDatasetLifecycleStore.class}, (proxy, method, args) ->
+                    switch (method.getName()) {
+                        case "findRead" -> {
+                            assertEquals("tenant", args[0]);
+                            String readId = (String) args[1];
+                            lookups.add(readId);
+                            beforeLookup.accept(readId);
+                            var failure = lookupFailures.get(readId);
+                            if (failure != null) throw failure;
+                            yield Optional.ofNullable(leases.get(readId));
+                        }
+                        case "reconcileSnapshotRead" -> {
+                            var request = (ReadRequest) args[0];
+                            assertEquals(NOW, args[1]);
+                            assertEquals(TrainingDatasetReadStrategy.SNAPSHOT, request.strategy());
+                            reconciled.add(request.readId());
+                            var failure = reconcileFailures.get(request.readId());
+                            if (failure != null) throw failure;
+                            yield provenRetired.contains(request.readId());
+                        }
+                        case "reconcileRetiredSnapshotReads" -> {
+                            assertEquals(32, args[0]);
+                            assertEquals(NOW, args[1]);
+                            recoveryCalls++;
+                            if (recoveryFailure != null) throw recoveryFailure;
+                            yield 0;
+                        }
+                        default -> throw new AssertionError("Unexpected lifecycle operation: " + method);
+                    });
+        }
+    }
+}

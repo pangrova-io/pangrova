@@ -67,7 +67,7 @@ final class TaskExecutionState {
     private final AtomicLong outputBatches = new AtomicLong(0);
     private final AtomicLong outputBytes = new AtomicLong(0);
 
-    // Write commit metadata (set by NativeWriteExecutor.commitWrite)
+    // Original writer commit metadata, transferred after actual executor join.
     private final AtomicReference<byte[]> commitMetadata = new AtomicReference<>();
 
     // Worker-JVM staged fragments captured before the backend handle is released.
@@ -93,6 +93,7 @@ final class TaskExecutionState {
     boolean compareAndSetState(TaskState expected, TaskState update) {
         boolean ok = state.compareAndSet(expected, update);
         if (ok && isTerminal(update)) {
+            if (update != TaskState.FINISHED) commitMetadata.set(null);
             // Record terminal time on first successful transition to a terminal state.
             terminalEpochMillis.compareAndSet(0L, System.currentTimeMillis());
             terminalLatch.countDown();
@@ -205,9 +206,27 @@ final class TaskExecutionState {
 
     // --- Write commit metadata ---
 
-    byte[] commitMetadata() { return commitMetadata.get(); }
+    byte[] commitMetadata() {
+        byte[] metadata = commitMetadata.get();
+        return metadata == null ? null : metadata.clone();
+    }
 
-    void setCommitMetadata(byte[] metadata) { commitMetadata.set(metadata); }
+    /** Identical release retry is harmless; an original fragment can never be replaced. */
+    void setCommitMetadata(byte[] metadata) {
+        if (metadata == null || metadata.length == 0 || unsuccessful(state.get())) return;
+        byte[] owned = metadata.clone();
+        if (!commitMetadata.compareAndSet(null, owned)) {
+            byte[] previous = commitMetadata.get();
+            if (!unsuccessful(state.get()) && !java.util.Arrays.equals(previous, owned)) {
+                throw new IllegalStateException("Task already owns different original commit metadata");
+            }
+        }
+        if (unsuccessful(state.get())) commitMetadata.set(null);
+    }
+
+    private static boolean unsuccessful(TaskState state) {
+        return state == TaskState.CANCELLING || state == TaskState.CANCELLED || state == TaskState.FAILED;
+    }
 
     // --- Canonical terminal status ---
 

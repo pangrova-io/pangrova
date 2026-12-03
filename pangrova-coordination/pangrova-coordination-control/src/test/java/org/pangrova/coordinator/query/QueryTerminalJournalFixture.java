@@ -11,13 +11,13 @@ import org.postgresql.ds.PGSimpleDataSource;
 
 /** Real migrated PostgreSQL journal, permission faults and committed-write observations. */
 final class QueryTerminalJournalFixture implements AutoCloseable {
-    private final DataSource administrator;
+    private final PGSimpleDataSource administrator;
     private final String schema;
     private final String role = "journal_owner_" + UUID.randomUUID().toString().replace("-", "");
     private final JdbcQueryStateJournal journal;
 
     QueryTerminalJournalFixture() throws SQLException {
-        administrator = SharedPostgresContainer.migratedDataSource("terminal_owner");
+        administrator = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("terminal_owner");
         try (var connection = administrator.getConnection()) { schema = connection.getSchema(); }
         String password = UUID.randomUUID().toString();
         execute("CREATE ROLE " + role + " LOGIN PASSWORD '" + password + "'");
@@ -29,7 +29,7 @@ final class QueryTerminalJournalFixture implements AutoCloseable {
             execute("GRANT UPDATE (expires_at) ON execution_anchor TO " + role);
             execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA " + schema + " TO " + role);
             var source = new PGSimpleDataSource();
-            source.setURL(SharedPostgresContainer.instance().getJdbcUrl());
+            source.setURL(administrator.getURL());
             source.setCurrentSchema(schema);
             source.setUser(role);
             source.setPassword(password);

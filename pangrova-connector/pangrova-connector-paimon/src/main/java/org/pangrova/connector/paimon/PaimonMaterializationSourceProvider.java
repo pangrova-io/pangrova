@@ -4,15 +4,18 @@ import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
+import java.security.MessageDigest;
 import java.time.Instant;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.tag.Tag;
+import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.apache.paimon.utils.SnapshotManager;
 import org.pangrova.connector.api.materialization.ChangeProof;
 import org.pangrova.connector.api.enums.ChangeSetMode;
@@ -23,6 +26,8 @@ import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -37,8 +42,9 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public final class PaimonMaterializationSourceProvider implements SourceProvider {
 
     private static final String CONNECTOR_ID = "paimon";
-    private static final String STRATEGY_VERSION = "paimon-append-v1";
+    private static final String STRATEGY_VERSION = "paimon-append-v2";
     private static final String TAG_PREFIX = "pangrova_materialization_";
+    private static final String EXACT_TOKEN_PREFIX = "paimon-snapshot-v1:";
 
     private final Catalog catalog;
     private final String catalogName;
@@ -87,14 +93,15 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         requireText(snapshotToken, "snapshotToken");
         requireText(policyFingerprint, "policyFingerprint");
         FileStoreTable table = load(source);
-        long snapshotId = parseSnapshotToken(snapshotToken, source);
+        long snapshotId = parseToken(snapshotToken, source, table);
         if (!table.snapshotManager().snapshotExists(snapshotId)) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
                     "Paimon snapshot " + snapshotId + " of " + source.canonicalName()
                             + " is not available");
         }
-        return new SourceSnapshotRef(CONNECTOR_ID, Long.toString(snapshotId),
+        String token = exactToken(snapshotToken) ? snapshotToken : Long.toString(snapshotId);
+        return new SourceSnapshotRef(CONNECTOR_ID, token,
                 schemaFingerprint(table.schema()), policyFingerprint, Instant.now(), true);
     }
 
@@ -106,7 +113,7 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         requireText(pinOwner, "pinOwner");
         requireExpected(expected);
         FileStoreTable table = load(source);
-        long snapshotId = parseSnapshot(expected, source);
+        long snapshotId = parseToken(expected.snapshotToken(), source, table);
         if (!table.snapshotManager().snapshotExists(snapshotId)) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
@@ -120,9 +127,11 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
                     "Paimon source " + source.canonicalName()
                             + " changed schema since planning");
         }
+        PinnedSource pinned = new PinnedSource(tenant, source, expected, pinOwner);
         String tag = tagName(pinOwner, snapshotId);
-        if (table.tagManager().tagExists(tag)) {
-            requireExact(taggedSnapshot(table, tag), snapshotId, tag);
+        var existing = table.tagManager().get(tag);
+        if (existing.isPresent()) {
+            requireHeldTag(table, pinned, snapshotId, tag, existing.orElseThrow());
         } else {
             try {
                 table.createTag(tag, snapshotId, null);
@@ -132,9 +141,9 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
                         "Could not pin Paimon snapshot " + snapshotId + " of "
                                 + source.canonicalName(), failure);
             }
-            requireExact(taggedSnapshot(load(source), tag), snapshotId, tag);
+            snapshotId(pinned, load(source));
         }
-        return new PinnedSource(tenant, source, expected, pinOwner);
+        return pinned;
     }
 
     @Override
@@ -155,22 +164,35 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         FileStoreTable table = load(source);
         long fromId = snapshotId(from, table);
         long toId = snapshotId(to, table);
+        if (!sameCurrentShape(table, from.snapshot(), to.snapshot())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
+                    "Paimon source " + source.canonicalName() + " changed schema since planning");
+        }
         requireAppendOnly(table, fromId, toId, source);
-        String fingerprint = Sha256Digests.sha256Hex("paimon-change-set-v1|" + source.canonicalName()
-                + '|' + fromId + '|' + toId + '|' + mode.name());
+        String fingerprint = changeFingerprint(table, source, from.snapshot(), to.snapshot(), mode);
         return new ChangeSetPlan(source, from.snapshot(), to.snapshot(), mode,
                 fingerprint, Instant.now(), List.of());
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+        plan.requirePinnedEndpoints(from, to);
         SourceRef source = plan.source();
         requireSource(source);
+        if (plan.mode() != ChangeSetMode.APPEND_ONLY) {
+            throw unsupported(source, plan.mode());
+        }
         FileStoreTable table = load(source);
-        long fromId = parseSnapshot(plan.fromSnapshot(), source);
-        long toId = parseSnapshot(plan.toSnapshot(), source);
-        boolean complete = appendOnly(table, fromId, toId, source);
-        return new ChangeProof(source, Long.toString(fromId), Long.toString(toId),
+        long fromId = snapshotId(from, table);
+        long toId = snapshotId(to, table);
+        boolean intervalComplete = appendOnly(table, fromId, toId, source);
+        FileStoreTable current = load(source);
+        snapshotId(from, current);
+        snapshotId(to, current);
+        boolean complete = intervalComplete && sameCurrentShape(current, plan.fromSnapshot(), plan.toSnapshot())
+                && Sha256Digests.equalSha256(plan.planFingerprint(),
+                        changeFingerprint(current, source, plan.fromSnapshot(), plan.toSnapshot(), plan.mode()));
+        return new ChangeProof(source, plan.fromSnapshot().snapshotToken(), plan.toSnapshot().snapshotToken(),
                 plan.mode(), Sha256Digests.sha256Hex(plan.planFingerprint() + "|verified|" + complete),
                 STRATEGY_VERSION, Instant.now(), complete);
     }
@@ -178,13 +200,14 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     @Override
     public void unpin(PinnedSource pinned) {
         requireSource(pinned.source());
-        long snapshotId = parseSnapshot(pinned.snapshot(), pinned.source());
         FileStoreTable table = load(pinned.source());
+        long snapshotId = parseToken(pinned.snapshot().snapshotToken(), pinned.source(), table);
         String tag = tagName(pinned.pinOwner(), snapshotId);
-        if (!table.tagManager().tagExists(tag)) {
+        var existing = table.tagManager().get(tag);
+        if (existing.isEmpty()) {
             return;
         }
-        requireExact(taggedSnapshot(table, tag), snapshotId, tag);
+        requireTagIdentity(table, pinned, snapshotId, tag, existing.orElseThrow());
         try {
             table.deleteTag(tag);
         } catch (RuntimeException failure) {
@@ -196,14 +219,35 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     }
 
     private long snapshotId(PinnedSource pinned, FileStoreTable table) {
-        long snapshotId = parseSnapshot(pinned.snapshot(), pinned.source());
+        long snapshotId = parseToken(pinned.snapshot().snapshotToken(), pinned.source(), table);
         if (!table.snapshotManager().snapshotExists(snapshotId)) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
                     "Paimon snapshot " + snapshotId + " of "
                             + pinned.source().canonicalName() + " is no longer available");
         }
+        String tag = tagName(pinned.pinOwner(), snapshotId);
+        Tag observed = table.tagManager().get(tag).orElseThrow(() -> missingHold(tag));
+        requireHeldTag(table, pinned, snapshotId, tag, observed);
         return snapshotId;
+    }
+
+    private static boolean sameCurrentShape(FileStoreTable table, SourceSnapshotRef from, SourceSnapshotRef to) {
+        String shape = schemaFingerprint(table.schema());
+        return Sha256Digests.equalSha256(shape, from.schemaFingerprint())
+                && Sha256Digests.equalSha256(shape, to.schemaFingerprint());
+    }
+
+    private static String changeFingerprint(FileStoreTable table, SourceRef source, SourceSnapshotRef from,
+            SourceSnapshotRef to, ChangeSetMode mode) {
+        MessageDigest digest = Sha256Digests.sha256();
+        for (String value : List.of("paimon-change-set-v2", source.connectorId(), source.catalog(), source.schema(),
+                source.table(), table.uuid(), table.location().toString(), from.snapshotToken(), to.snapshotToken(),
+                from.schemaFingerprint(), to.schemaFingerprint(), from.policyFingerprint(), to.policyFingerprint(),
+                mode.name())) {
+            Sha256Digests.updateUtf8Frame(digest, value);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static void requireAppendOnly(
@@ -218,35 +262,139 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
 
     private static boolean appendOnly(
             FileStoreTable table, long fromId, long toId, SourceRef source) {
-        if (!table.primaryKeys().isEmpty()) {
+        if (!table.primaryKeys().isEmpty() || fromId > toId) {
             return false;
         }
-        if (fromId == toId) {
-            return true;
-        }
         SnapshotManager snapshots = table.snapshotManager();
-        for (long id = fromId + 1; id <= toId; id++) {
-            Snapshot snapshot = snapshots.snapshot(id);
-            if (snapshot == null) {
-                throw new MaterializationSourceException(
-                        MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                        "Paimon snapshot " + id + " of " + source.canonicalName()
-                                + " is no longer available");
-            }
-            if (snapshot.commitKind() != Snapshot.CommitKind.APPEND) {
+        long schemaId = table.schema().id();
+        if (requireSnapshot(snapshots, fromId, source).schemaId() != schemaId) {
+            return false;
+        }
+        for (long id = fromId; id < toId;) {
+            Snapshot snapshot = requireSnapshot(snapshots, ++id, source);
+            if (snapshot.schemaId() != schemaId || snapshot.commitKind() != Snapshot.CommitKind.APPEND) {
                 return false;
             }
         }
         return true;
     }
 
-    private static long parseSnapshot(SourceSnapshotRef snapshot, SourceRef source) {
-        return parseSnapshotToken(snapshot.snapshotToken(), source);
+    private static Snapshot requireSnapshot(SnapshotManager snapshots, long id, SourceRef source) {
+        if (!snapshots.snapshotExists(id)) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Paimon snapshot " + id + " of " + source.canonicalName() + " is no longer available");
+        }
+        return snapshots.snapshot(id);
+    }
+
+    private static boolean exactToken(String token) {
+        return token.startsWith(EXACT_TOKEN_PREFIX);
+    }
+
+    private static String exactToken(FileStoreTable table, Snapshot snapshot) {
+        return EXACT_TOKEN_PREFIX + snapshot.id() + ":" + PaimonReadBinder.identity(table, snapshot);
+    }
+
+    private static long parseToken(String token, SourceRef source, FileStoreTable table) {
+        if (!exactToken(token)) {
+            return parseSnapshotToken(token, source);
+        }
+        int separator = token.indexOf(':', EXACT_TOKEN_PREFIX.length());
+        if (separator < 0) {
+            throw unavailable("Invalid Paimon exact materialization token");
+        }
+        long id = parseSnapshotToken(token.substring(EXACT_TOKEN_PREFIX.length(), separator), source);
+        Snapshot snapshot = exactSnapshot(table, id);
+        if (!exactToken(table, snapshot).equals(token)) {
+            throw unavailable("Paimon physical materialization snapshot identity changed");
+        }
+        return id;
+    }
+
+    @Override
+    public SourceSnapshotRef describeExactSelected(SourceRef source, String tenant,
+            ConnectorReadSelection selected, String policyFingerprint) {
+        requireSource(source);
+        requireText(tenant, "tenant");
+        requireText(policyFingerprint, "policyFingerprint");
+        if (!(selected.handle() instanceof PaimonTableHandle handle)
+                || !source.schema().equals(handle.schemaName()) || !source.table().equals(handle.tableName())
+                || handle.incrementalRange().isPresent() || handle.pushedLimit() != PaimonTableHandle.NO_LIMIT
+                || selected.snapshotId().isEmpty() || selected.schemaIdentity().isEmpty()) {
+            throw unavailable("Paimon materialization requires an exact selected data snapshot");
+        }
+        FileStoreTable table = load(source);
+        Snapshot snapshot = exactSnapshot(table, selected.snapshotId().orElseThrow());
+        String schema = schemaFingerprint(table.schema());
+        if (!matchesSelectedSnapshot(table, snapshot, handle, selected, schema)) {
+            throw unavailable("Paimon selected source differs from the exact physical materialization snapshot");
+        }
+        return new SourceSnapshotRef(CONNECTOR_ID, exactToken(table, snapshot), schema,
+                policyFingerprint, Instant.now(), true);
+    }
+
+    private static boolean matchesSelectedSnapshot(FileStoreTable table, Snapshot snapshot, PaimonTableHandle handle,
+            ConnectorReadSelection selected, String schema) {
+        var identity = selected.schemaIdentity().orElseThrow().tableIdentity();
+        return table.uuid().equals(handle.tableUuid()) && table.location().toString().equals(handle.tableLocation())
+                && table.uuid().equals(identity.formatTableUuid())
+                && table.location().toString().equals(identity.location())
+                && schema.equals(handle.schemaFingerprint()) && schema.equals(identity.schemaFingerprint())
+                && snapshot.schemaId() == table.schema().id()
+                && org.apache.paimon.utils.JsonSerdeUtil.toFlatJson(table.rowType()).equals(handle.rowTypeJson())
+                && handle.snapshotId().filter(id -> id == snapshot.id()).isPresent()
+                && PaimonReadBinder.identity(table, snapshot).equals(selected.sourceIdentity());
+    }
+
+    @Override
+    public boolean recognizesExactReadToken(SourceSnapshotRef snapshot) {
+        return CONNECTOR_ID.equals(snapshot.connectorId()) && exactToken(snapshot.snapshotToken());
+    }
+
+    @Override
+    public ConnectorReadSelection resolveExactSnapshot(PinnedSource pinned) {
+        SourceRef source = pinned.source();
+        requireSource(source);
+        if (!recognizesExactReadToken(pinned.snapshot())) {
+            throw unavailable("Paimon retained read requires an exact physical materialization token");
+        }
+        FileStoreTable table = load(source);
+        long id = snapshotId(pinned, table);
+        var handle = PaimonTableHandleFactory.fromTable(source.schema(), source.table(), table).withSnapshotId(id);
+        var selected = PaimonReadBinder.bind(catalog, handle);
+        var described = describeExactSelected(source, pinned.tenant(), selected, pinned.snapshot().policyFingerprint());
+        if (!described.snapshotToken().equals(pinned.snapshot().snapshotToken())
+                || !described.hasSameShape(pinned.snapshot())) {
+            throw unavailable("Paimon retained materialization snapshot or schema changed");
+        }
+        FileStoreTable current = load(source);
+        snapshotId(pinned, current);
+        if (!schemaFingerprint(current.schema()).equals(pinned.snapshot().schemaFingerprint())) {
+            throw unavailable("Paimon retained materialization schema changed while resolving the read");
+        }
+        return selected;
+    }
+
+    private static Snapshot exactSnapshot(FileStoreTable table, long id) {
+        try {
+            return org.pangrova.connector.paimon.scan.PaimonReadSchema.readSnapshot(table, id);
+        } catch (java.io.FileNotFoundException missing) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Paimon exact materialization snapshot is unavailable", missing);
+        }
+    }
+
+    private static MaterializationSourceException unavailable(String message) {
+        return new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE, message);
     }
 
     private static long parseSnapshotToken(String token, SourceRef source) {
         try {
-            return Long.parseLong(token);
+            long value = Long.parseLong(token);
+            if (value <= 0 || !Long.toString(value).equals(token)) {
+                throw new NumberFormatException("Snapshot token must be a canonical positive integer");
+            }
+            return value;
         } catch (NumberFormatException invalid) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
@@ -267,7 +415,7 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
 
     private FileStoreTable load(SourceRef source) {
         try {
-            Table table = PaimonTableIdentity.loadFresh(catalog, Identifier.create(source.schema(), source.table()));
+            Table table = PaimonTableIdentity.loadPhysical(catalog, source.schema(), source.table());
             if (!(table instanceof FileStoreTable fileStore)) {
                 throw new MaterializationSourceException(
                         MaterializationSourceFailureReason.SOURCE_UNAVAILABLE,
@@ -300,8 +448,8 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         if (from == null || to == null) {
             throw new IllegalArgumentException("from and to must not be null");
         }
-        if (!from.source().equals(to.source())) {
-            throw new IllegalArgumentException("change-set endpoints belong to different sources");
+        if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
+            throw new IllegalArgumentException("change-set endpoints belong to different source or tenant");
         }
     }
 
@@ -309,30 +457,30 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         return org.pangrova.connector.paimon.handle.PaimonTableIdentity.schemaFingerprint(schema);
     }
 
-    private static Long taggedSnapshot(FileStoreTable table, String tag) {
-        Long result = null;
-        for (var entry : table.tagManager().tags().entrySet()) {
-            if (entry.getValue().contains(tag)) {
-                if (result != null) {
-                    throw new MaterializationSourceException(
-                            MaterializationSourceFailureReason.PIN_UNSUPPORTED,
-                            "Paimon tag resolves to multiple snapshots: " + tag);
-                }
-                result = entry.getKey().id();
-            }
-        }
-        return result;
-    }
-
     private static String tagName(String pinOwner, long snapshotId) {
         return TAG_PREFIX + Sha256Digests.sha256Hex(pinOwner).substring(0, 32) + '_' + snapshotId;
     }
 
-    private static void requireExact(Long actual, long snapshotId, String tag) {
-        if (actual == null || actual != snapshotId) {
-            throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.PIN_UNSUPPORTED,
-                    "Paimon materialization pin " + tag + " differs from snapshot " + snapshotId);
+    private static MaterializationSourceException missingHold(String tag) {
+        return new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                "Paimon materialization pin is missing or differs from its original snapshot: " + tag);
+    }
+
+    private static void requireTagIdentity(FileStoreTable table, PinnedSource pinned, long snapshotId,
+            String tag, Tag observed) {
+        if (observed.id() != snapshotId
+                || (exactToken(pinned.snapshot().snapshotToken())
+                    && !exactToken(table, observed.trimToSnapshot()).equals(pinned.snapshot().snapshotToken()))) {
+            throw missingHold(tag);
+        }
+    }
+
+    private static void requireHeldTag(FileStoreTable table, PinnedSource pinned, long snapshotId,
+            String tag, Tag observed) {
+        requireTagIdentity(table, pinned, snapshotId, tag, observed);
+        if (exactToken(pinned.snapshot().snapshotToken()) && observed.getTagTimeRetained() != null) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Paimon exact materialization requires a tag without a finite retention duration");
         }
     }
 

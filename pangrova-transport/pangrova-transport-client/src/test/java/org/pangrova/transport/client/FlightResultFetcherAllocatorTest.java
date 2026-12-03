@@ -33,6 +33,7 @@ class FlightResultFetcherAllocatorTest {
     void defaultAllocatorLimitIs512MiB() {
         try (FlightResultFetcher fetcher = new FlightResultFetcher()) {
             assertThat(fetcher.allocatorLimitBytes()).isEqualTo(512 * MIB);
+            assertThat(fetcher.maxFlightMessageBytes()).isEqualTo(ResultFlightLimits.MAXIMUM_MESSAGE_BYTES);
         }
     }
 
@@ -40,7 +41,19 @@ class FlightResultFetcherAllocatorTest {
     void configuredAllocatorLimitIsHonored() {
         try (FlightResultFetcher fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), 64 * MIB)) {
             assertThat(fetcher.allocatorLimitBytes()).isEqualTo(64 * MIB);
+            assertThat(fetcher.maxFlightMessageBytes()).isEqualTo(64 * MIB);
         }
+    }
+
+    @Test
+    void incomingMessageLimitCanOnlyTightenTheAdmittedBounds() {
+        try (var fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), 64 * MIB, 32 * 1024)) {
+            assertThat(fetcher.maxFlightMessageBytes()).isEqualTo(32 * 1024);
+        }
+        assertThatThrownBy(() -> new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), MIB, 2 * 1024 * 1024))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), 512 * MIB,
+                Integer.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

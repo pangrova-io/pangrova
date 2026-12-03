@@ -70,72 +70,81 @@ class PaimonExpireSnapshotsTest {
     }
 
     @Test
-    void mixedEncodingHoldsSurviveReopeningAndReleaseIndependently() throws Exception {
+    void unknownTagsAreRetainedWithoutConferringOwnerIdentityAfterRestart() throws Exception {
         commitData(0);
         FileStoreTable table = (FileStoreTable) catalog.getTable(tableId);
         long snapshot = table.snapshotManager().latestSnapshotId();
         String token = Long.toString(snapshot);
-        var oldOwner = new SnapshotPinOwner("index-1", 0, "attempt-1");
-        var newOwner = new SnapshotPinOwner("index-1", 1, "attempt-2");
-        var legacyOwner = new SnapshotPinOwner("index-1", 0, "legacy");
-        String prefix = SnapshotPinTags.indexPrefix(oldOwner.indexId());
-        String base64 = prefix + "_v2_0_YXR0ZW1wdC0x_" + Base64.getEncoder()
-                .encodeToString(token.getBytes(StandardCharsets.UTF_8));
-        String current = SnapshotPinTags.forSnapshot(oldOwner.indexId(), 0, oldOwner.attemptId(), token);
-        table.createTag(base64, snapshot, null);
-        table.createTag(current.replace("_v3_", "_v2_"), snapshot, null);
-        table.createTag(prefix, snapshot, null);
-        table.createTag(prefix + "_" + token, snapshot, null);
+        var first = new SnapshotPinOwner("index-1", 0, "attempt-1");
+        var second = new SnapshotPinOwner("index-1", 1, "attempt-2");
+        String prefix = SnapshotPinTags.indexPrefix(first.indexId());
+        String current = SnapshotPinTags.forSnapshot(first.indexId(), 0, first.attemptId(), token);
+        List<String> unknown = List.of(prefix, prefix + "_42", current.replace("_v3_", "_v2_"),
+                prefix + "_v2_0_YXR0ZW1wdC0x_" + Base64.getEncoder()
+                        .encodeToString(token.getBytes(StandardCharsets.UTF_8)));
+        for (String tag : unknown) {
+            table.createTag(tag, snapshot, null);
+        }
         var pins = new PaimonSnapshotPinProvider(catalog);
-        pins.pinSnapshot("cat", "db", "test_expire", token, oldOwner);
-        assertThat(table.tagManager().tagExists(current)).isFalse();
-        pins.pinSnapshot("cat", "db", "test_expire", token, newOwner);
+        assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "test_expire", token, first))
+                .isInstanceOf(SnapshotExpiredException.class);
+        pins.pinSnapshot("cat", "db", "test_expire", token, first);
+        pins.pinSnapshot("cat", "db", "test_expire", token, first);
+        pins.pinSnapshot("cat", "db", "test_expire", token, second);
+        assertThat(((FileStoreTable) catalog.getTable(tableId)).tagManager().tagExists(current)).isTrue();
         Options options = new Options();
         options.set("warehouse", warehouse.toUri().toString());
         try (Catalog reopened = CatalogFactory.createCatalog(CatalogContext.create(options))) {
             var reopenedPins = new PaimonSnapshotPinProvider(reopened);
-            reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, oldOwner);
-            reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, newOwner);
-            assertThatThrownBy(() -> reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, legacyOwner))
-                    .isInstanceOf(SnapshotExpiredException.class);
+            reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, first);
+            reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, second);
             assertThat(reopenedPins.getPinnedSnapshots("cat", "db", "test_expire")).containsExactly(token);
-            assertThat(reopenedPins.getSnapshotPinsForIndex("cat", "db", "test_expire", "index-1"))
-                    .containsExactlyInAnyOrder(new SnapshotPinReference(token, oldOwner),
-                            new SnapshotPinReference(token, newOwner), new SnapshotPinReference(token, legacyOwner));
-            commitData(1);
+            assertThatThrownBy(() -> reopenedPins.getSnapshotPinsForIndex("cat", "db", "test_expire", first.indexId()))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("requires reconciliation");
+            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, first);
+            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, first);
+            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token,
+                    new SnapshotPinOwner(first.indexId(), 0, "legacy"));
+            reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, second);
+            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, second);
             var reopenedTable = (FileStoreTable) reopened.getTable(tableId);
-            long replacement = reopenedTable.snapshotManager().latestSnapshotId();
-            reopenedTable.createTag(current, replacement, null);
-            assertThatThrownBy(() -> reopenedPins.validateSnapshotPin("cat", "db", "test_expire", token, oldOwner))
+            assertThat(unknown).allMatch(reopenedTable.tagManager()::tagExists);
+            assertThat(reopenedTable.tagManager().tagExists(current)).isFalse();
+            assertThat(reopenedTable.tagManager().tagExists(
+                    SnapshotPinTags.forSnapshot(second.indexId(), 1, second.attemptId(), token))).isFalse();
+            assertThat(reopenedPins.getPinnedSnapshots("cat", "db", "test_expire")).containsExactly(token);
+            assertThatThrownBy(() -> reopenedPins.getSnapshotPinsForIndex("cat", "db", "test_expire", first.indexId()))
                     .isInstanceOf(IllegalStateException.class);
-            assertThatThrownBy(() -> reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, oldOwner))
-                    .isInstanceOf(IllegalStateException.class);
-            assertThat(reopenedTable.tagManager().tagExists(current)).isTrue();
-            reopenedTable.deleteTag(current);
-            assertThat(reopenedPins.getSnapshotPinsForIndex("cat", "db", "test_expire", "index-1"))
-                    .containsExactlyInAnyOrder(new SnapshotPinReference(token, oldOwner),
-                            new SnapshotPinReference(token, newOwner), new SnapshotPinReference(token, legacyOwner));
-            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, oldOwner);
-            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, oldOwner);
-            assertThat(reopenedPins.getSnapshotPinsForIndex("cat", "db", "test_expire", "index-1"))
-                    .containsExactlyInAnyOrder(new SnapshotPinReference(token, newOwner),
-                            new SnapshotPinReference(token, legacyOwner));
-            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, legacyOwner);
-            reopenedPins.unpinSnapshot("cat", "db", "test_expire", token, newOwner);
-            assertThat(reopenedPins.getPinnedSnapshots("cat", "db", "test_expire")).isEmpty();
         }
     }
 
     @Test
-    void legacyPublishedPinCanBeAdoptedAfterNumberedSnapshotExpires() throws Exception {
+    void canonicalTagWithDifferentPhysicalSnapshotCannotBeValidatedOrDetached() throws Exception {
+        commitData(0);
+        var table = (FileStoreTable) catalog.getTable(tableId);
+        String token = Long.toString(table.snapshotManager().latestSnapshotId());
+        var owner = new SnapshotPinOwner("index-1", 0, "attempt-1");
+        String current = SnapshotPinTags.forSnapshot(owner.indexId(), 0, owner.attemptId(), token);
+        commitData(1);
+        table = (FileStoreTable) catalog.getTable(tableId);
+        table.createTag(current, table.snapshotManager().latestSnapshotId(), null);
+        var pins = new PaimonSnapshotPinProvider(catalog);
+        assertThatThrownBy(() -> pins.validateSnapshotPin("cat", "db", "test_expire", token, owner))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> pins.unpinSnapshot("cat", "db", "test_expire", token, owner))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(((FileStoreTable) catalog.getTable(tableId)).tagManager().tagExists(current)).isTrue();
+    }
+
+    @Test
+    void exactNewHoldCanUseSnapshotPhysicallyRetainedByUnknownTag() throws Exception {
         commitData(0);
         var table = (FileStoreTable) catalog.getTable(tableId);
         long snapshot = table.snapshotManager().latestSnapshotId();
         String token = Long.toString(snapshot);
-        var legacyOwner = new SnapshotPinOwner("index-one", 0, "legacy");
-        var adoptedOwner = new SnapshotPinOwner("index-one", 0, "legacy-" + "a".repeat(32));
-        String legacyTag = SnapshotPinTags.indexPrefix(legacyOwner.indexId()) + "_" + token;
-        table.createTag(legacyTag, snapshot, null);
+        var newOwner = new SnapshotPinOwner("index-one", 0, "attempt-1");
+        String unknownTag = SnapshotPinTags.indexPrefix(newOwner.indexId()) + "_unknown";
+        table.createTag(unknownTag, snapshot, null);
         for (int i = 1; i < 5; i++) {
             commitData(i);
         }
@@ -144,16 +153,13 @@ class PaimonExpireSnapshotsTest {
         assertThat(((FileStoreTable) catalog.getTable(tableId)).snapshotManager().snapshotExists(snapshot)).isFalse();
 
         var pins = new PaimonSnapshotPinProvider(catalog);
-        pins.pinSnapshot("cat", "db", "test_expire", token, adoptedOwner);
-        pins.validateSnapshotPin("cat", "db", "test_expire", token, adoptedOwner);
-        assertThat(pins.getSnapshotPinsForIndex("cat", "db", "test_expire", "index-one"))
-                .containsExactlyInAnyOrder(new SnapshotPinReference(token, legacyOwner),
-                        new SnapshotPinReference(token, adoptedOwner));
-        pins.unpinSnapshot("cat", "db", "test_expire", token, adoptedOwner);
-        assertThat(pins.getSnapshotPinsForIndex("cat", "db", "test_expire", "index-one"))
-                .containsExactly(new SnapshotPinReference(token, legacyOwner));
-        pins.unpinSnapshot("cat", "db", "test_expire", token, legacyOwner);
-        assertThat(pins.getPinnedSnapshots("cat", "db", "test_expire")).isEmpty();
+        pins.pinSnapshot("cat", "db", "test_expire", token, newOwner);
+        pins.validateSnapshotPin("cat", "db", "test_expire", token, newOwner);
+        assertThatThrownBy(() -> pins.getSnapshotPinsForIndex("cat", "db", "test_expire", newOwner.indexId()))
+                .isInstanceOf(IllegalStateException.class);
+        pins.unpinSnapshot("cat", "db", "test_expire", token, newOwner);
+        assertThat(((FileStoreTable) catalog.getTable(tableId)).tagManager().tagExists(unknownTag)).isTrue();
+        assertThat(pins.getPinnedSnapshots("cat", "db", "test_expire")).containsExactly(token);
     }
 
     @Test

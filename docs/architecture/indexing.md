@@ -312,46 +312,119 @@ all new reservations and retained artifact references before restoring the
 previous schema and binary.
 
 
-Snapshot holds in Iceberg and Paimon use a persistent versioned tag namespace.
-New holds use `pangrova_index_<sha256-index-id>_v3_<generation>_<hex-attempt>_<hex-token>`,
-with UTF-8 lowercase hexadecimal fields. Existing v2 holds (original padded
-Base64, and the interim hex encoding used on the development branch) are read
-without renaming; ambiguous or malformed v2 names require explicit reconciliation
-and must never be automatically released. Repeated acquisition of an exact
-existing hold does not create another tag. Enumeration deduplicates equivalent
-encodings, and release removes only matching owner-and-token tags after checking
-their stored snapshot. Pre-owner tags have a synthetic generation-zero legacy
-owner for cleanup only; validation requires an exact owner-tag. V121 backfilled attempts retain their
-own `legacy-<md5-job-id>` identity; adoption acquires a new exact hold before
-marking it pinned, including a Paimon snapshot retained solely by a legacy tag.
+Snapshot holds in Iceberg and Paimon use one canonical persistent owner tag:
+`pangrova_index_<sha256-index-id>_v3_<generation>_<hex-attempt>_<hex-token>`,
+with lowercase UTF-8 hexadecimal fields. Acquisition, validation and release
+operate only on the exact canonical owner-and-snapshot tag and verify its actual
+SDK snapshot reference. Repeated acquisition and release are idempotent, and a
+separate owner's hold remains independent. Unknown tag names cannot supply
+owner evidence or authorize release. If an index namespace contains such a
+tag, owner enumeration fails closed so the cleanup coordinator retains the
+descriptor for reconciliation. Table-wide retention observation conservatively
+retains the actual SDK snapshot reference of unknown Pangrova-prefixed tags,
+never the token guessed from their name. Unknown tags are not rewritten or
+removed. Connectors verify physical references; the coordinator's durable
+scalar or Native pin ledger alone authorizes index-owned detach. A canonical
+tag without that exact ledger owner is not proof of drain and is retained.
+A bound INTENDED job is not eligible for automatic acquisition or query
+retention; current recovery replays only unbound, admitted reservations.
 
-Paimon 1.4.1 stores tags as `tag-<name>` filenames. With the current decimal
+Scalar construction pins also persist the exact selected physical owner before
+the connector operation. The drain and terminal-generation fences still apply.
+Iceberg acquisition and release compare the original owner against one actual
+table metadata base and use its atomic metadata CAS. A same-name replacement
+cannot acknowledge release of the original hold; an absent canonical tag is
+idempotent only on the verified original owner. Historical scalar pin rows
+without physical owner evidence remain unresolved, even if their historical
+state says RELEASED; this does not assert that an actual provider hold remains.
+No historical state or owner proof is rewritten from current names. Ordinary Paimon scalar acquisition and reads remain supported,
+but its current tag mutation has not qualified incarnation-atomic release.
+Such holds are retained until a qualified provider-specific release proof is
+available; this can delay physical snapshot reclamation.
+
+Paimon stores tags as `tag-<name>` filenames. With the current decimal
 signed-long snapshot ID (at most 19 digits), non-negative integer generation
-(at most 10 digits), and the longest current attempt (`legacy-` plus a
-32-character digest), the v3 filename occupies at most 215 ASCII bytes,
-within the common 255-byte component limit. This does not imply an unlimited
-opaque-token storage capacity: a future connector with longer or nonnumeric
-tokens must explicitly validate its storage limits and introduce a new codec
-version if its persistent representation needs to change.
+(at most 10 digits), and the longest controlled generated attempt (39 ASCII
+bytes), the filename occupies at most 215 ASCII bytes, within the common
+255-byte component limit. This does not imply an unlimited opaque-token
+storage capacity: future connectors with longer or nonnumeric tokens must
+validate the storage limits and version their canonical encoding deliberately.
 
-This is a forward-only write-format upgrade. Quiesce old coordinators and pin
-cleanup workers before enabling the new writer; do not run old and new writers
-or cleanup workers concurrently. Older binaries cannot read v3 holds. Rolling
-back requires stopping new writers, draining all v3 holds and verifying that
-the durable ledger has no live or pending v3 pin and the affected tables have
-no v3 tags before restarting the old binary. Do not remove live holds merely
-to enable rollback; if the system cannot drain them safely, remain on the
-new reader/writer. No existing tag is automatically rewritten or dropped on
-startup.
+The durable commit log and elected consistency scheduler are the single
+index-maintenance lifecycle. Workload advice does not infer index health,
+coverage, recall or rebuild work from invented descriptor counters or default
+memory and vector-size estimates. Algorithm quality and operational
+recommendations require independent qualification.
 
 Incremental index maintenance observes lineage before opening the snapshot file inventories. For a forward commit, the Connector uses one bound table observation, reads each immutable inventory once and derives the file delta from the same target inventory used for coverage validation. Replayed or superseded snapshots require only the lineage decision.
 
-`IndexGenerationCoverageReader` is the shared coverage authority for periodic consistency checks and commit-driven refresh. Scalar indexes read exact `index_file_mappings` for the active generation. VECTOR and INVERTED indexes instead read the active generation's atomically published `artifact_build_jobs` record and validate its pages, source allocations, output roles, counters and canonical manifest digest before returning source-object paths. Zero-row source partitions remain part of that coverage; scalar mapping counts are never used for Native indexes. Missing, unpublished, corrupt or incomplete Native evidence fails closed and cannot be interpreted as exact coverage. A READY Native generation whose source snapshot and validated source inventory are unchanged does not schedule a replacement on repeated consistency cycles. Forward commits still use connector lineage and file deltas, falling back to a complete replacement only when the predicted target inventory differs.
+`IndexGenerationCoverageReader` is the shared coverage authority for periodic consistency checks and commit-driven refresh. Scalar indexes read exact `index_file_mappings` for the active generation. VECTOR and INVERTED indexes instead read the active generation's atomically published `artifact_build_jobs` record and validate its pages, source allocations, output roles, counters and canonical manifest digest before returning source-object paths. Zero-row source partitions remain part of that coverage; scalar mapping counts are never used for Native indexes. Missing, unpublished, corrupt or incomplete Native evidence fails closed and cannot be interpreted as exact coverage.
+
+A READY scalar publication at the current snapshot is checked using the exact
+selected source identity, indexed declaration and verified inventory, not a
+path-only listing. A missing or extra physical file in its published mapping
+set fences the descriptor to STALE even when automatic rebuild is disabled.
+The existing generation, references and pins remain intact. When enabled, the
+STALE phase reserves a complete replacement without copying untrusted mappings.
+An unknown source observation is not proof of a coverage deficit.
+
+Periodic scalar checks, status reporting and admission of incremental reuse
+validate the exact ACTIVE generation and its complete mapping metadata in one
+repeatable-read snapshot. The verifier uses the same canonical digest transcript
+as publication, checks aggregate member/row/byte counts, and compares known
+physical row counts with the selected connector inventory. A changed publication
+is a deferred observation, not an inconsistency. A proved inconsistency fences
+the base without releasing retained ownership. Common metadata reads stream the
+ordered mappings; a Unicode ordering difference requires the original Java
+ordering. Ordinary hot-path query artifact lookup does not scan the whole
+manifest. This metadata proof is not verification of physical object bytes.
+
+A missing current snapshot ID does not itself establish an empty source.
+Scalar maintenance admits EMPTY only from an exact connector-selected read,
+matching declaration and incarnation, and a proven complete zero-file
+inventory. A healthy zero-member publication is unchanged. Inconsistent
+aggregates or mappings enter the same fenced STALE and complete replacement
+lifecycle, with the selected EMPTY identity rechecked before publication.
+The first nonempty snapshot can replace that empty publication without
+reusing mappings only when the connector proves the canonical empty identity
+of the same physical source. Unknown ownership, missing exact evidence and a
+changed incarnation require explicit authorized rebuild; maintenance does
+not adopt a same-name replacement table or release old ownership.
+
+A Native build captures the selected snapshot, schema and physical source
+owner from one exact connector selection and revalidates that owner against
+the connector before pinning, after pinning and after enumerating inputs.
+The canonical generation dependency set includes SOURCE_SNAPSHOT,
+SOURCE_SELECTION and SOURCE_OWNER; the same digest follows the job, dispatch,
+publication and query dependency comparison. The physical owner is distinct
+from the selected source hash and identifies the connector-observed table
+incarnation and location; admission separately revalidates the catalog
+deployment. Neither proof is inferred from a table name or snapshot number.
+A publication missing the complete source proof cannot establish ownership or
+admit retrieval. Status separately verifies the immutable artifact publication
+and ACTIVE index manifest before counting source allocations; source authority
+alone is not evidence of Worker artifact health or ANN recall.
+
+A READY Native generation whose source snapshot and validated source inventory
+are unchanged does not schedule a replacement on repeated consistency cycles.
+An exact original published job and manifest establish the owner of a future
+full replacement even after retirement and legitimate expiry of the original
+snapshot. The selected target must still have the same physical owner and
+acquire an independent live pin. This does not authorize reading or reusing old
+artifacts, releasing old ownership or adopting a different table incarnation.
+An original publication lacking the owner proof requires explicit authorized
+rebuild.
 
 ## Query flow
 
-1. The planner recognizes `ORDER BY <distance>(vector, literal) LIMIT k` and
-   selects only a `READY` index whose column and metric match.
+1. The planner recognizes `ORDER BY <distance>(vector, literal) LIMIT k`.
+   Candidate lookup joins the READY descriptor with its ACTIVE publication in
+   one PostgreSQL statement at the exact selected source snapshot. Native
+   candidates must also match the exact source, artifact role/format and writer
+   identity. Among compatible candidates, the planner checks metric, dimensions,
+   filter eligibility and the existing bounded work budget before choosing in
+   deterministic index-ID order. An ineligible candidate cannot suppress a
+   qualified alternative; the order is not an ANN quality ranking.
 2. The plan carries the canonical Native retrieval `CapabilityRef`, a bounded
    search budget and the index generation identity.
 3. The Coordinator resolves that generation through
@@ -361,9 +434,26 @@ Incremental index maintenance observes lineage before opening the snapshot file 
    capability and compatible artifact format.
 5. Native operators load the immutable artifact, execute local retrieval and
    emit canonical candidate rows. Native merge operators produce the global
-   bounded Top-K.
+   bounded Top-K. BM25 resolves equal-score ties by the source object's
+   immutable physical row position before local truncation, not by postings
+   build order. Hybrid fusion compares the same lexical source, snapshot,
+   object and numeric position tuple as Native Top-K; the task-local encoded
+   key preserves that ordering and is not a persisted artifact format.
+   Existing artifacts require no rewrite; mixed-version retrieval producers
+   and reducers are not qualified for identical boundary ties during rollout.
 
-An unindexed SQL distance query remains an ordinary Native Substrait scan/sort.
+When one indexed Parquet file is scheduled in several byte ranges, Native
+searches its artifact once per retrieval node. DiskANN, HNSW, IVF-PQ and BM25
+share the selected file-global row positions across that file's ranges. BM25
+also shares exact scores by row position. Each reader emits only the selected
+rows in its own row groups. Ranges must identify the same physical file at the
+bound snapshot and must be disjoint. Overlapping ranges fail before artifact
+reads.
+
+An unindexed SQL distance query, including one with no eligible index at its
+selected snapshot, remains an ordinary Native Substrait scan/sort. Explicit
+MATCH/BM25_SCORE still requires a qualified Native BM25 publication; an index at
+another snapshot cannot satisfy that contract.
 It does not enter a Java brute-force implementation. Missing, stale,
 incompatible or incomplete artifacts follow the explicit `ExecutionPolicy`;
 they never silently return an empty or partial Top-K.
@@ -393,7 +483,15 @@ in-memory metadata event dispatcher:
 The journal states are `INTENDED`, `COMMITTED`, `APPLIED`, `ABORTED` and `UNKNOWN`.
 Only failures proved to occur before connector mutation may abort and release
 claims; generic connector failures are `UNKNOWN`. Descriptors remain fenced
-until explicit rebuild. Periodic reconciliation also inspects external schema
+until explicit rebuild. The periodic consistency and failed-build recovery paths
+do not reserve generations for these schema-fenced descriptors or for STALE
+descriptors without a current v2 fingerprint. The PostgreSQL reservation CAS
+checks the persisted schema fence while holding the descriptor and scope locks;
+only explicit DDL that supplies a newly validated v2 fingerprint can reserve a
+replacement once the journal has released its scope. Ordinary data-induced
+STALE generations with intact schema declarations remain automatically
+rebuildable. This leaves old manifests and snapshot pins intact until their
+normal retirement barriers. Periodic reconciliation also inspects external schema
 drift that bypassed Pangrova DDL and durably fences missing tables, missing
 indexed columns and mismatched types. See the V123 ownership details below.
 
@@ -421,6 +519,62 @@ The built-in catalog currently defines these independent contracts:
 
 Capability signatures and format schema hashes are compatibility boundaries;
 matching a human-readable algorithm name is insufficient.
+
+## Selected scalar source identity
+
+The semantic scalar writer `pangrova-scalar-selected-source-owner-v4` stores
+the connector's exact selected immutable source identity in the existing
+generation manifest `source_id`, together with its independently validated
+physical owner and canonical source-authority header digest. Numeric snapshot
+IDs, table names and file paths are not table incarnation identities. The
+single full manifest digest begins with that same canonical header and commits
+the exact mapping transcript; owner qualification is constant-sized and does
+not scan the old mappings. Query admission requires the current writer,
+verified header, exact selected identity, snapshot and indexed-column schema;
+the repeatable-read L2 lookup checks the exact ACTIVE publication and its header
+once per selected index, not once per data file. Unavailable or mismatched
+evidence preserves the ordinary scan. Native retrieval retains its separate
+qualified-table source and artifact contracts.
+
+The owner witness is obtained from the connector's exact selected read before
+build and rechecked before publication. It survives ordinary expiry of an
+older scalar construction snapshot. Maintenance may then fully rebuild the
+complete current inventory only under the same authenticated physical owner;
+it cannot silently bind a replacement table or infer a previous owner from a
+snapshot number, path, table name or selected-source hash. Unknown historical
+writers and invalid owner headers remain unqualified and require explicit
+authorized rebuild. Previous scalar manifests and Native manifests have no
+invented owner witness, and the scalar artifact bytes themselves are unchanged.
+
+The old generation and artifacts remain under the established retention
+lifecycle. A compatible READY forward refresh may reuse immutable scalar file
+mappings only with the retained source identity, same physical/schema owner and field-ID
+namespace, connector-proved pairwise scalar values, and a complete forward file
+delta matching both inventories and published base coverage. Iceberg uses its
+immutable physical file values. Paimon permits append-only reuse only with both
+exact selected raw snapshots, the same physical owner, schema ID, declaration
+and options, no merged/deletion-vector read, and equal complete retained SDK
+file metadata. Selected-source field IDs alone are not reuse evidence.
+When the original physical owner is verified, an unavailable retained mapping
+proof, unsupported reuse contract or unqualified mapping set takes the full
+replacement path. STALE generations normally rebuild in
+full. The sole destructive reuse exception is a scalar Iceberg v2 generation
+invalidated by a source DELETE/MERGE commit: complete forward selected
+inventories, unchanged file metadata and sequence numbers, and ordinary
+unencrypted Parquet position-delete-only scans must all be proven. Equality
+deletes, Puffin/deletion vectors, unknown formats and schema/incarnation
+changes cannot authorize reuse. Ordinary READY forward refresh also checks
+actual selected delete manifests rather than assuming every source commit was
+observed: if live deletes exist, the same position-delete proof is required.
+Scalar artifacts only prune absent files;
+ordinary retained splits still apply the target snapshot's row visibility.
+This does not enable row-visibility-sensitive Paimon reuse or new Native
+retrieval routes; hosted Native execution/provider qualification is separate.
+
+Install migration V224 and the current scalar semantic writer together. Only
+the v4 owner-qualified publication participates in scalar index admission.
+There is no legacy writer compatibility path, artifact wire change or change
+to the Native source identity.
 
 ## Scalar build attempts
 
@@ -555,16 +709,26 @@ paths use their own durable artifact formats.
 
 ## Scalar file-pruning query path
 
-Predicate analysis retains the selected immutable index descriptor. Split evaluation uses it alongside the exact active artifact generation and selected source snapshot. It reads published file mappings in batches and reuses the selected descriptor for availability checks and Worker hints.
+Predicate analysis retains the selected immutable index descriptor. The ordinary
+query dispatch path derives its snapshot from the already admitted
+`ConnectorReadSelection`, not the optional time-travel override map. The typed
+canonical Iceberg/Paimon data split must agree with the exact qualified source
+and snapshot in both its outer identity and format detail. Only complete
+snapshot reads qualify; ambiguous, unbound, mixed-generation or incremental
+reads retain ordinary scan execution. Paimon bound physical split enumeration
+uses the verified metadata owner's catalog identity and emits the same fully
+qualified source identifier as Iceberg, without changing wire fields. Direct
+SDK readers without that metadata owner retain their legacy leaf identity and
+do not qualify for this hint path.
 
-The Coordinator evaluates connector file statistics and native connector
-capabilities. For string bounds from Iceberg and Paimon, statistics comparisons use
-unsigned UTF-8 (Unicode scalar order), not Java UTF-16 order. Floating-point bounds
-may omit NaN; without NaN counts, the Coordinator does not use an upper bound to
-exclude a greater value or claim every value is equal/below an upper bound.
-Invalid or inconsistent bounds do not prove a negative result. The Coordinator then
-attaches snapshot-bound `IndexEvalHintDetail` values to
-surviving canonical v2 file splits. It does not load scalar index artifacts.
+The Coordinator selects only the exact active artifact generation and snapshot.
+It attaches the qualified L2 `IndexEvalHintDetail` values to canonical v2
+file splits; it does not load scalar index artifacts. The older persisted L0
+statistics and connector L1 path-only bounds cache lack selected schema
+provenance and are not used for query-time skipping. Their component evaluation
+contracts remain available for separate qualification; snapshot plus column
+name alone cannot establish that bounds belong to the selected stable field
+identity across schema evolution.
 The Native Worker validates the hint's data-file identity, reads the mapped
 artifact through its configured filesystem, and verifies its exact byte length and
 SHA-256 against the published mapping. It checks the envelope version and CRC
@@ -762,3 +926,51 @@ unchanged: the original connector operation could still be unresolved. This
 journal is wired into the SQL coordinator's DDL path; other catalog mutation
 entry points and third-party writers require their own integration with the
 same ownership protocol rather than relying on schema observation as a receipt.
+
+### Scalar key and value contract
+
+The declared key order, exact selected source and typed value representation
+are part of scalar index semantics, not merely the byte format. The single
+current scalar writer is `pangrova-scalar-selected-source-owner-v4`. A manifest
+without a verified selected-source/owner header cannot admit pruning, mapping
+reuse or automatic rebinding. Ordinary scan, explicit authorized rebuild where
+required, complete same-owner replacement and existing retirement barriers
+remain the authoritative behavior. Native retrieval retains its separate
+format and provenance gates.
+
+The JVM selected scalar decimal contract preserves SDK precision and scale
+as BigDecimal, with equality/range B-tree keys and scale-independent Bloom,
+Hash and Bitmap keys. DECIMAL is admitted only for these qualified strategies.
+Temporal/binary/typed-array scalar keys, Boolean Bitmap serialization, and
+decimal Sparse/R-tree predicates require separate key-format and evaluation
+qualification. Unqualified index definitions fail validation; old such
+descriptors remain STALE with `scalar_value_contract_unqualified` and
+require explicit authorized rebuild after qualification. Normal SQL types and
+ordinary scan execution are unaffected. Native scalar pruning still excludes
+decimal keys until the separate cross-runtime contract is verified.
+
+A complete automatic rebuild first verifies the original physical owner, then
+enumerates the exact target snapshot and writes all keys into a new generation.
+Only separately qualified incremental maintenance copies reusable mappings.
+Unknown owners or source declarations require explicit authorized DDL. Older
+generations are retained under the ordinary publication and reclamation
+barriers.
+
+### Physical files versus logical pruning units
+
+Scalar build and replacement resolve the persisted indexed-column fingerprint
+against the connector's exact selected read declaration before copying or writing
+mappings. The source-specific reader receives that selected immutable snapshot
+and the exact requested file subset. It verifies membership, row counts,
+sizes and format in the selected inventory, then retains only requested paths;
+it never searches other tables or the latest snapshot for a file. Iceberg reads
+the selected field IDs and manifest-owned Parquet files. Paimon resolves one
+selected scan per generation and reads only independently readable raw files;
+merged/deletion-vector inputs fail closed. A durable scalar build also requires
+that the strategy consumes its entire cursor and that the observed physical row
+count equals the selected manifest before it may write an artifact.
+The selected-source reader is the only scalar admission route.
+Retained tag-only readers and non-Parquet scalar paths require separate
+qualification rather than an implicit current-schema fallback.
+
+A split's physical inventory is used for scheduling and locality; it does not establish that an index on one of those files can exclude the entire split. File-level pruning must use the connector's independently prunable paths. For Paimon, reads that merge primary keys, read changes or use deletion vectors keep the whole logical split. The coordinator still reports all manifest-owned LSM files for locality. Ordinary append-only splits can use file indexes. For joins and runtime Top-K, every independently prunable file must supply complete, comparable bounds for the column; an unknown sibling keeps the split.

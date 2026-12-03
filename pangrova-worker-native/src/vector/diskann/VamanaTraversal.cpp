@@ -1,5 +1,6 @@
 #include "vector/diskann/VamanaGraph.h"
 
+#include <algorithm>
 #include <cmath>
 #include <queue>
 #include <stdexcept>
@@ -71,6 +72,39 @@ GraphTraversalStats VamanaIndex::traverse(
   checkpoint();
   stats.frontier_exhausted = frontier.empty();
   return stats;
+}
+
+pangrova::resource::OwnerVector<SearchResult> VamanaIndex::searchCandidates(
+    const float* query,
+    uint64_t candidate_limit,
+    uint64_t max_expanded,
+    pangrova::resource::OwnerMemoryResource& resource,
+    const std::function<void()>& checkpoint) const {
+  if (candidate_limit == 0 || max_expanded == 0 || numVectors_ <= 0 || !query || !checkpoint) {
+    throw std::invalid_argument("Vamana candidate selection requires bounded work");
+  }
+  checkpoint();
+  const auto count = std::min({candidate_limit, max_expanded, static_cast<uint64_t>(numVectors_)});
+  pangrova::resource::OwnerVector<SearchResult> best(&resource);
+  if (count > best.max_size()) throw std::bad_alloc();
+  best.reserve(static_cast<size_t>(count));
+  const auto better = [](const SearchResult& left, const SearchResult& right) {
+    return left.distance == right.distance ? left.nodeId < right.nodeId : left.distance < right.distance;
+  };
+  traverse(query, max_expanded, resource, checkpoint, [&](int64_t node, float distance) {
+    SearchResult candidate{node, distance};
+    if (best.size() < count) {
+      best.push_back(candidate);
+      std::push_heap(best.begin(), best.end(), better);
+    } else if (better(candidate, best.front())) {
+      std::pop_heap(best.begin(), best.end(), better);
+      best.back() = candidate;
+      std::push_heap(best.begin(), best.end(), better);
+    }
+  });
+  std::sort(best.begin(), best.end(), better);
+  checkpoint();
+  return best;
 }
 
 }  // namespace pangrova::vector::diskann

@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import java.util.List;
 
 import org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.materialization.KernelMaterializedViewRewriteCatalog;
 import org.pangrova.planner.analysis.PangrovaPlanner;
@@ -75,6 +76,11 @@ final class SqlCompilerFactory {
         var stats = new StatisticsCollector(readBindings);
         var path = session.getCatalog().map(catalog -> session.getSchema()
                 .map(schema -> List.of(catalog, schema)).orElse(List.of(catalog))).orElse(List.of(""));
+        // A retained physical vector must not resolve or pin a substitute publication.
+        if (PlanningSnapshotSelectors.hasExactSourceScope(session)) {
+            return new PangrovaPlanner(rootSchema, path,
+                    new PlannerContext(stats, null, null, null, CboConfig.DEFAULT, CostModelConfig.SSD_DEFAULT));
+        }
         DynamicTableRewriter dynamicTableRewriter = null;
         var catalog = metadataBootstrap.materializationCatalog();
         var publications = catalog == null ? null

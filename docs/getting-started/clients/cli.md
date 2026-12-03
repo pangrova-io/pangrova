@@ -6,7 +6,7 @@ description: "Interactive SQL shell and script mode"
 # CLI
 
 Use the Pangrova CLI for interactive queries and scripted SQL execution.
-Watch the [CLI workflow demo](./cli-demo.mdx) for a complete catalog, table, write,
+Watch the [CLI Demo](./cli-demo.mdx) for a complete catalog, table, write,
 and query example.
 
 
@@ -20,9 +20,19 @@ a group has been printed, treat the displayed rows as partial results.
 
 ### Launch
 
+The executable CLI JAR includes the Arrow Flight client and IPC decoder
+used to fetch query results.
+
+Start a [configured local standalone instance](../quickstart.md) first. For a
+trusted, isolated development instance using the NOOP authenticator:
+
 ```bash
 bin/pangrova-cli.sh --host localhost --port 8080
 ```
+
+For a credential-bearing connection, use the service's real authentication
+method and TLS options below. Do not disable authentication or endpoint
+verification to connect a client.
 
 ### Command-Line Options
 
@@ -35,6 +45,13 @@ bin/pangrova-cli.sh --host localhost --port 8080
 | `--file <path>` | — | Execute one complete SQL statement from a UTF-8 file; failures exit nonzero |
 | `--output <path>` | stdout | Write batch results to a new file; requires `--file` |
 | `--execution-receipt <path>` | — | Write a new JSON execution receipt after consuming results and confirming FINISHED; requires `--file` |
+| `--sql-session-action <open/head/receipt/close>` | — | Execute one standalone durable session lifecycle operation; incompatible with SQL batch options |
+| `--sql-session-id <uuid>` | — | Exact session identity for head/receipt/close or selected SQL batch |
+| `--sql-session-revision <revision>` | — | Exact durable revision for selected SQL batch; requires `--file`, session ID and key |
+| `--idempotency-key <key>` | — | Retained caller key for session open or selected SQL batch |
+| `--sql-session-lifetime-ms <integer>` | — | Open-only lifetime, 1,000 through 86,400,000 milliseconds |
+| `--query-id <id>` | — | Exact query identity for an accepted SET receipt (UUID) or query diagnostics |
+| `--timezone <zone>` / `--locale <tag>` | — | Optional timezone ID and BCP 47 locale, session open only |
 | `--query-timeout <duration>` | `30m` | Query deadline for status and result reads (for example `30s`, `5m`, `1h`) |
 | `--token <token>` | — | Bearer authentication; mutually exclusive with user/password |
 | `--token-env <name>` | — | Read a Bearer token from an existing environment variable; mutually exclusive with other credential sources |
@@ -43,6 +60,17 @@ bin/pangrova-cli.sh --host localhost --port 8080
 | `--ssl-trust-store <path>` / `--ssl-trust-store-password <password>` | — | JKS/PKCS12 trust-store settings for REST HTTPS only |
 | `--result-tls-root-ca <path>` | — | PEM result-channel trust roots; requires the actual endpoint to advertise TLS |
 | `--result-tls-certificate-chain <path>` / `--result-tls-private-key <path>` | — | PEM client certificate and key for result-channel mutual TLS; both and explicit result trust roots are required |
+| `--query-diagnostics-action <history/profile>` | — | Observe one exact query without recovering its receipt |
+| `--query-profile-source <current/history>` | — | Required for profile only; select actual current Coordinator or durable history |
+| `--dataset-action status` | — | Observe one exact logical Dataset version without opening a read |
+| `--dataset-catalog <name>` / `--dataset-schema <name>` / `--dataset-name <name>` | — | Explicit Dataset identity; all three required |
+| `--dataset-version <integer>` | — | Exact positive signed 64-bit version; no implicit latest selection |
+| `--stage-import-action <submit/status/sources/cancel/await>` | — | Execute one standalone authorized Stage lifecycle action |
+| `--stage-import-request <path>` | — | Submit-only canonical bounded JSON request file |
+| `--stage-import-id <uuid>` | — | Exact Stage job identity for status, sources, cancellation or await |
+| `--stage-source-offset <integer>` | 0 | Sources-only page offset |
+| `--stage-source-limit <integer>` | 64 | Sources-only page size, 1 through 128 |
+| `--stage-import-timeout <duration>` | — | Await-only explicit deadline, without implicit cancellation |
 
 Result-channel PEM settings are independent of REST trust stores and do not
 change the REST URL scheme. Certificate and hostname verification remain enabled;
@@ -59,6 +87,270 @@ or undecodable output is never displayed as a successful result.
 The `PANGROVA_COORDINATOR_URL` environment variable (for example
 `http://host:8080`) is parsed into `--host`/`--port` when those options are not
 given explicitly.
+
+### Observe query diagnostics
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-diagnostics-action history --query-id "$QUERY_ID"
+
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-diagnostics-action profile --query-id "$QUERY_ID" \
+  --query-profile-source history
+```
+
+History returns only the exact query ID and recorded state. Profile requires an
+explicit source: `current` observes the selected Coordinator's retained profile;
+`history` reads durable audit history. The bounded JSON output preserves the
+audit totals, complete available task attempts, Native counters and execution
+graph, **omitting the original SQL text** from the profile document. The Java
+and Python APIs provide the complete authorized profile when needed.
+
+These are diagnostic observations, not assertions of physical drain or result
+access. A recorded failure remains a successful observation and exits zero.
+Missing or invalid responses exit nonzero without a success object. The CLI
+does not submit SQL, cancel a query, recover a receipt, or retry the diagnostic
+request. Use the detached query job status operation for a live owner-bound
+receipt instead. Other actions and batch options cannot be combined with
+these diagnostics.
+
+### Observe a Dataset version
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-action status \
+  --dataset-catalog lake --dataset-schema training --dataset-name samples --dataset-version 42
+```
+
+This performs one bounded, authenticated metadata observation through the same
+Java REST client as other CLI operations. It writes one JSON object to stdout
+with the exact identifier in `id` (`catalog`, `schema`, `name`, `version`),
+lifecycle state, read strategy and capability, schema and manifest digests,
+retention time, columns, source versions, and any available materialized row
+count and generation metadata. Absent metadata remains JSON null.
+
+The command exits zero when the selected version was observed successfully,
+even when its state is not `PUBLISHED`. It exits nonzero without a success
+object on a failed request or invalid response. An observation is not a read
+lease, proof of current availability, or authorization to read retained files.
+It neither submits a query nor starts a Dataset read, and cannot be combined
+with other standalone actions or SQL batch options.
+
+### Detached query job lifecycle
+
+Submit one existing SQL file and retain the returned owner authority for
+later control, without running the synchronous result-consumption shell.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-job-action submit \
+  --file /private/query.sql --query-job-receipt /private/query-job.json
+```
+
+The local SQL text is limited to 8 MiB of valid UTF-8; the deployment's
+configured HTTP request limit still applies. Submit may use the
+same `--catalog`, `--schema` or explicit selected durable session
+`--sql-session-id`, `--sql-session-revision`, and `--idempotency-key` as
+ordinary batch SQL. It creates a new permission-protected receipt on a
+POSIX-capable filesystem; use a private caller-owned directory. Before
+sending SQL, it durably records an unconfirmed marker with the exact
+idempotency key and SQL SHA-256 (not the SQL text). The same key is sent in
+the existing acceptance request and retained with the actual receipt. Only
+an actual accepted owner receipt is durably published as accepted. An
+existing receipt, including an unconfirmed marker, is never silently
+replaced by a new submission. Keep it and reconcile an unknown outcome
+explicitly; the CLI does not retry unknown non-idempotent SQL.
+
+Use the same deployment and authentication for subsequent commands:
+
+- `--query-job-action status --query-job-receipt /private/query-job.json`
+  obtains one current owner-bound observation (optional
+  `--query-job-timeout`, default 30 seconds).
+- `--query-job-action cancel --query-job-receipt /private/query-job.json`
+  requests cancellation once, returning the actual outcome. Accepted
+  cancellation is a request, not terminal or drain evidence.
+- `--query-job-action await --query-job-receipt /private/query-job.json
+  --query-job-target terminal --query-job-timeout 10m` observes until the
+  selected milestone. Choose `drained` to require actual drain evidence.
+  The exit status proves the requested observation, not SQL success:
+  inspect the returned state. A timeout does not cancel the query.
+
+The receipt contains private owner and result route authority; never log or
+share that file. Stdout contains query identity, state, disposition and
+observed outcomes, not route or result tickets. Status, cancel and await
+do not consume query results or establish that a result was fetched.
+
+For explicit one-time detached result consumption, use a new dedicated file:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --query-job-action consume \
+  --query-job-receipt /private/query-job.json \
+  --query-job-output /private/result.arrow --query-job-timeout 10m
+```
+
+The existing query owner is observed; no SQL is submitted again. The
+native Flight stream is written batch by batch as Arrow IPC, retaining
+actual schema, dictionaries, nulls and data types without formatting or
+materializing the entire result. A private claim is forced before DoGet.
+Only actual EOF, successful terminal state, actual drain and a forced
+complete file permit no-replace publication. The JSON receipt reports
+observed rows, bytes and SHA-256, not stream tickets. A failed or uncertain
+claim is never automatically replayed or implicitly cancelled. A process
+failure may leave a private unpublished draft (or a published complete
+file with an unconfirmed receipt); reconcile the original query rather
+than requesting its result again. An observed successful operation with
+no result set reports NO_RESULT and creates no output. Empty tabular
+results still produce a valid Arrow schema.
+
+### Authorized FILE observations
+
+The CLI reuses the Java FILE SDK for named Stage and Volume objects. Choose one
+standalone `--file-action`, not SQL or a Stage import action. Supply the exact
+FILE space identity and the reachable Worker origins explicitly; Worker trust
+roots are separate from Coordinator REST trust.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --file-worker-origins https://worker.example.test:8443 \
+  --file-worker-ca /approved/worker-ca.pem --file-action stat \
+  --file-kind stages --file-catalog lake --file-schema raw --file-space media \
+  --file-path images/example.jpg
+```
+
+- `metadata` prints actual provider metadata, including nullable version or
+  digest fields. `stat` requires a real current version and prints the exact
+  observed FILE version receipt, in the same canonical JSON shape as the
+  `file` member of a download checkpoint and the Python `FileVersion.to_dict()`.
+  Save this metadata in a private application-owned file when needed for a
+  later exact conditional operation.
+- `list` prints exactly one live bounded page. Use `--file-prefix` (default root),
+  `--file-page-size` (1–1000, default 1000), and the returned `nextPageToken`
+  as `--file-page-token` for the next page. There is no implicit full listing
+  or snapshot promise. `--file-page-token=<opaque>` also preserves values that
+  start with a dash. Continue until `nextPageToken` is null before inferring
+  that a listing is exhausted.
+- All actions require `--file-kind stages|volumes`, `--file-catalog`,
+  `--file-schema`, `--file-space`, and `--file-worker-origins` (comma-separated
+  explicit origins). `metadata` and `stat` additionally require `--file-path`.
+  Worker transport defaults to HTTPS, system trust, a 30-second deadline, and
+  1 MiB chunks. `--file-worker-ca`, `--file-timeout`, and `--file-chunk-bytes`
+  configure the existing SDK. Plain HTTP needs explicit
+  `--file-allow-plain-http true` for local development; it is forbidden with
+  a TLS Coordinator.
+
+Each successful operation writes one typed JSON receipt to stdout; bad
+arguments and service failures exit nonzero without a successful receipt. No
+SQL, provider credentials, raw signed grant or independent transport is added.
+
+### Bounded FILE download and resume
+
+Use a dedicated local destination and checkpoint path. The download command
+creates a new file by default and never overwrites existing data. It observes
+one current FILE version, streams at most one configured window at a time,
+forces the local bytes, and atomically persists the corresponding canonical
+`FileRangeCheckpoint` before proceeding. At most 64 MiB per window (default
+64 MiB) and at most the configured SDK chunk size are held/read at a time.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --file-worker-origins https://worker.example.test:8443 \
+  --file-worker-ca /approved/worker-ca.pem --file-action download \
+  --file-kind stages --file-catalog lake --file-schema raw --file-space media \
+  --file-path images/example.jpg --file-destination /private/example.part \
+  --file-checkpoint /private/example-checkpoint.json --file-window-bytes 16777216
+```
+
+After an interruption, run the same command with `--file-resume true`.
+The resumed version comes exclusively from the existing checkpoint, not a
+fresh HEAD. A changed current version fails instead of combining object
+versions. The CLI verifies the local extent against confirmed progress and
+truncates at most one explicitly selected window of unconfirmed tail before
+reading that window again. Preserve the same dedicated local destination and
+its confirmed bytes; this receipt tracks confirmed offsets, not a digest of
+all previously stored bytes. An already complete checkpoint verifies the
+expected local size and performs no Coordinator or Worker request.
+
+The local output may be partial until the successful completion receipt;
+this is a caller-owned file, not an atomic final publication promise. Use a
+private directory, do not modify or share its destination/checkpoint between
+owners, and reserve the checkpoint's `.lock` sidecar for the CLI: it uses
+exclusive file locks and durable same-directory atomic receipt updates.
+Unsupported local atomic/durability semantics fail rather than weakening the
+checkpoint. Successful stdout is the canonical complete checkpoint JSON;
+failures exit nonzero without a success receipt. A zero-byte object completes
+without a range request.
+
+### Bounded FILE upload and multipart recovery
+
+Select the protocol explicitly. `--file-upload-mode single` sends exactly one
+binary object request (including zero bytes, up to 5 GiB), with no resume or
+hidden retry. Multipart supports a known positive length and an explicit
+content type through the existing SDK; the Worker advertises 64 MiB parts
+and at most 10,000 parts. Both modes stream in configured bounded chunks.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --file-worker-origins https://worker.example.test:8443 \
+  --file-worker-ca /approved/worker-ca.pem --file-action upload \
+  --file-kind stages --file-catalog lake --file-schema raw --file-space media \
+  --file-path audio/sample.wav --file-source /private/sample.wav \
+  --file-upload-mode multipart --file-content-type audio/wav \
+  --file-upload-receipt /private/upload.json --file-result-receipt /private/result.json
+```
+
+Multipart stores the sensitive session token and the full source/part
+SHA-256 commitment in the canonical SDK upload receipt before any part is
+sent. Each part and completion attempt is durably recorded before sending;
+validated part acknowledgements are forced before moving to the next part.
+The CLI acquires a shared file lock on each actual source-read channel and
+an exclusive receipt-sidecar lock for the session. Keep the source unchanged
+between operations and preserve the private receipt. The optional result
+receipt is a separate new file containing the actual completed `FileVersion`,
+forced before a success receipt is printed to stdout.
+
+Restore a clean acknowledged multipart state with the same command and
+`--file-resume true`. The logical location, source length and content type
+must match the retained receipt. The SDK verifies the actual streamed bytes
+against the source part digest. An uncertain part or completion does not
+resume or replay automatically. Explicit abort uses
+`--file-action abort-upload --file-upload-receipt /private/upload.json`
+with the same logical FILE identity, before completion was attempted.
+Do not abort an uncertain completion: reconcile actual provider/object
+proof first. A failed begin without a returned/persisted token or a failed
+final result publication may leave an unknown outcome; the CLI never
+fabricates a completion receipt or automatically creates another upload.
+
+The upload receipt contains an opaque token, so keep it in a private
+application-owned directory and do not log/share it. The CLI does not print
+that token on success or failure. A successful single or multipart upload
+prints the actual `FileVersion`; an explicit successful abort prints an
+acknowledgement, not a claim that every historical object was deleted.
+
+### Exact FILE deletion and explicit delivery links
+
+`delete` requires the observed canonical `FileVersion` receipt from `stat`
+or a successful upload. With the same logical FILE identity and deployment,
+supply `--file-path` and `--file-version-receipt /private/result.json`.
+The CLI verifies the receipt matches the requested location before sending
+the existing exact-version delete request. It does not acquire a fresh
+version, retry an uncertain outcome, or imply that historical versions
+and physical storage have been reclaimed. Only the actual successful
+acknowledgement produces a JSON receipt containing `deleted: true` and
+the original canonical `file` identity.
+
+`presign` requires `--file-path` and `--file-url-mode read|write`; optionally
+specify `--file-url-ttl` (seconds, 1–604800; default 120). It prints the actual
+provider URL receipt only when the configured provider supports that request.
+The returned bearer URL is sensitive: capture stdout privately and do not log
+or share it unintentionally. The CLI never visits this URL.
+
+`stage-url` requires a Stage, not a Volume, and an explicit `--file-path`.
+It returns the existing authenticated stable Stage link to the source object.
+It is not a bearer grant or a historical-version receipt. The CLI does not
+visit the link. As with other FILE actions, supply the exact logical identity,
+Coordinator authentication and explicit Worker configuration; incompatible
+arguments or a failed service request produce nonzero exit status.
 
 ### Interactive Mode
 
@@ -99,6 +391,100 @@ detects terminal width, with `COLUMNS` as an optional override. Below 80 columns
 the CLI switches to a compact wordmark. Color is disabled automatically for
 piped or redirected output and whenever `NO_COLOR` is set; `TERM=dumb` also
 disables it.
+
+### Durable SQL session lifecycle
+
+A Coordinator with the [durable Session prerequisites](../../sql-reference/session.md)
+supports four standalone lifecycle actions. Supply the existing REST connection,
+TLS and authentication options. For example, with a configured token environment
+variable:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action open \
+  --catalog warehouse --schema sales --timezone UTC --locale zh-CN \
+  --sql-session-lifetime-ms 300000 --idempotency-key open-sales-job
+```
+
+Open emits the server's revision-zero JSON receipt to stdout. Retain the exact key
+and request after an uncertain response. Use the actual returned session UUID, and
+the accepted SET query UUID for a specific assignment receipt:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action head --sql-session-id "$SESSION_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action receipt \
+  --sql-session-id "$SESSION_ID" --query-id "$SET_QUERY_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --sql-session-action close --sql-session-id "$SESSION_ID"
+```
+
+Head and receipt emit the corresponding server JSON revision. Close emits a
+client acknowledgement with `session_id` and `closed: true` only after the
+server confirms HTTP 204. Invalid options, HTTP or protocol errors, and output
+failures exit nonzero. Lifecycle actions do not open a shell, submit SQL, select
+a revision, or automatically advance it. They cannot be combined with SQL batch
+or result-channel options; selected batch remains a separate explicit operation.
+
+### Durable Stage import lifecycle
+
+The CLI borrows the same authorized Stage job API as the Java and Python SDKs.
+Submit an explicit JSON file with caller-retained UUIDs and one canonical
+source selection. Current discovery uses `DISCOVER_CURRENT` with null
+expectations; `EXPECTED_EXACT` requires each actual immutable version ID and
+size. The CLI does not infer, upload, or substitute source objects.
+
+```json
+{
+  "importId": "11111111-1111-1111-1111-111111111111",
+  "stageId": "22222222-2222-2222-2222-222222222222",
+  "destinationTableId": "33333333-3333-3333-3333-333333333333",
+  "selection": {
+    "mode": "DISCOVER_CURRENT",
+    "sources": [
+      {"relativePath": "images/example.jpg", "immutableVersionId": null, "sizeBytes": null}
+    ]
+  }
+}
+```
+
+Replace the illustrative IDs with the actual authorized identifiers and save
+the exact request as `stage-request.json`. A bounded regular UTF-8 JSON control
+file is decoded with the same shared request model, never as media payload.
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action submit \
+  --stage-import-request stage-request.json
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action status --stage-import-id "$IMPORT_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action sources --stage-import-id "$IMPORT_ID" \
+  --stage-source-offset 0 --stage-source-limit 64
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action cancel --stage-import-id "$IMPORT_ID"
+
+bin/pangrova-cli.sh --host coordinator.example --port 443 --ssl true \
+  --token-env PANGROVA_TOKEN --stage-import-action await --stage-import-id "$IMPORT_ID" \
+  --stage-import-timeout 10m
+```
+
+Each action outputs the exact typed server receipt as JSON, without opening
+a SQL shell. Source observations return one bounded page (maximum 128),
+including its next offset and observed discovery rejection code when present;
+follow the returned continuation explicitly. Cancellation records intent,
+not physical drain. Status and source actions report actual observed state,
+even when a job failed. Await exits zero only for `PUBLISHED`; `FAILED` or
+`ABORTED` emits its terminal receipt and exits nonzero. A timeout does not
+cancel or retry the import. Invalid/incompatible options and transport/output
+failures exit nonzero. Keep the original request and UUID for explicit recovery
+after an uncertain submission.
 
 ### Script Mode
 

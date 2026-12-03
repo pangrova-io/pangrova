@@ -8,6 +8,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import org.pangrova.metadata.api.enums.InvalidationType;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 
@@ -28,17 +29,19 @@ import org.pangrova.persistence.catalog.postgresql.transaction.PostgresCatalogPe
 
 /** PostgreSQL implementation of {@link CatalogDeploymentRepository}; borrows the DataSource. */
 public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPersistenceBase
-        implements CatalogDeploymentRepository {
+        implements CatalogDeploymentRepository, org.pangrova.persistence.catalog.api.catalog.CatalogStartupSeeds {
+    private static final int UPDATE_DEPLOYMENT_USE_PARAMETER = 11;
     private static final String INSERT_CATALOG_SQL =
             "INSERT INTO catalog_definitions (name, type, provider, state, properties, comment, "
-                    + "allowed_tenants, incarnation_id, revision) VALUES (?,?,?,?,?,?,?,?,?) "
+                    + "allowed_tenants, incarnation_id, revision, deployment_use) VALUES (?,?,?,?,?,?,?,?,?,?) "
                     + "ON CONFLICT (name) DO NOTHING";
     private static final String UPDATE_CATALOG_SQL =
             "UPDATE catalog_definitions SET type=?, provider=?, state=?, properties=?, comment=?, "
-                    + "allowed_tenants=?, revision=? WHERE name=? AND incarnation_id=? AND revision=?";
+                    + "allowed_tenants=?, revision=? WHERE name=? AND incarnation_id=? AND revision=? "
+                    + "AND deployment_use=?";
     private static final String INSERT_CATALOG_REVISION_SQL = "INSERT INTO catalog_descriptor_revisions "
             + "(name, type, provider, state, properties, comment, allowed_tenants, "
-            + "incarnation_id, revision) VALUES (?,?,?,?,?,?,?,?,?)";
+            + "incarnation_id, revision, deployment_use) VALUES (?,?,?,?,?,?,?,?,?,?)";
 
     public PostgresCatalogDeploymentRepository(DataSource dataSource) {
         super(dataSource);
@@ -68,10 +71,57 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
         });
     }
 
+    private static final String SELECT_SEED = "SELECT r.* FROM catalog_startup_seeds s "
+            + "JOIN catalog_descriptor_revisions r USING (name, incarnation_id, revision) WHERE s.name=?";
+
+    @Override
+    public Optional<CatalogDescriptor> findStartupSeed(String name) {
+        return executeQuery(SELECT_SEED, ps -> ps.setString(1, name),
+                rows -> rows.next() ? Optional.of(mapCatalogDescriptor(rows)) : Optional.empty());
+    }
+
+    @Override
+    public boolean seedCatalog(CatalogDescriptor seed) {
+        if (seed.revision() != 1 || seed.type() != CatalogType.CONNECTOR || seed.state() != CatalogState.ACTIVE
+                || seed.deploymentUse() != CatalogDeploymentUse.SERVING) {
+            throw new IllegalArgumentException("Expected an initial active connector catalog");
+        }
+        return executeMutation("seed catalog", seed.name(), InvalidationType.CATALOG, conn -> {
+            if (executeUpdate(conn, "INSERT INTO catalog_startup_seeds (name, incarnation_id) VALUES (?,?) "
+                    + "ON CONFLICT (name) DO NOTHING", ps -> {
+                        ps.setString(1, seed.name());
+                        ps.setString(2, seed.incarnationId());
+                    }) == 0) {
+                try (var replay = conn.prepareStatement(SELECT_SEED)) {
+                    replay.setString(1, seed.name());
+                    try (var rows = replay.executeQuery()) {
+                        if (!rows.next() || !seed.sameDefinition(mapCatalogDescriptor(rows))) {
+                            throw new MetastoreException("Startup catalog definition differs: " + seed.name());
+                        }
+                    }
+                }
+                return false;
+            }
+            int inserted = executeUpdate(conn, INSERT_CATALOG_SQL, ps -> bindSaveCatalog(ps, seed));
+            // Check after acquiring the unique name slot. A competing SQL create/drop may
+            // complete while insertion waits. Even a retired SQL name cannot be adopted.
+            try (var history = conn.prepareStatement("SELECT 1 FROM catalog_descriptor_revisions WHERE name=?")) {
+                history.setString(1, seed.name());
+                try (var rows = history.executeQuery()) {
+                    if (inserted != 1 || rows.next()) {
+                        throw new MetastoreException("Startup catalog name already belongs to SQL: " + seed.name());
+                    }
+                }
+            }
+            executeUpdate(conn, INSERT_CATALOG_REVISION_SQL, ps -> bindSaveCatalog(ps, seed));
+            return true;
+        });
+    }
+
     @Override
     public Optional<CatalogDescriptor> getCatalogDescriptor(String name) {
         String sql = "SELECT name, type, provider, state, properties, comment, allowed_tenants, "
-                + "incarnation_id, revision "
+                + "incarnation_id, revision, deployment_use "
                 + "FROM catalog_definitions WHERE name=?";
         return executeQuery(sql, ps -> ps.setString(1, name),
                 rs -> rs.next() ? Optional.of(mapCatalogDescriptor(rs)) : Optional.empty());
@@ -93,7 +143,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
             return Optional.empty();
         }
         String sql = "SELECT name, type, provider, state, properties, comment, allowed_tenants, "
-                + "incarnation_id, revision FROM catalog_descriptor_revisions "
+                + "incarnation_id, revision, deployment_use FROM catalog_descriptor_revisions "
                 + "WHERE name=? AND incarnation_id=? AND revision=?";
         return executeQuery(sql, ps -> {
             ps.setString(1, name);
@@ -116,7 +166,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
     @Override
     public List<CatalogDescriptor> listAllCatalogDescriptors() {
         String sql = "SELECT name, type, provider, state, properties, comment, allowed_tenants, "
-                + "incarnation_id, revision "
+                + "incarnation_id, revision, deployment_use "
                 + "FROM catalog_definitions";
         return executeQuery(sql, ps -> { }, this::mapCatalogDescriptors);
     }
@@ -131,6 +181,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
         setJson(ps, 7, toJson(d.allowedTenants()));
         ps.setString(8, d.incarnationId());
         ps.setLong(9, d.revision());
+        ps.setString(10, d.deploymentUse().name());
     }
 
     private void bindCatalogUpdate(PreparedStatement ps, CatalogDescriptor d) throws SQLException {
@@ -144,6 +195,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
         ps.setString(8, d.name());
         ps.setString(9, d.incarnationId());
         ps.setLong(10, d.revision() - 1);
+        ps.setString(UPDATE_DEPLOYMENT_USE_PARAMETER, d.deploymentUse().name());
     }
 
     private CatalogDescriptor mapCatalogDescriptor(ResultSet rs) throws SQLException {
@@ -156,7 +208,8 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
                 rs.getString("comment"),
                 fromJsonSet(rs.getString("allowed_tenants")),
                 rs.getString("incarnation_id"),
-                rs.getLong("revision"));
+                rs.getLong("revision"),
+                CatalogDeploymentUse.valueOf(rs.getString("deployment_use")));
     }
 
     private List<CatalogDescriptor> mapCatalogDescriptors(ResultSet rs) throws SQLException {

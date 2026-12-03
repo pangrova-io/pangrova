@@ -9,7 +9,17 @@ import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexCapability;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
+import org.pangrova.connector.api.index.SnapshotDataFile;
+import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
+import org.pangrova.indexing.api.descriptor.IndexTypeCompatibility;
+import org.pangrova.indexing.api.exception.ScalarIndexValueContractException;
 
 import java.util.Locale;
 import java.util.List;
@@ -81,24 +91,155 @@ public final class ConnectorAccessorResolver implements CatalogIndexEvaluation {
                         "Catalog '" + catalogName + "' does not provide a FileSystemAccessor"));
     }
 
-    /**
-     * Resolves the column value reader for the given catalog.
-     *
-     * @param catalogName catalog to resolve
-     * @return the column value reader
-     * @throws IllegalArgumentException if catalog not registered or reader not provided
-     */
-    public ColumnValueReader resolveColumnValueReader(String catalogName) {
-        ConnectorMetadata metadata = getMetadata(catalogName);
-        Optional<ConnectorIndexCapabilities> support = metadata.getIndexSupport();
-        if (support.isPresent()) {
-            return support.get().getColumnValueReader()
-                    .orElseThrow(() -> new IllegalArgumentException(
-                            "Catalog '" + catalogName + "' does not provide a ColumnValueReader"));
+    /** Observes one exact current physical source under the caller's existing authorization scope. */
+    public Optional<ConnectorReadSelection> selectCurrentRead(String catalogName, SchemaTableName table) {
+        ConnectorMetadata metadata = getMetadata(catalogName, table.schema());
+        var handle = metadata.getPhysicalTableHandle(session, table);
+        if (handle == null) return Optional.empty();
+        var selected = metadata.bindRead(session, handle);
+        if ((selected.state() != ReadSnapshotState.SNAPSHOT && selected.state() != ReadSnapshotState.EMPTY)
+                || selected.declaration().declarationEvidence()
+                        != org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT
+                || !table.equals(selected.declaration().metadata().table())
+                || selected.handle().incrementalRange().isPresent()) {
+            return Optional.empty();
         }
-        return metadata.getColumnValueReader()
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Catalog '" + catalogName + "' does not provide a ColumnValueReader"));
+        return Optional.of(selected);
+    }
+
+    /** Resolves the immutable data selection and verifies the persisted indexed-column declaration. */
+    public ConnectorReadSelection selectScalarSource(IndexDescriptor descriptor) {
+        var selected = selectScalarRead(descriptor);
+        var exactSchema = selected.schemaIdentity().orElseThrow();
+        if (!IndexSchemaFingerprint.of(descriptor.columnNames(), exactSchema.fields())
+                .equals(descriptor.sourceSchemaFingerprint())) {
+            throw new IllegalStateException("Scalar index selected schema differs from its persisted declaration");
+        }
+        for (String name : descriptor.columnNames()) {
+            var column = IndexSchemaFingerprint.resolveExactColumn(name, exactSchema.fields());
+            if (!IndexTypeCompatibility.isCompatible(descriptor.indexType(), column.type().name())) {
+                throw new ScalarIndexValueContractException("Unqualified scalar index value contract for column "
+                        + name + ": " + column.type() + "/" + descriptor.indexType());
+            }
+        }
+        return selected;
+    }
+
+    /** Selects exact historical identity even when it no longer matches the indexed declaration. */
+    public ConnectorReadSelection selectScalarRead(IndexDescriptor descriptor) {
+        ConnectorMetadata metadata = getMetadata(descriptor.catalogName(), descriptor.schemaName());
+        var table = new SchemaTableName(descriptor.schemaName(), descriptor.tableName());
+        var current = metadata.getPhysicalTableHandle(session, table);
+        if (current == null) {
+            throw new IllegalStateException("Scalar index source table is unavailable: " + table);
+        }
+        ConnectorReadSelection selected = metadata.bindRead(session, current);
+        String snapshot = descriptor.buildSnapshotId();
+        if (!matchesSnapshot(selected, snapshot) && snapshot != null && !snapshot.isBlank()) {
+            var historical = current.withTimeTravelSnapshot(snapshot);
+            if (historical == current) {
+                throw new IllegalStateException("Connector cannot select the scalar index snapshot: " + snapshot);
+            }
+            selected = metadata.bindRead(session, historical);
+        }
+        if (!matchesSnapshot(selected, snapshot) || !table.equals(selected.declaration().metadata().table())
+                || selected.handle().incrementalRange().isPresent()) {
+            throw new IllegalStateException("Scalar index source selection differs from the reserved snapshot");
+        }
+        if (selected.schemaIdentity().isEmpty()) {
+            throw new IllegalStateException("Scalar index source has no exact selected schema declaration");
+        }
+        return selected;
+    }
+
+    /** Complete inventory from the actual selected source, never from a fresh latest snapshot. */
+    public List<DataFileInfo> selectedScalarFiles(String catalogName, ConnectorReadSelection source) {
+        return findSelectedScalarFiles(catalogName, source).orElseThrow(() -> new IllegalStateException(
+                "Catalog '" + catalogName + "' does not prove a complete selected scalar inventory"));
+    }
+
+    /** Unsupported inventory is distinct from a proven empty selected inventory. */
+    public Optional<List<DataFileInfo>> findSelectedScalarFiles(String catalogName, ConnectorReadSelection source) {
+        ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
+        return metadata.getIndexSupport().flatMap(support -> support.selectedScalarFiles(source)).map(files -> {
+            if (files.stream().map(SnapshotDataFile::path).distinct().count() != files.size()) {
+                throw new IllegalStateException("Duplicate file in selected scalar inventory");
+            }
+            return files.stream().map(file -> new DataFileInfo(
+                    file.path(), file.rowCount(), file.sizeBytes(), file.format())).toList();
+        });
+    }
+
+    /** Revalidates the physical owner captured with this exact selected read. */
+    public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(
+            String catalogName, ConnectorReadSelection source) {
+        if (source.physicalOwner().isEmpty()) return Optional.empty();
+        ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
+        return metadata.getIndexSupport().flatMap(support -> support.validateSelectedSourceOwner(source))
+                .filter(source.physicalOwner().orElseThrow()::equals);
+    }
+
+    /** Pairwise connector value proof; absence of proof cannot admit reusable artifacts. */
+    public boolean canReuseScalarMappingValues(String catalogName, ConnectorReadSelection prior,
+            ConnectorReadSelection target, List<DataFileInfo> retainedFiles) {
+        ConnectorMetadata metadata = getMetadata(catalogName, target.declaration().metadata().table().schema());
+        var retained = retainedFiles.stream().map(file -> new SnapshotDataFile(
+                file.filePath(), file.rowCount(), file.sizeBytes(), file.format())).toList();
+        return metadata.getIndexSupport()
+                .map(support -> support.canReuseScalarMappingValues(prior, target, retained)).orElse(false);
+    }
+
+    /** Ordinary reuse verifies visibility metadata from both complete inventories. */
+    public boolean canReuseScalarMappingValues(String catalogName, ConnectorReadSelection prior,
+            ConnectorReadSelection target, List<DataFileInfo> priorFiles, List<DataFileInfo> targetFiles,
+            List<DataFileInfo> retainedFiles) {
+        ConnectorMetadata metadata = getMetadata(catalogName, target.declaration().metadata().table().schema());
+        return metadata.getIndexSupport()
+                .map(support -> support.canReuseScalarMappingValues(prior, target,
+                        snapshotFiles(priorFiles), snapshotFiles(targetFiles), snapshotFiles(retainedFiles)))
+                .orElse(false);
+    }
+
+    /** Unknown row visibility semantics do not enter destructive delta planning. */
+    public boolean hasVisibilityIndependentScalarValues(String catalogName, ConnectorReadSelection source) {
+        ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
+        return metadata.getIndexSupport()
+                .map(support -> support.hasVisibilityIndependentScalarValues(source)).orElse(false);
+    }
+
+    /** Destructive-commit reuse requires its stronger connector-specific visibility proof. */
+    public boolean canReuseScalarMappingValuesAfterDelete(String catalogName, ConnectorReadSelection prior,
+            ConnectorReadSelection target, List<DataFileInfo> priorFiles, List<DataFileInfo> targetFiles,
+            List<DataFileInfo> retainedFiles) {
+        ConnectorMetadata metadata = getMetadata(catalogName, target.declaration().metadata().table().schema());
+        return metadata.getIndexSupport()
+                .map(support -> support.canReuseScalarMappingValuesAfterDelete(prior, target,
+                        snapshotFiles(priorFiles), snapshotFiles(targetFiles), snapshotFiles(retainedFiles)))
+                .orElse(false);
+    }
+
+    private static List<SnapshotDataFile> snapshotFiles(List<DataFileInfo> files) {
+        return files.stream().map(file -> new SnapshotDataFile(
+                file.filePath(), file.rowCount(), file.sizeBytes(), file.format())).toList();
+    }
+
+    /** Resolves the selected source reader without a catalog-wide compatibility fallback. */
+    public ColumnValueReader resolveColumnValueReader(String catalogName, ConnectorReadSelection source,
+                                                       List<DataFileInfo> files) {
+        ConnectorMetadata metadata = getMetadata(catalogName, source.declaration().metadata().table().schema());
+        List<SnapshotDataFile> requested = files.stream().map(file -> new SnapshotDataFile(
+                file.filePath(), file.rowCount(), file.sizeBytes(), file.format())).toList();
+        return metadata.getIndexSupport().flatMap(support -> support.getColumnValueReader(source, requested))
+                .orElseThrow(() -> new IllegalStateException(
+                        "Catalog '" + catalogName + "' does not provide a snapshot-scoped ColumnValueReader"));
+    }
+
+    private static boolean matchesSnapshot(ConnectorReadSelection selection, String snapshot) {
+        if (snapshot == null || snapshot.isBlank()) {
+            return selection.state() == ReadSnapshotState.EMPTY;
+        }
+        return selection.state() == ReadSnapshotState.SNAPSHOT && selection.snapshotId().isPresent()
+                && snapshot.equals(Long.toString(selection.snapshotId().orElseThrow()));
     }
 
     /**

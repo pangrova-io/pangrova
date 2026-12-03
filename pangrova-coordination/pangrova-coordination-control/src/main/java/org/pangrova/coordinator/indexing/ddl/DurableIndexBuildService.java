@@ -5,8 +5,11 @@ import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.coordinator.task.ConnectorMetadataCompilation;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.generation.api.job.GenerationSubmissionAuthority;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
@@ -14,10 +17,8 @@ import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.generation.api.job.SnapshotPinIntent;
 import org.pangrova.persistence.generation.api.job.SnapshotPinReservation;
-import org.pangrova.persistence.generation.api.enums.SnapshotPinState;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
-import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
@@ -32,11 +33,9 @@ import org.pangrova.protocol.v2.TypedValue;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.VectorType;
-import org.pangrova.connector.api.metadata.ConnectorMetadata;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
@@ -60,7 +59,7 @@ import java.util.function.Function;
 import java.util.function.BooleanSupplier;
 
 /** Maintenance compiler for snapshot-pinned Native index work; persists canonical control metadata, never row bytes. */
-public final class DurableIndexBuildService {
+public final class DurableIndexBuildService implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(DurableIndexBuildService.class);
     private static final int MAX_REDUCTION_FAN_IN = 64;
@@ -85,6 +84,7 @@ public final class DurableIndexBuildService {
     private final SnapshotGenerationSplitPlanner splitPlanner;
     private final NativeIndexArtifactLayout artifactLayout;
     private final Function<ConnectorSession, SnapshotPinProvider> pinProviders;
+    private final ConnectorMetadataCompilation sourceCompilation;
     private final ArtifactSnapshotPinValidator snapshotValidator;
 
     /** Creates the sole durable Native index compiler over catalog and metadata authority. */
@@ -99,7 +99,9 @@ public final class DurableIndexBuildService {
         this.splitPlanner = new SnapshotGenerationSplitPlanner(catalogRegistry);
         this.artifactLayout = new NativeIndexArtifactLayout(baseArtifactUri);
         this.pinProviders = Objects.requireNonNull(pinProviders, "pinProviders");
-        this.snapshotValidator = new ArtifactSnapshotPinValidator(store, pinProviders);
+        this.sourceCompilation = new ConnectorMetadataCompilation();
+        this.snapshotValidator = new ArtifactSnapshotPinValidator(
+                store, catalogRegistry, pinProviders, sourceCompilation);
     }
 
     /** Returns whether this descriptor belongs to the Native artifact build plane. */
@@ -128,14 +130,15 @@ public final class DurableIndexBuildService {
         }
         ConnectorSession session = SessionContextConverter.toConnectorSession(
                 context, table.catalog(), table.schema());
-        return submitScoped(descriptor, table, tenantId, session, expectedAttemptId);
+        return submitScoped(descriptor, table, tenantId, session, expectedAttemptId, true);
     }
 
     /** Reauthorizes and submits the exact captured replacement reservation. */
     public String submitReplacement(IndexDescriptor previous, IndexDescriptor replacement, String expectedAttemptId) {
         Objects.requireNonNull(expectedAttemptId, "captured Native submission attempt");
         var resolved = DeferredIndexAuthorityResolver.resolve(store, indexMetadataStore, previous, replacement);
-        return submitScoped(replacement, resolved.table(), resolved.tenantId(), resolved.session(), expectedAttemptId);
+        return submitScoped(replacement, resolved.table(), resolved.tenantId(), resolved.session(),
+                expectedAttemptId, false);
     }
 
     /** Reauthorizes the durable Native submitter for connector metadata maintenance. */
@@ -144,13 +147,14 @@ public final class DurableIndexBuildService {
     }
 
     private String submitScoped(IndexDescriptor descriptor, QualifiedTableName table,
-                                String tenantId, ConnectorSession session, String expectedAttemptId) {
+                                String tenantId, ConnectorSession session, String expectedAttemptId,
+                                boolean explicitDdl) {
         AtomicReference<String> jobId = new AtomicReference<>();
         indexMetadataStore.withIndexLifecycleLock(descriptor.indexId(), () -> {
             IndexDescriptor current = indexMetadataStore.findIndex(descriptor.indexId()).orElseThrow(() ->
                     new IllegalStateException("Native index descriptor disappeared before submission"));
             requireBuildableReservation(current, descriptor);
-            jobId.set(submitScopedLocked(descriptor, table, tenantId, session, expectedAttemptId));
+            jobId.set(submitScopedLocked(descriptor, table, tenantId, session, expectedAttemptId, explicitDdl));
         });
         return jobId.get();
     }
@@ -163,6 +167,7 @@ public final class DurableIndexBuildService {
                 || !current.columnNames().equals(requested.columnNames())
                 || !current.properties().equals(requested.properties())
                 || current.indexType() != requested.indexType()
+                || !Objects.equals(current.sourceSchemaFingerprint(), requested.sourceSchemaFingerprint())
                 || !indexMetadataStore.isIndexGenerationSnapshotBuildable(
                         requested.indexId(), requested.generation(),
                         requested.buildSnapshotId(), requested.updatedAt())) {
@@ -171,16 +176,18 @@ public final class DurableIndexBuildService {
     }
 
     private String submitScopedLocked(IndexDescriptor descriptor, QualifiedTableName table,
-                                      String tenantId, ConnectorSession session, String expectedAttemptId) {
+                                      String tenantId, ConnectorSession session, String expectedAttemptId,
+                                      boolean explicitDdl) {
         String attempt = indexMetadataStore.findIndexGenerationSubmissionAttempt(
                 descriptor.indexId(), descriptor.generation(), descriptor.buildSnapshotId())
                 .orElseThrow(() -> new IllegalStateException("Native index submission identity is absent"));
         if (!expectedAttemptId.equals(attempt)) {
             throw new IllegalStateException("Native index submission attempt is no longer current");
         }
+        var previousSource = publicationSource()
+                .requiredPreviousSource(descriptor, indexMetadataStore, explicitDdl);
         var identity = NativeIndexArtifactLayout.attempt(tenantId, descriptor, attempt);
         String jobId = identity.jobId();
-        NativeBuildSpec build = prepareBuild(descriptor, table, session);
         String sourceId = String.join(".", table.catalog(), table.schema(), table.table());
         var authority = new GenerationSubmissionAuthority(tenantId, session.getUser(),
                 DeferredAuthorizationScope.raw(table, Set.copyOf(descriptor.columnNames()), table));
@@ -204,25 +211,21 @@ public final class DurableIndexBuildService {
                     || existing.state() == GenerationJobState.CANCELLED) {
                 throw new IllegalStateException("Native submission is terminal or differs from its durable identity");
             }
+            var existingProof = existing.dependencySet().nativeSourceIdentity(existing.sourceId(),
+                    existing.sourceSnapshot()).orElseThrow(() -> new IllegalStateException(
+                            "Bound Native submission has no physical owner proof; explicit rebuild required"));
+            NativeIndexBuildSource.requireReplacementSource(existingProof, previousSource);
             return existing.jobId();
         }
-        SnapshotPinOwner owner = new SnapshotPinOwner(
-                intent.indexId(), intent.generation(), intent.attemptId());
-        boolean emptySnapshot = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(intent.sourceSnapshot());
-        if (!emptySnapshot) {
-            SnapshotPinProvider pinProvider = requirePinProvider(session);
-            pinProvider.pinSnapshot(table.catalog(), table.schema(), table.table(),
-                    intent.sourceSnapshot(), owner);
-        }
-        if (!emptySnapshot) {
-            requirePinProvider(session).validateSnapshotPin(table.catalog(), table.schema(), table.table(),
-                    intent.sourceSnapshot(), owner);
-        }
-        if (!store.markSnapshotPinPinned(tenantId, intent.pinOwner(), Instant.now())) {
-            throw new IllegalStateException("Snapshot pin could not transition to PINNED");
-        }
-        List<GenerationSplit> splits = splitPlanner.enumerate(
-                table, intent.sourceSnapshot(), session);
+        previousSource.filter(NativeIndexReplacementSource::requiresCurrentOwner).ifPresent(previous ->
+                NativeIndexBuildSource.requireCurrentOwner(sourceCompilation, catalogRegistry,
+                        table, tenantId, session, previous));
+        // The durable subject was admitted above. Use its own real metadata
+        // compilation owner rather than a possibly closed client query scope.
+        var compiled = sourceCompilation.execute(session,
+                scoped -> compileNativeSource(descriptor, table, scoped, intent, previousSource));
+        var build = compiled.build();
+        var splits = compiled.splits();
         GenerationPlan plan = build.plan();
         String generation = Integer.toString(descriptor.generation());
         String stagingUri = artifactLayout.stagingUri(identity);
@@ -242,12 +245,56 @@ public final class DurableIndexBuildService {
                                 1_000, Duration.ofDays(1).toMillis()));
         var submission = DurableIndexBuildSubmission.create(
                 new DurableIndexBuildSubmission.Definition(
-                        tenantId, session.getUser(), jobId, descriptor, table, plan,
+                        tenantId, session.getUser(), jobId, descriptor, table, compiled.sourceProof(), plan,
                         build.artifactType(), build.properties(), pages, generation,
                         stagingUri, idempotencyKey, grant, now));
+        compiled.deployment().verifyCurrent();
         store.createSnapshotPinnedJob(
                 submission.job(), submission.dispatch(), pages, intent.pinOwner());
         return jobId;
+    }
+
+    /** Returns only detached canonical compilation results after the exact metadata owner drains. */
+    private CompiledNativeSource compileNativeSource(IndexDescriptor descriptor, QualifiedTableName table,
+            ConnectorSession session, SnapshotPinIntent intent, Optional<NativeIndexReplacementSource> previousSource) {
+        var deployment = RetainedCatalogDeployment.open(catalogRegistry, table.catalog(), intent.tenantId());
+        SnapshotPinOwner owner = new SnapshotPinOwner(
+                intent.indexId(), intent.generation(), intent.attemptId());
+        boolean emptySnapshot = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(intent.sourceSnapshot());
+        var metadata = deployment.queryCatalog(session).metadata();
+        var selectedBeforePin = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
+        metadata.validateReadBinding(session, selectedBeforePin);
+        var proofBeforePin = NativeIndexBuildSource.requireSourceProof(metadata, selectedBeforePin);
+        NativeIndexBuildSource.requireReplacementSource(proofBeforePin, previousSource);
+        deployment.verifyCurrent();
+        if (!emptySnapshot) {
+            SnapshotPinProvider pinProvider = requirePinProvider(session);
+            deployment.verifyCurrent();
+            pinProvider.pinSnapshot(table.catalog(), table.schema(), table.table(),
+                    intent.sourceSnapshot(), owner);
+            deployment.verifyCurrent();
+            pinProvider.validateSnapshotPin(table.catalog(), table.schema(), table.table(),
+                    intent.sourceSnapshot(), owner);
+        }
+        deployment.verifyCurrent();
+        var selected = NativeIndexBuildSource.select(table, intent.sourceSnapshot(), session, metadata);
+        metadata.validateReadBinding(session, selected);
+        var proof = NativeIndexBuildSource.requireSourceProof(metadata, selected);
+        NativeIndexBuildSource.requireSameSourceProof(proofBeforePin, proof);
+        NativeIndexBuildSource.requireReplacementSource(proof, previousSource);
+        NativeBuildSpec build = prepareBuild(descriptor, table, selected);
+        metadata.validateReadBinding(session, selected);
+        deployment.verifyCurrent();
+        if (!store.markSnapshotPinPinned(intent.tenantId(), intent.pinOwner(), Instant.now())) {
+            throw new IllegalStateException("Snapshot pin could not transition to PINNED");
+        }
+        List<GenerationSplit> splits = emptySnapshot ? List.of() : splitPlanner.enumerateSelected(
+                table, intent.sourceSnapshot(), session, selected, deployment);
+        metadata.validateReadBinding(session, selected);
+        NativeIndexBuildSource.requireSameSourceProof(
+                proof, NativeIndexBuildSource.requireSourceProof(metadata, selected));
+        deployment.verifyCurrent();
+        return new CompiledNativeSource(build, List.copyOf(splits), proof, deployment);
     }
 
     static List<GenerationPage> buildPages(
@@ -293,11 +340,14 @@ public final class DurableIndexBuildService {
     }
 
     private NativeBuildSpec prepareBuild(
-            IndexDescriptor descriptor, QualifiedTableName table, ConnectorSession session) {
+            IndexDescriptor descriptor, QualifiedTableName table, ConnectorReadSelection selected) {
         String column = requireSingleColumn(descriptor);
+        var sourceColumn = NativeIndexBuildSource.resolveColumn(descriptor, column, selected);
         List<String> tableName = List.of(table.catalog(), table.schema(), table.table());
         if (descriptor.indexType() == IndexType.INVERTED) {
-            requireTextColumn(table, column, session);
+            if (sourceColumn.type() != PangrovaType.VARCHAR) {
+                throw validation("Native BM25 requires a VARCHAR column");
+            }
             String analyzer = descriptor.properties().getOrDefault(
                     "analyzer", "standard-v1").trim().toLowerCase(Locale.ROOT);
             if (!analyzer.equals("standard-v1")) {
@@ -312,7 +362,7 @@ public final class DurableIndexBuildService {
         CapabilityRef buildCapability =
                 BuiltInCapabilityCatalog.vectorArtifactBuildPlanRef(algorithm);
         String metric = requireMetric(descriptor.properties(), algorithm);
-        VectorShape vector = resolveVectorShape(table, column, session);
+        VectorShape vector = resolveVectorShape(sourceColumn);
         if (vector.elementType() != VectorElementType.FLOAT) {
             throw validation("Native ANN build requires VECTOR(..., FLOAT)");
         }
@@ -328,6 +378,17 @@ public final class DurableIndexBuildService {
 
     public int cancel(String artifactId, String tenantId, Instant now) {
         return store.cancelArtifactBuilds(requireTenantId(tenantId), artifactId, now);
+    }
+
+    /** Read-only selected-source proof for the exact ACTIVE index publication. */
+    NativeIndexPublicationSource publicationSource() {
+        return new NativeIndexPublicationSource(store);
+    }
+
+    /** Original exact source proof for an active or legitimately retired Native publication. */
+    public Optional<NativeSourceIdentity> publishedSourceProof(IndexDescriptor descriptor,
+            org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest active) {
+        return publicationSource().sourceProof(descriptor, active);
     }
 
     /** Revalidates the durable and connector pin before publication can expose a generation. */
@@ -348,64 +409,6 @@ public final class DurableIndexBuildService {
         }
         LOG.info("event=index_snapshot_pin_released indexId={} generation={} attemptId={} snapshotId={}",
                 intent.indexId(), intent.generation(), intent.attemptId(), intent.sourceSnapshot());
-    }
-
-    /** Acquires real connector pins for published jobs adopted by the V121 ledger backfill. */
-    public int adoptLegacySnapshotPins() {
-        return adoptLegacySnapshotPins(() -> true);
-    }
-
-    /** Stops admitting new maintenance work when the current leadership epoch ends. */
-    public int adoptLegacySnapshotPins(BooleanSupplier stillLeader) {
-        Objects.requireNonNull(stillLeader, "stillLeader");
-        int adopted = 0;
-        for (SnapshotPinIntent candidate : store.listSnapshotPinsForAdoption(100)) {
-            if (!stillLeader.getAsBoolean()) {
-                break;
-            }
-            try {
-                boolean[] completed = {false};
-                indexMetadataStore.withIndexLifecycleLock(candidate.indexId(), () -> {
-                    if (stillLeader.getAsBoolean()) {
-                        completed[0] = adoptLegacyPin(candidate);
-                    }
-                });
-                if (completed[0]) {
-                    adopted++;
-                }
-            } catch (RuntimeException failure) {
-                LOG.warn("event=index_snapshot_pin_adoption_retry indexId={} generation={} attemptId={} error={}",
-                        candidate.indexId(), candidate.generation(), candidate.attemptId(), failure.getMessage());
-            }
-        }
-        return adopted;
-    }
-
-    private boolean adoptLegacyPin(SnapshotPinIntent candidate) {
-        // The list is only a hint. The lifecycle lock serializes this connector acquisition
-        // with submission and cleanup; the ledger state is checked again under that lock.
-        var current = store.findSnapshotPin(candidate.tenantId(), candidate.pinOwner());
-        if (current.isEmpty()) {
-            return false;
-        }
-        SnapshotPinIntent intent = current.orElseThrow();
-        if (intent.state() != SnapshotPinState.INTENDED || !intent.attemptId().startsWith("legacy-")
-                || intent.jobId() == null || store.findJob(intent.tenantId(), intent.jobId())
-                        .map(job -> job.state() != GenerationJobState.PUBLISHED).orElse(true)) {
-            return false;
-        }
-        if (!SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(intent.sourceSnapshot())) {
-            var resolved = DeferredIndexAuthorityResolver.resolveSubmission(intent.authority());
-            SnapshotPinProvider provider = requirePinProvider(resolved.session());
-            provider.pinSnapshot(resolved.table().catalog(), resolved.table().schema(), resolved.table().table(),
-                    intent.sourceSnapshot(), owner(intent));
-            provider.validateSnapshotPin(resolved.table().catalog(), resolved.table().schema(),
-                    resolved.table().table(), intent.sourceSnapshot(), owner(intent));
-        }
-        if (!store.markSnapshotPinPinned(intent.tenantId(), intent.pinOwner(), Instant.now())) {
-            throw new IllegalStateException("Legacy snapshot pin could not transition to PINNED");
-        }
-        return true;
     }
 
     /** Fences reservations interrupted before an original subject was durably recorded; no replay or IO. */
@@ -512,8 +515,14 @@ public final class DurableIndexBuildService {
                 intent.tenantId(), intent.indexId(), intent.generation(), intent.attemptId(),
                 intent.sourceId(), intent.sourceSnapshot(), intent.authority(), intent.createdAt()));
         var resolved = DeferredIndexAuthorityResolver.resolveSubmission(intent.authority());
-        submitScopedLocked(requested, resolved.table(), intent.tenantId(), resolved.session(), intent.attemptId());
-        return true;
+        try {
+            submitScopedLocked(requested, resolved.table(), intent.tenantId(), resolved.session(),
+                    intent.attemptId(), false);
+            return true;
+        } catch (org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException unqualified) {
+            publicationSource().fenceUnqualifiedReplacement(indexMetadataStore, requested, intent.attemptId());
+            return false;
+        }
     }
 
     /** Runs bounded idempotent cleanup for ambiguous pin/job and terminal build crash windows. */
@@ -565,41 +574,11 @@ public final class DurableIndexBuildService {
         return new SnapshotPinOwner(intent.indexId(), intent.generation(), intent.attemptId());
     }
 
-    private VectorShape resolveVectorShape(
-            QualifiedTableName table, String columnName, ConnectorSession session) {
-        ConnectorTableMetadata.Column column = resolveColumn(table, columnName, session);
+    private static VectorShape resolveVectorShape(ConnectorTableMetadata.Column column) {
         if (!(column.parameterizedType() instanceof VectorType vector)) {
             throw validation("Native ANN requires a fixed-dimension VECTOR column");
         }
         return new VectorShape(vector.dimension(), vector.elementType());
-    }
-
-    private void requireTextColumn(QualifiedTableName table, String columnName, ConnectorSession session) {
-        if (resolveColumn(table, columnName, session).type() != PangrovaType.VARCHAR) {
-            throw validation("Native BM25 requires a VARCHAR column");
-        }
-    }
-
-    private ConnectorTableMetadata.Column resolveColumn(
-            QualifiedTableName table, String columnName, ConnectorSession session) {
-        CatalogHandle catalog = catalogRegistry.getCatalog(table.catalog());
-        if (catalog == null) {
-            throw validation("Catalog disappeared while resolving index column: "
-                    + table.catalog());
-        }
-        ConnectorMetadata metadata = catalog.getMetadata(session);
-        ConnectorTableHandle handle = metadata.getTableHandle(
-                session, new SchemaTableName(table.schema(), table.table()));
-        if (handle == null) {
-            throw validation("Table disappeared while resolving index column: " + table);
-        }
-        ConnectorTableMetadata tableMetadata = metadata.getTableMetadata(session, handle);
-        try {
-            return org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint.resolveExactColumn(
-                    columnName, tableMetadata.typedColumns());
-        } catch (IllegalArgumentException failure) {
-            throw validation("Index column binding is unavailable: " + columnName, failure);
-        }
     }
 
     private static List<NamedValue> diskAnnProperties(
@@ -797,6 +776,19 @@ public final class DurableIndexBuildService {
         return new PangrovaException(
                 PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR, message, cause);
     }
+
+    /** Retries any retained failed metadata-only cleanup role, without changing snapshot pins. */
+    public void retrySourceCompilationCleanup() {
+        sourceCompilation.retryCleanup();
+    }
+
+    @Override
+    public void close() {
+        sourceCompilation.close();
+    }
+
+    private record CompiledNativeSource(NativeBuildSpec build, List<GenerationSplit> splits,
+            NativeSourceIdentity sourceProof, RetainedCatalogDeployment deployment) {}
 
     private record VectorShape(int dimension, VectorElementType elementType) {}
 

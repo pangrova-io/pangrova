@@ -33,7 +33,7 @@ public final class AiModelConfigParser {
             "max-concurrency", "max-provider-items-per-task", "max-provider-attempts-per-task",
             "max-request-bytes", "max-response-bytes", "embedding-dimension",
             "query-prefix", "document-prefix", "authentication", "enabled",
-            "authorization.egress-hosts");
+            "authorization.egress-hosts", "provider-revision-sha256");
 
     private AiModelConfigParser() {}
 
@@ -113,7 +113,7 @@ public final class AiModelConfigParser {
         }
         ModelSettings settings = settings(
                 configId, properties, governedBlobLoaderAvailable, factories);
-        return new AiModelDescriptor(
+        AiModelDescriptor descriptor = new AiModelDescriptor(
                 settings.modelName(),
                 settings.version(),
                 settings.provider(),
@@ -122,6 +122,8 @@ public final class AiModelConfigParser {
                 settings.capabilities(),
                 true,
                 canonicalProperties(properties, settings));
+        factories.require(settings.provider(), settings.modelName()).validateModel(descriptor);
+        return descriptor;
     }
 
     private static ModelSettings settings(
@@ -142,14 +144,15 @@ public final class AiModelConfigParser {
         Set<Modality> modalities = parseModalities(properties.get("modalities"), modelName);
         String rawCapabilities = required(properties, "capabilities", modelName);
         Set<AiOperation> operations = AiCapabilityConfigParser.operations(rawCapabilities, modelName);
-        AiCapabilityDescriptor.ResourceLimits limits = resourceLimits(
-                properties, modelName, operations);
         boolean embedding = operations.contains(AiOperation.EMBEDDING);
-        factories.require(provider, modelName).validate(
+        var factory = factories.require(provider, modelName);
+        factory.validate(
                 provider, URI.create(endpoint), operations, modalities, maxBatchSize, modelName);
+        AiCapabilityDescriptor.ResourceLimits limits = resourceLimits(
+                properties, modelName, operations, modalities);
         List<AiCapabilityDescriptor> capabilities = AiCapabilityConfigParser.parse(
                 operations, modelName, version, maxBatchSize, modalities, limits,
-                governedBlobLoaderAvailable);
+                governedBlobLoaderAvailable, factory.embeddingDeterministic());
         // Egress consent is checked after capability validation so an unsupported
         // dialect or a missing governed loader reports its own specific error first.
         requireEgressHostAllowed(properties, endpoint, modalities, modelName);
@@ -276,7 +279,8 @@ public final class AiModelConfigParser {
     }
 
     private static AiCapabilityDescriptor.ResourceLimits resourceLimits(
-            Map<String, String> properties, String modelName, Set<AiOperation> operations) {
+            Map<String, String> properties, String modelName, Set<AiOperation> operations,
+            Set<Modality> modalities) {
         long maxInputTokens = positiveLong(properties, "max-input-tokens", modelName);
         int maxConcurrency = positiveInt(properties, "max-concurrency", -1, modelName);
         long maxItems = positiveLong(properties, "max-provider-items-per-task", modelName);
@@ -288,7 +292,9 @@ public final class AiModelConfigParser {
         long maxOutputTokens = generates
                 ? positiveLong(properties, "max-output-tokens", modelName)
                 : optionalNonNegativeLong(properties, "max-output-tokens", modelName);
-        long maxMediaBytes = operations.contains(AiOperation.MULTIMODAL_GENERATION)
+        long maxMediaBytes = (operations.contains(AiOperation.MULTIMODAL_GENERATION)
+                || (operations.contains(AiOperation.EMBEDDING)
+                        && modalities.stream().anyMatch(modality -> modality != Modality.TEXT)))
                 ? positiveLong(properties, "max-media-bytes", modelName)
                 : optionalNonNegativeLong(properties, "max-media-bytes", modelName);
         return new AiCapabilityDescriptor.ResourceLimits(
@@ -303,6 +309,13 @@ public final class AiModelConfigParser {
         putLimits(canonical, settings);
         putTuning(canonical, properties, settings.modelName());
         putEmbedding(canonical, properties, settings.modelName(), settings.embedding());
+        if (properties.containsKey("provider-revision-sha256")) {
+            String revision = properties.get("provider-revision-sha256");
+            if (revision == null || !revision.matches("[0-9a-f]{64}")) {
+                throw configurationFailure("provider-revision-sha256 must be lowercase SHA-256");
+            }
+            canonical.put("provider-revision-sha256", revision);
+        }
         canonical.put("enabled", "true");
         return Map.copyOf(canonical);
     }

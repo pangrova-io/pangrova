@@ -60,6 +60,8 @@ public final class NativeCommandBuilder {
         if (request == null) {
             throw new IllegalArgumentException("request must not be null");
         }
+        request.getSplitsList().forEach(
+                org.pangrova.protocol.source.ExactSourceReadContract::requireOrdinaryReaderSupported);
         return buildCommand(
                 RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREFETCH_ARTIFACTS,
                 request);

@@ -41,20 +41,26 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
 
     @Override
     public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
-        if (envelopes.isEmpty() && !requiresSingleRange()) {
-            return List.of();
+        // The durable output allocation selects the operation, not the current batch's rows.
+        // A MERGE with only INSERT rows or no visible rows is still a MERGE.
+        if ("INSERT".equals(outputHandle.writeMode())) {
+            if (requiresSingleRange()
+                    || envelopes.stream().anyMatch(envelope -> envelope.operation() != CdcOperation.INSERT)) {
+                throw new UnsupportedOperationException("CDC INSERT allocation cannot stage UPDATE/DELETE");
+            }
+            return List.of(stageInserts(envelopes));
+        }
+        if (!"MERGE".equals(outputHandle.writeMode())) {
+            throw new UnsupportedOperationException(
+                    "Unsupported CDC output allocation mode: " + outputHandle.writeMode());
         }
         ConnectorCdcPageSink sink;
         try {
             sink = sinkProvider.createCdcPageSink(
                     ConnectorTransactionHandle.empty(), session, outputHandle);
         } catch (UnsupportedOperationException noRowKindSink) {
-            if (requiresSingleRange()
-                    || envelopes.stream().anyMatch(envelope -> envelope.operation() != CdcOperation.INSERT)) {
-                throw new UnsupportedOperationException(
-                        "Connector does not support atomic CDC UPDATE/DELETE staging", noRowKindSink);
-            }
-            return List.of(stageInserts(envelopes));
+            throw new UnsupportedOperationException(
+                    "Connector does not support atomic CDC MERGE row-kind staging", noRowKindSink);
         }
         try (sink) {
             try {
@@ -93,10 +99,12 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
 
     private byte[] stageInserts(List<CdcEnvelope> envelopes) {
         List<CdcRow> rows = envelopes.stream().map(envelope -> requireRow(envelope.after(), "after")).toList();
-        try (ConnectorPageSink sink = sinkProvider.createPageSink(
+        try (ConnectorPageSink sink = sinkProvider.createCdcAppendPageSink(
                 ConnectorTransactionHandle.empty(), session, outputHandle)) {
             try {
-                sink.appendPage(toPage(rows));
+                if (!rows.isEmpty()) {
+                    sink.appendPage(toPage(rows));
+                }
                 return sink.finishWithMetadata();
             } catch (RuntimeException | Error failure) {
                 try {

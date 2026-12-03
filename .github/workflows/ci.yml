@@ -27,6 +27,7 @@ jobs:
       linux_native: ${{ steps.scope.outputs.linux_native || steps.full.outputs.linux_native }}
       native_matrix: ${{ steps.scope.outputs.native_matrix || steps.full.outputs.native_matrix }}
       performance: ${{ steps.scope.outputs.performance || steps.full.outputs.performance }}
+      python_sdk: ${{ steps.scope.outputs.python_sdk || steps.full.outputs.python_sdk }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,24 +44,37 @@ jobs:
         id: full
         run: python3 .pangrova/scripts/ci_change_scope.py --full >> "$GITHUB_OUTPUT"
 
+  python-sdk:
+    name: Python SDK (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    needs: change-scope
+    if: needs.change-scope.outputs.python_sdk == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Test source, base wheel and Flight installed wheel
+        run: bash .pangrova/scripts/test-python-sdk.sh
+
   iceberg-sdk:
-    name: Build and test pinned Iceberg SDK
+    name: Verify official Apache Iceberg SDK
     runs-on: ubuntu-24.04
     needs: change-scope
     if: needs.change-scope.outputs.runtime == 'true'
     steps:
       - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-iceberg-sdk
-        env:
-          PANGROVA_ICEBERG_MAVEN_REPOSITORY: ${{ runner.temp }}/pangrova-iceberg-sdk
-      - name: Upload same-run Iceberg SDK
-        uses: actions/upload-artifact@v7
+      - uses: actions/setup-java@v6
         with:
-          name: pinned-iceberg-sdk
-          path: ${{ runner.temp }}/pangrova-iceberg-sdk/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Resolve and verify official Maven release
+        run: bash .pangrova/scripts/verify-iceberg-release.sh
 
   linux-native:
     name: Native Build (linux-x86_64)
@@ -135,9 +149,6 @@ jobs:
           distribution: 'temurin'
           cache: maven
 
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
-
       - name: Install classifier JAR to local Maven repo
         run: |
           JAR_FILE=$(ls native-bundle-jar/pangrova-native-bundle-*-linux-x86_64.jar | head -1)
@@ -192,9 +203,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
-
       - uses: docker/setup-buildx-action@v4
 
       - name: Authenticate to the production dependency cache
@@ -212,11 +220,9 @@ jobs:
           docker buildx version
           IMAGE="$PANGROVA_E2E_IMAGE" SOURCE_COMMIT="$GITHUB_SHA" \
             docker buildx bake --load -f deploy/docker/docker-bake.hcl \
-              --allow "fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk" \
               --set native-build.args.NATIVE_BUILD_JOBS=2 \
               --set "native-build.cache-from=type=registry,ref=$PANGROVA_PRODUCTION_CACHE" \
-              --set 'pangrova.args.MAVEN_ARGS=-C --global-settings /build/.mvn/ci-settings.xml' \
-              --set "pangrova.contexts.iceberg-sdk=$RUNNER_TEMP/pangrova-iceberg-sdk" pangrova
+              --set 'pangrova.args.MAVEN_ARGS=-C --global-settings /build/.mvn/ci-settings.xml' pangrova
           image_id=$(docker image inspect --format '{{.Id}}' "$PANGROVA_E2E_IMAGE")
           [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image_id")" == "$GITHUB_SHA" ]]
@@ -262,9 +268,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           cache: maven
-
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
 
       - name: Download the same-run production image
         uses: actions/download-artifact@v8
@@ -317,6 +320,49 @@ jobs:
           echo "::add-mask::$capability_key"
           echo "PANGROVA_E2E_FILE_CAPABILITY_KEY=$capability_key" >> "$GITHUB_ENV"
 
+      # Capture the packaged Worker publication before the reactor's checked-in
+      # fixture comparison. Every existing comparison and full-regression gate
+      # still runs against the checked-in files.
+      - name: Capture actual packaged Worker capability handshake
+        id: worker-capability-capture
+        shell: bash
+        run: |
+          set -euo pipefail
+          capture="$RUNNER_TEMP/worker-capabilities"
+          mkdir "$capture"
+          report=pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports/TEST-org.pangrova.testing.integration.e2e.jni.NativeCapabilityHandshakeE2ETest.xml
+          rm -f -- "$report"
+          mvn -B -Pnative-runtime,full-regression \
+            -pl pangrova-testing/pangrova-testing-integration-tests \
+            -Dtest=NativeCapabilityHandshakeE2ETest -DfailIfNoTests=true \
+            -Dpangrova.e2e.excludedGroups=none \
+            -Dpangrova.e2e.native-inventory-output="$capture/actual-native-capability-inventory.bin" \
+            -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
+            -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
+            -Dpangrova.e2e.image="$PANGROVA_E2E_IMAGE" -Dpangrova.e2e.image-id="$PANGROVA_E2E_IMAGE_ID" \
+            -Dpangrova.e2e.local.lib-dir="$PANGROVA_LOCAL_STAGE/lib" \
+            -Dpangrova.e2e.local.native-lib="$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            -Dpangrova.e2e.local.jar-manifest="$PANGROVA_LOCAL_STAGE/runtime.sha256" \
+            -Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            -Dpangrova.e2e.local.source-commit="$GITHUB_SHA" test
+          python3 .pangrova/scripts/record-native-capability-capture.py \
+            --kind worker-inventory --platform linux-x86_64 \
+            --inventory "$capture/actual-native-capability-inventory.bin" \
+            --native-library "$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            --test-report "$report" \
+            --runtime-manifest "$PANGROVA_LOCAL_STAGE/runtime.sha256" \
+            --image-provenance "$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            --output "$capture/capture.json"
+
+      - name: Retain current-source packaged Worker capability inventory
+        if: ${{ !cancelled() && steps.worker-capability-capture.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: production-worker-capability-inventory-linux-x86_64-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/worker-capabilities/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Run full regression
         run: |
           mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-native-bundle' \
@@ -337,6 +383,7 @@ jobs:
                        NativeAiFailureProjectionRegistrationTest \
                        WorkerMembershipAdmissionE2ETest \
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
+                       IndependentDatasetSnapshotE2ETest IndependentStageStoragePilotE2ETest \
                        LocalGovernedFileSqlE2ETest; do
             file_backend=s3
             if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; then file_backend=local; fi
@@ -443,9 +490,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
           cache: maven
-
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
 
       - name: Build JMH harnesses for the base and candidate
         env:
@@ -590,6 +634,9 @@ jobs:
             exit 1
           fi
 
+      - name: Verify domain source and type names
+        run: python3 .pangrova/scripts/check_domain_names.py
+
       - name: Verify module manifest and source baseline
         run: bash .pangrova/scripts/check-module-manifest.sh
 
@@ -624,22 +671,29 @@ jobs:
         with:
           python-version: '3.12'
 
-      # Checkstyle 14.4.0 is built for Java 21; product compilation remains Java 17.
-      - name: Set up static-analysis JDK 21
+      # The Checkstyle engine requires Java 21; this is a build-tool runtime,
+      # not a change to the project's Java 17 source or target contract.
+      - name: Set up JDK 21 for Checkstyle
         uses: actions/setup-java@v6
         with:
           java-version: '21'
           distribution: 'temurin'
           cache: maven
 
-      - name: Install same-run Iceberg SDK
-        uses: ./.github/actions/restore-iceberg-sdk
-
       - name: Test Checkstyle boundary enforcement
         run: python3 .pangrova/scripts/tests/checkstyle-boundaries-test.py
 
-      - name: Static Analysis (profile gate)
-        run: mvn -B verify -Pstatic-analysis -DskipTests -pl '!pangrova-native-bundle'
+      - name: Checkstyle (source gate)
+        run: mvn -B -pl '!pangrova-native-bundle' checkstyle:check
+
+      - name: Set up JDK 17 for product verification and SpotBugs
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Static Analysis (JDK 17 verification and SpotBugs gate)
+        run: mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle'
 
   validation:
     name: Validation result
@@ -647,7 +701,7 @@ jobs:
     needs: [change-scope, lint, doc-consistency, dead-stub-detection, iceberg-sdk, static-analysis,
             linux-native, native-build, java-build, native-sanitizers, production-image,
             production-regression,
-            tpch-performance, jmh-benchmarks]
+            tpch-performance, jmh-benchmarks, python-sdk]
     if: always()
     steps:
       - name: Require selected checks to succeed
@@ -675,6 +729,13 @@ jobs:
               raise SystemExit('Missing or invalid performance scope')
           if performance == 'true' and runtime != 'true':
               raise SystemExit('Performance checks require the runtime prerequisites')
+          python_sdk = jobs['change-scope']['outputs'].get('python_sdk')
+          if python_sdk not in {'true', 'false'} or (runtime == 'true' and python_sdk != 'true'):
+              raise SystemExit('Missing or inconsistent Python SDK scope')
+          if os.environ['PR_EVENT'] != 'true' and python_sdk != 'true':
+              raise SystemExit('Push/release validation must select Python SDK checks')
+          if python_sdk == 'true':
+              required.add('python-sdk')
           if runtime == 'true':
               required.update({'dead-stub-detection', 'iceberg-sdk', 'static-analysis', 'linux-native',
                                'java-build', 'production-image', 'production-regression'})

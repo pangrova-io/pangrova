@@ -76,7 +76,7 @@ final class AiTaskBudget {
         }
     }
 
-    synchronized Binding reserveLogical(
+    synchronized BudgetReservation reserveLogical(
             BoundAiInvocation binding,
             AiInvocationRequest request,
             AiCapabilityDescriptor capability,
@@ -102,7 +102,7 @@ final class AiTaskBudget {
                 models.computeIfAbsent(
                         key, ignored -> new ModelTaskBudget(capability.resourceLimits()));
         model.requireSameLimits(capability.resourceLimits());
-        Binding budgets = new Binding(operator, model);
+        BudgetReservation budgets = new BudgetReservation(operator, model);
         AiResourceAmounts charge =
                 new AiResourceAmounts(reservation.items(), 0, 0, 0, reservation.mediaBytes());
         debit(budgets, charge);
@@ -113,7 +113,7 @@ final class AiTaskBudget {
     }
 
     synchronized void chargeAttempt(
-            Binding budgets,
+            BudgetReservation budgets,
             long requestBytes,
             AiInvocationReservation reservation,
             boolean first) {
@@ -147,14 +147,14 @@ final class AiTaskBudget {
         mediaBytes = next;
     }
 
-    synchronized void retainResponseBytes(Binding budgets, long bytes) {
+    synchronized void retainResponseBytes(BudgetReservation budgets, long bytes) {
         requireActive();
         debit(budgets, new AiResourceAmounts(0, 0, 0, bytes, 0));
         providerResponseBytes = Math.addExact(providerResponseBytes, bytes);
     }
 
     synchronized void finishLogical(
-            Binding budgets, AiInvocationReservation reservation, boolean sent) {
+            BudgetReservation budgets, AiInvocationReservation reservation, boolean sent) {
         AiResourceAmounts charge =
                 new AiResourceAmounts(reservation.items(), 0, 0, 0, reservation.mediaBytes());
         if (!sent) {
@@ -169,7 +169,7 @@ final class AiTaskBudget {
         }
     }
 
-    private void debit(Binding budgets, AiResourceAmounts charge) {
+    private void debit(BudgetReservation budgets, AiResourceAmounts charge) {
         resources.requireAvailable(charge);
         budgets.operator.resources.requireAvailable(charge);
         budgets.model.resources.requireAvailable(charge);
@@ -265,7 +265,7 @@ final class AiTaskBudget {
                 AiFailureCategory.AUTHORIZATION, false, message);
     }
 
-    record Binding(OperatorBudget operator, ModelTaskBudget model) {}
+    record BudgetReservation(OperatorBudget operator, ModelTaskBudget model) {}
 
     private record ModelKey(String name, String version, String signature, String capability) {}
 

@@ -41,6 +41,8 @@ import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.streaming.maintenance.CompactionResult;
 import org.pangrova.streaming.maintenance.MaintenanceConfig;
+import org.pangrova.streaming.maintenance.enums.MaintenanceOutcome;
+import org.pangrova.streaming.maintenance.enums.ScheduledMaintenanceOutcome;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -99,7 +101,8 @@ class CoordinatorTableMaintenanceTest {
     void managedTableRunsEveryPolicyOperationAutomatically() {
         TableControlRecord record = managed("orders");
 
-        spi.runScheduledMaintenanceAsync("test_cat.default.orders").join();
+        assertThat(spi.runScheduledMaintenanceAsync("test_cat.default.orders").join())
+                .isEqualTo(ScheduledMaintenanceOutcome.COMPACTION_COMPLETED);
 
         List<TableMaintenanceRun> runs = policies.listRuns(record.tableId(), 10);
         assertThat(runs).hasSize(3);
@@ -134,18 +137,139 @@ class CoordinatorTableMaintenanceTest {
     void uncontrolledTableIsInvisibleToTheScheduler() {
         assertThat(spi.isScheduledMaintenanceDue("test_cat.default.orders")).isFalse();
 
-        spi.runScheduledMaintenanceAsync("test_cat.default.orders").join();
+        assertThat(spi.runScheduledMaintenanceAsync("test_cat.default.orders").join())
+                .isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
 
         assertThat(metadata.procedures()).isEmpty();
         assertThat(lease.released).isFalse();
     }
 
     @Test
-    void writeTriggeredCompactionForUncontrolledTableReturnsZeroWithoutFailing() {
+    void writeTriggeredCompactionForUncontrolledTableReportsSkippedWithoutMetrics() {
         CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
 
-        assertThat(result.filesCompacted()).isZero();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(result.filesCompacted()).isEmpty();
+        assertThat(result.filesProduced()).isEmpty();
+        assertThat(result.bytesRewritten()).isEmpty();
         assertThat(metadata.procedures()).isEmpty();
+    }
+
+    @Test
+    void unavailableAndKnownZeroStatisticsRemainDistinctFromSourceWorkUnits() {
+        String name = "test_cat.default.orders";
+        var unavailable = spi.getMaintenanceStatus(name);
+        assertThat(unavailable.totalFilesCount()).isEmpty();
+        assertThat(unavailable.totalSizeBytes()).isEmpty();
+        assertThat(unavailable.smallFilesCount()).isEmpty();
+        assertThat(unavailable.snapshotCount()).isEmpty();
+        assertThat(unavailable.equalityDeleteFiles()).isEmpty();
+        assertThat(unavailable.equalityDeleteBytes()).isEmpty();
+        assertThat(unavailable.orphanFilesEstimate()).isEmpty();
+        managed("orders");
+        assertThat(spi.getMaintenanceStatus(name).totalSizeBytes()).isEmpty();
+        metadata.statistics = new TableStatistics(0L, 0L, 42L, Map.of());
+        var observed = spi.getMaintenanceStatus(name);
+        assertThat(observed.totalSizeBytes()).hasValue(0L);
+        assertThat(observed.totalFilesCount()).isEmpty();
+        assertThat(observed.smallFilesCount()).isEmpty();
+        metadata.statisticsFailure = true;
+        assertThat(spi.getMaintenanceStatus(name).totalSizeBytes()).isEmpty();
+    }
+
+    @Test
+    void completedProcedureWithoutCountersDoesNotInventZeroOrFail() {
+        TableControlRecord record = managed("orders");
+        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
+        assertThat(result.filesCompacted()).isEmpty();
+        assertThat(result.filesProduced()).isEmpty();
+        assertThat(result.bytesRewritten()).isEmpty();
+        assertThat(policies.listRuns(record.tableId(), 10))
+                .extracting(TableMaintenanceRun::state).containsExactly(MaintenanceRunState.SUCCEEDED);
+    }
+
+    @Test
+    void actualZeroAndLargeIntegralCountersArePreservedWithoutNarrowing() {
+        managed("orders");
+        metadata.resultRows = List.of(TypedRow.builder()
+                .putLong("files_compacted", 0L)
+                .putLong("files_produced", (long) Integer.MAX_VALUE + 1)
+                .putLong("bytes_rewritten", Long.MAX_VALUE).build());
+        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
+        assertThat(result.filesCompacted()).hasValue(0L);
+        assertThat(result.filesProduced()).hasValue((long) Integer.MAX_VALUE + 1);
+        assertThat(result.bytesRewritten()).hasValue(Long.MAX_VALUE);
+    }
+
+    @Test
+    void invalidAndAbsentCounterRepresentationsRemainUnknownAfterNormalCompletion() {
+        managed("orders");
+        metadata.resultRows = List.of(TypedRow.builder()
+                .putLong("files_compacted", -1L)
+                .putRaw("files_produced", 2.5)
+                .putString("bytes_rewritten", "unknown").build());
+        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
+        assertThat(result.filesCompacted()).isEmpty();
+        assertThat(result.filesProduced()).isEmpty();
+        assertThat(result.bytesRewritten()).isEmpty();
+    }
+
+    @Test
+    void nonCompactionCycleAndSkippedOtherOperationsKeepDistinctOutcomes() {
+        TableControlRecord record = adopt("paimon_tbl");
+        policies.applyAdoptionProperties(record,
+                Map.of("maintenance_operations", "EXPIRE_SNAPSHOTS"), "alice");
+        String name = "test_cat.default.paimon_tbl";
+        assertThat(spi.compactAsync(name).join().outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(spi.cleanOrphansAsync(name, Duration.ofDays(7)).join().outcome())
+                .isEqualTo(MaintenanceOutcome.SKIPPED);
+        metadata.resultRows = List.of(TypedRow.builder().putLong("expired_snapshots", 0L).build());
+        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+                .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
+        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+                .isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
+        assertThat(metadata.procedures()).containsExactly("expire_snapshots");
+    }
+
+    @Test
+    void completedRetentionProceduresPreserveOnlyTheirIndependentlyReportedCounters() {
+        managed("orders");
+        String name = "test_cat.default.orders";
+        metadata.resultRows = List.of(TypedRow.builder().putInt("expired_snapshots", 0).build());
+        var expired = spi.expireSnapshotsAsync(name, Duration.ofDays(7)).join();
+        assertThat(expired.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
+        assertThat(expired.snapshotsExpired()).hasValue(0L);
+        metadata.resultRows = List.of(TypedRow.builder().putLong("deleted_bytes", 0L).build());
+        var cleanup = spi.cleanOrphansAsync(name, Duration.ofDays(7)).join();
+        assertThat(cleanup.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
+        assertThat(cleanup.filesRemoved()).isEmpty();
+        assertThat(cleanup.bytesReclaimed()).hasValue(0L);
+    }
+
+    @Test
+    void multipleProcedureRowsDoNotInventAnAggregateSummary() {
+        managed("orders");
+        metadata.resultRows = List.of(
+                TypedRow.builder().putLong("files_compacted", 1L).build(),
+                TypedRow.builder().putLong("files_compacted", 2L).build());
+        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
+        assertThat(result.filesCompacted()).isEmpty();
+    }
+
+    @Test
+    void issuedProcedureWithLostAuthorityRemainsExceptionalInsteadOfSkipped() {
+        TableControlRecord record = managed("orders");
+        metadata.afterProcedure = () -> lease.renewAllowed = false;
+        assertThatThrownBy(() -> spi.compactAsync("test_cat.default.orders").join())
+                .isInstanceOf(CompletionException.class)
+                .hasMessageContaining("Maintenance lease lost");
+        assertThat(metadata.procedures()).containsExactly("compact");
+        assertThat(policies.listRuns(record.tableId(), 10))
+                .extracting(TableMaintenanceRun::state).containsExactly(MaintenanceRunState.FAILED);
     }
 
     @Test
@@ -266,6 +390,10 @@ class CoordinatorTableMaintenanceTest {
         private final Map<String, String> uuids = new LinkedHashMap<>();
         private final Map<String, String> formats = new LinkedHashMap<>();
         private final List<ServiceCall> calls = new ArrayList<>();
+        private TableStatistics statistics = TableStatistics.UNKNOWN;
+        private boolean statisticsFailure;
+        private List<TypedRow> resultRows;
+        private Runnable afterProcedure = () -> {};
 
         void create(String schema, String table, String uuid, String format) {
             SchemaTableName name = new SchemaTableName(schema, table);
@@ -314,7 +442,8 @@ class CoordinatorTableMaintenanceTest {
         @Override
         public TableStatistics getTableStatistics(ConnectorSession session,
                 ConnectorTableHandle handle) {
-            return TableStatistics.UNKNOWN;
+            if (statisticsFailure) throw new IllegalStateException("statistics unavailable");
+            return statistics;
         }
 
         @Override
@@ -346,6 +475,8 @@ class CoordinatorTableMaintenanceTest {
         public List<TypedRow> executeProcedure(ConnectorSession session, String procedureName,
                 Map<String, String> arguments) {
             calls.add(new ServiceCall(procedureName, Map.copyOf(arguments)));
+            afterProcedure.run();
+            if (resultRows != null) return resultRows;
             return List.of(TypedRow.builder().putString("result", procedureName + " succeeded")
                     .build());
         }
@@ -359,6 +490,7 @@ class CoordinatorTableMaintenanceTest {
         private final Map<String, LeaseEntry> active = new java.util.concurrent.ConcurrentHashMap<>();
         private boolean busy;
         private boolean released;
+        private volatile boolean renewAllowed = true;
         private long epoch = 1;
 
         @Override
@@ -374,7 +506,7 @@ class CoordinatorTableMaintenanceTest {
         @Override
         public boolean tryRenew(String leaseKey, String holderId, long epoch, Duration duration) {
             LeaseEntry entry = active.get(leaseKey);
-            return entry != null && entry.holderId().equals(holderId) && entry.epoch() == epoch;
+            return renewAllowed && entry != null && entry.holderId().equals(holderId) && entry.epoch() == epoch;
         }
 
         @Override

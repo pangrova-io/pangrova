@@ -1,5 +1,6 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
+import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.indexing.api.evolution.SchemaChangeEvent;
@@ -411,7 +412,8 @@ final class JdbcIndexSchemaEvolutionStore {
             boolean captured = scope.equals(sourceScope(event)) && target.tenantId().equals(event.tenantId());
             try (PreparedStatement statement = connection.prepareStatement(
                     "UPDATE index_descriptors SET state='STALE', stale_reason=?, updated_at=? WHERE index_id=?")) {
-                statement.setString(1, captured ? "schema_change_pending" : "schema_change_peer_scope");
+                statement.setString(1, captured ? IndexSchemaRebuildPolicy.CHANGE_PENDING
+                        : IndexSchemaRebuildPolicy.CHANGE_PEER_SCOPE);
                 setInstant(statement, 2, now);
                 statement.setString(3, target.indexId());
                 statement.executeUpdate();

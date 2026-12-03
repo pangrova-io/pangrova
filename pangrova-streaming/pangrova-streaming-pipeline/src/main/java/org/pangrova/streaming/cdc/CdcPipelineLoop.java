@@ -15,8 +15,6 @@ import org.pangrova.streaming.api.commit.SourceId;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.pangrova.streaming.watermark.WatermarkPropagator;
-
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -39,7 +37,7 @@ import java.util.Map;
  *
  * <p>Each caller owns the executor used to run the loop.
  * The loop integrates with {@link CdcQuotaEnforcer} for backpressure,
- * {@link org.pangrova.streaming.watermark.WatermarkTracker} for watermark tracking,
+ * {@link org.pangrova.streaming.watermark.WatermarkTracker} for restoring existing watermark state,
  * and {@link org.pangrova.streaming.maintenance.MaintenanceScheduler} for compaction scheduling.</p>
  *
  * <p>Concurrency strategy: the {@code running} flag is volatile for cross-thread visibility
@@ -86,7 +84,6 @@ public final class CdcPipelineLoop implements Runnable {
     // Retain the exact polled batch until publication and acknowledgement succeed.
     // Polling again after a write failure can advance past uncommitted records.
     private List<SourceRecord> pendingBatch = List.of();
-    private List<CdcEnvelope> acknowledgedEnvelopes;
 
     /**
      * Offsets that caused the previous failure. Compared against
@@ -136,7 +133,6 @@ public final class CdcPipelineLoop implements Runnable {
             throw failure;
         } finally {
             pendingBatch = List.of();
-            acknowledgedEnvelopes = null;
             // The polling thread owns the reader, including shutdown after cancellation.
             try {
                 ResourceCloser.closeAll(primary,
@@ -244,11 +240,6 @@ public final class CdcPipelineLoop implements Runnable {
     private void executeCycle() {
         // Reset before pollBatch so a poll failure is not attributed to a stale
         // set of offsets from a previous cycle.
-        // The source already acknowledged this range; retry only its watermark update.
-        if (acknowledgedEnvelopes != null) {
-            completeCycle();
-            return;
-        }
         currentCycleOffsets = Map.of();
 
         if (pendingBatch.isEmpty()) {
@@ -280,7 +271,6 @@ public final class CdcPipelineLoop implements Runnable {
         long started = System.nanoTime();
         try {
             deps.sourceReader().commitOffsets(currentCycleOffsets);
-            acknowledgedEnvelopes = envelopes;
         } finally {
             metrics.recordCommitDuration(System.nanoTime() - started);
         }
@@ -289,8 +279,6 @@ public final class CdcPipelineLoop implements Runnable {
     }
 
     private void completeCycle() {
-        propagateWatermark(acknowledgedEnvelopes);
-        acknowledgedEnvelopes = null;
         pendingBatch = List.of();
         consecutiveFailures = 0;
         retriesAtCurrentOffset = 0;
@@ -299,11 +287,8 @@ public final class CdcPipelineLoop implements Runnable {
     }
 
     private List<CdcEnvelope> convertBatch(List<SourceRecord> batch) {
-        List<byte[]> payloads = batch.stream()
-            .map(SourceRecord::value)
-            .toList();
         return deps.converter().convertBatch(
-            payloads,
+            batch,
             (payload, ex) -> {
                 if (ex instanceof CdcRecordConversionException conversionEx) {
                     throw conversionEx;
@@ -372,25 +357,6 @@ public final class CdcPipelineLoop implements Runnable {
             return;
         }
         sleepQuietly(deps.retryBackoff().next());
-    }
-
-    /**
-     * Propagates watermark through the CDC ingest path using WatermarkPropagator.
-     * Computes the pass-through watermark from the batch's max event time and
-     * updates the tracker.
-     */
-    private void propagateWatermark(List<CdcEnvelope> envelopes) {
-        if (envelopes.isEmpty()) {
-            return;
-        }
-        Instant maxEventTime = envelopes.stream()
-            .map(CdcEnvelope::eventTime)
-            .max(Instant::compareTo)
-            .orElse(null);
-        if (maxEventTime != null) {
-            Instant propagated = WatermarkPropagator.propagatePassThrough(maxEventTime);
-            deps.watermarkTracker().updateWatermark(config.targetTable(), propagated);
-        }
     }
 
     /**

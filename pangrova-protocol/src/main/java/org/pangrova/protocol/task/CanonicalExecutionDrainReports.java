@@ -31,6 +31,13 @@ public final class CanonicalExecutionDrainReports {
 
     /** Checks execution origin and drain state for ordinary terminal reports and compact receipts. */
     public static void validateOrigin(TaskReport status) {
+        if (status.hasCdcEventTime()
+                && (status.getReportOrigin() != TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED
+                || status.getState() != TaskState.TASK_STATE_FINISHED
+                || status.getExecutionDrainState()
+                        != ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED)) {
+            throw invalid("CDC event-time evidence is not a successful bounded Worker receipt");
+        }
         switch (status.getReportOrigin()) {
             case TASK_REPORT_ORIGIN_NATIVE -> { }
             case TASK_REPORT_ORIGIN_WORKER_RECONCILED -> {
@@ -92,13 +99,17 @@ public final class CanonicalExecutionDrainReports {
         }
         validateOrigin(status);
         validateErrorAndStatistics(status);
-        if (status.hasCoverage() || status.hasUsage() || status.hasApproximation() || status.hasArtifactWork()
-                || status.hasNativeTaskStats() || status.hasNativeObjectReads() || status.hasNativeResultDelivery()
-                || status.hasOutputManifestChecksum()
-                || !status.getWinningAttemptId().isEmpty()
-                || status.getError().getFailedPartitionIdsCount() != 0) {
+        if (hasExecutionPayload(status)) {
             throw invalid("Compact execution drain receipt cannot claim execution/output payload");
         }
+    }
+
+    private static boolean hasExecutionPayload(TaskReport status) {
+        return status.hasCoverage() || status.hasUsage() || status.hasApproximation() || status.hasArtifactWork()
+                || status.hasNativeTaskStats() || status.hasNativeObjectReads() || status.hasNativeResultDelivery()
+                || status.hasCdcEventTime() || status.hasOutputManifestChecksum()
+                || !status.getWinningAttemptId().isEmpty()
+                || status.getError().getFailedPartitionIdsCount() != 0;
     }
 
     private static void validateErrorAndStatistics(TaskReport status) {

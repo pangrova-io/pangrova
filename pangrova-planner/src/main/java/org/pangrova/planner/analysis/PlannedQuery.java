@@ -16,6 +16,7 @@ package org.pangrova.planner.analysis;
 import org.pangrova.planner.enums.PlannedDmlOperation;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.planner.metadata.PlanTable;
+import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.planner.api.lineage.ColumnDerivation;
@@ -31,9 +32,6 @@ import org.apache.calcite.rel.logical.LogicalProject;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rel.core.TableModify;
 import org.apache.calcite.rel.core.TableScan;
-import org.apache.calcite.rex.RexCall;
-import org.apache.calcite.rex.RexShuttle;
-import org.apache.calcite.rex.RexSubQuery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -207,7 +205,7 @@ public final class PlannedQuery {
      * are not represented by relational source invalidation events.
      */
     public boolean isResultCacheSafe() {
-        return isResultCacheSafe(plan);
+        return RelationalReplaySafety.cacheable(plan);
     }
 
     /**
@@ -279,44 +277,6 @@ public final class PlannedQuery {
         return count;
     }
 
-    private static boolean isResultCacheSafe(RelNode node) {
-        if (node instanceof TableModify) {
-            return false;
-        }
-        CacheSafetyInspector inspector = new CacheSafetyInspector();
-        node.accept(inspector);
-        if (!inspector.safe) {
-            return false;
-        }
-        for (RelNode input : node.getInputs()) {
-            if (!isResultCacheSafe(input)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static final class CacheSafetyInspector extends RexShuttle {
-        private boolean safe = true;
-
-        @Override
-        public org.apache.calcite.rex.RexNode visitCall(RexCall call) {
-            if (!call.getOperator().isDeterministic()) {
-                safe = false;
-            }
-            String operator = call.getOperator().getName()
-                    .toLowerCase(java.util.Locale.ROOT);
-            if (operator.startsWith("ai_") || operator.startsWith("ai:")
-                    || operator.startsWith("file_") || operator.startsWith("file:")) {
-                safe = false;
-            }
-            if (call instanceof RexSubQuery subQuery && !isResultCacheSafe(subQuery.rel)) {
-                safe = false;
-            }
-            return super.visitCall(call);
-        }
-    }
-
     // ── Table reference extraction (for access control, cache, lineage) ──
 
     public List<List<String>> tableReferences() {
@@ -331,6 +291,22 @@ public final class PlannedQuery {
         }
         for (RelNode input : node.getInputs()) {
             collectTableRefsRecursive(input, refs);
+        }
+    }
+
+    /** Read authorities retained from compiled scans; display names are only diagnostics. */
+    public List<PlanningRelationAuthority> readRelations() {
+        List<PlanningRelationAuthority> reads = new ArrayList<>();
+        collectReadRelations(plan, reads);
+        return List.copyOf(reads);
+    }
+
+    private static void collectReadRelations(RelNode node, List<PlanningRelationAuthority> reads) {
+        if (node instanceof TableScan scan) {
+            reads.add(PlanTable.requireReadAuthority(scan));
+        }
+        for (RelNode input : node.getInputs()) {
+            collectReadRelations(input, reads);
         }
     }
 
@@ -387,6 +363,19 @@ public final class PlannedQuery {
                         PlannedDmlOperation.fromCalciteName(
                                 modify.getOperation().name()),
                         org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify)));
+    }
+
+    /**
+     * Returns the actual relational input of an INSERT plan after its policy
+     * transformations and target column coercions, never a separately reparsed SELECT.
+     */
+    public PlannedQuery insertReadInput() {
+        if (!(plan instanceof TableModify modify) || modify.getOperation() != TableModify.Operation.INSERT
+                || modify.getInputs().size() != 1 || findTableModify(modify.getInput()).isPresent()) {
+            throw new IllegalArgumentException("Retained write input requires one root INSERT");
+        }
+        RelNode input = modify.getInput();
+        return new PlannedQuery(input, input.getRowType().getFieldNames(), physicalToLogical);
     }
 
     private static Optional<TableModify> findTableModify(RelNode node) {

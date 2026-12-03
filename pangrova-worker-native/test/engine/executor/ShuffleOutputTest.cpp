@@ -71,7 +71,7 @@ std::vector<uint8_t> buildValuesPlan() {
   return serialize(plan);
 }
 
-std::vector<uint8_t> buildShuffleValuesPlan(int32_t partitions) {
+std::vector<uint8_t> buildShuffleValuesPlan(int32_t partitions, int64_t rows = 1) {
   auto plan = pangrova::test::canonicalTestPlan(substrait::Plan{});
   auto* root = plan.add_relations()->mutable_root();
   root->add_names("value");
@@ -82,8 +82,10 @@ std::vector<uint8_t> buildShuffleValuesPlan(int32_t partitions) {
   read->mutable_base_schema()->add_names("value");
   read->mutable_base_schema()->mutable_struct_()->add_types()->mutable_i64()
       ->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
-  auto* row = read->mutable_virtual_table()->add_expressions();
-  row->add_fields()->mutable_literal()->set_i64(42);
+  auto* values = read->mutable_virtual_table();
+  for (int64_t n = 0; n < rows; ++n) {
+    values->add_expressions()->add_fields()->mutable_literal()->set_i64(42 + n);
+  }
   return serialize(plan);
 }
 
@@ -216,6 +218,25 @@ TEST(ShuffleOutputTest, SerializedShuffleBatchAvailable) {
   exec.cancel();
   EXPECT_EQ(exec.state(), ExecutorState::FINISHED);
   EXPECT_TRUE(queue->isCommitted());
+}
+
+TEST(ShuffleOutputTest, RejectedPageCannotCommitAnIncompleteProducer) {
+  for (const int32_t partitions : {1, 2}) {
+    auto config = makeShuffleConfig(partitions);
+    // Force a Driver-time flush in the multi-partition case as well.
+    config.substrait_plan = buildShuffleValuesPlan(partitions, 512);
+    TaskExecutor exec(config);
+    auto* queue = exec.serializedShuffleQueue();
+    ASSERT_NE(queue, nullptr);
+    queue->close();
+    exec.start();
+    ASSERT_TRUE(waitForTerminal(exec, milliseconds(10000)));
+    EXPECT_EQ(exec.state(), ExecutorState::FAILED);
+    EXPECT_TRUE(queue->isAborted());
+    EXPECT_FALSE(queue->isCommitted());
+    EXPECT_FALSE(queue->commit());
+    exec.release();
+  }
 }
 
 TEST(ShuffleOutputTest, CancelBeforeCommitCannotPublishCleanEof) {

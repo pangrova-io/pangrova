@@ -233,6 +233,8 @@ message SourcePublicationReservation {
   string tenant_id = 3;
   string manifest_relative_path = 4;
   AcceptedSourceSnapshotRef base_snapshot = 5;
+  // Frozen by the PG reservation before preparing any SDK manifest.
+  bytes exact_revision_scope_sha256 = 6;
 }
 
 enum SourceObjectPurpose {
@@ -282,6 +284,12 @@ message PrepareDistributedWriteResult {
   bool sdk_joined = 6;
 }
 
+// The original write-acknowledged immutable provider version and content checksum.
+message SourceExactCleanupReceipt {
+  ExactObjectRevisionRef revision = 1;
+  Checksum winner_sha256 = 2;
+}
+
 // Exact deletion set already durably marked by the source authority. No discovery or recursive directory deletion.
 message CleanupSourceObjectsRequest {
   CatalogExecutionBinding catalog = 1;
@@ -295,6 +303,27 @@ message CleanupSourceObjectsRequest {
   string dataset_uri = 9;
   repeated PreparedSourceObject objects = 10;
   Checksum objects_sha256 = 11;
+  // Typed V3 cleanup is handled by the shared filesystem SPI, never legacy Native deletion.
+  bytes exact_revision_scope_sha256 = 12;
+  repeated SourceExactCleanupReceipt exact_revisions = 13;
+  Checksum exact_receipt_sha256 = 14;
+}
+
+// Actual provider absence observation after an exact immutable-version GET.
+message SourceExactCleanupAbsence {
+  SourceExactCleanupReceipt retired_object = 1;
+  enum Observation {
+    OBSERVATION_UNSPECIFIED = 0;
+    OBSERVATION_ALREADY_ABSENT = 1;
+    OBSERVATION_AFTER_DELETE_REQUEST = 2;
+  }
+  Observation observation = 2;
+  enum AbsenceReason {
+    ABSENCE_UNSPECIFIED = 0;
+    ABSENCE_NO_SUCH_VERSION = 1;
+    ABSENCE_NO_SUCH_KEY = 2;
+  }
+  AbsenceReason absence_reason = 3;
 }
 
 message CleanupSourceObjectsResult {
@@ -302,6 +331,10 @@ message CleanupSourceObjectsResult {
   Checksum objects_sha256 = 2;
   uint32 deleted_count = 3;
   bool sdk_joined = 4;
+  // Legacy V3 request identity echo, separate from actual provider observations.
+  Checksum exact_receipt_sha256 = 5;
+  repeated SourceExactCleanupAbsence exact_absences = 6;
+  Checksum exact_absence_sha256 = 7;
 }
 
 // Worker-owned source preparation is control-plane I/O before a relational
@@ -317,12 +350,24 @@ message SourcePreparationRequest {
   Checksum source_command_sha256 = 7;
 }
 
+// A genuinely selected immutable managed publication; not a governed FILE URI or public reader capability.
+message ExactManagedPublication {
+  string publication_id = 1;
+  ExactObjectRevisionRef revision = 2;
+}
+
 message PreparedFileSource {
   string source_version_id = 1;
   string managed_object_uri = 2;
   string content_sha256 = 3;
   uint64 content_size = 4;
   string tenant_scope = 5;
+  // Only managed FILE import qualifies these fields; relational COPY leaves them absent.
+  string governed_file_uri = 6;
+  string mime_type = 7;
+  // Only an explicitly issued exact Stage preparation may return this typed private selection.
+  // managed_object_uri and governed_file_uri are empty in that mode.
+  ExactManagedPublication exact_managed_publication = 8;
 }
 
 // Both success and failure retain the usage of the exact issued preparation.

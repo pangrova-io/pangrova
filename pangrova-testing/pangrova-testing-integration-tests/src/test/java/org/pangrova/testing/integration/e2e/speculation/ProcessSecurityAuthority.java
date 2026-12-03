@@ -50,6 +50,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     private final String queryPeerKey = newQueryPeerKey();
     private final PGSimpleDataSource dataSource = new PGSimpleDataSource();
     private final LinkedHashSet<String> catalogs = new LinkedHashSet<>(List.of("spec_catalog"));
+    private final LinkedHashSet<String> schemas = new LinkedHashSet<>(List.of("default"));
     private final GenericContainer<?> ldap;
     private boolean storageCreated;
 
@@ -108,9 +109,10 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         return Base64.getEncoder().encodeToString(key);
     }
 
-    void allowCatalog(String catalog) {
+    void allowCatalog(String catalog, String... additionalSchemas) {
         if (storageCreated) throw new IllegalStateException("Process permissions are already initialized");
         catalogs.add(catalog);
+        schemas.addAll(List.of(additionalSchemas));
     }
     String hostLdapUrl() {
         return "ldap://" + ldap.getHost() + ":" + ldap.getMappedPort(389);
@@ -157,7 +159,7 @@ final class ProcessSecurityAuthority implements AutoCloseable {
 
         tenants.createTenant(new Tenant(TENANT, "Process speculation", TenantStatus.ACTIVE,
                 new ResourceQuota(1L << 30, 2, 2, 300_000, 4L << 30, 100, 40L << 30, 4L << 30),
-                List.copyOf(catalogs), List.of("default"), null, Map.of(), Instant.now(), USER));
+                List.copyOf(catalogs), List.copyOf(schemas), null, Map.of(), Instant.now(), USER));
         tenants.addUserToTenant(TENANT, USER, TenantRole.OWNER);
     }
 

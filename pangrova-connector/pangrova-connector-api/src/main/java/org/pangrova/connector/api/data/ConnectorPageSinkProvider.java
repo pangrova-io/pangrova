@@ -28,6 +28,19 @@ public interface ConnectorPageSinkProvider {
             ConnectorOutputTableHandle outputTableHandle);
 
     /**
+     * Creates the append sink for an exact CDC INSERT allocation.
+     * Successful completion must produce a typed connector fragment even if no rows
+     * were visible. A connector whose ordinary append sink returns no completion
+     * metadata for an empty write must implement this entry point explicitly.
+     */
+    default ConnectorPageSink createCdcAppendPageSink(
+            ConnectorTransactionHandle transaction,
+            ConnectorSession session,
+            ConnectorOutputTableHandle outputTableHandle) {
+        return createPageSink(transaction, session, outputTableHandle);
+    }
+
+    /**
      * Creates a CDC sink that preserves UPDATE_BEFORE/UPDATE_AFTER row kinds
      * inside one commit fragment. Connectors without this capability fail closed.
      */

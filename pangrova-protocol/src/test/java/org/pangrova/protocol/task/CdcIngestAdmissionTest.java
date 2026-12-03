@@ -78,6 +78,7 @@ class CdcIngestAdmissionTest {
                 .setStreamId("stream-1")
                 .setTenantId("tenant")
                 .setSourceOwnershipEpoch("epoch-1")
+                .setSourceIncarnation("fixture-physical-source")
                 .setSourceProvider("kafka")
                 .setFormatId("debezium-json")
                 .addRanges(CdcSourceRange.newBuilder()

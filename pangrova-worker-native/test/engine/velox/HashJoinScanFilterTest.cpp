@@ -105,6 +105,13 @@ TEST(HashJoinScanFilterTest, ActualBuildFiltersOnlyItsInnerProbeScan) {
         ++scanOperators;
         EXPECT_EQ(op.dynamicFilterStats.producerNodeIds.count("bound_join"), inner ? 1 : 0);
         EXPECT_EQ(op.outputPositions, inner ? 2 : 4);
+        const auto readerUpdates = op.runtimeStats.find("pangrovaDwioReaderFilterUpdates");
+        if (inner) {
+          ASSERT_NE(readerUpdates, op.runtimeStats.end());
+          EXPECT_GT(readerUpdates->second.sum, 0);
+        } else {
+          EXPECT_EQ(readerUpdates, op.runtimeStats.end());
+        }
       }
     }
     EXPECT_EQ(scanOperators, 1);

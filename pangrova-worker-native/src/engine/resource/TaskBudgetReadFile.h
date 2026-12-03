@@ -8,6 +8,8 @@
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "velox/common/file/File.h"
 
+namespace facebook::velox::memory { class MemoryPool; }
+
 namespace facebook::velox::filesystems {
 class FileSystem;
 }
@@ -19,10 +21,12 @@ class TaskBudgetReadFile final : public facebook::velox::ReadFile {
  public:
   static std::shared_ptr<TaskBudgetReadFile> open(facebook::velox::filesystems::FileSystem& filesystem,
       std::string_view path, const std::shared_ptr<TaskObjectReadBudget>& budget,
-      const folly::CancellationToken& cancellation, std::optional<int64_t> file_size = {});
+      const folly::CancellationToken& cancellation, std::optional<int64_t> file_size = {},
+      std::shared_ptr<facebook::velox::memory::MemoryPool> region_pool = nullptr);
   TaskBudgetReadFile(std::shared_ptr<facebook::velox::ReadFile> input,
       std::shared_ptr<TaskObjectReadBudget> budget, folly::CancellationToken cancellation,
-      facebook::velox::IoStats* s3_io_stats = nullptr);
+      facebook::velox::IoStats* s3_io_stats = nullptr,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> region_pool = nullptr);
   using facebook::velox::ReadFile::pread;
   void verifySha256(std::string_view expected, uint64_t declaredLength) const;
   std::string_view pread(uint64_t offset, uint64_t length, void* buffer,
@@ -54,6 +58,7 @@ class TaskBudgetReadFile final : public facebook::velox::ReadFile {
   const folly::CancellationToken cancellation_;
   const uint64_t size_;
   facebook::velox::IoStats* const s3_io_stats_;
+  const std::shared_ptr<facebook::velox::memory::MemoryPool> region_pool_;
 };
 
 }  // namespace pangrova::resource

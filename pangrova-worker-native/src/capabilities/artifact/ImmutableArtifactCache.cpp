@@ -2,22 +2,25 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "capabilities/artifact/ArtifactCacheCompletionWait.h"
+#include "capabilities/artifact/ArtifactCacheBookkeeping.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskBudgetReadFile.h"
-
-#include <openssl/evp.h>
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ScopedArtifactStorage.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <filesystem>
 #include <fstream>
-#include <list>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_map>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -34,35 +37,6 @@ constexpr size_t kIoChunkBytes = 8U * 1024U * 1024U;
 constexpr std::string_view kObjectSuffix = ".bin";
 constexpr std::string_view kLockFile = ".pangrova-artifact-cache.lock";
 
-class Sha256 final {
- public:
-  Sha256() : context_(EVP_MD_CTX_new(), EVP_MD_CTX_free) {
-    if (!context_ ||
-        EVP_DigestInit_ex(context_.get(), EVP_sha256(), nullptr) != 1) {
-      throw std::runtime_error("Failed to initialize artifact cache SHA-256");
-    }
-  }
-
-  void update(const void* data, size_t size) {
-    if (EVP_DigestUpdate(context_.get(), data, size) != 1) {
-      throw std::runtime_error("Failed to update artifact cache SHA-256");
-    }
-  }
-
-  std::string finish() {
-    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-    unsigned int size = 0;
-    if (EVP_DigestFinal_ex(context_.get(), digest.data(), &size) != 1 ||
-        size != 32) {
-      throw std::runtime_error("Failed to finalize artifact cache SHA-256");
-    }
-    return {reinterpret_cast<const char*>(digest.data()), size};
-  }
-
- private:
-  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context_;
-};
-
 std::string toHex(std::string_view bytes) {
   constexpr char digits[] = "0123456789abcdef";
   std::string result;
@@ -74,26 +48,19 @@ std::string toHex(std::string_view bytes) {
   return result;
 }
 
-std::string inspectLocal(const std::filesystem::path& path, uint64_t expected) {
+std::string inspectLocal(const std::filesystem::path& path, uint64_t expected,
+    const std::function<void()>& checkpoint) {
+  checkpoint();
   std::ifstream input(path, std::ios::binary);
   if (!input) {
-    throw std::runtime_error("Cannot open cached artifact: " + path.string());
+    throw resource::FileContentError("Cannot open cached artifact: " + path.string());
   }
-  Sha256 hash;
   std::string buffer(kIoChunkBytes, '\0');
-  uint64_t size = 0;
-  while (input) {
-    input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-    const auto count = input.gcount();
-    if (count > 0) {
-      hash.update(buffer.data(), static_cast<size_t>(count));
-      size += static_cast<uint64_t>(count);
-    }
+  auto identity = resource::inspectFileContent(input, {buffer.data(), buffer.size()}, checkpoint);
+  if (identity.size != expected) {
+    throw resource::FileContentError("Cached artifact size mismatch: " + path.string());
   }
-  if (size != expected) {
-    throw std::runtime_error("Cached artifact size mismatch: " + path.string());
-  }
-  return hash.finish();
+  return std::move(identity.sha256);
 }
 
 bool isLowerHex(char value) {
@@ -142,31 +109,15 @@ void releaseDirectoryLock(int descriptor) {
 }  // namespace
 
 struct ImmutableArtifactCache::State {
-  struct Entry {
-    std::string key;
-    std::string path;
-    uint64_t size{0};
-    bool verified{false};
-    std::list<std::string>::iterator lru;
-  };
-
-  struct LoadState {
-    bool complete{false};
-    std::shared_ptr<Entry> entry;
-    std::exception_ptr failure;
-    std::condition_variable ready;
-  };
+  using Entry = ArtifactCacheBookkeeping::Entry;
+  using LoadState = ArtifactCacheBookkeeping::LoadState;
 
   mutable std::mutex mutex;
   std::string root;
-  uint64_t capacity{0};
-  uint64_t used{0};
-  uint64_t reserved{0};
-  std::unordered_map<std::string, std::shared_ptr<Entry>> entries;
-  std::unordered_map<std::string, std::shared_ptr<LoadState>> loads;
-  std::list<std::string> lru;
+  ArtifactCacheBookkeeping book;
   std::atomic<uint64_t> temp_sequence{0};
   int directory_lock{-1};
+  bool pending_local_cleanup = false;
 };
 
 ImmutableArtifactCache& ImmutableArtifactCache::instance() {
@@ -186,25 +137,25 @@ void ImmutableArtifactCache::configure(
     throw std::invalid_argument(
         "Artifact cache requires a local directory and positive capacity");
   }
-  std::filesystem::path root = std::filesystem::absolute(root_directory);
+  const auto root = std::filesystem::absolute(root_directory).lexically_normal();
+  auto root_text = root.string();
   std::filesystem::create_directories(root);
-  const int directory_lock = acquireDirectoryLock(root);
+  struct DirectoryOwner {
+    int descriptor;
+    ~DirectoryOwner() { releaseDirectoryLock(descriptor); }
+  } directory{acquireDirectoryLock(root)};
   std::lock_guard<std::mutex> lock(state_->mutex);
-  if (!state_->loads.empty()) {
-    releaseDirectoryLock(directory_lock);
+  if (!state_->book.loads().empty()) {
     throw std::logic_error("Cannot reconfigure artifact cache during a load");
   }
   if (!state_->root.empty() || state_->directory_lock >= 0) {
-    releaseDirectoryLock(directory_lock);
     throw std::logic_error("Artifact cache is already configured");
   }
-  state_->root = root.lexically_normal().string();
-  state_->capacity = capacity_bytes;
-  state_->used = 0;
-  state_->reserved = 0;
-  state_->entries.clear();
-  state_->lru.clear();
-  state_->directory_lock = directory_lock;
+  state_->book.reset(capacity_bytes);
+  state_->root = std::move(root_text);
+  state_->pending_local_cleanup = false;
+  state_->directory_lock = directory.descriptor;
+  directory.descriptor = -1;
 
   struct WarmObject {
     std::string key;
@@ -227,7 +178,7 @@ void ImmutableArtifactCache::configure(
         continue;
       }
       const auto key = cacheKey(item.path());
-      if (key.empty()) {
+      if (key.empty() || item.path() != root / key.substr(0, 2) / (key + ".bin")) {
         throw std::runtime_error(
             "Artifact cache contains a non-canonical file: " +
             item.path().string());
@@ -244,44 +195,29 @@ void ImmutableArtifactCache::configure(
           return left.modified > right.modified;
         });
     for (const auto& warm : warm_objects) {
-      if (warm.size == 0 || warm.size > state_->capacity ||
-          state_->used + warm.size > state_->capacity) {
+      if (warm.size == 0 || !state_->book.fits(warm.size)) {
         std::filesystem::remove(warm.path);
         continue;
       }
-      auto entry = std::make_shared<State::Entry>();
-      entry->key = warm.key;
-      entry->path = warm.path;
-      entry->size = warm.size;
-      entry->verified = false;
-      state_->lru.push_back(warm.key);
-      entry->lru = std::prev(state_->lru.end());
-      state_->entries.emplace(warm.key, std::move(entry));
-      state_->used += warm.size;
+      auto entry = std::make_shared<State::Entry>(warm.key, warm.path, warm.size);
+      state_->book.addWarm(entry);
     }
   } catch (...) {
-    state_->entries.clear();
-    state_->lru.clear();
+    state_->book.reset(0);
     state_->root.clear();
-    state_->capacity = 0;
-    state_->used = 0;
+    const auto descriptor = state_->directory_lock;
     state_->directory_lock = -1;
-    releaseDirectoryLock(directory_lock);
+    releaseDirectoryLock(descriptor);
     throw;
   }
 }
 
 void ImmutableArtifactCache::shutdown() {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  if (!state_->loads.empty()) {
-    throw std::logic_error("Cannot stop artifact cache during a load");
-  }
-  state_->entries.clear();
-  state_->lru.clear();
+  // No new Worker may acquire this directory while a task still has a pin.
+  state_->book.reset(0);
   state_->root.clear();
-  state_->capacity = 0;
-  state_->used = 0;
-  state_->reserved = 0;
+  state_->pending_local_cleanup = false;
   const int directory_lock = state_->directory_lock;
   state_->directory_lock = -1;
   releaseDirectoryLock(directory_lock);
@@ -289,23 +225,34 @@ void ImmutableArtifactCache::shutdown() {
 
 bool ImmutableArtifactCache::enabled() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  return !state_->root.empty() && state_->capacity > 0;
+  return !state_->root.empty() && state_->book.capacity() > 0;
 }
 
 uint64_t ImmutableArtifactCache::capacityBytes() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  return state_->capacity;
+  return state_->book.capacity();
 }
 
 uint64_t ImmutableArtifactCache::usedBytes() const {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  return state_->used;
+  return state_->book.used();
 }
 
 MaterializedArtifact ImmutableArtifactCache::materialize(
     const protocol::v2::ArtifactObject& object,
     uint64_t remaining_object_store_read_bytes,
-    std::shared_ptr<resource::TaskObjectReadBudget> task_budget) {
+    std::shared_ptr<resource::TaskObjectReadBudget> task_budget,
+    const std::string& storage_binding,
+    const std::string& storage_authority,
+    std::function<bool()> cancelled) {
+  // The predicate belongs to this caller, never the coalesced load leader.
+  const auto stopped = [&] {
+    return (task_budget && task_budget->stopped()) || (cancelled && cancelled());
+  };
+  const auto requireLive = [&] {
+    if (stopped()) throw std::runtime_error("Artifact cache materialization cancelled or expired");
+  };
+  requireLive();
   if (object.opaque_uri().empty() || object.size_bytes() == 0 ||
       !object.has_checksum() ||
       object.checksum().algorithm() !=
@@ -316,94 +263,152 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
         "Artifact materialization requires an unencrypted immutable SHA-256 object");
   }
   const std::string expected_digest = object.checksum().digest();
-  const std::string key = toHex(expected_digest);
+  const bool versioned = !object.s3_version_id().empty();
+  if (versioned && (storage_binding.empty() || storage_authority.empty() || !task_budget ||
+      !object.opaque_uri().starts_with("s3://") || object.s3_version_id() == "null" ||
+      object.s3_version_id().size() > 1024)) {
+    throw std::invalid_argument("Versioned artifact read requires exact scoped storage authority");
+  }
+  // Hold the actual task drain owner through local verification, waiting,
+  // bounded backend reads, publication and failure cleanup. The nested range
+  // operations alone charge payload bytes and count physical calls.
+  auto materialization = task_budget
+      ? std::make_optional(task_budget->begin(0, resource::TaskObjectReadBudget::Operation::METADATA))
+      : std::nullopt;
+  // A versioned receipt cannot be satisfied by a cache hit populated under
+  // another catalog/backend or object incarnation (even byte-identical).
+  std::string key = toHex(expected_digest);
+  if (versioned) {
+    resource::FileContentDigest identity;
+    const auto bytes = object.SerializeAsString();
+    const auto prefix = std::to_string(storage_authority.size()) + ":" + storage_authority + bytes;
+    identity.append(prefix);
+    key = toHex(identity.finish().sha256);
+  }
   std::shared_ptr<State::LoadState> load;
-  std::string root;
+  MaterializedArtifact result;
+  static_assert(std::is_nothrow_move_constructible_v<MaterializedArtifact>);
   {
     std::unique_lock<std::mutex> lock(state_->mutex);
-    if (state_->root.empty() || state_->capacity == 0) {
+    requireLive();
+    auto& book = state_->book;
+    if (state_->root.empty() || book.capacity() == 0) {
       throw std::runtime_error("Worker immutable artifact cache is disabled");
     }
-    auto hit = state_->entries.find(key);
-    if (hit != state_->entries.end()) {
-      if (hit->second->verified &&
-          hit->second->size == object.size_bytes()) {
-        state_->lru.splice(state_->lru.begin(), state_->lru, hit->second->lru);
-        MaterializedArtifact result{hit->second->path, hit->second->size, 0};
-        result.lease_ = hit->second;
-        return result;
-      }
-      // Warm entries are accounted during configure(), but are not trusted
-      // until the first binding supplies the canonical size and SHA-256.
-      state_->used -= hit->second->size;
-      state_->lru.erase(hit->second->lru);
-      state_->entries.erase(hit);
-    }
-    auto loading = state_->loads.find(key);
-    if (loading != state_->loads.end()) {
+    auto loading = book.loads().find(key);
+    if (loading != book.loads().end()) {
       load = loading->second;
-      load->ready.wait(lock, [&] { return load->complete; });
-      if (load->failure) {
-        std::rethrow_exception(load->failure);
+      if (load->entry->size != object.size_bytes()) {
+        throw std::invalid_argument("Artifact cache load differs from its declared size");
       }
-      MaterializedArtifact result{load->entry->path, load->entry->size, 0};
-      result.lease_ = load->entry;
-      return result;
+      if (!waitForArtifactCacheCompletion(load->ready, lock,
+              [&] { return load->complete; }, stopped)) {
+        throw std::runtime_error("Artifact cache follower cancelled or expired");
+      }
+      if (load->failure) std::rethrow_exception(load->failure);
+      MaterializedArtifact hit{load->entry->path, load->entry->size, 0};
+      hit.lease_ = load->entry;
+      return hit;
     }
-    if (object.size_bytes() > state_->capacity) {
-      throw std::runtime_error(
-          "Artifact object exceeds cache capacity");
+
+    auto hit = book.entries().find(key);
+    if (hit != book.entries().end() && hit->second->verified) {
+      const auto& entry = hit->second;
+      if (entry->size != object.size_bytes()) {
+        throw std::invalid_argument("Verified artifact cache entry differs from its declared size");
+      }
+      book.touch(entry);
+      MaterializedArtifact cached{entry->path, entry->size, 0};
+      cached.lease_ = entry;
+      return cached;
     }
-    while (state_->used + state_->reserved + object.size_bytes() >
-           state_->capacity) {
+
+    // A failed temporary-file retirement stays charged. Resolve it before
+    // another load consumes any physical capacity; do not forget local bytes.
+    if (state_->pending_local_cleanup) {
+      for (const auto& [entry_key, entry] : book.entries()) {
+        (void)entry_key;
+        if (entry->pendingCleanup.empty()) continue;
+        std::error_code error;
+        std::filesystem::remove(entry->pendingCleanup, error);
+        if (error) throw std::runtime_error("Artifact cache temporary cleanup remains unconfirmed");
+        entry->pendingCleanup.clear();
+      }
+      state_->pending_local_cleanup = false;
+    }
+    std::shared_ptr<State::Entry> warm;
+    if (hit != book.entries().end()) {
+      const auto& entry = hit->second;
+      if (entry->size == object.size_bytes()) {
+        // Keep the warm physical bytes charged and pin its entry throughout
+        // verification; no duplicate capacity reservation or premature LRU.
+        warm = entry;
+      } else {
+        if (entry.use_count() != 1) throw std::runtime_error("Warm artifact cache entry is pinned");
+        std::error_code error;
+        std::filesystem::remove(entry->path, error);
+        if (error) throw std::runtime_error("Cannot retire wrong-size warm artifact cache entry");
+        book.retire(key);
+      }
+    }
+
+    if (object.size_bytes() > book.capacity()) {
+      throw std::runtime_error("Artifact object exceeds cache capacity");
+    }
+    while (!warm && !book.fits(object.size_bytes())) {
       bool evicted = false;
-      for (auto it = state_->lru.rbegin(); it != state_->lru.rend(); ++it) {
-        auto entry_it = state_->entries.find(*it);
-        if (entry_it == state_->entries.end() ||
-            entry_it->second.use_count() != 1) {
-          continue;
-        }
-        auto victim = entry_it->second;
-        std::error_code ignored;
-        std::filesystem::remove(victim->path, ignored);
-        state_->used -= victim->size;
-        auto erase_it = std::next(it).base();
-        state_->lru.erase(erase_it);
-        state_->entries.erase(entry_it);
+      for (auto it = book.lru().rbegin(); it != book.lru().rend(); ++it) {
+        const auto candidate = book.entries().find(*it);
+        if (candidate == book.entries().end() || candidate->second.use_count() != 1) continue;
+        const auto& victim = candidate->second;
+        std::error_code error;
+        std::filesystem::remove(victim->path, error);
+        if (error) continue;  // Physical retirement is unconfirmed; keep its charge.
+        book.retire(*it);
         evicted = true;
         break;
       }
       if (!evicted) {
-        throw std::runtime_error(
-            "Artifact cache capacity is exhausted by pinned objects");
+        throw std::runtime_error("Artifact cache capacity is exhausted by pinned or unreleased objects");
       }
     }
-    state_->reserved += object.size_bytes();
-    load = std::make_shared<State::LoadState>();
-    state_->loads.emplace(key, load);
-    root = state_->root;
+
+    auto entry = warm;
+    if (!entry) {
+      const auto path = (std::filesystem::path(state_->root) / key.substr(0, 2) / (key + ".bin")).string();
+      entry = std::make_shared<State::Entry>(key, path, object.size_bytes());
+    }
+    // Every allocation needed for the successful result and index nodes
+    // happens before the reservation is charged or storage I/O is attempted.
+    result = MaterializedArtifact{entry->path, entry->size, 0};
+    result.lease_ = entry;
+    load = book.beginLoad(entry, static_cast<bool>(warm));
   }
 
-  std::shared_ptr<State::Entry> loaded;
+  std::string pending_cleanup;
   std::exception_ptr failure;
   try {
-    const auto directory = std::filesystem::path(root) / key.substr(0, 2);
+    requireLive();
+    const auto final_path = std::filesystem::path(load->entry->path);
+    const auto directory = final_path.parent_path();
     std::filesystem::create_directories(directory);
-    const auto final_path = directory / (key + ".bin");
     bool downloaded = false;
     bool valid_local_object = false;
     if (std::filesystem::exists(final_path)) {
       try {
         valid_local_object =
-            inspectLocal(final_path, object.size_bytes()) == expected_digest;
-      } catch (const std::runtime_error&) {
+            inspectLocal(final_path, object.size_bytes(), requireLive) == expected_digest;
+      } catch (const resource::FileContentError&) {
         valid_local_object = false;
       }
+      // A stopped verification is not evidence of corrupt local content.
+      requireLive();
       if (!valid_local_object) {
         std::filesystem::remove(final_path);
       }
     }
     if (!valid_local_object) {
+      requireLive();
       if (object.size_bytes() > remaining_object_store_read_bytes) {
         throw std::runtime_error(
             "Artifact cache miss exceeds task object-store read grant");
@@ -414,55 +419,65 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
            std::to_string(sequence));
       struct TempGuard {
         std::filesystem::path path;
+        std::string path_text;
+        std::string& pending;
         ~TempGuard() {
-          std::error_code ignored;
-          std::filesystem::remove(path, ignored);
+          try {
+            std::error_code error;
+            std::filesystem::remove(path, error);
+            if (error) pending = std::move(path_text);
+          } catch (...) {
+            pending = std::move(path_text);
+          }
         }
-      } temp_guard{temp_path};
-      auto fs = facebook::velox::filesystems::getFileSystem(
-          object.opaque_uri(), nullptr);
-      if (!fs) {
-        throw std::runtime_error(
-            "No registered filesystem for artifact URI: " + object.opaque_uri());
-      }
+      } temp_guard{temp_path, temp_path.string(), pending_cleanup};
       std::shared_ptr<facebook::velox::ReadFile> input;
-      if (task_budget) {
-        input = resource::TaskBudgetReadFile::open(*fs, object.opaque_uri(), task_budget, {});
+      std::unique_ptr<resource::ScopedArtifactStorage> versioned_storage;
+      if (versioned) {
+        versioned_storage = std::make_unique<resource::ScopedArtifactStorage>(storage_binding);
       } else {
-        input = fs->openFileForRead(object.opaque_uri());
+        auto fs = facebook::velox::filesystems::getFileSystem(object.opaque_uri(), nullptr);
+        if (!fs) throw std::runtime_error("No registered filesystem for artifact object");
+        if (task_budget) input = resource::TaskBudgetReadFile::open(*fs, object.opaque_uri(), task_budget, {});
+        else input = fs->openFileForRead(object.opaque_uri());
+        if (input->size() != object.size_bytes()) {
+          throw std::runtime_error("Remote artifact object size mismatch");
+        }
       }
-      if (input->size() != object.size_bytes()) {
-        throw std::runtime_error("Remote artifact object size mismatch");
-      }
+      requireLive();
       std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
       if (!output) {
         throw std::runtime_error(
             "Cannot create artifact cache temporary file: " + temp_path.string());
       }
-      Sha256 hash;
       std::string buffer(
           std::min<uint64_t>(kIoChunkBytes, object.size_bytes()), '\0');
-      for (uint64_t offset = 0; offset < object.size_bytes();) {
-        const uint64_t count = std::min<uint64_t>(
-            buffer.size(), object.size_bytes() - offset);
-        input->pread(offset, count, buffer.data());
-        hash.update(buffer.data(), static_cast<size_t>(count));
-        output.write(buffer.data(), static_cast<std::streamsize>(count));
-        if (!output) {
-          throw std::runtime_error("Failed writing artifact cache object");
-        }
-        offset += count;
-      }
+      resource::copyExactFileRanges({expected_digest, object.size_bytes()},
+          {buffer.data(), buffer.size()},
+          [&](uint64_t offset, std::span<char> window) -> std::string_view {
+            if (!versioned) return input->pread(offset, window.size(), window.data());
+            auto attempt = task_budget->begin(window.size());
+            requireLive();
+            attempt.startCall();
+            versioned_storage->readVersionRange(object.opaque_uri(), object.s3_version_id(),
+                object.size_bytes(), offset, window.size(), window.data());
+            attempt.completeCall(window.size());
+            return {window.data(), window.size()};
+          },
+          [&](std::string_view bytes) {
+            output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+            if (!output) throw std::runtime_error("Failed writing artifact cache object");
+          }, requireLive);
       output.flush();
+      if (!output) throw std::runtime_error("Failed flushing artifact cache object");
       output.close();
-      if (hash.finish() != expected_digest) {
-        throw std::runtime_error("Remote artifact object SHA-256 mismatch");
-      }
+      if (!output) throw std::runtime_error("Failed closing artifact cache object");
+      requireLive();
       std::error_code rename_error;
       std::filesystem::rename(temp_path, final_path, rename_error);
       if (rename_error) {
         if (!std::filesystem::exists(final_path) ||
-            inspectLocal(final_path, object.size_bytes()) != expected_digest) {
+            inspectLocal(final_path, object.size_bytes(), requireLive) != expected_digest) {
           throw std::runtime_error(
               "Failed to atomically publish artifact cache object: " +
               rename_error.message());
@@ -470,37 +485,38 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       }
       downloaded = true;
     }
-    loaded = std::make_shared<State::Entry>();
-    loaded->key = key;
-    loaded->path = final_path.string();
-    loaded->size = object.size_bytes();
-    loaded->verified = true;
-    MaterializedArtifact result{
-        loaded->path, loaded->size, downloaded ? loaded->size : 0};
-    result.lease_ = loaded;
-
+    if (!pending_cleanup.empty()) {
+      throw std::runtime_error("Artifact cache temporary cleanup remains unconfirmed");
+    }
+    result.downloaded_bytes = downloaded ? result.size_bytes : 0;
     std::lock_guard<std::mutex> lock(state_->mutex);
-    state_->reserved -= object.size_bytes();
-    state_->lru.push_front(key);
-    loaded->lru = state_->lru.begin();
-    state_->used += loaded->size;
-    state_->entries.emplace(key, loaded);
-    load->entry = loaded;
-    load->complete = true;
-    state_->loads.erase(key);
-    load->ready.notify_all();
+    // The last live checkpoint is the publication linearization point; the
+    // cache lock keeps the result invisible until the verified load commits.
+    requireLive();
+    state_->book.publish(load);
     return result;
   } catch (...) {
     failure = std::current_exception();
   }
 
+  // If publication has not completed, a real local file may nonetheless
+  // remain. Prove absence before releasing a newly reserved physical charge.
+  bool keep_local = true;
+  try {
+    std::error_code error;
+    const bool exists = std::filesystem::exists(load->entry->path, error);
+    keep_local = exists || static_cast<bool>(error);
+  } catch (...) {
+    // Unknown local disposition remains accounted and unverified.
+  }
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    state_->reserved -= object.size_bytes();
-    load->failure = failure;
-    load->complete = true;
-    state_->loads.erase(key);
-    load->ready.notify_all();
+    if (!pending_cleanup.empty()) {
+      load->entry->pendingCleanup = std::move(pending_cleanup);
+      state_->pending_local_cleanup = true;
+      keep_local = true;
+    }
+    state_->book.fail(load, failure, keep_local);
   }
   std::rethrow_exception(failure);
 }

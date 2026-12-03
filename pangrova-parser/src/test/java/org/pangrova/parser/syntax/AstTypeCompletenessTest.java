@@ -196,6 +196,7 @@ class AstTypeCompletenessTest {
             case CREATE_SCHEMA -> "cs";
             case CREATE_SEMANTIC_VIEW -> "csv";
             case CREATE_FEATURE_VIEW -> "cfv";
+            case CREATE_TRAINING_DATASET -> "ctd";
             case CREATE_STAGE -> "cstg";
             case CREATE_VOLUME -> "cvol";
             case CREATE_TABLE -> "ct";
@@ -208,6 +209,7 @@ class AstTypeCompletenessTest {
             case DESCRIBE_STAGE -> "dstg";
             case DESCRIBE_VOLUME -> "dvol";
             case DESCRIBE_TABLE -> "dt";
+            case DESCRIBE_TRAINING_DATASET -> "dtd";
             case DROP_BRANCH -> "db";
             case DROP_CATALOG -> "dcat";
             case DROP_DYNAMIC_TABLE -> "ddtab";
@@ -228,6 +230,8 @@ class AstTypeCompletenessTest {
             case PUBLISH_SEMANTIC_VIEW -> "psv";
             case PUBLISH_FEATURE_VIEW -> "pfv";
             case MATERIALIZE_FEATURE_VIEW -> "mfv";
+            case PUBLISH_TRAINING_DATASET -> "ptd";
+            case RETIRE_TRAINING_DATASET -> "rtd";
             case REVOKE_TENANT -> "rvt";
             case SET_CLUSTERING_ORDER -> "sco";
             case SHOW_BACKFILL_STATUS -> "sbs";

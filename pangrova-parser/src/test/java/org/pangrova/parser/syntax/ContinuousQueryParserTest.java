@@ -35,6 +35,17 @@ class ContinuousQueryParserTest {
     }
 
     @Test
+    void explicitIncrementalPolicyRoundTripsAndUsesTheSharedKernelDefinition() {
+        var cq = (CreateContinuousQueryStatement) parser.parse("CREATE CONTINUOUS QUERY cq REFRESH EVERY 'PT1M' "
+                + "REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = PARTITION_REPLACE AS SELECT id FROM src");
+        assertThat(cq.asDynamicTable().targetLag()).isEqualTo(Duration.ofMinutes(1));
+        assertThat(cq.asDynamicTable().refreshMode()).contains(org.pangrova.parser.api.enums.RefreshMode.INCREMENTAL);
+        assertThat(cq.asDynamicTable().incrementalStrategy())
+                .contains(org.pangrova.parser.api.enums.IncrementalStrategy.PARTITION_REPLACE);
+        assertThat(parser.parse(new org.pangrova.parser.format.AstPrinter().print(cq))).isEqualTo(cq);
+    }
+
+    @Test
     void rejectsZeroRefreshInterval() {
         assertThatThrownBy(() -> parser.parse(
                 "CREATE CONTINUOUS QUERY cq REFRESH EVERY 'PT0S' AS SELECT 1"))

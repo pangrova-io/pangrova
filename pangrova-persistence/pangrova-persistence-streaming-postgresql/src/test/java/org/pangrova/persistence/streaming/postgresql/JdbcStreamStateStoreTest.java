@@ -1,5 +1,6 @@
 package org.pangrova.persistence.streaming.postgresql;
 
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
 
 import org.pangrova.common.exception.StaleEpochException;
@@ -10,6 +11,8 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
+import org.pangrova.streaming.api.source.CdcInitialPosition;
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.streaming.api.commit.CdcBatchCheckpoint;
 import org.pangrova.streaming.api.commit.OffsetRange;
 import org.pangrova.streaming.api.commit.PrepareToken;
@@ -39,11 +42,13 @@ class JdbcStreamStateStoreTest extends ContainerTestBase {
 
     @Test
     void deletingStreamDropsCachedOffsetsAndKeepsItsExactCommittedCheckpoint() {
-        StreamState state = newState("orders", "tenant-a");
+        StreamState state = newState("orders", "tenant-a").withLifecycleState(StreamLifecycleState.RUNNING);
         assertThat(store.createState(state)).isTrue();
         var partition = new TopicPartitionOffset("orders", 0);
         var offsets = new JdbcStreamOffsetStore(dataSource);
-        offsets.saveOffsets(state.streamName(), Map.of(partition, 11L));
+        offsets.freezeObservedPositions(state, new CdcSourceInventory(state.sourceProvider(), "fixture-physical-source",
+                java.util.List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 11, 11))),
+                Map.of(partition, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 11, 11, 11)));
         assertThat(offsets.loadOffsets(state.streamName())).containsEntry(partition, 11L);
         var journal = new JdbcCdcCommitStateStore(dataSource);
         var source = new SourceId(state.checkpointId());

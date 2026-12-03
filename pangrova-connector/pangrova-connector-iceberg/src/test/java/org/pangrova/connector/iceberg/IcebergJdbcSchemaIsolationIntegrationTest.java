@@ -1,7 +1,6 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.hadoop.conf.Configuration;
-import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
@@ -426,7 +425,7 @@ class IcebergJdbcSchemaIsolationIntegrationTest extends ContainerTestBase {
                     .withFileSizeInBytes(128).withRecordCount(1).build();
             var fragments = emptyInsert ? List.<byte[]>of() : List.of(
                     ("[" + ContentFileParser.toJson(data, table.spec()) + "]").getBytes(StandardCharsets.UTF_8));
-            var binding = IcebergWriteBindingFixtures.binding(handle);
+            var binding = IcebergCommitHandleFixtures.binding(handle);
             var receipt = IcebergWriteReceiptFixtures.receipt();
             var tenant = READER.getProperties().get("tenant_id");
             var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
@@ -540,7 +539,7 @@ class IcebergJdbcSchemaIsolationIntegrationTest extends ContainerTestBase {
         var configuration = new Configuration();
         configuration.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
         configuration.setBoolean("fs.file.impl.disable.cache", true);
-        return (JdbcCatalog) CatalogUtil.buildIcebergCatalog(schema.name(), jdbcProperties(schema, version), configuration);
+        return IcebergJdbcCatalogScope.open(schema.name(), jdbcProperties(schema, version), configuration, null);
     }
 
     private Map<String, String> jdbcProperties(DatabaseSchema schema, String version) {

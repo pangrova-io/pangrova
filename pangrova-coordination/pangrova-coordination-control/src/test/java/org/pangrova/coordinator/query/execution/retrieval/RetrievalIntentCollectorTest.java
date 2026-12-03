@@ -3,7 +3,6 @@ package org.pangrova.coordinator.query.execution.retrieval;
 import org.pangrova.indexing.api.enums.HybridSearchMode;
 import org.pangrova.execution.api.enums.RetrievalMergeStrategy;
 
-
 import java.util.List;
 import java.util.Map;
 
@@ -14,6 +13,11 @@ import org.pangrova.planner.rerank.FullTextScoringNode;
 import org.pangrova.planner.rerank.RerankerPlanNode;
 import org.pangrova.indexing.planner.vector.VectorSearchNode;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.coordinator.generation.GeneratedBuildTestConnectors;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import java.util.Optional;
 import org.pangrova.indexing.api.enums.DistanceMetric;
 import org.pangrova.indexing.api.vector.VectorHybridSearchStrategy;
 
@@ -30,15 +34,16 @@ class RetrievalIntentCollectorTest {
                 BuiltInCapabilityCatalog.ivfPqRetrievalPlanRef())) {
             for (DistanceMetric metric : DistanceMetric.values()) {
                 VectorSearchNode node = new VectorSearchNode(
-                        "catalog.schema.items", "embedding", new float[]{1.0f, 0.0f},
+                        "catalog.sales.documents", "embedding", new float[]{1.0f, 0.0f},
                         2, metric, "index-1", capability, 4, List.of(),
                         new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, 2), 7,
-                        "snapshot-7", "snapshot-7", 0);
+                        "41", "41", 0);
                 DispatchQueryContext context = new DispatchQueryContext(
                         Map.of(), "SELECT ...", null).withVectorSearch(node);
-                var intents = collector.collectRetrievalArtifactIntents(context.vectorSearchNode(), context.rerankerPlan(), "tenant");
+                var intents = collector.collectRetrievalArtifactIntents(context.vectorSearchNode(), context.rerankerPlan(), "tenant", selectedSources());
                 assertThat(intents).hasSize(1);
                 assertThat(intents.get(0).capability()).isEqualTo(capability);
+                assertThat(intents.get(0).sourceProof().selectedIdentity()).isEqualTo("41");
                 assertThat(intents.get(0).invocationOptions())
                         .filteredOn(option -> option.getName().equals("metric"))
                         .singleElement().satisfies(option ->
@@ -51,6 +56,42 @@ class RetrievalIntentCollectorTest {
                                 assertThat(option.getValue().getInt64Value()).isEqualTo(4));
             }
         }
+    }
+
+    @Test
+    void vectorWithoutUniqueExactSelectedSourceRetainsOrdinaryExactPlan() {
+        var node = new VectorSearchNode("catalog.sales.documents", "embedding", new float[]{1.0f, 0.0f},
+                2, DistanceMetric.L2, "index-1", BuiltInCapabilityCatalog.hnswRetrievalPlanRef(), 4, List.of(),
+                new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, 2), 7, "41", "41", 0);
+        assertThat(collector.collectRetrievalArtifactIntents(
+                Optional.of(node), Optional.empty(), "tenant", List.of())).isEmpty();
+        assertThat(collector.collectRetrievalArtifactIntents(
+                Optional.of(node), Optional.empty(), "tenant", selectedSources(false))).isEmpty();
+        var exact = selectedSources().get(0);
+        assertThat(collector.collectRetrievalArtifactIntents(
+                Optional.of(node), Optional.empty(), "tenant", List.of(exact, exact))).isEmpty();
+        var unbound = new SplitSourceDescriptor("catalog", "sales", "documents",
+                Constraint.EMPTY, List.of("embedding"), Optional.empty());
+        assertThat(collector.collectRetrievalArtifactIntents(
+                Optional.of(node), Optional.empty(), "tenant", List.of(unbound))).isEmpty();
+    }
+
+    private static List<SplitSourceDescriptor> selectedSources() {
+        return selectedSources(true);
+    }
+
+    private static List<SplitSourceDescriptor> selectedSources(boolean withOwner) {
+        var connector = new GeneratedBuildTestConnectors.SnapshotConnector(Map.of(), "41", () -> {});
+        var metadata = connector.getMetadata(null);
+        var handle = metadata.getTableHandle(null, new SchemaTableName("sales", "documents"));
+        var selected = metadata.bindRead(null, handle);
+        var witnessed = new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(
+                selected.handle(), selected.declaration(), selected.statistics(), selected.state(), selected.snapshotId(),
+                selected.sourceIdentity(), selected.schemaIdentity(), selected.statisticsVersion(),
+                withOwner ? Optional.of(new org.pangrova.connector.api.metadata.table.PhysicalSourceOwner("a".repeat(64)))
+                        : Optional.empty());
+        return List.of(new SplitSourceDescriptor("catalog", "sales", "documents", Constraint.EMPTY,
+                witnessed.declaration().metadata().columns(), Optional.of(witnessed)));
     }
 
     @Test

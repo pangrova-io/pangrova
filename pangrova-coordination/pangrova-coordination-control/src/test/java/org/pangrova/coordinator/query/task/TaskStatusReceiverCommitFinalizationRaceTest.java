@@ -194,7 +194,7 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
                            TaskStatusReceiver receiver) {}
 
     private static byte[] binding(Harness harness) {
-        return CanonicalWriteCommitTestBinding.create(
+        return WriteCommitTestFixture.create(
                 harness.catalogRegistry().getCatalog(CATALOG_NAME),
                 new TaskStatusReceiverWriteCommitTest.TestOutputTableHandle());
     }

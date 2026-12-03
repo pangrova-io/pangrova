@@ -149,9 +149,9 @@ class FeatureViewSqlIntegrationTest {
         var exports = new DurableFeatureExportService(infrastructure.catalogExports(),
                 new SnapshotGenerationSplitPlanner(metadata.catalogRegistry()), warehouse.resolve("exports").toString(),
                 metadata.catalogRegistry());
-        var service = new FeatureViewStatementService(infrastructure.features(), exports, access, (sql, actor) -> {
+        var service = new FeatureViewStatementService(infrastructure.features(), exports, access, (sql, actor, selected, metadataOnlyDeployments) -> {
             observedLifetime.set(actor.queryAuthority().orElseThrow());
-            AuthorizedRelation compiled = queryDispatcher.compileAuthorizedRelation(sql, actor);
+            AuthorizedRelation compiled = queryDispatcher.compileAuthorizedRelation(sql, actor, selected, metadataOnlyDeployments);
             observedCompile.set(compiled);
             return compiled;
         });
@@ -183,8 +183,8 @@ class FeatureViewSqlIntegrationTest {
         registry.setTableControlService(new org.pangrova.table.ownership.TableControlService(
                 new org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore(dataSource),
                 registry::requireCurrentCatalogIdentity));
-        registry.setGovernanceBindingStore(new org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository(
-                dataSource));
+        registry.setTablePolicyRepository(
+                new org.pangrova.persistence.table.postgresql.policy.PostgresTablePolicyRepository(dataSource));
         var source = connectorMetadata.getTableHandle(sourceSession, new SchemaTableName("raw", "customers"));
         registry.tableControl().registrations().adopt("lake", "raw", "customers", USER.principal(),
                 connectorMetadata.getTableIdentity(sourceSession, source),
@@ -203,8 +203,11 @@ class FeatureViewSqlIntegrationTest {
             try {
                 owner.close();
             } catch (Exception | Error cleanup) {
-                if (failure == null) failure = cleanup;
-                else if (failure != cleanup) failure.addSuppressed(cleanup);
+                if (failure == null) {
+                    failure = cleanup;
+                } else if (failure != cleanup) {
+                    failure.addSuppressed(cleanup);
+                }
             }
         }
         if (failure instanceof Error error) throw error;

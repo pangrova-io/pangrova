@@ -1,5 +1,6 @@
 package org.pangrova.persistence.query.api.commit;
 
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.common.api.annotation.Stable;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
@@ -10,7 +11,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 /** Exact journal identity and source ranges needed to decide whether CDC can admit another batch. */
 @Stable(since = "1.0")
 public record CdcWriteCheckpoint(
-        String queryId, String commitFingerprint, WriteCommitState state, CdcSourceIdentity cdcSource) {
+        String queryId, String commitFingerprint, WriteCommitState state, CdcSourceCommitIdentity cdcSource) {
 
     public CdcWriteCheckpoint {
         requireText(queryId, "queryId");

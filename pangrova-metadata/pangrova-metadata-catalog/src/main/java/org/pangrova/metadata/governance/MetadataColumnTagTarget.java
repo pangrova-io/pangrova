@@ -19,7 +19,7 @@ record MetadataColumnTagTarget(TableControlRecord owner, String column, Optional
     static MetadataColumnTagTarget resolve(CatalogRegistry catalogs, MetadataSessionContext context,
             QualifiedTableRef table, String requestedColumn) {
         Objects.requireNonNull(requestedColumn, "column");
-        var owner = catalogs.tableGovernance().requireBindable(table.catalog(), table.schema(), table.table());
+        var owner = catalogs.tableGovernance().requireAssignableTable(table.catalog(), table.schema(), table.table());
         var session = DefaultConnectorSession.fromSessionContext(context, table.catalog(), table.schema());
         var metadata = catalogs.getCatalog(table.catalog()).getMetadata(session);
         var name = new SchemaTableName(table.schema(), table.table());

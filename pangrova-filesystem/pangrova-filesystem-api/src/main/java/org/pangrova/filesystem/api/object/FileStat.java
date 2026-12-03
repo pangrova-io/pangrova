@@ -20,6 +20,7 @@ import org.pangrova.common.api.annotation.Experimental;
  * @param contentType     stored or inferred content type, or null
  * @param providerVersion opaque version identifier usable for conditional reads
  * @param md5             content MD5 when the backend can prove it, otherwise null
+ * @param immutableVersionId exact immutable object version when HEAD proves one; never an ETag
  */
 @Experimental
 public record FileStat(
@@ -29,7 +30,8 @@ public record FileStat(
         String etag,
         String contentType,
         String providerVersion,
-        String md5
+        String md5,
+        String immutableVersionId
 ) {
 
     public FileStat {
@@ -38,9 +40,19 @@ public record FileStat(
         if (path.startsWith("/") || path.isEmpty()) {
             throw new IllegalArgumentException("path must be relative and non-empty: " + path);
         }
+        if (immutableVersionId != null && (immutableVersionId.isBlank() || "null".equals(immutableVersionId)
+                || !immutableVersionId.equals(providerVersion))) {
+            throw new IllegalArgumentException("Immutable version is not the reported exact provider version");
+        }
         if (size < 0) {
             throw new IllegalArgumentException("size must not be negative: " + size);
         }
+    }
+
+    /** Existing providers report no exact immutable version until they explicitly prove one. */
+    public FileStat(String path, long size, Instant lastModified, String etag, String contentType,
+            String providerVersion, String md5) {
+        this(path, size, lastModified, etag, contentType, providerVersion, md5, null);
     }
 
     /** Returns the ETag or throws when the backend did not provide one. */

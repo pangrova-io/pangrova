@@ -15,7 +15,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 
 /** Private preparation envelope. No relational task or source credentials are carried here. */
-public final class PrepareCopySourceRequest {
+public final class PrepareCopySourceRequest implements SourcePreparationEnvelope {
     private final SourcePreparationRequest preparation;
     private final byte[] canonicalBytes;
     private final CopySourceReadHttp.RedeemRequest sourceRead;
@@ -57,6 +57,9 @@ public final class PrepareCopySourceRequest {
                 .setAttempt(preparation.getAttempt()).setDeadlineEpochMs(preparation.getDeadlineEpochMs())
                 .setCanonicalRequestChecksum(ProtocolChecksums.sha256(canonicalBytes)).build();
     }
+
+    @Override public String nonce() { return sourceRead.nonce(); }
+    @Override public Object authorityScope() { return sourceRead.scope(); }
 
     @Override public String toString() { return "PrepareCopySourceRequest[REDACTED]"; }
 

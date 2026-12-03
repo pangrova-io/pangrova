@@ -1,0 +1,150 @@
+package org.pangrova.server.coordinator.http.endpoint;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.SourceVersion;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.VersionDescription;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class TrainingDatasetsResourceTest {
+    private static final String BODY = """
+            {"catalog":"lake","schema":"training","name":"samples","version":1,
+             "manifestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+             "split":"all","epoch":0,"orderVersion":"artifact-manifest-order-v1",
+             "start":0,"stop":3,"columns":["label","id"]}
+            """;
+
+    @Test
+    void pageMetadataContainsOnlyExactGlobalRangeEchoAndBoundedCounters() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var body = mapper.readTree(BODY);
+        var range = TrainingDatasetsResource.parseRange(body);
+        var response = mapper.readTree(mapper.writeValueAsBytes(
+                new TrainingDatasetReadService.NextPage(range, 2, 4096, 1)));
+        assertThat(response.size()).isEqualTo(4);
+        assertThat(response.get("range")).isEqualTo(body);
+        assertThat(response.get("pageStop").longValue()).isEqualTo(2);
+        assertThat(response.get("fullObjectBytes").longValue()).isEqualTo(4096);
+        assertThat(response.get("objectCount").intValue()).isEqualTo(1);
+        assertThatThrownBy(() -> new TrainingDatasetReadService.NextPage(range, 0, 4096, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrainingDatasetReadService.NextPage(range, 4, 4096, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrainingDatasetReadService.NextPage(range, 2, 0, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new TrainingDatasetReadService.NextPage(range, 2, 4096, 257))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void versionMetadataOwnsImmutableColumnAndSplitSnapshots() {
+        var columns = new java.util.ArrayList<>(java.util.List.of("id"));
+        var counts = new java.util.HashMap<>(java.util.Map.of("all", 3L));
+        var source = new SourceVersion("lake.raw.samples", "ICEBERG", "1");
+        var sources = new ArrayList<>(List.of(source));
+        var metadata = new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 1,
+                "PUBLISHED", "generation", "manifest", "schema", columns, counts,
+                "artifact-manifest-order-v1", 0, 1000, "job", "MATERIALIZED", "MATERIALIZED_RANGE", sources);
+        columns.clear();
+        counts.clear();
+        sources.clear();
+        assertThat(metadata.columns()).containsExactly("id");
+        assertThat(metadata.splitRowCounts()).containsEntry("all", 3L);
+        assertThat(metadata.sourceVersions()).containsExactly(source);
+        assertThatThrownBy(() -> metadata.columns().clear()).isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> metadata.splitRowCounts().clear()).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    @Test
+    void publicLineageWireIsCanonicalBoundedAndContainsNoPhysicalAuthority() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var metadata = lineageMetadata();
+        var json = mapper.readTree(mapper.writeValueAsBytes(metadata));
+        assertThat(json.get("sourceVersions")).isEqualTo(mapper.readTree("""
+                [{"sourceId":"lake.raw.a","format":"ICEBERG","snapshot":"9007199254740993"},
+                 {"sourceId":"lance_schema.db.records","format":"LANCE","snapshot":"1"}]
+                """));
+        assertThat(json.get("state").asText()).isEqualTo("DEFINED");
+        assertThat(json.get("manifestSha256").isNull()).isTrue();
+        assertThat(json.get("splitRowCounts").isNull()).isTrue();
+        assertThat(json.get("orderVersion").isNull()).isTrue();
+        assertThat(mapper.writeValueAsString(metadata)).doesNotContain(
+                "private-location", "private-uuid", "private-schema", "private-pin");
+        assertThatThrownBy(() -> metadata.sourceVersions().clear()).isInstanceOf(UnsupportedOperationException.class);
+
+        assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", null))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> new TrainingDatasetsResource.VersionMetadata("lake", "training", "samples", 7,
+                "DEFINED", null, null, "a".repeat(64), List.of("id"), null,
+                null, null, 1893456000000L, null, "SNAPSHOT", "SNAPSHOT_SQL", List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    static TrainingDatasetsResource.VersionMetadata lineageMetadata() {
+        var definition = new Definition(new Key(new TrainingDatasetId("tenant", "lake", "training", "samples"), 7),
+                new Source("lake.raw.a", "9007199254740993", "ICEBERG", "private-uuid",
+                        "file:/private-location", "private-schema"),
+                List.of("id"), Base64.getEncoder().encodeToString(new byte[] {1}),
+                Sha256Digests.sha256Hex(new byte[] {1}), Instant.ofEpochMilli(1893456000000L),
+                "private-pin", TrainingDatasetReadStrategy.SNAPSHOT, "a".repeat(64));
+        var version = new Version(definition, TrainingDatasetState.DEFINED, TrainingDatasetPinState.ABSENT, Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.empty());
+        var primary = new SourceVersion("lake.raw.a", "ICEBERG", "9007199254740993");
+        var secondary = new SourceVersion("lance_schema.db.records", "LANCE", "1");
+        var mutable = new ArrayList<>(List.of(primary, secondary));
+        var description = new VersionDescription(version, mutable);
+        mutable.clear();
+        assertThat(description.sourceVersions()).containsExactly(primary, secondary);
+        assertThatThrownBy(() -> new VersionDescription(version, List.of(secondary, primary)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new VersionDescription(version, List.of(primary, primary)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new VersionDescription(version, java.util.Collections.nCopies(17, primary)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SourceVersion("unqualified", "ICEBERG", "1"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new SourceVersion("lake.raw.a", "ICEBERG", "x".repeat(1025)))
+                .isInstanceOf(IllegalArgumentException.class);
+        return TrainingDatasetsResource.metadata(description);
+    }
+
+    @Test
+    void requiresExactTypedRangeRequestAndPreservesProjectionOrder() throws Exception {
+        var body = (com.fasterxml.jackson.databind.node.ObjectNode) JsonMapperFactory.create().readTree(BODY);
+        var range = TrainingDatasetsResource.parseRange(body);
+        assertThat(range.version()).isEqualTo(1);
+        assertThat(range.columns()).containsExactly("label", "id");
+        assertThat(range.start()).isZero();
+        assertThat(range.stop()).isEqualTo(3);
+        var missing = body.deepCopy();
+        missing.remove("epoch");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseRange(missing))
+                .isInstanceOf(IllegalArgumentException.class);
+        var coercion = body.deepCopy().put("start", "0");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseRange(coercion))
+                .isInstanceOf(IllegalArgumentException.class);
+        var unknown = body.deepCopy().put("storageAuthority", "not-a-client-field");
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseRange(unknown))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+}

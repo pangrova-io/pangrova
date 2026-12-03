@@ -2,9 +2,9 @@ package org.pangrova.filesystem.api.profile;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.enums.StorageAddressingMode;
 
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.Map;
 import java.util.Objects;
 
@@ -36,6 +36,9 @@ public record StorageProfile(
         Map<String, String> options
 ) {
 
+    /** Non-secret expected ownership of an S3 bucket, not a credential or a grant. */
+    public static final String EXPECTED_BUCKET_OWNER = "expected-bucket-owner";
+
     public StorageProfile {
         Objects.requireNonNull(name, "name must not be null");
         Objects.requireNonNull(type, "type must not be null");
@@ -45,23 +48,26 @@ public record StorageProfile(
         if (region == null) region = "";
         credentials = credentials == null ? Map.of() : Map.copyOf(credentials);
         options = options == null ? Map.of() : Map.copyOf(options);
+        if (options.containsKey(EXPECTED_BUCKET_OWNER)
+                && (type != StorageType.S3 || !options.get(EXPECTED_BUCKET_OWNER).matches("[0-9]{12}"))) {
+            throw new IllegalArgumentException("Expected bucket owner requires a canonical S3 account id");
+        }
+        // An explicitly declared route cannot be ignored by a legacy provider caller.
+        if (options.containsKey(StorageAddressingMode.OPTION)) resolveAddressing(type, endpoint, options);
     }
 
     /** Returns true only for an unambiguous object URL within this profile's scope. */
     public boolean matchesUrl(String url) {
         if (url == null || type == StorageType.LOCAL) return false;
         try {
-            URI uri = new URI(url);
-            if (!schemeMatches(uri.getScheme()) || uri.isOpaque()
-                    || uri.getRawUserInfo() != null || uri.getPort() != -1
-                    || uri.getRawQuery() != null || uri.getRawFragment() != null
-                    || !bucket.equals(uri.getRawAuthority())) {
+            URI uri = StorageLocationUri.parse(url);
+            if (!matchesScheme(uri.getScheme()) || !bucket.equals(uri.getRawAuthority())) {
                 return false;
             }
             String path = uri.getRawPath();
             return path != null && path.startsWith("/")
                     && isKeyWithinPrefix(path.substring(1));
-        } catch (URISyntaxException | IllegalArgumentException ignored) {
+        } catch (IllegalArgumentException ignored) {
             return false;
         }
     }
@@ -81,7 +87,8 @@ public record StorageProfile(
                 || (!prefix.endsWith("/") && key.equals(root));
     }
 
-    private boolean schemeMatches(String scheme) {
+    /** URI provider identity only; never aliases one cloud backend to another. */
+    public boolean matchesScheme(String scheme) {
         if (scheme == null) return false;
         return switch (type) {
             case S3 -> "s3".equalsIgnoreCase(scheme);
@@ -111,6 +118,29 @@ public record StorageProfile(
      */
     public boolean isPathStyleAccess() {
         return "true".equalsIgnoreCase(options.getOrDefault("path-style-access", "false"));
+    }
+
+    /** Explicit addressing is optional; historical path/virtual profiles retain their original mode. */
+    public StorageAddressingMode addressingMode() {
+        return resolveAddressing(type, endpoint, options);
+    }
+
+    private static StorageAddressingMode resolveAddressing(StorageType type, String endpoint,
+            Map<String, String> options) {
+        String explicit = options.get(StorageAddressingMode.OPTION);
+        String legacy = options.getOrDefault("path-style-access", "false");
+        boolean pathStyle = "true".equalsIgnoreCase(legacy);
+        if (explicit != null && !pathStyle && !"false".equalsIgnoreCase(legacy)) {
+            throw new IllegalArgumentException("Explicit object addressing requires a boolean path-style flag");
+        }
+        var mode = StorageAddressingMode.resolve(type, pathStyle, explicit);
+        if (mode == StorageAddressingMode.CNAME) mode.requireOrigin(URI.create(endpoint));
+        return mode;
+    }
+
+    /** Returns the declared expected S3 account owner, or null when no owner is specified. */
+    public String expectedBucketOwner() {
+        return options.get(EXPECTED_BUCKET_OWNER);
     }
 
     /**

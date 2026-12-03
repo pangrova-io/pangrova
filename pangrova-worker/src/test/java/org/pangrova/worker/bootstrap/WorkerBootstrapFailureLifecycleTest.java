@@ -73,6 +73,7 @@ class WorkerBootstrapFailureLifecycleTest {
                 source.internalAuthSecret(), source.shuffleMode(), source.cacheConfig(),
                 source.advertisedHost(), source.shuffleAdvertisedHost(),
                 functions, source.transportSecurityConfig(),
-                org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                source.fileStorageConfig());
     }
 }

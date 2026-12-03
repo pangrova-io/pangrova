@@ -20,6 +20,7 @@
 
     <dependencies>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-qwen</artifactId><scope>test</scope></dependency>
+
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-ai-openai</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-protocol</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-generation-api</artifactId></dependency>
@@ -34,7 +35,6 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-common</artifactId>
         </dependency>
-
 
         <!-- Test -->
 

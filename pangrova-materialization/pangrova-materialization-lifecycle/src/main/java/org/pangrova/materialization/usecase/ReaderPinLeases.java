@@ -117,7 +117,7 @@ public final class ReaderPinLeases {
     }
 
     /**
-     * Deletes pins whose lease already expired.
+     * Deletes query pins whose lease already expired; refresh attempts require explicit release.
      *
      * @return number of deleted pins
      */

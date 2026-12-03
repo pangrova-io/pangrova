@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 
@@ -28,7 +29,7 @@ final class JdbcSourceObjectRegistrar {
                 if (!result.next()) throw new IllegalStateException("Source candidate is absent");
                 int next = result.getInt(1);
                 if (page.index() < next) {
-                    requirePageReceipt(connection, reservation.fingerprint(), page);
+                    requirePageReceipt(connection, reservation, page);
                     return;
                 }
                 if (page.index() != next || !result.getString(3).equals("PREPARING")
@@ -46,18 +47,27 @@ final class JdbcSourceObjectRegistrar {
             requireUnaccepted(connection, deployment, reservation, object.relativePath());
             try (var statement = connection
                 .prepareStatement("INSERT INTO "
-                + "managed_source_objects(fingerprint,relative_path,size_bytes,purpose,s3_version_id) "
-                + "VALUES(?,?,?,?,NULLIF(?,''))")) {
-                statement.setString(1, reservation.fingerprint());
-                statement.setString(2, object.relativePath());
-                statement.setLong(3, object.sizeBytes());
-                statement.setString(4, object.purpose().name());
-                statement.setString(5, object.s3VersionId());
+                + "managed_source_objects(fingerprint,relative_path,size_bytes,purpose,s3_version_id,"
+                + "exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version,"
+                + "winner_write_sha256) VALUES(?,?,?,?,NULLIF(?,''),?,?,?,?,NULLIF(?,''))")) {
+                int parameter = 1;
+                statement.setString(parameter++, reservation.fingerprint());
+                statement.setString(parameter++, object.relativePath());
+                statement.setLong(parameter++, object.sizeBytes());
+                statement.setString(parameter++, object.purpose().name());
+                statement.setString(parameter++, object.s3VersionId());
+                var revision = JdbcSourceRevisionReceipts.derive(reservation, object);
+                statement.setString(parameter++, revision.map(value -> value.provider().name()).orElse(null));
+                statement.setString(parameter++, revision.map(ExactObjectRevision::scopeSha256).orElse(null));
+                statement.setString(parameter++, revision.map(ExactObjectRevision::objectKey).orElse(null));
+                statement.setString(parameter++, revision.map(ExactObjectRevision::versionId).orElse(null));
+                statement.setString(parameter, object.winnerChecksumSha256());
                 statement.executeUpdate();
             }
         }
         try (var statement = connection
-            .prepareStatement("INSERT INTO managed_source_object_pages VALUES(?,?,?,?,?,?,?)")) {
+            .prepareStatement("INSERT INTO managed_source_object_pages(fingerprint,page_index,after_path,"
+            + "last_path,object_count,page_sha256,is_last,exact_revision_sha256) VALUES(?,?,?,?,?,?,?,?)")) {
             statement.setString(1, reservation.fingerprint());
             statement.setInt(2, page.index());
             statement.setString(3, page.afterPath());
@@ -65,6 +75,7 @@ final class JdbcSourceObjectRegistrar {
             statement.setInt(5, page.objects().size());
             statement.setBytes(6, page.sha256());
             statement.setBoolean(7, page.last());
+            statement.setBytes(8, JdbcSourceRevisionReceipts.page(reservation, page));
             statement.executeUpdate();
         }
         try (var statement = connection
@@ -98,6 +109,7 @@ final class JdbcSourceObjectRegistrar {
 
     static void requireHeader(Connection connection, SourcePublicationReservation reservation,
         PreparedSourcePublication header, boolean sealed) throws SQLException {
+        byte[] exactProof;
         try (var statement = connection
             .prepareStatement("SELECT * FROM managed_source_publications WHERE fingerprint=?")) {
             statement.setString(1, reservation.fingerprint());
@@ -113,7 +125,13 @@ final class JdbcSourceObjectRegistrar {
                     result.getString("inherited_membership"), ""))) {
                     throw new IllegalStateException("Source preparation header differs from the durable candidate");
                 }
+                exactProof = result.getBytes("exact_objects_sha256");
             }
+        }
+        if (sealed && !reservation.exactRevisionScopeSha256().isEmpty()
+                && (exactProof == null
+                    || !Arrays.equals(exactProof, verifyInventory(connection, reservation, header)))) {
+            throw new IllegalStateException("Source exact revision proof differs from its sealed membership");
         }
     }
 
@@ -132,18 +150,19 @@ final class JdbcSourceObjectRegistrar {
         }
     }
 
-    private static void requirePageReceipt(Connection connection, String fingerprint,
+    private static void requirePageReceipt(Connection connection, SourcePublicationReservation reservation,
         SourceObjectPage page) throws SQLException {
-        try (var statement = connection.prepareStatement("SELECT after_path,last_path,object_count,page_sha256,is_last "
-            + "FROM managed_source_object_pages WHERE fingerprint=? AND page_index=?")) {
-            statement.setString(1, fingerprint);
+        try (var statement = connection.prepareStatement("SELECT after_path,last_path,object_count,page_sha256,is_last,"
+            + "exact_revision_sha256 FROM managed_source_object_pages WHERE fingerprint=? AND page_index=?")) {
+            statement.setString(1, reservation.fingerprint());
             statement.setInt(2, page.index());
             try (var result = statement.executeQuery()) {
                 if (!result.next() || !result.getString(1).equals(page.afterPath()) || !result.getString(2)
                     .equals(page.lastPath())
                     || result.getInt(3) != page.objects().size() || !Arrays.equals(result.getBytes(4), page
                     .sha256())
-                    || result.getBoolean(5) != page.last()) {
+                    || result.getBoolean(5) != page.last()
+                    || !Arrays.equals(result.getBytes(6), JdbcSourceRevisionReceipts.page(reservation, page))) {
                     throw new IllegalStateException("Source object page replay conflicts with its immutable receipt");
                 }
             }
@@ -168,23 +187,40 @@ final class JdbcSourceObjectRegistrar {
     }
 
     private static void seal(Connection connection, SourcePublicationReservation reservation,
-        PreparedSourcePublication header)
-        throws SQLException {
-        java.security.MessageDigest digest;
-        digest = Sha256Digests.sha256();
+        PreparedSourcePublication header) throws SQLException {
+        byte[] exactProof = verifyInventory(connection, reservation, header);
+        try (var statement = connection.prepareStatement(
+                "UPDATE managed_source_publications SET state='PREPARED',exact_objects_sha256=? "
+                + "WHERE fingerprint=? AND state='PREPARING' AND registered_count=object_count")) {
+            statement.setBytes(1, exactProof);
+            statement.setString(2, reservation.fingerprint());
+            if (statement.executeUpdate() != 1) throw new IllegalStateException("Source object proof cannot be sealed");
+        }
+    }
+
+    private static byte[] verifyInventory(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication header) throws SQLException {
+        var digest = Sha256Digests.sha256();
+        var exactDigest = JdbcSourceRevisionReceipts.begin(reservation);
         long count = 0;
         boolean manifest = false;
         try (var statement = connection
-            .prepareStatement("SELECT relative_path,size_bytes,purpose,COALESCE(s3_version_id,'') "
-            + "FROM managed_source_objects "
+            .prepareStatement("SELECT relative_path,size_bytes,purpose,s3_version_id,"
+            + "exact_revision_provider,exact_revision_scope_sha256,exact_revision_key,exact_revision_version,"
+            + "winner_write_sha256 FROM managed_source_objects "
             + "WHERE fingerprint=? ORDER BY relative_path COLLATE \"C\"")) {
             statement.setString(1, reservation.fingerprint());
             statement.setFetchSize(SourceObjectPage.MAX_PAGE_OBJECTS);
             try (var result = statement.executeQuery()) {
                 while (result.next()) {
-                    var object = new SourceObjectPage.ObjectReference(result.getString(1), result.getLong(2),
-                        SourceObjectPurpose.valueOf(result.getString(3)), result.getString(4));
+                    var object = JdbcSourceRevisionReceipts.object(result);
                     digest.update(SourceObjectPage.proof(object));
+                    var stored = JdbcSourceRevisionReceipts.restore(result);
+                    if (!stored.equals(JdbcSourceRevisionReceipts.derive(reservation, object))) {
+                        throw new IllegalStateException(
+                                "Source typed receipt differs from the original winning version");
+                    }
+                    JdbcSourceRevisionReceipts.update(exactDigest, reservation, object, stored);
                     count = Math.addExact(count, 1);
                     manifest |= object.purpose() == SourceObjectPurpose.SOURCE && object.relativePath()
                         .equals(reservation.manifestRelativePath())
@@ -196,10 +232,6 @@ final class JdbcSourceObjectRegistrar {
             throw new IllegalStateException("Complete source object proof omits the manifest or differs from "
                 + "SDK count/digest");
         }
-        try (var statement = connection.prepareStatement("UPDATE managed_source_publications SET state='PREPARED' "
-            + "WHERE fingerprint=? AND state='PREPARING' AND registered_count=object_count")) {
-            statement.setString(1, reservation.fingerprint());
-            if (statement.executeUpdate() != 1) throw new IllegalStateException("Source object proof cannot be sealed");
-        }
+        return exactDigest == null ? null : exactDigest.digest();
     }
 }

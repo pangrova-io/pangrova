@@ -126,14 +126,18 @@ public record Schedule(
      * Records a failed attempt and schedules a retry.
      *
      * @param retryAt next retry instant
+     * @param maxConsecutiveFailures automatic suspension threshold
      * @return updated schedule with the lease released
      */
-    public Schedule recordFailure(Instant retryAt) {
-        if (retryAt == null) {
-            throw new IllegalArgumentException("retryAt must not be null");
+    public Schedule recordFailure(Instant retryAt, int maxConsecutiveFailures) {
+        if (retryAt == null || maxConsecutiveFailures <= 0) {
+            throw new IllegalArgumentException("retryAt and positive failure threshold are required");
         }
+        int failures = Math.addExact(consecutiveFailures, 1);
+        ScheduleState next = state == ScheduleState.ACTIVE && failures >= maxConsecutiveFailures
+                ? ScheduleState.SUSPENDED : state;
         return new Schedule(object, targetLag, Optional.of(retryAt), lastSuccessAt,
-                consecutiveFailures + 1, state, Optional.empty(), version + 1);
+                failures, next, Optional.empty(), version + 1);
     }
 
     /**
@@ -192,7 +196,8 @@ public record Schedule(
      *
      * <p>A manual schedule becomes active; an active schedule recomputes its
      * deadline from the last success so a shortened lag takes effect
-     * immediately; a suspended schedule keeps its suspended state.</p>
+     * immediately; a suspended schedule stays suspended. An unchanged target preserves
+     * the entire schedule. Changing the target invalidates any outstanding claim.</p>
      *
      * @param newLag new freshness target
      * @param now observation instant used for a manual schedule
@@ -200,6 +205,9 @@ public record Schedule(
      */
     public Schedule changeTargetLag(TargetLag newLag, Instant now) {
         TargetLag lag = requireNonNullField(newLag, "targetLag");
+        if (targetLag.filter(lag::equals).isPresent()) {
+            return this;
+        }
         if (state == ScheduleState.DISABLED) {
             return new Schedule(object, Optional.of(lag), Optional.of(lag.deadlineFrom(now)),
                     lastSuccessAt, consecutiveFailures, ScheduleState.ACTIVE, Optional.empty(),
@@ -209,7 +217,7 @@ public record Schedule(
                 ? Optional.of(lag.deadlineFrom(lastSuccessAt.orElse(now)))
                 : Optional.empty();
         return new Schedule(object, Optional.of(lag), nextDue, lastSuccessAt,
-                consecutiveFailures, state, lease, version + 1);
+                consecutiveFailures, state, Optional.empty(), version + 1);
     }
 
     /**

@@ -1,8 +1,11 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.S3ExecutionSettings;
+import org.pangrova.protocol.v2.OssExecutionSettings;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Path;
@@ -19,6 +22,9 @@ final class NativeObjectStoreBindingFactory {
             Map<String, String> resolved) {
         String warehouse = required(resolved, "warehouse");
         URI uri = normalized(warehouse);
+        if ("oss".equals(uri.getScheme())) {
+            throw new IllegalArgumentException("Native OSS storage execution is not qualified");
+        }
         var binding = ObjectStoreExecutionBinding.newBuilder().setCatalog(catalog).setTenantId(tenant)
                 .setWarehouseUri(warehouse);
         if ("s3".equals(uri.getScheme())) binding.setS3(s3(resolved));
@@ -26,6 +32,38 @@ final class NativeObjectStoreBindingFactory {
             throw new IllegalArgumentException("Native dataset warehouse scheme is unsupported");
         }
         return binding.build();
+    }
+
+    /**
+     * Builds the future OSS JNI authority for validation only. Do not use for
+     * task dispatch until the packaged Native backend qualifies this provider.
+     */
+    static ObjectStoreExecutionBinding createOssCandidate(CatalogExecutionBinding catalog, String tenant,
+            Map<String, String> resolved) {
+        String warehouse = required(resolved, "warehouse");
+        if (!"oss".equals(normalized(warehouse).getScheme())) {
+            throw new IllegalArgumentException("OSS candidate requires an oss:// warehouse");
+        }
+        CatalogStorageRoutingContract.requireOssRouting(resolved);
+        String prefix = "native.storage.oss.";
+        String token = resolved.getOrDefault(prefix + "security-token", "");
+        if (token.length() > MAX_PROPERTY_LENGTH) {
+            throw new IllegalArgumentException("Oversized Native OSS security token");
+        }
+        var oss = OssExecutionSettings.newBuilder()
+                .setEndpoint(required(resolved, prefix + "endpoint"))
+                .setRegion(required(resolved, prefix + "region"))
+                .setPathStyleAccess(bool(resolved, prefix + "path-style-access"))
+                .setTlsEnabled(bool(resolved, prefix + "tls-enabled"))
+                .setAccessKey(required(resolved, prefix + "access-key"))
+                .setSecretKey(required(resolved, prefix + "secret-key"))
+                .setSecurityToken(token);
+        if (resolved.containsKey(prefix + StorageAddressingMode.OPTION)) {
+            oss.setAddressingMode(CatalogStorageRoutingContract.wireAddressing(
+                    CatalogStorageRoutingContract.ossAddressing(resolved)));
+        }
+        return ObjectStoreExecutionBinding.newBuilder().setCatalog(catalog).setTenantId(tenant)
+                .setWarehouseUri(warehouse).setOss(oss).build();
     }
 
     private static S3ExecutionSettings s3(Map<String, String> values) {
@@ -47,6 +85,10 @@ final class NativeObjectStoreBindingFactory {
     static void requireLocation(ObjectStoreExecutionBinding binding, String location) {
         URI warehouse = normalized(binding.getWarehouseUri());
         URI dataset = normalized(location);
+        String scheme = storageScheme(warehouse);
+        if (binding.hasS3() != "s3".equals(scheme) || binding.hasOss() != "oss".equals(scheme)) {
+            throw new IllegalArgumentException("Native warehouse and provider settings disagree");
+        }
         if (!java.util.Objects.equals(storageScheme(warehouse), storageScheme(dataset))
                 || !java.util.Objects.equals(warehouse.getAuthority(), dataset.getAuthority())) {
             throw new SecurityException("Native dataset URI differs from its catalog warehouse");
@@ -83,14 +125,16 @@ final class NativeObjectStoreBindingFactory {
         if (uri.getScheme() == null && !Path.of(value).isAbsolute()) {
             throw new IllegalArgumentException("Native local warehouse must be absolute");
         }
-        if ("s3".equals(uri.getScheme()) && uri.getHost() == null) {
-            throw new IllegalArgumentException("Native S3 warehouse requires a bucket");
+        if (("s3".equals(uri.getScheme()) || "oss".equals(uri.getScheme()))
+                && (uri.getHost() == null || uri.getPort() != -1)) {
+            throw new IllegalArgumentException("Native object warehouse requires a bucket without a port");
         }
     }
 
     private static void requireSupportedUri(URI uri, String value) {
         requireDecodedPath(uri, value);
-        if (uri.getScheme() != null && !"s3".equals(uri.getScheme()) && !"file".equals(uri.getScheme())) {
+        if (uri.getScheme() != null && !"s3".equals(uri.getScheme())
+                && !"file".equals(uri.getScheme()) && !"oss".equals(uri.getScheme())) {
             throw new IllegalArgumentException("Native storage URI scheme is unsupported");
         }
         if ("file".equals(uri.getScheme()) && uri.getAuthority() != null) {

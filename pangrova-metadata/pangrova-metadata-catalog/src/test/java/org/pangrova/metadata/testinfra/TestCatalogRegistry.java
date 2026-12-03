@@ -10,7 +10,7 @@ import org.pangrova.persistence.table.api.provider.TableStores;
 import org.pangrova.table.api.policy.TablePolicyRepository;
 import org.pangrova.table.api.statistics.TableControlStatisticsStore;
 import org.pangrova.table.ownership.TableControlService;
-import org.pangrova.table.policy.TableControlPolicyBinder;
+import org.pangrova.table.policy.TablePolicyAssignmentService;
 import org.pangrova.table.statistics.TableControlStatisticsService;
 
 /** Test-scoped registry for cases exercising different ownership settings in one running fixture. */
@@ -40,7 +40,7 @@ public class TestCatalogRegistry extends CatalogRegistry {
                 : new TableControlStatisticsService(service, statisticsStore);
     }
 
-    public void setGovernanceBindingStore(TablePolicyRepository store) {
+    public void setTablePolicyRepository(TablePolicyRepository store) {
         bindings = Objects.requireNonNull(store);
     }
 
@@ -55,7 +55,7 @@ public class TestCatalogRegistry extends CatalogRegistry {
     }
 
     @Override
-    public TableControlPolicyBinder tableGovernance() {
-        return new TableControlPolicyBinder(control, bindings);
+    public TablePolicyAssignmentService tableGovernance() {
+        return new TablePolicyAssignmentService(control, bindings);
     }
 }

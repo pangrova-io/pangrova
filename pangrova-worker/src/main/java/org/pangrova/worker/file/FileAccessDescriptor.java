@@ -3,6 +3,8 @@ package org.pangrova.worker.file;
 import java.util.Map;
 import java.util.Objects;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import org.pangrova.file.api.access.FileStorageRoute;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.common.enums.StorageType;
 
@@ -17,7 +19,7 @@ import org.pangrova.common.enums.StorageType;
  * @param type            backend type
  * @param bucket          bucket, container, or local root
  * @param prefix          profile prefix scope
- * @param endpoint        S3-compatible endpoint, or empty
+ * @param endpoint        historical path/virtual endpoint, or empty for an explicit route
  * @param region          cloud region, or empty
  * @param pathStyleAccess whether path-style addressing is required
  * @param baseKey         bucket-relative space root
@@ -29,6 +31,7 @@ import org.pangrova.common.enums.StorageType;
  * @param tenantId authenticated tenant that received the grant
  * @param profileIncarnationId exact storage-profile incarnation
  * @param profileRevision exact storage-profile definition revision
+ * @param route          optional explicit addressing unavailable on the historical flag
  */
 public record FileAccessDescriptor(
         String profileName,
@@ -46,8 +49,20 @@ public record FileAccessDescriptor(
         String subject,
         String tenantId,
         String profileIncarnationId,
-        long profileRevision
+        long profileRevision,
+        @JsonInclude(JsonInclude.Include.NON_NULL) FileStorageRoute route
 ) {
+
+    /** Legacy path/virtual descriptor, with unchanged field names and interpretation. */
+    @SuppressWarnings("checkstyle:ParameterNumber") // Retain the historical constructor for existing consumers.
+    public FileAccessDescriptor(String profileName, StorageType type, String bucket, String prefix,
+            String endpoint, String region, boolean pathStyleAccess, String baseKey, String path,
+            String operation, long expiresAtEpochMillis, String spaceId, String subject, String tenantId,
+            String profileIncarnationId, long profileRevision) {
+        this(profileName, type, bucket, prefix, endpoint, region, pathStyleAccess, baseKey, path,
+                operation, expiresAtEpochMillis, spaceId, subject, tenantId, profileIncarnationId,
+                profileRevision, null);
+    }
 
     public FileAccessDescriptor {
         Objects.requireNonNull(profileName, "profileName must not be null");
@@ -59,6 +74,7 @@ public record FileAccessDescriptor(
         endpoint = endpoint == null ? "" : endpoint;
         region = region == null ? "" : region;
         path = path == null ? "" : path;
+        if (route != null) route.requireCompatible(type, endpoint, pathStyleAccess);
         java.util.UUID.fromString(Objects.requireNonNull(spaceId, "spaceId"));
         java.util.UUID.fromString(Objects.requireNonNull(profileIncarnationId, "profileIncarnationId"));
         if (subject == null || subject.isBlank() || tenantId == null || tenantId.isBlank()
@@ -69,8 +85,9 @@ public record FileAccessDescriptor(
 
     /** Rebuilds the credential-free profile the Worker will access. */
     public StorageProfile profile() {
-        return new StorageProfile(profileName, type, bucket, prefix, endpoint, region,
-                Map.of(), Map.of("path-style-access", Boolean.toString(pathStyleAccess)));
+        return new StorageProfile(profileName, type, bucket, prefix,
+                route == null ? endpoint : route.endpoint(), region, Map.of(),
+                route == null ? Map.of("path-style-access", Boolean.toString(pathStyleAccess)) : route.options());
     }
 
     /** Requires the descriptor to still be valid at the given epoch millisecond. */

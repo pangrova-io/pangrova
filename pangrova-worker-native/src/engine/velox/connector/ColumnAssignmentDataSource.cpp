@@ -3,6 +3,7 @@
 #include <stdexcept>
 
 #include "engine/velox/connector/PangrovaTableHandle.h"
+#include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/SelectivityVector.h"
@@ -48,7 +49,7 @@ core::TypedExprPtr assignedSourceFilter(
 }
 
 ColumnAssignmentDataSource::ColumnAssignmentDataSource(
-    std::unique_ptr<connector::DataSource> source,
+    std::unique_ptr<PangrovaVeloxDataSource> source,
     RowTypePtr outputType,
     RowTypePtr sourceType)
     : source_(std::move(source)),
@@ -58,6 +59,8 @@ ColumnAssignmentDataSource::ColumnAssignmentDataSource(
     throw std::invalid_argument("Invalid connector column assignment source");
   }
 }
+
+ColumnAssignmentDataSource::~ColumnAssignmentDataSource() = default;
 
 void ColumnAssignmentDataSource::addSplit(
     std::shared_ptr<connector::ConnectorSplit> split) {
@@ -132,7 +135,11 @@ void ColumnAssignmentDataSource::addDynamicFilter(
   if (join_filters_.empty()) {
     join_filters_.resize(output_type_->size());
   }
+  // The ordinal is unchanged by alias assignment. Keep the complete Velox
+  // logical filter as the correctness authority for non-DWIO and evolved
+  // sources; the source may additionally use it as a physical read hint.
   join_filters_[channel] = filter;
+  source_->offerJoinReaderFilter(channel, filter);
 }
 
 const common::SubfieldFilters* ColumnAssignmentDataSource::getFilters() const {

@@ -136,7 +136,44 @@ class PreparedStatementLiteralSafetyTest {
     @Test
     void actualBigIntegerRetainsItsFullDecimalPrecision() throws SQLException {
         assertThat(renderPublicBoundValue(new BigInteger("123456789012345678901234567890")))
-                .isEqualTo("SELECT 123456789012345678901234567890");
+                .isEqualTo("SELECT 123456789012345678901234567890E+0");
+    }
+
+    @Test
+    void exactDecimalAndBigIntegerUseTheCanonicalServerLiteralBoundary() throws SQLException {
+        assertThat(renderPublicBoundValue(new BigDecimal("42"))).isEqualTo("SELECT 42E+0");
+        assertThat(renderPublicBoundValue(new BigDecimal("99999999999999999999999999999999999999")))
+                .isEqualTo("SELECT 99999999999999999999999999999999999999E+0");
+        assertThat(renderPublicBoundValue(new BigDecimal("1E-38")))
+                .isEqualTo("SELECT 0.00000000000000000000000000000000000001");
+        assertThat(renderPublicBoundValue(new BigInteger("9223372036854775808")))
+                .isEqualTo("SELECT 9223372036854775808E+0");
+        assertThat(renderPublicBoundValue(BigInteger.valueOf(Long.MIN_VALUE)))
+                .isEqualTo("SELECT -9223372036854775808");
+        assertThat(renderPublicBoundValue(BigInteger.valueOf(Long.MAX_VALUE)))
+                .isEqualTo("SELECT 9223372036854775807");
+    }
+
+    @Test
+    void exactNumericOutOfRangeFailsBeforeThePublicRequest() {
+        for (Number value : new Number[] {new BigDecimal("1E-39"), new BigDecimal("1E+38"),
+                new BigInteger("999999999999999999999999999999999999999")}) {
+            assertThatThrownBy(() -> renderPublicBoundValue(value))
+                    .isInstanceOfSatisfying(SQLException.class,
+                            failure -> assertThat(failure.getSQLState()).isEqualTo("22003"));
+            var client = PangrovaRestClient.builder()
+                    .coordinatorHost(server.getAddress().getHostString())
+                    .coordinatorPort(server.getAddress().getPort()).build();
+            assertThatThrownBy(() -> {
+                try (var connection = new PangrovaConnection(client, null);
+                     var statement = connection.prepareStatement("SELECT ?")) {
+                    statement.setObject(1, value);
+                    statement.executeQuery();
+                }
+            }).isInstanceOfSatisfying(SQLException.class,
+                    failure -> assertThat(failure.getSQLState()).isEqualTo("22003"));
+        }
+        assertThat(queryRequests.get()).isZero();
     }
 
     @Test

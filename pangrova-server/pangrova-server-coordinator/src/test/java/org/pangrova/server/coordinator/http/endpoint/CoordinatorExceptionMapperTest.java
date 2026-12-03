@@ -128,4 +128,24 @@ class CoordinatorExceptionMapperTest {
         }
     }
 
+    @Test
+    void sqlSessionFailuresHaveStableLifecycleHttpCodesAndNoCache() {
+        for (var reason : org.pangrova.query.api.enums.SqlSessionFailureReason.values()) {
+            var failure = new org.pangrova.query.api.exception.SqlSessionException(reason);
+            try (var response = mapper.toResponse(failure)) {
+                assertThat(response.getStatus()).isEqualTo(
+                    switch (reason) {
+                        case UNAVAILABLE -> 404;
+                        case ACTIVE_QUOTA -> 429;
+                        case RECEIPT_EXPIRED -> 410;
+                        default -> 409;
+                    });
+                assertThat(response.getHeaderString("Cache-Control")).isEqualTo("no-store");
+                assertThat(response.getHeaderString("Referrer-Policy")).isEqualTo("no-referrer");
+                assertThat(response.getEntity()).isEqualTo(new ErrorDetail(
+                        "SQL_SESSION_" + reason.name(), "USER_ERROR", failure.getMessage()));
+            }
+        }
+    }
+
 }

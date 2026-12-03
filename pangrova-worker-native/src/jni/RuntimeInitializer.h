@@ -74,7 +74,7 @@ struct NativeRuntimeConfig {
   std::string kerberos_keytab;
   std::string gcs_credentials_path;
 
-  // OSS S3-compatible access configuration.
+  // S3-specific access configuration.
   bool s3_path_style_access = false;
   bool s3_ssl_enabled = true;  // proto3 bool defaults false; C++ defaults true
   std::string s3_security_token;

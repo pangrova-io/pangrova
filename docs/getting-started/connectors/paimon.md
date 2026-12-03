@@ -18,6 +18,8 @@ that staged files are safe to delete.
 ## Paimon Connector
 
 Apache Paimon provides streaming lakehouse capabilities with real-time data ingestion.
+Pangrova uses the official Paimon 2.1.1 SDK. Results explicitly marked 1.4.1
+below describe earlier qualification fixtures, not the current dependency pin.
 
 ### Catalog Configuration
 
@@ -29,8 +31,8 @@ Automatic startup registration remains planned.
 connector: paimon
 
 properties:
-  warehouse: "s3://my-bucket/paimon-warehouse"
-  # metastore: filesystem  # filesystem (default), hive
+  warehouse: "/var/lib/pangrova/paimon"
+  metastore: filesystem
 ```
 
 ### SQL Registration
@@ -39,22 +41,52 @@ properties:
 CREATE CATALOG my_paimon
 USING paimon
 WITH (
-  'warehouse' = 's3://my-bucket/paimon-warehouse'
+  'warehouse' = '/var/lib/pangrova/paimon'
 );
 ```
 
+For read-only SQL over a versioned S3 warehouse enrolled in Pangrova’s
+authoritative Paimon catalog, use `metastore=pangrova`, the literal
+`s3://` warehouse, and the deployment’s `native.storage.s3.*` settings.
+Each table appears after its first accepted main-branch append. An ordinary
+`SELECT` reads the selected committed snapshot. `FOR VERSION AS OF` reads the
+original accepted snapshot for that physical table. Both routes require
+ordinary append-only Parquet files and the catalog’s original object version
+receipts. The query holds its publication until Worker tasks drain. See the
+[object storage configuration](../../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
+
+PostgreSQL and versioned MinIO tests compare the SQL rows with an independent
+Paimon 2.1.1 SDK scan after replacing every current metadata and data object.
+Both the historical snapshot and the current snapshot reopen their original
+file versions. If a selected file version has been deleted, the query fails
+even when a newer object exists at the same key. Native partitioned reads
+require non-null text partition keys. Primary keys, deletion vectors and file sidecars are outside
+this read path.
+
+A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
+snapshot from this serving catalog. Set the fully qualified table and snapshot
+ID in `source_snapshots`. Publishing acquires a durable hold on that publication.
+Opening the Dataset checks current source access and streams the selected rows
+over Flight. Later appends do not change the Dataset. Retirement releases its
+hold after retention expires and admitted readers drain. See the
+[Dataset read strategy](../../architecture/training-dataset-read-adr.md).
+
+This serving catalog has no SQL write methods. Provisioning and append CAS
+use the exclusive catalog authority. External filesystem warehouses, OSS and
+REST-vended object credentials remain outside this serving route.
+
 For a Paimon REST catalog, set `metastore=rest`, `uri`, `warehouse`, and the
-Paimon 1.4 authentication options (`token.provider` and its credentials) in the
+pinned Paimon 2.1.1 SDK's supported authentication options (`token.provider` and its credentials) in the
 catalog configuration. Keep credentials in the deployment's secret store. The
 connector sends JSON request bodies with `Content-Type: application/json`
 unless that header is explicitly configured. The REST service must return its
-resource `prefix` in `/v1/config`; the Paimon 1.4 client requires it when
+resource `prefix` in `/v1/config`; the client uses it when
 resolving table resources. Validate that the chosen service supports the
 snapshot and commit endpoints before enabling writes. The Apache
 `paimon-rust` filesystem-backed REST server is useful for local integration
 tests, but its current commit path does not enforce table-UUID concurrency
 fencing and is not a production write catalog. See the
-[Paimon REST catalog specification](https://paimon.apache.org/docs/1.4/concepts/rest/overview/)
+[historical Paimon 1.4 REST specification](https://paimon.apache.org/docs/1.4/concepts/rest/overview/) (not 2.1.1 qualification evidence)
 and the [Apache test server](https://github.com/apache/paimon-rust/blob/v0.4.0/crates/paimon-rest-server/README.md).
 
 ### Incremental snapshot validation
@@ -82,17 +114,55 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
+The public Native metadata routes include `$files`, `$partitions`, `$branches`, `$snapshots`,
+`$tags`, `$schemas`, and `$options`; `$branches` requires the official local
+filesystem branch manager and local file URIs. The `$snapshots` schema follows Paimon 2.1.1. Its nullable `operation` and
+`writer_version` columns come from the selected snapshot JSON. Older snapshots
+that omit either field return NULL for that column. See the
+[metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
+
+For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
+`SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1
+partition fields. `FOR VERSION AS OF` selects an earlier snapshot.
+Native groups the selected manifest files by their binary partition identity
+and renders labels with the table’s partition keys and default partition name.
+Distinct partitions can have the same display label, for example when one key
+is NULL and another is the literal default name. Both partitions appear in the result.
+The filesystem catalog provides no creator, updater, creation timestamp or
+partition options. Its partitions have `done = false`. Historical reads
+also use the filesystem snapshot view. A snapshot with a deletion-vector index,
+a partition spanning different bucket counts, or an unsupported partition key
+encoding fails during planning. Current external-catalog partition properties
+require a separate catalog read path.
+
+The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors
+retain exact raw document identities before dispatch. History selection bounds
+Coordinator-owned work to 32,768 documents, 64 MiB for each document, 256 MiB
+of aggregate encoded documents and 16 MiB of object-path/tag identity bytes.
+Excess history rejects the selection before emission, rather than returning a
+truncated view. Schema history enumerates SDK schema IDs without first decoding
+all historical JSON. `$options` selects the freshly loaded table schema and
+reports one physical metadata work unit, not one result row. The limit applies
+after resolving the SDK table and its current schema. For the official local
+`LocalFileIO`, history listing also examines at most 65,536 entries per
+directory pass, including hints and nonmatching names. The SDK retains its
+existing catalog and LATEST-hint selection rules; a missing or stale hint
+may require a second bounded pass. Excess entries reject the selection rather
+than truncate it. Initial catalog lookup and custom or remote SDK provider
+listing remain outside this history allowance; their unpaged listings are not
+qualified by the local bound. Exact evidence and split wire are unchanged.
+
 ### Physical file formats
 
 Native scan splits retain the Paimon SDK's exact snapshot ID, physical file
 location, format, byte size and file schema ID. Row counts are not byte ranges;
 unknown formats and missing physical metadata fail explicitly.
 
-Paimon 1.4.1 includes a `paimon-lance` plugin for single physical Lance files,
-using Lance SDK 0.39.0. Paimon continues to own the table namespace, manifests
-and snapshot commit. This is distinct from a Lance Dataset directory and its
-version manifests. See the [released plugin dependency contract](https://github.com/apache/paimon/blob/release-1.4.1/paimon-lance/pom.xml)
-and [physical file writer](https://github.com/apache/paimon/blob/release-1.4.1/paimon-lance/src/main/java/org/apache/paimon/format/lance/jni/LanceWriter.java).
+Paimon 2.1.1 includes a `paimon-lance` plugin for single physical Lance files,
+using Lance SDK 0.39.0, as declared in the [official release POM](https://repo.maven.apache.org/maven2/org/apache/paimon/paimon-lance/2.1.1/paimon-lance-2.1.1.pom).
+The release contains the `org.apache.paimon.format.lance.jni.LanceWriter`.
+Paimon continues to own the table namespace, manifests and snapshot commit.
+This is distinct from a Lance Dataset directory and its version manifests.
 
 The default role packages omit the optional Lance format plugin. The Native
 scan connects the generic `physical_file_scan` read unit
@@ -154,3 +224,181 @@ budget. SQL INSERT wrote an attempt-specific Lance file. Its byte count and
 SHA-256 matched the Worker fragment, and the published Paimon snapshot named
 that file. After a journal confirmation failure, a new Coordinator confirmed
 the original fingerprint and the same row remained readable.
+
+### Qualifying catalog-managed snapshot writes on S3 and OSS
+
+The official Paimon 2.1.1 `CommitTableRequest` carries a table ID, nullable
+`baseSnapshotUuid`, snapshot and partition statistics. The connector now binds
+that UUID to the original accepted parent (null for the initial empty head),
+requires it in the sealed request, and rejects a differing base or reused
+snapshot identity. A server returning success, a numeric snapshot ID, a
+filesystem rename, or a client reading the current head before sending the
+request still does not prove that the original parent is current: the
+authoritative publication transaction must compare the exact accepted parent.
+
+The internal `PaimonSnapshotCommitPolicy` checks the catalog-issued table incarnation,
+branch, immutable storage namespace, table directory, expected snapshot number
+and a catalog reference revision that must change on schema, route or branch changes,
+including rollback to an earlier snapshot. A prepared
+write seals the whole typed SDK request, including statistics, against its
+journal fingerprint. Snapshot properties can carry the parent and membership
+commitments; properties are not conditions unless the authoritative server
+enforces them. Reject unsealed writes and alternate writers that bypass this
+condition. The coordinator uses an internal publication API.
+
+Exact object membership is shared with other formats at the level where the
+semantics really match: ordered object identity, acknowledged immutable backend
+version, byte length and content checksum within an independently identified
+storage namespace. The table format, not the byte store, determines which
+objects are actually reachable. Paimon's closure includes its branch schema,
+base/delta manifests and any changelog, index, statistics and selected data
+objects. Verify the sorted closure against trusted receipts in bounded memory
+and retain those rows. A digest alone is not enough to open a historical version.
+
+The internal PostgreSQL backend (migration V178) implements this decision for
+ordinary append on the main branch of a **catalog-owned** table. Its database
+head is the only pointer. Prepare retains the exact bounded SDK request and
+ordered version rows, rechecks the membership digest, then seals the inventory
+against future inserts as well as updates. Publish checks the live execution
+owner, current catalog descriptor and its fingerprint, tenant membership,
+table authorization, durable write handle, schema, parent and SDK request.
+It advances the head and finalizes the existing write journal in one database
+transaction. Abort uses the same lock and cannot reverse a publication.
+A failed transaction exposes neither a new head nor a successful receipt.
+Maximums are 4 MiB per canonical request and 1,048,576 objects per prepared
+snapshot; rows are inserted in batches of 256. Larger scopes fail closed.
+
+The original integration test used real PostgreSQL, Paimon 1.4.1 request/handle codecs,
+current grants and the execution journal for both storage namespaces. It tests
+concurrent writers, denied access, an injected rollback, ambiguous-response
+replay and sealed membership. Object-version rows are fixtures, **not** cloud
+receipts. No provider SDK is used by the authority; storage adapters must
+supply exact receipts through the filesystem SPI.
+
+The current private Paimon 2.1.1 host regression also uses real PostgreSQL
+and isolated S3 and OSS SDK fixtures. `PaimonSdkSessionTests` verifies the
+accepted retained split descriptors from three generations for each provider;
+this is not public Native or cloud qualification.
+
+The private append path covers two different SDK read paths:
+
+- The SDK asks for the latest snapshot while planning an append. The writer
+  receives its **original accepted parent**, not the latest filesystem key.
+  Its pending execution, current grant, table incarnation, schema, provider
+  namespace, reference revision and snapshot ID must still match. If another
+  writer advances the head first, this append must be replanned as a new
+  execution. An ambiguous response to an already prepared commit instead
+  replays the exact retained request; it does not replan the write.
+- The SDK opens a path when it asks for a specific snapshot ID. The historical
+  filesystem view exposes only that accepted ID, projecting the snapshot JSON
+  embedded in the original catalog request. It never writes a snapshot file.
+  It checks the complete bounded inventory against the catalog's member count
+  and digest, including each object's exact provider scope, key and version.
+  Other snapshot IDs, filesystem hints, tags and other branches cannot supply a
+  substitute. Manifest and data reads continue through exact-version filesystem
+  SPI ranges, not mutable keys. This is a **single-generation** view, not a
+  general history or listing API.
+
+The append inventory walker currently qualifies ordinary append-only snapshots
+on the main branch. Keyed, delete, changelog, index and schema-transition
+layouts that this walker cannot prove are rejected, rather than treated as
+ordinary appends. The connector tests replace current objects and poison
+filesystem snapshot and hint paths; the database tests validate authorization,
+two successive publications and retained historical evidence. Neither test is
+a real-cloud qualification or a grant of reclamation authority.
+
+A private V183 staging contract records each SDK-generated immutable object
+name before writing any bytes. Only an original pending write with the
+current execution fence and original table-rooted filesystem profile can
+reserve and start a physical PUT. The permanent reservation cannot be reused,
+including after an unknown response, abort or restart. The actual provider
+ACK identifies the immutable version; verification reads only that version in
+bounded ranges and recomputes its expected SHA-256. Catalog prepare accepts a
+selected object only if it was verified for this exact write or inherited
+from its exact previously accepted parent. Missing ACK evidence never becomes
+a successful read from the latest key. An orphaned or uncertain write remains
+unreclaimed until a separate drain/retirement protocol can prove safe cleanup.
+
+The private SDK FileIO factory uses one shared object accessor for
+reservation-addressed PUT and retained-version reads on both providers. Each
+open draft reserves bounded local disk capacity before writing, with a
+256 MiB maximum per file and a configurable aggregate ceiling up to 1 GiB;
+oversized or incomplete writes cannot be prepared. Multipart is not
+qualified. SDK schema enumeration projects only the original admitted schema,
+not the live warehouse. SDK best-effort initialization/commit cleanup never
+deletes an object; its explicit false response leaves all uncertain bytes
+under durable retirement ownership. An append freezes the combined verified
+inventory before the official snapshot commit, rejecting further writes.
+
+The private append session composes the same host-authorized parent,
+reservation and preparation ports with the official SDK HTTP commit and
+streaming SDK reader. An integrated test runs this entire chain on migrated
+PostgreSQL with file-backed S3/OSS SPI fixtures, actual Parquet writes, a
+lost success response after the accepted catalog commit, and exact-wire
+replay without further storage I/O. The test replaces current objects
+with equal-length unrelated bytes; both accepted generations retain their
+original rows, and a revoked read owner cannot admit a subsequent scan.
+This proves the private bounded path and the catalog transaction, **not**
+production cloud availability. The append session remains internal. Exclusive
+table provisioning, recovery of staged files before prepare, multipart writes,
+and real S3/OSS qualification remain open for public writes.
+
+This backend is not a public REST service. Do not attach it to an independently
+writable filesystem or external catalog, or treat it as a mirror. Production
+write activation still needs exclusive catalog provisioning, complete independently
+derived SDK closure and retained reads on real S3 and OSS, external-client
+compatibility, and crash/upgrade testing. Branch
+writes, physical/CDC writes and retention/GC are not enabled by this increment.
+
+### Accepted catalog system-table views
+
+The private accepted-catalog reader can inspect a specifically retained main
+branch publication, using its unchanged request wire, exact schema object and
+provider-version membership. It qualifies the following single-generation
+views on the append-only subset:
+
+- `$snapshots` resolves one explicit accepted snapshot, not a filesystem
+  earliest/latest range or an implied history.
+- `$schemas` and `$options` read the original authenticated schema bytes.
+  SDK table instances may add dynamic options, so a caller's field-identical
+  schema or current catalog options are not suitable substitutes.
+- `$manifests`, `$files`, and `$partitions` use the official SDK read
+  models against that retained generation. A bounded manifest walk first
+  proves the complete sealed closure. Manifest names and sizes must match their retained objects. Each file
+  row must match the primary data file’s path, size and row count.
+  Each partition must also match its manifest-derived row, byte and file
+  totals. Aligned sidecars remain in the retained inventory and do not
+  contribute to primary file statistics. A swallowed or partial
+  SDK result cannot complete successfully. Rows are streamed, but the
+  official SDK may materialize the already bounded metadata plan.
+
+The three-generation integrated test checks every view on a real partitioned
+Paimon table backed by both provider SPI fixtures, after replacing mutable
+current object versions. It also compares every directly mapped snapshot and
+schema field with the original SDK system-table layout. These are internal
+inspection contracts, not activated SQL routes: full authority-backed history,
+branch/tag/consumer/audit state, external-catalog semantics, real cloud
+qualification, and public column/option visibility policies remain distinct
+acceptance work.
+
+### Stable retained whole-file checkpoints (internal)
+
+The private retained append reader can also enumerate stable whole-file splits.
+Each opaque split identity binds the accepted catalog publication, immutable
+object receipt and exact row count. The SDK plan must reconcile every primary
+data file with the retained manifest, including sizes, schema and row coverage,
+before any split is returned or rows are delivered. Its execution-local scan
+reuses that plan across all files, without re-enumerating manifests for each
+split. A consumer may checkpoint a successfully completed file and reopen the
+remaining exact files. This is not a global SQL row order, row-offset seek, or
+public Dataset admission.
+
+### File metadata snapshot evidence
+
+The `<table>$files` relation selects the active files of a single Paimon
+snapshot. A read validates one snapshot object and verifies each selected
+manifest's location under this table, length, and SHA-256 digest. A manifest
+from another snapshot is not interchangeable even when its bytes match.
+Evidence hashing streams the original wire transcript rather than copying
+all manifest contexts into a second aggregate buffer. Planning still retains
+active file identifiers; this is not a constant-memory planning guarantee.

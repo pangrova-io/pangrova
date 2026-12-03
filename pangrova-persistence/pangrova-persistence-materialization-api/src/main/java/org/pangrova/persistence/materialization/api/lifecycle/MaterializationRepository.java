@@ -2,12 +2,20 @@ package org.pangrova.persistence.materialization.api.lifecycle;
 
 import org.pangrova.materialization.api.enums.GcState;
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
+import org.pangrova.materialization.api.port.AttemptCommandReceipt;
+import org.pangrova.materialization.api.port.MaterializationCommandReceipt;
+import org.pangrova.materialization.api.port.UnchangedCommandReceipt;
+import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.port.CommandRecord;
+import org.pangrova.materialization.api.port.DefinitionChange;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
+import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
+import org.pangrova.materialization.api.port.SchedulingControlCommand;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -23,10 +31,13 @@ import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
+import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
+import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.SourcePin;
 import org.pangrova.materialization.api.domain.TenantId;
@@ -77,12 +88,16 @@ public interface MaterializationRepository {
     List<MaterializationId> findLiveDependents(MaterializationId upstream);
 
     /**
-     * Lists every materialization object of a tenant.
+     * Lists fresh object, requested configuration, schedule, attempt and publication status
+     * from one durable snapshot, including objects without a readable publication.
      *
      * @param tenant tenant to list
-     * @return objects ordered by canonical name, including dropped ones
+     * @return statuses ordered by canonical name, including dropped ones
      */
-    List<MaterializationObject> listObjects(TenantId tenant);
+    List<MaterializationStatus> listStatuses(TenantId tenant);
+
+    /** Observes the named object and all its status fields in one durable snapshot. */
+    Optional<MaterializationStatus> findStatus(MaterializationId object);
 
     /**
      * Lists refresh attempts, newest first.
@@ -202,6 +217,23 @@ public interface MaterializationRepository {
      */
     Optional<CommandRecord> findCommand(TenantId tenant, CommandId commandId);
 
+    /** Reads one exact typed generation-producing admission/publication or no-work completion. */
+    Optional<MaterializationCommandReceipt> findMaterializationCommand(TenantId tenant, CommandId commandId);
+
+    /** The attempt-only projection never treats a completed no-work command as absent. */
+    default Optional<AttemptCommandReceipt> findAttemptCommand(TenantId tenant, CommandId commandId) {
+        return findMaterializationCommand(tenant, commandId).map(receipt -> {
+            if (!(receipt instanceof AttemptCommandReceipt attempt)) {
+                throw MaterializationException.requestRejected("command completed without an attempt");
+            }
+            return attempt;
+        });
+    }
+
+    /** Atomically observes the same already published head and records an exact no-work completion. */
+    UnchangedCommandReceipt observeUnchanged(MaterializationObject expected, CommandId commandId,
+            Principal requester, AttemptCommandIntent intent);
+
     /**
      * Creates an object header, its first definition, its schedule, and the
      * command receipt atomically.
@@ -210,10 +242,11 @@ public interface MaterializationRepository {
      * @param definition first definition revision
      * @param schedule initial schedule
      * @param commandId idempotency key of the create command
+     * @param intent exact original canonical definition and options
      * @param event creation event
      */
     void createObject(MaterializationObject object, DefinitionRevision definition,
-            Schedule schedule, CommandId commandId, MaterializationEvent event);
+            Schedule schedule, CommandId commandId, AttemptCommandIntent.Definition intent, MaterializationEvent event);
 
     /**
      * Creates an object only when its logical name is free.
@@ -225,11 +258,12 @@ public interface MaterializationRepository {
      * @param definition first definition revision
      * @param schedule initial schedule
      * @param commandId idempotency key of the create command
+     * @param intent exact original canonical definition and options
      * @param event creation event
      * @return true when this call created the object
      */
     boolean createObjectIfAbsent(MaterializationObject object, DefinitionRevision definition,
-            Schedule schedule, CommandId commandId, MaterializationEvent event);
+            Schedule schedule, CommandId commandId, AttemptCommandIntent.Definition intent, MaterializationEvent event);
 
     /**
      * Reclaims the logical name of a dropped object for a new incarnation.
@@ -246,12 +280,13 @@ public interface MaterializationRepository {
      * @param definition first definition revision of the new incarnation
      * @param schedule initial schedule of the new incarnation
      * @param commandId idempotency key of the create command
+     * @param intent exact original canonical definition and options
      * @param event creation event
      * @return true when this call reclaimed the name
      */
     boolean reclaimDroppedObject(MaterializationObject expectedDropped,
             MaterializationObject replacement, DefinitionRevision definition, Schedule schedule,
-            CommandId commandId, MaterializationEvent event);
+            CommandId commandId, AttemptCommandIntent.Definition intent, MaterializationEvent event);
 
     /**
      * Renames an object and cascades its logical name through dependent rows.
@@ -292,10 +327,12 @@ public interface MaterializationRepository {
      * @param object header advanced to the new definition revision
      * @param expectedRevision head revision the caller observed
      * @param commandId idempotency key of the alter command
+     * @param change definition-only alteration or the exact original replacement intent.
+     *     A specified replacement target lag is applied in this transaction.
      * @param event change event
      */
     void replaceDefinition(DefinitionRevision definition, MaterializationObject object,
-            long expectedRevision, CommandId commandId, MaterializationEvent event);
+            long expectedRevision, CommandId commandId, DefinitionChange change, MaterializationEvent event);
 
     /**
      * Updates an object header with CAS.
@@ -308,6 +345,10 @@ public interface MaterializationRepository {
     void updateObject(MaterializationObject object, long expectedRevision,
             CommandId commandId, MaterializationEvent event);
 
+    /** Applies explicit scheduling control, its command receipt and audit in one transaction. */
+    void controlSchedule(SchedulingControlCommand command);
+
+
     /**
      * Reserves an attempt, its candidate generation, source pins, and write
      * capability in one transaction.
@@ -316,11 +357,13 @@ public interface MaterializationRepository {
      * @param candidate candidate generation
      * @param sourcePins acquired source pins
      * @param capability internal write capability
-     * @param expectedObjectRevision head revision observed at admission
+     * @param intent exact requested command intent, independent of observed source snapshots
+     * @param scheduleClaim exact still-live scheduler claim for SCHEDULED triggers only
      * @param event reservation event
      */
     void reserveAttempt(RefreshAttempt attempt, Generation candidate, List<SourcePin> sourcePins,
-            MaterializationWriteCapability capability, long expectedObjectRevision,
+            MaterializationWriteCapability capability, AttemptCommandIntent intent,
+            Optional<ScheduleClaim> scheduleClaim,
             MaterializationEvent event);
 
     /**
@@ -385,13 +428,13 @@ public interface MaterializationRepository {
     /**
      * Lists acquired source pins that can be reclaimed without re-running data.
      *
-     * <p>An attempt's pins are reclaimable when the attempt settled before
-     * {@code settledBefore}, or when every hold expired at or before
-     * {@code now}. The result contains all acquired pins of each selected
-     * attempt so a durable release never hides a hold the sweep did not see.</p>
+     * <p>Recovery may return only original physical acquisitions with positive execution-drain
+     * or exact no-dispatch evidence. Expiry and logical terminal state are not release proof.
+     * The ordinary source-pin cohort does not yet carry this complete evidence and is retained.
+     * Direct positively completed execution and original pre-dispatch release remain separate.</p>
      *
-     * @param now current instant used to evaluate expiry
-     * @param settledBefore only attempts settled before this instant qualify
+     * @param now current observation instant
+     * @param settledBefore minimum age for already qualified recovery
      * @param attempts maximum number of distinct attempts to return
      * @return acquired pins of the selected attempts
      */
@@ -429,11 +472,18 @@ public interface MaterializationRepository {
      * Atomically claims the next due schedule using a lease.
      *
      * @param owner scheduler owner
-     * @param now claim instant
      * @param leaseDuration lease duration
      * @return claimed schedule when one is due
      */
-    Optional<Schedule> claimDueSchedule(String owner, Instant now, Duration leaseDuration);
+    Optional<ScheduleClaim> claimDueSchedule(String owner, Duration leaseDuration);
+
+    /**
+     * Applies a scheduled result only while its original exact lease and incarnation are still current.
+     *
+     * @return true if the transition was durably applied, false if the claim no longer matched
+     *         (without changing the schedule); repository failure throws instead of returning false
+     */
+    boolean settleScheduleClaim(ScheduleClaim claim, ScheduleSettlement settlement);
 
     /**
      * Records a command receipt.
@@ -476,7 +526,8 @@ public interface MaterializationRepository {
      * Renews every reader pin held by one query or refresh attempt.
      *
      * <p>Renewal must only extend the lease; an expired pin stays expired
-     * unless its owner renews it before purge. Renewal cannot reinsert a purged or released pin.</p>
+     * unless its owner renews it before purge. Refresh-attempt pins require explicit release.
+     * Renewal cannot reinsert a purged or released pin.</p>
      *
      * @param reader exact reader kind and identifier
      * @param expiresAt new expiry instant
@@ -485,7 +536,7 @@ public interface MaterializationRepository {
     void renewReaderPins(ReaderId reader, Instant expiresAt, Instant heartbeatAt);
 
     /**
-     * Deletes expired reader pins.
+     * Deletes expired query reader pins. Refresh-attempt pins require explicit release.
      *
      * @param now current instant
      * @return number of deleted pins
@@ -504,9 +555,10 @@ public interface MaterializationRepository {
      * Lists generations whose physical tables are eligible for collection.
      *
      * <p>A generation is eligible when it is retired past its retention
-     * deadline, or unpublished with a terminal attempt, and no live reader pin,
-     * no active base reference, and no published head still depends on it.
-     * Quarantined generations are never returned.</p>
+     * deadline, or unpublished with an eligible logical attempt state, and no
+     * unexpired query reader, no surviving refresh-attempt reader, no active
+     * base reference, and no published head still depends on it. Reader retention
+     * is not itself a proof of physical output drain.</p>
      *
      * @param now current instant used to evaluate reader pins
      * @param eligibleBefore only generations settled before this instant

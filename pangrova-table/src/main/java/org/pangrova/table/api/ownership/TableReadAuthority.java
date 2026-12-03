@@ -19,6 +19,9 @@ public interface TableReadAuthority {
     /** Rejects a live physical table whose identity differs from the captured owner. */
     void requireReadIdentity(TableControlRecord expected, Optional<TableIdentity> identity, String operation);
 
+    /** Rejects a mismatched historical selection without treating it as a new live observation. */
+    void requireRetainedReadIdentity(TableControlRecord expected, TableIdentity identity, String operation);
+
     /** Rechecks the captured identity and its active state before reusing a bound read. */
     void requireReadOwner(TableControlRecord expected, String operation);
 }

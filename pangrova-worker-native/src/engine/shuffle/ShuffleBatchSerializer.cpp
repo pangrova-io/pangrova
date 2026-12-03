@@ -2,6 +2,7 @@
 // See ShuffleBatchSerializer.h for class documentation.
 
 #include "engine/shuffle/ShuffleBatchSerializer.h"
+#include "engine/shuffle/ShufflePagePlanning.h"
 #include "engine/velox/serde/CanonicalResultNullability.h"
 
 #include <algorithm>
@@ -36,36 +37,6 @@ facebook::velox::common::CompressionKind resolveCompressionKind(
 }
 
 }  // namespace
-
-std::vector<size_t> planShuffleBatchRowCounts(
-    const std::vector<uint64_t>& estimated_row_bytes,
-    size_t max_batch_bytes) {
-  VELOX_USER_CHECK_GT(
-      max_batch_bytes, kSerializedPageOverheadBytes,
-      "Shuffle batch limit must exceed serialization overhead");
-  std::vector<size_t> result;
-  size_t current_rows = 0;
-  uint64_t current_bytes = kSerializedPageOverheadBytes;
-  for (const auto row_bytes : estimated_row_bytes) {
-    VELOX_USER_CHECK_LE(
-        row_bytes,
-        max_batch_bytes - kSerializedPageOverheadBytes,
-        "SHUFFLE_ROW_EXCEEDS_BATCH_LIMIT: estimated row bytes {} exceed "
-        "the {} byte batch payload budget",
-        row_bytes, max_batch_bytes - kSerializedPageOverheadBytes);
-    if (current_rows > 0 && row_bytes > max_batch_bytes - current_bytes) {
-      result.push_back(current_rows);
-      current_rows = 0;
-      current_bytes = kSerializedPageOverheadBytes;
-    }
-    ++current_rows;
-    current_bytes += row_bytes;
-  }
-  if (current_rows > 0) {
-    result.push_back(current_rows);
-  }
-  return result;
-}
 
 ShuffleBatchSerializer::ShuffleBatchSerializer(const Config& config)
     : config_(config),
@@ -130,64 +101,63 @@ std::unique_ptr<folly::IOBuf> ShuffleBatchSerializer::serializeRange(
   return outputStream->getIOBuf();
 }
 
-std::vector<uint64_t> ShuffleBatchSerializer::estimateRowBytes(
-    const facebook::velox::RowVectorPtr& vector, size_t maximum_page_bytes) {
-  const auto average = vector->estimateFlatSize() / std::max(1, vector->size());
-  // A planning hint only: compressed output size is checked by the bounded
-  // Arrow sink, not inferred from a row's uncompressed representation.
-  const auto budget = maximum_page_bytes - kSerializedPageOverheadBytes;
-  return std::vector<uint64_t>(vector->size(), std::min<uint64_t>(average, budget));
+bool ShuffleBatchSerializer::forEachSerializedBatch(
+    const facebook::velox::RowVectorPtr& vector,
+    facebook::velox::memory::MemoryPool* pool, size_t maximum_page_bytes,
+    const PageConsumer& consume) {
+  VELOX_CHECK_NOT_NULL(vector, "Input vector must not be null");
+  VELOX_CHECK_NOT_NULL(pool, "Memory pool must not be null");
+  VELOX_CHECK(static_cast<bool>(consume), "Shuffle serialization requires a page consumer");
+  if (vector->size() == 0) return true;
+  maximum_page_bytes = std::min(maximum_page_bytes, config_.max_serialized_batch_bytes);
+  VELOX_USER_CHECK_GT(maximum_page_bytes, 0, "Shuffle queue has no payload byte grant");
+  // The typical schema/stream allowance is only a hint; a tiny queue may
+  // still fit real Arrow pages smaller than that historical planning reserve.
+  const auto budget = maximum_page_bytes > kSerializedPageOverheadBytes
+      ? maximum_page_bytes - kSerializedPageOverheadBytes
+      : std::max<size_t>(1, maximum_page_bytes / 2);
+  const auto average = vector->estimateFlatSize() / vector->size();
+  return forEachPlannedShuffleRange(vector->size(), average, budget, config_.batch_size,
+      [&](size_t begin, size_t length) {
+        // All indices are bounded by the original Velox vector's cardinality.
+        return serializeBoundedRange(vector, static_cast<facebook::velox::vector_size_t>(begin),
+            static_cast<facebook::velox::vector_size_t>(length), pool, maximum_page_bytes, consume);
+      });
 }
 
 std::vector<SerializedShuffleSlice> ShuffleBatchSerializer::serializeBatches(
     const facebook::velox::RowVectorPtr& vector,
     facebook::velox::memory::MemoryPool* pool, size_t maximum_page_bytes) {
-  VELOX_CHECK_NOT_NULL(vector, "Input vector must not be null");
-  VELOX_CHECK_NOT_NULL(pool, "Memory pool must not be null");
-  if (vector->size() == 0) {
-    return {};
-  }
-  maximum_page_bytes = std::min(maximum_page_bytes, config_.max_serialized_batch_bytes);
-  VELOX_USER_CHECK_GT(maximum_page_bytes, kSerializedPageOverheadBytes,
-      "Shuffle batch limit must exceed serialization overhead");
-  const auto row_counts = planShuffleBatchRowCounts(
-      estimateRowBytes(vector, maximum_page_bytes), maximum_page_bytes);
   std::vector<SerializedShuffleSlice> result;
-  result.reserve(row_counts.size());
-  facebook::velox::vector_size_t begin = 0;
-  for (const auto row_count : row_counts) {
-    const auto size =
-        static_cast<facebook::velox::vector_size_t>(row_count);
-    for (facebook::velox::vector_size_t offset = 0; offset < size;) {
-      const auto count = std::min(config_.batch_size, size - offset);
-      serializeBoundedRange(vector, begin + offset, count, pool, maximum_page_bytes, result);
-      offset += count;
-    }
-    begin += size;
-  }
+  forEachSerializedBatch(vector, pool, maximum_page_bytes,
+      [&](SerializedShuffleSlice page) {
+        result.push_back(std::move(page));
+        return true;
+      });
   return result;
 }
 
-void ShuffleBatchSerializer::serializeBoundedRange(
+bool ShuffleBatchSerializer::serializeBoundedRange(
     const facebook::velox::RowVectorPtr& vector,
     facebook::velox::vector_size_t begin,
     facebook::velox::vector_size_t size,
     facebook::velox::memory::MemoryPool* pool,
     size_t maximum_page_bytes,
-    std::vector<SerializedShuffleSlice>& output) {
+    const PageConsumer& consume) {
+  std::unique_ptr<folly::IOBuf> data;
   try {
-    auto data = serializeRange(vector, begin, size, pool, maximum_page_bytes);
-    output.push_back({std::move(data), size});
-    return;
+    data = serializeRange(vector, begin, size, pool, maximum_page_bytes);
   } catch (const pangrova::velox::ArrowBatchWireLimitException&) {
     VELOX_USER_CHECK_GT(size, 1,
         "SHUFFLE_ROW_EXCEEDS_BATCH_LIMIT: complete Arrow row exceeds the {} byte batch limit",
         maximum_page_bytes);
+    const auto first_size = size / 2;
+    return serializeBoundedRange(vector, begin, first_size, pool, maximum_page_bytes, consume) &&
+        serializeBoundedRange(vector, begin + first_size, size - first_size, pool, maximum_page_bytes, consume);
   }
-  const auto first_size = size / 2;
-  serializeBoundedRange(vector, begin, first_size, pool, maximum_page_bytes, output);
-  serializeBoundedRange(
-      vector, begin + first_size, size - first_size, pool, maximum_page_bytes, output);
+  // Callback failures are not wire sizing failures. Never re-encode or
+  // duplicate already-transferred rows when the consumer rejects a page.
+  return consume({std::move(data), size});
 }
 
 facebook::velox::RowVectorPtr ShuffleBatchSerializer::deserialize(

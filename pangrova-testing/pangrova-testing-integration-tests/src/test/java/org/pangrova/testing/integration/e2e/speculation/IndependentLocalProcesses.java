@@ -75,6 +75,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private OwnedProcess coordinator;
     private int coordinatorDatabaseRelayPort;
     private URI lineageCollector;
+    private IndependentStageStorage stageStorage;
     private ProcessRemoteShuffle remoteShuffle;
     private boolean pairedShuffleServices;
     private final int coordinatorPort;
@@ -252,8 +253,34 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return nodeName + "-process-coordinator";
     }
 
-    void allowCatalog(String catalog) {
-        security.allowCatalog(catalog);
+    void allowCatalog(String catalog, String... additionalSchemas) {
+        security.allowCatalog(catalog, additionalSchemas);
+    }
+
+    void configureStageStorage(IndependentStageStorage storage) {
+        if (coordinator != null || stageStorage != null) {
+            throw new IllegalStateException("Configure Stage storage before starting Coordinator");
+        }
+        stageStorage = Objects.requireNonNull(storage, "storage");
+    }
+
+    Path runStageStoragePilot(UUID stageId, UUID destinationId) throws Exception {
+        if (stageStorage == null || acceptedWorkers.size() < 2) {
+            throw new IllegalStateException("Stage pilot requires its real storage and two registered Workers");
+        }
+        var registrations = new ArrayList<IndependentStagePilot.Worker>();
+        for (var accepted : acceptedWorkers.values()) {
+            var worker = accepted.request();
+            if (worker.copyTaskTlsPort() <= 0) {
+                throw new IllegalStateException("Worker did not advertise the actual private mTLS copy listener");
+            }
+            registrations.add(new IndependentStagePilot.Worker(worker.workerId(),
+                    "http://" + worker.httpHost() + ":" + worker.httpPort(), pid(worker.workerId())));
+        }
+        return IndependentStagePilot.run(new IndependentStagePilot.Deployment(
+                "http://127.0.0.1:" + coordinatorPort, coordinatorPid(), registrations,
+                artifacts.manifestSha256(), tls.root(), clientIdentity.certificateChain(),
+                clientIdentity.privateKey(), stageStorage.certificate(), stageId, destinationId), workspace);
     }
 
     void configureDurableLineage(URI collector) {
@@ -731,6 +758,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
         List<String> command = new ArrayList<>();
         command.add(javaExecutable.toString());
         command.addAll(Arrays.asList(jvmArgs));
+        if (stageStorage != null) {
+            command.addAll(stageStorage.jvmOptions());
+            if ("coordinator".equals(name)) {
+                command.add("-Dpangrova.stage-import.managed-backend-sha256=" + stageStorage.backendSha256());
+            }
+        }
         Path loggingConfig = TestProjectPaths.findProjectRoot()
                 .resolve("etc/logback.xml").toRealPath();
         Path logDirectory = Files.createDirectories(workspace.resolve("logs"));
@@ -749,6 +782,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", classpath, mainClass, "--config", config.toString()));
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
+        if (stageStorage != null) stageStorage.configureEnvironment(builder.environment());
         if (durableLineage) {
             builder.environment().put("OPENLINEAGE_URL", lineageCollector.toASCIIString());
             builder.environment().remove("OPENLINEAGE_API_KEY");
@@ -880,15 +914,29 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 advertisedAddress.getHostAddress(),
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
-                + aiWorkerYaml() + (cdcKafkaBootstrap == null ? "" : "worker.cdc.kafka.bootstrap-servers: "
+                + aiWorkerYaml() + stageStorageYaml(id)
+                + (cdcKafkaBootstrap == null ? "" : "worker.cdc.kafka.bootstrap-servers: "
                         + JsonMapperFactory.shared().writeValueAsString(cdcKafkaBootstrap) + "\n");
+    }
+
+    private String stageStorageYaml(String workerId) throws IOException {
+        if (stageStorage == null) return "";
+        var yaml = new StringBuilder("worker.copy.task-tls-port: " + availablePort() + "\n");
+        var files = new org.pangrova.config.file.FileStorageConfig(
+                stageStorage.workerProperties(workspace.resolve(workerId + "-file-staging")));
+        for (var setting : files.properties().entrySet()) {
+            yaml.append("worker.").append(setting.getKey()).append(": ")
+                    .append(JsonMapperFactory.shared().writeValueAsString(setting.getValue())).append('\n');
+        }
+        return yaml.toString();
     }
 
     private String aiWorkerYaml() throws IOException {
         var yaml = new StringBuilder();
         for (var setting : functions.configForPlugin("ai-inference").entrySet()) {
-            if (!setting.getKey().matches("[a-z0-9.-]+")) {
-                throw new IllegalArgumentException("Invalid AI deployment configuration key");
+            if (!setting.getKey().matches("[a-z0-9.-]+")
+                    || org.pangrova.config.file.FileStorageConfig.isStorageProperty(setting.getKey())) {
+                throw new IllegalArgumentException("AI deployment configuration cannot own FILE storage");
             }
             yaml.append("worker.ai.").append(setting.getKey()).append(": ")
                     .append(JsonMapperFactory.shared().writeValueAsString(setting.getValue())).append('\n');

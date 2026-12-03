@@ -22,7 +22,7 @@ import java.io.Reader;
 public final class PangrovaParserFactory implements SqlParserImplFactory {
 
     private final SqlParser parser;
-    private static final AstToSqlNodeConverter BOUND_CONVERTER = new AstToSqlNodeConverter(true);
+    private final AstToSqlNodeConverter boundConverter;
 
     private final AstToSqlNodeConverter converter;
 
@@ -32,8 +32,15 @@ public final class PangrovaParserFactory implements SqlParserImplFactory {
 
     /** Uses an explicitly selected parser without exposing implementation state to the adapter. */
     public PangrovaParserFactory(SqlParser parser) {
+        this(parser, ignored -> { });
+    }
+
+    /** Installs the query-local provenance consumer for typed metadata AST leaves. */
+    public PangrovaParserFactory(SqlParser parser,
+            java.util.function.Consumer<org.pangrova.parser.api.ast.SystemTableReference> metadataRelation) {
         this.parser = java.util.Objects.requireNonNull(parser, "parser");
-        this.converter = new AstToSqlNodeConverter();
+        this.converter = new AstToSqlNodeConverter(false, metadataRelation);
+        this.boundConverter = new AstToSqlNodeConverter(true, metadataRelation);
     }
 
     /**
@@ -72,7 +79,7 @@ public final class PangrovaParserFactory implements SqlParserImplFactory {
 
     /** Converts an AST whose snapshot selectors were installed in the planning session. */
     public SqlNode convertBoundAstToSqlNode(Statement ast) {
-        return BOUND_CONVERTER.convert(ast);
+        return boundConverter.convert(ast);
     }
 
     /**

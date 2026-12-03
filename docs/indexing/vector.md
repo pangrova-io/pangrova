@@ -7,7 +7,7 @@ description: "Native durable VECTOR indexes: HNSW, IVF-PQ, and DiskANN"
 
 A vector index enables approximate nearest neighbor (ANN) search over
 [VECTOR](../data-types/ai-native/vector.md) columns. Pangrova implements three
-algorithms — **HNSW** (graph-based, high recall, default), **IVFPQ** (quantized,
+algorithms — **HNSW** (graph-based, default), **IVF_PQ** (quantized,
 memory-efficient), and **DISK_ANN** (Vamana graph with the full-precision vectors
 kept on disk) — selected at index creation time.
 
@@ -19,8 +19,7 @@ Java HNSW, IVF-PQ, DiskANN, or brute-force search engine.
 ## When to Use
 
 - Similarity search over embeddings (`ORDER BY distance(...) LIMIT k`)
-- Semantic retrieval for RAG pipelines, optionally hybrid with
-  [full-text search](full-text.md)
+- Semantic retrieval for external applications, where eligible hybrid plans use [full-text search](full-text.md)
 - High-dimensional columns where exact brute-force search is too slow
 
 ## Syntax
@@ -113,20 +112,19 @@ snapshot-pinned generations; refreshes never mutate a serving artifact in place.
 
 An eligible `ORDER BY <distance> LIMIT k` query over a `VECTOR` column can use ANN
 when a compatible index is bound. Without that binding it can remain an exact
-SQL scan. The following patterns use `...` as a placeholder for the remaining
-coordinates; replace it with a complete vector matching the column dimension:
+SQL scan. The following query shapes assume a VECTOR(4) column and matching artifact:
 
 ```sql
-SELECT id, content, l2_distance(embedding, ARRAY[0.1, 0.2, ...]) AS distance
+SELECT id, content, l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) AS distance
 FROM embeddings
-ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, ...])
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4])
 LIMIT 10;
 
 -- Pre-filtered DiskANN (L2)
 SELECT id, content
 FROM embeddings
-WHERE category = 'tech' AND created_at > '2024-01-01'
-ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, ...])
+WHERE category = 'tech' AND created_at > TIMESTAMP '2024-01-01 00:00:00'
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4])
 LIMIT 10;
 
 ```

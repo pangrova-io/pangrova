@@ -1,5 +1,7 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricAttributes;
 import org.pangrova.observability.api.metrics.ObservableDoubleGauge;
@@ -37,7 +39,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BiConsumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -95,21 +96,13 @@ class CdcPipelineLoopTest {
         public String formatId() { return "fake-json"; }
 
         @Override
-        public CdcEnvelope deserialize(byte[] payload) {
-            return new CdcEnvelope(
+        public CdcDecodedRecord decode(SourceRecord record) {
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(
                 CdcOperation.INSERT, TARGET_TABLE, null, null,
-                Instant.now(), 1, Map.of());
+                java.util.Optional.of(Instant.now()), 1, Map.of())));
         }
 
-        @Override
-        public List<CdcEnvelope> convertBatch(List<byte[]> payloads,
-                                               BiConsumer<byte[], Exception> deadLetter) {
-            List<CdcEnvelope> results = new ArrayList<>();
-            for (byte[] p : payloads) {
-                results.add(deserialize(p));
-            }
-            return results;
-        }
+
     }
 
     static class FakeWriteSink implements CdcWriteSink {
@@ -145,22 +138,22 @@ class CdcPipelineLoopTest {
     static class StubMaintenanceSpi implements TableMaintenance {
         @Override
         public CompletableFuture<CompactionResult> compactAsync(String tableName) {
-            return CompletableFuture.completedFuture(new CompactionResult(tableName, 0, 0, 0L));
+            return CompletableFuture.completedFuture(CompactionResult.completed(tableName, 0, 0, 0L));
         }
 
         @Override
         public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(new OrphanCleanupResult(tableName, 0, 0L));
+            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(tableName, 0, 0L));
         }
 
         @Override
         public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(new SnapshotExpirationResult(tableName, 0));
+            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(tableName, 0));
         }
 
         @Override
         public MaintenanceStatus getMaintenanceStatus(String tableName) {
-            return new MaintenanceStatus(tableName, 0, 0, 0L, 0, 0, 0L, 0, null, null, null);
+            return MaintenanceStatus.unavailable(tableName);
         }
     }
 
@@ -220,19 +213,21 @@ class CdcPipelineLoopTest {
     }
 
     @Test
-    void watermarkRetryAfterSourceAcknowledgementDoesNotRepublish() {
+    void unqualifiedWatermarkDoesNotAdvanceOrInterfereWithAcknowledgement() {
         var advances = new AtomicInteger();
         var store = new FakeWatermarkStore() {
             @Override
             public Instant advance(String table, Instant watermark) {
-                if (advances.incrementAndGet() == 1) throw new IllegalStateException("watermark unavailable");
-                return watermark;
+                advances.incrementAndGet();
+                throw new AssertionError("Unqualified CDC pipeline cannot advance a watermark");
             }
         };
         var reader = new FakeSourceReader() {
             @Override
             public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
-                if (advances.get() > 0) throw new IllegalStateException("end of test source");
+                if (!((FakeSourceReader) this).committedOffsets.isEmpty()) {
+                    throw new IllegalStateException("end of test source");
+                }
                 return super.pollBatch(maxRecords, timeout);
             }
         };
@@ -244,7 +239,7 @@ class CdcPipelineLoopTest {
                     new CdcPipelineRuntimeHooks(new NoOpMetricsProvider(), failure -> {}, BackoffStrategy.retry(1, 2), null));
             new CdcPipelineLoop(defaultConfig(), deps).run();
         }
-        assertEquals(2, advances.get());
+        assertEquals(0, advances.get());
         assertEquals(1, sink.writeCount.get());
         assertEquals(1, ((FakeSourceReader) reader).committedOffsets.size());
     }

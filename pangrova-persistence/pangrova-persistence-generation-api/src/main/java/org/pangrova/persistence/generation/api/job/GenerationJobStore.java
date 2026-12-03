@@ -44,6 +44,11 @@ public interface GenerationJobStore {
 
     Optional<SnapshotPinIntent> findSnapshotPin(String tenantId, String pinOwner);
 
+    /** Reauthorizes the exact persisted submission subject, without mutating or admitting its connector pin. */
+    default Optional<SnapshotPinIntent> loadAuthorizedSnapshotPin(String tenantId, String pinOwner) {
+        throw new UnsupportedOperationException("Durable pin submission authority is unavailable");
+    }
+
     Optional<SnapshotPinIntent> findSnapshotPinForJob(String tenantId, String jobId);
 
     /** Creates the job and binds its exact PINNED ledger row in one transaction. */
@@ -67,9 +72,6 @@ public interface GenerationJobStore {
     Optional<SnapshotPinIntent> claimSnapshotPinRecovery(
             String tenantId, String pinOwner, Instant retryCutoff, Instant now);
 
-    /** Lists adopted legacy jobs that still need their real connector snapshot pin. */
-    List<SnapshotPinIntent> listSnapshotPinsForAdoption(int limit);
-
     /** Retains a published pin for one exact live execution that may hydrate source rows. */
     void retainSnapshotPinForExecution(
             String tenantId, String artifactId, String generation,
@@ -77,6 +79,14 @@ public interface GenerationJobStore {
 
     /** Returns runnable jobs in stable age order; page claiming remains fenced and atomic. */
     List<GenerationJobKey> listRunnableJobs(int limit, Instant now);
+
+    /**
+     * Nonterminal pre-claim source deferral of one exact observed runnable job.
+     * Move the queue order and delay only still-pending pages; never claim,
+     * increment attempts, revoke a lease or release a source pin.
+     */
+    boolean deferUnqualifiedRunnableJob(
+            GenerationJob observed, Instant nextAvailableAt, String reason, Instant now);
 
     /** Returns complete jobs with an available/expired publication lease in stable order. */
     List<GenerationJobKey> listReadyForPublication(int limit, Instant now);

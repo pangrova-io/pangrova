@@ -96,6 +96,24 @@ worker:
   cdc:
     enabled: true
 
+  # ---- Shared FILE storage ----
+  file:
+    # Empty storage-backend disables FILE. Configure the same durable backend
+    # and capability secret on every Worker before enabling FILE or multimodal AI.
+    storage-backend: ""
+    storage-staging-root: ""
+    capability-secret-reference: ""
+    storage:
+      s3:
+        bucket: ""
+        region: ""
+        endpoint: ""
+        prefix: "pangrova/ai-files"
+        sse: ""
+        kms-key-id: ""
+        expected-bucket-owner: ""
+        path-style-access: false
+
   # ---- AI invocation governance ----
   # Deny by default. To enable the built-in authenticated baseline, explicitly
   # configure exact model/capability/permission allowlists. Production RBAC and
@@ -109,21 +127,6 @@ worker:
       max-batch-size: 128
       max-input-bytes: 8388608
     file:
-      # Empty storage-backend disables FILE. Configure the same durable backend
-      # and capability secret on every Worker before enabling FILE or multimodal AI.
-      storage-backend: ""
-      storage-staging-root: ""
-      capability-secret-reference: ""
-      storage:
-        s3:
-          bucket: ""
-          region: ""
-          endpoint: ""
-          prefix: "pangrova/ai-files"
-          sse: ""
-          kms-key-id: ""
-          expected-bucket-owner: ""
-          path-style-access: false
       max-bytes: 67108864
       allowed-mime-types: "image/jpeg,image/png,image/webp,application/pdf,text/plain,audio/mpeg,audio/wav,video/mp4"
       url:

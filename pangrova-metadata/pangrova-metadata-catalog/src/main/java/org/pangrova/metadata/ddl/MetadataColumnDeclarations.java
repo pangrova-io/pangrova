@@ -16,7 +16,10 @@ final class MetadataColumnDeclarations {
     private MetadataColumnDeclarations() { }
 
     static ConnectorTableMetadata.Column connectorColumn(ColumnMetadata column) {
-        var declaration = column.type();
+        return connectorColumn(column.name(), column.type());
+    }
+
+    static ConnectorTableMetadata.Column connectorColumn(String columnName, ColumnType declaration) {
         String name = declaration.baseType().trim().toUpperCase(Locale.ROOT);
         var type = switch (name) {
             case "INT" -> PangrovaType.INTEGER;
@@ -30,7 +33,7 @@ final class MetadataColumnDeclarations {
             throw new IllegalArgumentException("Metadata creation requires a complete scalar declaration: " + name);
         }
         Type parameters = parameters(type, declaration);
-        return new ConnectorTableMetadata.Column(column.name(), type, OptionalInt.empty(), parameters);
+        return new ConnectorTableMetadata.Column(columnName, type, OptionalInt.empty(), parameters);
     }
 
     private static Type parameters(PangrovaType type, ColumnType declaration) {

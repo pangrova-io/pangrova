@@ -9,7 +9,6 @@ import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.postgresql.ds.PGSimpleDataSource;
 
-import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -19,13 +18,13 @@ import java.util.UUID;
 /** Real task insert locks and committed observations remain observable after normal query journal purge. */
 final class TaskJournalStoreFixture implements AutoCloseable {
     static final String COORDINATOR_ID = "report-coordinator";
-    private final DataSource administrator;
+    private final PGSimpleDataSource administrator;
     private final String application = "native_task_journal_" + UUID.randomUUID();
     private final JdbcQueryStateJournal journal;
     private final HighAvailabilityCoordinationService authority;
 
     TaskJournalStoreFixture() throws SQLException {
-        administrator = SharedPostgresContainer.migratedDataSource("actual_task_journal");
+        administrator = (PGSimpleDataSource) SharedPostgresContainer.migratedDataSource("actual_task_journal");
         String schema;
         try (var connection = administrator.getConnection(); var statement = connection.createStatement()) {
             schema = connection.getSchema();
@@ -63,10 +62,9 @@ final class TaskJournalStoreFixture implements AutoCloseable {
                     """);
         }
         var source = new PGSimpleDataSource();
-        var postgres = SharedPostgresContainer.instance();
-        source.setURL(postgres.getJdbcUrl());
-        source.setUser(postgres.getUsername());
-        source.setPassword(postgres.getPassword());
+        source.setURL(administrator.getURL());
+        source.setUser(administrator.getUser());
+        source.setPassword(administrator.getPassword());
         source.setCurrentSchema(schema);
         source.setApplicationName(application);
         authority = new HighAvailabilityCoordinationService(

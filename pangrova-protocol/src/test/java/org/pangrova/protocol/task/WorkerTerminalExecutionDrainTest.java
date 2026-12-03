@@ -5,6 +5,10 @@ import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.protocol.v2.CompletionState;
+import org.pangrova.protocol.v2.CdcEventTimeReport;
+import org.pangrova.protocol.v2.CdcIngestBinding;
+import org.pangrova.protocol.v2.CdcRangeEventTime;
+import org.pangrova.protocol.v2.CdcSourceRange;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.protocol.v2.TaskKind;
@@ -18,10 +22,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 class WorkerTerminalExecutionDrainTest {
     @Test
     void buildsTheOnlySuccessfulWorkerExecutedCdcReport() throws Exception {
+        var range = CdcSourceRange.newBuilder().setTopic("orders").setPartition(0)
+                .setStartOffset(0).setEndOffset(1).build();
         var request = CanonicalTaskRequestTestFixture.builder(
-                "task", "query", TaskKind.TASK_KIND_CDC_INGEST, new byte[]{1}).build();
+                "task", "query", TaskKind.TASK_KIND_CDC_INGEST, new byte[]{1})
+                .setCdcIngest(CdcIngestBinding.newBuilder().setSourceProvider("kafka")
+                        .setSourceIncarnation("original").setFormatId("canal-json").addRanges(range)).build();
+        var evidence = CdcEventTimeReport.newBuilder().setSourceProvider("kafka")
+                .setSourceIncarnation("original").setFormatId("canal-json")
+                .addRanges(CdcRangeEventTime.newBuilder().setRange(range)).build();
 
-        var report = TaskReport.parseFrom(WorkerTerminalTaskReports.workerExecuted(request));
+        var report = TaskReport.parseFrom(WorkerTerminalTaskReports.workerExecuted(request, evidence));
 
         assertThat(report.getAttempt()).isEqualTo(request.getAttempt());
         assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);
@@ -35,9 +46,10 @@ class WorkerTerminalExecutionDrainTest {
         assertThat(report.getCoverage().getCoverageRatio()).isEqualTo(1.0);
         assertThat(report.hasNativeTaskStats()).isFalse();
         assertThat(report.hasError()).isFalse();
+        assertThat(report.getCdcEventTime()).isEqualTo(evidence);
         assertThat(org.assertj.core.api.Assertions.catchThrowable(() ->
                 WorkerTerminalTaskReports.workerExecuted(request.toBuilder()
-                        .setTaskKind(TaskKind.TASK_KIND_READ).build())))
+                        .setTaskKind(TaskKind.TASK_KIND_READ).build(), evidence)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("CDC ingest");
     }

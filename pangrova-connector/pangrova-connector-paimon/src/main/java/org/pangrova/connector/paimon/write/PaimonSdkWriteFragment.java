@@ -122,7 +122,8 @@ public final class PaimonSdkWriteFragment {
 
     private static List<CommitMessage> readMessages(DataInputStream in, int version) throws IOException {
         var serializer = new CommitMessageSerializer();
-        // The original completion must identify the selected SDK wire, including zero messages.
+        // A completed fragment must carry the exact current SDK wire identity,
+        // even when its original, positive SDK completion contains zero messages.
         if (version != serializer.getVersion()) {
             throw new IllegalArgumentException("Unsupported Paimon SDK commit message serializer version: "
                     + version + " (required " + serializer.getVersion() + ")");

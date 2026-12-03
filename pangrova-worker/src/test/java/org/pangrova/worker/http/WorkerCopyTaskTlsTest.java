@@ -186,7 +186,8 @@ class WorkerCopyTaskTlsTest {
                 defaults.registrationRetryConfig(), "localhost", "test-secret",
                 defaults.shuffleMode(), defaults.cacheConfig(), "localhost",
                 defaults.shuffleAdvertisedHost(), defaults.nativeFunctionConfig(),
-                defaults.transportSecurityConfig(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                defaults.transportSecurityConfig(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                defaults.fileStorageConfig());
         try {
             WorkerHeartbeatBootstrap.register(config, refs);
             assertThat(registration.get()).isNotNull();

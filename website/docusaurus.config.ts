@@ -1,6 +1,7 @@
 import {themes as prismThemes} from 'prism-react-renderer';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+import publication from './docs-publication.json';
 
 const siteUrl = process.env.PANGROVA_SITE_URL ?? 'https://pangrova-io.github.io';
 const siteBaseUrl = process.env.PANGROVA_SITE_BASE_URL ?? '/pangrova/';
@@ -71,6 +72,8 @@ const config: Config = {
       {
         docs: {
           path: '../docs',
+          // Only intentionally registered public pages can be generated.
+          include: publication.pages.map((page) => page.path),
           sidebarPath: './sidebars.ts',
           showLastUpdateTime: true,
           showLastUpdateAuthor: true,
@@ -98,7 +101,7 @@ const config: Config = {
     docs: {
       sidebar: {
         hideable: true,
-        autoCollapseCategories: false,
+        autoCollapseCategories: true,
       },
     },
     tableOfContents: {
@@ -116,7 +119,25 @@ const config: Config = {
           type: 'docSidebar',
           sidebarId: 'docs',
           position: 'left',
-          label: 'Documentation',
+          label: 'Guides',
+        },
+        {
+          type: 'docSidebar',
+          sidebarId: 'reference',
+          position: 'left',
+          label: 'Reference',
+        },
+        {
+          type: 'docSidebar',
+          sidebarId: 'architecture',
+          position: 'left',
+          label: 'Architecture',
+        },
+        {
+          type: 'docSidebar',
+          sidebarId: 'contributing',
+          position: 'left',
+          label: 'Contribute',
         },
         {to: '/blog/', label: 'Blog', position: 'left'},
 
@@ -131,25 +152,30 @@ const config: Config = {
       style: 'dark',
       links: [
         {
-          title: 'Documentation',
+          title: 'Guides',
           items: [
-            {label: 'Getting Started', to: '/docs/getting-started/quickstart/'},
-            {label: 'SQL Reference', to: '/docs/sql-reference/queries/'},
-            {label: 'Architecture', to: '/docs/architecture/overview/'},
-          ],
-        },
-        {
-          title: 'Community',
-          items: [
-            {label: 'GitHub organization', href: 'https://github.com/pangrova-io'},
-            {label: 'Documentation', to: '/docs/'},
-          ],
-        },
-        {
-          title: 'Resources',
-          items: [
+            {label: 'Overview', to: '/docs/'},
             {label: 'Quickstart', to: '/docs/getting-started/quickstart/'},
+            {label: 'Deployment', to: '/docs/deployment/'},
+            {label: 'Operations', to: '/docs/operations/'},
+          ],
+        },
+        {
+          title: 'Reference',
+          items: [
+            {label: 'SQL Reference', to: '/docs/sql-reference/'},
+            {label: 'Data Types', to: '/docs/data-types/'},
+            {label: 'Configuration', to: '/docs/configuration/'},
+            {label: 'Architecture', to: '/docs/architecture/'},
+          ],
+        },
+        {
+          title: 'Project',
+          items: [
+            {label: 'Contribute', to: '/docs/contributing/developer-guide/'},
             {label: 'Roadmap', to: '/docs/getting-started/roadmap/'},
+            {label: 'Blog', to: '/blog/'},
+            {label: 'GitHub', href: 'https://github.com/pangrova-io/pangrova'},
           ],
         },
 

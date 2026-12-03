@@ -1,6 +1,7 @@
 package org.pangrova.coordination.api.membership;
 
 import org.pangrova.coordination.api.heartbeat.CacheCatalogSummary;
+import org.pangrova.common.file.StagePreparationCapability;
 
 import org.pangrova.common.api.annotation.Experimental;
 
@@ -35,9 +36,24 @@ public record WorkerSnapshot(
         int copyTaskTlsPort,
         String admissionDomainId,
         String incarnationId, WorkerShuffleDeployment shuffleDeployment,
-        boolean cdcIngestSupported
+        boolean cdcIngestSupported,
+        StagePreparationCapability stagePreparation
 ) {
     private static final int MAX_TCP_PORT = 65535;
+
+    /** Creates a snapshot for a Worker without an installed managed Stage owner. */
+    public WorkerSnapshot(String workerId, String host, int httpPort, int transportPort,
+                          int protocolVersion, String rackId, List<String> dataLocality,
+                          String memoryPressure, double cpuUtilization, int inFlightTaskCount,
+                          long availableMemoryBytes, long lastHeartbeatMs, long registeredAtMs,
+                          int resultServerPort, CacheCatalogSummary cacheSummary, String capabilityInventory,
+                          int copyTaskTlsPort, String admissionDomainId, String incarnationId,
+                          WorkerShuffleDeployment shuffleDeployment, boolean cdcIngestSupported) {
+        this(workerId, host, httpPort, transportPort, protocolVersion, rackId,
+                dataLocality, memoryPressure, cpuUtilization, inFlightTaskCount, availableMemoryBytes, lastHeartbeatMs,
+                registeredAtMs, resultServerPort, cacheSummary, capabilityInventory, copyTaskTlsPort,
+                admissionDomainId, incarnationId, shuffleDeployment, cdcIngestSupported, null);
+    }
 
     /** Creates a snapshot for a Worker that advertises only Native execution. */
     public WorkerSnapshot(String workerId, String host, int httpPort, int transportPort,
@@ -101,6 +117,9 @@ public record WorkerSnapshot(
         Objects.requireNonNull(memoryPressure, "memoryPressure must not be null");
         if (copyTaskTlsPort < 0 || copyTaskTlsPort > MAX_TCP_PORT) {
             throw new IllegalArgumentException("copyTaskTlsPort must be a valid optional TCP port");
+        }
+        if (stagePreparation != null && copyTaskTlsPort == 0) {
+            throw new IllegalArgumentException("Stage preparation requires a private COPY listener");
         }
         if (protocolVersion != 2) {
             throw new IllegalArgumentException("protocolVersion must equal canonical v2");

@@ -235,7 +235,7 @@ class IcebergStaticOverwriteScopeTest {
     }
 
     private DistributedWriteCommitContext context(IcebergOutputTableHandle output, List<byte[]> fragments) {
-        byte[] binding = IcebergWriteBindingFixtures.binding(output);
+        byte[] binding = IcebergCommitHandleFixtures.binding(output);
         var receipt = IcebergWriteReceiptFixtures.receipt();
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
                 "scope-replay", "scope-tenant", CATALOG, "db.events", output.writeMode(),

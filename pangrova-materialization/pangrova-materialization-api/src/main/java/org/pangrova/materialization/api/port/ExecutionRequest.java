@@ -1,9 +1,12 @@
 package org.pangrova.materialization.api.port;
 
+import java.util.List;
 import java.util.Map;
+import org.pangrova.connector.api.materialization.PinnedSource;
 import java.util.Optional;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
+import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.RefreshPlan;
 
@@ -20,13 +23,16 @@ import org.pangrova.materialization.api.domain.RefreshPlan;
  * @param capability internal write capability bound to the attempt
  * @param options connector and strategy options
  * @param plan resolved refresh plan producing the canonical SQL
+ * @param heldSources original physical holds consumed by the exact plan
+ * @param retainedRead explicit original role-owned member set, when enrolled
  */
 public record ExecutionRequest(
         RefreshAttempt attempt,
         DefinitionRevision definition,
         MaterializationWriteCapability capability,
         Map<String, String> options,
-        Optional<RefreshPlan> plan) {
+        Optional<RefreshPlan> plan, List<PinnedSource> heldSources,
+        Optional<MaterializationRetainedReadHolds> retainedRead) {
 
     public ExecutionRequest {
         if (attempt == null || definition == null || capability == null) {
@@ -45,6 +51,18 @@ public record ExecutionRequest(
             throw new IllegalArgumentException("write capability is bound to a different candidate table");
         }
         options = options == null ? Map.of() : Map.copyOf(options);
+        heldSources = List.copyOf(heldSources);
+        retainedRead = java.util.Objects.requireNonNull(retainedRead, "retainedRead");
+        if (retainedRead.isPresent()) {
+            retainedRead.orElseThrow().requireExecutionInput(attempt, heldSources);
+        } else {
+            for (var held : heldSources) {
+                if (!attempt.object().tenant().value().equals(held.tenant())
+                        || !attempt.id().value().toString().equals(held.pinOwner())) {
+                    throw new IllegalArgumentException("Execution input hold belongs to a different attempt");
+                }
+            }
+        }
         plan = plan == null ? Optional.empty() : plan;
         plan.ifPresent(resolved -> {
             if (!resolved.kind().equals(attempt.refreshKind())) {
@@ -53,4 +71,5 @@ public record ExecutionRequest(
             }
         });
     }
+
 }

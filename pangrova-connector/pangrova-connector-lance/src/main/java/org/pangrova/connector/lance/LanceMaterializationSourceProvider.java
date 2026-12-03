@@ -1,7 +1,13 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.materialization.ChangeProof;
 import org.pangrova.connector.api.enums.ChangeSetMode;
@@ -22,10 +28,10 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 /**
  * Lance materialization source contract.
  *
- * <p>An accepted Lance version is immutable authority state: publications and
- * their manifests are retained after the head advances, so a pin needs no
- * physical tag. Version {@code 0} is the empty incarnation and has no accepted
- * publication, therefore it cannot be planned as a source snapshot.</p>
+ * <p>Every new hold names an exact accepted membership and has an independent
+ * durable owner in the managed source authority. Numeric versions alone are
+ * not immutable across table incarnations. Version {@code 0} has no accepted
+ * publication. Physical CTAS dispatch requires a separate protected-source qualification.</p>
  *
  * <p>Lance does not expose an append-only proof over the write journal, so this
  * provider declares no change-set capability and fails closed instead of
@@ -34,6 +40,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public final class LanceMaterializationSourceProvider implements SourceProvider {
 
     private static final String CONNECTOR_ID = "lance";
+    private static final String SCHEMA_PREFIX = "lance-schema:";
 
     private final String catalogName;
     private final LanceCatalogStore store;
@@ -73,27 +80,72 @@ public final class LanceMaterializationSourceProvider implements SourceProvider 
         requireSource(source);
         requireText(tenant, "tenant");
         requireText(policyFingerprint, "policyFingerprint");
-        long version = parseVersion(snapshotToken, source);
+        requireText(snapshotToken, "snapshotToken");
+        boolean exact = LanceRetainedSnapshotToken.retained(snapshotToken);
+        long version = exact ? token(snapshotToken).version() : parseVersion(snapshotToken, source);
         LanceCatalogStore.Snapshot snapshot = loadExact(source, tenant, version);
-        return new SourceSnapshotRef(CONNECTOR_ID, Long.toString(version),
+        var selected = LanceRetainedSnapshotToken.from(snapshot.reference());
+        if (exact && !selected.value().equals(snapshotToken)) throw unavailable(source, version);
+        return describe(snapshot, policyFingerprint);
+    }
+
+    @Override
+    public SourceSnapshotRef describeSelected(SourceRef source, String tenant, ConnectorReadSelection selected,
+            String policyFingerprint) {
+        requireSource(source);
+        requireText(tenant, "tenant");
+        requireText(policyFingerprint, "policyFingerprint");
+        if (selected.state() != ReadSnapshotState.SNAPSHOT || !(selected.handle() instanceof LanceTableHandle table)
+                || !catalogName.equals(table.catalog()) || !tenant.equals(table.tenantId())
+                || !new SchemaTableName(source.schema(), source.table()).equals(table.table())
+                || table.version() != selected.snapshotId().orElse(-1L)) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Lance planner selection lacks an exact accepted source");
+        }
+        LanceCatalogStore.Snapshot accepted;
+        try {
+            // The already-bound physical selector, not a fresh logical-name lookup.
+            accepted = store.loadSnapshot(table);
+        } catch (IllegalStateException | SecurityException failure) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Lance selected incarnation is unavailable", failure);
+        }
+        if (!LanceRetainedSnapshotToken.from(accepted.reference()).readIdentity().equals(selected.sourceIdentity())
+                || !table.tableIdentity().equals(accepted.table().tableIdentity())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Lance planner selection differs from the accepted publication");
+        }
+        return describe(accepted, policyFingerprint);
+    }
+
+    private static SourceSnapshotRef describe(LanceCatalogStore.Snapshot snapshot, String policyFingerprint) {
+        return new SourceSnapshotRef(CONNECTOR_ID, LanceRetainedSnapshotToken.from(snapshot.reference()).value(),
                 schemaFingerprint(snapshot.table()), policyFingerprint, Instant.now(), true);
     }
 
     @Override
-    public PinnedSource pin(SourceRef source, String tenant, SourceSnapshotRef expected,
-            String pinOwner) {
+    public PinnedSource pin(SourceRef source, String tenant, SourceSnapshotRef expected, String pinOwner) {
         requireSource(source);
         requireText(tenant, "tenant");
         requireText(pinOwner, "pinOwner");
-        requireExpected(source, expected);
-        long version = parseVersion(expected.snapshotToken(), source);
-        LanceCatalogStore.Snapshot snapshot = loadExact(source, tenant, version);
-        String actualSchema = schemaFingerprint(snapshot.table());
-        if (!actualSchema.equals(expected.schemaFingerprint())) {
-            throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.SHAPE_MISMATCH,
-                    "Lance source " + source.canonicalName()
-                            + " changed schema since planning");
+        requireExpected(expected);
+        if (!expected.pinnable()) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Lance snapshot is not pinnable");
+        }
+        var identity = proof(expected);
+        try {
+            var retained = store.retentionAuthority().pinRetainedSnapshot(
+                    key(source, tenant), identity, owner(pinOwner));
+            if (!identity.equals(SourceRetentionIdentity.from(retained.reference()))) {
+                throw new IllegalStateException("Retained Lance authority returned another accepted membership");
+            }
+        } catch (UnsupportedOperationException failure) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Lance exact retained ownership is unsupported", failure);
+        } catch (IllegalStateException | SecurityException failure) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Lance exact retained publication is unavailable", failure);
         }
         return new PinnedSource(tenant, source, expected, pinOwner);
     }
@@ -106,7 +158,7 @@ public final class LanceMaterializationSourceProvider implements SourceProvider 
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
         SourceRef source = plan == null ? null : plan.source();
         ChangeSetMode mode = plan == null ? null : plan.mode();
         requireSource(source);
@@ -119,8 +171,45 @@ public final class LanceMaterializationSourceProvider implements SourceProvider 
             throw new IllegalArgumentException("pinned must not be null");
         }
         requireSource(pinned.source());
-        // Accepted versions are retained by the source authority for the life
-        // of the table incarnation; there is no separate physical hold.
+        // Historical numeric records predate this exact-owner contract and never acquired a physical hold.
+        // Their sweep is explicitly legacy-only; they cannot acquire or resolve a hold on a replacement table.
+        if (LanceRetainedSnapshotToken.legacyNumeric(pinned.snapshot().snapshotToken())) return;
+        var identity = proof(pinned.snapshot());
+        try {
+            store.retentionAuthority().unpinRetainedSnapshot(key(pinned.source(), pinned.tenant()), identity,
+                    owner(pinned.pinOwner()));
+        } catch (IllegalStateException | SecurityException failure) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Lance retained owner release is unconfirmed", failure);
+        }
+    }
+
+    private static SourceTableKey key(SourceRef source, String tenant) {
+        return new SourceTableKey(tenant, new SchemaTableName(source.schema(), source.table()));
+    }
+
+    private static SnapshotPinOwner owner(String pinOwner) {
+        return new SnapshotPinOwner("materialization-attempt:" + Sha256Digests.sha256Hex(pinOwner), 0, "source-v1");
+    }
+
+    private static SourceRetentionIdentity proof(SourceSnapshotRef expected) {
+        var token = token(expected.snapshotToken());
+        String schema = expected.schemaFingerprint();
+        if (!schema.startsWith(SCHEMA_PREFIX)
+                || !Sha256Digests.isSha256Hex(schema.substring(SCHEMA_PREFIX.length()))) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
+                    "Lance retained snapshot requires its exact schema fingerprint");
+        }
+        return token.proof(schema.substring(SCHEMA_PREFIX.length()));
+    }
+
+    private static LanceRetainedSnapshotToken token(String value) {
+        try {
+            return LanceRetainedSnapshotToken.parse(value);
+        } catch (IllegalArgumentException failure) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Lance snapshot lacks an exact accepted-publication token", failure);
+        }
     }
 
     private LanceCatalogStore.Snapshot loadExact(SourceRef source, String tenant, long version) {
@@ -162,7 +251,7 @@ public final class LanceMaterializationSourceProvider implements SourceProvider 
                     "Invalid Lance snapshot token for " + source.canonicalName()
                             + ": " + token, invalid);
         }
-        if (version <= 0) {
+        if (version <= 0 || !Long.toString(version).equals(token)) {
             throw unavailable(source, version);
         }
         return version;
@@ -196,7 +285,7 @@ public final class LanceMaterializationSourceProvider implements SourceProvider 
         }
     }
 
-    private static void requireExpected(SourceRef source, SourceSnapshotRef expected) {
+    private static void requireExpected(SourceSnapshotRef expected) {
         if (expected == null) {
             throw new IllegalArgumentException("expected snapshot must not be null");
         }
@@ -207,6 +296,6 @@ public final class LanceMaterializationSourceProvider implements SourceProvider 
     }
 
     private static String schemaFingerprint(LanceTableHandle table) {
-        return "lance-schema:" + HexFormat.of().formatHex(table.schemaFence());
+        return SCHEMA_PREFIX + HexFormat.of().formatHex(table.schemaFence());
     }
 }

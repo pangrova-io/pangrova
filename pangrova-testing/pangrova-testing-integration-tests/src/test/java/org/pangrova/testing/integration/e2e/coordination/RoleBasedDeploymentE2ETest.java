@@ -200,7 +200,7 @@ class RoleBasedDeploymentE2ETest extends SqlE2ETestBase {
 
             // The bootstrap code uses config.role().isMaintenance() to gate:
             //   - startStreamingBootstrap()
-            //   - moduleWiring.startStreaming()
+            //   - moduleBootstrap.startStreaming()
             //   - startIndexing()
             //   - wireStreamingHaCallbacks()
             // MAINTENANCE role must pass these gates.

@@ -57,7 +57,8 @@ public final class TestCatalogRegistrar {
         }
     }
 
-    private static void register(CatalogRegistry registry, ConnectorTestConfig config) {
+    /** Registers the deployment ahead of provider-owned schema provisioning. */
+    public static void register(CatalogRegistry registry, ConnectorTestConfig config) {
         CatalogDescriptor descriptor = new CatalogDescriptor(
                 config.catalogName(),
                 CatalogType.CONNECTOR,
@@ -66,6 +67,13 @@ public final class TestCatalogRegistrar {
                 config.properties(),
                 "E2E test catalog: " + config.connectorType(),
                 Set.of());
+        var existing = registry.getCatalogDescriptor(descriptor.name());
+        if (existing.isPresent()) {
+            if (!descriptor.sameDefinition(existing.orElseThrow())) {
+                throw new IllegalStateException("Test catalog configuration differs: " + descriptor.name());
+            }
+            return;
+        }
         registry.register(descriptor);
         LOG.info("Registered test catalog '{}' (type={})",
                 config.catalogName(), config.connectorType());

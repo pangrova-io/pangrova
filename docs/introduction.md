@@ -1,86 +1,97 @@
 ---
-title: "Introduction"
-description: "Explore Pangrova, an extensible open-source distributed SQL engine for open lakehouses, with Calcite planning, Velox execution, Arrow exchange, and AI SQL primitives."
+title: "Overview"
+description: "Start using Pangrova, the open-source distributed SQL engine for open lakehouses. Find deployment, connectivity, storage, analytics, reference, and operations guides."
 slug: /
 ---
 
-# Introduction
+# Overview {#introduction}
 
-Pangrova is an **open-source distributed SQL query engine for open lakehouses**.
-It queries existing lake tables for relational analytics and data processing,
-with SQL primitives for vector search, full-text retrieval, and AI model invocation.
+Pangrova is an **open-source distributed SQL engine for open lakehouses**. It
+queries existing Apache Iceberg and Apache Paimon tables and supports managed
+Lance datasets, subject to each connector's capabilities. Apache Calcite plans
+SQL; C++20 Workers execute vectorized fragments with Velox and exchange
+columnar data over Arrow Flight.
 
-Built-in connectors currently support **Apache Iceberg**, **Apache Paimon**, and managed
-**Lance** datasets. The pluggable **Connector SPI** provides the extension point for
-additional table formats and data sources.
-
-The engine combines **Apache Calcite** for SQL planning and optimization, **Velox** for C++20
-vectorized execution, and **Apache Arrow** for columnar interoperability and Flight transport.
-Java coordinates queries and metadata; Native Workers execute relational processing through JNI.
-CLI, JDBC, and REST clients provide entry points for developers and data applications.
-
-The product direction is to reuse existing Iceberg / Paimon assets while reducing full-dataset
-copies, application-side result integration, and duplicated governance. Derived indexes, caches,
-and embeddings may still be needed, and actual benefits require workload measurements.
-
-## Problems and Audience
-
-Pangrova targets enterprise data platform teams already using Iceberg / Paimon, AI and knowledge
-platform teams whose retrieval needs business filters and permissions, and software integrators
-building deployments they operate. These are suggested customer profiles, not deployed-customer claims.
-
-The strongest use case to validate is business-constrained retrieval over existing lakehouse data,
-combined with relational analysis. Initial adoption should use a bounded proof of concept with real
-SQL, data, correctness expectations, and a baseline from the existing system.
-
-Read the [project positioning guide](getting-started/project-positioning.md) for the core
-problems, advantages, customer priorities, example scenarios, and competitive context.
-
-## Key Capabilities
-
-- **Lakehouse connectors** — access Apache Iceberg and Apache Paimon through a
-  multi-catalog model, subject to each connector's supported table and file features.
-- **Distributed execution** — a Coordinator plans and schedules queries;
-  Workers execute vectorized fragments with adaptive memory management and spilling.
-- **AI SQL components** — `VECTOR` and `FILE` types, model functions, and retrieval/index
-  implementations; provider modalities, ANN routing, filters, and hybrid queries require
-  validation of the exact execution path.
-- **Indexing components** — data-skipping, lookup, full-text, containment, spatial, and vector
-  implementations with per-type constraints and publication requirements.
-- **Data versioning** — time travel, branches and tags, snapshot metadata, and
-  incremental reads on top of the table format's snapshot model.
-- **Operational components** — high availability, resource queues, multi-tenancy,
-  security, metrics, tracing, and logging, with constraints documented per subsystem.
-
-The presence of syntax or an SPI does not by itself mean a feature is end-to-end ready.
-Statement and subsystem pages call out connector requirements, runtime dependencies, and
-known maturity limits where they apply. Overall production qualification remains open; component
-test results do not establish complete distributed recovery or release qualification. Comparative
-speedups, cost reductions, PB-scale capacity, and semantic-cache hit-rate gains are not established
-by a qualified performance baseline. Complete Feature Store, training-dataset services,
-qualified dynamic-table refresh, and materialized-view lifecycle support remain development
-or qualification work.
+Use Pangrova as the data and query foundation for analytics and multimodal
+applications. Application-specific model orchestration and training remain
+outside that foundation. See the [project positioning guide](getting-started/project-positioning.md)
+for use cases and current maturity, and the [product boundary](architecture/product-boundary.md)
+for storage ownership and external integration responsibilities.
 
 ## Explore the documentation
 
+Start with a deployment, connect a client, or find the task you want to complete.
+
+<div class="docs-card-grid docs-card-grid--featured">
+  <a class="docs-card docs-card--featured" href="getting-started/quickstart/"><strong>Run your first query <span aria-hidden="true">→</span></strong><span>Build from source, start a standalone Coordinator and Worker, and execute SQL.</span></a>
+  <a class="docs-card" href="deployment/"><strong>Deploy Pangrova <span aria-hidden="true">→</span></strong><span>Plan a self-hosted deployment with Docker, Helm / Kubernetes, or distributed components.</span></a>
+</div>
+
+### Work with your data
+
 <div class="docs-card-grid">
-  <a class="docs-card" href="getting-started/quickstart/"><strong>Quickstart</strong><span>Build from source, launch a standalone cluster, and run the first query.</span></a>
-  <a class="docs-card" href="getting-started/connectors/lance/"><strong>Lance connector</strong><span>Managed datasets, warehouse rules, snapshots, writes, and limits.</span></a>
-  <a class="docs-card" href="architecture/overview/"><strong>Architecture</strong><span>Component ownership, execution boundaries, and protocol mapping.</span></a>
-  <a class="docs-card" href="sql-reference/"><strong>SQL reference</strong><span>Supported syntax, execution constraints, and connector requirements.</span></a>
-  <a class="docs-card" href="data-types/numeric/boolean/"><strong>Data types</strong><span>Numeric, string, temporal, complex, AI-native, spatial, and binary types.</span></a>
-  <a class="docs-card" href="indexing/index-ddl/"><strong>Indexing</strong><span>Index DDL plus skipping, lookup, full-text, containment, spatial, and vector guides.</span></a>
-  <a class="docs-card" href="configuration/"><strong>Configuration</strong><span>Typed configuration model and the per-component key reference.</span></a>
-  <a class="docs-card" href="deployment/planning/"><strong>Deployment</strong><span>Docker, Helm/Kubernetes, distributed deployment, and the production checklist.</span></a>
-  <a class="docs-card" href="operations/"><strong>Operations</strong><span>Day-2 operations, game days, and failure-recovery runbooks.</span></a>
-  <a class="docs-card" href="contributing/developer-guide/"><strong>Developer guide</strong><span>Local setup, module development, and connector development.</span></a>
-  <a class="docs-card" href="getting-started/roadmap/"><strong>Roadmap</strong><span>Development priorities and open engineering items.</span></a>
-  <a class="docs-card" href="getting-started/project-positioning/"><strong>Positioning</strong><span>Core problems, target customers, advantages, and maturity boundaries.</span></a>
+  <a class="docs-card" href="getting-started/connectors/"><strong>Catalogs &amp; storage</strong><span>Connect Iceberg, Paimon, and Lance. Choose a supported warehouse backend.</span></a>
+  <a class="docs-card" href="guides/data-management/"><strong>Load &amp; manage data</strong><span>Register tables, write data, access Stage and Volume files, and maintain snapshots.</span></a>
+  <a class="docs-card" href="guides/analytics-and-retrieval/"><strong>Analytics &amp; multimodal data</strong><span>Run SQL; work with FILE references, vectors, and supported retrieval paths.</span></a>
+  <a class="docs-card" href="guides/performance/"><strong>Performance optimization</strong><span>Inspect query plans, select indexes, configure resources, and measure results.</span></a>
+  <a class="docs-card" href="configuration/security/"><strong>Security &amp; reliability</strong><span>Configure authentication and access control, and review the supported security model.</span></a>
+  <a class="docs-card" href="operations/"><strong>Operations &amp; troubleshooting</strong><span>Observe deployments, follow day-2 procedures, and use failure-recovery runbooks.</span></a>
 </div>
 
 ## Clients
 
-Connect from Java with the [JDBC driver](getting-started/clients/jdbc.md), from any
-language through the [REST API](getting-started/clients/rest-api.md), integrate
-catalog tooling through the [REST Catalog API](getting-started/clients/rest-catalog-api.md),
-or work interactively with the [CLI](getting-started/clients/cli.md).
+Choose the interface for your application. All paths use the configured
+Pangrova service and its authorization boundaries.
+
+<div class="docs-card-grid">
+  <a class="docs-card" href="getting-started/clients/cli/"><strong>CLI</strong><span>Explore catalogs and run SQL interactively.</span></a>
+  <a class="docs-card" href="getting-started/clients/jdbc/"><strong>JDBC</strong><span>Connect Java applications and JDBC-compatible tools.</span></a>
+  <a class="docs-card" href="getting-started/clients/python/"><strong>Python SDK</strong><span>Install from source; submit authenticated SQL, stream Arrow batches, and read governed data.</span></a>
+  <a class="docs-card" href="getting-started/clients/rest-api/"><strong>REST API</strong><span>Submit queries, observe execution, and use the documented HTTP and Flight interfaces.</span></a>
+  <a class="docs-card" href="getting-started/clients/rest-catalog-api/"><strong>REST Catalog API</strong><span>Integrate supported catalog operations with external tooling.</span></a>
+</div>
+
+See the [CLI Demo](getting-started/clients/cli-demo.mdx) for a short recorded
+example of the interactive workflow.
+
+## Key Capabilities
+
+- **Open table formats:** Iceberg, Paimon, and managed Lance through a pluggable
+  Connector SPI. Check each connector's table, file, write, and versioning limits.
+- **Native execution:** Calcite planning, vectorized Velox execution, Arrow data
+  exchange, resource management, and spilling.
+- **Analytics and retrieval:** relational SQL, `VECTOR` and `FILE` types, and
+  data-skipping, lookup, spatial, full-text, and vector index implementations.
+- **Versioned data and governance:** format-specific snapshots, branches and tags,
+  authentication, authorization, lineage, and operational controls.
+
+> **Support boundary.** Syntax, an SPI, or a component test alone do not establish
+> end-to-end support. Review each feature's connector, runtime, and maturity
+> constraints. The Python SDK and bounded Dataset snapshot/materialized read
+> contracts are development cohorts; complete connector parity, independent
+> distributed delivery, resumable snapshot cursors, dynamic-table refresh and
+> materialized-view lifecycles require additional qualification. Model serving,
+> training and online feature serving are outside the product scope. Overall
+> production and comparative performance qualification
+> remain open; see the [roadmap](getting-started/roadmap.md).
+
+### Reference and architecture
+
+<div class="docs-card-grid">
+  <a class="docs-card" href="sql-reference/"><strong>SQL reference</strong><span>Statement contracts, functions, execution constraints, and examples.</span></a>
+  <a class="docs-card" href="data-types/"><strong>Data types</strong><span>Type syntax, storage mapping, and connector boundaries.</span></a>
+  <a class="docs-card" href="configuration/"><strong>Configuration reference</strong><span>Component settings, resource limits, security, and key definitions.</span></a>
+  <a class="docs-card" href="architecture/"><strong>How Pangrova works</strong><span>System architecture, data ownership, native execution, and design invariants.</span></a>
+  <a class="docs-card" href="contributing/developer-guide/"><strong>Contribute</strong><span>Build the project, run tests, and develop connectors and engine components.</span></a>
+  <a class="docs-card" href="getting-started/roadmap/"><strong>Roadmap</strong><span>Development priorities and outstanding qualification work.</span></a>
+</div>
+
+## Problems and Audience
+
+Pangrova is intended for data platform teams using open lakehouse formats,
+applications that combine relational filters with retrieval, and integrators
+operating their own deployments. Start with a bounded proof of concept using
+your real data, correctness expectations, and baseline workload. Review the
+[project positioning guide](getting-started/project-positioning.md) and
+[production checklist](deployment/production-checklist.md) before deciding
+whether a deployment is ready for your use case.

@@ -8,6 +8,7 @@ import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.v2.IcebergReadMode;
 
 import java.util.List;
 import java.util.Map;
@@ -39,10 +40,24 @@ class IndexRangeEvaluationTest {
         assertThat(kept.get(2)).isSameAs(differentSnapshot);
     }
 
+    @Test
+    void conflictingInnerSnapshotCannotBorrowAnotherRangesEvaluation() {
+        var first = range("17", "kept", 0);
+        var conflicting = (CanonicalConnectorSplit) () -> ((CanonicalConnectorSplit) range("17", "kept", 100))
+                .toDataSplit().toBuilder().setFileDetail(FileSplitDetail.newBuilder()
+                        .setIceberg(IcebergSplitDetail.newBuilder().setSnapshotId(18)
+                                .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT))).build();
+        assertThat(IndexAwareSplitFetcher.filterByDataObject(List.of(first, conflicting), SOURCE, representatives -> {
+            assertThat(representatives).containsExactly(first, conflicting);
+            return representatives;
+        })).containsExactly(first, conflicting);
+    }
+
     private static ConnectorSplit range(String snapshot, String file, long start) {
-        return (CanonicalConnectorSplit) () -> DataSplit.newBuilder().setSourceId(SOURCE)
+        return (CanonicalConnectorSplit) () -> DataSplit.newBuilder().setConnectorId("iceberg").setSourceId(SOURCE)
                 .setSourceSnapshot(snapshot).setDataObjectId(file).setStartOffset(start).setLength(100)
-                .setFileDetail(FileSplitDetail.newBuilder().setIceberg(IcebergSplitDetail.getDefaultInstance()))
+                .setFileDetail(FileSplitDetail.newBuilder().setIceberg(IcebergSplitDetail.newBuilder().setSnapshotId(Long.parseLong(snapshot))
+                        .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)))
                 .build();
     }
 }

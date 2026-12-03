@@ -6,6 +6,7 @@ import org.pangrova.generation.publication.enums.GenerationSourceCoverage;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.generation.api.output.GenerationOutputFormat;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationSplit;
@@ -75,6 +76,11 @@ public final class PublishedGenerationBindingResolver {
             return Optional.empty();
         }
         PublishedGenerationBindingValidator.validateManifest(intent, manifest);
+        // Optional consumers must establish their exact selected dependency
+        // before interpreting a historical artifact's format or loading ranges.
+        if (intent.expectedDependencies().filter(expected -> !expected.equals(manifest.dependencySet())).isPresent()) {
+            return Optional.empty();
+        }
         GenerationOutputFormat contract = PublishedGenerationBindingValidator.requireFormatContract(
                 manifest.formatId(), manifest.artifactType());
         long publishedSourceRoles = contract.sourceMapRoles().values().stream()
@@ -343,7 +349,8 @@ public final class PublishedGenerationBindingResolver {
             String generation,
             String sourceId,
             String sourceSnapshot,
-            GenerationSourceCoverage coverage) {
+            GenerationSourceCoverage coverage,
+            Optional<GenerationDependencySet> expectedDependencies) {
 
         public GenerationResolutionIntent {
             requireText(tenantId, "tenantId");
@@ -353,6 +360,7 @@ public final class PublishedGenerationBindingResolver {
             requireText(sourceId, "sourceId");
             requireText(sourceSnapshot, "sourceSnapshot");
             Objects.requireNonNull(coverage, "coverage");
+            Objects.requireNonNull(expectedDependencies, "expectedDependencies");
         }
     }
 }

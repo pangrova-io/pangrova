@@ -11,12 +11,16 @@
 #include <cstdio>
 #include <fstream>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unistd.h>
 #include <vector>
 
 #include "engine/delete/io/DeleteFileReader.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/velox/connector/MetadataReadContext.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "jni/RuntimeInitializer.h"
 #include "TestMemoryHelper.h"
@@ -112,6 +116,113 @@ TEST(DeleteFileReaderTest, ReadPositionsNonExistentFileReturnsEmpty) {
 #endif
 }
 
+void writeParquet(
+    const std::string& path, const facebook::velox::RowVectorPtr& rows,
+    facebook::velox::memory::MemoryPool& root, facebook::velox::memory::MemoryPool& pool) {
+  namespace sdk = facebook::velox;
+  auto config = std::make_shared<const sdk::config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  sdk::parquet::WriterOptions options;
+  options.memoryPool = &root;
+  sdk::dwio::common::FileSink::Options sinkOptions{
+      .connectorProperties = config, .pool = &pool};
+  sdk::parquet::Writer writer(
+      std::make_unique<sdk::dwio::common::LocalFileSink>(path, sinkOptions), options, rows->rowType());
+  writer.write(rows);
+  writer.close();
+}
+
+TEST(DeleteFileReaderTest, ScopedPositionDeleteUsesRetainedMemoryPool) {
+  namespace sdk = facebook::velox;
+  auto root = pangrova::test::testRootPool("PositionDeleteMemoryFixture");
+  auto pool = root->addLeafChild("parquet");
+  sdk::test::VectorMaker maker(pool.get());
+  char temp[] = "/tmp/pangrova_position_delete_memory_XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  const auto dataPath = (directory / "data.parquet").string();
+  const auto deletePath = (directory / "delete.parquet").string();
+  writeParquet(deletePath, maker.rowVector({"file_path", "pos"}, {
+      maker.flatVector<sdk::StringView>({sdk::StringView(dataPath)}), maker.flatVector<int64_t>({1})}),
+      *root, *pool);
+
+  // Standalone position-delete inspection remains an explicit route. A live
+  // decoder must retain its admitted pool, rather than allocate via that route.
+  const std::vector<int64_t> expectedPositions{1};
+  EXPECT_EQ(DeleteFileReader::readPositions(deletePath, dataPath), expectedPositions);
+  auto taskRoot = pangrova::test::testRootPool("PositionDeleteScopedDecode");
+  auto decoder = taskRoot->addLeafChild("delete-decode");
+  auto readOwner = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  std::weak_ptr<sdk::memory::MemoryPool> retained = decoder;
+  {
+    pangrova::velox::MetadataReadContext reads(readOwner, {}, nullptr, decoder);
+    EXPECT_EQ(&reads.requireMemoryPool(), decoder.get());
+    decoder.reset();
+    EXPECT_FALSE(retained.expired());
+    EXPECT_EQ(DeleteFileReader::readPositions(deletePath, dataPath, &reads), expectedPositions);
+    EXPECT_GT(readOwner->requestedBytes(), 0);
+    EXPECT_EQ(readOwner->activeReads(), 0);
+    auto live = retained.lock();
+    ASSERT_NE(live, nullptr);
+    EXPECT_EQ(live->usedBytes(), 0);
+  }
+  EXPECT_TRUE(retained.expired());
+
+  auto rejectedOwner = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  pangrova::velox::MetadataReadContext missingPool(rejectedOwner, {});
+  EXPECT_THROW(DeleteFileReader::readPositions(deletePath, dataPath, &missingPool),
+      std::invalid_argument);
+  EXPECT_EQ(rejectedOwner->snapshot().metadata_calls, 0);
+  EXPECT_EQ(rejectedOwner->requestedBytes(), 0);
+  EXPECT_EQ(rejectedOwner->activeReads(), 0);
+
+  auto cancelledPool = taskRoot->addLeafChild("cancelled-delete-decode");
+  folly::CancellationSource cancelled;
+  cancelled.requestCancellation();
+  pangrova::velox::MetadataReadContext cancelledReads(
+      rejectedOwner, cancelled.getToken(), nullptr, cancelledPool);
+  EXPECT_THROW(DeleteFileReader::readPositions(deletePath, dataPath, &cancelledReads),
+      std::runtime_error);
+  EXPECT_EQ(rejectedOwner->snapshot().metadata_calls, 0);
+  EXPECT_EQ(rejectedOwner->activeReads(), 0);
+  EXPECT_EQ(cancelledPool->usedBytes(), 0);
+
+  const auto wideDeletePath = (directory / "wide-delete.parquet").string();
+  std::vector<std::string> paths;
+  paths.reserve(4096);
+  for (int64_t i = 0; i < 4096; ++i) {
+    paths.push_back(directory.string() + "/" + std::string(96, 'a') + "/" +
+        std::string(96, 'b') + "/" + std::string(96, 'c') + "/" + std::to_string(i) + ".parquet");
+  }
+  std::vector<sdk::StringView> pathViews;
+  pathViews.reserve(paths.size());
+  for (const auto& pathValue : paths) pathViews.emplace_back(pathValue);
+  pathViews[0] = sdk::StringView(dataPath);
+  std::vector<int64_t> positions(paths.size(), 1);
+  writeParquet(wideDeletePath, maker.rowVector({"file_path", "pos"}, {
+      maker.flatVector<sdk::StringView>(pathViews), maker.flatVector<int64_t>(positions)}),
+      *root, *pool);
+  auto wideOwner = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  auto widePool = taskRoot->addLeafChild("wide-delete-decode");
+  pangrova::velox::MetadataReadContext wideReads(wideOwner, {}, nullptr, widePool);
+  EXPECT_EQ(DeleteFileReader::readPositions(wideDeletePath, dataPath, &wideReads), expectedPositions);
+  EXPECT_EQ(widePool->usedBytes(), 0);
+  auto cappedRoot = pangrova::test::testMemoryManager()->addRootPool(
+      "PositionDeleteCappedDecode", 1 << 20);
+  auto cappedPool = cappedRoot->addLeafChild("delete-decode");
+  auto cappedOwner = std::make_shared<resource::TaskObjectReadBudget>(
+      std::numeric_limits<uint64_t>::max());
+  pangrova::velox::MetadataReadContext cappedReads(cappedOwner, {}, nullptr, cappedPool);
+  EXPECT_THROW(DeleteFileReader::readPositions(wideDeletePath, dataPath, &cappedReads), std::exception);
+  EXPECT_GT(cappedOwner->snapshot().metadata_calls, 0);
+  EXPECT_EQ(cappedPool->usedBytes(), 0);
+  EXPECT_EQ(cappedOwner->activeReads(), 0);
+}
+
 TEST(DeleteFileReaderTest, ScanKeepsPhysicalPositionsBeforePredicateFiltering) {
   namespace sdk = facebook::velox;
   auto root = pangrova::test::testRootPool("PositionDeleteScan");
@@ -123,22 +234,11 @@ TEST(DeleteFileReaderTest, ScanKeepsPhysicalPositionsBeforePredicateFiltering) {
   auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
   const auto dataPath = (directory / "data.parquet").string();
   const auto deletePath = (directory / "delete.parquet").string();
-  auto write = [&](const std::string& path, const sdk::RowVectorPtr& rows) {
-    auto config = std::make_shared<const sdk::config::ConfigBase>(
-        std::unordered_map<std::string, std::string>{});
-    sdk::parquet::WriterOptions options;
-    options.memoryPool = root.get();
-    sdk::dwio::common::FileSink::Options sinkOptions{
-        .connectorProperties = config, .pool = pool.get()};
-    sdk::parquet::Writer writer(
-        std::make_unique<sdk::dwio::common::LocalFileSink>(path, sinkOptions), options, rows->rowType());
-    writer.write(rows);
-    writer.close();
-  };
   auto data = maker.rowVector({"id"}, {maker.flatVector<int64_t>({4, 42, 44})});
-  write(dataPath, data);
-  write(deletePath, maker.rowVector({"file_path", "pos"}, {
-      maker.flatVector<sdk::StringView>({sdk::StringView(dataPath)}), maker.flatVector<int64_t>({1})}));
+  writeParquet(dataPath, data, *root, *pool);
+  writeParquet(deletePath, maker.rowVector({"file_path", "pos"}, {
+      maker.flatVector<sdk::StringView>({sdk::StringView(dataPath)}), maker.flatVector<int64_t>({1})}),
+      *root, *pool);
 
   auto filter = std::make_shared<sdk::core::CallTypedExpr>(sdk::BOOLEAN(),
       std::vector<sdk::core::TypedExprPtr>{

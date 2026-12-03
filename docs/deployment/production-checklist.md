@@ -46,7 +46,7 @@ Work through each section in order. Check off each item before proceeding to the
   sysctl -w net.ipv4.tcp_keepalive_intvl=10
   sysctl -w net.ipv4.tcp_keepalive_probes=6
   ```
-- [ ] NTP / Chrony configured; clock drift < 100 ms across all nodes
+- [ ] NTP / Chrony configured; clock discipline verified across all nodes; REMOTE shuffle requires its stricter documented clock budget
   ```bash
   chronyc tracking | grep "System time"
   ```
@@ -87,16 +87,10 @@ Work through each section in order. Check off each item before proceeding to the
 ## Phase 2 — Database (State Store and Metadata)
 
 - [ ] PostgreSQL ≥ 14 running and accessible from all Coordinator nodes
-- [ ] Dedicated databases created:
+- [ ] Dedicated metadata database and login created. The service must have schema/migration rights within that database (including on PostgreSQL 16+). A dedicated owner is one supported provisioning pattern:
   ```sql
-  CREATE DATABASE pangrova_meta;
-  ```
-- [ ] `pangrova` database user created with limited privileges:
-  ```sql
-  CREATE USER pangrova WITH PASSWORD '...';
-  GRANT CONNECT ON DATABASE pangrova_meta TO pangrova;
-  -- Grant DDL rights for schema creation on first startup:
-  GRANT CREATE ON DATABASE pangrova_meta TO pangrova;
+  CREATE ROLE pangrova LOGIN PASSWORD '<strong-password>';
+  CREATE DATABASE pangrova_meta OWNER pangrova;
   ```
 - [ ] Database connection string verified from each Coordinator:
   ```bash
@@ -139,7 +133,7 @@ Coordinator port into a TLS endpoint.
     openssl rand -base64 48
     ```
   - [ ] IdP client credentials (OAuth2 client ID/secret or LDAP bind DN) if `security.auth.type` is enabled
-  - [ ] Object store credentials injected as environment variables (`AWS_*`, `ALIBABA_CLOUD_*`, `MINIO_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `AZURE_*` — per your storage)
+  - [ ] Object store credentials injected through the selected qualified provider's documented secret contract (S3 or OSS, including separately qualified S3-compatible endpoints). Other SDK credential variables alone do not establish a supported deployment.
 - [ ] Secrets injected as environment variables at runtime (not written to `/etc/pangrova/pangrova-env.sh` in cleartext)
 - [ ] `pangrova-env.sh` file permissions set to restrict reads:
   ```bash
@@ -176,15 +170,8 @@ Coordinator port into a TLS endpoint.
 - [ ] Pangrova registered as an application/client in the IdP
 - [ ] Client ID and Client Secret obtained and stored in secrets manager
 - [ ] `security.enabled: true` and `security.auth.type: OAUTH2` (or `LDAP`) set in `coordinator.yml` — startup fails with `CONFIG_INVALID_VALUE` if `security.auth.type` is missing
-- [ ] Test token obtained and validated:
-  ```bash
-  # Obtain a test token (example with client_credentials):
-  curl -X POST "${ISSUER_URI}/protocol/openid-connect/token" \
-    -d "grant_type=client_credentials&client_id=...&client_secret=..."
-  # Decode and verify claims:
-  echo "<token>" | cut -d. -f2 | base64 -d | python3 -m json.tool
-  ```
-- [ ] Admin role group (`pangrova-admin`) provisioned in the IdP with at least one member
+- [ ] OAUTH2 issuer URI configured in `security.auth.properties.issuer-uri`; obtain a test credential through the actual identity provider and verify it with the configured authentication path. Merely decoding a token does not verify its signature, issuer, expiry or authorization.
+- [ ] Required identities, tenant memberships, roles and grants are explicitly provisioned in the metadata-backed authorization system. An IdP group name alone does not grant Pangrova administrator rights.
 - [ ] Authenticated request succeeds against the REST API:
   ```bash
   curl -H "Authorization: Bearer <token>" https://pangrova.example.com/v1/server/info
@@ -193,7 +180,7 @@ Coordinator port into a TLS endpoint.
 
 ---
 
-## Phase 7 — Object Store (S3 / OSS / MinIO / GCS / ADLS)
+## Phase 7 — Object Store (S3 / OSS and qualified compatible endpoints)
 
 - [ ] IAM role or service account created for Pangrova with read/write access to the warehouse bucket
 - [ ] Bucket/container exists and is accessible:
@@ -208,25 +195,20 @@ Coordinator port into a TLS endpoint.
   # MinIO:
   mc ls myminio/pangrova-data/warehouse/ || echo "FAILED"
   ```
-- [ ] Bucket versioning and lifecycle policies reviewed (Iceberg time-travel requires version retention)
+- [ ] Table snapshot/file retention and provider-specific lifecycle policies reviewed. Time travel requires retained table snapshots and referenced files, not blanket object-bucket versioning. Governed OSS FILE storage requires a never-versioned bucket.
 - [ ] Server-side encryption enabled (SSE-S3/SSE-KMS for AWS; SSE-OSS/SSE-KMS for OSS)
 - [ ] Pangrova nodes can reach object store endpoints (no proxy required, or proxy configured in `pangrova-env.sh`)
 - [ ] For OSS: verify internal endpoint is used within VPC (`oss-{region}-internal.aliyuncs.com`)
 - [ ] For MinIO: verify `path-style-access: true` is set in catalog config
 - [ ] Storage credentials are injected via environment variables (not hardcoded in config files)
-- [ ] Catalog YAML file placed at `/etc/pangrova/catalog/<name>.yml` on all Coordinator nodes
+- [ ] Qualified catalog registered through the supported catalog-management path and shared metadata verified; a YAML template alone does not register arbitrary SDK properties.
 - [ ] Iceberg external writers conform to the
   [deletion-file compatibility limits](../getting-started/catalogs/storage-backends.md#iceberg-deletion-file-compatibility):
   DV Puffin footers are uncompressed, DV blobs have no compression codec, and
   equality-delete inputs are rejected while their read capability is false.
   Record the actual writer/artifact acceptance results before sign-off; a
   documented format limit is not a passing external-writer qualification.
-- [ ] Test write and read from Pangrova CLI:
-  ```bash
-  # Quick connectivity test (interactive CLI):
-  /opt/pangrova/bin/pangrova-cli.sh --host coordinator --port 8080
-  # then run: CREATE SCHEMA lakehouse.test; DROP SCHEMA lakehouse.test;
-  ```
+- [ ] Run the [end-to-end acceptance query](distributed.md#step-7--validate-end-to-end) in a dedicated schema. Record the exact inserted row and completed read result, committed table snapshot and actual object evidence; clean up only after verification.
 
 ---
 
@@ -243,46 +225,18 @@ Coordinator port into a TLS endpoint.
   - `/etc/pangrova/logback.xml` (all nodes, optional — used automatically when present)
   - `/etc/pangrova/jvm-coordinator.config` or `jvm-worker.config` (role-appropriate, optional)
   - `/etc/pangrova/catalog/` (catalog configuration files)
-- [ ] Startup smoke check passes on each Coordinator (no `--validate` mode exists — start, then probe health):
-  ```bash
-  /opt/pangrova/bin/pangrova-coordinator.sh --daemon
-  curl -sf http://localhost:8080/v1/health && echo OK
-  ```
-- [ ] Startup smoke check passes on each Worker:
-  ```bash
-  /opt/pangrova/bin/pangrova-worker.sh --daemon
-  curl -sf http://localhost:8081/v1/health || tail -n 50 /var/log/pangrova/worker.log
-  ```
-- [ ] **Start Coordinators first** (in order; wait for each to reach LEADER/STANDBY state before starting the next):
-  ```bash
-  /opt/pangrova/bin/pangrova-coordinator.sh --daemon
-  # Wait for log line: "event=ha_started ... role=LEADER" or "role=STANDBY"
-  journalctl -u pangrova-coordinator -f | grep -m1 "role="
-  ```
-- [ ] **Verify exactly one leader elected** (not zero, not two):
-  ```bash
-  journalctl -u pangrova-coordinator | grep -m1 "role="   # expect role=LEADER on one node, role=STANDBY on others
-  ```
-- [ ] **Start Workers** (all can start in parallel):
-  ```bash
-  /opt/pangrova/bin/pangrova-worker.sh --daemon
-  ```
-- [ ] All Workers registered and ACTIVE:
-  ```bash
-  curl -s http://coordinator:8080/api/workers | python3 -m json.tool
-  # All workers should show healthState: "ACTIVE"
-  ```
+- [ ] Start each Coordinator once, verify liveness, and establish the current single control holder and epoch of the named JDBC `coordinator_leader` lease. Other Coordinator processes can independently own query execution.
+- [ ] Start each Worker once; verify its liveness and exclusive persistent admission identity.
+- [ ] Query the authenticated Worker API (`GET /api/workers`) on the intended Coordinator route. Confirm every expected Worker is `ACTIVE` and advertises reachable endpoints.
+- [ ] Register the qualified catalog and verify readiness on each intended client-serving Coordinator.
+- [ ] Complete the actual SQL write/read, result and durable-state checks above.
 
 ---
 
 ## Phase 9 — Observability Validation
 
 - [ ] OTel Collector running and reachable from all Workers (Workers export via `observability.otlp-endpoint`, e.g. `http://otel-collector:4317`)
-- [ ] Traces appearing in your tracing backend (Grafana Tempo / Jaeger):
-  ```bash
-  curl -s http://coordinator:8080/v1/health   # generates request activity
-  # Verify spans appear in backend within 30s
-  ```
+- [ ] Traces appear under representative authenticated query activity. Check the configured sampling rate and actual collector delivery; one health request need not produce a retained trace.
 - [ ] Metrics appearing in your metrics backend via the OTel Collector (Pangrova exports through OTLP; there is no built-in `/metrics` scrape endpoint):
   ```bash
   # Verify on the collector/Prometheus side instead of the node, e.g.:
@@ -321,17 +275,12 @@ Coordinator port into a TLS endpoint.
        -H 'Content-Type: application/json' \
        -d '{"query":"SELECT 1"}' | python3 -m json.tool
   ```
-- [ ] Authorization scope reviewed: `security.auth.type` enforces authentication (401 for missing/invalid tokens); fine-grained RBAC/RLS policy must be enforced in the IdP or at the data layer — confirm the intended policy exists there
+- [ ] Authentication and authorization independently verified: configured authenticator, tenant membership, persisted roles and grants, and applicable row/column policies. Verify expected allowed and denied operations with dedicated acceptance identities.
 - [ ] TLS verified — no plaintext HTTP accepted from clients (LB terminates TLS):
   ```bash
   curl -v https://pangrova.example.com/v1/health 2>&1 | grep -i "HTTP/2\|HTTP/1.1 200"
   ```
-- [ ] Port scan confirms only expected ports open:
-  ```bash
-  nmap -p 1-65535 coordinator-node-ip | grep "open"
-  # Expected: 8080 (Coordinator HTTP; 443 at the LB). JMX (9900 Coordinator / 9901 Worker,
-  # local-only) must NOT appear from remote.
-  ```
+- [ ] Review listener bindings, firewall rules, and service routing for only the required documented connections. Keep JMX and administrative interfaces restricted to the intended management boundary.
 
 ---
 

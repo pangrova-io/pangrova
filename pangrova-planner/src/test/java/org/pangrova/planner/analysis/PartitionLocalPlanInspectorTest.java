@@ -32,6 +32,17 @@ class PartitionLocalPlanInspectorTest {
         assertThat(PartitionLocalPlanInspector.isIndependent(planner().plan(sql).plan())).isFalse();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "SELECT CURRENT_TIMESTAMP FROM orders", "SELECT CURRENT_DATE FROM orders",
+            "SELECT LOCALTIMESTAMP FROM orders", "SELECT CURRENT_USER FROM orders"
+    })
+    void rejectsStatementAndSessionStateAcrossExecutions(String sql) {
+        var plan = PlannedQuery.forTesting(planner().plan(sql).plan());
+        assertThat(plan.isSplitIndependent()).isFalse();
+        assertThat(plan.isResultCacheSafe()).isFalse();
+    }
+
     private static PangrovaPlanner planner() {
         CalciteSchema schema = CalciteSchema.createRootSchema(false);
         schema.add("orders", new AbstractTable() {

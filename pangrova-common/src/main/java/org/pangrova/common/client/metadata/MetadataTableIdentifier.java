@@ -2,7 +2,7 @@ package org.pangrova.common.client.metadata;
 
 import java.util.List;
 
-/** Table identifier returned by the catalog REST API. */
+/** Exact logical catalog table identity shared by native and open-catalog clients. */
 public record MetadataTableIdentifier(List<String> namespace, String name) {
 
     public MetadataTableIdentifier {

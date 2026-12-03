@@ -1,16 +1,19 @@
 package org.pangrova.planner.metadata.catalog;
 
+import org.pangrova.table.api.ownership.TableReadAuthority;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.metadata.api.exception.MetadataResolutionException;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.parser.api.ast.SystemTableReference;
 import org.pangrova.planner.statistics.StatisticsCollector.ConnectorStatisticsProvider;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.statistics.CurrentTableStatistics;
@@ -34,7 +37,10 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     private final ConnectorSession authenticatedSession;
     private final CurrentTableStatistics persistedStatistics;
     private final Map<QualifiedTableName, ConnectorReadDiscovery> selectedDiscoveries;
-    private final ConcurrentHashMap<QualifiedTableName, CompletableFuture<AdmittedRead>> bindings =
+    private final Map<QualifiedTableName, ConnectorReadSelection> exactSelections;
+    private final Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments;
+    private final PlanningRelationDeclarations relations;
+    private final ConcurrentHashMap<PlanningRelationAuthority, CompletableFuture<AdmittedRead>> bindings =
             new ConcurrentHashMap<>();
 
     /** Creates one binding owner for an authenticated compilation, not a cross-query live cache. */
@@ -48,18 +54,27 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         this.catalogs = java.util.Objects.requireNonNull(catalogs, "catalogs");
         this.authenticatedSession = PlanningConnectorSession.bind(session,
                 session.getCatalog().orElse(null), session.getSchema().orElse(null));
+        this.relations = new PlanningRelationDeclarations(authenticatedSession);
         this.persistedStatistics = persistedStatistics;
         this.selectedDiscoveries = PlanningSnapshotSelectors.discoveries(session);
+        this.exactSelections = PlanningSnapshotSelectors.exactSelections(session);
+        this.metadataOnlyDeployments = PlanningSnapshotSelectors.metadataOnlyDeployments(session);
+    }
+
+    boolean matchesExactSelections(Map<QualifiedTableName, ConnectorReadSelection> selections) {
+        return exactSelections.equals(selections);
     }
 
     /** Resolves once; the winning owner performs actual connector I/O without a cache lock. */
-    public Optional<ConnectorReadBinding> resolve(String catalog, String schema, String table) {
+    public Optional<ConnectorReadSelection> resolve(String catalog, String schema, String table) {
         return resolve(new QualifiedTableName(catalog, schema, table), null);
     }
 
-    Optional<ConnectorReadBinding> resolve(QualifiedTableName table, ConnectorReadDiscovery discovery) {
-        var admitted = resolveAdmitted(table, discovery);
-        requireCurrentOwnership(table, admitted.owner());
+    Optional<ConnectorReadSelection> resolve(QualifiedTableName table, ConnectorReadDiscovery discovery) {
+        var authority = relations.canonical(table);
+        if (authority.isEmpty()) return Optional.empty();
+        var admitted = resolveAdmitted(authority.orElseThrow(), discovery);
+        requireCurrentOwnership(authority.orElseThrow().base(), admitted.owner());
         return admitted.binding();
     }
 
@@ -73,42 +88,94 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     }
 
     List<SchemaTableName> listTableNames(String catalog, String schema) {
+        if (!exactSelections.isEmpty()) {
+            return exactSelections.keySet().stream().filter(table -> table.catalog().equals(catalog)
+                    && table.schema().equals(schema)).map(table -> new SchemaTableName(schema, table.table()))
+                    .sorted(java.util.Comparator.comparing(SchemaTableName::table)).toList();
+        }
         return withSession(catalog, schema, session -> catalogs.metadataForQuery(catalog, session)
                 .listTables(session, Optional.of(schema)));
     }
 
     List<String> listSchemaNames(String catalog) {
+        if (!exactSelections.isEmpty()) {
+            return exactSelections.keySet().stream().filter(table -> table.catalog().equals(catalog))
+                    .map(QualifiedTableName::schema).distinct().sorted().toList();
+        }
         return withSession(catalog, null, session -> catalogs.metadataForQuery(catalog, session)
                 .listSchemaNames(session));
     }
 
     boolean hasExactSchemaName(String catalog, String schema) {
+        if (!exactSelections.isEmpty()) return listSchemaNames(catalog).contains(schema);
         return withSession(catalog, null, session -> catalogs.metadataForQuery(catalog, session)
                 .hasExactSchemaName(session, schema));
     }
 
-    private MetadataResolvedTable discover(QualifiedTableName table, boolean requireExactSpelling) {
-        if (!requireExactSpelling) {
-            var admitted = bindings.get(table);
-            if (admitted != null) return discoveredFromBinding(table, admitted);
+    QualifiedTableName qualifyMetadataRelation(SystemTableReference reference, List<String> defaultSchemaPath) {
+        return relations.qualify(reference, defaultSchemaPath);
+    }
+
+    /** Receives source provenance directly from typed AST conversion in the resolved namespace. */
+    void declareMetadataRelation(SystemTableReference reference, QualifiedTableName base) {
+        if (!exactSelections.isEmpty()) {
+            throw new IllegalArgumentException("Selected physical source compilation excludes metadata relations");
         }
-        return withSession(table, session -> {
+        relations.declare(reference, base);
+    }
+
+    Optional<PlanningRelationAuthority> requestedMetadataRelation(QualifiedTableName display, boolean ignoreCase) {
+        return relations.requested(display, ignoreCase);
+    }
+
+    MetadataResolvedTable discoverMetadata(QualifiedTableName base, PlanningRelationAuthority requested) {
+        return discover(relations.canonicalize(base, requested), false);
+    }
+
+    private MetadataResolvedTable discover(QualifiedTableName table, boolean requireExactSpelling) {
+        return relations.canonical(table).map(key -> discover(key, requireExactSpelling)).orElse(null);
+    }
+
+    private MetadataResolvedTable discover(PlanningRelationAuthority authority, boolean requireExactSpelling) {
+        var table = authority.display();
+        if (!allows(authority)) return null;
+        if (!exactSelections.isEmpty()) {
+            return MetadataResolvedTable.fromReadBinding(this, authority, null);
+        }
+        if (!requireExactSpelling) {
+            var admitted = bindings.get(authority);
+            if (admitted != null) return discoveredFromBinding(authority, admitted);
+        }
+        return withSession(authority.base(), session -> {
             var metadata = catalogs.metadataForQuery(table.catalog(), session);
             if (requireExactSpelling) {
                 if (!metadata.supportsExactTableNameLookup()) return null;
-                var admitted = bindings.get(table);
-                if (admitted != null) return discoveredFromBinding(table, admitted);
+                var admitted = bindings.get(authority);
+                if (admitted != null) return discoveredFromBinding(authority, admitted);
             }
-            var discovery = discoverSource(table, session, metadata);
-            return discovery == null ? null : MetadataResolvedTable.fromReadBinding(this, table, discovery);
+            // The physical owner gates format-level discovery for metadata relations as well.
+            if (authority.relation().metadataKind().isPresent() && catalogs.tableControl().enabled()) {
+                catalogs.tableControl().findForRead(authority.base(), "SQL metadata discovery");
+            }
+            var discovery = discoverSource(authority, session, metadata);
+            return discovery == null ? null : MetadataResolvedTable.fromReadBinding(this, authority, discovery);
         });
     }
 
+    private boolean allows(PlanningRelationAuthority authority) {
+        return exactSelections.isEmpty() || (authority.relation().metadataKind().isEmpty()
+                && exactSelections.containsKey(authority.base()));
+    }
+
     private ConnectorReadDiscovery discoverSource(
-            QualifiedTableName table, ConnectorSession session, ConnectorMetadata metadata) {
+            PlanningRelationAuthority authority, ConnectorSession session, ConnectorMetadata metadata) {
+        var table = authority.display();
+        if (authority.relation().metadataKind().isPresent()) {
+            return metadata.discoverRelation(session, table.schema(), authority.relation());
+        }
         var selected = selectedDiscoveries.get(table);
         if (selected == null) {
-            return metadata.discoverRead(session, new SchemaTableName(table.schema(), table.table()));
+            return metadata.discoverRelation(session, table.schema(), authority.relation());
         }
         if (selected.metadata() != metadata) {
             throw new IllegalStateException("Selected source belongs to another catalog deployment: " + table);
@@ -116,22 +183,27 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         return selected;
     }
 
-    private MetadataResolvedTable discoveredFromBinding(QualifiedTableName table,
+    private MetadataResolvedTable discoveredFromBinding(PlanningRelationAuthority authority,
             CompletableFuture<AdmittedRead> admitted) {
         return await(admitted).binding().isPresent()
-                ? MetadataResolvedTable.fromReadBinding(this, table, null) : null;
+                ? MetadataResolvedTable.fromReadBinding(this, authority, null) : null;
     }
 
     /** Supplies the immutable declaration and cardinality for this compilation. */
-    ConnectorReadBinding selectedRead(QualifiedTableName table, ConnectorReadDiscovery discovery) {
-        return resolveAdmitted(table, discovery).binding()
-                .orElseThrow(() -> new IllegalStateException("Selected table disappeared"));
+    ConnectorReadSelection selectedRead(QualifiedTableName table, ConnectorReadDiscovery discovery) {
+        var authority = relations.canonical(table).orElseThrow(() ->
+                new IllegalStateException("Selected relation has no typed authority"));
+        var admitted = resolveAdmitted(authority, discovery);
+        if (!exactSelections.isEmpty()) requireCurrentOwnership(authority.base(), admitted.owner());
+        return admitted.binding().orElseThrow(() -> new IllegalStateException("Selected table disappeared"));
     }
 
     /** Memoizes optimizer estimates for this compilation, including absent statistics. */
     @Override
     public TableStatistics statistics(QualifiedTableName table) {
-        var admitted = resolveAdmitted(table, null);
+        var authority = relations.canonical(table);
+        if (authority.isEmpty()) return TableStatistics.UNKNOWN;
+        var admitted = resolveAdmitted(authority.orElseThrow(), null);
         var memo = admitted.statistics();
         var existing = memo.get();
         if (existing != null) return await(existing);
@@ -156,7 +228,9 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         var pending = new ArrayList<PendingEstimate>();
         try {
             for (var table : tables) {
-                var admitted = resolveAdmitted(table, null);
+                var authority = relations.canonical(table);
+                if (authority.isEmpty()) continue;
+                var admitted = resolveAdmitted(authority.orElseThrow(), null);
                 var owner = statisticsOwner(admitted);
                 if (owner == null || admitted.statistics().get() != null) continue;
                 var future = new CompletableFuture<TableStatistics>();
@@ -194,25 +268,30 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 && estimate.matchesVersion(owner.versionToken())) {
             return estimate.statistics();
         }
-        return admitted.binding().map(ConnectorReadBinding::statistics).orElse(TableStatistics.UNKNOWN);
+        return admitted.binding().map(ConnectorReadSelection::statistics).orElse(TableStatistics.UNKNOWN);
     }
 
     private static TableControlRecord statisticsOwner(AdmittedRead admitted) {
+        if (admitted.metadataRelation()) return null;
         var owner = admitted.owner().orElse(null);
-        var version = admitted.binding().flatMap(ConnectorReadBinding::statisticsVersion).orElse(null);
+        var version = admitted.binding().flatMap(ConnectorReadSelection::statisticsVersion).orElse(null);
         return owner != null && owner.state() == TableControlState.ACTIVE && version != null
                 && version.format().equals(owner.format())
                 && version.token().equals(owner.versionToken()) ? owner : null;
     }
 
-    private AdmittedRead resolveAdmitted(QualifiedTableName key, ConnectorReadDiscovery discovery) {
-        var cached = bindings.get(key);
+    private AdmittedRead resolveAdmitted(PlanningRelationAuthority authority, ConnectorReadDiscovery discovery) {
+        var key = authority.display();
+        if (!allows(authority)) {
+            throw new IllegalArgumentException("Source is outside the exact selected vector: " + key);
+        }
+        var cached = bindings.get(authority);
         if (cached != null) return await(cached);
         var proposed = new CompletableFuture<AdmittedRead>();
-        var existing = bindings.putIfAbsent(key, proposed);
+        var existing = bindings.putIfAbsent(authority, proposed);
         if (existing != null) return await(existing);
         try {
-            proposed.complete(withSession(key, session -> loadAdmitted(key, session, discovery)));
+            proposed.complete(withSession(authority.base(), session -> loadAdmitted(authority, session, discovery)));
         } catch (RuntimeException e) {
             proposed.completeExceptionally(
                     new MetadataResolutionException(key.catalog(), key.schema(), key.table(), e));
@@ -247,15 +326,23 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         return action.apply(session);
     }
 
-    private AdmittedRead loadAdmitted(QualifiedTableName key,
+    private AdmittedRead loadAdmitted(PlanningRelationAuthority authority,
             ConnectorSession session, ConnectorReadDiscovery discovery) {
-        var control = catalogs.tableControl();
-        var controlled = control.enabled() ? control.findForRead(key, "SQL read binding")
+        var key = authority.display();
+        var metadataRelation = authority.relation().metadataKind().isPresent();
+        var control = tableAuthority(authority.base());
+        var controlled = control.enabled() ? control.findForRead(authority.base(), "SQL read binding")
                 : Optional.<TableControlRecord>empty();
+        if (!exactSelections.isEmpty()) {
+            var selection = exactSelections.get(key);
+            controlled.ifPresent(owner -> control.requireRetainedReadIdentity(owner,
+                    PlanningSnapshotSelectors.requireExactTableIdentity(selection), "Exact selected SQL read"));
+            return new AdmittedRead(Optional.of(selection), controlled, false);
+        }
         var metadata = catalogs.metadataForQuery(key.catalog(), session);
         var discovered = discovery != null && discovery.metadata() == metadata ? discovery
-                : discoverSource(key, session, metadata);
-        if (discovered == null) return new AdmittedRead(Optional.empty(), controlled);
+                : discoverSource(authority, session, metadata);
+        if (discovered == null) return new AdmittedRead(Optional.empty(), controlled, metadataRelation);
         var handle = discovered.handle();
         var liveHandle = handle;
         var snapshot = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
@@ -265,7 +352,7 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         }
         if (snapshot.isPresent()) handle = handle.withTimeTravelSnapshot(Long.toString(snapshot.getAsLong()));
         if (range.isPresent()) handle = handle.withIncrementalRange(range.orElseThrow());
-        ConnectorReadBinding binding;
+        ConnectorReadSelection binding;
         if (controlled.isPresent()) {
             var record = controlled.orElseThrow();
             binding = discovered.binder().bind(session, handle,
@@ -295,11 +382,20 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         if (!binding.declaration().metadata().table().equals(new SchemaTableName(key.schema(), key.table()))) {
             throw new IllegalStateException("Connector read binding resolved another table");
         }
-        return new AdmittedRead(Optional.of(binding), controlled);
+        return new AdmittedRead(Optional.of(binding), controlled, metadataRelation);
+    }
+
+    private TableReadAuthority tableAuthority(QualifiedTableName table) {
+        var deployment = metadataOnlyDeployments.get(table);
+        if (deployment == null) {
+            return catalogs.tableControl();
+        }
+        return catalogs.retainedMetadataTableControl(table, deployment,
+                authenticatedSession.getProperties().get("tenant_id"));
     }
 
     private void requireCurrentOwnership(QualifiedTableName key, Optional<TableControlRecord> expected) {
-        var control = catalogs.tableControl();
+        var control = tableAuthority(key);
         if (expected.isPresent()) {
             control.requireReadOwner(expected.orElseThrow(), "Cached SQL read binding");
         } else if (control.enabled() && control.find(key.catalog(), key.schema(), key.table()).isPresent()) {
@@ -308,10 +404,11 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         }
     }
 
-    private record AdmittedRead(Optional<ConnectorReadBinding> binding, Optional<TableControlRecord> owner,
-            AtomicReference<CompletableFuture<TableStatistics>> statistics) {
-        private AdmittedRead(Optional<ConnectorReadBinding> binding, Optional<TableControlRecord> owner) {
-            this(binding, owner, new AtomicReference<>());
+    private record AdmittedRead(Optional<ConnectorReadSelection> binding, Optional<TableControlRecord> owner,
+            boolean metadataRelation, AtomicReference<CompletableFuture<TableStatistics>> statistics) {
+        private AdmittedRead(Optional<ConnectorReadSelection> binding, Optional<TableControlRecord> owner,
+                boolean metadataRelation) {
+            this(binding, owner, metadataRelation, new AtomicReference<>());
         }
     }
 }

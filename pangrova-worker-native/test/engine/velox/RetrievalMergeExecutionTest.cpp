@@ -4,6 +4,7 @@
 #include <cmath>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <set>
 #include <mutex>
@@ -120,11 +121,182 @@ class RetrievalMergeExecutionTest : public ::testing::Test {
     return rows;
   }
 
+  static std::shared_ptr<facebook::velox::exec::Task> componentTask(
+      const std::shared_ptr<const RetrievalMergeNode>& node) {
+    namespace fv = facebook::velox;
+    auto query = fv::core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
+        fv::core::QueryConfig({{"require_function_registry_snapshot", "true"}, {"preferred_output_batch_rows", "1"}},
+            fv::exec::FunctionRegistrySnapshot::capture()));
+    return fv::exec::Task::create(node->id(), fv::core::PlanFragment{node}, 0,
+        std::move(query), fv::exec::Task::ExecutionMode::kParallel, fv::exec::Consumer{});
+  }
+
   static std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
 };
 
 std::shared_ptr<facebook::velox::memory::MemoryPool>
     RetrievalMergeExecutionTest::pool_;
+
+TEST_F(RetrievalMergeExecutionTest, LosingBatchesDrainAtFusionAndCancellationReleasesPendingWinners) {
+  namespace fv = facebook::velox;
+  fv::test::VectorMaker maker(pool_.get());
+  auto one = [&](std::string key, double score) {
+    return maker.rowVector({"stable_key", "score", "source_id"},
+        {maker.flatVector<std::string>({key}), maker.flatVector<double>({score}),
+         maker.flatVector<std::string>({"text"})});
+  };
+  auto values = std::make_shared<fv::core::ValuesNode>(
+      "input-schema", std::vector<RowVectorPtr>{one("schema", 0)}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter}}, 2, 100, 1024 * 1024, 1, 60};
+  config.task_candidate_grant = std::make_shared<RetrievalCandidateGrant>(config.max_candidate_bytes);
+  auto node = std::make_shared<RetrievalMergeNode>("retained-batches", config, values);
+  auto task = componentTask(node);
+  fv::exec::DriverCtx context(task, 0, 0, 0, 0);
+  RetrievalMergeOperator op(0, &context, node);
+  auto add = [&](std::string key, double score) {
+    auto batch = one(std::move(key), score);
+    std::weak_ptr<fv::RowVector> ref(batch);
+    op.addInput(std::move(batch));
+    return ref;
+  };
+  auto loser = add("loser", 1);
+  auto first = add("first", 3);
+  auto second = add("second", 2);
+  ASSERT_FALSE(loser.expired());
+  EXPECT_GT(config.task_candidate_grant->usedBytes(), op.pool()->usedBytes());
+  op.noMoreInput();
+  EXPECT_TRUE(loser.expired());
+  ASSERT_FALSE(first.expired());
+  ASSERT_FALSE(second.expired());
+  {
+    auto output = op.getOutput();
+    ASSERT_NE(output, nullptr);
+    ASSERT_EQ(output->size(), 1);
+    EXPECT_EQ(output->childAt(0)->asFlatVector<fv::StringView>()->valueAt(0).str(), "first");
+    EXPECT_TRUE(first.expired());
+  }
+  EXPECT_FALSE(second.expired());
+  task->requestCancel().wait();
+  EXPECT_THROW(op.getOutput(), std::runtime_error);
+  op.close();
+  EXPECT_TRUE(second.expired());
+  EXPECT_EQ(op.pool()->usedBytes(), 0);
+  EXPECT_EQ(config.task_candidate_grant->usedBytes(), 0);
+}
+
+TEST_F(RetrievalMergeExecutionTest, RejectsSmallDictionaryRetainingAnOversizePayload) {
+  namespace fv = facebook::velox;
+  fv::test::VectorMaker maker(pool_.get());
+  auto backing = maker.flatVector<int64_t>(std::vector<int64_t>(8192, 123));
+  auto indices = fv::allocateIndices(1, pool_.get());
+  indices->asMutable<fv::vector_size_t>()[0] = 4096;
+  auto batch = maker.rowVector({"stable_key", "score", "source_id", "payload"},
+      {maker.flatVector<std::string>({"key"}), maker.flatVector<double>({1}),
+       maker.flatVector<std::string>({"text"}), fv::BaseVector::wrapInDictionary(nullptr, indices, 1, backing)});
+  const auto byteLimit = batch->estimateFlatSize();
+  ASSERT_GT(batch->retainedSize(), byteLimit);
+  auto values = std::make_shared<fv::core::ValuesNode>(
+      "input", std::vector<RowVectorPtr>{batch}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter}}, 1, 100, byteLimit, 1, 60};
+  auto node = std::make_shared<RetrievalMergeNode>("dictionary-budget", config, values);
+  auto task = componentTask(node);
+  fv::exec::DriverCtx context(task, 0, 0, 0, 0);
+  RetrievalMergeOperator op(0, &context, node);
+  EXPECT_THROW(op.addInput(batch), fv::VeloxUserError);
+  op.close();
+  EXPECT_EQ(op.pool()->usedBytes(), 0);
+}
+
+TEST_F(RetrievalMergeExecutionTest, OperatorsShareOneTaskLimitAcrossPoolsAndReleaseTheirCredit) {
+  const auto leaf = pangrova::test::testLeafPool("siblingMerge");
+  const auto alignment = pool_->alignment();
+  auto taskGrant = std::make_shared<RetrievalCandidateGrant>(2 * alignment);
+  RetrievalCandidateMemory left(pool_.get(), 2 * alignment, taskGrant);
+  RetrievalCandidateMemory right(leaf.get(), 2 * alignment, taskGrant);
+  resource::OwnerVector<char> rightRows(&right);
+  {
+    resource::OwnerVector<char> leftRows(&left);
+    leftRows.reserve(1);
+    rightRows.reserve(1);
+    EXPECT_EQ(taskGrant->usedBytes(), 2 * alignment);
+    EXPECT_THROW(rightRows.reserve(alignment + 1), facebook::velox::VeloxUserError);
+    EXPECT_EQ(rightRows.capacity(), 1);
+  }
+  EXPECT_EQ(taskGrant->usedBytes(), alignment);
+  resource::OwnerVector<char> next(&left);
+  next.reserve(alignment);
+  EXPECT_EQ(taskGrant->peakBytes(), 2 * alignment);
+}
+
+TEST_F(RetrievalMergeExecutionTest, ConcurrentTasksKeepFusionScratchAndCancellationIsolated) {
+  namespace fv = facebook::velox;
+  auto batch = candidates();
+  auto values = std::make_shared<fv::core::ValuesNode>("input", std::vector<RowVectorPtr>{batch}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter},
+       {"vector", retrieval::ScoreDirection::kLowerIsBetter}}, 2, 4, 1 << 20, 2, 60};
+  // Measure the exact footprint of the accepted input on this Velox build.
+  config.task_candidate_grant = std::make_shared<RetrievalCandidateGrant>(config.max_candidate_bytes);
+  auto goodNode = std::make_shared<RetrievalMergeNode>("within-grant", config, values);
+  auto goodTask = componentTask(goodNode);
+  fv::exec::DriverCtx goodCtx(goodTask, 0, 0, 0, 0);
+  RetrievalMergeOperator good(0, &goodCtx, goodNode);
+  good.addInput(batch);
+  const auto inputBytes = config.task_candidate_grant->usedBytes();
+  EXPECT_EQ(inputBytes, std::max(batch->estimateFlatSize(), batch->retainedSize()) + good.pool()->usedBytes());
+
+  config.task_candidate_grant = std::make_shared<RetrievalCandidateGrant>(config.task_candidate_grant->peakBytes());
+  auto tightNode = std::make_shared<RetrievalMergeNode>("exhausted-grant", config, values);
+  auto tightTask = componentTask(tightNode);
+  fv::exec::DriverCtx tightCtx(tightTask, 0, 0, 0, 0);
+  RetrievalMergeOperator tight(0, &tightCtx, tightNode);
+  tight.addInput(batch);
+  ASSERT_EQ(config.task_candidate_grant->usedBytes(), inputBytes);
+  auto healthy = std::async(std::launch::async, [&] {
+    good.noMoreInput();
+    size_t rows = 0;
+    while (auto output = good.getOutput()) rows += output->size();
+    return rows;
+  });
+  EXPECT_THROW(tight.noMoreInput(), fv::VeloxUserError);
+  tightTask->requestCancel().wait();
+  tight.close();
+  EXPECT_EQ(healthy.get(), 2);
+  good.close();
+  EXPECT_EQ(config.task_candidate_grant->usedBytes(), 0);
+  EXPECT_EQ(goodNode->config().task_candidate_grant->usedBytes(), 0);
+  EXPECT_EQ(good.pool()->usedBytes(), 0);
+  EXPECT_EQ(tight.pool()->usedBytes(), 0);
+}
+
+TEST_F(RetrievalMergeExecutionTest, ValueIdentityFusesFlatAndDictionaryKeysWithEmbeddedNul) {
+  namespace fv = facebook::velox;
+  fv::test::VectorMaker maker(pool_.get());
+  auto one = [&](fv::VectorPtr key, std::string source) {
+    return maker.rowVector({"stable_key", "score", "source_id", "payload"},
+        {std::move(key), maker.flatVector<double>({1}),
+         maker.flatVector<std::string>({source}), maker.flatVector<std::string>({"payload"})});
+  };
+  const std::string key("foo\0bar", 7);
+  auto indices = fv::allocateIndices(1, pool_.get());
+  indices->asMutable<fv::vector_size_t>()[0] = 1;
+  auto dictionary = fv::BaseVector::wrapInDictionary(nullptr, indices, 1,
+      maker.flatVector<std::string>({"foo", key}));
+  auto values = std::make_shared<fv::core::ValuesNode>("inputs",
+      std::vector<RowVectorPtr>{one(maker.flatVector<std::string>({key}), "text"),
+          one(dictionary, "vector"), one(maker.flatVector<std::string>({"foo"}), "third")}, false);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {0},
+      {{"text", retrieval::ScoreDirection::kHigherIsBetter},
+       {"vector", retrieval::ScoreDirection::kHigherIsBetter},
+       {"third", retrieval::ScoreDirection::kHigherIsBetter}}, 3, 3, 1 << 20, 3, 60};
+  const auto rows = execute(std::make_shared<RetrievalMergeNode>("mixed-encodings", config, values));
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_EQ(rows[0].key, key);
+  EXPECT_DOUBLE_EQ(rows[0].score, 2.0 / 61);
+  EXPECT_EQ(rows[1].key, "foo");
+}
 
 TEST_F(RetrievalMergeExecutionTest, RrfRunsAsARealVeloxOperator) {
   auto values = std::make_shared<facebook::velox::core::ValuesNode>(
@@ -220,6 +392,35 @@ TEST_F(RetrievalMergeExecutionTest, PhysicalIdentityPreservesDomainsAndFusesOnly
   }
   EXPECT_EQ(identities, (std::set<std::pair<std::string, std::string>>{
       {"snapshot-a", "object-a"}, {"snapshot-a", "object-b"}, {"snapshot-b", "object-a"}}));
+}
+
+TEST_F(RetrievalMergeExecutionTest, PhysicalRankTiesUseTopNLexicalObjectOrder) {
+  facebook::velox::test::VectorMaker maker(pool_.get());
+  auto batch = maker.rowVector(
+      {"stable_key", "score", "source_id", "payload", std::string(kSourceIdColumnName),
+       std::string(kSourceSnapshotColumnName), std::string(kSourceObjectIdColumnName),
+       std::string(kPhysicalRowPositionColumnName)},
+      {maker.flatVector<std::string>({"same", "same", "same", "same", "same", "same"}),
+       maker.flatVector<double>({0.25, 0.25, 0.25, 5.0, 5.0, 5.0}),
+       maker.flatVector<std::string>({"vector", "vector", "vector", "text", "text", "text"}),
+       maker.flatVector<std::string>({"same", "same", "same", "same", "same", "same"}),
+       maker.flatVector<std::string>({"table", "table", "table", "table", "table", "table"}),
+       maker.flatVector<std::string>({"snap", "snap", "snap", "snap", "snap", "snap"}),
+       maker.flatVector<std::string>({"z", "aa", "a", "a", "z", "aa"}),
+       maker.flatVector<int64_t>({0, 0, 0, 0, 0, 0})});
+  auto values = std::make_shared<facebook::velox::core::ValuesNode>(
+      "physical-tie-candidates", std::vector<RowVectorPtr>{batch}, true);
+  RetrievalMergeConfig config{RetrievalMergeKind::kRrf, 1, 2, {4, 5, 6, 7},
+      {{"vector", pangrova::retrieval::ScoreDirection::kLowerIsBetter, 1.0},
+       {"text", pangrova::retrieval::ScoreDirection::kHigherIsBetter, 1.0}},
+      2, 100, 1024 * 1024, 2, 60, true};
+  auto merge = std::make_shared<RetrievalMergeNode>("physical-tie-merge", std::move(config), values);
+  auto rows = execute(merge);
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_EQ(rows[0].object, "a");
+  EXPECT_EQ(rows[1].object, "aa");
+  EXPECT_NEAR(rows[0].score, 2.0 / 61.0, 1e-12);
+  EXPECT_NEAR(rows[1].score, 2.0 / 62.0, 1e-12);
 }
 
 }  // namespace

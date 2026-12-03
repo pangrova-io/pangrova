@@ -3,6 +3,7 @@
 // Placement: shuffle/ — Native shuffle serialization components.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -25,10 +26,6 @@ struct SerializedShuffleSlice {
   std::unique_ptr<folly::IOBuf> data;
   int64_t row_count = 0;
 };
-
-std::vector<size_t> planShuffleBatchRowCounts(
-    const std::vector<uint64_t>& estimated_row_bytes,
-    size_t max_batch_bytes);
 
 // Shares the sole VectorSerde implementation with result and Exchange.
 //
@@ -59,7 +56,18 @@ class ShuffleBatchSerializer {
       const facebook::velox::RowVectorPtr& vector,
       facebook::velox::memory::MemoryPool* pool);
 
-  // Serializes into complete pages bounded by max_serialized_batch_bytes.
+  // Publishes one complete page at a time. A false callback stops before the
+  // next page is encoded. The caller must abort the task on rejection or
+  // encoding failure; an already-emitted page cannot be rolled back.
+  using PageConsumer = std::function<bool(SerializedShuffleSlice)>;
+  bool forEachSerializedBatch(
+      const facebook::velox::RowVectorPtr& vector,
+      facebook::velox::memory::MemoryPool* pool,
+      size_t maximum_page_bytes,
+      const PageConsumer& consume);
+
+  // Collects all pages; use the streaming form on the producer path.
+  // Each page is bounded by max_serialized_batch_bytes.
   // A single row that cannot fit fails with SHUFFLE_ROW_EXCEEDS_BATCH_LIMIT.
   std::vector<SerializedShuffleSlice> serializeBatches(
       const facebook::velox::RowVectorPtr& vector,
@@ -81,17 +89,13 @@ class ShuffleBatchSerializer {
       facebook::velox::memory::MemoryPool* pool,
       size_t maximum_page_bytes);
 
-  void serializeBoundedRange(
+  bool serializeBoundedRange(
       const facebook::velox::RowVectorPtr& vector,
       facebook::velox::vector_size_t begin,
       facebook::velox::vector_size_t size,
       facebook::velox::memory::MemoryPool* pool,
       size_t maximum_page_bytes,
-      std::vector<SerializedShuffleSlice>& output);
-
-  std::vector<uint64_t> estimateRowBytes(
-      const facebook::velox::RowVectorPtr& vector,
-      size_t maximum_page_bytes);
+      const PageConsumer& consume);
 
   const Config config_;
   const facebook::velox::common::CompressionKind compression_kind_;

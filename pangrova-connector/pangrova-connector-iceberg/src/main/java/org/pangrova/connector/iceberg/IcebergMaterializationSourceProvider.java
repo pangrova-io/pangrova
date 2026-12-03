@@ -2,16 +2,21 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.text.SqlNumericLiterals;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.HasTableOperations;
@@ -33,9 +38,12 @@ import org.pangrova.connector.api.materialization.PartitionValue;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
+import org.pangrova.connector.api.materialization.RetainedReadRelease;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
+import static org.pangrova.connector.iceberg.IcebergMaterializationPins.requireExact;
+import static org.pangrova.connector.iceberg.IcebergMaterializationPins.tagName;
 
 /**
  * Iceberg materialization source contract.
@@ -51,8 +59,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public final class IcebergMaterializationSourceProvider implements SourceProvider {
 
     private static final String CONNECTOR_ID = "iceberg";
-    private static final String STRATEGY_VERSION = "iceberg-append-v1";
-    private static final String TAG_PREFIX = "pangrova_materialization_";
+    private static final String STRATEGY_VERSION = "iceberg-append-v2";
 
     private final Catalog catalog;
     private final String catalogName;
@@ -117,14 +124,18 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         requireText(snapshotToken, "snapshotToken");
         requireText(policyFingerprint, "policyFingerprint");
         Table table = load(source);
-        long snapshotId = parseSnapshotToken(snapshotToken, source);
+        long snapshotId = IcebergMaterializationSnapshotIdentity.exact(snapshotToken)
+                ? IcebergMaterializationSnapshotIdentity.requireToken(table, snapshotToken)
+                : parseSnapshotToken(snapshotToken, source);
         if (table.snapshot(snapshotId) == null) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
                     "Iceberg snapshot " + snapshotId + " of " + source.canonicalName()
                             + " is not available");
         }
-        return new SourceSnapshotRef(CONNECTOR_ID, Long.toString(snapshotId),
+        String token = IcebergMaterializationSnapshotIdentity.exact(snapshotToken)
+                ? snapshotToken : Long.toString(snapshotId);
+        return new SourceSnapshotRef(CONNECTOR_ID, token,
                 schemaFingerprint(table), policyFingerprint, Instant.now(), true);
     }
 
@@ -165,7 +176,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         if (expected.isEmptySource()) {
             return pinEmpty(source, tenant, expected, pinOwner, table);
         }
-        long snapshotId = parseSnapshot(expected, source);
+        long snapshotId = parseSnapshot(expected, source, table);
         if (table.snapshot(snapshotId) == null) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
@@ -248,6 +259,10 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         Table table = load(source);
         long fromId = snapshotId(from, table);
         long toId = snapshotId(to, table);
+        if (!sameCurrentShape(table, from.snapshot(), to.snapshot())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
+                    "Iceberg source " + source.canonicalName() + " changed schema since planning");
+        }
         List<PartitionChange> changedPartitions;
         if (mode == ChangeSetMode.APPEND_ONLY) {
             requireAppendOnly(table, fromId, toId, source);
@@ -258,31 +273,53 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         } else {
             throw unsupported(source, mode);
         }
-        String fingerprint = Sha256Digests.sha256Hex("iceberg-change-set-v2|" + source.canonicalName()
-                + '|' + fromId + '|' + toId + '|' + mode.name()
-                + '|' + partitionFingerprint(changedPartitions));
+        String fingerprint = changeFingerprint(table, source, from.snapshot(), to.snapshot(), mode, changedPartitions);
         return new ChangeSetPlan(source, from.snapshot(), to.snapshot(), mode,
                 fingerprint, Instant.now(), changedPartitions);
     }
 
     @Override
-    public ChangeProof verify(ChangeSetPlan plan) {
+    public ChangeProof verify(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
+        plan.requirePinnedEndpoints(from, to);
+        if (plan.mode() == ChangeSetMode.AFFECTED_KEY) {
+            var grouping = IcebergAffectedKeyProof.grouping(from, to, plan);
+            return IcebergAffectedKeyProof.verified(compareAffectedKeys(from, to, grouping), plan);
+        }
         SourceRef source = plan.source();
         requireSource(source);
         Table table = load(source);
-        long fromId = parseSnapshot(plan.fromSnapshot(), source);
-        long toId = parseSnapshot(plan.toSnapshot(), source);
+        long fromId = snapshotId(from, table);
+        long toId = snapshotId(to, table);
+        List<PartitionChange> actual;
         boolean complete;
-        if (plan.mode() == ChangeSetMode.PARTITION_REPLACE) {
-            requirePartitionReplaceable(table, source);
-            complete = plan.changedPartitions()
-                    .equals(changedPartitions(table, fromId, toId, source));
-        } else {
-            complete = appendOnly(table, fromId, toId, source);
+        switch (plan.mode()) {
+            case PARTITION_REPLACE -> {
+                requirePartitionReplaceable(table, source);
+                actual = changedPartitions(table, fromId, toId, source);
+                complete = plan.changedPartitions().equals(actual);
+            }
+            case APPEND_ONLY -> {
+                actual = List.of();
+                complete = appendOnly(table, fromId, toId, source);
+            }
+            default -> throw unsupported(source, plan.mode());
         }
-        return new ChangeProof(source, Long.toString(fromId), Long.toString(toId),
+        Table current = load(source);
+        snapshotId(from, current);
+        snapshotId(to, current);
+        complete = complete && sameCurrentShape(current, plan.fromSnapshot(), plan.toSnapshot())
+                && Sha256Digests.equalSha256(plan.planFingerprint(), changeFingerprint(current, plan.source(),
+                        plan.fromSnapshot(), plan.toSnapshot(), plan.mode(), actual));
+        return new ChangeProof(source, plan.fromSnapshot().snapshotToken(), plan.toSnapshot().snapshotToken(),
                 plan.mode(), Sha256Digests.sha256Hex(plan.planFingerprint() + "|verified|" + complete),
                 STRATEGY_VERSION, Instant.now(), complete);
+    }
+
+    @Override
+    public RetainedReadRelease.Receipt releaseRetainedRead(RetainedReadRelease.Request request) {
+        requireSource(request.pin().source());
+        return IcebergRetainedReadRelease.release(catalog, () -> load(request.pin().source()), request,
+                tagName(request.pin().pinOwner(), request.selectedSnapshot()));
     }
 
     @Override
@@ -291,8 +328,8 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         if (pinned.snapshot().isEmptySource()) {
             return;
         }
-        long snapshotId = parseSnapshot(pinned.snapshot(), pinned.source());
         Table table = load(pinned.source());
+        long snapshotId = parseSnapshot(pinned.snapshot(), pinned.source(), table);
         String tag = tagName(pinned.pinOwner(), snapshotId);
         SnapshotRef existing = table.refs().get(tag);
         if (existing == null) {
@@ -310,14 +347,97 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
     }
 
     private long snapshotId(PinnedSource pinned, Table table) {
-        long snapshotId = parseSnapshot(pinned.snapshot(), pinned.source());
+        long snapshotId = parseSnapshot(pinned.snapshot(), pinned.source(), table);
         if (table.snapshot(snapshotId) == null) {
             throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
                     "Iceberg snapshot " + snapshotId + " of "
                             + pinned.source().canonicalName() + " is no longer available");
         }
+        String tag = tagName(pinned.pinOwner(), snapshotId);
+        var retained = table.refs().get(tag);
+        requireExact(retained, snapshotId, tag);
+        if (!Long.valueOf(Long.MAX_VALUE).equals(retained.maxRefAgeMs())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.PIN_UNSUPPORTED,
+                    "Materialization proof requires a non-expiring snapshot hold");
+        }
         return snapshotId;
+    }
+
+    private static long parseSnapshot(SourceSnapshotRef snapshot, SourceRef source, Table table) {
+        return IcebergMaterializationSnapshotIdentity.exact(snapshot.snapshotToken())
+                ? IcebergMaterializationSnapshotIdentity.requireToken(table, snapshot.snapshotToken())
+                : parseSnapshot(snapshot, source);
+    }
+
+    /** Exact selected physical identity, independent of the requested materialization strategy. */
+    @Override
+    public SourceSnapshotRef describeExactSelected(SourceRef source, String tenant,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policyFingerprint) {
+        requireSource(source);
+        requireText(tenant, "tenant");
+        requireText(policyFingerprint, "policyFingerprint");
+        Table table = load(source);
+        return IcebergMaterializationSnapshotIdentity.describeSelected(table, source, selected, policyFingerprint,
+                schemaFingerprint(table), physicalTableUuid(table));
+    }
+
+    @Override
+    public boolean recognizesExactReadToken(SourceSnapshotRef snapshot) {
+        return CONNECTOR_ID.equals(snapshot.connectorId())
+                && IcebergMaterializationSnapshotIdentity.exact(snapshot.snapshotToken());
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection observeExactSnapshot(
+            SourceRef source, String tenant, SourceSnapshotRef expected) {
+        requireSource(source);
+        requireText(tenant, "tenant");
+        requireExpected(source, expected);
+        return IcebergMaterializationSnapshotIdentity.observeExact(source, expected, () -> load(source),
+                IcebergMaterializationSourceProvider::schemaFingerprint);
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.table.ConnectorReadSelection resolveExactSnapshot(
+            PinnedSource source) {
+        requireSource(source.source());
+        Table table = load(source.source());
+        var read = IcebergMaterializationSnapshotIdentity.retainedRead(
+                table, source, snapshotId(source, table), schemaFingerprint(table));
+        Table current = load(source.source());
+        IcebergMaterializationSnapshotIdentity.requireHeldShape(
+                current, source, snapshotId(source, current), schemaFingerprint(current));
+        return read;
+    }
+
+    @Override
+    public ChangeSetPlan affectedKeyChangeSet(PinnedSource from, PinnedSource to, List<String> grouping) {
+        var evidence = compareAffectedKeys(from, to, grouping);
+        return new ChangeSetPlan(from.source(), from.snapshot(), to.snapshot(), ChangeSetMode.AFFECTED_KEY,
+                evidence.fingerprint(), Instant.now(), List.of(), Optional.of(evidence.membership()));
+    }
+
+    IcebergAffectedKeyProof.Evidence compareAffectedKeys(PinnedSource from, PinnedSource to, List<String> grouping) {
+        requireSameSource(from, to);
+        requireSource(from.source());
+        Table table = load(from.source());
+        if (IcebergFormatVersions.extract(table) != 2 || !from.snapshot().hasSameShape(to.snapshot())
+                || !sameCurrentShape(table, from.snapshot(), to.snapshot())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
+                    "Affected-key proof requires unchanged Iceberg v2 schema and policy");
+        }
+        snapshotId(from, table);
+        snapshotId(to, table);
+        var evidence = IcebergAffectedKeyProof.compare(table, from, to, grouping);
+        Table current = load(from.source());
+        snapshotId(from, current);
+        snapshotId(to, current);
+        if (!sameCurrentShape(current, from.snapshot(), to.snapshot())) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
+                    "Affected-key source shape changed while reading retained endpoints");
+        }
+        return evidence;
     }
 
     private static long parseSnapshot(SourceSnapshotRef snapshot, SourceRef source) {
@@ -357,6 +477,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
 
     private static boolean appendOnly(Table table, long fromId, long toId, SourceRef source) {
         if (fromId == toId) {
+            requireSnapshot(table, fromId, source);
             return true;
         }
         List<Snapshot> range = snapshotsAfter(table, fromId, toId, source);
@@ -373,13 +494,8 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
 
     private static List<Snapshot> snapshotsAfter(
             Table table, long fromId, long toId, SourceRef source) {
-        Snapshot current = table.snapshot(toId);
-        if (current == null) {
-            throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                    "Iceberg snapshot " + toId + " of " + source.canonicalName()
-                            + " is no longer available");
-        }
+        requireSnapshot(table, fromId, source);
+        Snapshot current = requireSnapshot(table, toId, source);
         List<Snapshot> range = new ArrayList<>();
         while (current != null && current.snapshotId() != fromId) {
             range.add(current);
@@ -393,6 +509,21 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                             + " for " + source.canonicalName());
         }
         return range;
+    }
+
+    private static Snapshot requireSnapshot(Table table, long id, SourceRef source) {
+        Snapshot snapshot = table.snapshot(id);
+        if (snapshot == null) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                    "Iceberg snapshot " + id + " of " + source.canonicalName() + " is no longer available");
+        }
+        return snapshot;
+    }
+
+    private static boolean sameCurrentShape(Table table, SourceSnapshotRef from, SourceSnapshotRef to) {
+        String shape = schemaFingerprint(table);
+        return Sha256Digests.equalSha256(shape, from.schemaFingerprint())
+                && Sha256Digests.equalSha256(shape, to.schemaFingerprint());
     }
 
     private static boolean partitionReplaceSupported(Table table) {
@@ -420,10 +551,11 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
     private static List<PartitionChange> changedPartitions(
             Table table, long fromId, long toId, SourceRef source) {
         if (fromId == toId) {
+            requireSnapshot(table, fromId, source);
             return List.of();
         }
         PartitionSpec spec = table.spec();
-        Map<String, PartitionChange> changes = new LinkedHashMap<>();
+        Map<PartitionChange, String> changes = new LinkedHashMap<>();
         for (Snapshot snapshot : snapshotsAfter(table, fromId, toId, source)) {
             collectPartitions(table, spec, snapshot.addedDataFiles(table.io()), changes, source);
             collectPartitions(table, spec, snapshot.removedDataFiles(table.io()), changes, source);
@@ -432,14 +564,17 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             collectPartitions(table, spec, snapshot.addedDeleteFiles(table.io()), changes, source);
             collectPartitions(table, spec, snapshot.removedDeleteFiles(table.io()), changes, source);
         }
+        // Keep the historical order for ordinary partitions, with a typed tie-breaker
+        // so punctuation in values cannot collapse distinct legitimate partitions.
         return changes.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey(Comparator.naturalOrder()))
-                .map(Map.Entry::getValue)
+                .sorted(Map.Entry.<PartitionChange, String>comparingByValue(Comparator.naturalOrder())
+                        .thenComparing(Map.Entry::getKey, IcebergMaterializationSourceProvider::comparePartitions))
+                .map(Map.Entry::getKey)
                 .toList();
     }
 
     private static void collectPartitions(Table table, PartitionSpec spec,
-            Iterable<? extends ContentFile<?>> files, Map<String, PartitionChange> changes,
+            Iterable<? extends ContentFile<?>> files, Map<PartitionChange, String> changes,
             SourceRef source) {
         Types.StructType partitionType = spec.partitionType();
         for (ContentFile<?> file : files) {
@@ -466,7 +601,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                 values.add(new PartitionValue(column, literal(partitionField, value, source)));
             }
             PartitionChange change = new PartitionChange(values);
-            changes.putIfAbsent(partitionFingerprint(List.of(change)), change);
+            changes.computeIfAbsent(change, item -> partitionFingerprint(List.of(item)));
         }
     }
 
@@ -481,12 +616,93 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             case DATE -> "DATE '" + LocalDate.ofEpochDay(((Number) value).longValue()) + "'";
             case STRING -> "'" + value.toString().replace("'", "''") + "'";
             case BOOLEAN -> ((Boolean) value) ? "TRUE" : "FALSE";
-            case DECIMAL -> ((BigDecimal) value).toPlainString();
+            case DECIMAL -> decimalPartitionLiteral((BigDecimal) value, source);
             default -> throw new MaterializationSourceException(
                     MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
                     "Iceberg partition type " + field.type() + " of " + source.canonicalName()
                             + " cannot be expressed as a SQL literal");
         };
+    }
+
+    private static String decimalPartitionLiteral(BigDecimal value, SourceRef source) {
+        try {
+            String exact = SqlNumericLiterals.decimal(value);
+            if (value.scale() == 0) {
+                try {
+                    // Preserve the existing plan text for integral values already representable as BIGINT.
+                    value.longValueExact();
+                    return value.toPlainString();
+                } catch (ArithmeticException outsideBigint) {
+                    return exact;
+                }
+            }
+            return exact;
+        } catch (IllegalArgumentException invalid) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
+                    "Iceberg decimal partition of " + source.canonicalName()
+                            + " cannot be expressed as a supported exact SQL literal", invalid);
+        }
+    }
+
+    private static int comparePartitions(PartitionChange left, PartitionChange right) {
+        int count = Integer.compare(left.values().size(), right.values().size());
+        if (count != 0) {
+            return count;
+        }
+        Comparator<String> values = Comparator.nullsFirst(Comparator.naturalOrder());
+        for (int index = 0; index < left.values().size(); index++) {
+            PartitionValue a = left.values().get(index);
+            PartitionValue b = right.values().get(index);
+            int column = a.column().compareTo(b.column());
+            int result = column == 0 ? values.compare(a.literal(), b.literal()) : column;
+            if (result != 0) {
+                return result;
+            }
+        }
+        return 0;
+    }
+
+    private static String changeFingerprint(Table table, SourceRef source, SourceSnapshotRef from, SourceSnapshotRef to,
+            ChangeSetMode mode, List<PartitionChange> partitions) {
+        MessageDigest digest = Sha256Digests.sha256();
+        Sha256Digests.updateUtf8Frame(digest, "iceberg-change-set-v4");
+        Sha256Digests.updateUtf8Frame(digest, source.connectorId());
+        Sha256Digests.updateUtf8Frame(digest, source.catalog());
+        Sha256Digests.updateUtf8Frame(digest, source.schema());
+        Sha256Digests.updateUtf8Frame(digest, source.table());
+        Sha256Digests.updateUtf8Frame(digest, physicalTableUuid(table));
+        Sha256Digests.updateUtf8Frame(digest, table.location());
+        Sha256Digests.updateUtf8Frame(digest, from.snapshotToken());
+        Sha256Digests.updateUtf8Frame(digest, to.snapshotToken());
+        Sha256Digests.updateUtf8Frame(digest, from.schemaFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, to.schemaFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, from.policyFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, to.policyFingerprint());
+        Sha256Digests.updateUtf8Frame(digest, mode.name());
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(partitions.size()).array());
+        for (PartitionChange partition : partitions) {
+            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(partition.values().size()).array());
+            for (PartitionValue value : partition.values()) {
+                Sha256Digests.updateUtf8Frame(digest, value.column());
+                Sha256Digests.updateUtf8Frame(digest, value.literal());
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static String physicalTableUuid(Table table) {
+        java.util.UUID uuid;
+        try {
+            uuid = table.uuid();
+        } catch (UnsupportedOperationException unavailable) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SOURCE_UNAVAILABLE,
+                    "Iceberg table has no physical UUID: " + table.name(), unavailable);
+        }
+        if (uuid == null) {
+            throw new MaterializationSourceException(MaterializationSourceFailureReason.SOURCE_UNAVAILABLE,
+                    "Iceberg table has no physical UUID: " + table.name());
+        }
+        return uuid.toString();
     }
 
     private static String partitionFingerprint(List<PartitionChange> partitions) {
@@ -533,8 +749,8 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         if (from == null || to == null) {
             throw new IllegalArgumentException("from and to must not be null");
         }
-        if (!from.source().equals(to.source())) {
-            throw new IllegalArgumentException("change-set endpoints belong to different sources");
+        if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
+            throw new IllegalArgumentException("change-set endpoints belong to different source or tenant");
         }
     }
 
@@ -570,19 +786,6 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                     "Iceberg table " + table.name() + " has no table UUID");
         }
         return Sha256Digests.sha256Hex(uuid + "\0" + table.location() + "\0EMPTY");
-    }
-
-    private static String tagName(String pinOwner, long snapshotId) {
-        return TAG_PREFIX + Sha256Digests.sha256Hex(pinOwner).substring(0, 32) + '_' + snapshotId;
-    }
-
-    private static void requireExact(
-            SnapshotRef reference, long snapshotId, String tag) {
-        if (reference == null || !reference.isTag() || reference.snapshotId() != snapshotId) {
-            throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.PIN_UNSUPPORTED,
-                    "Iceberg materialization pin " + tag + " differs from snapshot " + snapshotId);
-        }
     }
 
     private static MaterializationSourceException unsupported(

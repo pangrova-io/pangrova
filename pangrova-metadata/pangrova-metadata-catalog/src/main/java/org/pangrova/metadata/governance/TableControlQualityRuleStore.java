@@ -26,7 +26,7 @@ public final class TableControlQualityRuleStore implements QualityRuleStore {
 
     @Override
     public void saveRule(DataQualityRule rule) {
-        var current = tables.requireBindable(
+        var current = tables.requireAssignableTable(
                 rule.catalogName(), rule.schemaName(), rule.tableName());
         if (rule.tableId() != null && !current.tableId().equals(rule.tableId())) {
             throw new AccessDeniedException("Quality rule belongs to a replaced table identity");

@@ -230,7 +230,7 @@ void IcebergMetadataJsonReader::validateOutputSchema() const {
          (name == "summary" && output_type_->childAt(i)->equivalent(
              *facebook::velox::MAP(facebook::velox::VARCHAR(), facebook::velox::VARCHAR()))));
     const bool history = kind_ == split::SystemTableKind::ICEBERG_HISTORY &&
-        ((name == "made_current_at" && type == facebook::velox::TypeKind::BIGINT) ||
+        ((name == "made_current_at" && type == facebook::velox::TypeKind::TIMESTAMP) ||
          (name == "is_current_ancestor" &&
           type == facebook::velox::TypeKind::BOOLEAN));
     if (!(common && type == facebook::velox::TypeKind::BIGINT) &&
@@ -363,12 +363,15 @@ void IcebergMetadataJsonReader::loadAncestors() {
     }
   }
   for (int64_t id = current_snapshot_id_; id != -1;) {
-    if (!ancestors_.insert(id).second) {
-      throw std::runtime_error("Cycle in Iceberg snapshot ancestry");
-    }
     auto found = parents_.find(id);
     if (found == parents_.end()) {
-      throw std::runtime_error("Current Iceberg snapshot is missing from metadata");
+      if (id == current_snapshot_id_) {
+        throw std::runtime_error("Current Iceberg snapshot is missing from metadata");
+      }
+      break;  // Snapshot expiration can remove a retained snapshot's parent.
+    }
+    if (!ancestors_.insert(id).second) {
+      throw std::runtime_error("Cycle in Iceberg snapshot ancestry");
     }
     id = found->second.value_or(-1);
   }
@@ -408,10 +411,9 @@ IcebergMetadataJsonReader::Row IcebergMetadataJsonReader::parseRow(
   } else {
     row.timestampMs = requiredLong(value, "timestamp-ms");
     auto found = parents_.find(*row.snapshotId);
-    if (found == parents_.end()) {
-      throw std::runtime_error("Iceberg history references missing snapshot");
+    if (found != parents_.end()) {
+      row.parentId = found->second;
     }
-    row.parentId = found->second;
     row.currentAncestor = ancestors_.contains(*row.snapshotId);
   }
   return row;
@@ -481,7 +483,7 @@ facebook::velox::RowVectorPtr IcebergMetadataJsonReader::materialize(
         if (row.minSnapshotsToKeep) child->asFlatVector<int32_t>()->set(
             index, static_cast<int32_t>(*row.minSnapshotsToKeep));
         else child->setNull(index, true);
-      } else if (name == "committed_at") {
+      } else if (name == "committed_at" || name == "made_current_at") {
         child->asFlatVector<facebook::velox::Timestamp>()->set(
             index, facebook::velox::Timestamp::fromMillis(row.timestampMs.value()));
       } else if (name == "operation" || name == "manifest_list" || name == "name" || name == "type") {

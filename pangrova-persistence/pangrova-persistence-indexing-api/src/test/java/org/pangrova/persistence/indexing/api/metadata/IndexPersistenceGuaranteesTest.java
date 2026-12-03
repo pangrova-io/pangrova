@@ -29,6 +29,8 @@ class IndexPersistenceGuaranteesTest {
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> store.findIndexBuildRecoveryCandidates())
                 .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> store.loadScalarBuildRecoveryPage(Instant.EPOCH, null, 100))
+                .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> store.abandonIndexGeneration(
                 "i", 2, Instant.EPOCH, Instant.EPOCH, Instant.EPOCH, "lost"))
                 .isInstanceOf(UnsupportedOperationException.class);

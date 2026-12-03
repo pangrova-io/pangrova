@@ -1,12 +1,14 @@
 package org.pangrova.streaming.api.source;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 
 import java.time.Duration;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
@@ -51,14 +53,41 @@ public interface CdcSourceReader extends AutoCloseable {
     void commitOffsets(Map<TopicPartitionOffset, Long> offsets);
 
     /**
-     * Seek to specific offsets for restart recovery.
+     * Seek to the exact explicitly owned checkpoint partitions.
      *
-     * <p>Used after coordinator restart or HA failover to resume consumption
-     * from the last committed offsets stored in the metadata store.</p>
+     * <p>Used after coordinator restart or HA failover and for admitted bounded tasks.
+     * A nonempty request must not silently reset an expired or truncated position,
+     * or consume a different partition in place of an explicitly owned one.
+     * Initial source positioning without any checkpoint is a separate policy.</p>
      *
      * @param offsets map of topic-partition to the offset to seek to
      */
     void seekToOffsets(Map<TopicPartitionOffset, Long> offsets);
+
+    /**
+     * Observe explicit initial positions for exactly the partitions that have no durable checkpoint.
+     *
+     * <p>The caller must reconcile committed publication receipts first and atomically freeze the
+     * observation under the current checkpoint owner before planning or polling. This operation
+     * must not advance or reset an existing position. Unsupported providers fail closed.</p>
+     */
+    default Map<TopicPartitionOffset, CdcInitialPosition> initialPositions(
+            Collection<TopicPartitionOffset> partitions) {
+        throw new UnsupportedOperationException("Source does not expose qualified initial positions");
+    }
+
+    /**
+     * Positive read positions from the latest successful poll for requested admitted partitions.
+     *
+     * <p>Providers must retain exact explicit assignment and validate source log bounds before
+     * and after polling, including any seek-back of fetched records not returned to the caller.
+     * The caller processes all returned records before using these exclusive positions.
+     * Unsupported or unobservable traversal is absent, never inferred from a log end.</p>
+     */
+    default Map<TopicPartitionOffset, CdcTraversedPosition> traversedPositions(
+            Collection<TopicPartitionOffset> partitions) {
+        return Map.of();
+    }
 
     /** Last known unconsumed offset distance across assigned partitions, sampled on the polling thread. */
     default OptionalLong currentLag() {
@@ -88,6 +117,14 @@ public interface CdcSourceReader extends AutoCloseable {
     default List<TopicPartitionOffset> partitions() {
         throw new UnsupportedOperationException(
                 "Source does not expose its partition inventory");
+    }
+
+    /**
+     * Positive provider-attested physical source incarnation and complete partition extents.
+     * Absence never qualifies an event-time watermark; ordinary offset ingestion remains independent.
+     */
+    default Optional<CdcSourceInventory> exactInventory() {
+        return Optional.empty();
     }
 
     @Override

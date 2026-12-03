@@ -99,7 +99,7 @@ final class IcebergRefOperations {
                     "Conditional branch removal is not verified for "
                             + operations.getClass().getName());
         }
-        if (!isVerifiedAtomicRenameLocation(icebergTable.location())) {
+        if (!isLocalAbsoluteLocation(icebergTable.location())) {
             throw new UnsupportedOperationException(
                     "Conditional branch removal requires verified atomic metadata rename: "
                             + icebergTable.location());
@@ -107,7 +107,7 @@ final class IcebergRefOperations {
         return dropBranchIfSnapshotMatches(operations, handle, branchName, expectedSnapshotId);
     }
 
-    private static boolean isVerifiedAtomicRenameLocation(String location) {
+    static boolean isLocalAbsoluteLocation(String location) {
         if (location == null || location.isBlank()) {
             return false;
         }

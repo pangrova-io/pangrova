@@ -13,8 +13,8 @@ import java.util.Set;
 public final class FunctionSignatureBinder {
     private static final int MAX_DERIVED_PARAMETERS = 4096;
 
-    public record Binding(Type output, Optional<Type> intermediate) {
-        public Binding { intermediate = Objects.requireNonNull(intermediate, "intermediate"); }
+    public record ResolvedTypes(Type output, Optional<Type> intermediate) {
+        public ResolvedTypes { intermediate = Objects.requireNonNull(intermediate, "intermediate"); }
     }
 
     private final FunctionPhysicalTypeProjector projector;
@@ -43,12 +43,12 @@ public final class FunctionSignatureBinder {
     }
 
     /** Empty means an input signature non-match; selected output failure propagates unchanged. */
-    public Optional<Binding> bind(FunctionSignatureContract signature, NamedStruct arguments) {
+    public Optional<ResolvedTypes> bind(FunctionSignatureContract signature, NamedStruct arguments) {
         return bind(signature, arguments, false);
     }
 
     /** Aggregate state/result output is explicit; original raw arguments are never inferred from state. */
-    public Optional<Binding> bind(FunctionSignatureContract signature,
+    public Optional<ResolvedTypes> bind(FunctionSignatureContract signature,
                                   NamedStruct arguments, boolean intermediateOutput) {
         Objects.requireNonNull(signature, "signature");
         Objects.requireNonNull(arguments, "arguments");
@@ -75,7 +75,7 @@ public final class FunctionSignatureBinder {
         }
         Type output = intermediateOutput ? intermediate.orElseThrow()
                 : resolver.resolve(signature.getOutput(), variables);
-        return Optional.of(new Binding(output, intermediate));
+        return Optional.of(new ResolvedTypes(output, intermediate));
     }
 
     private static void validateArity(FunctionSignatureContract signature, int formal, int actual) {

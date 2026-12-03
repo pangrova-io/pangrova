@@ -2,6 +2,8 @@ package org.pangrova.connector.api.metadata;
 
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.enums.MetadataTableKind;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.api.exception.ConnectorException;
 
 import java.util.List;
 import java.util.Map;
@@ -10,11 +12,13 @@ import java.util.function.Consumer;
 
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.RelationName;
 import org.pangrova.common.api.annotation.Stable;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -42,9 +46,44 @@ public interface ConnectorMetadata
      */
     ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName);
 
+    /**
+     * Explicit physical lookup. Providers whose original API interprets dollar suffixes must
+     * override this before admitting a literal dollar-bearing name.
+     */
+    default ConnectorTableHandle getPhysicalTableHandle(ConnectorSession session, SchemaTableName table) {
+        if (table.table().indexOf('$') >= 0) {
+            throw new ConnectorException(
+                    PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Connector has not qualified literal dollar table names");
+        }
+        return getTableHandle(session, table);
+    }
+
+    /** Explicit metadata relation, never obtained by trying a physical name first. */
+    default ConnectorTableHandle getMetadataTableHandle(ConnectorSession session, SchemaTableName base,
+            MetadataTableKind kind) {
+        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                "Connector has not qualified typed metadata relation " + kind.suffix());
+    }
+
+    /** Planner typed discovery preserves the physical and metadata identities separately. */
+    default ConnectorReadDiscovery discoverRelation(ConnectorSession session, String schema,
+            RelationName relation) {
+        var base = new SchemaTableName(schema, relation.base());
+        if (relation.metadataKind().isEmpty() && relation.base().indexOf('$') < 0) return discoverRead(session, base);
+        var handle = relation.metadataKind().isPresent()
+                ? getMetadataTableHandle(session, base, relation.metadataKind().orElseThrow())
+                : getPhysicalTableHandle(session, base);
+        return discoveryForHandle(session, base, handle);
+    }
+
     /** Finds a named read source, or returns null if the table does not exist. */
     default ConnectorReadDiscovery discoverRead(ConnectorSession session, SchemaTableName table) {
-        var handle = getTableHandle(session, table);
+        return discoveryForHandle(session, table, getTableHandle(session, table));
+    }
+
+    private ConnectorReadDiscovery discoveryForHandle(ConnectorSession session, SchemaTableName table,
+            ConnectorTableHandle handle) {
         return handle == null ? null : new ConnectorReadDiscovery(this, handle,
                 (bindingSession, selector, check) -> check == null ? bindRead(bindingSession, selector)
                         : bindReadWithIdentityCheck(bindingSession, handle, selector, check),
@@ -82,20 +121,32 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Resolves semantic FILE declarations from the exact selected format metadata, without opening row payloads.
+     * A historical physical STRUCT or an older snapshot summary that did not capture FILE properties
+     * cannot prove declaration absence. Connectors must explicitly adopt this contract.
+     */
+    default List<FileColumnDeclaration> getFileColumnDeclarations(ConnectorSession session,
+            ConnectorTableHandle table) {
+        throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                "Connector has no exact FILE declaration authority");
+    }
+
+    /**
      * Binds one read to its immutable handle, declaration and same-source statistics.
      * Snapshot-capable connectors override this method; the default claims no
      * snapshot or cardinality evidence and does not grant native-read capability.
      */
-    default org.pangrova.connector.api.metadata.table.ConnectorReadBinding bindRead(
+    default org.pangrova.connector.api.metadata.table.ConnectorReadSelection bindRead(
             ConnectorSession session, ConnectorTableHandle table) {
-        return new org.pangrova.connector.api.metadata.table.ConnectorReadBinding(table,
+        return new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(table,
                 getTableReadMetadata(session, table), TableStatistics.UNKNOWN,
                 org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED,
-                java.util.OptionalLong.empty(), "", java.util.Optional.empty(), java.util.Optional.empty());
+                java.util.OptionalLong.empty(), "", java.util.Optional.empty(), java.util.Optional.empty(),
+                Optional.empty());
     }
 
     /** Checks the current physical identity before binding the selected snapshot. */
-    default ConnectorReadBinding bindReadWithIdentityCheck(ConnectorSession session, ConnectorTableHandle liveTable,
+    default ConnectorReadSelection bindReadWithIdentityCheck(ConnectorSession session, ConnectorTableHandle liveTable,
             ConnectorTableHandle selector, Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
         beforeSnapshotBinding.accept(getTableIdentity(session, liveTable));
         return bindRead(session, selector);
@@ -107,7 +158,7 @@ public interface ConnectorMetadata
      * the connector's split-manager capability, not an inference from statistics.
      */
     default void validateReadBinding(ConnectorSession session,
-            org.pangrova.connector.api.metadata.table.ConnectorReadBinding binding) {
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection binding) {
         if (binding.state() != org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED) {
             throw new UnsupportedOperationException("Connector cannot validate selected read evidence");
         }
@@ -169,6 +220,12 @@ public interface ConnectorMetadata
         addColumn(session, table, columnName, columnType);
     }
 
+    /** Adds an exact typed declaration; older connectors retain their existing scalar overload. */
+    default void addColumn(ConnectorSession session, ConnectorTableHandle table, ConnectorTableMetadata.Column column,
+                           Map<String, String> structuralProperties, Object defaultValue) {
+        addColumn(session, table, column.name(), column.type(), defaultValue);
+    }
+
     /**
      * Drops a column from an existing table.
      *
@@ -216,6 +273,15 @@ public interface ConnectorMetadata
     default void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
                                   String columnName, PangrovaType newType) {
         throw new UnsupportedOperationException("changeColumnType not supported");
+    }
+
+    /**
+     * Changes an exact typed declaration, including its structural column properties.
+     * Existing scalar-only implementations retain the original overload.
+     */
+    default void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
+                                  ConnectorTableMetadata.Column column, Map<String, String> structuralProperties) {
+        changeColumnType(session, table, column.name(), column.type());
     }
 
     /**
@@ -312,16 +378,6 @@ public interface ConnectorMetadata
     }
 
     /**
-     * Returns the column value reader for extracting column data from data files.
-     * Used by the indexing module during index build.
-     *
-     * @return the column value reader, or empty if not supported
-     */
-    default java.util.Optional<org.pangrova.connector.api.index.ColumnValueReader> getColumnValueReader() {
-        return java.util.Optional.empty();
-    }
-
-    /**
      * Returns the native index evaluator for L1 (format-level) index evaluation.
      *
      * @return the native index evaluator, or empty if not supported
@@ -366,6 +422,12 @@ public interface ConnectorMetadata
      */
     default java.util.Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
         return java.util.Optional.empty();
+    }
+
+    /** Non-index snapshot retention is bound to the current connector session. */
+    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+            ConnectorSession session) {
+        return getIndexSupport().flatMap(support -> support.getSnapshotPinProvider());
     }
 
     /**
@@ -470,6 +532,12 @@ public interface ConnectorMetadata
             java.util.Map<String, String> arguments) {
         throw new UnsupportedOperationException(
                 "Procedure '" + procedureName + "' is not supported by this connector");
+    }
+
+    /** Runs compaction using the admitted maintenance run when supported by the catalog. */
+    default java.util.List<org.pangrova.types.value.TypedRow> executeCompaction(
+            ConnectorSession session, java.util.Map<String, String> arguments, ConnectorMaintenanceRun run) {
+        return executeProcedure(session, "compact", arguments);
     }
 
     // --- View support ---

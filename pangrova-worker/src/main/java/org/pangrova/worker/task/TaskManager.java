@@ -85,9 +85,6 @@ public class TaskManager implements AutoCloseable {
      * Called during bootstrap after the write executor is constructed.
      */
     public void setWriteExecutor(org.pangrova.worker.write.NativeWriteExecutor executor) {
-        if (statusCollector != null) {
-            statusCollector.setWriteExecutor(executor);
-        }
         if (lifecycleManager != null) {
             lifecycleManager.setWriteExecutor(executor);
         }
@@ -260,7 +257,7 @@ public class TaskManager implements AutoCloseable {
     }
 
     public org.pangrova.protocol.v2.SourcePreparationResult prepareSource(
-            org.pangrova.protocol.rest.copy.preparation.PrepareCopySourceRequest request) throws java.io.IOException {
+            org.pangrova.protocol.rest.copy.preparation.SourcePreparationEnvelope request) throws java.io.IOException {
         var preparation = java.util.Objects.requireNonNull(sourcePreparationControl, "Source preparation runtime");
         return preparation.execute(request);
     }

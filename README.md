@@ -18,9 +18,10 @@
   <a href="docs/getting-started/roadmap.md">Roadmap</a>
 </p>
 
-Pangrova is an open-source distributed SQL engine for open lakehouses. It brings
-relational analytics and AI retrieval to existing lakehouse data through a
-shared query and governance framework.
+Pangrova is an open-source distributed SQL engine and data foundation for open
+lakehouses. It brings relational analytics, governed file and table data, and
+snapshot-aware retrieval to existing lakehouse assets through a shared query
+and governance framework.
 
 ## The Name
 
@@ -46,10 +47,15 @@ and replay instructions.
   for supported operations.
 - **Distributed Native execution:** Run vectorized relational processing on
   Workers and exchange columnar data through Apache Arrow Flight.
-- **AI and retrieval through SQL:** Use vector and full-text retrieval and
-  governed model invocation within supported query paths.
-- **Familiar SQL clients:** Connect through JDBC, REST, or the CLI for
-  applications and interactive data exploration.
+- **Storage-native retrieval through SQL:** Use scalar, vector and full-text
+  retrieval within supported query paths. Optional governed model invocation
+  connects external providers for data derivatives; Pangrova is not a model
+  training or serving platform.
+- **Open SQL clients:** Connect through JDBC, REST, the CLI, or the
+  [Python SDK](docs/getting-started/clients/python.md) for authenticated SQL,
+  streaming results and interactive data exploration. See the
+  [Roadmap](docs/getting-started/roadmap.md#qualification-goals) for production
+  qualification boundaries.
 
 ## Architecture
 

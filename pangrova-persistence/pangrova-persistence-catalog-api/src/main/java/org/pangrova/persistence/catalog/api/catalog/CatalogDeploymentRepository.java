@@ -13,7 +13,7 @@ import java.util.Optional;
  *
  * <p>Implementations must be thread-safe. Saving a descriptor atomically publishes its
  * current revision, immutable history and catalog invalidation. Updates must validate
- * the incarnation and next revision; an older observation must not replace current
+ * the incarnation, next revision and original deployment use; an older observation must not replace current
  * authority. A failed or indeterminate commit must be reported, never turned into absence.
  * The caller owns any injected shared resources; this port does not grant connection ownership.</p>
  */

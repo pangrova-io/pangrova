@@ -146,7 +146,7 @@ CREATE INDEX [IF NOT EXISTS] index_name ON table_name(vector_column)
 
 | Property | Values | Default | Description |
 |----------|--------|---------|-------------|
-| `algorithm` | `'HNSW'`, `'IVFPQ'`, `'DISK_ANN'` | `'HNSW'` | Index algorithm |
+| `algorithm` | `'HNSW'`, `'IVF_PQ'`, `'DISK_ANN'` | `'HNSW'` | Canonical algorithms; IVFPQ is an alias |
 | `metric` | `'L2'`, `'COSINE'`, `'INNER_PRODUCT'` | `'L2'` | IVFPQ supports all three; DISK_ANN requires `L2` |
 | `max_connections` | Integer | 16 | HNSW: max edges per node |
 | `ef_construction` | Integer | 200 | HNSW: construction depth |
@@ -276,11 +276,26 @@ or optimal strategy is claimed by this reference.
 
 Combine vector similarity with full-text relevance scoring using `MATCH()`.
 
+The current Native route requires one exact selected physical source and its
+qualified immutable BM25 publication. The score input must meet the compatible
+nullable floating-point contract, and all text predicates must be equivalent
+positive `MATCH` conjuncts on the same direct source column and literal query.
+Additional SQL or row-policy filters are not yet qualified on this bounded
+BM25 path: applying them after candidate truncation could lose eligible rows.
+Such requests fail explicitly instead of reporting incomplete results. The
+ordinary exact SQL vector path remains available independently.
+
+The live compiler defers these logical text markers only for the qualified
+producer. Before dispatch, native artifact binding must resolve them and the
+global hybrid reducer verifies the actual producer's canonical candidate
+schema and internal source tag. This is a control-plane contract, not a
+completed Native recall or production performance qualification.
+
 **Implicit hybrid search** (auto-detected when both vector ORDER BY and MATCH are present):
 
 ```sql
 -- Eligible bound hybrid plans use RRF(k=60) fusion.
-SELECT id, title FROM documents
+SELECT id, title FROM catalog.schema.documents
 WHERE MATCH(content, 'machine learning')
 ORDER BY l2_distance(embedding, ARRAY[0.5, 0.3, 0.2, 0.0]) ASC
 LIMIT 10;
@@ -289,7 +304,7 @@ LIMIT 10;
 **Explicit hybrid search** with RERANK BY:
 
 ```sql
-SELECT id, title FROM documents
+SELECT id, title FROM catalog.schema.documents
 WHERE MATCH(content, 'machine learning')
 ORDER BY l2_distance(embedding, ARRAY[0.5, 0.3, 0.2, 0.0]) ASC
 LIMIT 10
@@ -307,7 +322,7 @@ SELECT ... ORDER BY distance_func(...) ASC LIMIT k
 RERANK BY rerank_strategy [(ON (col1, col2, ...))];
 ```
 
-The RERANK BY clause specifies how to fuse scores from multiple retrieval sources.
+The clause describes retrieval combination or ranking. Examples below assume VECTOR(4) columns and the required source bindings. Provider-based reranking also requires an observed compatible external model.
 
 #### RRF (Reciprocal Rank Fusion)
 
@@ -319,7 +334,7 @@ Fuses candidates using the formula: `score(d) = sum(1 / (k + rank_i(d)))` where 
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(embedding, query_vec) ASC
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 20
 RERANK BY rrf(60);
 ```
@@ -335,7 +350,7 @@ Weighted linear combination of normalized scores from two sources.
 ```sql
 SELECT id FROM documents
 WHERE MATCH(content, 'search query')
-ORDER BY cosine_distance(embedding, query_vec) ASC
+ORDER BY cosine_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 20
 RERANK BY linear_combination(0.7, 0.3);
 ```
@@ -350,7 +365,7 @@ Re-scores top candidates using a cross-encoder model that jointly evaluates quer
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(embedding, query_vec) ASC
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 100
 RERANK BY cross_encoder('ms-marco-MiniLM', 20);
 ```
@@ -365,7 +380,7 @@ Applies multiple reranking strategies sequentially. Each stage refines the resul
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(embedding, query_vec) ASC
+ORDER BY l2_distance(embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 100
 RERANK BY cascade(rrf(60), cross_encoder('reranker-v2', 10));
 ```
@@ -377,7 +392,7 @@ The current collector rejects this multi-vector form; it is not a runnable examp
 
 ```sql
 SELECT id FROM documents
-ORDER BY l2_distance(text_embedding, query_vec) ASC
+ORDER BY l2_distance(text_embedding, ARRAY[0.1, 0.2, 0.3, 0.4]) ASC
 LIMIT 20
 RERANK BY rrf(60) ON (text_embedding, image_embedding);
 ```
@@ -431,6 +446,33 @@ Use a fixed model version and dimension matching the stored vectors. Validate ac
 Native capability inventory, index artifact generation, source snapshot, and query
 plan before measuring performance. Compare exact results with ANN results on the
 same authorized dataset, including filtered and updated data.
+
+DiskANN builds and readers require every source vector to be reachable from
+the graph medoid within the full expansion budget. A historical disconnected
+graph is rejected rather than silently excluding inaccessible source rows;
+rebuild the affected index generation. This structural guarantee does not
+imply a particular recall at smaller budgets.
+
+The reachability-qualified writer identity is semantic provenance, not a new
+v2 byte encoding. A Coordinator using this contract treats older DiskANN writer
+identities as unavailable before Native dispatch and uses the existing exact
+vector route. Auto-rebuild uses the original generation's reauthorized subject;
+the prior generation and pins are retained until the normal fenced publication
+and retention lifecycle permits reclamation. In a rolling upgrade, route
+qualified builds and retrieval only to Workers advertising the matching
+artifact writer format. Complete that worker qualification before relying on the
+new index path; drain or fence outstanding old-writer builds through the normal
+job lifecycle before retiring the last compatible Worker. Do not relabel
+published bytes or independently roll back to a Coordinator that cannot route
+the matching writer cohort. Legacy/unqualified generations can still serve
+exact vector queries, whose latency may differ.
+
+A candidate shortfall reports the returned candidate count relative to the
+requested count; a zero shortfall does not guarantee that the true nearest
+neighbors were found. Recall@K must be measured against exact, deterministically
+ordered neighbors from the same authorized frozen snapshot and filter. Include
+both filtered and unfiltered query cohorts, and verify that refresh preserves
+locator and source snapshot identity.
 
 Measure recall, latency, memory, build time, provider calls, and refresh lag. HNSW
 and IVFPQ parameters require workload measurements; no universal size/selectivity

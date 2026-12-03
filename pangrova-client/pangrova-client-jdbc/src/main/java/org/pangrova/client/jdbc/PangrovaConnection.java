@@ -1,6 +1,9 @@
 package org.pangrova.client.jdbc;
 
 import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.common.client.query.SqlSessionOpenRequest;
+import org.pangrova.common.client.query.SqlSessionRevisionResponse;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -12,6 +15,7 @@ import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.NClob;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLClientInfoException;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
@@ -21,6 +25,7 @@ import java.sql.Savepoint;
 import java.sql.Statement;
 import java.sql.Struct;
 import java.util.Map;
+import java.util.HashMap;
 import java.util.Properties;
 import java.util.List;
 import java.util.Set;
@@ -36,7 +41,8 @@ public final class PangrovaConnection implements Connection {
     private static final Logger LOG = LoggerFactory.getLogger(PangrovaConnection.class);
 
     private final PangrovaRestClient restClient;
-    private final String catalog;
+    // Each stateless submission borrows one immutable connection-local context.
+    private Map<String, String> sessionDefaults;
     private final Set<Statement> statements = ConcurrentHashMap.newKeySet();
     private boolean releasing;
     private volatile boolean closed;
@@ -46,15 +52,68 @@ public final class PangrovaConnection implements Connection {
 
     PangrovaConnection(PangrovaRestClient restClient, String catalog) {
         this.restClient = restClient;
-        this.catalog = catalog;
+        this.sessionDefaults = catalog == null || catalog.isEmpty() ? Map.of() : Map.of("catalog", catalog);
     }
 
     PangrovaRestClient restClient() {
         return restClient;
     }
 
-    String catalogName() {
-        return catalog;
+    synchronized Map<String, String> sessionDefaults() throws SQLException {
+        checkOpen();
+        return sessionDefaults;
+    }
+
+    /** Called while the connection monitor is held. Null clears an explicit local default. */
+    private void setSessionDefault(String property, String value) {
+        var replacement = new HashMap<>(sessionDefaults);
+        if (value == null) {
+            replacement.remove(property);
+        } else {
+            replacement.put(property, value);
+        }
+        sessionDefaults = Map.copyOf(replacement);
+    }
+
+    /** Opens a durable SQL session independently of this JDBC connection's lifetime. */
+    public SqlSessionRevisionResponse openSqlSession(SqlSessionOpenRequest request, String idempotencyKey)
+            throws SQLException {
+        checkOpen();
+        try {
+            return restClient.openSqlSession(request, idempotencyKey);
+        } catch (RuntimeException failure) {
+            throw JdbcExceptions.toSqlException(failure);
+        }
+    }
+
+    /** Observes the current active revision without selecting it for subsequent statements. */
+    public SqlSessionRevisionResponse getSqlSession(UUID sessionId) throws SQLException {
+        checkOpen();
+        try {
+            return restClient.getSqlSession(sessionId);
+        } catch (RuntimeException failure) {
+            throw JdbcExceptions.toSqlException(failure);
+        }
+    }
+
+    /** Recovers the exact accepted SET assignment; this does not replay the SQL statement. */
+    public SqlSessionRevisionResponse getSqlSessionReceipt(UUID sessionId, UUID queryId) throws SQLException {
+        checkOpen();
+        try {
+            return restClient.getSqlSessionReceipt(sessionId, queryId);
+        } catch (RuntimeException failure) {
+            throw JdbcExceptions.toSqlException(failure);
+        }
+    }
+
+    /** Explicitly closes the durable SQL session, not this JDBC connection. */
+    public void closeSqlSession(UUID sessionId) throws SQLException {
+        checkOpen();
+        try {
+            restClient.closeSqlSession(sessionId);
+        } catch (RuntimeException failure) {
+            throw JdbcExceptions.toSqlException(failure);
+        }
     }
 
     @Override
@@ -127,13 +186,15 @@ public final class PangrovaConnection implements Connection {
     }
 
     @Override
-    public String getCatalog() {
-        return catalog;
+    public synchronized String getCatalog() throws SQLException {
+        checkOpen();
+        return sessionDefaults.get("catalog");
     }
 
     @Override
-    public void setCatalog(String catalog) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setCatalog not supported");
+    public synchronized void setCatalog(String catalog) throws SQLException {
+        checkOpen();
+        setSessionDefault("catalog", catalog);
     }
 
     private void checkOpen() throws SQLException {
@@ -204,12 +265,14 @@ public final class PangrovaConnection implements Connection {
 
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency) throws SQLException {
-        throw new SQLFeatureNotSupportedException("createStatement with type/concurrency not supported");
+        requireResultSetMode(resultSetType, resultSetConcurrency, ResultSet.CLOSE_CURSORS_AT_COMMIT);
+        return createStatement();
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType,
             int resultSetConcurrency) throws SQLException {
+        requireResultSetMode(resultSetType, resultSetConcurrency, ResultSet.CLOSE_CURSORS_AT_COMMIT);
         return prepareStatement(sql);
     }
 
@@ -230,12 +293,14 @@ public final class PangrovaConnection implements Connection {
 
     @Override
     public void setHoldability(int holdability) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setHoldability not supported");
+        checkOpen();
+        requireResultSetMode(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY, holdability);
     }
 
     @Override
     public int getHoldability() throws SQLException {
-        throw new SQLFeatureNotSupportedException("getHoldability not supported");
+        checkOpen();
+        return ResultSet.CLOSE_CURSORS_AT_COMMIT;
     }
 
     @Override
@@ -261,13 +326,24 @@ public final class PangrovaConnection implements Connection {
     @Override
     public Statement createStatement(int resultSetType, int resultSetConcurrency,
             int resultSetHoldability) throws SQLException {
-        throw new SQLFeatureNotSupportedException("createStatement with holdability not supported");
+        requireResultSetMode(resultSetType, resultSetConcurrency, resultSetHoldability);
+        return createStatement();
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int resultSetType, int resultSetConcurrency,
             int resultSetHoldability) throws SQLException {
+        requireResultSetMode(resultSetType, resultSetConcurrency, resultSetHoldability);
         return prepareStatement(sql);
+    }
+
+    private void requireResultSetMode(int type, int concurrency, int holdability) throws SQLException {
+        checkOpen();
+        if (type != ResultSet.TYPE_FORWARD_ONLY || concurrency != ResultSet.CONCUR_READ_ONLY
+                || holdability != ResultSet.CLOSE_CURSORS_AT_COMMIT) {
+            throw new SQLFeatureNotSupportedException("Only forward-only, read-only results with close-at-commit "
+                    + "holdability are supported");
+        }
     }
 
     @Override
@@ -278,17 +354,21 @@ public final class PangrovaConnection implements Connection {
 
     @Override
     public PreparedStatement prepareStatement(String sql, int autoGeneratedKeys) throws SQLException {
+        checkOpen();
+        PangrovaStatement.requireNoGeneratedKeys(autoGeneratedKeys);
         return prepareStatement(sql);
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, int[] columnIndexes) throws SQLException {
-        return prepareStatement(sql);
+        checkOpen();
+        throw new SQLFeatureNotSupportedException("Generated keys are not supported");
     }
 
     @Override
     public PreparedStatement prepareStatement(String sql, String[] columnNames) throws SQLException {
-        return prepareStatement(sql);
+        checkOpen();
+        throw new SQLFeatureNotSupportedException("Generated keys are not supported");
     }
 
     @Override
@@ -348,12 +428,16 @@ public final class PangrovaConnection implements Connection {
     }
 
     @Override
-    public void setSchema(String schema) throws SQLException {
-        throw new SQLFeatureNotSupportedException("setSchema not supported");
+    public synchronized void setSchema(String schema) throws SQLException {
+        checkOpen();
+        setSessionDefault("schema", schema);
     }
 
     @Override
-    public String getSchema() { return null; }
+    public synchronized String getSchema() throws SQLException {
+        checkOpen();
+        return sessionDefaults.get("schema");
+    }
 
     @Override
     public void abort(Executor executor) throws SQLException {

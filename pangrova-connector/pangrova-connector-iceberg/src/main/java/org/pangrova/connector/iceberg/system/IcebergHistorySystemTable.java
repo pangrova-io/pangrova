@@ -1,5 +1,8 @@
 package org.pangrova.connector.iceberg.system;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -42,7 +45,8 @@ public final class IcebergHistorySystemTable implements ConnectorSystemTable {
             Snapshot snapshot = table.snapshot(entry.snapshotId());
             Long parentId = snapshot != null ? snapshot.parentId() : null;
             TypedRow row = TypedRow.builder()
-                    .putLong("made_current_at", entry.timestampMillis())
+                    .putRaw("made_current_at", LocalDateTime.ofInstant(
+                            Instant.ofEpochMilli(entry.timestampMillis()), ZoneOffset.UTC))
                     .putLong("snapshot_id", entry.snapshotId())
                     .putRaw("parent_id", parentId)
                     .putRaw("is_current_ancestor", ancestorIds.contains(entry.snapshotId()))

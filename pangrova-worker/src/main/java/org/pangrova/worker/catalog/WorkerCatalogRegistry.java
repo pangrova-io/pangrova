@@ -1,12 +1,14 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.security.api.secret.SecretResolver;
@@ -17,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Owns the tenant-scoped connector cache, counted leases and retriable connector shutdown. */
 @ThreadSafe
@@ -37,6 +40,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
 
     private boolean closed;
+    private int privateDeclarations;
 
     /** Creates a runtime from trusted deployment and plugin inventories. */
     WorkerCatalogRegistry(
@@ -64,6 +68,9 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         List<CatalogEntry> entries;
         synchronized (catalogLock) {
             closed = true;
+            if (privateDeclarations != 0) {
+                throw new IllegalStateException("Worker catalog still has active private declaration leases");
+            }
             var owned = new java.util.ArrayList<>(catalogs.values());
             owned.addAll(retiringCatalogs);
             entries = List.copyOf(owned);
@@ -207,6 +214,43 @@ final class WorkerCatalogRegistry implements AutoCloseable {
 
     private CatalogRuntime loadCatalog(
             CatalogEntry entry, CatalogExecutionBinding binding, String tenantId) {
+        ResolvedDeclaration selected = resolveDeclaration(binding, tenantId);
+        var deployment = selected.declaration().deployment();
+        ConnectorFactory factory = selected.factory();
+        Map<String, String> resolved = selected.resolved();
+        factory.validateConfiguration(resolved);
+        Connector connector =
+                factory.create(deployment.catalog(), resolved, new WorkerConnectorContext());
+        entry.shutdown.attach(connector);
+        String provider = selected.declaration().provider();
+        boolean nativeStorage = java.util.Set.of("lance", "paimon").contains(provider)
+                || ("iceberg".equals(provider) && resolved.getOrDefault("warehouse", "").startsWith("s3://"));
+        var storage = nativeStorage ? NativeObjectStoreBindingFactory.create(binding, tenantId, resolved) : null;
+        return new CatalogRuntime(connector, storage);
+    }
+
+    /** Borrow the exact current request declaration without opening a mutable connector. */
+    DeclarationLease acquirePrivateDeclaration(CatalogExecutionBinding binding, String tenantId) {
+        synchronized (catalogLock) {
+            requireOpen();
+            privateDeclarations = Math.incrementExact(privateDeclarations);
+        }
+        try {
+            var selected = resolveDeclaration(binding, tenantId);
+            return new DeclarationLease(selected);
+        } catch (RuntimeException | Error failure) {
+            releasePrivateDeclaration();
+            throw failure;
+        }
+    }
+
+    private void releasePrivateDeclaration() {
+        synchronized (catalogLock) {
+            privateDeclarations--;
+        }
+    }
+
+    private ResolvedDeclaration resolveDeclaration(CatalogExecutionBinding binding, String tenantId) {
         CatalogDeploymentResponse deployment =
                 deployments.fetch(
                         binding.getCatalogName(),
@@ -214,22 +258,41 @@ final class WorkerCatalogRegistry implements AutoCloseable {
                         binding.getCatalogRevision());
         requireDeploymentIdentity(binding, deployment);
         validateTenant(deployment, tenantId);
-        ConnectorFactory factory = plugins.registry().find(deployment.connectorProvider()).orElse(null);
-        if (factory == null) {
-            throw new IllegalStateException(
-                    "Connector plugin is not installed: " + deployment.connectorProvider());
-        }
+        var factory = plugins.registry().find(deployment.connectorProvider()).orElseThrow(
+                () -> new IllegalStateException(
+                        "Connector plugin is not installed: " + deployment.connectorProvider()));
+        CatalogStorageRoutingContract.validateRaw(deployment.connectorProvider(), deployment.properties());
         Map<String, String> resolved = resolveSecrets(deployment.properties(), tenantId);
-        factory.validateConfiguration(resolved);
-        Connector connector =
-                factory.create(deployment.catalogName(), resolved, new WorkerConnectorContext());
-        entry.shutdown.attach(connector);
-        ConnectorOutputHandleCodec codec = connector.getOutputHandleCodec();
-        String provider = deployment.connectorProvider();
-        boolean nativeStorage = java.util.Set.of("lance", "paimon").contains(provider)
-                || ("iceberg".equals(provider) && resolved.getOrDefault("warehouse", "").startsWith("s3://"));
-        var storage = nativeStorage ? NativeObjectStoreBindingFactory.create(binding, tenantId, resolved) : null;
-        return new CatalogRuntime(connector, codec, storage);
+        CatalogStorageRoutingContract.validateResolved(
+                deployment.connectorProvider(), deployment.properties(), resolved);
+        var identity = new SourceCatalogDeployment(deployment.catalogName(),
+                deployment.catalogIncarnationId(), deployment.catalogRevision());
+        var declaration = new SourceCatalogDeclaration(identity,
+                deployment.connectorProvider(), deployment.properties(), deployment.allowedTenants());
+        return new ResolvedDeclaration(declaration, resolved, factory);
+    }
+
+    record ResolvedDeclaration(SourceCatalogDeclaration declaration,
+            Map<String, String> resolved, ConnectorFactory factory) {
+        ResolvedDeclaration { resolved = Map.copyOf(resolved); }
+
+        @Override public String toString() { return "ResolvedDeclaration[credentials omitted]"; }
+    }
+
+    final class DeclarationLease implements AutoCloseable {
+        private final ResolvedDeclaration declaration;
+        private final AtomicBoolean released = new AtomicBoolean();
+
+        private DeclarationLease(ResolvedDeclaration declaration) { this.declaration = declaration; }
+
+        ResolvedDeclaration declaration() {
+            if (released.get()) throw new IllegalStateException("Worker declaration lease is closed");
+            return declaration;
+        }
+
+        @Override public void close() {
+            if (released.compareAndSet(false, true)) releasePrivateDeclaration();
+        }
     }
 
     private Map<String, String> resolveSecrets(Map<String, String> properties, String tenantId) {
@@ -259,7 +322,6 @@ final class WorkerCatalogRegistry implements AutoCloseable {
 
     record CatalogRuntime(
             Connector connector,
-            ConnectorOutputHandleCodec codec,
             org.pangrova.protocol.v2.ObjectStoreExecutionBinding storage) {}
 
     static final class CatalogEntry {

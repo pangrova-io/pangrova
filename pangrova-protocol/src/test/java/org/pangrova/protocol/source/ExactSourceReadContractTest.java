@@ -1,0 +1,256 @@
+package org.pangrova.protocol.source;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.v2.LsmLevelDetail;
+import org.pangrova.protocol.v2.PaimonChangelogProducer;
+import org.pangrova.protocol.v2.PaimonMergeEngine;
+import org.pangrova.protocol.v2.PaimonMergePolicy;
+import org.pangrova.protocol.v2.PaimonReadMode;
+import org.pangrova.protocol.v2.PaimonSplitDetail;
+import org.pangrova.protocol.v2.PhysicalFileReference;
+import org.pangrova.protocol.v2.PhysicalFileScanDetail;
+import org.pangrova.protocol.v2.SchemaEvolution;
+import org.pangrova.protocol.v2.TaskKind;
+
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class ExactSourceReadContractTest {
+    private static final String URI = "s3://bucket/warehouse/file.parquet";
+    private static final String KEY = "warehouse/file.parquet";
+    private static final String SCOPE = "a".repeat(64);
+    private static final long SIZE = 200;
+
+    @Test
+    void exactVersionIdentityIsDisjointFromLegacyAndCannotBeReplacedOrStripped() {
+        var legacy = split(URI);
+        String historical = DataSplitProtoCodec.requireStableSplitId(legacy);
+        var original = revision(StorageType.S3, "version-a");
+        var qualified = ExactSourceReadContract.attach(legacy, original);
+        assertThat(qualified.getSplitId()).startsWith(ExactSourceReadContract.ID_PREFIX).isNotEqualTo(historical);
+        assertThat(DataSplitProtoCodec.requireStableSplitId(qualified)).isEqualTo(qualified.getSplitId());
+        assertThat(ExactSourceReadContract.require(qualified)).isEqualTo(original);
+        assertThat(ExactSourceReadContract.attach(qualified, original)).isEqualTo(qualified);
+        assertThat(ExactSourceReadContract.attach(legacy, revision(StorageType.S3, "version-b")).getSplitId())
+                .isNotEqualTo(qualified.getSplitId());
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(qualified, revision(StorageType.S3, "version-b")))
+                .isInstanceOf(IllegalArgumentException.class);
+        var tampered = qualified.toBuilder().setExactSourceRevision(qualified.getExactSourceRevision().toBuilder()
+                .setVersionId("version-b")).build();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(tampered)).isInstanceOf(IllegalArgumentException.class);
+        var stripped = qualified.toBuilder().clearExactSourceRevision().build();
+        assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(stripped))
+                .hasMessageContaining("lacks its exact");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(stripped))
+                .hasMessageContaining("lacks its exact");
+        assertThat(DataSplitProtoCodec.requireStableSplitId(legacy)).isEqualTo(historical);
+    }
+
+    @Test
+    void publishedIcebergSplitBindsItsTableRootAndPhysicalDeclaration() {
+        String root = "s3://bucket/warehouse/table";
+        String file = root + "/data/a.parquet";
+        var original = new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table/data/a.parquet",
+                "version-a", SIZE);
+        var raw = split(file);
+        var exact = ExactSourceReadContract.attachIceberg(raw, original, root);
+        assertThat(ExactSourceReadContract.attachIceberg(exact, original, root)).isEqualTo(exact);
+        assertThat(ExactSourceReadContract.require(exact)).isEqualTo(original);
+        var read = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1});
+        assertThatCode(() -> CanonicalTaskRequests.validateForAdmission(read.addSplits(exact).build()))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> ExactSourceReadContract.requireTaskReaderSupported(exact, TaskKind.TASK_KIND_WRITE))
+                .hasMessageContaining("version-aware");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(exact))
+                .hasMessageContaining("version-aware");
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(exact, original)).hasMessageContaining("replaced");
+        for (String other : java.util.List.of(root + "/", root + "-sibling", file, "s3://other/warehouse/table")) {
+            assertThatThrownBy(() -> ExactSourceReadContract.attachIceberg(raw, original, other))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        var changedPhysical = exact.getFileDetail().toBuilder()
+                .setIceberg(exact.getFileDetail().getIceberg().toBuilder().setSpecId(9)).build();
+        for (var altered : java.util.List.of(exact.toBuilder().clearIcebergExactTableRoot().build(),
+                exact.toBuilder().setIcebergExactTableRoot("s3://bucket/warehouse").build(),
+                exact.toBuilder().setFileDetail(changedPhysical).build())) {
+            assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(altered))
+                    .hasMessageContaining("identity differs");
+        }
+        var rootOnly = raw.toBuilder().setIcebergExactTableRoot(root).build();
+        assertThatThrownBy(() -> DataSplitProtoCodec.requireStableSplitId(rootOnly)).hasMessageContaining("lacks");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(rootOnly))
+                .hasMessageContaining("lacks");
+    }
+
+    @Test
+    void onlyWholeSnapshotParquetWithoutUnprovenDependentFilesCanPrepare() {
+        var legacy = split(URI);
+        var receipt = revision(StorageType.S3, "version-a");
+        var detail = legacy.getFileDetail();
+        var iceberg = detail.getIceberg();
+        for (var unsupported : java.util.List.of(
+                detail.toBuilder().setFileFormat(FileFormat.FILE_FORMAT_ORC).build(),
+                detail.toBuilder().setIceberg(iceberg.toBuilder().setReadMode(
+                        IcebergReadMode.ICEBERG_READ_MODE_INCREMENTAL)).build(),
+                detail.toBuilder().setIceberg(iceberg.toBuilder().addDeleteFiles(
+                        org.pangrova.protocol.v2.DeleteFileDetail.newBuilder().setOpaqueLocation("delete"))).build(),
+                detail.toBuilder().setSchemaDescriptorRef(1).build(),
+                detail.toBuilder().setIceberg(iceberg.toBuilder().setSnapshotId(99)).build())) {
+            assertThatThrownBy(() -> ExactSourceReadContract.attach(
+                    DataSplitProtoCodec.withFileDetail(legacy, unsupported), receipt))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(legacy, revision(StorageType.OSS, "version-a")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(legacy,
+                        new ExactObjectRevision(StorageType.S3, SCOPE, KEY + "-other", "version-a", SIZE)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(legacy,
+                        new ExactObjectRevision(StorageType.S3, SCOPE, KEY, "version-a", SIZE - 1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        var oss = ExactSourceReadContract.attach(split("oss://bucket/" + KEY), revision(StorageType.OSS, "version-a"));
+        assertThat(ExactSourceReadContract.require(oss).provider()).isEqualTo(StorageType.OSS);
+    }
+
+    @Test
+    void canonicalTaskAdmissionCannotSilentlyReadTheLatestVersion() {
+        var legacy = split(URI);
+        var qualified = ExactSourceReadContract.attach(legacy, revision(StorageType.S3, "version-a"));
+        var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1});
+        assertThatCode(() -> CanonicalTaskRequests.validateForAdmission(request.clone().addSplits(legacy).build()))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(request.clone().addSplits(qualified).build()))
+                .hasMessageContaining("qualified version-aware Native reader");
+        assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(request.clone()
+                .addSplits(qualified.toBuilder().clearExactSourceRevision()).build()))
+                .hasMessageContaining("lacks its exact");
+    }
+
+    @Test
+    void exactPaimonFileCommitsPhysicalDeclarationButKeepsNativeAdmissionClosed() {
+        var legacy = paimonSplit();
+        var original = revision(StorageType.S3, "version-a");
+        var exact = ExactSourceReadContract.attach(legacy, original);
+        assertThat(DataSplitProtoCodec.requireStableSplitId(exact)).isEqualTo(exact.getSplitId());
+        assertThat(ExactSourceReadContract.require(exact)).isEqualTo(original);
+        assertThat(ExactSourceReadContract.attach(exact, original)).isEqualTo(exact);
+        var detail = exact.getFileDetail();
+        var scan = detail.getPhysicalFileScan();
+        // Changing the otherwise well-shaped physical declaration invalidates
+        // the exact identity, even though the generic physical path is unchanged.
+        var changed = scan.toBuilder().setPhysicalRows(2).setRowEnd(2).build();
+        var level = detail.getPaimon().getLsmLevels(0);
+        var shape = detail.toBuilder().setPhysicalFileScan(changed).setPaimon(detail.getPaimon().toBuilder()
+                .setLsmLevels(0, level.toBuilder().setTotalRecordCount(2)
+                        .setFiles(0, level.getFiles(0).toBuilder().setScan(changed)))).build();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(DataSplitProtoCodec.withFileDetail(exact, shape)))
+                .hasMessageContaining("identity differs");
+        var partition = exact.getPartitionValues(0);
+        var moved = exact.toBuilder().setPartitionValues(0, partition.toBuilder()
+                .setValue(partition.getValue().toBuilder().setStringValue("east"))).build();
+        assertThatThrownBy(() -> ExactSourceReadContract.require(moved)).hasMessageContaining("identity differs");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(exact))
+                .hasMessageContaining("qualified version-aware Native reader");
+        var request = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ, new byte[]{1});
+        assertThatThrownBy(() -> CanonicalTaskRequests.validateForAdmission(request.clone().addSplits(exact).build()))
+                .hasMessageContaining("qualified version-aware Native reader");
+        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(
+                exact.toBuilder().clearExactSourceRevision().build())).hasMessageContaining("lacks its exact");
+    }
+
+    @Test
+    void onlyTheOriginalPaimonPublicationRootEntersTheVersionedS3ReadRoute() {
+        var raw = paimonSplit();
+        var receipt = revision(StorageType.S3, "version-a");
+        var root = "s3://bucket/warehouse";
+        var split = ExactSourceReadContract.attachPaimon(raw, receipt, root);
+        assertThat(ExactSourceReadContract.require(split)).isEqualTo(receipt);
+        assertThatCode(() -> ExactSourceReadContract.requireTaskReaderSupported(split, TaskKind.TASK_KIND_READ))
+                .doesNotThrowAnyException();
+        assertThatThrownBy(() -> ExactSourceReadContract.requireTaskReaderSupported(split, TaskKind.TASK_KIND_WRITE))
+                .hasMessageContaining("qualified version-aware");
+        assertThatThrownBy(() -> ExactSourceReadContract.require(split.toBuilder().clearPaimonExactTableRoot().build()))
+                .hasMessageContaining("identity differs");
+        assertThatThrownBy(() -> ExactSourceReadContract.require(split.toBuilder().setIcebergExactTableRoot(root).build()))
+                .hasMessageContaining("conflicting");
+    }
+
+    @Test
+    void rejectsUnqualifiedPaimonDependentInputsAndReadModes() {
+        var legacy = paimonSplit();
+        var receipt = revision(StorageType.S3, "version-a");
+        var detail = legacy.getFileDetail();
+        var paimon = detail.getPaimon();
+        var scan = detail.getPhysicalFileScan();
+        var level = paimon.getLsmLevels(0);
+        for (var invalid : java.util.List.of(
+                detail.toBuilder().setFileFormat(FileFormat.FILE_FORMAT_ORC).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setNeedsMerge(true)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setDeletionVectorsEnabled(true)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setReadMode(
+                        PaimonReadMode.PAIMON_READ_MODE_INCREMENTAL)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().addPrimaryKeys("id")).build(),
+                detail.toBuilder().setPhysicalFileScan(scan.toBuilder().setRowStart(1)).build(),
+                detail.toBuilder().setSchemaDescriptorRef(1).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().addLsmLevels(level)).build(),
+                detail.toBuilder().setPaimon(paimon.toBuilder().setLsmLevels(0,
+                        level.toBuilder().setFiles(0, level.getFiles(0).toBuilder()
+                                .setOpaqueLocation("s3://bucket/warehouse/other.parquet")))).build())) {
+            assertThatThrownBy(() -> ExactSourceReadContract.attach(
+                    DataSplitProtoCodec.withFileDetail(legacy, invalid), receipt))
+                    .hasMessageContaining("whole append-only Parquet");
+        }
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(
+                legacy.toBuilder().addPartitionValues(legacy.getPartitionValues(0)).build(), receipt))
+                .hasMessageContaining("whole append-only Parquet");
+        assertThatThrownBy(() -> ExactSourceReadContract.attach(
+                legacy.toBuilder().setCatalog(legacy.getCatalog().toBuilder().setConnectorProvider("iceberg"))
+                        .build(), receipt)).hasMessageContaining("matching catalog deployment");
+    }
+
+    private static DataSplit paimonSplit() {
+        var scan = PhysicalFileScanDetail.newBuilder().setPhysicalRows(1).setRowEnd(1).setFileSchemaId(2)
+                .setSchemaEvolution(SchemaEvolution.getDefaultInstance()).build();
+        var file = PhysicalFileReference.newBuilder().setOpaqueLocation(URI).setFileSize(SIZE)
+                .setFileFormat(FileFormat.FILE_FORMAT_PARQUET).setScan(scan).setMaxSequenceNumber(1);
+        var paimon = PaimonSplitDetail.newBuilder().setReadMode(PaimonReadMode.PAIMON_READ_MODE_APPEND)
+                .setSnapshotId(1).setMergeEngine(PaimonMergeEngine.PAIMON_MERGE_ENGINE_DEDUPLICATE)
+                .setChangelogProducer(PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
+                .setMergePolicy(PaimonMergePolicy.getDefaultInstance()).addLsmLevels(
+                        LsmLevelDetail.newBuilder().setLevel(0).setTotalRecordCount(1).addFiles(file));
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setPaimon(paimon).setPhysicalFileScan(scan).build();
+        return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "paimon", "lake.db.records", "1", URI, URI, 0, SIZE, Map.of("region", "west"), detail))
+                .toBuilder().setCatalog(split(URI).getCatalog().toBuilder().setConnectorProvider("paimon")).build();
+    }
+
+    private static ExactObjectRevision revision(StorageType provider, String version) {
+        return new ExactObjectRevision(provider, SCOPE, KEY, version, SIZE);
+    }
+
+    private static DataSplit split(String location) {
+        var file = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", "lake.db.records", "1", location, location, 0, SIZE, Map.of(),
+                FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                        .setIceberg(IcebergSplitDetail.newBuilder().setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                                .setSnapshotId(1).setDataFileSizeBytes(SIZE)).build()));
+        return file.toBuilder().setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogIncarnationId("instance").setCatalogRevision(1).setConnectorProvider("iceberg")
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32]))).build();
+    }
+}

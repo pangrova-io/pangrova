@@ -78,6 +78,47 @@ class SchemaMigrationBundleTest extends ContainerTestBase {
     }
 
     @Test
+    void version241PreservesExternalRegistrationWithoutFabricatingProviderEvidence() throws Exception {
+        var source = SharedPostgres.isolatedDataSource();
+        var old = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("240").load();
+        old.migrate();
+        try (var connection = source.getConnection(); var sql = connection.createStatement()) {
+            sql.executeUpdate("""
+                    INSERT INTO managed_source_schemas(catalog_name,catalog_incarnation,tenant_id,schema_name)
+                    VALUES ('lake','original','tenant','db')
+                    """);
+            sql.executeUpdate("""
+                    INSERT INTO external_source_registration_ids
+                        (catalog_name,catalog_incarnation,tenant_id,registration_id,schema_name,table_name)
+                    VALUES ('lake','original','tenant','old-id','db','source')
+                    """);
+            sql.executeUpdate("""
+                    INSERT INTO external_source_registrations VALUES ('lake','original','tenant','db','source',
+                        'old-id','s3://bucket/external/source.lance',7,
+                        sha256('schema'::bytea),sha256('manifest'::bytea),'registered'::bytea,1)
+                    """);
+        }
+        var next = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("241").load();
+        assertThat(next.migrate().migrationsExecuted).isOne();
+        next.validate();
+        assertThat(next.migrate().migrationsExecuted).isZero();
+        try (var connection = source.getConnection(); var sql = connection.createStatement();
+                var rows = sql.executeQuery("""
+                        SELECT source_version,payload,
+                            (SELECT count(*) FROM external_lance_registration_evidence),
+                            (SELECT count(*) FROM external_lance_evidence_owners)
+                        FROM external_source_registrations WHERE registration_id='old-id'
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isEqualTo(7);
+            assertThat(rows.getBytes(2)).containsExactly("registered".getBytes(StandardCharsets.UTF_8));
+            assertThat(rows.getLong(3)).isZero();
+            assertThat(rows.getLong(4)).isZero();
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
+    @Test
     void existingHistoryAndCatalogDataSurviveUpgradeFromVersion60() throws Exception {
         var source = SharedPostgres.isolatedDataSource();
         var old = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("60").load();

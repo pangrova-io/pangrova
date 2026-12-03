@@ -16,7 +16,7 @@ import org.pangrova.protocol.generation.GeneratedValuesOverlayPlanBinder.ReadSit
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 
@@ -52,7 +52,7 @@ public final class GeneratedValueReadResolver {
 
     private List<GeneratedValuesOverlayPlanBinder.ReadOverlay> selectOverlays(QuerySession actor,
             List<ReadSite> reads, Map<String, List<DataSplit>> bySource,
-            Map<QualifiedTableName, ConnectorReadBinding> bindings) {
+            Map<QualifiedTableName, ConnectorReadSelection> bindings) {
         var overlays = new ArrayList<GeneratedValuesOverlayPlanBinder.ReadOverlay>();
         Map<QualifiedTableName, ReadSource> admittedSources = new HashMap<>();
         Map<PublicationRead, Optional<ResolvedRead>> publications = new HashMap<>();
@@ -71,9 +71,9 @@ public final class GeneratedValueReadResolver {
         return overlays;
     }
 
-    private static Map<QualifiedTableName, ConnectorReadBinding> selectedBindings(
+    private static Map<QualifiedTableName, ConnectorReadSelection> selectedBindings(
             List<SplitSourceDescriptor> sources) {
-        var bindings = new HashMap<QualifiedTableName, ConnectorReadBinding>();
+        var bindings = new HashMap<QualifiedTableName, ConnectorReadSelection>();
         for (var source : sources) {
             source.readBinding().ifPresent(binding -> {
                 var table = new QualifiedTableName(source.catalogName(), source.schemaName(), source.tableName());
@@ -87,7 +87,7 @@ public final class GeneratedValueReadResolver {
     }
 
     private static ReadSource readSource(QualifiedTableName table, List<DataSplit> splits,
-            ConnectorReadBinding binding) {
+            ConnectorReadSelection binding) {
         if (binding == null) {
             throw new IllegalStateException("Compiled read has no admitted connector binding for " + table);
         }

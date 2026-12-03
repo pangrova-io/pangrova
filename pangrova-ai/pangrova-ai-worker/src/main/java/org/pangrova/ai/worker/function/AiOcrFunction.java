@@ -29,9 +29,8 @@ import java.util.function.Function;
 /**
  * Scalar SQL function: {@code ai_ocr(model, FILE) -> VARCHAR}.
  *
- * <p>Performs Optical Character Recognition (OCR) on an image or scanned
- * document FILE, extracting all visible text content. Uses the default
- * configured vision model.</p>
+ * <p>Performs Optical Character Recognition (OCR) on an image FILE, including
+ * rasterized scans, extracting visible text using a configured vision model.</p>
  *
  * <p>Example:</p>
  * <pre>
@@ -55,7 +54,6 @@ public final class AiOcrFunction implements ScalarFunction {
      * Creates an OCR function with the specified default vision model.
      *
      * @param providerLookup   provider lookup function
-     * @param defaultVisionModel the default model name for OCR (e.g., "gpt-4o")
      */
     AiOcrFunction(Function<String, InferenceProvider> providerLookup) {
         if (providerLookup == null) {
@@ -96,7 +94,7 @@ public final class AiOcrFunction implements ScalarFunction {
                             + "Supported modalities: " + provider.supportedModalities());
         }
 
-        MultimodalPrompt prompt = FilePrompt.from(OCR_PROMPT, fileArg);
+        MultimodalPrompt prompt = FilePrompt.forMedia("ai_ocr", OCR_PROMPT, fileArg, Modality.IMAGE);
         InferenceResult result = provider.completeMultimodal(prompt, GenerationParameters.DEFAULTS);
         return new ColumnValue.StringValue(result.text());
     }

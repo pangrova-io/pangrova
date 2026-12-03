@@ -525,4 +525,5 @@ class TaskIdentityRegistryDrainContractTest {
         assertThat(exact).isNotNull();
         registry.finishDrainNotification(exact, true);
     }
+
 }

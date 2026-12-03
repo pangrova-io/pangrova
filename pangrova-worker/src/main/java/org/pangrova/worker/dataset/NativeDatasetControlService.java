@@ -1,5 +1,7 @@
 package org.pangrova.worker.dataset;
 
+import org.pangrova.worker.catalog.WorkerStorageRevisionScope;
+
 import org.pangrova.common.crypto.Sha256Digests;
 
 import org.pangrova.worker.exception.ControlDeadlineExceededException;
@@ -7,6 +9,7 @@ import org.pangrova.worker.exception.ControlDeadlineExceededException;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.concurrency.ThreadSafe;
@@ -64,22 +67,40 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
                                 .RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS) {
-                    catalog.requireDatasetLocation(
-                            command.getPayload()
-                                    .unpack(
-                                            org.pangrova.protocol.v2.DatasetScanPartitionsRequest
-                                                    .class)
-                                    .getDatasetUri());
+                    var request = command.getPayload().unpack(
+                            org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class);
+                    catalog.requireDatasetLocation(request.getDatasetUri());
+                    WorkerStorageRevisionScope.requireSourceSnapshot(request.getAcceptedSnapshot(),
+                            catalog.storageBinding());
+                }
+                if (command.getCommandType()
+                        == org.pangrova.protocol.v2.RuntimeCommandType
+                                .RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE) {
+                    var request = command.getPayload().unpack(
+                            org.pangrova.protocol.v2.PrepareDistributedWriteRequest.class);
+                    var dataset = request.getOutputBinding().getLance().getDatasetUri();
+                    WorkerStorageRevisionScope.requireSource(dataset,
+                            request.getReservation().getExactRevisionScopeSha256(), catalog.storageBinding());
+                    if (request.getReservation().hasBaseSnapshot()) {
+                        WorkerStorageRevisionScope.requireSourceSnapshot(
+                                request.getReservation().getBaseSnapshot(), catalog.storageBinding());
+                    }
                 }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
                                 .RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS) {
-                    catalog.requireDatasetLocation(
-                            command.getPayload()
-                                    .unpack(
-                                            org.pangrova.protocol.v2.CleanupSourceObjectsRequest
-                                                    .class)
-                                    .getDatasetUri());
+                    var request = command.getPayload().unpack(
+                            org.pangrova.protocol.v2.CleanupSourceObjectsRequest.class);
+                    catalog.requireDatasetLocation(request.getDatasetUri());
+                    if (SourceCleanupCodec.isTyped(request)) {
+                        byte[] response = SourceExactCleanup.execute(request, catalog.storageBinding(), () -> {
+                            requireDeadline(intent.deadline());
+                            tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+                            tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+                        });
+                        requireNativeResponse(response, command);
+                        return response;
+                    }
                 }
                 byte[] result =
                         NativeRuntime.nativeCommand(
@@ -185,6 +206,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     "Source cleanup requires an exact bounded authoritative batch");
         }
         requireScanDigest(request.getObjectsSha256());
+        if (SourceCleanupCodec.isTyped(request)) SourceCleanupCodec.decodeExact(request);
         return new Intent(
                 request.getCatalog(),
                 request.getSecurity(),

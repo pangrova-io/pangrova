@@ -1,22 +1,19 @@
 package org.pangrova.coordinator.testinfra;
 
 import org.pangrova.persistence.jdbc.migration.SchemaMigrationRunner;
+import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 import javax.sql.DataSource;
-import java.sql.Connection;
 import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.Locale;
-import java.util.UUID;
 
 /**
  * Shared PostgreSQL container for coordinator integration tests.
  *
  * <p>Uses a singleton container pattern: all tests share a single PostgreSQL
  * instance to avoid the overhead of starting a new container per test class.
- * Each test should use its own schema or table prefix to avoid interference.</p>
+ * Migrated fixtures each own a database to isolate fixed production schemas.</p>
  */
 public final class SharedPostgresContainer {
 
@@ -29,40 +26,26 @@ public final class SharedPostgresContainer {
     }
 
     public static DataSource dataSource() {
-        return dataSource(null);
+        return administrator();
     }
 
-    /** Creates a private PostgreSQL schema for one test without sharing rows. */
+    /** Creates an isolated database with its own default schema. */
     public static DataSource isolatedDataSource(String prefix) throws SQLException {
-        String normalized = prefix.toLowerCase(Locale.ROOT)
-                .replaceAll("[^a-z0-9_]", "_");
-        if (normalized.length() > 24) {
-            normalized = normalized.substring(0, 24);
-        }
-        String schema = normalized + "_"
-                + UUID.randomUUID().toString().replace("-", "");
-        try (Connection connection = dataSource().getConnection();
-             Statement statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        return dataSource(schema);
+        return PostgresTestDatabases.create(administrator(), prefix);
     }
 
-    /** Creates an isolated schema and applies the complete production Flyway chain. */
+    /** Creates an isolated database and applies the complete production migration chain. */
     public static DataSource migratedDataSource(String prefix) throws SQLException {
         DataSource dataSource = isolatedDataSource(prefix);
         SchemaMigrationRunner.migrate(dataSource);
         return dataSource;
     }
 
-    private static DataSource dataSource(String schema) {
+    private static PGSimpleDataSource administrator() {
         PGSimpleDataSource dataSource = new PGSimpleDataSource();
         dataSource.setURL(POSTGRES.getJdbcUrl());
         dataSource.setUser(POSTGRES.getUsername());
         dataSource.setPassword(POSTGRES.getPassword());
-        if (schema != null) {
-            dataSource.setCurrentSchema(schema);
-        }
         return dataSource;
     }
 

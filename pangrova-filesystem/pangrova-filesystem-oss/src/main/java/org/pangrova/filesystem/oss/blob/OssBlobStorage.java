@@ -21,6 +21,7 @@ import com.aliyun.sdk.service.oss2.models.GetObjectRequest;
 import com.aliyun.sdk.service.oss2.models.HeadObjectRequest;
 import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
 import com.aliyun.sdk.service.oss2.transport.BinaryData;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.filesystem.api.blob.BlobInputStream;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.BlobStorage;
@@ -149,12 +150,13 @@ public final class OssBlobStorage implements BlobStorage {
                 + object.tenantScope() + "/" + object.checksum() + ".blob";
     }
 
-    private static OSSClient buildClient(Settings settings, CredentialsProvider credentials, SSLContext tlsContext) {
+    static OSSClient buildClient(Settings settings, CredentialsProvider credentials, SSLContext tlsContext) {
         Objects.requireNonNull(settings, "settings");
         var transport = new OssHttpTransport(settings, tlsContext);
         try {
             return OSSClient.newBuilder().region(settings.region()).endpoint(settings.endpoint().toString())
-                    .usePathStyle(settings.pathStyleAccess()).retryMaxAttempts(1)
+                    .usePathStyle(settings.pathStyleAccess())
+                    .useCName(settings.addressingMode() == StorageAddressingMode.CNAME).retryMaxAttempts(1)
                     .credentialsProvider(credentials).httpClient(transport).build();
         } catch (RuntimeException | Error failure) {
             try {
@@ -191,7 +193,7 @@ public final class OssBlobStorage implements BlobStorage {
 
     /** Explicit backend origin; administrators must keep the dedicated bucket never-versioned. */
     public record Settings(String bucket, String region, URI endpoint, String prefix, Encryption encryption,
-                           boolean pathStyleAccess, Duration connectTimeout, Duration readTimeout) {
+                           StorageAddressingMode addressingMode, Duration connectTimeout, Duration readTimeout) {
         private static final Pattern BUCKET = Pattern.compile("(?=.{3,63}$)[a-z0-9][a-z0-9-]*[a-z0-9]");
         private static final Pattern REGION = Pattern.compile("[a-z0-9][a-z0-9-]{0,62}");
         private static final Pattern PREFIX = Pattern.compile("[A-Za-z0-9!_.*'()/=-]*");
@@ -205,9 +207,19 @@ public final class OssBlobStorage implements BlobStorage {
             requireOrigin(endpoint);
             requirePrefix(prefix);
             Objects.requireNonNull(encryption, "encryption");
+            Objects.requireNonNull(addressingMode, "addressingMode").requireOrigin(endpoint);
             requireTimeout(connectTimeout);
             requireTimeout(readTimeout);
         }
+
+        /** Historical settings constructor retains the exact path/virtual interpretation. */
+        public Settings(String bucket, String region, URI endpoint, String prefix, Encryption encryption,
+                boolean pathStyleAccess, Duration connectTimeout, Duration readTimeout) {
+            this(bucket, region, endpoint, prefix, encryption, StorageAddressingMode.legacy(pathStyleAccess),
+                    connectTimeout, readTimeout);
+        }
+
+        public boolean pathStyleAccess() { return addressingMode.pathStyle(); }
 
         private static void requireMatch(String name, String value, Pattern pattern) {
             if (value == null || !pattern.matcher(value).matches()) {

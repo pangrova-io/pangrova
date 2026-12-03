@@ -80,8 +80,7 @@ class WorkerCatalogRuntimeTest extends NativeWriteLifecycleTestBase {
             var a = fixture.runtime().resolve("task-a1");
             var a2 = fixture.runtime().resolve("task-a2");
             var b = fixture.runtime().resolve("task-b");
-            assertThat(a.metadata()).isSameAs(a2.metadata()).isNotSameAs(b.metadata());
-            assertThat(a.pageSinkProvider()).isNotSameAs(b.pageSinkProvider());
+            assertThat(a.pageSinkProvider()).isSameAs(a2.pageSinkProvider()).isNotSameAs(b.pageSinkProvider());
             assertThat(a.session().getProperties()).containsEntry("tenant_id", first.getTenantId());
             assertThat(b.session().getProperties()).containsEntry("tenant_id", second.getTenantId());
             assertThat(b.session().getUser()).isEqualTo(second.getPrincipal());
@@ -128,8 +127,7 @@ class WorkerCatalogRuntimeTest extends NativeWriteLifecycleTestBase {
     }
 
     @Test
-    void failedPostCodecStorageInitializationReleasesCreatedConnector() {
-        // All actual installed writable plugins have a codec. Missing Native S3 settings fail after it.
+    void failedStorageInitializationReleasesCreatedConnector() {
         var descriptor = metadataBootstrap.catalogRegistry().getCatalog(INVALID_STORAGE).getDescriptor();
         try (var fixture = runtimeFixture(coordinatorUrl())) {
             assertThatThrownBy(() -> fixture.runtime().leaseControl(CatalogExecutionBindingFactory.from(descriptor),
@@ -152,10 +150,10 @@ class WorkerCatalogRuntimeTest extends NativeWriteLifecycleTestBase {
                 if (i == 0) active = security;
                 else fixture.release("task-" + i);
             }
-            var pinned = fixture.runtime().resolve("task-0").metadata();
+            var pinned = fixture.runtime().resolve("task-0").pageSinkProvider();
             fixture.bind(request(fixture, PLAIN, table, "overflow-task", tenant("idle-overflow")));
             assertThat(fixture.runtime().cachedCatalogRevisionCount()).isEqualTo(CACHE_LIMIT);
-            assertThat(fixture.runtime().resolve("task-0").metadata()).isSameAs(pinned);
+            assertThat(fixture.runtime().resolve("task-0").pageSinkProvider()).isSameAs(pinned);
             assertThat(fixture.runtime().resolve("task-0").session().getProperties())
                     .containsEntry("tenant_id", java.util.Objects.requireNonNull(active).getTenantId());
             fixture.release("task-0");
@@ -198,8 +196,8 @@ class WorkerCatalogRuntimeTest extends NativeWriteLifecycleTestBase {
                 second.get(10, TimeUnit.SECONDS);
                 assertThat(transport.requestCount()).isEqualTo(1);
                 assertThat(fixture.runtime().cachedCatalogRevisionCount()).isEqualTo(1);
-                assertThat(fixture.runtime().resolve("task-a1").metadata())
-                        .isSameAs(fixture.runtime().resolve("task-a2").metadata());
+                assertThat(fixture.runtime().resolve("task-a1").pageSinkProvider())
+                        .isSameAs(fixture.runtime().resolve("task-a2").pageSinkProvider());
             } finally {
                 transport.release();
                 executor.shutdown();

@@ -7,6 +7,7 @@ import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.types.enums.PangrovaType;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.Table;
 import org.slf4j.Logger;
@@ -40,7 +41,7 @@ final class PaimonDdlOperations {
 
     static void addColumn(Catalog catalog, PaimonTableHandle handle,
                           String columnName, PangrovaType columnType, Object defaultValue) {
-        Identifier id = toIdentifier(handle);
+        Identifier id = toIdentifier(catalog, handle);
         org.apache.paimon.types.DataType paimonType =
                 PaimonTypeMapper.toPaimonType(columnType);
         try {
@@ -57,7 +58,7 @@ final class PaimonDdlOperations {
     }
 
     static void dropColumn(Catalog catalog, PaimonTableHandle handle, String columnName) {
-        Identifier id = toIdentifier(handle);
+        Identifier id = toIdentifier(catalog, handle);
         try {
             catalog.alterTable(id, List.of(SchemaChange.dropColumn(columnName)), false);
             LOG.info("event=paimon_column_dropped column={} schema={} table={}",
@@ -70,7 +71,7 @@ final class PaimonDdlOperations {
 
     static void renameColumn(Catalog catalog, PaimonTableHandle handle,
                              String oldName, String newName) {
-        Identifier id = toIdentifier(handle);
+        Identifier id = toIdentifier(catalog, handle);
         try {
             catalog.alterTable(id, List.of(SchemaChange.renameColumn(oldName, newName)), false);
             LOG.info("event=paimon_column_renamed oldName={} newName={} schema={} table={}",
@@ -83,7 +84,7 @@ final class PaimonDdlOperations {
 
     static void changeColumnType(Catalog catalog, PaimonTableHandle handle,
                                  String columnName, String newType) {
-        Identifier id = toIdentifier(handle);
+        Identifier id = toIdentifier(catalog, handle);
         org.apache.paimon.types.DataType paimonType =
                 PaimonTypeMapper.toPaimonType(PangrovaType.fromSqlTypeName(newType));
         try {
@@ -96,8 +97,8 @@ final class PaimonDdlOperations {
         }
     }
 
-    private static Identifier toIdentifier(PaimonTableHandle handle) {
-        return Identifier.create(handle.schemaName(), handle.tableName());
+    private static Identifier toIdentifier(Catalog catalog, PaimonTableHandle handle) {
+        return PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
     }
 
     /**

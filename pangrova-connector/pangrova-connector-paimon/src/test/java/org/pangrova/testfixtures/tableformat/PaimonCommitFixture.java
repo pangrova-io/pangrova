@@ -8,6 +8,7 @@ import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 
@@ -28,6 +29,12 @@ public final class PaimonCommitFixture {
     public static DistributedWriteCommitContext context(
             PaimonMetadata metadata, ConnectorSession session,
             ConnectorOutputTableHandle handle, List<byte[]> fragments) {
+        return context(metadata, session, handle, fragments, null);
+    }
+
+    public static DistributedWriteCommitContext context(
+            PaimonMetadata metadata, ConnectorSession session,
+            ConnectorOutputTableHandle handle, List<byte[]> fragments, CdcSourceCommitIdentity source) {
         String executionId = UUID.randomUUID().toString();
         String tenantId = session.getProperties().get("tenant_id");
         long baseSnapshotId = handle.writeBaseSnapshotId().orElse(-1L);
@@ -43,7 +50,7 @@ public final class PaimonCommitFixture {
                         baseSnapshotId,
                         writeBinding,
                         session.getUser(),
-                        PaimonWriteReceiptFixtures.receipt(), null),
+                        PaimonWriteReceiptFixtures.receipt(), null, source),
                 fragments);
         var allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
         return new DistributedWriteCommitContext(
@@ -53,7 +60,7 @@ public final class PaimonCommitFixture {
                 writeBinding,
                 fingerprint,
                 session.getUser(),
-                PaimonWriteReceiptFixtures.receipt(), null, null,
+                PaimonWriteReceiptFixtures.receipt(), null, source,
                 () -> allowed.compareAndSet(true, false));
     }
 

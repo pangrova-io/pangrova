@@ -174,20 +174,8 @@ autoscaling:
   maxReplicas: 20
   targetCPUUtilizationPercentage: 65
 
-ingress:
-  enabled: true
-  className: nginx
-  annotations:
-    cert-manager.io/cluster-issuer: letsencrypt-prod
-  hosts:
-    - host: pangrova.example.com
-      paths:
-        - path: /
-          pathType: Prefix
-  tls:
-    - secretName: pangrova-tls
-      hosts:
-        - pangrova.example.com
+# External ingress is not rendered by the current chart.
+# Keep this development release on its internal Services.
 ```
 
 Install the development example with:
@@ -281,12 +269,15 @@ The chart cannot validate an environment-substituted root at render time.
 For Worker pools in separate tenant namespaces, use a shared object-store URI
 with connector access and tenant isolation configured; the release namespace's
 PVC is not available to Pods in other namespaces.
+
+| Autoscaling key | Type | Default | Meaning |
+|---|---|---|---|
 | `autoscaling.enabled` | bool | `true` | Enable Worker HPA |
 | `autoscaling.minReplicas` | int | `3` | HPA minimum replicas |
 | `autoscaling.maxReplicas` | int | `10` | HPA maximum replicas |
 | `autoscaling.targetCPUUtilizationPercentage` | int | `70` | HPA CPU target |
-| `ingress.enabled` | bool | `false` | Enable Ingress |
-| `ingress.className` | string | `""` | Ingress class name |
+| `ingress.enabled` | bool | `false` | Reserved values; current chart does not render an Ingress |
+| `ingress.className` | string | `""` | Reserved; supply operator-owned ingress only after authentication and TLS qualification |
 
 ### Troubleshooting Kubernetes Deployment
 
@@ -297,7 +288,7 @@ PVC is not available to Pods in other namespaces.
 | Workers not registering | Check Worker logs for registration errors | Verify `PANGROVA_COORDINATOR_URL` env var points to Coordinator Service |
 | HPA not scaling | `kubectl describe hpa` — check metrics | Ensure metrics-server is installed: `kubectl top pods -n pangrova` |
 | ConfigMap not updating | Pods use old config after `helm upgrade` | Restart pods: `kubectl rollout restart statefulset/pangrova-worker -n pangrova` |
-| Ingress not routing | `kubectl describe ingress -n pangrova` | Check ingress controller logs, verify TLS secret exists |
+| External routing | Check operator-provided authenticated ingress configuration | The chart renders Services, not an Ingress; never expose the NOOP development profile |
 | PVC stuck in `Pending` | `kubectl describe pvc` | Check StorageClass exists and has available capacity |
 
 ---
@@ -385,10 +376,26 @@ helm install pangrova deploy/helm/pangrova -n pangrova \
 
 ### Testing Namespace Isolation
 
-```bash
-# Run the automated test (requires a running K8s cluster)
-./deploy/helm/pangrova/tests/test-namespace-isolation.sh
+The render-only check exercises Helm's actual rendered resource wiring without
+accessing Kubernetes. The live resource-wiring check requires an explicitly
+selected disposable context; it reserves fresh namespaces and treats failed
+installation or incomplete cleanup as failure. It never reuses existing
+namespaces. A partial installation remains available for operator inspection
+rather than deleting resources whose ownership is uncertain.
 
-# Cleanup after testing
-./deploy/helm/pangrova/tests/test-namespace-isolation.sh --cleanup
+```bash
+# Offline: requires Helm v3, not Kubernetes.
+./deploy/helm/pangrova/tests/test-coordinator-identity.sh
+./deploy/helm/pangrova/tests/test-index-storage.sh
+./deploy/helm/pangrova/tests/test-namespace-isolation.sh --render-only
+
+# Optional: live chart resource creation/readback in a disposable cluster.
+./deploy/helm/pangrova/tests/test-namespace-isolation.sh --context isolated-test
 ```
+
+Neither mode is proof of NetworkPolicy enforcement, running Pod readiness or
+authenticated SQL tenant isolation. Before production sign-off, qualify the
+same-source deployment with real authenticated queries, enforced resource
+budgets, independently observed tenant results and actual recovery. Retain the
+cluster identity, CNI and workload evidence for that candidate. See the
+[production qualification gates](production-checklist.md#appendix--industry-grade-qualification-gates).

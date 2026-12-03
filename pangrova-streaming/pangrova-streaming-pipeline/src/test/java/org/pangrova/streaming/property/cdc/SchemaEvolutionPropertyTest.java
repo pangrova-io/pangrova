@@ -207,19 +207,20 @@ class SchemaEvolutionPropertyTest {
         SchemaVersionConverter(int schemaVersion) { this.schemaVersion = schemaVersion; }
 
         @Override public String formatId() { return "schema-stub"; }
-        @Override public CdcEnvelope deserialize(byte[] payload) {
-            return new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
-                    Instant.now(), schemaVersion, Map.of());
+        @Override public CdcDecodedRecord decode(SourceRecord record) {
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
+                    java.util.Optional.of(Instant.now()), schemaVersion, Map.of())));
         }
     }
 
     /** Converter that reads schemaVersion from the payload bytes. */
     static class DynamicSchemaVersionConverter implements CdcRecordConverter {
         @Override public String formatId() { return "dynamic-schema-stub"; }
-        @Override public CdcEnvelope deserialize(byte[] payload) {
+        @Override public CdcDecodedRecord decode(SourceRecord record) {
+            byte[] payload = record.value();
             int version = decodeVersion(payload);
-            return new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
-                    Instant.now(), version, Map.of());
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null,
+                    java.util.Optional.of(Instant.now()), version, Map.of())));
         }
     }
 
@@ -267,16 +268,16 @@ class SchemaEvolutionPropertyTest {
 
     static class StubSpi implements TableMaintenance {
         @Override public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(new CompactionResult(t, 0, 0, 0L));
+            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0L));
         }
         @Override public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(new OrphanCleanupResult(t, 0, 0L));
+            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0L));
         }
         @Override public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(new SnapshotExpirationResult(t, 0));
+            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
         }
         @Override public MaintenanceStatus getMaintenanceStatus(String t) {
-            return new MaintenanceStatus(t, 0, 0, 0L, 0, 0, 0L, 0, null, null, null);
+            return MaintenanceStatus.unavailable(t);
         }
     }
 }

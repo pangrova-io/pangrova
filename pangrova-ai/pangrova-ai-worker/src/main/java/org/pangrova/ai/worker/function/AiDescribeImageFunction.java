@@ -68,7 +68,7 @@ public final class AiDescribeImageFunction implements ScalarFunction {
 
     @Override
     public ColumnValue invoke(List<ColumnValue> arguments) {
-        if (arguments.size() < 2) {
+        if (arguments.size() != 2) {
             throw new IllegalArgumentException(
                     "ai_describe_image requires 2 arguments: model, file");
         }
@@ -94,7 +94,7 @@ public final class AiDescribeImageFunction implements ScalarFunction {
                             + "Supported modalities: " + provider.supportedModalities());
         }
 
-        MultimodalPrompt prompt = FilePrompt.from(DEFAULT_PROMPT, fileArg);
+        MultimodalPrompt prompt = FilePrompt.forMedia("ai_describe_image", DEFAULT_PROMPT, fileArg, Modality.IMAGE);
         InferenceResult result = provider.completeMultimodal(prompt, GenerationParameters.DEFAULTS);
         return new ColumnValue.StringValue(result.text());
     }

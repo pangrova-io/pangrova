@@ -108,7 +108,15 @@ public final class CopySourceReadClient {
     }
 
     private <T> T post(String action, Object body, Class<T> type) {
-        URI uri = baseUri.resolve("v1/internal/copy-source-read/" + action);
+        return postSource("copy-source-read", action, body, type);
+    }
+
+    <T> T stage(String action, Object body, Class<T> type) {
+        return postSource("stage-import-source", action, body, type);
+    }
+
+    private <T> T postSource(String route, String action, Object body, Class<T> type) {
+        URI uri = baseUri.resolve("v1/internal/" + route + "/" + action);
         var responseBytes = new BoundedResponse();
         try {
             HttpRequest request = HttpRequest.newBuilder(uri).timeout(requestTimeout)

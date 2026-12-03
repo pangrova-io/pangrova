@@ -24,7 +24,6 @@ import org.pangrova.parser.api.ast.statement.DropTableStatement;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -368,7 +367,8 @@ public final class DdlExecutor {
             AlterTableStatement.ChangeColumnType.class,
             (m, s, h, st) -> {
                 var c = (AlterTableStatement.ChangeColumnType) st;
-                m.changeColumnType(s, h, c.columnName(), DdlTypeMapper.map(c.newType()));
+                m.changeColumnType(s, h, DdlTypeMapper.typedColumn(c.columnName(), c.newType()),
+                        DdlTypeMapper.columnStructuralProperties(c.columnName(), c.newType()));
             },
             AlterTableStatement.CreateBranch.class,
             (m, s, h, st) -> {
@@ -444,8 +444,8 @@ public final class DdlExecutor {
         Object defaultVal = add.defaultValue()
                 .map(DmlExpressionEvaluator::convertLiteralValue)
                 .orElse(null);
-        metadata.addColumn(session, handle, add.columnName(),
-                PangrovaType.fromSqlTypeName(add.columnType().toCanonicalString()), defaultVal);
+        metadata.addColumn(session, handle, DdlTypeMapper.typedColumn(add.columnName(), add.columnType()),
+                DdlTypeMapper.columnStructuralProperties(add.columnName(), add.columnType()), defaultVal);
     }
 
     @FunctionalInterface

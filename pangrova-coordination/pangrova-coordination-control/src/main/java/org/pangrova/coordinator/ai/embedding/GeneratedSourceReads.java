@@ -1,12 +1,10 @@
 package org.pangrova.coordinator.ai.embedding;
 
-import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
-import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -46,13 +44,7 @@ final class GeneratedSourceReads {
                 || !compiled.outputNames().equals(columns)) {
             throw new AuthorizationDeniedException("Generated input must compile its exact source and columns");
         }
-        var observed = compiled.observedPolicies().get(table.toString());
-        Set<String> readColumns = Set.copyOf(compiled.sources().get(0).tableColumns());
-        if (observed == null || !observed.columnMasks().keySet().equals(readColumns)) {
-            throw new AuthorizationDeniedException("Generated input has incomplete actual policy observations");
-        }
-        return new ObservedRead(compiled, new DeferredAuthorizationScope.TablePermission(table, readColumns,
-                Privilege.SELECT, AuthorizedReadMode.SECURITY_TRANSFORMED, observed));
+        return new ObservedRead(compiled, compiled.requireReadPermissions().get(0));
     }
 
     private static void requireActor(ConnectorSession session, String tenant) {

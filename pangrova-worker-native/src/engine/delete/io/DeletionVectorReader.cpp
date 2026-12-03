@@ -1,4 +1,5 @@
 #include "engine/delete/io/DeletionVectorReader.h"
+#include "engine/delete/io/PuffinRangeReader.h"
 #include "engine/velox/connector/MetadataReadContext.h"
 
 #include <cstring>
@@ -9,6 +10,8 @@
 
 #include "engine/split/PathUtils.h"
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 
 #include <folly/json.h>
@@ -34,107 +37,67 @@ int32_t decodeInt32LE(const char* data) {
       (static_cast<uint8_t>(data[3]) << 24));
 }
 
-// Read file bytes using std::ifstream (local filesystem fallback).
-std::string readLocalFileBytes(const std::string& filePath) {
-  std::ifstream file(filePath, std::ios::binary | std::ios::ate);
-  if (!file.is_open()) {
-    throw std::runtime_error(
-        "Cannot open deletion vector file: " + filePath);
+struct RangeSource {
+  uint64_t size;
+  std::function<std::string(uint64_t, uint64_t)> read;
+};
+
+RangeSource openLocal(const std::string& filePath) {
+  auto file = std::make_shared<std::ifstream>(filePath, std::ios::binary | std::ios::ate);
+  if (!file->is_open()) {
+    throw std::runtime_error("Cannot open deletion vector file: " + filePath);
   }
-  auto fileSize = file.tellg();
+  const auto fileSize = file->tellg();
   if (fileSize <= 0) {
-    throw std::runtime_error(
-        "Deletion vector file is empty or unreadable: " + filePath);
+    throw std::runtime_error("Deletion vector file is empty or unreadable: " + filePath);
   }
-  file.seekg(0, std::ios::beg);
-  std::string content(static_cast<size_t>(fileSize), '\0');
-  if (!file.read(content.data(), fileSize)) {
-    throw std::runtime_error(
-        "Failed to read deletion vector file: " + filePath);
+  return {static_cast<uint64_t>(fileSize), [file](uint64_t offset, uint64_t length) {
+    if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())
+        || length > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) {
+      throw std::runtime_error("Deletion vector range exceeds local stream bounds");
+    }
+    file->seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+    std::string content(static_cast<size_t>(length), '\0');
+    if (!file->read(content.data(), static_cast<std::streamsize>(length))) {
+      throw std::runtime_error("Failed to read exact deletion vector range");
+    }
+    return content;
+  }};
+}
+
+#if PANGROVA_HAS_VELOX_FS
+RangeSource fromBackend(std::shared_ptr<facebook::velox::ReadFile> file) {
+  const auto fileSize = file->size();
+  return {fileSize, [file = std::move(file)](uint64_t offset, uint64_t length) {
+    return file->pread(offset, length);
+  }};
+}
+#endif
+
+RangeSource openRanges(const std::string& filePath,
+    const pangrova::velox::MetadataReadContext* reads) {
+#if PANGROVA_HAS_VELOX_FS
+  if (reads) return fromBackend(reads->open(filePath));
+  try {
+    auto path = split::normalizeToS3Uri(split::stripFilePrefix(filePath));
+    auto fs = facebook::velox::filesystems::getFileSystem(path, nullptr);
+    if (fs) return fromBackend(fs->openFileForRead(path));
+  } catch (const std::runtime_error&) {
+    throw;
+  } catch (const std::exception&) {
+    // Standalone local inspection fallback only; task-owned reads above never fall back.
   }
-  return content;
+#else
+  if (reads) throw std::runtime_error("Task deletion vector requires its admitted Native backend");
+#endif
+  return openLocal(filePath);
 }
 
 }  // namespace
 
-std::string DeletionVectorReader::readFileBytes(const std::string& filePath,
-    const pangrova::velox::MetadataReadContext* reads) {
-#if PANGROVA_HAS_VELOX_FS
-  if (reads) {
-    auto file = reads->open(filePath);
-    auto body = file->pread(0, file->size());
-    if (body.empty()) throw std::runtime_error("Deletion vector object is empty");
-    return body;
-  }
-  // Prefer Velox FileSystem API for S3/HDFS/GCS/Local support.
-  // Fall back to local ifstream for paths without a registered scheme
-  // (e.g., plain local paths in unit tests before filesystem registration).
-  try {
-    auto fs = facebook::velox::filesystems::getFileSystem(
-        split::normalizeToS3Uri(split::stripFilePrefix(filePath)), nullptr);
-    if (fs) {
-      auto readFile = fs->openFileForRead(
-          split::normalizeToS3Uri(split::stripFilePrefix(filePath)));
-      auto fileSize = readFile->size();
-      if (fileSize == 0) {
-        throw std::runtime_error(
-            "Deletion vector file is empty: " + filePath);
-      }
-      std::string content(fileSize, '\0');
-      readFile->pread(0, fileSize, content.data());
-      return content;
-    }
-  } catch (const std::runtime_error&) {
-    // Re-throw our own runtime_error (e.g., empty file).
-    throw;
-  } catch (const std::exception&) {
-    // Velox filesystem error (VeloxUserError, VeloxRuntimeError, etc.)
-    // — fall through to local ifstream read.
-  }
-#endif
-  // Fallback: read via std::ifstream (local filesystem only).
-  return readLocalFileBytes(filePath);
-}
-
-void DeletionVectorReader::validatePuffinMagic(
-    const std::string& data,
-    size_t offset,
-    const std::string& context) {
-  if (offset + PuffinConstants::kMagicSize > data.size()) {
-    throw std::runtime_error(
-        "Puffin file too small for magic bytes at " + context +
-        ": size=" + std::to_string(data.size()));
-  }
-  if (std::memcmp(
-          data.data() + offset,
-          PuffinConstants::kMagic,
-          PuffinConstants::kMagicSize) != 0) {
-    throw std::runtime_error(
-        "Invalid Puffin magic bytes at " + context +
-        ": expected PFA1");
-  }
-}
-
 DeletionVectorReader::BlobLocation DeletionVectorReader::parsePuffinFooter(
-    const std::string& content, const std::string& dataFilePath) {
-  // Puffin: header magic, blobs, footer magic, JSON, size/flags/end magic.
-  const auto size = content.size();
-  if (size < 2 * PuffinConstants::kMagicSize + PuffinConstants::kFooterFixedSize) {
-    throw std::runtime_error("Puffin file is too small");
-  }
-  validatePuffinMagic(content, size - 4, "footer-end");
-  const auto fixed = size - PuffinConstants::kFooterFixedSize;
-  const auto payloadSize = decodeInt32LE(content.data() + fixed);
-  if (payloadSize <= 0 || static_cast<size_t>(payloadSize) > fixed - 8) {
-    throw std::runtime_error("Invalid Puffin footer size");
-  }
-  if (decodeInt32LE(content.data() + fixed + 4) != 0) {
-    throw std::runtime_error("Compressed or unknown Puffin footer flags are unsupported");
-  }
-  const auto payloadStart = fixed - static_cast<size_t>(payloadSize);
-  const auto blobEnd = payloadStart - 4;
-  validatePuffinMagic(content, blobEnd, "footer-start");
-  const auto footer = folly::parseJson(content.substr(payloadStart, payloadSize));
+    const std::string& json, uint64_t blobEnd, const std::string& dataFilePath) {
+  const auto footer = folly::parseJson(json);
   if (!footer.isObject() || !footer.count("blobs") || !footer["blobs"].isArray()) {
     throw std::runtime_error("Puffin footer has no blob inventory");
   }
@@ -187,10 +150,16 @@ DeletionVectorReader::BlobLocation DeletionVectorReader::parsePuffinFooter(
 roaring::Roaring64Map DeletionVectorReader::readIcebergDV(
     const std::string& filePath, const std::string& dataFilePath,
     const pangrova::velox::MetadataReadContext* reads) {
-  const auto content = readFileBytes(filePath, reads);
-  validatePuffinMagic(content, 0, "header");
-  const auto blob = parsePuffinFooter(content, dataFilePath);
-  const auto* bytes = reinterpret_cast<const unsigned char*>(content.data() + blob.offset);
+  const auto input = openRanges(filePath, reads);
+  uint64_t dataEnd = 0;
+  // Do not keep a potentially large JSON string/tree alive while allocating the bitmap.
+  const auto blob = [&] {
+    const auto footer = PuffinRangeReader::footer(input.size, input.read);
+    dataEnd = footer.dataEnd;
+    return parsePuffinFooter(footer.json, dataEnd, dataFilePath);
+  }();
+  const auto content = PuffinRangeReader::bitmap(input.size, dataEnd, blob.offset, blob.length, input.read);
+  const auto* bytes = reinterpret_cast<const unsigned char*>(content.data());
   const auto readBe32 = [](const unsigned char* p) {
     return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
         (uint32_t{p[2]} << 8) | uint32_t{p[3]};
@@ -246,7 +215,11 @@ roaring::Roaring64Map DeletionVectorReader::readIcebergDV(
 
 roaring::Roaring DeletionVectorReader::readRawRoaringBitmap(
     const std::string& filePath) {
-  auto fileContent = readFileBytes(filePath, nullptr);
+  const auto input = openRanges(filePath, nullptr);
+  if (input.size > PuffinRangeReader::kMaximumBitmapBytes) {
+    throw std::runtime_error("Raw bitmap exceeds admitted serialized bitmap limit");
+  }
+  const auto fileContent = PuffinRangeReader::exact(input.size, 0, input.size, input.read);
 
   // A generic portable bitmap payload; not an SDK DeletionFile container.
   return roaring::Roaring::readSafe(

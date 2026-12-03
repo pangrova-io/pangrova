@@ -62,7 +62,9 @@ def needs_runtime(paths):
         if (name == ".pangrova/setup.sh" or name.startswith(".pangrova/scripts/")) and not name.startswith((
                 ".pangrova/scripts/ci_change_scope.py",
                 ".pangrova/scripts/stage-production-regression-native.sh",
-                ".pangrova/scripts/build-iceberg-sdk-candidate.sh",
+                ".pangrova/scripts/record-native-capability-capture.py",
+                ".pangrova/scripts/verify-iceberg-release.sh",
+                ".pangrova/scripts/iceberg-release.sha512",
                 ".pangrova/scripts/setup-macos-native-test-docker.",
                 ".pangrova/scripts/macos-native-stage.",
                 ".pangrova/scripts/linux-asan-stage.sh",
@@ -110,7 +112,8 @@ def needs_performance(paths):
                             "org/pangrova/testing/integration/e2e/performance/")):
             return True
         if name in {".pangrova/scripts/ci_change_scope.py",
-                    ".pangrova/scripts/build-iceberg-sdk-candidate.sh"}:
+                    ".pangrova/scripts/verify-iceberg-release.sh",
+                    ".pangrova/scripts/iceberg-release.sha512"}:
             return True
         if name == ".pangrova/setup.sh":
             continue
@@ -129,10 +132,24 @@ def needs_performance(paths):
     return False
 
 
-def emit_scope(*, runtime, native, performance):
+def needs_python_sdk(paths):
+    """Retain SDK contracts on runtime changes and Python-owned inputs.
+
+    Java/Native protocol and server changes can break the public Python client;
+    Python docs, packaging metadata and examples must also qualify.
+    """
+    return needs_runtime(paths) or any(
+        name.startswith(("pangrova-client/pangrova-client-python/",
+                         "examples/python/", "docs/getting-started/clients/python"))
+        or name == ".pangrova/scripts/test-python-sdk.sh"
+        for name in paths)
+
+
+def emit_scope(*, runtime, native, performance, python_sdk):
     print(f"runtime={str(runtime).lower()}")
     print(f"native={str(native).lower()}")
     print(f"performance={str(performance).lower()}")
+    print(f"python_sdk={str(python_sdk).lower()}")
     print('linux_native=' + json.dumps(NATIVE_PLATFORMS[0], separators=(',', ':')))
     platforms = NATIVE_PLATFORMS[1:] if native else []
     print('native_matrix=' + json.dumps(platforms, separators=(',', ':')))
@@ -146,7 +163,7 @@ def main():
     parser.add_argument("--head-ref", default="HEAD")
     args = parser.parse_args()
     if args.full:
-        emit_scope(runtime=True, native=True, performance=False)
+        emit_scope(runtime=True, native=True, performance=False, python_sdk=True)
         return 0
     if not args.base_ref:
         parser.error("--base-ref is required unless --full is used")
@@ -163,7 +180,7 @@ def main():
         print(f"Cannot determine CI change scope: {error}", file=sys.stderr)
         return 1
     emit_scope(runtime=needs_runtime(paths), native=needs_native_checks(paths),
-               performance=needs_performance(paths))
+               performance=needs_performance(paths), python_sdk=needs_python_sdk(paths))
     return 0
 
 

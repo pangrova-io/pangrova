@@ -160,7 +160,8 @@ public final class PaimonTableHandleFactory {
                 rowTypeJson,
                 new PaimonOutputTableHandle.Layout(primaryKeys, partitionKeys),
                 new PaimonOutputTableHandle.WriteSemantics(overwritePartition, mode,
-                        latestSnapshot == null ? -1L : latestSnapshot, stagedFileNames, Optional.empty()));
+                        latestSnapshot == null ? -1L : latestSnapshot, stagedFileNames,
+                        Optional.empty(), Optional.empty()));
     }
 
     /**

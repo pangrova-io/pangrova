@@ -32,7 +32,8 @@ public final class NativeWorkerLifecycleFixture {
                 original.shuffleMode(), original.cacheConfig(), original.advertisedHost(),
                 original.shuffleAdvertisedHost(),
                 original.nativeFunctionConfig(), original.transportSecurityConfig(),
-                original.admissionStateDirectory()), event -> {});
+                original.admissionStateDirectory(),
+                original.fileStorageConfig()), event -> {});
         worker.setCatalogResourceResolver(new LifecycleCatalogGuard());
         return worker;
     }

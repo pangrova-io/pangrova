@@ -1,5 +1,6 @@
 package org.pangrova.query.runtime;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import org.pangrova.query.retention.QueryRetentionScheduler;
@@ -20,6 +21,8 @@ import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.api.exception.SqlSessionException;
+import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 
 import java.time.Duration;
@@ -49,6 +52,8 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.query.api.lifecycle.QueryOperation;
 import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.query.api.lifecycle.AcceptedQueryControl;
+import org.pangrova.query.api.lifecycle.QueryTimeoutHandler;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricsProvider;
@@ -64,7 +69,7 @@ import org.pangrova.observability.logging.LogContext;
 import org.pangrova.query.runtime.enums.AdmissionRejection;
 
 @ThreadSafe
-public final class QueryManager implements org.pangrova.query.api.lifecycle.QueryTimeoutHandler {
+public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(QueryManager.class);
     private static final String DRAIN_REJECTION_MESSAGE =
@@ -81,6 +86,7 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     private final TracingProvider tracingProvider;
     private final ExecutionTraceContextFactory traceContexts;
     private final TenantAdmissionPort tenantAdmission;
+    private final SqlSessionQueryAdmission sqlSessionAdmission;
     private final Function<String, TenantAdmissionPort.LocalUsage> tenantUsage;
     private final QueryRetentionScheduler cleanupScheduler;
     private final org.pangrova.query.lifecycle.QueryAuditPort auditBridge;
@@ -129,6 +135,7 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
         this.auditBridge = java.util.Objects.requireNonNull(deps.audit(), "audit");
         this.admission = java.util.Objects.requireNonNull(deps.admission(), "admission");
         this.journalLifecycle = deps.journal();
+        this.sqlSessionAdmission = new SqlSessionQueryAdmission(deps.sqlSessions(), journalLifecycle);
         this.durableRetirement = journalLifecycle.durableRetirement();
         this.cleanupScheduler = new QueryRetentionScheduler(queries,
                 terminalCleanup::isPending, this::retryPendingTerminalCompletions,
@@ -176,9 +183,10 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     }
 
     /** Synchronously returns the durable acceptance receipt when idempotency material is supplied. */
+    @Override
     public QuerySubmissionResult submitQuery(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance) {
-        var pending = startSubmission(queryId, sql, session, acceptance);
+        var pending = startSubmission(queryId, sql, session, acceptance, null);
         try {
             return pending.receipt().get();
         } catch (InterruptedException interrupted) {
@@ -204,14 +212,45 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     /** Returns the durable acceptance receipt while execution continues under the same owner. */
     public CompletionStage<QuerySubmissionResult> submitQueryAsync(String queryId, String sql, QuerySession session,
             QueryAcceptanceRequest acceptance) {
-        return startSubmission(queryId, sql, session, acceptance).receipt().minimalCompletionStage();
+        return startSubmission(queryId, sql, session, acceptance, null).receipt().minimalCompletionStage();
+    }
+
+    /** Internal, explicitly assembled client SQL session submission. Stateless public requests use the old entry. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitSessionQueryAsync(String queryId, String sql,
+            QuerySession session, QueryAcceptanceRequest acceptance, SqlSessionState.Selection selection) {
+        if (!sqlSessionAdmission.enabled() || tenantAdmission == null) {
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+        }
+        checkNotNull(acceptance, "SQL session requires durable query acceptance");
+        checkNotNull(selection, "SQL session requires an explicit revision");
+        return startSubmission(queryId, sql, session, acceptance, null, selection)
+                .receipt().minimalCompletionStage();
+    }
+
+    /** Submits a server-authored read through normal tenant, query and durable execution admission.
+     * The diagnostic label is audit metadata, not executable SQL or a client-supplied command.
+     */
+    public CompletionStage<QuerySubmissionResult> submitAdmittedRead(String queryId, String diagnosticLabel,
+            QuerySession session, QueryExecutionPort.AdmittedRead read) {
+        java.util.Objects.requireNonNull(read, "read");
+        return startSubmission(queryId, diagnosticLabel, session, null, read).receipt().minimalCompletionStage();
     }
 
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
-            QueryAcceptanceRequest acceptance) {
+            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedRead read) {
+        return startSubmission(queryId, sql, session, acceptance, read, null);
+    }
+
+    private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
+            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedRead read,
+            SqlSessionState.Selection sqlSession) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
         checkNotNull(session, "session must not be null");
+        if (session.sqlSessionAdmission().isPresent()) {
+            throw new IllegalArgumentException("Submitted query cannot supply an already admitted SQL session");
+        }
         if (acceptance != null && (session.userIdentity() == null
                 || !acceptance.principal().equals(session.userIdentity().principal()))) {
             throw new IllegalArgumentException("Acceptance principal does not match the query session");
@@ -232,8 +271,10 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
                 submittedSession = submittedSession.withTraceContext(traceContexts.capture());
                 LogContext.set(submittedSession.traceContext().traceId(), submittedSession.traceContext().spanId());
                 LogContext.setQueryId(queryId);
-                auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
-                started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance);
+                if (sqlSession == null) {
+                    auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
+                }
+                started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance, read, sqlSession);
             } finally {
                 LogContext.restore(previousLogContext);
             }
@@ -336,7 +377,8 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     }
 
     private StartedSubmission executeQuery(String queryId, String sql, QuerySession session,
-            QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest) {
+            QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest, QueryExecutionPort.AdmittedRead read,
+            SqlSessionState.Selection sqlSession) {
         QuerySession enriched;
         boolean registered = false;
         QueryAcceptanceAdmission acceptanceAdmission = null;
@@ -346,6 +388,16 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
             String tenantId = tenant == null ? unscopedTenantId(session) : tenant.tenantId();
             sm.setTenantId(tenantId);
             enriched = session.withTenantId(tenantId);
+            if (sqlSession != null) {
+                if (tenant == null) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
+                var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession);
+                if (admitted.replay().isPresent()) {
+                    return replayAcceptance(queryId, sm, admitted.replay().orElseThrow());
+                }
+                acceptanceRequest = admitted.acceptance();
+                enriched = admitted.session();
+                auditBridge.prepareSubmittedLineage(queryId, sm.getSql(), enriched, sm);
+            }
             try {
                 admission.checkThrottle(queryId, enriched);
             } catch (QueryRejectedException throttled) {
@@ -435,8 +487,8 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
                         null);
             }
             QueryAsyncSubmission.Pending pending = asyncSubmission != null
-                    ? asyncSubmission.start(queryId, sql, enriched, sm)
-                    : executeQuerySync(queryId, sql, enriched, sm);
+                    ? asyncSubmission.start(queryId, sql, enriched, sm, read)
+                    : executeQuerySync(queryId, sql, enriched, sm, read);
             return new StartedSubmission(pending, operation, null);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, operation::close,
@@ -471,8 +523,9 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     }
 
     private QueryAsyncSubmission.Pending executeQuerySync(String queryId, String sql,
-            QuerySession session, QueryStateMachine state) {
-        QueryDispatchOutcome result = queryDispatcher.dispatch(state, sql, session);
+            QuerySession session, QueryStateMachine state, QueryExecutionPort.AdmittedRead read) {
+        QueryDispatchOutcome result = read == null ? queryDispatcher.dispatch(state, sql, session)
+                : read.dispatch(state, session).toCompletableFuture().join();
         applyDispatchResult(queryId, state, result, false);
         return QueryAsyncSubmission.Pending.completed(
                 buildResponse(queryId, state, queryDispatcher.removeColumnNames(queryId)));
@@ -624,6 +677,7 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
     }
 
     /** Requests cancellation and completes terminal effects for the query. */
+    @Override
     public boolean cancelQuery(String queryId) {
         QueryStateMachine pending = queries.pendingSubmission(queryId);
         if (pending != null) {
@@ -644,6 +698,7 @@ public final class QueryManager implements org.pangrova.query.api.lifecycle.Quer
         return cancelled;
     }
 
+    @Override
     public Optional<QueryState> getQueryState(String queryId) {
         QueryStateMachine sm = queries.get(queryId);
         return sm != null ? Optional.of(sm.getState()) : Optional.empty();

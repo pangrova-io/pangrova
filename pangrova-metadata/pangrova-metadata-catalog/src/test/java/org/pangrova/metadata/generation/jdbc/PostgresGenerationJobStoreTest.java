@@ -10,6 +10,8 @@ import static org.pangrova.metadata.generation.jdbc.GenerationTransactionFailure
 import static org.pangrova.metadata.generation.jdbc.GenerationTransactionFailureAssertions.snapshot;
 
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
+import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+import org.pangrova.generation.api.page.GenerationLease;
 
 import org.pangrova.persistence.generation.postgresql.execution.PostgresCurrentGenerationAuthority;
 
@@ -18,7 +20,6 @@ import org.pangrova.generation.api.exception.GenerationExecutionOwnerLostExcepti
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
-import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
 import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
 import org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries;
@@ -252,10 +253,7 @@ class PostgresGenerationJobStoreTest {
         assertThat(first.attemptId()).isZero();
         assertThat(first.fencingToken()).isPositive();
 
-        byte[] firstReport = "report-0".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(
-                first.jobId(), first.pageId(), first.fencingToken(), first.ownerEpoch(),
-                firstReport, sha256(firstReport), outputs(0), START.plusSeconds(1)))
+        assertThat(completePage(first, outputs(0), START.plusSeconds(1)))
                 .isTrue();
         assertThat(store.findJob(TENANT, "job-1").orElseThrow())
                 .satisfies(job -> {
@@ -270,10 +268,7 @@ class PostgresGenerationJobStoreTest {
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "coordinator-a", 7), 7,
                 Duration.ofMinutes(1), START.plusSeconds(2))
                 .orElseThrow();
-        byte[] secondReport = "report-1".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(
-                second.jobId(), second.pageId(), second.fencingToken(), second.ownerEpoch(),
-                secondReport, sha256(secondReport), outputs(1), START.plusSeconds(3)))
+        assertThat(completePage(second, outputs(1), START.plusSeconds(3)))
                 .isTrue();
 
         assertThat(store.findJob(TENANT, "job-1").orElseThrow())
@@ -302,18 +297,11 @@ class PostgresGenerationJobStoreTest {
 
         assertThat(current.attemptId()).isEqualTo(1);
         assertThat(current.fencingToken()).isGreaterThan(stale.fencingToken());
-        byte[] report = "current-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(
-                stale.jobId(), stale.pageId(), stale.fencingToken(), stale.ownerEpoch(),
-                report, sha256(report), outputs(0), START.plusSeconds(12)))
+        assertThat(completePage(stale, outputs(0), START.plusSeconds(12)))
                 .isFalse();
-        assertThat(completePage(
-                current.jobId(), current.pageId(), current.fencingToken(), current.ownerEpoch(),
-                report, sha256(report), outputs(0), START.plusSeconds(12)))
+        assertThat(completePage(current, outputs(0), START.plusSeconds(12)))
                 .isTrue();
-        assertThat(completePage(
-                current.jobId(), current.pageId(), current.fencingToken(), current.ownerEpoch(),
-                report, sha256(report), outputs(0), START.plusSeconds(13)))
+        assertThat(completePage(current, outputs(0), START.plusSeconds(13)))
                 .isTrue();
         assertThat(store.findJob(TENANT, "job-1").orElseThrow().completedPages()).isOne();
     }
@@ -339,7 +327,8 @@ class PostgresGenerationJobStoreTest {
                 .isInstanceOf(GenerationExecutionOwnerLostException.class).hasMessageContaining("owner fence was lost");
         var current = restarted.claimNextPage(TENANT, key.jobId(), replacement, 1,
                 Duration.ofSeconds(30), START.plusSeconds(11)).orElseThrow();
-        byte[] report = new byte[] {1, 2, 3};
+        byte[] report = GenerationArtifactReportFixture.report(restarted.findJob(TENANT, key.jobId()).orElseThrow(),
+                current, outputs(0));
         // Copying the new page fence does not upgrade old immutable process evidence.
         assertThat(restarted.completePage(new GenerationPageCompletion(TENANT, key.jobId(), current.pageId(),
                 current.fencingToken(), current.ownerEpoch(), report, sha256(report), outputs(0), START.plusSeconds(12),
@@ -410,10 +399,7 @@ class PostgresGenerationJobStoreTest {
         var page = store.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "coordinator-a", 2), 2, Duration.ofMinutes(1), START)
                 .orElseThrow();
-        byte[] report = "report".getBytes(StandardCharsets.UTF_8);
-        completePage(
-                page.jobId(), page.pageId(), page.fencingToken(), page.ownerEpoch(),
-                report, sha256(report), outputs(0), START.plusSeconds(1));
+        completePage(page, outputs(0), START.plusSeconds(1));
 
         var stale = store.claimReadyForPublication(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "coordinator-a", 2), 2,
@@ -480,11 +466,7 @@ class PostgresGenerationJobStoreTest {
         var otherLease = store.claimNextPage(
                 otherTenant, "job-1", executions.takeOwnership(otherTenant, "job-1", "coordinator-b", 8), 8,
                 Duration.ofMinutes(1), START).orElseThrow();
-        byte[] report = "tenant-2-report".getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(
-                otherTenant, otherLease.jobId(), otherLease.pageId(),
-                otherLease.fencingToken(), otherLease.ownerEpoch(), report,
-                sha256(report), outputs(0), START.plusSeconds(1))).isTrue();
+        assertThat(completePage(otherLease, outputs(0), START.plusSeconds(1))).isTrue();
 
         assertThat(store.cancelArtifactBuilds(
                 TENANT, "index-1", START.plusSeconds(2))).isOne();
@@ -514,11 +496,7 @@ class PostgresGenerationJobStoreTest {
             var lease = store.claimNextPage(
                     TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "coordinator", 9), 9, Duration.ofMinutes(1),
                     START.plusSeconds(ordinal)).orElseThrow();
-            byte[] report = ("report-" + ordinal).getBytes(StandardCharsets.UTF_8);
-            assertThat(completePage(
-                    lease.jobId(), lease.pageId(), lease.fencingToken(),
-                    lease.ownerEpoch(), report, sha256(report),
-                    outputs(ordinal), START.plusSeconds(ordinal + 1)))
+            assertThat(completePage(lease, outputs(ordinal), START.plusSeconds(ordinal + 1)))
                     .isTrue();
         }
         assertThatThrownBy(() -> store.loadPublishedOutputs(
@@ -615,10 +593,7 @@ class PostgresGenerationJobStoreTest {
         var lease = store.claimNextPage(
                 TENANT, "job-1", executions.takeOwnership(TENANT, "job-1", "coordinator", 1), 1, Duration.ofMinutes(1), START)
                 .orElseThrow();
-        byte[] report = "report".getBytes(StandardCharsets.UTF_8);
-        assertThatThrownBy(() -> completePage(
-                lease.jobId(), lease.pageId(), lease.fencingToken(), lease.ownerEpoch(),
-                report, sha256(report), List.of(new GenerationOutput(
+        assertThatThrownBy(() -> completePage(lease, List.of(new GenerationOutput(
                         "object", "s3://bucket/staging/job-1/object", "DISKANN_GRAPH",
                         "wrong-source", 0, GenerationOutputScope.SOURCE_OBJECT,
                         64, 1, "b".repeat(64), "kms/key")),
@@ -705,10 +680,7 @@ class PostgresGenerationJobStoreTest {
     private void complete(
             org.pangrova.generation.api.page.GenerationLease lease,
             List<GenerationOutput> pageOutputs, long second) {
-        byte[] report = ("report-" + lease.pageId()).getBytes(StandardCharsets.UTF_8);
-        assertThat(completePage(
-                lease.jobId(), lease.pageId(), lease.fencingToken(), lease.ownerEpoch(),
-                report, sha256(report), pageOutputs, START.plusSeconds(second)))
+        assertThat(completePage(lease, pageOutputs, START.plusSeconds(second)))
                 .isTrue();
     }
 
@@ -757,23 +729,9 @@ class PostgresGenerationJobStoreTest {
                 256, 10, "b".repeat(64), "kms/key");
     }
 
-    private boolean completePage(
-            String jobId, String pageId, long fencingToken, long ownerEpoch,
-            byte[] reportBytes, String reportSha256,
-            List<GenerationOutput> outputs, Instant now) {
-        return completePage(
-                TENANT, jobId, pageId, fencingToken, ownerEpoch,
-                reportBytes, reportSha256, outputs, now);
-    }
-
-    private boolean completePage(
-            String tenantId, String jobId, String pageId,
-            long fencingToken, long ownerEpoch,
-            byte[] reportBytes, String reportSha256,
-            List<GenerationOutput> outputs, Instant now) {
-        return store.completePage(new GenerationPageCompletion(
-                tenantId, jobId, pageId, fencingToken, ownerEpoch,
-                reportBytes, reportSha256, outputs, now, executions.reportedOwner(tenantId, jobId, ownerEpoch)));
+    private boolean completePage(GenerationLease lease, List<GenerationOutput> outputs, Instant now) {
+        return store.completePage(GenerationArtifactReportFixture.completion(
+                store.findJob(lease.tenantId(), lease.jobId()).orElseThrow(), lease, outputs, now));
     }
 
     private static String sha256(byte[] value) {
@@ -987,14 +945,12 @@ class PostgresGenerationJobStoreTest {
 
     @Test
     void publicationProjectionFiltersLiveOwnersBeforeLimitAndSeesUncommittedReplacement() throws Exception {
-        byte[] report = "report".getBytes(StandardCharsets.UTF_8);
         for (String tenant : List.of(TENANT, "tenant-2")) {
             store.createJob(job(tenant, 1), dispatchSpec(tenant, pages(1)), pages(1));
             var page = store.claimNextPage(tenant, "job-1",
                     executions.takeOwnership(tenant, "job-1", "coordinator", 1), 1, Duration.ofMinutes(1), START)
                     .orElseThrow();
-            assertThat(completePage(tenant, "job-1", page.pageId(), page.fencingToken(), page.ownerEpoch(),
-                    report, sha256(report), outputs(0), START.plusSeconds(tenant.equals(TENANT) ? 1 : 3))).isTrue();
+            assertThat(completePage(page, outputs(0), START.plusSeconds(tenant.equals(TENANT) ? 1 : 3))).isTrue();
         }
         var actual = executions.takeOwnership(TENANT, "job-1", "coordinator", 1);
         assertThat(store.claimReadyForPublication(TENANT, "job-1", actual, 1,

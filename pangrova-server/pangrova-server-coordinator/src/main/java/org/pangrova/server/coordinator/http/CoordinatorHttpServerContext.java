@@ -5,6 +5,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.server.coordinator.http.endpoint.copy.CopySourceReadResource;
+import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.metadata.api.resolution.MetadataService;
 import org.pangrova.observability.profiling.ProfilerEndpoint;
@@ -32,6 +33,7 @@ import java.util.function.LongSupplier;
  * @param coordinatorEpochSupplier current cluster control term published to Workers (never null)
  * @param copySourceReadResource optional COPY source-read endpoint
  * @param fileSpaceFilesResource optional Volume/Stage Files API ticket endpoint
+ * @param sqlSessionResource    optional exact durable SQL session endpoint
  * @param metricsProvider       process metrics provider (nullable for standalone tests)
  */
 public record CoordinatorHttpServerContext(
@@ -49,7 +51,11 @@ public record CoordinatorHttpServerContext(
         LongSupplier coordinatorEpochSupplier,
         CopySourceReadResource copySourceReadResource,
         org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
-        MetricsProvider metricsProvider) {
+        MetricsProvider metricsProvider,
+        org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
+        org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
+        org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
+        SqlSessionResource sqlSessionResource) {
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
@@ -57,6 +63,61 @@ public record CoordinatorHttpServerContext(
                 ? () -> 1L
                 : coordinatorEpochSupplier;
     }
+
+    // CHECKSTYLE.OFF: ParameterNumber
+    /** Existing HTTP context without durable SQL session endpoints. */
+    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
+            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
+            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
+            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
+            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
+            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
+            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
+            MetricsProvider metricsProvider,
+            org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
+            org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
+            org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource) {
+        this(receiver, queryManager, tracingHttpFilter, authenticationManager, healthCheckEndpoint, workerManager,
+                profilerEndpoint, cdcHandler, queryProfileService, metadataService, internalAuthSecret,
+                coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource, metricsProvider,
+                trainingDatasetsResource, stageImportsResource, stageImportSourceResource, null);
+    }
+    // CHECKSTYLE.ON: ParameterNumber
+
+    // CHECKSTYLE.OFF: ParameterNumber
+    /** Existing HTTP context without Stage import endpoints. */
+    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
+            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
+            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
+            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
+            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
+            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
+            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
+            MetricsProvider metricsProvider,
+            org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource) {
+        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
+                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler, queryProfileService, metadataService,
+                internalAuthSecret, coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource,
+                metricsProvider, trainingDatasetsResource, null, null);
+    }
+    // CHECKSTYLE.ON: ParameterNumber
+
+    // CHECKSTYLE.OFF: ParameterNumber
+    /** Existing HTTP context without Training Dataset endpoints. */
+    public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
+            TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
+            HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
+            ProfilerEndpoint profilerEndpoint, CdcLifecycleManager cdcHandler,
+            QueryProfileService queryProfileService, MetadataService metadataService, String internalAuthSecret,
+            LongSupplier coordinatorEpochSupplier, CopySourceReadResource copySourceReadResource,
+            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
+            MetricsProvider metricsProvider) {
+        this(receiver, queryManager, tracingHttpFilter, authenticationManager,
+                healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler, queryProfileService, metadataService,
+                internalAuthSecret, coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource,
+                metricsProvider, null);
+    }
+    // CHECKSTYLE.ON: ParameterNumber
 
     // CHECKSTYLE.OFF: ParameterNumber
     /** Existing HTTP context without a COPY source-read endpoint. */

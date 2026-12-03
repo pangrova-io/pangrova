@@ -25,7 +25,7 @@ final class FunctionSpecialTypeBinder {
         this.projector = Objects.requireNonNull(projector, "projector");
     }
 
-    FunctionSignatureBinder.Binding bind(FunctionImplementationContract implementation,
+    FunctionSignatureBinder.ResolvedTypes bind(FunctionImplementationContract implementation,
                                          NamedStruct arguments, Type declaredTarget) {
         SubstraitRelationLayout.topLevelNames(arguments);
         List<Value> values = new ArrayList<>();
@@ -36,7 +36,7 @@ final class FunctionSpecialTypeBinder {
         Value target = declaredTarget == null ? null : value(declaredTarget, List.of());
         var output = GeneratedSpecialTypePrograms.evaluate(implementation.getSpecialTypeProgram(),
                 List.copyOf(values), target, new Types());
-        return new FunctionSignatureBinder.Binding(output.declared(), Optional.empty());
+        return new FunctionSignatureBinder.ResolvedTypes(output.declared(), Optional.empty());
     }
 
     private Value value(Type type, List<String> names) {

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.ddl;
 
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.junit.jupiter.api.Test;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.enums.GenerationJobState;
@@ -50,7 +51,7 @@ class DurableIndexBuildSubmissionTest {
                     var submission = DurableIndexBuildSubmission.create(
                             new DurableIndexBuildSubmission.Definition(
                                     "tenant", "user", "job-1", descriptor,
-                                    new QualifiedTableName("catalog", "schema", "items"), plan,
+                                    new QualifiedTableName("catalog", "schema", "items"), new NativeSourceIdentity("selected-source-fixture", "a".repeat(64)), plan,
                                     GenerationOutputTypeIds.VECTOR_INDEX,
                                     DurableIndexBuildService.vectorProperties(capability, properties, 4, metric),
                                     pages, "7", "s3://artifacts/staging/job-1", "job-1:snapshot-7",
@@ -63,6 +64,13 @@ class DurableIndexBuildSubmissionTest {
                             ? GenerationJobState.READY_TO_PUBLISH : GenerationJobState.QUEUED);
                     var output = OperatorBindingSet.parseFrom(submission.dispatch().stageGraph().requireStage(0).bindingSetBytes())
                             .getBindings(0).getOutputArtifact();
+                    assertThat(submission.job().dependencySet()
+                            .nativeSourceIdentity("catalog.schema.items", "snapshot-7"))
+                            .contains(new NativeSourceIdentity("selected-source-fixture", "a".repeat(64)));
+                    assertThat(output.getDependenciesList()).extracting(dep -> dep.getKind())
+                            .containsExactly("SOURCE_OWNER", "SOURCE_SELECTION", "SOURCE_SNAPSHOT");
+                    assertThat(output.getDependencies(0).getVersion()).isEqualTo("a".repeat(64));
+                    assertThat(output.getDependencies(1).getVersion()).isEqualTo("selected-source-fixture");
                     assertThat(output.getFormat().getMajorVersion()).isEqualTo(2);
                     assertThat(output.getPropertiesList()).filteredOn(value -> value.getName().equals("metric"))
                             .singleElement().satisfies(value -> {

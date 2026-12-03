@@ -451,12 +451,48 @@ class DynamicTableMaterializationE2ETest extends SqlE2ETestBase {
             assertIds(logical, 17L);
             assertThat(sqlRunner.execute("SHOW DYNAMIC TABLES")).anySatisfy(row -> {
                 assertThat(row.getString("dt_name")).isEqualTo(logical);
-                assertThat(row.getString("refresh_mode")).isEqualTo("FULL");
+                assertThat(row.getString("requested_refresh_mode")).isEqualTo("FULL");
+                assertThat(row.getString("published_refresh_kind")).isEqualTo("FULL");
                 assertThat(row.getString("schedule_state")).isEqualTo("ACTIVE");
                 assertThat(row.getString("target_lag")).isEqualTo("PT2M");
             });
         } finally {
             sqlRunner.executeDdl("DROP DYNAMIC TABLE " + logical);
+            sqlRunner.executeDdl("DROP TABLE " + source);
+        }
+    }
+
+    @Test
+    void scheduledPartitionRefreshRetractsReplacedGroupsAndMatchesFreshSql() throws Exception {
+        String suffix = Long.toHexString(System.nanoTime());
+        String source = CATALOG + "." + SCHEMA + ".cq_input_" + suffix;
+        String logical = CATALOG + "." + SCHEMA + ".cq_part_" + suffix;
+        sqlRunner.executeDdl("CREATE TABLE " + source
+                + " (id BIGINT, region VARCHAR, amount DOUBLE) PARTITIONED BY (region)");
+        try {
+            sqlRunner.execute("INSERT INTO " + source + " VALUES (1,'x',4.0),(2,'z',9.0)");
+            String query = "SELECT region, SUM(amount) AS total FROM " + source + " GROUP BY region";
+            sqlRunner.executeDdl("CREATE CONTINUOUS QUERY " + logical + " REFRESH EVERY 'PT12H'"
+                    + " REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = PARTITION_REPLACE AS " + query);
+            try {
+                assertThat(published(logical).refreshKind()).isEqualTo(RefreshKind.FULL);
+                // Two source commits move A from x to y; no atomic cross-partition UPDATE is implied.
+                sqlRunner.execute("DELETE FROM " + source + " WHERE region = 'x' AND id = 1");
+                sqlRunner.execute("INSERT INTO " + source + " VALUES (1,'y',5.0)");
+                for (String mutation : List.of("DELETE FROM " + source + " WHERE region = 'z' AND id = 2",
+                        "INSERT INTO " + source + " VALUES (2,'x',9.0)")) {
+                    sqlRunner.execute(mutation);
+                    sqlRunner.executeDdl("ALTER DYNAMIC TABLE " + logical + " REFRESH");
+                    assertThat(published(logical).refreshKind()).isEqualTo(RefreshKind.INCREMENTAL_PARTITION_REPLACE);
+                    assertThat(sqlRunner.execute("SELECT region, total FROM " + logical + " ORDER BY region"))
+                            .extracting(row -> row.getString("region") + ":" + row.getDouble("total"))
+                            .containsExactlyElementsOf(sqlRunner.execute(query + " ORDER BY region").stream()
+                                    .map(row -> row.getString("region") + ":" + row.getDouble("total")).toList());
+                }
+            } finally {
+                sqlRunner.executeDdl("DROP DYNAMIC TABLE " + logical);
+            }
+        } finally {
             sqlRunner.executeDdl("DROP TABLE " + source);
         }
     }
@@ -481,7 +517,8 @@ class DynamicTableMaterializationE2ETest extends SqlE2ETestBase {
         List<TypedRow> shown = sqlRunner.execute("SHOW DYNAMIC TABLES");
         assertThat(shown).anySatisfy(row -> {
             assertThat(row.getString("dt_name")).isEqualTo(logical);
-            assertThat(row.getString("refresh_mode")).isEqualTo("FULL");
+            assertThat(row.getString("requested_refresh_mode")).isEqualTo("FULL");
+            assertThat(row.getString("published_refresh_kind")).isEqualTo("FULL");
             assertThat(row.getString("schedule_state")).isEqualTo("ACTIVE");
             assertThat(row.getString("target_lag")).isEqualTo("PT2M");
         });

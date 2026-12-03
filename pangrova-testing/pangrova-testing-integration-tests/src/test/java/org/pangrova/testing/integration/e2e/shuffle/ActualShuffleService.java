@@ -46,7 +46,7 @@ final class ActualShuffleService implements AutoCloseable {
     private final java.util.Map<String, ShuffleCommitReceipt> receipts = new java.util.HashMap<>();
     private org.pangrova.common.lifecycle.ProcessIncarnationStore workerIncarnation;
 
-    record ReadBinding(org.pangrova.protocol.v2.ExternalShuffleInput input,
+    record DelegatedShuffleRead(org.pangrova.protocol.v2.ExternalShuffleInput input,
                        org.pangrova.protocol.v2.TaskAttemptId consumerAttempt) {
         org.pangrova.shuffle.api.ShuffleAccess readAccess() {
             var grant = input.getReadCapability();
@@ -64,7 +64,7 @@ final class ActualShuffleService implements AutoCloseable {
         }
     }
 
-    static org.pangrova.shuffle.pangrova.client.PangrovaPartitionRead partitionRead(ReadBinding read) {
+    static org.pangrova.shuffle.pangrova.client.PangrovaPartitionRead partitionRead(DelegatedShuffleRead read) {
         var input = read.input();
         var part = input.getPublications(0);
         return new org.pangrova.shuffle.pangrova.client.PangrovaPartitionRead(
@@ -309,11 +309,11 @@ final class ActualShuffleService implements AutoCloseable {
         }
     }
 
-    ReadBinding delegateRead(AdmittedProducer producer, TaskRequest consumer) {
+    DelegatedShuffleRead delegateRead(AdmittedProducer producer, TaskRequest consumer) {
         return delegateRead(producer, consumer, 0, 1);
     }
 
-    ReadBinding delegateRead(AdmittedProducer producer, TaskRequest consumer, int start, int end) {
+    DelegatedShuffleRead delegateRead(AdmittedProducer producer, TaskRequest consumer, int start, int end) {
         var attempt = consumer.getAttempt();
         var owner = attempt.getExecutionOwner();
         var capability = control().renewAccess(RenewAccessRequest.newBuilder()
@@ -335,6 +335,6 @@ final class ActualShuffleService implements AutoCloseable {
                     .setManifestSha256(com.google.protobuf.ByteString.copyFrom(
                             java.util.HexFormat.of().parseHex(part.manifestSha256()))));
         }
-        return new ReadBinding(input.build(), attempt);
+        return new DelegatedShuffleRead(input.build(), attempt);
     }
 }

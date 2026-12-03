@@ -7,6 +7,7 @@ import java.util.Optional;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.protocol.v2.ArtifactFreshnessReport;
 import org.pangrova.protocol.v2.CompletionState;
+import org.pangrova.protocol.v2.CdcEventTimeReport;
 import org.pangrova.protocol.v2.CoverageReport;
 import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionError;
@@ -31,15 +32,17 @@ public final class WorkerTerminalTaskReports {
      * Builds the sole successful JVM completion report accepted for a bounded Worker task.
      * It carries no Native statistics, no error, and the exact Worker-task drain state.
      */
-    public static byte[] workerExecuted(TaskRequest request) {
+    public static byte[] workerExecuted(TaskRequest request, CdcEventTimeReport evidence) {
         if (request == null || !request.hasAttempt()
                 || request.getTaskKind() != TaskKind.TASK_KIND_CDC_INGEST) {
             throw new IllegalArgumentException(
                     "Worker-executed success requires a CDC ingest task attempt");
         }
+        CanonicalCdcEventTimeReports.requireBound(request, evidence);
         return TaskReport.newBuilder()
                 .setAttempt(request.getAttempt())
                 .setState(TaskState.TASK_STATE_FINISHED)
+                .setCdcEventTime(evidence)
                 .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
                 .setExecutionDrainState(
                         org.pangrova.protocol.v2.ExecutionDrainState

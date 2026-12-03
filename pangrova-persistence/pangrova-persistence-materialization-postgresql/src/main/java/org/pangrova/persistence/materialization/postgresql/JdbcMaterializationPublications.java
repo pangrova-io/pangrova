@@ -1,6 +1,5 @@
 package org.pangrova.persistence.materialization.postgresql;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -12,12 +11,12 @@ import java.util.UUID;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.Generation;
-import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.enums.ObjectState;
-import org.pangrova.materialization.api.port.CommandRecord;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
+import org.pangrova.materialization.api.port.AttemptCommandReceipt;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
@@ -109,10 +108,9 @@ final class JdbcMaterializationPublications {
     }
 
     public PublicationResult publish(PublishCommand command, MaterializationEvent event) {
-        Optional<CommandRecord> receipt = repository.findCommand(
-                command.object().tenant(), command.commandId());
-        if (receipt.isPresent() && JdbcMaterializationWrites.isPublicationReceipt(
-                receipt.orElseThrow())) {
+        Optional<AttemptCommandReceipt> receipt = repository.findAttemptCommand(
+                command.object().tenant(), command.attempt().commandId());
+        if (receipt.flatMap(AttemptCommandReceipt::publication).isPresent()) {
             return replayPublication(command, receipt.orElseThrow());
         }
         Instant now = canonicalInstant(event.occurredAt());
@@ -126,13 +124,19 @@ final class JdbcMaterializationPublications {
         requireLiveFence(connection, command.fence());
         requireCommittedAttempt(connection, command);
         requireCommittedGeneration(connection, command);
-        MaterializationObject desired = head.current().publish(
-                command.generation().id(), head.current().revision(), now);
-        moveHead(connection, command, head.current().revision(), now);
+        JdbcMaterializationScheduling.lockRegistryEpoch(connection, command.object().tenant());
+        var admission = JdbcMaterializationCommandReceipts.lockAdmission(connection, command.attempt());
+        var mode = admission.receipt().intent().filter(AttemptCommandIntent.ModeChange.class::isInstance)
+                .map(AttemptCommandIntent.ModeChange.class::cast);
+        MaterializationObject desired = mode
+                .map(change -> head.current().publishWithConfiguration(command.generation().id(),
+                        head.current().revision(), now, change.mode(), change.selectedStrategy()))
+                .orElseGet(() -> head.current().publish(command.generation().id(), head.current().revision(), now));
+        moveHead(connection, desired, command.attempt().baseObjectRevision());
         retirePreviousGeneration(connection, head.publishedGeneration(), command);
         publishGeneration(connection, command, now);
         publishAttempt(connection, command, now);
-        recordPublication(connection, command, desired, event, now);
+        recordPublication(connection, command, admission, mode.isPresent(), event, now);
         return new PublicationResult(desired,
                 JdbcMaterializationRows.publishedView(
                         command.generation(), command.evidence(), now), true);
@@ -158,9 +162,9 @@ final class JdbcMaterializationPublications {
 
     private static void requirePublicationHead(MaterializationObject current,
             PublishCommand command) {
-        if (current.revision() != command.expectedObjectRevision()) {
+        if (current.revision() != command.attempt().baseObjectRevision()) {
             throw MaterializationException.concurrentPublication(
-                    "expected head revision " + command.expectedObjectRevision()
+                    "expected head revision " + command.attempt().baseObjectRevision()
                             + " but found " + current.revision() + " for "
                             + command.object().canonicalName());
         }
@@ -177,20 +181,27 @@ final class JdbcMaterializationPublications {
         }
     }
 
-    private static void moveHead(Connection connection, PublishCommand command,
-            long expectedRevision, Instant now) throws SQLException {
+    private static void moveHead(Connection connection, MaterializationObject desired,
+            long expectedRevision) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE materialization.objects SET revision=?, published_generation_id=?, "
-                        + "state='ACTIVE', updated_at=? "
+                        + "state=?, updated_at=?, refresh_mode=?, incremental_strategy=? "
                         + "WHERE tenant_id=? AND object_name=? AND revision=?")) {
-            statement.setLong(1, expectedRevision + 1);
-            statement.setObject(2, command.generation().id().value());
-            setInstant(statement, 3, now);
-            JdbcMaterializationRows.bindObjectId(statement, 4, command.object());
-            statement.setLong(6, expectedRevision);
+            statement.setLong(1, desired.revision());
+            statement.setObject(2, desired.publishedGeneration().orElseThrow().value());
+            statement.setString(3, desired.state().name());
+            setInstant(statement, 4, desired.updatedAt());
+            statement.setString(5, desired.refreshMode().name());
+            if (desired.incrementalStrategy().isPresent()) {
+                statement.setString(6, desired.incrementalStrategy().orElseThrow().value());
+            } else {
+                statement.setNull(6, java.sql.Types.VARCHAR);
+            }
+            JdbcMaterializationRows.bindObjectId(statement, 7, desired.id());
+            statement.setLong(9, expectedRevision);
             if (statement.executeUpdate() != 1) {
                 throw MaterializationException.concurrentPublication(
-                        "object head CAS lost for " + command.object().canonicalName());
+                        "object head CAS lost for " + desired.id().canonicalName());
             }
         }
     }
@@ -243,14 +254,17 @@ final class JdbcMaterializationPublications {
     }
 
     private void recordPublication(Connection connection, PublishCommand command,
-            MaterializationObject desired, MaterializationEvent event, Instant now)
-            throws SQLException {
-        JdbcMaterializationWrites.recordPublicationCommand(connection,
-                new CommandRecord(command.object().tenant(), command.commandId(),
-                        JdbcMaterializationRows.publicationReference(command.object(),
-                                command.generation().id(), desired.revision()), now));
+            JdbcMaterializationCommandReceipts.LockedAdmission admission, boolean modeApplied,
+            MaterializationEvent event, Instant now) throws SQLException {
+        JdbcMaterializationCommandReceipts.publish(connection, admission, command.attempt(),
+                command.generation().id(), modeApplied, now);
         advanceDependentSchedules(connection, command.object(), now);
         JdbcMaterializationWrites.insertEvent(connection, event);
+        if (modeApplied) {
+            var mode = (AttemptCommandIntent.ModeChange) admission.receipt().intent().orElseThrow();
+            JdbcMaterializationWrites.insertEvent(connection, MaterializationEvent.modeConfigurationPublished(
+                    command.attempt(), command.generation().id(), mode, now));
+        }
     }
 
     private record Head(MaterializationObject current, UUID publishedGeneration) {
@@ -286,30 +300,46 @@ final class JdbcMaterializationPublications {
         }
     }
 
-    private PublicationResult replayPublication(PublishCommand command, CommandRecord receipt) {
-        JsonNode reference = JdbcMaterializationRows.parseCommandReference(receipt.resultReference());
-        String objectName = reference.path("object").asText();
-        MaterializationId object = MaterializationId.parse(objectName);
-        GenerationId generationId = new GenerationId(
-                UUID.fromString(reference.path("generation").asText()));
-        MaterializationObject header = repository.findObject(object)
-                .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
-        Generation published = repository.findGeneration(generationId)
+    private PublicationResult replayPublication(PublishCommand command, AttemptCommandReceipt receipt) {
+        receipt.requireAttempt(command.attempt());
+        var result = receipt.publication().orElseThrow();
+        if (!result.attempt().equals(command.attempt().id())
+                || !result.generation().equals(command.generation().id())) {
+            throw MaterializationException.requestRejected("command already published a different reserved attempt");
+        }
+        MaterializationObject header = repository.findObject(receipt.object())
+                .orElseThrow(() -> MaterializationException.notFound(receipt.object().canonicalName()));
+        receipt.requireScope(header, command.attempt().requesting());
+        Generation published = repository.findGeneration(result.generation())
                 .orElseThrow(() -> MaterializationException.requestRejected(
-                        "recorded publication generation is missing: " + generationId.value()));
+                        "recorded publication generation is missing"));
+        if (!published.producingAttempt().equals(result.attempt())
+                || !published.incarnation().equals(receipt.incarnation())
+                || published.evidence().filter(command.evidence()::equals).isEmpty()) {
+            throw MaterializationException.evidenceMismatch("recorded publication does not match its exact attempt");
+        }
         return new PublicationResult(header, published, false);
     }
 
     private void requireCommittedAttempt(Connection connection, PublishCommand command)
             throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT state FROM materialization.attempts WHERE attempt_id=? FOR SHARE")) {
+                "SELECT state, base_object_revision, command_id FROM materialization.attempts "
+                        + "WHERE attempt_id=? FOR SHARE")) {
             statement.setObject(1, command.attempt().id().value());
             try (ResultSet result = statement.executeQuery()) {
                 if (!result.next() || !result.getString("state").equals("COMMITTED")) {
                     throw MaterializationException.evidenceMismatch(
                             "attempt " + command.attempt().id().value()
                                     + " is not in the committed state");
+                }
+                if (!result.getString("command_id").equals(command.attempt().commandId().value())) {
+                    throw MaterializationException.requestRejected(
+                            "publication does not match the original reserved command");
+                }
+                if (result.getLong("base_object_revision") != command.attempt().baseObjectRevision()) {
+                    throw MaterializationException.concurrentPublication(
+                            "publication does not match the original reserved head revision");
                 }
             }
         }

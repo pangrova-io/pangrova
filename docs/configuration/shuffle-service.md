@@ -59,6 +59,49 @@ security:
     - "coordinator.internal"
 ```
 
+Shuffle data access goes through the filesystem provider's versioned namespace.
+The deployed S3 cohort must support single-attempt conditional creation with a
+server-verified SHA-256, exact-version metadata, and paged version and
+delete-marker enumeration. A lost write acknowledgement is ambiguous: the
+reservation remains the recovery authority. Cleanup starts each bounded page
+at the beginning of the retired prefix and deletes the listed version IDs
+only after the existing writer-drain fence. An S3 suspended bucket's literal
+`null` slot is covered by that whole-prefix fence; it is not an immutable
+version for reclaiming individual live objects. Unsupported backends are
+not translated to S3 or to key-only deletes. Set a custom endpoint explicitly
+in the Shuffle configuration. If ambient AWS SDK settings select a different
+endpoint from the declared namespace, the service rejects that route before
+storage I/O.
+
+### Reservation-addressed publication (internal, not a backend switch)
+
+The private V16 schema separates a logical shuffle key from an unshared physical
+PUT. Each PUT is issued once under its allocation incarnation, reservation and
+submission IDs outside legacy shuffle prefixes. The submission retains the
+issuing query and writer fence even after the reservation or allocation is gone. Only the version returned by that PUT can be
+acknowledged. Verification reads that historical version in bounded ranges
+and checks the admitted size and SHA-256 before a PostgreSQL compare-and-set
+publishes one backend pointer. This pointer is not a batch commit, manifest,
+read capability, or cleanup authorization.
+
+An unanswered PUT is not retried at the same key, attributed using current HEAD,
+or reclaimed based on the absence of a logical pointer. Submissions remain in
+the ledger after allocation expiry; unresolved entries need positive
+provider-specific disposition. V17 hands tracked, acknowledged revisions to exact
+reclamation only on a durably sealed, drained terminal cleanup. The submitting
+writer must have settled and every registered verifier must have exited. A
+verifier left behind by a dead process blocks deletion; elapsed time, an
+unanswered PUT, or a pre-V17 untracked receipt is not a substitute. The storage
+adapter must confirm historical version absence before reclamation is recorded.
+The public cleanup receipt reports logical scope convergence. Its
+`uncertain_write_handoff` flag applies to legacy prefix compensation only:
+a false value is not evidence of reclaimed reservation-addressed bytes. That
+evidence belongs to the private exact-revision ledger.
+
+Existing S3 configurations still use their qualified conditional-create protocol. Native OSS Shuffle is not selectable:
+terminal orphan reconciliation, read-pin integration and real-cloud qualification
+are required first.
+
 ## server
 
 | Key | Type | Default | Description |
@@ -270,4 +313,4 @@ releases its object pin before responding with `RESOURCE_EXHAUSTED`.
 **See also:** [Coordinator configuration](coordinator.md#coordinatorshuffle),
 [Worker configuration](worker.md#workershuffle),
 [Distributed architecture](../architecture/distributed.md),
-[Shuffle partition read measurement](../testing/shuffle-read-comparison.md)
+[Shuffle partition read measurement](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/testing/shuffle-read-comparison.md)

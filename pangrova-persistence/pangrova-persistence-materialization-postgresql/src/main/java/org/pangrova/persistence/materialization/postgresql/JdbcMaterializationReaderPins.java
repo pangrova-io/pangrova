@@ -20,9 +20,8 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 /**
  * Lease and reader-pin statements of the materialization repository.
  *
- * <p>Pins are the read-side fence of generation GC: a generation is collectable
- * only when no unexpired pin protects it, so these writes stay small and
- * independent of the lifecycle transactions.</p>
+ * <p>Pins are the read-side fence of generation GC. Query pins have a lease;
+ * refresh-attempt pins protect the base until explicit release, not mere expiry.</p>
  */
 final class JdbcMaterializationReaderPins {
 
@@ -164,7 +163,7 @@ final class JdbcMaterializationReaderPins {
     public int purgeExpiredReaderPins(Instant now) {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
-                     "DELETE FROM materialization.reader_pins WHERE expires_at<=?")) {
+                     "DELETE FROM materialization.reader_pins WHERE reader_kind='QUERY' AND expires_at<=?")) {
             setInstant(statement, 1, now);
             return statement.executeUpdate();
         } catch (SQLException failure) {

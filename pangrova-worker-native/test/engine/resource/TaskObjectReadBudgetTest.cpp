@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -9,8 +10,11 @@
 #include <thread>
 
 #include "TestTempDirectory.h"
+#include "TestMemoryHelper.h"
 #include "folly/CancellationToken.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/StorageReadLease.h"
 #include "velox/common/file/FileSystems.h"
 
 namespace pangrova::resource::test {
@@ -83,6 +87,46 @@ TEST_F(TaskObjectReadBudgetTest, ContentQualificationHonorsCancellationBeforeBac
   EXPECT_EQ(owner->activeReads(), 0);
 }
 
+TEST_F(TaskObjectReadBudgetTest, WholeContentQualificationAdmitsBeforeAnyMultiWindowRead) {
+  constexpr uint64_t window = 64U * 1024U;
+  const std::string contents(2 * window + 17, 'q');
+  {
+    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    output.close();
+    ASSERT_TRUE(output.good());
+  }
+  std::array<unsigned char, EVP_MAX_MD_SIZE> actual{};
+  unsigned int size = 0;
+  ASSERT_EQ(EVP_Digest(contents.data(), contents.size(), actual.data(), &size, EVP_sha256(), nullptr), 1);
+  ASSERT_EQ(size, 32u);
+  const std::string digest(reinterpret_cast<const char*>(actual.data()), size);
+
+  auto insufficient = std::make_shared<TaskObjectReadBudget>(window + 1);
+  TaskBudgetReadFile refused(open(), insufficient, {});
+  EXPECT_THROW(refused.verifySha256(digest, contents.size()), std::runtime_error);
+  const auto denied = insufficient->snapshot();
+  EXPECT_EQ(denied.requested_bytes, 0u);
+  EXPECT_EQ(denied.returned_bytes, 0u);
+  EXPECT_EQ(denied.payload_calls, 0u);
+  EXPECT_EQ(insufficient->activeReads(), 0u);
+
+  auto owner = std::make_shared<TaskObjectReadBudget>(contents.size() + 4);
+  TaskBudgetReadFile admitted(open(), owner, {});
+  admitted.verifySha256(digest, contents.size());
+  const auto verified = owner->snapshot();
+  EXPECT_EQ(verified.requested_bytes, contents.size());
+  EXPECT_EQ(verified.returned_bytes, contents.size());
+  EXPECT_EQ(verified.payload_calls, 3u);
+  EXPECT_EQ(verified.metadata_calls, 1u);
+  EXPECT_EQ(verified.failed_calls, 0u);
+  EXPECT_EQ(owner->activeReads(), 0u);
+  std::array<char, 4> bytes{};
+  EXPECT_EQ(admitted.pread(0, bytes.size(), bytes.data()), "qqqq");
+  EXPECT_EQ(owner->requestedBytes(), contents.size() + bytes.size());
+  EXPECT_EQ(owner->snapshot().payload_calls, 4u);
+}
+
 TEST_F(TaskObjectReadBudgetTest, DownloadQualificationAndHydrationShareOneActualReadGrant) {
   auto owner = std::make_shared<TaskObjectReadBudget>(24);
   TaskBudgetReadFile download(open(), owner, {});
@@ -96,6 +140,36 @@ TEST_F(TaskObjectReadBudgetTest, DownloadQualificationAndHydrationShareOneActual
   EXPECT_EQ(owner->completedReturnedBytes(), 24);
   EXPECT_THROW(hydration.pread(24, 1, buffer.data()), std::runtime_error);
   EXPECT_EQ(owner->requestedBytes(), 24);
+  EXPECT_EQ(owner->activeReads(), 0);
+}
+
+TEST_F(TaskObjectReadBudgetTest, CredentialRangeAndTaskFileConsumeOneActualGrant) {
+  auto owner = std::make_shared<TaskObjectReadBudget>(8);
+  TaskBudgetReadFile input(open(), owner, {});
+  const auto deadline = StorageReadLease::Clock::now() + std::chrono::seconds(30);
+  auto lease = std::make_shared<StorageReadLease>(owner, deadline, 1, 4);
+  std::array<char, 4> bytes{};
+  ASSERT_EQ(input.pread(0, bytes.size(), bytes.data()), "0123");
+  {
+    auto reservation = lease->admit(4, deadline);
+    ASSERT_EQ(reservation.status(), RangeStatus::OK);
+    EXPECT_EQ(lease->admit(4, deadline).status(), RangeStatus::BUSY);
+    EXPECT_EQ(owner->requestedBytes(), 8);
+    reservation.startCall();
+    auto raw = open();
+    auto exact = raw->pread(4, bytes.size(), bytes.data());
+    ASSERT_EQ(exact, "4567");
+    reservation.completeCall(exact.size());
+  }
+  auto stats = owner->snapshot();
+  EXPECT_EQ(stats.requested_bytes, 8);
+  EXPECT_EQ(stats.returned_bytes, 8);
+  EXPECT_EQ(stats.payload_calls, 2);
+  EXPECT_EQ(stats.failed_calls, 0);
+  EXPECT_EQ(lease->admit(1, deadline).status(), RangeStatus::BUDGET_EXHAUSTED);
+  EXPECT_THROW(input.pread(0, 1, bytes.data()), std::runtime_error);
+  owner->stopAndDrain();
+  EXPECT_EQ(lease->admit(1, deadline).status(), RangeStatus::REVOKED);
   EXPECT_EQ(owner->activeReads(), 0);
 }
 
@@ -123,7 +197,10 @@ TEST_F(TaskObjectReadBudgetTest, S3ObservationsStayWithTheExactTaskAndDoNotSpend
 
 TEST_F(TaskObjectReadBudgetTest, ActualDiscontiguousRegionsReadOnlyTheirAdmittedRanges) {
   auto owner = std::make_shared<TaskObjectReadBudget>(8);
-  TaskBudgetReadFile input(open(), owner, {});
+  auto root = pangrova::test::testRootPool("owned-read-discontiguous-regions-root");
+  auto pool = root->addLeafChild("owned-read-discontiguous-regions");
+  ASSERT_TRUE(pool->trackUsage());
+  TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
   const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {24, 4}}};
   std::array<folly::IOBuf, 2> output;
   EXPECT_EQ(input.preadv(folly::Range(regions.data(), regions.size()),
@@ -136,21 +213,127 @@ TEST_F(TaskObjectReadBudgetTest, ActualDiscontiguousRegionsReadOnlyTheirAdmitted
   EXPECT_EQ(owner->snapshot().metadata_calls, 1);
   EXPECT_EQ(owner->snapshot().failed_calls, 0);
   EXPECT_EQ(owner->activeReads(), 0);
+  EXPECT_GE(pool->usedBytes(), 8);
+  EXPECT_GE(root->usedBytes(), 8);
+  // A shared IOBuf clone must retain the same actual pool allocation even
+  // after the original outputs have been released.
+  auto retained = output[0].clone();
+  EXPECT_EQ(retained->data(), output[0].data());
+  output[0] = folly::IOBuf();
+  output[1] = folly::IOBuf();
+  EXPECT_GE(pool->usedBytes(), 4);
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(retained->data()), retained->length()), "0123");
+  retained.reset();
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
+}
+
+TEST_F(TaskObjectReadBudgetTest, InvalidLaterRegionDoesNotAdmitOrReadAnyPayload) {
+  auto owner = std::make_shared<TaskObjectReadBudget>(8);
+  auto root = pangrova::test::testRootPool("owned-read-invalid-region-root");
+  auto pool = root->addLeafChild("owned-read-invalid-region");
+  ASSERT_TRUE(pool->trackUsage());
+  TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
+  const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {100, 4}}};
+  std::array<folly::IOBuf, 2> output;
+  EXPECT_THROW(input.preadv(folly::Range(regions.data(), regions.size()),
+      folly::Range(output.data(), output.size())), std::invalid_argument);
+  const auto sample = owner->snapshot();
+  EXPECT_EQ(sample.requested_bytes, 0u);
+  EXPECT_EQ(sample.returned_bytes, 0u);
+  EXPECT_EQ(sample.payload_calls, 0u);
+  EXPECT_EQ(sample.failed_calls, 0u);
+  EXPECT_EQ(owner->activeReads(), 0u);
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
+  EXPECT_EQ(output[0].length(), 0u);
+  EXPECT_EQ(output[1].length(), 0u);
 }
 
 TEST_F(TaskObjectReadBudgetTest, LaterRegionFailurePreservesTheFirstBackendReturn) {
   auto owner = std::make_shared<TaskObjectReadBudget>(8);
-  TaskBudgetReadFile input(open(), owner, {});
-  const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {100, 4}}};
+  auto root = pangrova::test::testRootPool("owned-read-region-failure-root");
+  auto pool = root->addLeafChild("owned-read-region-failure");
+  ASSERT_TRUE(pool->trackUsage());
+  auto oracle = open();
+  TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
+  ASSERT_EQ(input.size(), 36u);
+  const std::array<facebook::velox::common::Region, 2> regions{{{0, 4}, {24, 4}}};
+  // Both ranges belong to the originally admitted file. A genuine local
+  // change after opening makes the second backend read short or exceptional.
+  std::filesystem::resize_file(path_, 4);
+  std::array<char, 4> probe{};
+  uint64_t laterReturned = 0;
+  bool laterFailed = false;
+  try {
+    laterReturned = oracle->pread(24, probe.size(), probe.data()).size();
+  } catch (const std::exception&) {
+    laterFailed = true;
+  }
+  ASSERT_TRUE(laterFailed || laterReturned < probe.size());
   std::array<folly::IOBuf, 2> output;
   EXPECT_THROW(input.preadv(folly::Range(regions.data(), regions.size()),
       folly::Range(output.data(), output.size())), std::exception);
   const auto sample = owner->snapshot();
   EXPECT_EQ(sample.requested_bytes, 8);
-  EXPECT_EQ(sample.returned_bytes, 4);
+  EXPECT_EQ(sample.returned_bytes, 4 + laterReturned);
   EXPECT_EQ(sample.payload_calls, 2);
-  EXPECT_EQ(sample.failed_calls, 1);
+  EXPECT_EQ(sample.failed_calls, laterFailed ? 1u : 0u);
   EXPECT_EQ(owner->activeReads(), 0);
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
+  EXPECT_EQ(output[0].length(), 0u);
+  EXPECT_EQ(output[1].length(), 0u);
+}
+
+TEST_F(TaskObjectReadBudgetTest, OwningRegionWithoutTheActualPoolCannotSpendTheReadGrant) {
+  auto owner = std::make_shared<TaskObjectReadBudget>(8);
+  TaskBudgetReadFile input(open(), owner, {});
+  const std::array<facebook::velox::common::Region, 1> regions{{{0, 4}}};
+  std::array<folly::IOBuf, 1> output;
+  EXPECT_THROW(input.preadv(folly::Range(regions.data(), regions.size()),
+      folly::Range(output.data(), output.size())), std::invalid_argument);
+  EXPECT_EQ(owner->requestedBytes(), 0);
+  EXPECT_EQ(owner->snapshot().payload_calls, 0);
+  EXPECT_EQ(output[0].length(), 0u);
+}
+
+TEST_F(TaskObjectReadBudgetTest, LargeOwningRegionUsesBoundedCallsAndOneContiguousTaskPoolPayload) {
+  constexpr uint64_t length = kExactReadRangeBytes + 17;
+  {
+    std::ofstream file(path_, std::ios::binary | std::ios::trunc);
+    const std::string block(64 * 1024, 'x');
+    for (uint64_t remaining = length; remaining != 0;) {
+      const auto count = std::min<uint64_t>(block.size(), remaining);
+      file.write(block.data(), static_cast<std::streamsize>(count));
+      remaining -= count;
+    }
+    file.close();
+    ASSERT_TRUE(file.good());
+  }
+  auto owner = std::make_shared<TaskObjectReadBudget>(length);
+  auto root = pangrova::test::testRootPool("owned-read-large-contiguous-region-root");
+  auto pool = root->addLeafChild("owned-read-large-contiguous-region");
+  ASSERT_TRUE(pool->trackUsage());
+  std::array<folly::IOBuf, 1> output;
+  {
+    TaskBudgetReadFile input(open(), owner, {}, nullptr, pool);
+    const std::array<facebook::velox::common::Region, 1> regions{{{0, length}}};
+    EXPECT_EQ(input.preadv(folly::Range(regions.data(), regions.size()),
+        folly::Range(output.data(), output.size())), length);
+  }
+  EXPECT_FALSE(output[0].isChained());
+  EXPECT_EQ(output[0].length(), length);
+  EXPECT_EQ(output[0].data()[0], 'x');
+  EXPECT_EQ(output[0].data()[length - 1], 'x');
+  EXPECT_EQ(owner->requestedBytes(), length);
+  EXPECT_EQ(owner->completedReturnedBytes(), length);
+  EXPECT_EQ(owner->snapshot().payload_calls, 2);
+  EXPECT_GE(pool->usedBytes(), static_cast<int64_t>(length));
+  EXPECT_GE(root->usedBytes(), static_cast<int64_t>(length));
+  output[0] = folly::IOBuf();
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
 }
 
 TEST_F(TaskObjectReadBudgetTest, ActualSdkAsyncCompletionReleasesOwnerWithoutConsumerPolling) {

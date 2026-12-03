@@ -31,12 +31,9 @@ import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.runtime.scan.FixedSplitSource;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
-import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.options.Options;
-import org.apache.paimon.schema.SchemaValidation;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
@@ -79,7 +76,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
     @Override
     public ConnectorSplitSource getBoundSplits(ConnectorTransactionHandle transaction,
-            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadBinding binding,
+            ConnectorSession session, ConnectorMetadata metadata, ConnectorReadSelection binding,
             DynamicFilter dynamicFilter, Constraint constraint, SplitPlanningBudget budget) {
         budget.check(0);
         if (binding.state() == ReadSnapshotState.EMPTY) {
@@ -94,8 +91,15 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         ConnectorQueryAuthority authority = PaimonSplitRegistry.authority(session);
         try (var permit = authority.enterOperation()) {
             splitRegistry.requireActiveQuery(authority);
-            return planPhysicalSplits(session, handle, constraint, null, binding.sourceIdentity(),
-                    scanBudget(budget, authority));
+            // Use the actual metadata owner that was just proven to share this
+            // Catalog and registry; neither a session alias nor a bare table leaf
+            // establishes the qualified physical source.
+            String sourceId = String.join(".",
+                    org.pangrova.common.validation.Preconditions.requireText(
+                            paimonMetadata.getCatalogName(), "catalogName"),
+                    handle.schemaName(), handle.tableName());
+            return planPhysicalSplits(session, new PhysicalReadSource(handle, sourceId),
+                    constraint, null, binding.sourceIdentity(), scanBudget(budget, authority));
         }
     }
 
@@ -139,34 +143,41 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                                 system.tableName(), system.sourceIdentity(), system.kind(), object))
                         .toList());
             }
-            return planPhysicalSplits(session, (PaimonTableHandle) table, constraint, authority, null,
-                    scanBudget(budget, authority));
+            var handle = (PaimonTableHandle) table;
+            // Direct SDK readers have no owned metadata selector. Preserve their
+            // historical leaf identity rather than pretending it is a qualified read.
+            return planPhysicalSplits(session, new PhysicalReadSource(handle, handle.tableName()),
+                    constraint, authority, null, scanBudget(budget, authority));
         }
     }
 
-    private ConnectorSplitSource planPhysicalSplits(ConnectorSession session, PaimonTableHandle handle,
+    private record PhysicalReadSource(PaimonTableHandle handle, String sourceId) {}
+
+    private ConnectorSplitSource planPhysicalSplits(ConnectorSession session, PhysicalReadSource source,
             Constraint constraint,
             ConnectorQueryAuthority sdkReaderAuthority, String bindingIdentity, PaimonScanBudget planning) {
         planning.check(0);
+        var handle = source.handle();
         FileStoreTable table = PaimonReadBinder.requireSelectedTable(loadFreshTable(handle), handle);
         Snapshot snapshot = PaimonReadBinder.validateSelected(table, handle, bindingIdentity);
         if (handle.incrementalRange().isPresent()) {
             var range = handle.incrementalRange().orElseThrow();
-            return getActiveIncrementalSplits(session, table, handle, snapshot, range,
+            return getActiveIncrementalSplits(session, table, source, snapshot, range,
                     constraint, sdkReaderAuthority, planning);
         }
-        return getActiveSplits(table, handle, snapshot, constraint, sdkReaderAuthority, planning);
+        return getActiveSplits(table, source, snapshot, constraint, sdkReaderAuthority, planning);
     }
 
-    private ConnectorSplitSource getActiveSplits(FileStoreTable selectedTable, PaimonTableHandle paimonTable,
+    private ConnectorSplitSource getActiveSplits(FileStoreTable selectedTable, PhysicalReadSource source,
             Snapshot snapshot, Constraint constraint, ConnectorQueryAuthority sdkReaderAuthority,
             PaimonScanBudget planning) {
+        var paimonTable = source.handle();
         FileStoreTable scanTable;
         boolean physicalTable = selectedTable instanceof AppendOnlyFileStoreTable
                 || selectedTable instanceof PrimaryKeyFileStoreTable;
         boolean pinned = snapshot != null && paimonTable.snapshotId().isPresent() && physicalTable;
         if (pinned) {
-            scanTable = pinnedScanTable(selectedTable, paimonTable, snapshot);
+            scanTable = PaimonSnapshotScanView.open(selectedTable, paimonTable, snapshot);
         } else if (paimonTable.snapshotId().isPresent()) {
             scanTable = "true".equals(paimonTable.properties().get(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY))
                     ? selectedTable.copyWithoutTimeTravel(Map.of("scan.snapshot-id",
@@ -177,7 +188,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         }
         String changelogProducer = resolveChangelogProducer(scanTable);
         TableSplitContext ctx = buildTableContext(scanTable, changelogProducer);
-        List<ConnectorSplit> splits = planSplits(scanTable, paimonTable.tableName(), ctx, constraint,
+        List<ConnectorSplit> splits = planSplits(scanTable, source.sourceId(), ctx, constraint,
                 sdkReaderAuthority, planning, pinned ? snapshot : null);
         PaimonReadBinder.validateSelected(selectedTable, paimonTable);
         LOG.debug("event=splits_planned count={} table={}.{} changelog_producer={} partitioned={} snapshotId={}",
@@ -187,26 +198,10 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         return new FixedSplitSource(splits);
     }
 
-    /** Builds one query-local SDK view from the already validated snapshot. */
-    private static FileStoreTable pinnedScanTable(FileStoreTable table, PaimonTableHandle handle, Snapshot snapshot) {
-        var schema = table.schema();
-        var options = Options.fromMap(schema.options());
-        options.set(CoreOptions.PATH, table.location().toString());
-        options.set(CoreOptions.SCAN_SNAPSHOT_ID, snapshot.id());
-        CoreOptions.setDefaultValues(options);
-        boolean currentSchema = "true".equals(handle.properties().get(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY));
-        if (!currentSchema && schema.id() != snapshot.schemaId()) {
-            schema = table.schemaManager().schema(snapshot.schemaId());
-        }
-        var scanSchema = schema.copy(options.toMap());
-        SchemaValidation.validateTableSchema(scanSchema);
-
-        return table.copy(scanSchema);
-    }
-
     private ConnectorSplitSource getActiveIncrementalSplits(ConnectorSession session, FileStoreTable selectedTable,
-            PaimonTableHandle paimonTable, Snapshot target, SnapshotRange range, Constraint constraint,
+            PhysicalReadSource source, Snapshot target, SnapshotRange range, Constraint constraint,
             ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning) {
+        var paimonTable = source.handle();
         long fromSnapshotId = range.fromInclusive();
         long toSnapshotId = range.toInclusive();
         planning.checkSnapshotRange(fromSnapshotId, toSnapshotId);
@@ -217,7 +212,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         LOG.debug("event=incremental_splits_start table={}.{} from_snapshot={} to_snapshot={}",
                 paimonTable.schemaName(), tableName, fromSnapshotId, toSnapshotId);
 
-        List<ConnectorSplit> splits = planIncrementalSplits(selectedTable, tableName, target, range,
+        List<ConnectorSplit> splits = planIncrementalSplits(selectedTable, source.sourceId(), target, range,
                 constraint, sdkReaderAuthority, planning, verified);
         PaimonReadBinder.validateSelected(selectedTable, paimonTable);
         planning.check(splits.size());
@@ -232,7 +227,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
     }
 
     private Table loadFreshTable(PaimonTableHandle handle) {
-        Identifier id = Identifier.create(handle.schemaName(), handle.tableName());
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException e) {

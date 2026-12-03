@@ -1,6 +1,7 @@
 package org.pangrova.protocol.capability;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.v2.RowLocatorKind;
 
 import java.nio.charset.StandardCharsets;
@@ -34,11 +35,31 @@ class BuiltInCapabilityCatalogTest {
         assertThat(capability.getSignatureSha256()).hasSize(32);
         assertThat(format.getMajorVersion()).isEqualTo(2);
         assertThat(format.getSchemaSha256()).hasSize(32);
+        assertThat(format.getWriterBuildId())
+                .isEqualTo(BuiltInCapabilityIdentifiers.DISKANN_REACHABLE_WRITER_BUILD_ID)
+                .isNotEqualTo(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID);
         assertThat(locator.getKind())
                 .isEqualTo(RowLocatorKind.ROW_LOCATOR_KIND_PHYSICAL_ROW_POSITION);
         assertThat(locator.getSourceObjectScoped()).isTrue();
         assertThat(locator.getKeyTypesCount()).isZero();
         assertThat(locator.getSchemaSha256()).hasSize(32);
+    }
+
+    @Test
+    void hnswV2RequiresStrongLevelZeroProducerForBuildAndRetrieval() {
+        var format = BuiltInCapabilityCatalog.hnswArtifactFormat();
+        assertThat(format.getMajorVersion()).isEqualTo(2);
+        assertThat(format.getWriterBuildId())
+                .isEqualTo(BuiltInCapabilityIdentifiers.HNSW_STRONG_LEVEL_ZERO_WRITER_BUILD_ID)
+                .isNotEqualTo(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID);
+        assertThat(BuiltInCapabilityCatalog.vectorArtifactFormat("HNSW")).isEqualTo(format);
+        assertThat(BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(BuiltInCapabilityCatalog.hnswRetrievalPlanRef()))
+                .contains(format);
+        assertThat(BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(
+                BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()))
+                .contains(BuiltInCapabilityCatalog.diskAnnArtifactFormat());
+        assertThat(BuiltInCapabilityCatalog.trustedGraphRetrievalFormat(
+                BuiltInCapabilityCatalog.ivfPqRetrievalPlanRef())).isEmpty();
     }
 
     @Test

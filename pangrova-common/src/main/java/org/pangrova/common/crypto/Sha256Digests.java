@@ -2,6 +2,7 @@ package org.pangrova.common.crypto;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
@@ -77,6 +78,14 @@ public final class Sha256Digests {
         return MessageDigest.isEqual(sha256().digest(data), expected);
     }
 
+    /** Compares two canonical lowercase SHA-256 identities without an early exit on a differing digest byte. */
+    public static boolean equalSha256(String left, String right) {
+        if (!isSha256Hex(left) || !isSha256Hex(right)) {
+            return false;
+        }
+        return MessageDigest.isEqual(HexFormat.of().parseHex(left), HexFormat.of().parseHex(right));
+    }
+
     /** Checks canonical, lowercase ASCII SHA-256 text. Null and malformed values return false. */
     public static boolean isSha256Hex(String value) {
         if (value == null || value.length() != 64) {
@@ -89,6 +98,15 @@ public final class Sha256Digests {
             }
         }
         return true;
+    }
+
+    /** Adds a length-prefixed UTF-8 field to a digest; null is distinct from empty text. */
+    public static void updateUtf8Frame(MessageDigest digest, String value) {
+        byte[] bytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
+        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes == null ? -1 : bytes.length).array());
+        if (bytes != null) {
+            digest.update(bytes);
+        }
     }
 
     /**

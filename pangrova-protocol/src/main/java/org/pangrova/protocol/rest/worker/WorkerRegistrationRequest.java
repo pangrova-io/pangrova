@@ -1,6 +1,7 @@
 package org.pangrova.protocol.rest.worker;
 
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.common.file.StagePreparationCapability;
 
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
@@ -36,7 +37,20 @@ public record WorkerRegistrationRequest(
         @JsonProperty("copy_task_tls_port") int copyTaskTlsPort,
         @JsonProperty("worker_execution_identity") WorkerExecutionIdentity workerExecutionIdentity,
         @JsonProperty("shuffle_provider") String shuffleProvider,
-        @JsonProperty("cdc_ingest_supported") boolean cdcIngestSupported) {
+        @JsonProperty("cdc_ingest_supported") boolean cdcIngestSupported,
+        @JsonProperty("stage_preparation") StagePreparationCapability stagePreparation) {
+
+    /** Registers a Worker with no installed managed Stage owner. */
+    public WorkerRegistrationRequest(String workerId, String httpHost, int httpPort,
+                                     int transportPort, int resultServerPort, int protocolVersion,
+                                     String rackId, List<String> dataLocality, String shuffleMode,
+                                     String capabilityInventory, int copyTaskTlsPort,
+                                     WorkerExecutionIdentity workerExecutionIdentity, String shuffleProvider,
+                                     boolean cdcIngestSupported) {
+        this(workerId, httpHost, httpPort, transportPort, resultServerPort, protocolVersion, rackId, dataLocality,
+                shuffleMode, capabilityInventory, copyTaskTlsPort, workerExecutionIdentity, shuffleProvider,
+                cdcIngestSupported, null);
+    }
 
     /** Registers a Worker that advertises only Native execution. */
     public WorkerRegistrationRequest(String workerId, String httpHost, int httpPort,
@@ -90,6 +104,9 @@ public record WorkerRegistrationRequest(
         requireTcpPort(transportPort, "transportPort");
         requireTcpPort(resultServerPort, "resultServerPort");
         requireTcpPort(copyTaskTlsPort, "copyTaskTlsPort");
+        if (stagePreparation != null && copyTaskTlsPort == 0) {
+            throw new IllegalArgumentException("Stage preparation requires a started private COPY listener");
+        }
         if (protocolVersion != CanonicalProtocolIdentity.PROTOCOL_MAJOR) {
             throw new IllegalArgumentException(
                     "protocolVersion must equal canonical v2");

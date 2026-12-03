@@ -20,6 +20,8 @@ pub(crate) fn validate(reference: &AcceptedSourceSnapshotRef, uri: &str, version
         || reference.table_id.is_empty() || reference.table_generation == 0 || reference.tenant_id.is_empty()
         || reference.catalog.is_none() || reference.accepted_origin_catalog_revision == 0
         || reference.catalog.as_ref().is_some_and(|catalog| reference.accepted_origin_catalog_revision > catalog.catalog_revision)
+        || (!reference.exact_revision_scope_sha256.is_empty()
+            && (!reference.dataset_uri.starts_with("s3://") || reference.exact_revision_scope_sha256.len() != 32))
         || reference.size_bytes == 0 || reference.size_bytes > MAX_MANIFEST_BYTES as u64
         || !matches!(reference.naming_scheme.as_str(), "V1" | "V2")
         || reference.membership_id.len() != 64
@@ -91,6 +93,9 @@ impl CommitHandler for CatalogCommitHandler {
             || manifest.version != *version || manifest.tag.as_ref() != Some(fingerprint) || manifest.blob_dataset_version.is_some() {
             return Err(CommitError::CommitConflict);
         }
+        let schema: arrow_schema::Schema = (&manifest.schema).into();
+        crate::blob_contract::require_managed_dataset_schema(&schema)
+            .map_err(|error| CommitError::OtherError(std::io::Error::other(error).into()))?;
         crate::verify_conditional_create(store, base).await?;
         let final_path = crate::object_path(base, relative)
             .map_err(|error| CommitError::OtherError(std::io::Error::other(error).into()))?;
@@ -98,12 +103,9 @@ impl CommitHandler for CatalogCommitHandler {
             .map_err(|error| CommitError::OtherError(std::io::Error::other(error).into()))?;
         let result = async {
             writer(store, manifest, indices, &temp_path).await?;
-            let bytes = store.inner.get(&temp_path).await.map_err(|error| CommitError::OtherError(error.into()))?
-                .bytes().await.map_err(|error| CommitError::OtherError(error.into()))?;
-            if bytes.is_empty() || bytes.len() > MAX_MANIFEST_BYTES {
-                return Err(CommitError::OtherError(std::io::Error::other("Prepared manifest size violates its bound").into()));
-            }
-            store.inner.put_opts(&final_path, PutPayload::from(bytes), PutOptions::from(PutMode::Create)).await
+            let bytes = crate::control_metadata::read(store.inner.as_ref(), &temp_path, None, MAX_MANIFEST_BYTES, None)
+                .await.map_err(|error| CommitError::OtherError(error.into()))?;
+            store.inner.put_opts(&final_path, PutPayload::from(bytes::Bytes::from(bytes)), PutOptions::from(PutMode::Create)).await
                 .map_err(|error| match error {
                     object_store::Error::AlreadyExists { .. } => CommitError::CommitConflict,
                     other => CommitError::OtherError(other.into()),
@@ -152,14 +154,10 @@ impl PhysicalStore for FrozenManifestStore {
             match self.physical.put_opts(path, bytes.clone(), PutOptions { mode: PutMode::Create, ..options }).await {
                 Ok(result) => Ok(result),
                 Err(object_store::Error::AlreadyExists { .. }) => {
-                    let metadata = self.physical.head(path).await?;
-                    if metadata.size != bytes.content_length() {
-                        return Err(object_store::Error::Generic { store: "managed source", source:
-                            std::io::Error::other("Existing SDK aggregate transaction has a different size").into() });
-                    }
-                    let existing = self.physical.get(path).await?;
-                    let result = object_store::PutResult { e_tag: existing.meta.e_tag.clone(), version: existing.meta.version.clone() };
-                    let actual = existing.bytes().await?;
+                    let metadata = crate::control_metadata::observe(self.physical.as_ref(), path, None).await?;
+                    let actual = crate::control_metadata::read_observed(self.physical.as_ref(),
+                        &metadata, Some(bytes.content_length()), crate::MAX_AGGREGATE_TRANSACTION_BYTES).await?;
+                    let result = object_store::PutResult { e_tag: metadata.e_tag.clone(), version: metadata.version.clone() };
                     let mut expected = sha2::Sha256::new();
                     for chunk in &bytes { sha2::Digest::update(&mut expected, chunk); }
                     if actual.len() != bytes.content_length() || sha256(&actual) != sha2::Digest::finalize(expected).as_slice() {
@@ -180,7 +178,9 @@ impl PhysicalStore for FrozenManifestStore {
     }
     async fn get_opts(&self, path: &Path, options: object_store::GetOptions) -> object_store::Result<object_store::GetResult> {
         if self.path.as_ref() == Some(path) { self.frozen.get_opts(path, options).await }
-        else { self.physical.get_opts(path, options).await }
+        else if path.prefix_matches(&self.transactions) {
+            crate::control_metadata::sdk_get(self.physical.as_ref(), path, options, crate::MAX_AGGREGATE_TRANSACTION_BYTES).await
+        } else { self.physical.get_opts(path, options).await }
     }
     async fn delete(&self, path: &Path) -> object_store::Result<()> {
         self.require_mutable(path)?; self.physical.delete(path).await
@@ -210,20 +210,18 @@ pub(crate) async fn open_with_handler(storage: &StorageContext, reference: &Acce
     validate(reference, &reference.dataset_uri, reference.version)?;
     storage.require_binding(reference.catalog.as_ref().unwrap(), &reference.tenant_id)?;
     storage.require_uri(&reference.dataset_uri, None)?;
+    storage.require_source_revision_scope(&reference.dataset_uri, &reference.exact_revision_scope_sha256)?;
     let params = storage.params(AtomicCommitStore::for_uri(&reference.dataset_uri)?.store_params());
     let (store, base) = ObjectStore::from_uri_and_params(Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
             &reference.dataset_uri, &params).await.map_err(|error| error.to_string())?;
     let path = crate::object_path(&base, &reference.manifest_relative_path)?;
-    let metadata = store.inner.head(&path).await.map_err(|error| error.to_string())?;
-    if metadata.size as u64 != reference.size_bytes || metadata.size > MAX_MANIFEST_BYTES {
-        return Err("Accepted source manifest size differs from its frozen membership".into());
-    }
-    let bytes = store.inner.get(&path).await.map_err(|error| error.to_string())?.bytes().await.map_err(|error| error.to_string())?;
-    if bytes.len() as u64 != reference.size_bytes || sha256(&bytes) != reference.manifest_sha256.as_ref().unwrap().digest {
+    let bytes = crate::control_metadata::read(store.inner.as_ref(), &path, Some(reference.size_bytes as usize),
+        MAX_MANIFEST_BYTES, None).await.map_err(|error| error.to_string())?;
+    if sha256(&bytes) != reference.manifest_sha256.as_ref().unwrap().digest {
         return Err("Accepted source manifest bytes differ from its frozen membership".into());
     }
     let frozen = object_store::memory::InMemory::new();
-    frozen.put(&path, PutPayload::from(bytes)).await.map_err(|error| error.to_string())?;
+    frozen.put(&path, PutPayload::from(bytes::Bytes::from(bytes))).await.map_err(|error| error.to_string())?;
     let cache = Arc::new(FrozenManifestStore { physical: store.inner.clone(), frozen, path: Some(path), transactions: base.child("_transactions") });
     // This object-store location keeps the exact original base path and explicitly
     // uses the SDK object reader. It cannot take the local-file fast path around the frozen bytes.
@@ -235,6 +233,7 @@ pub(crate) async fn open_with_handler(storage: &StorageContext, reference: &Acce
         return Err("SDK manifest version or intent tag differs from accepted membership".into());
     }
     let schema: arrow_schema::Schema = dataset.schema().into();
+    crate::blob_contract::require_managed_dataset_schema(&schema)?;
     if crate::canonical_schema_fingerprint(&schema).as_slice() != reference.physical_schema_sha256.as_ref().unwrap().digest {
         return Err("Accepted source physical schema differs from its frozen membership".into());
     }

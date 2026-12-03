@@ -74,13 +74,13 @@ class CdcEnvelopeFieldEvolutionTest {
                 "before":null,\
                 "after":{"id":42,"name":"bob","active":true,"score":3.14},\
                 "ts_ms":1700000000000,\
-                "source":{"db":"testdb","table":"accounts","struct_version":"2","connector":"mysql"}}}""";
+                "source":{"db":"testdb","table":"accounts","struct_version":"2","connector":"mysql","ts_ms":1700000000000}}}""";
 
         CdcEnvelope envelope = parseDebezium(json);
 
         assertThat(envelope.operation()).isEqualTo(CdcOperation.INSERT);
         assertThat(envelope.tableName()).isEqualTo("testdb.accounts");
-        assertThat(envelope.eventTime()).isEqualTo(Instant.ofEpochMilli(1700000000000L));
+        assertThat(envelope.eventTime()).contains(Instant.ofEpochMilli(1700000000000L));
         assertThat(envelope.schemaVersion()).isEqualTo(2);
         assertThat(envelope.before()).isNull();
 
@@ -192,6 +192,7 @@ class CdcEnvelopeFieldEvolutionTest {
     private static final DebeziumJsonConverter CONVERTER = new DebeziumJsonConverter();
 
     private static CdcEnvelope parseDebezium(String json) {
-        return CONVERTER.deserialize(json.getBytes(StandardCharsets.UTF_8));
+        return CONVERTER.decode(new org.pangrova.streaming.api.source.SourceRecord(
+                "fixture", 0, 1, new byte[]{1}, json.getBytes(StandardCharsets.UTF_8), 0)).envelopes().get(0);
     }
 }

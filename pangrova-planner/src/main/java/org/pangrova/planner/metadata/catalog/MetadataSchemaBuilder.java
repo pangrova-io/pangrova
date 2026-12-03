@@ -4,6 +4,8 @@ import org.pangrova.metadata.api.catalog.CatalogReadAccess;
 import org.pangrova.metadata.api.resolution.MetadataService;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.parser.api.ast.SystemTableReference;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.schema.Schema;
 import org.apache.calcite.schema.impl.AbstractSchema;
@@ -65,8 +67,16 @@ public final class MetadataSchemaBuilder {
                 null, null, session.getProperties(), session.getProperties().get("tenant_id"), null,
                 session.getQueryAuthority().map(org.pangrova.connector.api.query.ConnectorQueryAuthority::queryId)
                         .orElseGet(() -> session.getProperties().get("queryId")), session.getQueryAuthority());
-        AbstractSchema root = new NamespaceSchema(session, () -> metadataService.listCatalogs(metadataSession),
-                catalog -> catalogSchema(session, metadataSession, catalog, readBindings), null);
+        var exactSelections = PlanningSnapshotSelectors.exactSelections(authenticatedSession);
+        var exactSources = exactSelections.keySet();
+        if (!exactSources.isEmpty()
+                && (readBindings == null || !readBindings.matchesExactSelections(exactSelections))) {
+            throw new IllegalStateException("Exact source compilation requires its query-local metadata owner");
+        }
+        AbstractSchema root = new NamespaceSchema(session, () -> exactSources.isEmpty()
+                        ? metadataService.listCatalogs(metadataSession)
+                        : exactSources.stream().map(QualifiedTableName::catalog).distinct().sorted().toList(),
+                catalog -> catalogSchema(session, metadataSession, catalog, readBindings), null, readBindings);
         return CalciteSchema.createRootSchema(false, false, "", root);
     }
 
@@ -80,10 +90,35 @@ public final class MetadataSchemaBuilder {
         return new NamespaceSchema(session, () -> readBindings == null
                         ? metadataService.listSchemas(metadataSession, catalog) : readBindings.listSchemaNames(catalog),
                 name -> new LazyMetadataSchema(catalog, name, readBindings),
-                readBindings == null ? null : schema -> readBindings.hasExactSchemaName(catalog, schema));
+                readBindings == null ? null : schema -> readBindings.hasExactSchemaName(catalog, schema), null);
+    }
+
+    /** Returns the same query-local owner that serves this schema's typed relation lookup. */
+    public static java.util.function.Consumer<SystemTableReference>
+            metadataRelationDeclarations(CalciteSchema root, List<String> defaultSchemaPath) {
+        if (root.isRoot() && root.schema instanceof NamespaceSchema namespace && namespace.readBindings != null) {
+            return reference -> {
+                var owner = namespace.readBindings;
+                var requested = owner.qualifyMetadataRelation(reference, defaultSchemaPath);
+                var catalog = requireNamespace(root.subSchemas(), requested.catalog());
+                var schema = requireNamespace(catalog.entity().subSchemas(), requested.schema());
+                owner.declareMetadataRelation(reference,
+                        new QualifiedTableName(catalog.name(), schema.name(), requested.table()));
+            };
+        }
+        return ignored -> { };
+    }
+
+    private static Named<CalciteSchema> requireNamespace(Lookup<CalciteSchema> namespaces, String name) {
+        var exact = namespaces.get(name);
+        if (exact != null) return new Named<>(name, exact);
+        var found = namespaces.getIgnoreCase(name);
+        if (found == null) throw new IllegalArgumentException("Metadata source namespace not found: " + name);
+        return found;
     }
 
     private static final class NamespaceSchema extends AbstractSchema {
+        private final PlanningReadBindingResolver readBindings;
         private final boolean queryScoped;
         private final Supplier<List<String>> names;
         private final Function<String, Schema> createChild;
@@ -92,7 +127,9 @@ public final class MetadataSchemaBuilder {
         private final Lookup<? extends Schema> lookup;
 
         private NamespaceSchema(ConnectorSession session, Supplier<List<String>> names,
-                Function<String, Schema> createChild, Predicate<String> exactSchema) {
+                Function<String, Schema> createChild, Predicate<String> exactSchema,
+                PlanningReadBindingResolver readBindings) {
+            this.readBindings = readBindings;
             this.queryScoped = session.getQueryAuthority().isPresent();
             this.names = names;
             this.createChild = createChild;

@@ -19,12 +19,14 @@ import org.pangrova.parser.api.ast.statement.CreateStageStatement;
 import org.pangrova.parser.api.ast.statement.DescribeStageStatement;
 import org.pangrova.parser.api.ast.statement.DropStageStatement;
 import org.pangrova.parser.api.ast.statement.ShowStagesStatement;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
 import org.pangrova.file.api.enums.FileSpaceType;
@@ -38,6 +40,9 @@ public final class StageTasks {
     private static final List<String> DESCRIBE_COLUMNS = List.of(
             "name", "type", "url", "storage_profile", "directory_enabled", "comment", "owner",
             "created_at", "updated_at");
+
+    private static final Map<String, PangrovaType> TYPED_COLUMNS =
+            Map.of("directory_enabled", PangrovaType.BOOLEAN);
 
     private StageTasks() {}
 
@@ -181,7 +186,7 @@ public final class StageTasks {
                     TypedRow.Builder row = TypedRow.builder();
                     row.putRaw("name", space.name());
                     row.putRaw("type", space.external() ? "EXTERNAL" : "INTERNAL");
-                    row.putRaw("url", space.location());
+                    row.putRaw("url", FileSpaceLayout.metadataLocation(space));
                     row.putRaw("storage_profile", space.storageProfile());
                     row.putRaw("directory_enabled", space.directoryEnabled());
                     row.putRaw("comment", space.comment());
@@ -189,7 +194,7 @@ public final class StageTasks {
                     return row.build();
                 })
                 .toList();
-        return new StatementResult(rows, COLUMNS, null, StatementCategory.QUERY);
+        return FileSpaceMetadataResult.of(rows, COLUMNS, TYPED_COLUMNS);
     }
 
     private static StatementResult describe(FileSpaceRegistry registry, AccessControl accessControl,
@@ -203,14 +208,13 @@ public final class StageTasks {
         TypedRow.Builder row = TypedRow.builder();
         row.putRaw("name", space.name());
         row.putRaw("type", space.external() ? "EXTERNAL" : "INTERNAL");
-        row.putRaw("url", space.location());
+        row.putRaw("url", FileSpaceLayout.metadataLocation(space));
         row.putRaw("storage_profile", space.storageProfile());
         row.putRaw("directory_enabled", space.directoryEnabled());
         row.putRaw("comment", space.comment());
         row.putRaw("owner", space.owner());
         row.putRaw("created_at", space.createdAt().toString());
         row.putRaw("updated_at", space.updatedAt().toString());
-        return new StatementResult(List.of(row.build()), DESCRIBE_COLUMNS, null,
-                StatementCategory.QUERY);
+        return FileSpaceMetadataResult.of(List.of(row.build()), DESCRIBE_COLUMNS, TYPED_COLUMNS);
     }
 }

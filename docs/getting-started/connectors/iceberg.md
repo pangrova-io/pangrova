@@ -31,7 +31,7 @@ connector: iceberg
 
 properties:
   type: hadoop          # hadoop, hive, rest, jdbc
-  warehouse: "s3://my-bucket/iceberg-warehouse"
+  warehouse: "/var/lib/pangrova/iceberg"
   # uri: "thrift://hive-metastore:9083"  # Required when type=hive
 ```
 
@@ -42,9 +42,39 @@ CREATE CATALOG my_iceberg
 USING iceberg
 WITH (
   'type' = 'hadoop',
-  'warehouse' = 's3://my-bucket/iceberg-warehouse'
+  'warehouse' = '/var/lib/pangrova/iceberg'
 );
 ```
+
+### Scoped S3 catalog
+
+For S3 and qualified S3-compatible endpoints use the JDBC metadata catalog
+and the exact same explicit storage route on Coordinator and Worker. See
+[the S3 example](../../configuration/connectors.md#example-iceberg-on-scoped-s3).
+The warehouse, endpoint, region, path-style and TLS settings are immutable
+literals. Only credential values may use secret references. The SDK uses
+catalog-scoped sync and async S3 clients, not ambient credentials. All metadata
+and objects must remain under the configured warehouse directory. REST-vended
+S3, Hadoop S3A, OSS aliases and implicit credentials are not part of this cohort.
+For logical batch deletion the Iceberg client sends the required Content-MD5
+header to S3-compatible endpoints. In a versioned bucket this creates delete
+markers and retains prior object versions.
+Training Dataset artifact reclamation additionally requires an actual versioned
+S3 bucket and exact creation receipt.
+
+For a managed Iceberg v2 table whose publications have original object receipts
+in the Coordinator’s PostgreSQL JDBC catalog, a data query such as
+`SELECT id FROM lake.db.docs FOR VERSION AS OF 12345` uses the chosen
+snapshot’s committed metadata, manifests and Parquet file versions. The catalog
+must use the same database and schema as its publication ledger. Discovery
+checks the live JDBC metadata pointer, and each file split carries its
+original S3 version and table root. A later same-key replacement can change
+the bytes returned by an ordinary S3 GET while this query still returns the
+selected snapshot’s rows. Missing receipts or a changed managed table identity
+fail the query. This read path covers whole Parquet data files without delete
+files. Incremental scans, index-assisted reads and system tables require
+separate support.
+
 
 ### Catalog Types
 
@@ -53,7 +83,7 @@ WITH (
 | `hadoop` | File-system based catalog (default) | `warehouse` |
 | `hive` | Hive Metastore backed catalog | `warehouse`, `uri` |
 | `rest` | REST catalog (e.g., Polaris, Unity) | `uri` |
-| `jdbc` | JDBC backed catalog | `uri`, `jdbc.user`, `jdbc.password` |
+| `jdbc` | JDBC backed catalog | `warehouse`, `uri`, `jdbc.user`, `jdbc.password` |
 
 For a PostgreSQL-backed JDBC catalog, a query that names a table using its exact catalog spelling can resolve it without enumerating the namespace. The planner still binds the selected snapshot and authorizes the source. Case-insensitive aliases use the catalog spelling.
 
@@ -66,6 +96,16 @@ The selected read schema is encoded once for the connector handle and its
 fingerprint. Historical reads use the selected snapshot's schema even when the
 current table has a different schema.
 
+The connector uses the published Apache Iceberg 1.12.0 SDK. Its JDBC catalog
+initialization scopes metadata discovery to the actual connection's physical
+catalog/schema and exact table and column spelling; the SDK retains ordinary
+SQL, DDL and catalog pointer compare-and-set ownership. PostgreSQL startup
+serializes concurrent bootstrap in the same database/schema, with a bounded
+lock wait. With `jdbc.init-catalog-tables=false`, both catalog tables must
+already exist in that schema. The local PostgreSQL fixture verifies distinct
+schemas, independent initialization and V0-to-V1 migration with retained
+Parquet rows. This does not qualify distributed catalog startup or cloud paths.
+
 ### Iceberg Feature Boundaries
 
 | Feature | Status | Notes |
@@ -76,16 +116,42 @@ current table has a different schema.
 | Time travel | Supported | FOR SYSTEM_TIME AS OF / FOR SYSTEM_VERSION AS OF |
 | MERGE INTO | Supported | Row-level deletes via position delete files |
 | INSERT OVERWRITE | Supported | Dynamic and static overwrite |
-| COMPACT / OPTIMIZE | Connector procedures and standalone statement | `CALL catalog.compact(...)` performs compaction; the standalone SQL statement uses the controlled maintenance backend |
+| COMPACT / OPTIMIZE | Connector procedures and standalone statement | `CALL catalog.compact(...)` performs compaction; the standalone SQL statement uses the controlled maintenance backend. Qualified delete modes and distributed rewrite acceptance remain scoped. |
 | Clustering | Native sort declaration or interleaved keys | [Bounded Iceberg v2 rewrite](../../sql-reference/maintenance.md#clustering) with Worker staging and fenced Coordinator publication |
 | CDC | Append and bounded row mutations | [CDC SQL](../../sql-reference/streaming.md) lists the table, source partition, and row-image requirements |
-| VACUUM | Connector procedures only by default | Standalone `VACUUM` invokes orphan cleanup with a 24-hour cutoff, not snapshot expiration; use `CALL ...remove_orphan_files` / `expire_snapshots` |
+| VACUUM | Controlled statement and procedure; physical reclamation unqualified | Standalone VACUUM uses the controlled table's orphan-cleanup policy age (connector minimum 24 hours), not snapshot expiration. The current cleanup path is not qualified for exact physical reclamation; procedure execution and reported counts do not prove complete deletion. |
 | Hidden partitioning | Supported | year/month/day/hour/bucket/truncate transforms |
 | Metadata tables | Partially supported | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, and supported projections of `$files`/`$entries`. |
+
+The published Iceberg 1.12.0 internal manifest codec does not qualify physical
+`FIXED` partition fields: an independently decoded actual manifest from the SDK
+fails standard Apache Avro decoding. Pangrova rejects these partition
+specifications before creating data or committing a supported write, and rejects
+selected manifest reads that contain the affected specification. An unused
+historical partition specification alone does not reject an unrelated selected
+snapshot. Operations that traverse all retained manifests, such as purge or
+expiration, must preflight that retained scope. Incomplete reachability
+prevents orphan enumeration and deletion. Ordinary FIXED data columns and
+transforms that produce non-FIXED partition fields (such as bucket) are not
+subject to this defect. Local official SDK tests qualify the public Avro data
+writer/reader and independent fixed-byte representation; ordinary Avro data
+files are not yet supported by Pangrova Native or JVM page sources. They are
+rejected rather than interpreted as Parquet.
 
 Metadata Avro containers support `null`, `deflate`, and `zstandard` compression.
 The Native reader rejects unsupported codecs and malformed or oversized blocks.
 
+
+Snapshot expiration changes only catalog metadata on its exact selected SDK
+base. The connector keeps physical data, manifests and old metadata files,
+reports zero deleted files, and emits no file-removal cache hint. Automatic
+metadata deletion on commit is incompatible with this operation and is rejected.
+JDBC uses the official metadata-pointer CAS; local Hadoop ordinary behavior
+remains supported but is not a cross-process publication guarantee. Independent
+cloud/deployed authority and physical reclamation remain separately qualified
+operations. The procedure's name resolution is not an atomic identity handoff
+from an earlier Coordinator observation; full external-concurrency lifecycle
+qualification still requires that authority.
 
 ### Snapshot metadata
 
@@ -97,13 +163,18 @@ commit must be an append without delete manifests; an overwrite is not append-on
 even if it creates no delete manifest. These checks follow the
 [Iceberg snapshot specification](https://iceberg.apache.org/spec/#snapshots).
 
+The `$history` SQL table returns one row per snapshot-log entry. Its
+`made_current_at` column is a timestamp with time zone. A retained snapshot
+keeps its recorded `parent_id` after its parent expires. If a log entry's own
+snapshot is missing, its parent is NULL and `is_current_ancestor` is false.
+
 `SELECT * FROM catalog.schema.table$snapshots` and
 `SHOW SNAPSHOTS FROM catalog.schema.table` expose retained Iceberg snapshots.
 Expired snapshots are absent; an empty table returns no rows.
 
 | Column | Type | Meaning |
 |--------|------|---------|
-| `committed_at` | `TIMESTAMP WITH TIME ZONE` | Commit instant, with microsecond precision |
+| `committed_at` | `TIMESTAMP WITH TIME ZONE` | Commit instant, preserving the SDK's source milliseconds exactly |
 | `snapshot_id` | `BIGINT` | Snapshot identifier |
 | `parent_id` | `BIGINT` | Parent snapshot, or NULL |
 | `operation` | `VARCHAR` | Commit operation |
@@ -118,8 +189,33 @@ ORDER BY committed_at DESC, snapshot_id DESC;
 
 A missing or empty JSON summary produces NULL. A summary containing only an
 operation produces an empty map. Snapshot timestamps are read as exact instants,
-without floating-point conversion.
+without floating-point conversion or invented sub-millisecond precision. See the
+[metadata query support matrix](../../sql-reference/versioning.md#metadata-queries)
+for the other public selectors and remaining SDK-schema parity limits.
 
+
+### File and manifest-entry metadata
+
+For Iceberg v2/v3 tables, `$files` exposes live data and delete files.
+`$entries` also includes deleted entries and reports the same physical fields
+inside `data_file`, alongside entry status and snapshot and sequence numbers.
+Both expose the original field-ID maps for `column_sizes`, `value_counts`,
+`null_value_counts`, and `nan_value_counts` as `MAP<INTEGER, BIGINT>`.
+`lower_bounds` and `upper_bounds` carry the SDK's binary encodings as
+`MAP<INTEGER, VARBINARY>`. A missing metric map yields SQL NULL and an empty
+map remains empty. The two selectors also expose encryption key metadata,
+split offsets, equality and sort-order IDs, first row IDs, and any referenced
+data file, content offset, and size for delete vectors. The
+`readable_metrics` struct groups counts and typed bounds under the source
+column names from the selected table schema. A renamed column keeps its
+original metrics through its Iceberg field ID. An added column has NULL metrics
+in files written before that column existed. On tables containing GEOMETRY or GEOGRAPHY,
+the SDK declares `readable_metrics` and the connector rejects projections
+that request it, including `SELECT *` and aliased metric projections. For
+example, `SELECT file_path AS location, record_count AS n FROM orders$files`
+reads the physical fields without materializing the geospatial metrics. Iceberg UNKNOWN or a
+nanosecond timestamp-with-zone source column currently limits the available
+schema to physical columns because Pangrova cannot express the nested bounds.
 
 ### Partition statistics
 
@@ -163,7 +259,12 @@ unqualified equality deletes and unknown delete types; they cannot silently skip
 filtering or enter the experimental equality reader through a direct split.
 
 Iceberg v3 deletion-vector reads select the Puffin blob by its referenced data
-file and preserve 64-bit row positions. Readers validate the container, payload
+file and preserve 64-bit row positions. Native reads the header, fixed tail,
+footer and selected blob through the same file handle; unrelated packed blobs
+are not downloaded. The serialized JSON footer is limited to 64 MiB and the
+selected serialized bitmap to 256 MiB. Oversized inputs fail before a request
+for that range. These are per-input limits, not a guarantee on decoded bitmap
+memory or aggregate query RSS. Readers validate the container, payload
 length, IEEE CRC-32 and cardinality before applying deletes. Ambiguous or missing
 blob identity and corrupt payloads fail the query; compressed Puffin footers and
 compressed DV blobs are currently rejected explicitly.

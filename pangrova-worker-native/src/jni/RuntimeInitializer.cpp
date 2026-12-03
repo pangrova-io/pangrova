@@ -93,7 +93,7 @@ NativeRuntimeConfig parseNativeConfig(const std::vector<uint8_t>& data) {
     if (!proto.gcs_credentials_path().empty()) {
       config.gcs_credentials_path = proto.gcs_credentials_path();
     }
-    // OSS S3-compatible fields.
+    // S3-specific fields.
     config.s3_path_style_access = proto.s3_path_style_access();
     // Proto3 bool defaults to false. The C++ NativeRuntimeConfig defaults
     // s3_ssl_enabled to true (secure by default). Only disable SSL when the
@@ -207,7 +207,7 @@ std::unordered_map<std::string, std::string> buildFileSystemConfigMap(
     properties["hive.gcs.credentials-file"] = config.gcs_credentials_path;
   }
 
-  // OSS S3-compatible configuration.
+  // S3-specific configuration.
   if (config.s3_path_style_access) {
     properties["hive.s3.path-style-access"] = "true";
   }

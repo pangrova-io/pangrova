@@ -103,6 +103,15 @@ public interface ConnectorSplit {
         }
     }
 
+    /**
+     * Files whose independent row sets conservatively represent this split for file-level pruning.
+     * A connector must return an empty list for merged, retracting, or change-logical reads
+     * where evaluating physical files independently cannot prove the logical result.
+     */
+    default List<String> indexPruningFilePaths() {
+        return dataFilePaths();
+    }
+
     private static long parseLong(String value, long defaultValue) {
         if (value == null) {
             return defaultValue;

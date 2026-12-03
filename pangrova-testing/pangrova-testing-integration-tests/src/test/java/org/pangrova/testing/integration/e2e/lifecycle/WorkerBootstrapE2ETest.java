@@ -1,5 +1,7 @@
 package org.pangrova.testing.integration.e2e.lifecycle;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -168,7 +170,8 @@ class WorkerBootstrapE2ETest extends ContainerTestBase {
                 org.pangrova.testing.testkit.network.TestNetworkAddresses.routableIpv4().getHostAddress(),
                 null,
                 org.pangrova.worker.function.NativeFunctionConfig.DEFAULT,
-                WorkerBootstrapConfig.TransportSecurityConfig.disabled(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                WorkerBootstrapConfig.TransportSecurityConfig.disabled(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         worker = new WorkerBootstrap(config, event -> {});
         worker.installProductionCatalogRuntime();
         worker.start();

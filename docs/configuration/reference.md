@@ -55,9 +55,9 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `worker.threads.query` / `io` / `scheduler` | 4 / 2 / 1 | Thread pool sizes |
 | `worker.spill.directory` | `data/worker-spill` | Spill directory; empty disables spill |
 | `worker.shuffle.mode` | `NATIVE` | `NATIVE` or `REMOTE`; must match the Coordinator |
-| `worker.native.path` | — | Explicit native library path |
-| `worker.native.workdir` | — | Native library extraction directory |
-| `worker.native.delete-after-load` | `true` | Delete extracted library after load |
+| `worker.native.path` | — | Declared, not applied by current packaged loader |
+| `worker.native.workdir` | — | Declared; JVM temporary directory used |
+| `worker.native.delete-after-load` | `true` | Declared; deletion scheduled on JVM exit |
 | `worker.native.cache.enabled` | `false` | Enable Velox async data cache |
 | `worker.native.cache.memory-bytes` | 8 GB | RAM cache budget |
 | `worker.native.cache.ssd-path` | `""` | SSD cache directory |
@@ -72,7 +72,8 @@ Role and shared options are declared in `org.pangrova.config.constants`. Domain-
 | `worker.internal-auth-secret` | — | Shared `X-Internal-Auth` secret |
 | `worker.ai.authorization.*` | fail closed | AI model/capability/permission allowlists and invocation ceilings; see [Worker configuration](worker.md#workerai) |
 | `worker.ai.models.<id>.*` | — | Exact versioned provider/model descriptor; no implicit model or credential fallback |
-| `worker.ai.file.*` | — | Optional governed FILE storage (`s3`, `local`, or `oss`), external capability secret, limits and HTTPS-import policy; required for FILE and blob-backed multimodal paths, not ordinary text-only AI |
+| `worker.file.*` | — | Shared governed FILE storage (`s3`, `local`, or `oss`), external capability secret and independent Stage transfer policy |
+| `worker.ai.file.*` | — | AI FILE function input limits and HTTPS-import policy; no storage provider selection |
 
 ## Feature Flags (shared)
 

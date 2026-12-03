@@ -11,7 +11,17 @@ owns PR classification and the Native platform matrix. Do not run every gate loc
 | Java runtime/test PR outside JNI, protocol and SPI owners | Above + Linux Native, JDK 17/21 daily tests, static analysis, same-source production full regression |
 | Native, Worker/JNI, protocol/SPI, packaging, build/config or unknown input PR | Above + all four Native platforms and ASan/UBSan |
 | Production, dependency or benchmark input PR | Above + TPC workload/evidence/transport contracts and JMH comparison |
+| Python SDK/package/tests/examples, SDK guides, Python SDK gate tooling | Python 3.10/3.12 source and installed-wheel contract checks in addition to any selected gates |
 | Protected-branch push or release | Full correctness chain regardless of diff |
+
+Runtime PRs also select Python SDK checks: the public SQL/REST/Flight contracts
+can change outside the Python package. Ordinary docs-only PRs remain lightweight.
+The Python matrix builds a fresh wheel, verifies a standard-library-only install,
+then tests source and the isolated installed wheel with Flight-capable PyArrow
+20.0.0. Missing tests, skips, dependency
+resolution failure and any selected matrix failure fail the aggregate. These are
+local protocol fixtures, not a live Pangrova deployment: real cluster
+qualification uses the opt-in Python acceptance driver.
 
 Runtime and test resources take precedence over Markdown naming; deleted and renamed
 paths count; an invalid comparison base fails. Website build and deployment belong to
@@ -31,14 +41,15 @@ artifact names distinct from validation artifacts.
 | SPI annotations | `check-spi-annotations.sh`; baseline entries only shrink | Lint |
 | E2E pattern sanity | `check-e2e-truthfulness.sh` (heuristic) | Lint |
 | Documentation class references | `check-doc-class-refs.sh` (heuristic) | Lint |
+| Public documentation publication | `website/docs-publication.json`, `pnpm run check:docs`, strict Docusaurus build/link and image checks; semantic content still requires review | Website build |
 | Dev artifact hygiene | `check-dev-artifacts.sh`; rejects caches and a recreated `docs/internal/` | Lint |
 | Contributor paths | `check-environment-specific-info.sh` | Lint |
 | Instruction layout | `.pangrova/setup.sh --check` | Lint |
 | Proto descriptors | `proto-descriptor-diff.sh` (exact drift, not compatibility proof) | Runtime CI |
 | Stub patterns | `detect-dead-stubs.sh` (heuristic) | Runtime CI |
-| Wiring and reachability | `SpiWiringVerificationTest`, `BootstrapReachabilityTest` | Maven tests |
+| Wiring and reachability | `SpiReachabilityTest`, `BootstrapReachabilityTest` | Maven tests |
 | Golden plans | `TpchPlanStabilityTest`, `TpcdsPlanStabilityTest`; review changed goldens | Maven tests |
-| Java structure and bugs | One `verify -Pstatic-analysis` (Checkstyle, SpotBugs/FindSecBugs) | Static analysis job |
+| Java structure and bugs | Required Checkstyle source check on JDK 21 and `verify -Pspotbugs-analysis` on JDK 17; unchanged source/target 17 | Static analysis job |
 | Native build and tests | Warnings as errors, CTest, `check-native-boundaries.sh`, `jni-symbol-symmetry.sh` | Native jobs |
 | Native memory and UB | ASan, UBSan | Native/boundary/build PRs, pushes, releases |
 | Production execution | Same-source image identity, staged JNI manifest, `native-runtime,full-regression verify`, isolated owner suites | Runtime CI |

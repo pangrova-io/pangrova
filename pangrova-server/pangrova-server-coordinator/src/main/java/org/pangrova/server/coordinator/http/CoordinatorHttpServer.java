@@ -221,7 +221,33 @@ public final class CoordinatorHttpServer {
             }
             config.register(deps.fileSpaceFilesResource());
         }
+        if (deps.trainingDatasetsResource() != null) {
+            if (deps.authenticationManager() == null) {
+                throw new IllegalArgumentException("Training Dataset endpoints require user authentication");
+            }
+            config.register(deps.trainingDatasetsResource());
+        }
+        if (deps.stageImportsResource() != null || deps.stageImportSourceResource() != null) {
+            if (deps.authenticationManager() == null || deps.internalAuthSecret() == null
+                    || deps.internalAuthSecret().isBlank() || deps.stageImportsResource() == null
+                    || deps.stageImportSourceResource() == null) {
+                throw new IllegalArgumentException("Stage import requires both authenticated public and private ports");
+            }
+            config.register(deps.stageImportsResource());
+            config.register(deps.stageImportSourceResource());
+        }
+        registerSqlSessionResource(config, deps, queryPeers);
         registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+    }
+
+    private static void registerSqlSessionResource(ResourceConfig config, CoordinatorHttpServerContext deps,
+            QueryPeerRouting queryPeers) {
+        if (deps.sqlSessionResource() == null) return;
+        if (deps.authenticationManager() == null || deps.queryManager() == null || queryPeers == null) {
+            throw new IllegalArgumentException(
+                    "SQL session endpoint requires authenticated tenant query ownership and signed receipts");
+        }
+        config.register(deps.sqlSessionResource());
     }
 
     private static void registerQueryResources(ResourceConfig config, CoordinatorHttpServerContext deps,

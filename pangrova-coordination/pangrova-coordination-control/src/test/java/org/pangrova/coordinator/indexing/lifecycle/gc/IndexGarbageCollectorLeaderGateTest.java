@@ -24,7 +24,6 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -108,8 +107,8 @@ class IndexGarbageCollectorLeaderGateTest {
         var resolver = buildResolver();
         var deps = new IndexGcContext(store, new IndexStorageManager(),
                 descriptor -> new org.pangrova.indexing.storage.LocalFileSystemAccessor(), config, null);
-        var gc = new IndexGarbageCollector(deps, null, leaderElection);
-        return new TestEnv(gc, store);
+        var collector = new IndexGarbageCollector(deps, null, leaderElection);
+        return new TestEnv(collector, store);
     }
 
     private static ConnectorAccessorResolver buildResolver() {
@@ -174,10 +173,9 @@ class IndexGarbageCollectorLeaderGateTest {
             return Set.of();
         }
         @Override public List<IndexFileMapping> getIndexFileMappings(String id) { return List.of(); }
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(
-                List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {}
-        @Override public List<String> filterUnindexedFiles(String id, List<String> paths) { return List.of(); }
+
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
 
         @Override

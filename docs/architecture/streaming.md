@@ -48,6 +48,101 @@ The store closes its connection without restoring auto-commit in a failure path,
 which could otherwise commit pending offsets. This is local database atomicity;
 it does not make source acknowledgement and lake publication one transaction.
 
+Bounded range ingestion now decodes the complete source record, including every
+row in a multi-row Canal message, before acknowledging that record's offset.
+Canal and Maxwell UPDATE restore the full original row from the full after
+image and explicit changed old fields. Missing or mismatched images, malformed
+rows and unsupported schema controls fail the whole record. A keyed Debezium
+null-value tombstone is an explicit zero-row control, not a DELETE row event.
+
+A staged range records consumed source-record count, decoded data-row count,
+explicit control count, missing event-time count and observed minimum/maximum
+actual source timestamps. Debezium uses source event time, not the outer
+connector processing timestamp; Canal uses binlog execution time rather than
+message-build time; Maxwell uses its declared source event timestamp. Missing
+or unsupported timestamps are absent, not synthesized from the epoch,
+broker position, or processing clock. Snapshot data reads do not establish
+historical change event time. A staging result is not an accepted commit.
+The MAINTENANCE role binds its complete staged range evidence to the original
+write intent. The same canonical connector identity carries the exact source
+range membership, source format, cardinalities and event-time extrema through
+publication and recovery. The journal and its compact receipt preserve this
+evidence atomically, including after the redo files are retired.
+Both execution roles acknowledge offsets by the exact committed receipt fingerprint.
+The PostgreSQL offset transaction locks the current stream checkpoint revision,
+reads the immutable terminal receipt, validates all original ranges against the
+current persisted offsets, and acknowledges them atomically. Recovery returns
+the complete current offset inventory; an older receipt replay cannot rewind
+progress or skip a missing earlier interval. The initial source observation and
+the committed receipt are the sole position mutation contracts; stream deletion
+removes its offsets through the state foreign key. There is no standalone offset
+setter or reset operation.
+
+Successful CDC Worker-JVM terminal receipts carry staged source observations
+for the admitted ranges, as described below; absent or unqualified evidence
+remains unknown. An accepted range alone is not a partition-complete watermark.
+A private qualified policy enrolls a checkpoint with its complete original zero-position
+vector, no prior admitted receipt, and an explicit finite lateness bound. Its
+provider-attested physical source incarnation and complete partition membership
+must match the original checkpoint. The original typed policy
+observation is retained with the write receipt only after matching source
+re-observation around staging. Exact accepted offsets and per-partition
+event-time progress are applied in the same PostgreSQL transaction. The
+exclusive frontier is the minimum of every partition's observed maximum
+source time minus the configured bound. A partition without any known data
+time cannot be inferred idle for this purpose. Missing time, late data,
+unqualified Worker receipts, changed same-source membership or unproved
+coverage block policy eligibility without discarding valid accepted data or
+rewinding offsets. A changed physical incarnation rejects a new data admission
+and cannot acknowledge that source through the original checkpoint. A blocked policy preserves its historical frontier
+but does not publish it as new eligible progress. This private path has local
+provider-fixture and real SDK/PostgreSQL qualification; public enrollment
+and watermark scheduling remain unavailable.
+
+The ordinary Kafka reader observes the configured cluster ID and nonzero
+topic UUID with the actual data consumer and Admin. The consumer's official
+cluster metadata callback must agree with Admin around the observation, and
+complete partition membership and beginning/end offsets must be observed.
+The current checkpoint freezes this identity and the original complete
+initial positions in the same PostgreSQL transaction. Historical unknown
+progress cannot be reassociated, even when numeric offsets coincide; it may
+settle an already-admitted original receipt without inferring physical identity.
+A changed or unavailable physical identity fails new admission. The Worker
+receives the original typed source identity and verifies it with its own actual
+data reader before and after staging; the Coordinator reobserves the original
+source and admitted bounds before journaling. Journal and compact receipt
+preserve the actual identity, and acknowledgement checks the exact original
+checkpoint. Same-source partition growth may leave the original bounded
+admission valid while withholding complete watermark evidence.
+
+A successful CDC Worker-JVM terminal report carries the actual fully staged
+source observations for every originally issued range: the observed provider
+and physical incarnation, actual converter format, consumed/control/decoded
+and missing-time counts, and exact source-time extrema if present. The
+Coordinator validates the complete canonical receipt against the original
+issued task (including its physical Worker attempt) before journaling the
+existing event-time evidence and reobserved source bounds. Inconsistent or
+missing evidence cannot publish a new batch. Actual missing event time is
+represented explicitly, not substituted by processing or broker time. Control-
+only ranges retain their positive typed empty connector fragments; the original
+compact execution-drain receipt retains exit evidence only. The existing
+private watermark policy can consume these observations in the same accepted
+offset transaction. This does not register a public policy or schedule
+materialization using its frontier. The local qualification covers two
+independently instantiated Worker-JVM backends, the canonical HTTP status
+codec and validation, official Kafka, Iceberg Parquet and PostgreSQL, including
+lost acknowledgement recovery, late/missing source time, and unenrolled
+ingestion. Native artifact and independent-process release qualification
+remain separate.
+
+The local qualification uses official Kafka 3.7.0, Iceberg 1.12.0 and PostgreSQL
+16.16 for actual source records, publication and lost-acknowledgement recovery.
+The observed identity brackets a bounded operation; it is not a per-record
+Kafka topic UUID, an atomic cross-system transaction, or an unconditional
+exactly-once guarantee. Public watermark enrollment, Native/cross-host
+acceptance and real cloud qualification remain separate.
+
+
 ## 0. Product Positioning
 
 The Pangrova streaming module is a **declarative incremental data transformation** engine.
@@ -175,9 +270,14 @@ During MAINTENANCE staging, each poll and private-file batch checks interruption
 deadline, and the locally observed maintenance term. The runtime rechecks PostgreSQL ownership
 and stream revision before accepting the staged fragments into the journal, again before catalog
 publication, and before acknowledging offsets.
-COMBINED also binds the selected Worker incarnation before dispatch. Dispatch, publication, and
-acknowledgement check the active control and maintenance terms against the
-same stream revision. Pending publication records block another batch for
+COMBINED also binds the selected Worker incarnation before dispatch. A local
+terminal-report waiter is registered before dispatch and detached when the
+batch stops waiting, including on timeout or interruption. A later validated
+terminal report still records the exact execution drain through the task lifecycle,
+but does not retain a new local waiter or authorize batch publication. Detaching
+the waiter is not proof that the issued task has drained or may be retired.
+Dispatch, publication, and acknowledgement check the active control and maintenance
+terms against the same stream revision. Pending publication records block another batch for
 that checkpoint generation. Once publication is durably confirmed, restart
 can restore missing offsets from the exact ranges in the write receipt, including after
 redo retirement. A pending receipt blocks a new batch until its publication resolves.
@@ -195,6 +295,19 @@ exact checkpoint generation, source ranges, and journal identity. Fenced replay 
 binding and sink fragments when it claims a pending intent. A new checkpoint generation starts
 from its own offsets.
 
+A batch has one canonical checkpoint derived from its actual planned task intervals.
+The planner proves every interval covers the admitted start/end boundary without
+omitting or repeating an offset range; compacted source logs may still have sparse
+visible records inside those intervals. Both local and distributed execution derive
+the durable source identity and post-publication acknowledgement from that same
+plan. The stable stream creation checkpoint ID is distinct from the current owner
+revision. Recovery consumes the exact committed receipt and advances only missing
+offsets, preserving already newer positions. Local qualification uses the real
+Iceberg JDBC catalog, Parquet position deletes and PostgreSQL journal and offset
+store, including lost acknowledgement, redo retirement and recovery under a new
+stream revision. The source records in that test are deterministic fixtures; it does
+not qualify Kafka broker failover or cross-source ordering.
+
 Each source pass observes the partition inventory and its exclusive end offsets once.
 Admission and task planning use the same observation. After the runtime reconciles a stream
 and observes that its source is caught up, later passes with identical source offsets in
@@ -207,7 +320,7 @@ Independent process tests exercise Kafka offsets with Paimon and Iceberg,
 including Worker loss after staging, a MAINTENANCE Coordinator restart after
 catalog publication, and acknowledgement after snapshot visibility. See
 [distributed writes](distributed-writes.md#worker-cdc-publication-and-recovery)
-and the [execution evidence](../development/execution-backlog.md#implementation-evidence).
+and the [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/development/execution-backlog.md#implementation-evidence).
 
 The elected Coordinator reconciles running stream definitions every five seconds.
 CREATE writes a complete running definition in one insert. ALTER and DROP advance
@@ -234,6 +347,13 @@ live position or an earlier staged row, then emits one fragment containing
 position delete files and surviving after-images. The Coordinator publishes
 one fenced RowDelta. Recovery uses the original fingerprint and rejects a
 legacy mutation fragment without typed CDC evidence.
+Paimon CDC append and merge retain the exact positive SDK completion, including
+zero-message completions for an observed empty range. With Paimon 2.1.1, the
+original fragment includes the SDK serializer version 14. Readers require the
+current SDK version before interpreting any message count; an unqualified older
+or unknown fragment cannot be reinterpreted as an empty successful commit,
+relabeled, or used to acknowledge source offsets. This does not qualify physical
+upgrade of an unresolved write intent or change the outer Pangrova fragment.
 Position delete files contain the file path and physical row number. Native
 scans with positional deletes apply them before predicate and runtime filters
 can change row positions.
@@ -251,8 +371,8 @@ A unified table maintenance interface supporting compaction, orphan cleanup, and
 ```java
 /**
  * Table Maintenance SPI - unified interface for table maintenance operations.
- * All operations are async and non-blocking.
- * Triggered by MaintenanceScheduler based on time interval (not threshold).
+ * Future-based operation results; the current Coordinator adapter performs
+ * connector procedures synchronously before returning the future.
  */
 public interface TableMaintenance {
 
@@ -277,6 +397,8 @@ public interface TableMaintenance {
      * Get current maintenance status for a table.
      */
     MaintenanceStatus getMaintenanceStatus(String tableName);
+
+    CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName);
 }
 
 
@@ -284,18 +406,31 @@ public interface TableMaintenance {
 
 public record MaintenanceStatus(
     String tableName,
-    int smallFilesCount,
-    int totalFilesCount,
-    long totalSizeBytes,
-    int snapshotCount,
-    int equalityDeleteFiles,
-    long equalityDeleteBytes,
-    long orphanFilesEstimate,
-    Instant lastCompactionTime,
-    Instant lastOrphanCleanupTime,
-    Instant lastSnapshotExpireTime
+    OptionalLong smallFilesCount,
+    OptionalLong totalFilesCount,
+    OptionalLong totalSizeBytes,
+    OptionalLong snapshotCount,
+    OptionalLong equalityDeleteFiles,
+    OptionalLong equalityDeleteBytes,
+    OptionalLong orphanFilesEstimate,
+    Instant lastCompactionAttemptTime,
+    Instant lastOrphanCleanupAttemptTime,
+    Instant lastSnapshotExpireAttemptTime
 ) {}
 ```
+
+A missing observation is not zero. Counts and byte sizes use optional non-negative
+integral metrics; the reported table data size may be a connector estimate.
+Connector scan work-unit estimates are not physical file counts. Each procedure reports whether it completed or was skipped; a completed
+procedure may have no reported work counters (for example, a connector compact
+procedure that reports only its duration). A skipped operation has no work metrics.
+Terminal attempt times describe history, not proof of physical compaction.
+The scheduled cycle distinguishes compaction completion, other completed
+operations, and no invocation. Only completed compaction advances the local
+compaction cooldown. A failed or uncertain issued operation remains a failure;
+it is not reported as a successful or skipped zero. These are reporting
+contracts, not claims of independently qualified reclamation or asynchronous
+physical cancellation.
 
 ### 2.10 Maintenance Scheduler (Unified Maintenance Scheduling)
 
@@ -310,9 +445,9 @@ The three trigger mechanisms are ranked by priority from high to low. When multi
 
 | Priority | Trigger Type | Source | Condition | Behavior |
 |---|---|---|---|---|
-| **1 (Highest)** | Threshold Trigger | Scan-discovered | `equalityDeleteFiles >= maxEqualityDeleteFiles` | Trigger immediately, bypass interval check |
-| **2** | Interval Trigger | Write signal | Time since last maintenance `>= compactionInterval` | Trigger on next write completion |
-| **3 (Lowest)** | Scheduled Scan Trigger | Periodic scan | `smallFilesCount >= minFilesToCompact` AND time since last `>= compactionInterval` | Trigger during periodic scan cycle |
+| **1 (Highest)** | Threshold Trigger | Scan-discovered | Known `equalityDeleteFiles >= maxEqualityDeleteFiles` | Trigger immediately, bypass interval check |
+| **2** | Interval Trigger | Write signal | Time since last completed compaction `>= compactionInterval` | Trigger on next write completion |
+| **3 (Lowest)** | Scheduled Scan Trigger | Periodic scan | Known `smallFilesCount >= minFilesToCompact` and compaction scan cooldown elapsed, or a policy operation is due | Trigger during periodic scan cycle |
 
 **Precedence Rules**:
 - **Threshold > Interval**: Threshold trigger fires immediately regardless of interval timer. If a threshold trigger and an interval trigger both qualify for the same table, only the threshold-triggered task executes (higher priority subsumes lower).
@@ -337,6 +472,16 @@ retention cycle. Every automatic run persists `mode = AUTOMATIC` and actor
 other failures surface to the scheduler instead of being reported as success.
 Format-specific `expire_snapshots` arguments are selected from the control
 record's format.
+
+The maintenance history records a RUNNING admission before procedure execution.
+Its terminal receipt is an exact, single compare-and-set transition; a matching
+replay preserves the original completion instant and admission evidence, and a
+conflicting terminal result is rejected. A successful terminal receipt is not
+reversed by an audit, version-observation or lease-release failure. If persistence
+acknowledgement is uncertain, the coordinator does not write an opposite
+terminal result or rerun the physical procedure. This history contract does not
+by itself establish provider-level physical completion, recovery of an
+unsettled run, or safe reclamation of external files.
 
 ### Concurrency Control and Backpressure
 
@@ -364,27 +509,17 @@ record's format.
 
 ### 3.2 Incremental Query SQL
 
+For a retained eligible append-only source, the current SQL uses:
+
 ```sql
--- Iceberg incremental query (snapshot-based)
 SELECT * FROM iceberg.db.orders
-FOR SYSTEM_VERSION BETWEEN 100 AND 105;
-
--- Iceberg incremental query (time-based)
-SELECT * FROM iceberg.db.orders
-FOR SYSTEM_TIME BETWEEN '2024-01-01 00:00:00' AND '2024-01-02 00:00:00';
-
--- Paimon Changelog read
-SELECT * FROM paimon.db.orders$changelog
-WHERE _commit_time > '2024-01-01 00:00:00';
-
--- Incremental read (read only newly added data)
-SELECT * FROM iceberg.db.orders
-INCREMENTAL SINCE SNAPSHOT 100;
-
--- Streaming consumption (continuous read)
-SELECT * FROM iceberg.db.orders
-STREAMING START FROM SNAPSHOT 100;
+CHANGES BETWEEN SNAPSHOT 100 AND 105;
 ```
+
+Replace sample numbers with actual retained snapshots. Iceberg and Paimon
+have distinct eligible commit/ancestry constraints; this is not arbitrary
+change-log or continuous-read SQL. See [Versioning](../sql-reference/versioning.md).
+The following incremental planning sketches do not expand the public contract.
 
 ### 3.3 Incremental Query Implementation
 
@@ -475,7 +610,13 @@ and [DML](../sql-reference/dml.md).
 
 ![Watermark Management](../../website/static/img/diagrams/generated/streaming-16-46c1b624f0.svg)
 
-### 5.2 Table-Level Watermark
+### 5.2 Table-Level Watermark (design only)
+
+The following remains illustrative. Private accepted-range policy progress
+does not establish public watermark scheduling. Kafka source incarnation and
+complete extents are checked for admission, but Worker event-time receipts
+still require their own qualified evidence. The CDC pipeline does not advance table watermarks from a
+batch maximum. Existing persisted watermark state is restored but not guessed or advanced by that pipeline.
 
 ```sql
 -- Set the table's Watermark column
@@ -782,7 +923,7 @@ See [14 §7](./observability.md) for structured logging format.
 > **TableMaintenance Authoritative Definition**: The authoritative async interface is defined in §2.9 of this document. All references in [00 §5.1](./overview.md) and [02 §13.2](./query-execution.md) have been updated to match the async signatures here. Method names use `*Async` suffix with `CompletableFuture<*>` return types.
 
 
-> **Watermark State Machine (§5)**:
+> **Watermark State Machine (§5, design only)**:
 >
 > | State | Trigger | Next State | Action |
 > |-------|---------|------------|--------|

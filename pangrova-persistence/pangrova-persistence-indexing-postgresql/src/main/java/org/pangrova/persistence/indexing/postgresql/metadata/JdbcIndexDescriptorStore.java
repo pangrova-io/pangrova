@@ -5,12 +5,13 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 import org.pangrova.persistence.jdbc.api.security.policy.CurrentTableAuthorization;
 
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
-import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.NativeSubmissionCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
+import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
+import org.pangrova.indexing.api.descriptor.IndexSchemaFingerprint;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
@@ -25,6 +26,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -66,6 +68,13 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
 
     void registerNativeIndex(IndexDescriptor descriptor, String attemptId) {
         registerIndex(descriptor, null, null, requireCanonicalAttempt(attemptId));
+    }
+
+    void registerNativeIndex(IndexDescriptor descriptor, String attemptId, String principal) {
+        if (!descriptor.indexType().requiresNativeArtifact() || principal == null || principal.isBlank()) {
+            throw new AccessDeniedException("Native index requires its exact authenticated build subject");
+        }
+        registerIndex(descriptor, principal, exactScope(descriptor), requireCanonicalAttempt(attemptId));
     }
 
     private void registerIndex(IndexDescriptor descriptor, String principal,
@@ -128,7 +137,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 throw failure;
             }
         } catch (SQLException failure) {
-            throw new MetastoreException("Failed to authorize scalar index build", failure);
+            throw new MetastoreException("Failed to authorize index build", failure);
         }
     }
 
@@ -184,12 +193,12 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             statement.setString(1, descriptor.indexId());
             try (ResultSet row = statement.executeQuery()) {
                 if (!row.next()) {
-                    throw new AccessDeniedException("Scalar index no longer exists");
+                    throw new AccessDeniedException("Index no longer exists");
                 }
                 String principal = row.getString("build_principal");
                 byte[] bytes = row.getBytes("build_authorization_scope");
                 if (principal == null || principal.isBlank() || bytes == null) {
-                    throw new AccessDeniedException("Scalar index has no durable build authority");
+                    throw new AccessDeniedException("Index has no durable build authority");
                 }
                 DeferredAuthorizationScope actual = decodeScope(bytes);
                 if (!descriptor.tenantId().equals(row.getString("tenant_id"))
@@ -200,7 +209,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                                 IndexMetadataMapper.fromJsonList(row.getString("column_names")))
                         || !descriptor.indexType().name().equals(row.getString("index_type"))
                         || !actual.equals(exactScope(descriptor))) {
-                    throw new AccessDeniedException("Scalar index differs from its durable build authority");
+                    throw new AccessDeniedException("Index differs from its durable build authority");
                 }
                 if (!requireCurrentGrant && !IndexState.DROPPED.name().equals(row.getString("state"))) {
                     throw new AccessDeniedException("Index is no longer DROPPED for cleanup");
@@ -238,7 +247,7 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         try {
             return DeferredAuthorizationScopeCodec.decode(bytes);
         } catch (IllegalArgumentException corrupt) {
-            throw new AccessDeniedException("Scalar index build authority is corrupt");
+            throw new AccessDeniedException("Index build authority is corrupt");
         }
     }
 
@@ -371,7 +380,8 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             }
             if (!lockExpectedDescriptor(
                     conn, request.indexId(), request.expectedUpdatedAt(),
-                    request.expectedState(), request.expectedGeneration())
+                    request.expectedState(), request.expectedGeneration(),
+                    !IndexSchemaFingerprint.isCurrent(request.sourceSchemaFingerprint()))
                     || hasBuildingGeneration(conn, request.indexId())) {
                 conn.rollback();
                 return false;
@@ -542,37 +552,6 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             setInstant(statement, 8, failedAt);
             return statement.executeUpdate() == 1;
         }
-    }
-
-    List<IndexBuildCandidate> findIndexBuildRecoveryCandidates() {
-        String sql = """
-                SELECT d.*, COALESCE(b.generation,d.generation) AS recovery_generation,
-                       COALESCE(b.state,'BUILDING') AS recovery_state,
-                       COALESCE(b.updated_at,d.updated_at) AS recovery_updated_at,
-                       c.heartbeat_at AS claim_heartbeat_at
-                FROM index_descriptors d
-                LEFT JOIN index_generation_builds b ON b.index_id=d.index_id AND (
-                    (d.state='BUILDING' AND b.generation=d.generation) OR
-                    (d.state='READY' AND b.generation=d.generation+1) OR
-                    (d.state='STALE' AND (b.generation=d.generation+1 OR
-                        (b.generation=d.generation AND b.state='FAILED'))))
-                LEFT JOIN index_build_claims c ON c.index_id=d.index_id
-                    AND c.generation=COALESCE(b.generation,d.generation)
-                WHERE d.state IN ('BUILDING','READY','STALE')
-                  AND (d.state='BUILDING' OR b.state IN ('BUILDING','FAILED'))
-                ORDER BY COALESCE(b.updated_at,d.updated_at), d.index_id
-                """;
-        return executeQuery(sql, statement -> { }, rows -> {
-            List<IndexBuildCandidate> candidates = new java.util.ArrayList<>();
-            while (rows.next()) {
-                candidates.add(new IndexBuildCandidate(mapDescriptor(rows),
-                        rows.getInt("recovery_generation"), rows.getString("recovery_state"),
-                        getInstant(rows, "recovery_updated_at"),
-                        rows.getTimestamp("claim_heartbeat_at") == null ? null
-                                : rows.getTimestamp("claim_heartbeat_at").toInstant()));
-            }
-            return List.copyOf(candidates);
-        });
     }
 
     Optional<IndexBuildAbandonment> abandonIndexGeneration(
@@ -942,7 +921,13 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             Instant expectedUpdatedAt,
             IndexState expectedState,
             int expectedGeneration) throws SQLException {
-        String sql = "SELECT state,generation,updated_at FROM index_descriptors "
+        return lockExpectedDescriptor(connection, indexId, expectedUpdatedAt, expectedState, expectedGeneration, false);
+    }
+
+    private static boolean lockExpectedDescriptor(
+            Connection connection, String indexId, Instant expectedUpdatedAt,
+            IndexState expectedState, int expectedGeneration, boolean rejectSchemaFence) throws SQLException {
+        String sql = "SELECT state,generation,updated_at,stale_reason,source_schema_fingerprint FROM index_descriptors "
                 + "WHERE index_id=? FOR UPDATE";
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, indexId);
@@ -950,7 +935,10 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 return result.next()
                         && expectedState.name().equals(result.getString("state"))
                         && expectedGeneration == result.getInt("generation")
-                        && expectedUpdatedAt.equals(getInstant(result, "updated_at"));
+                        && expectedUpdatedAt.equals(getInstant(result, "updated_at"))
+                        && (!rejectSchemaFence || !IndexSchemaRebuildPolicy.requiresExplicitRebuild(
+                                expectedState, result.getString("stale_reason"),
+                                result.getString("source_schema_fingerprint")));
             }
         }
     }
@@ -1099,10 +1087,15 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         try (var connection = dataSource().getConnection();
                 var selection = JdbcArraySelection.create(connection, columns);
                 var statement = connection.prepareStatement("""
-                        SELECT * FROM index_descriptors
-                        WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND table_name=?
-                        AND (state='READY' OR (? AND state='STALE'))
-                        AND jsonb_exists_any(column_names, ?)
+                        SELECT d.*, m.source_id, m.source_snapshot, m.artifact_type, m.format_id,
+                               m.format_major, m.format_minor, m.schema_sha256, m.writer_build_id,
+                               m.scalar_source_owner_identity, m.scalar_source_authority_sha256
+                        FROM index_descriptors d
+                        LEFT JOIN index_generation_manifests m ON m.index_id=d.index_id
+                        AND m.generation=d.generation AND m.state='ACTIVE'
+                        WHERE d.tenant_id=? AND d.catalog_name=? AND d.schema_name=? AND d.table_name=?
+                        AND (d.state='READY' OR (? AND d.state='STALE'))
+                        AND jsonb_exists_any(d.column_names, ?)
                         """)) {
             statement.setString(1, tenantId);
             statement.setString(2, catalog);
@@ -1111,9 +1104,16 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
             statement.setBoolean(5, includeStale);
             statement.setArray(6, selection.array());
             try (var rows = statement.executeQuery()) {
-                return IndexMetadataMapper.mapDescriptorList(rows).stream()
-                        .filter(index -> index.columnNames().stream().anyMatch(columns::contains))
-                        .toList();
+                var indexes = new ArrayList<IndexDescriptor>();
+                while (rows.next()) {
+                    var index = mapDescriptor(rows);
+                    if ((index.indexType().requiresNativeArtifact()
+                            || IndexMetadataMapper.qualifiesScalarPublication(rows, index.indexType()))
+                            && index.columnNames().stream().anyMatch(columns::contains)) {
+                        indexes.add(index);
+                    }
+                }
+                return List.copyOf(indexes);
             }
         } catch (SQLException failure) {
             throw new MetastoreException("Ready index selection failed", failure);

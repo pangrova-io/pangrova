@@ -167,11 +167,46 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         return pipelineExecutor.compileAuthorizedRelation(sql, session);
     }
 
+    /** The same protected compiler, optionally restricted to a complete private selected vector. */
+    public AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
+        if (selections.isEmpty() && !metadataOnlyDeployments.isEmpty()) {
+            throw new IllegalArgumentException("Exact metadata-only source requires selected physical sources");
+        }
+        return selections.isEmpty() ? compileAuthorizedRelation(sql, session)
+                : compileSelectedAuthorizedRelation(sql, session, selections, metadataOnlyDeployments);
+    }
+
+    /** Internal retained-source compilation; no public dispatch admission is created. */
+    public AuthorizedRelation compileSelectedAuthorizedRelation(String sql, QuerySession session,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection> selections,
+            java.util.Map<org.pangrova.connector.api.metadata.table.QualifiedTableName,
+                    org.pangrova.connector.api.metadata.SourceCatalogDeployment> metadataOnlyDeployments) {
+        return pipelineExecutor.compileSelectedAuthorizedRelation(checkNotNull(sql, "sql must not be null"),
+                session, selections, metadataOnlyDeployments);
+    }
+
     /** Compiles and schedules a parsed DML statement under the admitted authority. */
     public CompletionStage<DispatchResult> startDmlStatement(
             QueryStateMachine sm, org.pangrova.parser.api.ast.Statement stmt, QuerySession session) {
         var authorizedSession = bindConnectorAuthority(sm, session);
         return trackExecution(session.queryId(), () -> pipelineExecutor.startDmlStatement(sm, stmt, authorizedSession));
+    }
+
+    /** Internal CTAS entry only; the ordinary client DML route has no admission argument. */
+    public CompletionStage<DispatchResult> startMaterializationInsert(QueryStateMachine sm,
+            org.pangrova.parser.api.ast.Statement stmt, QuerySession session,
+            org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission admission) {
+        if (!session.internalMaterializationExecution()) {
+            throw new IllegalArgumentException("Materialization INSERT requires the kernel-owned session");
+        }
+        var authorized = bindConnectorAuthority(sm, session);
+        return trackExecution(session.queryId(), () -> pipelineExecutor.startDmlStatement(sm, stmt, authorized,
+                java.util.Optional.of(admission)));
     }
 
     public QueryLineageInfo removeLineageInfo(String queryId) {

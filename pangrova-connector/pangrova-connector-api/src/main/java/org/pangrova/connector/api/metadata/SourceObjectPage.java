@@ -23,7 +23,11 @@ public record SourceObjectPage(int index, String afterPath, List<ObjectReference
 
     @Experimental
     public record ObjectReference(String relativePath, long sizeBytes, SourceObjectPurpose purpose,
-            String s3VersionId) {
+            String s3VersionId, String winnerChecksumSha256) {
+        public ObjectReference(String relativePath, long sizeBytes, SourceObjectPurpose purpose,
+                String s3VersionId) {
+            this(relativePath, sizeBytes, purpose, s3VersionId, "");
+        }
         public ObjectReference(String relativePath, long sizeBytes, SourceObjectPurpose purpose) {
             this(relativePath, sizeBytes, purpose, "");
         }
@@ -37,8 +41,19 @@ public record SourceObjectPage(int index, String afterPath, List<ObjectReference
                     || s3VersionId.getBytes(StandardCharsets.UTF_8).length > 1024))) {
                 throw new IllegalArgumentException("Invalid write-time S3 sidecar version");
             }
+            requireWinnerChecksum(relativePath, sizeBytes, s3VersionId, winnerChecksumSha256);
             if (sizeBytes < 0 || purpose == null) {
                 throw new IllegalArgumentException("Invalid source object size or purpose");
+            }
+        }
+
+        private static void requireWinnerChecksum(String relativePath, long sizeBytes, String s3VersionId,
+                String winnerChecksumSha256) {
+            if (winnerChecksumSha256 == null || (!winnerChecksumSha256.isEmpty()
+                    && (s3VersionId.isEmpty() || !Sha256Digests.isSha256Hex(winnerChecksumSha256)
+                        || sizeBytes <= 0 || sizeBytes > 64L * 1024 * 1024
+                        || !relativePath.endsWith("/transaction-" + winnerChecksumSha256 + ".pb")))) {
+                throw new IllegalArgumentException("Invalid versioned winner byte checksum");
             }
         }
     }

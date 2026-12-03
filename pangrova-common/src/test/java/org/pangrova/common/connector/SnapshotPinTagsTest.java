@@ -6,6 +6,7 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SnapshotPinTagsTest {
     @Test
@@ -21,21 +22,22 @@ class SnapshotPinTagsTest {
     }
 
     @Test
-    void readsBothHistoricalV2EncodingsWithoutChangingTheirIdentity() {
+    void onlyCanonicalOwnerNamesCarryIdentity() {
         String prefix = SnapshotPinTags.indexPrefix("index-1");
-        String oldBase64 = prefix + "_v2_7_YXR0ZW1wdC0x_NDI=";
-        String interimHex = prefix + "_v2_7_617474656d70742d31_3432";
         String current = prefix + "_v3_7_617474656d70742d31_3432";
         var expected = new SnapshotPinTags.DecodedSnapshotPin(7, "attempt-1", "42");
-        for (String name : List.of(oldBase64, interimHex, current)) {
-            assertThat(SnapshotPinTags.decode(name, "index-1")).isEqualTo(expected);
-            assertThat(SnapshotPinTags.decodeAny(name)).isEqualTo(expected);
-            assertThat(SnapshotPinTags.legacySnapshotToken(name, "index-1")).isNull();
-            assertThat(SnapshotPinTags.decode(name, "index-2")).isNull();
+        assertThat(SnapshotPinTags.decode(current, "index-1")).isEqualTo(expected);
+        assertThat(SnapshotPinTags.decodeAny(current)).isEqualTo(expected);
+        assertThat(SnapshotPinTags.decode(current, "index-2")).isNull();
+        for (String unknown : List.of(prefix, prefix + "_42", prefix + "_v2_7_YXR0ZW1wdC0x_NDI=",
+                prefix + "_v2_7_617474656d70742d31_3432", prefix + "_v4_unsupported")) {
+            assertThat(SnapshotPinTags.decode(unknown, "index-1")).isNull();
+            assertThat(SnapshotPinTags.decodeAny(unknown)).isNull();
         }
-        assertThat(SnapshotPinTags.matchingNames("index-1", 7, "attempt-1", "42",
-                name -> List.of(oldBase64, interimHex, current).contains(name)))
-                .containsExactly(current, oldBase64, interimHex);
+        assertThatThrownBy(() -> SnapshotPinTags.decodeAny(prefix + "_v3_07_61_3432"))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> SnapshotPinTags.decodeAny(prefix + "_v3_7_FF_3432"))
+                .isInstanceOf(IllegalStateException.class);
     }
 
     @Test

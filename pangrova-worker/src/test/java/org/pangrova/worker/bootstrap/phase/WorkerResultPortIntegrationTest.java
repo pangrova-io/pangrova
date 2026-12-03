@@ -95,6 +95,7 @@ class WorkerResultPortIntegrationTest {
                 defaults.resourceConfig(), defaults.resultRetentionSeconds(), defaults.cdcEnabled(),
                 defaults.registrationRetryConfig(), defaults.httpHost(), defaults.internalAuthSecret(), defaults.shuffleMode(),
                 defaults.cacheConfig(), "127.0.0.1", null,
-                defaults.nativeFunctionConfig(), defaults.transportSecurityConfig(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                defaults.nativeFunctionConfig(), defaults.transportSecurityConfig(), org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                defaults.fileStorageConfig());
     }
 }

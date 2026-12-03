@@ -1,9 +1,10 @@
 #include "engine/executor/driver/PlanExecutionConfiguration.h"
 
-#include <algorithm>
+#include <optional>
 #include <array>
 #include <string_view>
 
+#include "engine/executor/driver/DriverCountPolicy.h"
 #include "engine/executor/driver/PlanExecutionDriver.h"
 #include "engine/executor/driver/TaskExecutor.h"
 #include "engine/observability/PangrovaLog.h"
@@ -28,15 +29,14 @@ const std::array<NamedMember<bool>, 6> booleanOptions{{
     {"velox.preserve_dictionary_encoding", &RunnerConfig::preserve_dictionary_encoding}
 }};
 
-const std::array<NamedMember<int32_t>, 8> integerOptions{{
+const std::array<NamedMember<int32_t>, 7> integerOptions{{
     {"velox.max_split_preload_per_driver", &RunnerConfig::max_split_preload_per_driver},
     {"velox.abandon_partial_agg_min_rows", &RunnerConfig::abandon_partial_agg_min_rows},
     {"velox.abandon_partial_agg_min_pct", &RunnerConfig::abandon_partial_agg_min_pct},
     {"velox.spill_num_partition_bits", &RunnerConfig::spill_num_partition_bits},
     {"velox.driver_cpu_time_slice_limit_ms", &RunnerConfig::driver_cpu_time_slice_limit_ms},
     {"velox.min_spillable_reservation_pct", &RunnerConfig::min_spillable_reservation_pct},
-    {"velox.spillable_reservation_growth_pct", &RunnerConfig::spillable_reservation_growth_pct},
-    {"velox.max_drivers", &RunnerConfig::max_drivers_override}
+    {"velox.spillable_reservation_growth_pct", &RunnerConfig::spillable_reservation_growth_pct}
 }};
 
 const std::array<NamedMember<int64_t>, 4> wideIntegerOptions{{
@@ -152,19 +152,19 @@ velox::VeloxTaskRunnerConfig makeRunnerConfig(const TaskExecutorConfig& config,
   runner_config.session_properties = config.session_properties;
 
   applySessionProperties(runner_config, config);
-  // Enforce min 2 drivers: Velox serial mode (max_drivers=1) uses
-  // Task::next() which deadlocks on multi-pipeline plans (JOIN/agg)
-  // because the single driver thread blocks waiting for the build side.
-  // Parallel mode (Task::start() + taskCompletionFuture()) delegates
-  // scheduling to Velox's internal executor, handling this correctly.
-  // L3-4: Allow per-query override via session property "velox.max_drivers".
-  if (runner_config.max_drivers_override > 0) {
-    runner_config.max_drivers =
-        std::max(2, runner_config.max_drivers_override);
-  } else {
-    runner_config.max_drivers =
-        std::max(2, config.resource_limit.max_threads);
+  // Resolve the logical driver count exactly once. Even a single driver
+  // runs with Task::start() in parallel execution mode, not Task::next().
+  std::optional<int32_t> requestedDrivers;
+  if (const auto it = config.session_properties.find("velox.max_drivers");
+      it != config.session_properties.end()) {
+    requestedDrivers = parseDriverCount(it->second);
+    if (!requestedDrivers) {
+      PANGROVA_LOG_WARN << "invalid_session_property" << " key=" << it->first
+                       << " value=" << it->second << " task_id=" << config.task_id;
+    }
   }
+  runner_config.max_drivers =
+      resolveDriverCount(config.resource_limit.max_threads, requestedDrivers);
   return runner_config;
 }
 

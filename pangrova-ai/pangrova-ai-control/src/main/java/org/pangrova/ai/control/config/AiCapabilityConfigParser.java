@@ -43,7 +43,7 @@ final class AiCapabilityConfigParser {
             int maxBatchSize,
             Set<Modality> modalities,
             AiCapabilityDescriptor.ResourceLimits resourceLimits,
-            boolean governedBlobLoaderAvailable) {
+            boolean governedBlobLoaderAvailable, boolean embeddingDeterministic) {
         List<AiCapabilityDescriptor> result = new ArrayList<>();
         for (AiOperation operation : operations) {
             CapabilitySpec spec = switch (operation) {
@@ -56,7 +56,13 @@ final class AiCapabilityConfigParser {
                     }
                     yield multimodal(modelName, modalities);
                 }
-                case EMBEDDING -> embedding(modelName, maxBatchSize, modalities);
+                case EMBEDDING -> {
+                    if (!modalities.equals(Set.of(Modality.TEXT)) && !governedBlobLoaderAvailable) {
+                        throw configurationFailure("AI model '" + modelName
+                                + "' cannot advertise media embedding without a governed FILE content loader");
+                    }
+                    yield embedding(modelName, maxBatchSize, modalities, embeddingDeterministic);
+                }
                 case RERANKING -> reranking(modelName, maxBatchSize);
             };
             result.add(capability(version, resourceLimits, spec));
@@ -116,12 +122,14 @@ final class AiCapabilityConfigParser {
     }
 
     private static CapabilitySpec embedding(
-            String modelName, int maxBatchSize, Set<Modality> modalities) {
+            String modelName, int maxBatchSize, Set<Modality> modalities, boolean deterministic) {
         return new CapabilitySpec(
                 "embedding:" + modelName,
                 AiOperation.EMBEDDING,
-                List.of(new AiCapabilityDescriptor.Signature(
-                        "VECTOR", List.of("VARCHAR"))),
+                modalities.equals(Set.of(Modality.TEXT))
+                        ? List.of(new AiCapabilityDescriptor.Signature("VECTOR", List.of("VARCHAR")))
+                        : List.of(new AiCapabilityDescriptor.Signature("VECTOR", List.of("VARCHAR")),
+                                new AiCapabilityDescriptor.Signature("VECTOR", List.of("FILE"))),
                 Set.of(
                         AiExecutionMode.SCALAR,
                         AiExecutionMode.BATCH,
@@ -129,7 +137,7 @@ final class AiCapabilityConfigParser {
                         AiExecutionMode.ASYNC),
                 modalities,
                 maxBatchSize,
-                true);
+                deterministic);
     }
 
     private static CapabilitySpec reranking(String modelName, int maxBatchSize) {

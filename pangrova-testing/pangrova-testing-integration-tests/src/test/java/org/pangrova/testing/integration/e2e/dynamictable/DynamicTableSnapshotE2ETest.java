@@ -42,7 +42,9 @@ class DynamicTableSnapshotE2ETest extends SqlE2ETestBase {
         isDockerReady();
         registerTestConnectors(List.of(
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
-        try { sqlRunner.execute("DROP TABLE IF EXISTS " + SOURCE_TABLE); } catch (Exception ignored) { }
+        try {
+            sqlRunner.execute("DROP TABLE IF EXISTS " + SOURCE_TABLE);
+        } catch (Exception ignored) { }
         sqlRunner.execute("CREATE TABLE " + SOURCE_TABLE
                 + " (id INT, name VARCHAR(100))");
     }
@@ -125,6 +127,7 @@ class DynamicTableSnapshotE2ETest extends SqlE2ETestBase {
             // Suspend — refresh must be rejected while the materialization is suspended
             sqlRunner.execute("ALTER DYNAMIC TABLE " + DT_FULL + " SUSPEND");
             sqlRunner.execute("INSERT INTO " + SOURCE_TABLE + " VALUES (2, 'Bob')");
+            assertThat(sqlRunner.execute("SELECT * FROM " + DT_FULL)).hasSize(1);
             org.assertj.core.api.Assertions.assertThatThrownBy(
                     () -> sqlRunner.executeDdl("ALTER DYNAMIC TABLE " + DT_FULL + " REFRESH"))
                     .isInstanceOf(Exception.class);

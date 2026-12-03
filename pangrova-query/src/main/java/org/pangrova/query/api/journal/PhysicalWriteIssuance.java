@@ -47,11 +47,15 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
         } catch (IllegalArgumentException invalid) {
             throw new IllegalArgumentException("Invalid physical storage location");
         }
-        boolean file = "file".equals(uri.getScheme()) && uri.getRawAuthority() == null;
-        boolean s3 = "s3".equals(uri.getScheme()) && uri.getHost() != null
-                && uri.getUserInfo() == null && uri.getPort() == -1;
-        if (!(file || s3) || uri.isOpaque() || uri.getPath() == null || !uri.getPath().startsWith("/")) {
+        if (!qualifiedStorageUri(uri) || uri.isOpaque() || uri.getPath() == null || !uri.getPath().startsWith("/")) {
             throw new IllegalArgumentException("Invalid physical storage location");
         }
+    }
+
+    private static boolean qualifiedStorageUri(URI uri) {
+        boolean file = "file".equals(uri.getScheme()) && uri.getRawAuthority() == null;
+        boolean object = ("s3".equals(uri.getScheme()) || "oss".equals(uri.getScheme()))
+                && uri.getHost() != null && uri.getUserInfo() == null && uri.getPort() == -1;
+        return file || object;
     }
 }

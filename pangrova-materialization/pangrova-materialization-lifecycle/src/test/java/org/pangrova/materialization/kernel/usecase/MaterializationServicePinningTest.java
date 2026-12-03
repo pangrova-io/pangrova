@@ -53,8 +53,6 @@ import org.pangrova.materialization.api.port.PublishedMaterialization;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
-import org.pangrova.materialization.api.enums.AttemptState;
-import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.usecase.CreateMaterialization;
 import org.pangrova.materialization.usecase.KernelPorts;
 import org.pangrova.materialization.usecase.MaterializationOutcome;
@@ -176,6 +174,20 @@ class MaterializationServicePinningTest {
     }
 
     @Test
+    void ambiguousExecutionDoesNotReleaseOriginalSourceHolds() {
+        execution.failure = new IllegalStateException("execution outcome unknown");
+        assertThatThrownBy(() -> service(MaterializationTestFixtures.vector(MaterializationTestFixtures.source("orders")))
+                .create(command())).isSameAs(execution.failure);
+        var capability = authorizer.singleCapability();
+        assertThat(repository.findAttempt(capability.attempt()).orElseThrow().state())
+                .isEqualTo(org.pangrova.materialization.api.enums.AttemptState.QUARANTINED);
+        assertThat(pins.pinned()).hasSize(1);
+        assertThat(pins.released()).isEmpty();
+        assertThat(repository.sourcePins(capability.attempt())).hasSize(1)
+                .allSatisfy(pin -> assertThat(pin.state()).isEqualTo(PinState.ACQUIRED));
+    }
+
+    @Test
     void releaseFailureAfterPublicationIsReportedAndKeepsDurablePinsForRecovery() {
         SourceRef source = MaterializationTestFixtures.source("orders");
         pins.failUnpin(new IllegalStateException("tag release failed"));
@@ -212,14 +224,14 @@ class MaterializationServicePinningTest {
     }
 
     private MaterializationService service(SourceVector vector) {
-        DefinitionPlanner planner = request -> new PlannedDefinition(
+        DefinitionPlanner planner = MaterializationTestFixtures.testPlanner(request -> new PlannedDefinition(
                 MaterializationTestFixtures.binding(request.definitionSql()),
                 MaterializationTestFixtures.outputSchema(),
                 vector,
                 Set.of(),
                 MaterializationTestFixtures.policies(vector.snapshots().keySet()),
                 Set.of(RefreshKind.FULL),
-                org.pangrova.materialization.api.domain.PartitionAlignment.NONE);
+                org.pangrova.materialization.api.domain.PartitionAlignment.NONE));
         return new MaterializationService(new KernelPorts(
                 repository, new EmptyCatalog(), planner, execution, pins, authorizer,
                 runtime, runtime, verification -> {
@@ -229,10 +241,12 @@ class MaterializationServicePinningTest {
     private static final class RecordingExecution implements ExecutionEngine {
 
         private final List<ExecutionRequest> requests = new ArrayList<>();
+        private RuntimeException failure;
 
         @Override
         public ExecutionResult execute(ExecutionRequest request) {
             requests.add(request);
+            if (failure != null) throw failure;
             return new ExecutionResult(
                     MaterializationTestFixtures.evidence("pin-commit"), 2, "execution-1");
         }

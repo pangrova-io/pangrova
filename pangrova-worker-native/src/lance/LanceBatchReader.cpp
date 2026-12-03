@@ -3,7 +3,6 @@
 
 #include "lance/LanceBatchReader.h"
 
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -12,12 +11,12 @@
 
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
-#include <folly/ScopeGuard.h>
 
 #include "velox/vector/arrow/Bridge.h"
 
 #include "lance_c_ffi.h"
 #include "lance/LanceStorageContext.h"
+#include "engine/columnar/ArrowCData.h"
 #include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/observability/ColumnarReadMetrics.h"
 #include "velox/common/base/RuntimeMetrics.h"
@@ -46,7 +45,8 @@ void ensureLanceRuntime() {
 }
 
 facebook::velox::RowTypePtr readDatasetType(LanceCReader* reader) {
-  ArrowSchema schema{};
+  columnar::ArrowCData data;
+  auto& schema = data.schema;
   if (lance_ffi_reader_schema(reader, &schema) != 0) {
     const char* error = lance_ffi_last_error();
     throw std::runtime_error(
@@ -54,30 +54,20 @@ facebook::velox::RowTypePtr readDatasetType(LanceCReader* reader) {
         (error == nullptr ? "" : std::string(": ") + error));
   }
 
-  try {
-    auto imported = arrow::ImportSchema(&schema);
-    if (!imported.ok()) throw std::runtime_error(imported.status().ToString());
-    auto normalized = columnar::normalizeImportSchema(**imported);
-    if (!normalized.ok()) throw std::runtime_error(normalized.status().ToString());
-    auto exported = arrow::ExportSchema(**normalized, &schema);
-    if (!exported.ok()) throw std::runtime_error(exported.ToString());
-    auto type = facebook::velox::importFromArrow(schema);
-    if (schema.release != nullptr) {
-      schema.release(&schema);
-    }
-    auto rowType =
-        std::dynamic_pointer_cast<const facebook::velox::RowType>(type);
-    if (!rowType || rowType->size() == 0) {
-      throw std::runtime_error(
-          "LanceBatchReader: dataset schema must be a non-empty row");
-    }
-    return rowType;
-  } catch (...) {
-    if (schema.release != nullptr) {
-      schema.release(&schema);
-    }
-    throw;
+  auto imported = arrow::ImportSchema(&schema);
+  if (!imported.ok()) throw std::runtime_error(imported.status().ToString());
+  auto normalized = columnar::normalizeImportSchema(**imported);
+  if (!normalized.ok()) throw std::runtime_error(normalized.status().ToString());
+  auto exported = arrow::ExportSchema(**normalized, &schema);
+  if (!exported.ok()) throw std::runtime_error(exported.ToString());
+  auto type = facebook::velox::importFromArrow(schema);
+  auto rowType =
+      std::dynamic_pointer_cast<const facebook::velox::RowType>(type);
+  if (!rowType || rowType->size() == 0) {
+    throw std::runtime_error(
+        "LanceBatchReader: dataset schema must be a non-empty row");
   }
+  return rowType;
 }
 
 facebook::velox::RowTypePtr resolvePhysicalProjection(
@@ -175,8 +165,10 @@ LanceBatchReader::LanceBatchReader(
   columnar_pool_ = std::make_shared<memory::ColumnarMemoryPool>(pool->shared_from_this());
 
   LanceStorageContext storage(storageBinding);
-  lance_reader_handle_ = lance_ffi_reader_open(storage.get(), filePath.c_str(), version,
-      reinterpret_cast<const uint8_t*>(fileScanDetail.data()), fileScanDetail.size(), physicalFileSize);
+  lance_reader_handle_.reset(lance_ffi_reader_open(
+      storage.get(), filePath.c_str(), version,
+      reinterpret_cast<const uint8_t*>(fileScanDetail.data()),
+      fileScanDetail.size(), physicalFileSize));
   if (!lance_reader_handle_) {
     const char* err = lance_ffi_last_error();
     std::ostringstream msg;
@@ -188,14 +180,9 @@ LanceBatchReader::LanceBatchReader(
     throw std::runtime_error(msg.str());
   }
 
-  try {
-    output_type_ = resolvePhysicalProjection(
-        outputType, readDatasetType(lance_reader_handle_), projectedColumns, physicalFileSize > 0);
-  } catch (...) {
-    lance_ffi_reader_close(lance_reader_handle_);
-    lance_reader_handle_ = nullptr;
-    throw;
-  }
+  output_type_ = resolvePhysicalProjection(
+      outputType, readDatasetType(lance_reader_handle_.get()), projectedColumns,
+      physicalFileSize > 0);
 
   // Apply only the projection columns proven present in the physical schema.
   if (!projectedColumns.empty() || outputType->size() == 0) {
@@ -205,7 +192,7 @@ LanceBatchReader::LanceBatchReader(
       columnNames.push_back(output_type_->nameOf(index).c_str());
     }
     int32_t rc = lance_ffi_reader_set_projection(
-        lance_reader_handle_, columnNames.data(), columnNames.size());
+        lance_reader_handle_.get(), columnNames.data(), columnNames.size());
     if (rc != 0) {
       const char* err = lance_ffi_last_error();
       std::ostringstream msg;
@@ -213,27 +200,28 @@ LanceBatchReader::LanceBatchReader(
       if (err) {
         msg << ": " << err;
       }
-      lance_ffi_reader_close(lance_reader_handle_);
-      lance_reader_handle_ = nullptr;
       throw std::runtime_error(msg.str());
     }
   }
 }
 
+void LanceBatchReader::ReaderDeleter::operator()(LanceCReader* reader) const noexcept {
+  lance_ffi_reader_close(reader);
+}
+
 LanceBatchReader::~LanceBatchReader() {
-  if (lance_reader_handle_) {
-    lance_ffi_reader_close(lance_reader_handle_);
-    lance_reader_handle_ = nullptr;
-  }
+  lance_reader_handle_.reset();
 }
 
 bool LanceBatchReader::hasNext() const {
+  if (failure_) std::rethrow_exception(failure_);
   return !exhausted_;
 }
 
 uint64_t LanceBatchReader::lastBatchRowStart() const {
+  if (failure_) std::rethrow_exception(failure_);
   uint64_t position = 0;
-  if (lance_ffi_reader_last_batch_row_start(lance_reader_handle_, &position) != 0) {
+  if (lance_ffi_reader_last_batch_row_start(lance_reader_handle_.get(), &position) != 0) {
     const auto* error = lance_ffi_last_error();
     throw std::runtime_error(std::string("Physical file row position failed: ") +
         (error ? error : "missing FFI error"));
@@ -242,42 +230,55 @@ uint64_t LanceBatchReader::lastBatchRowStart() const {
 }
 
 facebook::velox::RowVectorPtr LanceBatchReader::next(uint64_t maxRows) {
-  if (exhausted_ || !lance_reader_handle_) {
-    return nullptr;
+  if (failure_) std::rethrow_exception(failure_);
+  if (exhausted_) return nullptr;
+  // The ABI validates this before any source work. Keep a bad batch-size
+  // request retryable, including after an earlier successful batch.
+  if (maxRows > PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS) {
+    throw std::runtime_error(
+        "max_rows exceeds the Lance FFI limit of " +
+        std::to_string(PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS));
   }
 
-  ArrowArray arrowArray;
-  ArrowSchema arrowSchema;
-  // Zero-initialize to ensure release callbacks are null if not populated.
-  std::memset(&arrowArray, 0, sizeof(ArrowArray));
-  std::memset(&arrowSchema, 0, sizeof(ArrowSchema));
-
-  int32_t rc = lance_ffi_reader_next(
-      lance_reader_handle_, &arrowArray, &arrowSchema, maxRows);
-
-  if (rc == 0) {
-    // End of dataset.
-    exhausted_ = true;
-    return nullptr;
-  }
-
-  if (rc < 0) {
-    const char* err = lance_ffi_last_error();
-    std::ostringstream msg;
-    msg << "LanceBatchReader: error reading next batch";
-    if (err) {
-      msg << ": " << err;
+  try {
+    columnar::ArrowCData data;
+    const int32_t rc = lance_ffi_reader_next(
+        lance_reader_handle_.get(), &data.array, &data.schema, maxRows);
+    if (rc == 0) {
+      exhausted_ = true;
+      return nullptr;
     }
-    throw std::runtime_error(msg.str());
-  }
+    if (rc != 1) {
+      const char* error = lance_ffi_last_error();
+      throw std::runtime_error(
+          std::string("LanceBatchReader: error reading next batch") +
+          (error == nullptr ? "" : std::string(": ") + error));
+    }
 
-  // rc == 1: batch produced. Import into Velox RowVector.
-  return importBatch(arrowArray, arrowSchema);
+    const auto emittedRows = data.array.length;
+    if (emittedRows <= 0 ||
+        static_cast<uint64_t>(emittedRows) > PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS ||
+        (maxRows != 0 && static_cast<uint64_t>(emittedRows) > maxRows)) {
+      throw std::runtime_error("Lance FFI successful batch violates the non-empty row bound");
+    }
+    // Rust has already consumed this batch. Import, normalization, layout,
+    // task allocator or final schema errors cannot be retried on this cursor.
+    auto rows = importBatch(data);
+    if (rows->size() != emittedRows) {
+      throw std::runtime_error("Lance Arrow import changed the emitted row count");
+    }
+    return rows;
+  } catch (...) {
+    failure_ = std::current_exception();
+    lance_reader_handle_.reset();
+    throw;
+  }
 }
 
 facebook::velox::RowVectorPtr LanceBatchReader::importBatch(
-    ArrowArray& arrowArray,
-    ArrowSchema& arrowSchema) {
+    columnar::ArrowCData& data) {
+  auto& arrowArray = data.array;
+  auto& arrowSchema = data.schema;
   auto imported = arrow::ImportRecordBatch(&arrowArray, &arrowSchema);
   if (!imported.ok()) throw std::runtime_error(imported.status().ToString());
   columnar::ColumnarImportUsage usage;
@@ -302,10 +303,6 @@ facebook::velox::RowVectorPtr LanceBatchReader::importBatch(
   if (!converted.ok()) throw std::runtime_error(converted.status().ToString());
   auto exported = arrow::ExportRecordBatch(**converted, &arrowArray, &arrowSchema);
   if (!exported.ok()) throw std::runtime_error(exported.ToString());
-  auto release = folly::makeGuard([&] {
-    if (arrowArray.release) arrowArray.release(&arrowArray);
-    if (arrowSchema.release) arrowSchema.release(&arrowSchema);
-  });
   // Ownership must transfer on entry, including a failing task allocation.
   auto baseVector = facebook::velox::importFromArrowAsOwner(
       arrowSchema, arrowArray, pool_);

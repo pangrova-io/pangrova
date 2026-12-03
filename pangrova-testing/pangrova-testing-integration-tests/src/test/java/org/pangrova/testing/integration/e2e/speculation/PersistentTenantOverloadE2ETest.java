@@ -754,10 +754,11 @@ class PersistentTenantOverloadE2ETest extends ContainerTestBase {
         long ready = System.nanoTime();
         var timing = consumeAndDrain(client, query, endpoint, workload.expected(), deadline);
         LOG.info("event=tenant_arrival result=drained workload={} submitUs={} queueUs={} readyUs={} "
-                        + "firstRowUs={} eofUs={} drainUs={}",
+                        + "firstRowUs={} lastRowUs={} eofUs={} drainUs={}",
                 workload.name(), micros(submitted, scheduled), micros(started, scheduled),
                 micros(ready, scheduled), micros(timing.firstRow(), scheduled),
-                micros(timing.eof(), scheduled), micros(System.nanoTime(), scheduled));
+                micros(timing.lastRow(), scheduled), micros(timing.eof(), scheduled),
+                micros(timing.drained(), scheduled));
         return true;
     }
 

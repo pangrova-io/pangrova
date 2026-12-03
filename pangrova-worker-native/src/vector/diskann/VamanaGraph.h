@@ -16,6 +16,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <span>
 #include <optional>
 #include <string>
 #include <vector>
@@ -33,6 +35,21 @@ struct VamanaConfig {
   int64_t beamWidth = 4;
   int64_t dimension = 0;
   int64_t numVectors = 0;
+};
+
+/** Immutable graph/PQ representation keeps its v2 persisted resident layout.
+ * Construction scratch belongs to the existing live owner; the complete
+ * resident graph and retained source footprint are admitted before build.
+ */
+struct VamanaBuildContext {
+  resource::OwnerMemoryResource& scratch;
+  std::function<void()> checkpoint;
+  uint64_t memoryGrantBytes = std::numeric_limits<uint64_t>::max();
+  uint64_t retainedInputBytes = 0;
+
+  static VamanaBuildContext standalone() {
+    return {resource::standaloneHeapResource(), [] {}};
+  }
 };
 
 struct NeighborEntry {
@@ -70,13 +87,21 @@ class VamanaIndex {
   VamanaIndex(const VamanaIndex&) = delete;
   VamanaIndex& operator=(const VamanaIndex&) = delete;
 
-  void build(const float* vectors, int64_t numVectors, int64_t dimension);
+  /** Conservative pre-admission bound, including retained inputs and temporary
+   * construction work. This is not a measured peak usage counter. */
+  static uint64_t estimatePeakBuildBytes(
+      int64_t numVectors, int64_t dimension, const VamanaConfig& config,
+      uint64_t retainedInputBytes);
+  void build(const float* vectors, int64_t numVectors, int64_t dimension,
+             const VamanaBuildContext& context = VamanaBuildContext::standalone());
 
-  std::vector<SearchResult> search(
+  /** Bounded PQ candidates in distance/node order under the caller's live memory and cancellation. */
+  pangrova::resource::OwnerVector<SearchResult> searchCandidates(
       const float* query,
-      int64_t topK,
-      int64_t beamWidth = 0,
-      int64_t searchListSize = 0) const;
+      uint64_t candidate_limit,
+      uint64_t max_expanded,
+      pangrova::resource::OwnerMemoryResource& resource,
+      const std::function<void()>& checkpoint) const;
 
   /**
    * Visits nodes in the genuine PQ-guided graph walk. The visitor decides
@@ -92,13 +117,16 @@ class VamanaIndex {
       const std::function<void()>& checkpoint,
       const std::function<void(int64_t, float)>& visitor) const;
 
-  /** Reads the immutable graph's declared process-resident footprint. */
+  /** Reads the immutable graph's load reservation (declared resident
+   * footprint plus temporary full-reachability verification).
+   * The validation scratch is released before the graph enters the cache. */
   static std::optional<uint64_t> residentBytesFromDisk(
       const std::string& path, int64_t expectedDimension);
 
   /** Loads only when every resident allocation fits inside maxResidentBytes. */
   bool loadFromDisk(const std::string& path, uint64_t maxResidentBytes);
-  bool saveToDisk(const std::string& path) const;
+  bool saveToDisk(const std::string& path,
+                  const std::function<void()>& checkpoint = [] {}) const;
 
   // Read a full-precision vector from the companion .vecs file on SSD.
   // Returns true if the vector was successfully read into buffer.
@@ -112,12 +140,20 @@ class VamanaIndex {
   uint64_t memoryBytes() const;
 
  private:
-  void buildVamanaGraph(const float* vectors);
-  void selectMedoid(const float* vectors);
+  void buildVamanaGraph(const float* vectors, const VamanaBuildContext& context);
+  void selectMedoid(const float* vectors, const VamanaBuildContext& context);
   void robustPrune(
-      int64_t nodeId, std::vector<NeighborEntry>& candidates,
-      double alpha, int64_t maxDegree, const float* vectors);
-  void buildPQCodebooks(const float* vectors);
+      int64_t nodeId, std::span<NeighborEntry> candidates,
+      double alpha, int64_t maxDegree, const float* vectors,
+      const std::function<void()>& checkpoint);
+  void buildPQCodebooks(const float* vectors, const VamanaBuildContext& context);
+  // New builds retain one protected medoid traversal tree and connect
+  // otherwise unreachable components without exceeding maxDegree.
+  void repairReachability(const float* vectors, const VamanaBuildContext& context);
+  bool hasCompleteReachability(resource::OwnerMemoryResource& owner,
+                               const std::function<void()>& checkpoint) const;
+  static uint64_t reachabilityScratchBytes(uint64_t count);
+  static float finiteGraphDistance(const float* left, const float* right, size_t dimension);
   float computePQDistance(const uint8_t* pqCode, const float* query) const;
 
   VamanaConfig config_;

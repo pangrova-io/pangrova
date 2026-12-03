@@ -5,10 +5,10 @@
 #include "capabilities/artifact/ArtifactRetrievalPlanner.h"
 
 #include <algorithm>
-#include <bit>
+#include <array>
 #include <cmath>
-#include <fstream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
@@ -17,6 +17,7 @@
 
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/ArtifactVectorSearch.h"
+#include "capabilities/artifact/VectorCandidateRescorer.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "substrait/algebra.pb.h"
@@ -25,7 +26,6 @@
 #include "indexing/text/bm25/Bm25CorpusStatsCache.h"
 #include "indexing/text/bm25/Bm25SegmentCache.h"
 #include "vector/VectorDistance.h"
-#include "vector/VectorTopKHeap.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"
 
@@ -355,41 +355,52 @@ Bm25Artifacts buildBm25Artifacts(
   return result;
 }
 
-std::vector<float> readRawVector(
-    std::ifstream& input,
-    int64_t node_id,
-    int64_t dimension) {
-  if (node_id < 0 || dimension <= 0 ||
-      static_cast<uint64_t>(node_id) >
-          std::numeric_limits<uint64_t>::max() /
-              static_cast<uint64_t>(dimension) / sizeof(float)) {
-    return {};
-  }
-  const uint64_t offset = static_cast<uint64_t>(node_id) *
-      static_cast<uint64_t>(dimension) * sizeof(float);
-  input.clear();
-  input.seekg(static_cast<std::streamoff>(offset));
-  if (!input) {
-    return {};
-  }
-  std::vector<float> result(static_cast<size_t>(dimension));
-  std::array<unsigned char, sizeof(uint32_t)> bytes{};
-  for (float& value : result) {
-    input.read(reinterpret_cast<char*>(bytes.data()), bytes.size());
-    if (!input) {
-      return {};
+
+// Group only the exact source bound to this retrieval node. Other join leaves
+// keep their own scans. Validate every range before materializing any object.
+std::vector<std::vector<size_t>> sourceRanges(const std::vector<split::SplitConfig>& splits) {
+  std::unordered_map<std::string, size_t> byObject;
+  std::vector<std::vector<size_t>> groups;
+  for (size_t i = 0; i < splits.size(); ++i) {
+    const auto& split = splits[i];
+    if (split.data_object_id.empty() || split.start_offset < 0 || split.length < 0 ||
+        (split.length == 0 && split.start_offset != 0) || split.start_offset > INT64_MAX - split.length) {
+      throw std::runtime_error("Invalid artifact source object or byte range");
     }
-    uint32_t bits = 0;
-    for (size_t byte = 0; byte < bytes.size(); ++byte) {
-      bits |= static_cast<uint32_t>(bytes[byte]) << (byte * 8);
-    }
-    value = std::bit_cast<float>(bits);
-    if (!std::isfinite(value)) {
-      return {};
+    auto [group, inserted] = byObject.emplace(split.data_object_id, groups.size());
+    if (inserted) groups.emplace_back();
+    groups[group->second].push_back(i);
+  }
+  for (auto& ranges : groups) {
+    if (ranges.size() < 2) continue;
+    std::sort(ranges.begin(), ranges.end(), [&](size_t a, size_t b) {
+      return splits[a].start_offset < splits[b].start_offset;
+    });
+    const auto& first = splits[ranges.front()];
+    int64_t end = 0;
+    const auto fileSize = first.iceberg ? first.iceberg->data_file_size_bytes : 0;
+    std::unordered_set<std::string> splitIds;
+    for (auto i : ranges) {
+      const auto& row = splits[i];
+      const auto rowSize = row.iceberg ? row.iceberg->data_file_size_bytes : 0;
+      if (row.split_id.empty() || !splitIds.emplace(row.split_id).second ||
+          rowSize != fileSize || (fileSize > 0 && row.start_offset + row.length > fileSize) ||
+          row.length == 0 || row.start_offset < end || row.file_format != split::FileFormatType::PARQUET ||
+          row.file_path.empty() || row.file_path != first.file_path || row.connector_id != first.connector_id) {
+        throw std::runtime_error("Repeated artifact source requires disjoint ranges of one Parquet object");
+      }
+      end = row.start_offset + row.length;
     }
   }
-  return result;
+  return groups;
 }
+
+void shareCandidates(std::vector<split::SplitConfig>& splits, const std::vector<size_t>& ranges,
+    std::vector<uint64_t> positions, std::optional<split::RetrievalCandidateRows::Scores> scores = std::nullopt) {
+  auto selected = std::make_shared<const split::RetrievalCandidateRows>(std::move(positions), std::move(scores));
+  for (auto index : ranges) splits[index].retrieval_candidates = selected;
+}
+
 
 }  // namespace
 
@@ -400,7 +411,9 @@ ArtifactRetrievalPlanner::prepare(
         operator_bindings,
     const std::vector<split::SplitConfig>& splits,
     uint64_t max_object_store_read_bytes,
-    std::shared_ptr<resource::TaskObjectReadBudget> task_budget) {
+    std::shared_ptr<resource::TaskObjectReadBudget> task_budget,
+    const ScratchOwner& scratchOwner,
+    const std::function<void()>& checkpoint) {
   pangrova::plan::validateSubstraitVersion(plan);
   auto preparation = std::make_shared<ArtifactRetrievalPreparation>();
 
@@ -493,7 +506,13 @@ ArtifactRetrievalPlanner::prepare(
       // and hydration. Early unfiltered pruning would change SQL semantics.
       continue;
     }
-    auto node_splits = splits;
+    std::vector<split::SplitConfig> node_splits;
+    for (const auto& split : splits) {
+      if (split.table_name == artifact.source_id() && split.source_snapshot == artifact.source_snapshot()) {
+        node_splits.push_back(split);
+      }
+    }
+    const auto groups = sourceRanges(node_splits);
 
     if (bm25) {
       if (detail.invocation().options_size() != 4 ||
@@ -518,11 +537,13 @@ ArtifactRetrievalPlanner::prepare(
             "BM25 corpus statistics differ from their immutable binding");
       }
       auto& bundles = bm25_artifacts.bundles;
-      for (auto& split : node_splits) {
-        if (split.table_name != artifact.source_id() ||
-            split.source_snapshot != artifact.source_snapshot()) {
-          continue;
-        }
+      std::optional<text::bm25::Bm25PreparedQuery> prepared_query;
+      if (bundles.size() > 1) {
+        prepared_query.emplace(text::bm25::Bm25PreparedQuery::prepare(
+            query.tokens, query.k1, query.b, corpus_stats));
+      }
+      for (const auto& ranges : groups) {
+        const auto& split = node_splits[ranges.front()];
         auto bundle_it = bundles.find(split.data_object_id);
         if (bundle_it == bundles.end()) {
           throw std::runtime_error(
@@ -548,40 +569,23 @@ ArtifactRetrievalPlanner::prepare(
         }
         auto row_positions = RowLocatorSidecar::readPhysicalRowPositions(
             locators.local_path, bundle.locators->row_count());
-        if (row_positions.size() != segment->documentCount()) {
-          throw std::runtime_error(
-              "BM25 row locator count differs from document count");
-        }
-        std::unordered_set<uint64_t> unique_positions;
-        for (uint64_t position : row_positions) {
-          if (!unique_positions.emplace(position).second) {
-            throw std::runtime_error("BM25 row locators are not unique");
-          }
-        }
-
-        auto candidates = segment->search(
-            query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
-            *corpus_stats);
-        split.row_position_filter_enabled = true;
-        split.materialized_retrieval_score_enabled = true;
-        split.row_position_allowlist.clear();
-        split.materialized_retrieval_scores.clear();
-        split.row_position_allowlist.reserve(candidates.size());
-        split.materialized_retrieval_scores.reserve(candidates.size());
+        auto candidates = prepared_query
+            ? segment->searchPhysicalRows(
+                *prepared_query, detail.exact_rescore_limit(), row_positions)
+            : segment->searchPhysicalRows(
+                query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
+                *corpus_stats, row_positions);
+        std::vector<uint64_t> positions;
+        split::RetrievalCandidateRows::Scores scores;
+        positions.reserve(candidates.size());
+        scores.reserve(candidates.size());
         for (const auto& candidate : candidates) {
-          if (candidate.document >= row_positions.size()) {
-            throw std::runtime_error("BM25 candidate has no row locator");
-          }
-          uint64_t position = row_positions[candidate.document];
-          split.row_position_allowlist.push_back(position);
-          if (!split.materialized_retrieval_scores.emplace(
-                  position, candidate.score).second) {
-            throw std::runtime_error("BM25 candidate row locator is duplicated");
-          }
+          if (candidate.document >= row_positions.size()) throw std::runtime_error("BM25 candidate has no row locator");
+          auto position = row_positions[candidate.document];
+          positions.push_back(position);
+          scores.emplace(position, candidate.score);
         }
-        std::sort(
-            split.row_position_allowlist.begin(),
-            split.row_position_allowlist.end());
+        shareCandidates(node_splits, ranges, std::move(positions), std::move(scores));
         preparation->leases.push_back(std::move(postings));
         preparation->leases.push_back(std::move(locators));
         bundles.erase(bundle_it);
@@ -627,22 +631,8 @@ ArtifactRetrievalPlanner::prepare(
         : requireArtifactMetric(artifact, detail.invocation());
     auto bundles = buildVectorBundles(artifact, index_role);
 
-    std::unordered_map<std::string, std::vector<uint64_t>> diskann_positions;
-    for (auto& split : node_splits) {
-      if (split.table_name != artifact.source_id() ||
-          split.source_snapshot != artifact.source_snapshot()) {
-        continue;
-      }
-      if (diskann) {
-        auto previous = diskann_positions.find(split.data_object_id);
-        if (previous != diskann_positions.end()) {
-          // Multiple non-overlapping source ranges share one physical graph,
-          // raw object and locator domain; do not materialize/search it twice.
-          split.row_position_filter_enabled = true;
-          split.row_position_allowlist = previous->second;
-          continue;
-        }
-      }
+    for (const auto& ranges : groups) {
+      const auto& split = node_splits[ranges.front()];
       auto bundle_it = bundles.find(split.data_object_id);
       if (bundle_it == bundles.end()) {
         throw std::runtime_error(
@@ -650,25 +640,31 @@ ArtifactRetrievalPlanner::prepare(
       }
       const auto& bundle = bundle_it->second;
       if (diskann) {
+        if (!scratchOwner || !checkpoint) {
+          throw std::runtime_error("DiskANN preparation requires an admitted scratch owner and liveness");
+        }
+        checkpoint();
         const std::array<proto::ArtifactObject, 3> objects{
             *bundle.graph, *bundle.vectors, *bundle.locators};
-        auto owner = std::make_shared<ArtifactVectorSearch>(objects, dimension,
-            max_object_store_read_bytes - preparation->downloaded_bytes,
-            pangrova::resource::standaloneHeapResource(), [] {}, task_budget);
-        auto positions = owner->searchUnfiltered(query, detail.candidate_limit(),
-            detail.exact_rescore_limit(), search_parameter, [] {});
-        split.row_position_filter_enabled = true;
-        split.row_position_allowlist.assign(positions.begin(), positions.end());
-        std::sort(split.row_position_allowlist.begin(), split.row_position_allowlist.end());
-        preparation->downloaded_bytes += owner->downloadedBytes();
-        for (const auto& lease : owner->materializedObjects()) {
+        ArtifactVectorSearch owner(objects, dimension,
+            max_object_store_read_bytes - std::min(max_object_store_read_bytes, preparation->downloaded_bytes),
+            scratchOwner(), checkpoint, task_budget, ArtifactVectorSearch::LocatorMode::UNFILTERED);
+        auto positions = owner.searchUnfiltered(query, detail.candidate_limit(),
+            detail.exact_rescore_limit(), search_parameter, checkpoint);
+        shareCandidates(node_splits, ranges, std::vector<uint64_t>(positions.begin(), positions.end()));
+        preparation->downloaded_bytes += owner.downloadedBytes();
+        for (const auto& lease : owner.materializedObjects()) {
           preparation->leases.push_back(lease);  // The same real cache pin, not another download.
         }
-        diskann_positions.emplace(split.data_object_id, split.row_position_allowlist);
-        preparation->vector_search_owners.push_back(std::move(owner));
+        // The leases retain only immutable cache files. Do not export search
+        // scratch or pin a parsed graph across the execution lifetime.
         bundles.erase(bundle_it);
         continue;
       }
+      if (!scratchOwner || !checkpoint) {
+        throw std::runtime_error("ANN exact rescore requires an admitted scratch owner and liveness");
+      }
+      checkpoint();
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
       auto graph = ImmutableArtifactCache::instance().materialize(
@@ -721,55 +717,14 @@ ArtifactRetrievalPlanner::prepare(
           candidate_nodes.push_back(candidate.node_id);
         }
       }
-      const uint64_t expected_vector_bytes =
-          static_cast<uint64_t>(node_count) *
-          static_cast<uint64_t>(dimension) * sizeof(float);
-      if (vectors.size_bytes != expected_vector_bytes) {
-        throw std::runtime_error("ANN raw vector object has an invalid size");
-      }
-      auto row_positions = RowLocatorSidecar::readPhysicalRowPositions(
-          locators.local_path, bundle.locators->row_count());
-      if (row_positions.size() != static_cast<size_t>(node_count)) {
-        throw std::runtime_error("ANN row locator count differs from index nodes");
-      }
-      std::unordered_set<uint64_t> unique_positions;
-      for (uint64_t position : row_positions) {
-        if (!unique_positions.emplace(position).second) {
-          throw std::runtime_error("ANN row locators are not unique");
-        }
-      }
-
-      auto raw_input = std::make_shared<std::ifstream>(
-          vectors.local_path, std::ios::binary);
-      if (!*raw_input) {
-        throw std::runtime_error("Cannot open cached ANN raw vectors");
-      }
-      vector::VectorTopKHeap exact(detail.exact_rescore_limit());
-      for (int64_t node : candidate_nodes) {
-        auto value = readRawVector(*raw_input, node, dimension);
-        if (value.empty()) {
-          throw std::runtime_error(
-              "ANN full-precision rescore could not read a candidate vector");
-        }
-        exact.push(
-            node, vector::metricDistance(
-                metric, query.data(), value.data(), static_cast<size_t>(dimension)));
-      }
-      auto candidates = exact.drainSorted();
-      split.row_position_filter_enabled = true;
-      split.row_position_allowlist.clear();
-      split.row_position_allowlist.reserve(candidates.size());
-      for (const auto& candidate : candidates) {
-        if (candidate.rowId < 0 ||
-            static_cast<size_t>(candidate.rowId) >= row_positions.size()) {
-          throw std::runtime_error("ANN candidate node has no row locator");
-        }
-        split.row_position_allowlist.push_back(
-            row_positions[static_cast<size_t>(candidate.rowId)]);
-      }
-      std::sort(
-          split.row_position_allowlist.begin(),
-          split.row_position_allowlist.end());
+      auto candidates = VectorCandidateRescorer::select(
+          vectors.local_path, locators.local_path, static_cast<uint64_t>(node_count),
+          vectors.size_bytes, candidate_nodes, query, metric, detail.exact_rescore_limit(),
+          scratchOwner(), checkpoint);
+      std::vector<uint64_t> positions;
+      positions.reserve(candidates.size());
+      for (const auto& candidate : candidates) positions.push_back(static_cast<uint64_t>(candidate.rowId));
+      shareCandidates(node_splits, ranges, std::move(positions));
       preparation->leases.push_back(std::move(graph));
       preparation->leases.push_back(std::move(vectors));
       preparation->leases.push_back(std::move(locators));

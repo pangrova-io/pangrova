@@ -61,7 +61,8 @@ public final class ShuffleReadComparison {
     }
 
     private static void readSample(ActualShuffleService service, RemoteShuffleClientPool pool,
-            ActualShuffleService.ReadBinding binding, boolean baseline, int pair, int order, long expectedBytes) {
+            ActualShuffleService.DelegatedShuffleRead binding, boolean baseline, int pair, int order,
+            long expectedBytes) {
         var relay = service.wire(0);
         relay.requests.clear();
         relay.responses.clear();

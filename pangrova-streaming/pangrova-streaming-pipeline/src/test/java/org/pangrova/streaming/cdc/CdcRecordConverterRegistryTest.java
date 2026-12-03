@@ -13,6 +13,10 @@
  */
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.streaming.api.source.SourceRecord;
+
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
@@ -131,15 +135,15 @@ class CdcRecordConverterRegistryTest {
             }
 
             @Override
-            public CdcEnvelope deserialize(byte[] payload) {
-                return new CdcEnvelope(
+            public CdcDecodedRecord decode(SourceRecord record) {
+                return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(
                         CdcOperation.INSERT,
                         "test-table",
                         null,
                         CdcRow.of(Map.of()),
-                        Instant.now(),
+                        java.util.Optional.of(Instant.now()),
                         0,
-                        Map.of());
+                        Map.of())));
             }
         };
     }

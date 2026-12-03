@@ -5,6 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.format.json.SourceEventTime;
+import java.util.Optional;
+import java.util.List;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
@@ -47,10 +52,10 @@ public final class MaxwellJsonConverter implements CdcRecordConverter {
     }
 
     @Override
-    public CdcEnvelope deserialize(byte[] payload) {
+    public CdcDecodedRecord decode(SourceRecord record) {
         try {
-            JsonNode root = objectMapper.readTree(payload);
-            return buildEnvelope(root);
+            JsonNode root = objectMapper.readTree(record.value());
+            return CdcDecodedRecord.data(List.of(buildEnvelope(root)));
         } catch (CdcRecordConversionException e) {
             throw e;
         } catch (Exception e) {
@@ -72,21 +77,16 @@ public final class MaxwellJsonConverter implements CdcRecordConverter {
         String tableName = database.isEmpty() ? table : database + "." + table;
 
         CdcRow after = (op == CdcOperation.DELETE)
-                ? null : CdcRowParser.toCdcRow(root.get("data"));
-        CdcRow before = (op == CdcOperation.DELETE)
-                ? CdcRowParser.toCdcRow(root.get("data"))
-                : CdcRowParser.toCdcRow(root.get("old"));
+                ? null : CdcRowParser.requireRow(root.get("data"), "after");
+        CdcRow before = switch (op) {
+            case INSERT -> null;
+            case DELETE -> CdcRowParser.requireRow(root.get("data"), "before");
+            case UPDATE -> CdcRowParser.restoreBefore(after, root.get("old"));
+        };
 
-        Instant eventTime = extractEventTime(root);
+        Optional<Instant> eventTime = SourceEventTime.seconds(root.get("ts"));
         Map<String, String> sourceInfo = Map.of("database", database, "table", table);
         return new CdcEnvelope(op, tableName, before, after, eventTime, 0, sourceInfo);
-    }
-
-    private static Instant extractEventTime(JsonNode root) {
-        JsonNode tsNode = root.get("ts");
-        return (tsNode != null && !tsNode.isNull())
-                ? Instant.ofEpochSecond(tsNode.asLong())
-                : Instant.EPOCH;
     }
 
     private CdcOperation mapOp(String type) {

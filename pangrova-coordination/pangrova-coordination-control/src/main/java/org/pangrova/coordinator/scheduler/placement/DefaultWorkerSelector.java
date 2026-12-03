@@ -124,6 +124,14 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     }
 
     @Override
+    public WorkerInfo selectMatching(String tenantId, java.util.function.Predicate<WorkerInfo> requirement) {
+        var candidates = workerManager.getActiveWorkers().stream().filter(requirement).toList();
+        return taskScheduler.selectWorkerForTenant(MIN_TASK_MEMORY_BYTES, candidates, tenantId)
+                .orElseThrow(() -> new NoAvailableWorkerException(
+                        "No eligible Worker advertises the required capability"));
+    }
+
+    @Override
     public WorkerSelector bindStagePlacement(String tenantId) {
         return new DefaultWorkerSelector(workerManager, taskScheduler.bindTenant(tenantId),
                 cacheAffinityAssigner, spillBudget, embeddingModelRegistry, localPlacementLoad,

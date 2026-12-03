@@ -19,7 +19,7 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -46,10 +46,10 @@ class PlanningDerivedReadIntegrationTest extends ContainerTestBase {
                     new ConnectorTableMetadata.Column("id_sum", PangrovaType.BIGINT));
             var metadata = new ConnectorTableMetadata(new SchemaTableName("db", "summary"),
                     List.of("record_count", "id_sum"), columns, Map.of());
-            var derived = new ConnectorReadBinding(new DerivedHandle(definition),
+            var derived = new ConnectorReadSelection(new DerivedHandle(definition),
                     new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
                     TableStatistics.UNKNOWN, ReadSnapshotState.METADATA,
-                    OptionalLong.empty(), selected.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty());
+                    OptionalLong.empty(), selected.sourceIdentity(), java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
             var root = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false, false);
             var catalog = root.add("bound", new org.apache.calcite.schema.impl.AbstractSchema());
             var schema = catalog.add("db", new org.apache.calcite.schema.impl.AbstractSchema());
@@ -62,7 +62,7 @@ class PlanningDerivedReadIntegrationTest extends ContainerTestBase {
                     .isNull();
             assertThat(resolved.unwrap(MetadataResolvedTable.class)).isSameAs(resolved);
             assertThat(lookups).hasValue(0);
-            assertThat(resolved.unwrap(ConnectorReadBinding.class)).isSameAs(derived);
+            assertThat(resolved.unwrap(ConnectorReadSelection.class)).isSameAs(derived);
             assertThat(lookups).hasValue(1);
             schema.add("summary", resolved);
             var plan = new PangrovaPlanner(root, List.of("bound", "db"))

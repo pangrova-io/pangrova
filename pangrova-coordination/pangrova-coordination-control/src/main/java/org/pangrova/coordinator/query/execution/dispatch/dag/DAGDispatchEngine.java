@@ -167,7 +167,12 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         var scope = lifecycle.queryContext(session.queryId());
         var filters = scope == null || scope.writeConfig() != null ? List.<BuildFilterGate>of()
                 : BuildFilterGate.forLiveQuery(dag);
-        DAGExecutionState state = DAGExecutionState.create(new StageExecutionContext.Live(session), dag,
+        var live = scope != null && scope.materializationScan().isPresent()
+                ? scope.execution() : new StageExecutionContext.Live(session);
+        if (!(live instanceof StageExecutionContext.Live actual) || !actual.session().equals(session)) {
+            throw new IllegalStateException("Live DAG scope differs from its actual query session");
+        }
+        DAGExecutionState state = DAGExecutionState.create(live, dag,
                 compiler, pipelineConfig.localShuffle() && !dag.stageEdges().isEmpty()
                         ? new org.pangrova.coordinator.scheduler.placement.LocalShufflePlacement(workerSelector)
                         : workerSelector, null, resultReadySink, filters);
@@ -530,6 +535,11 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 && context.retrievalArtifacts().isEmpty();
     }
 
+    private static java.util.Optional<org.pangrova.execution.authority.MaterializationScanScope> materializationScan(
+            QueryExecutionScope context) {
+        return context == null ? java.util.Optional.empty() : context.materializationScan();
+    }
+
     private PreparedStage prepareStage(Stage stage, DAGExecutionState state, int generation,
             QueryStageObservations observations) {
         if (state.durable() != null) {
@@ -550,7 +560,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         boolean outputStage = state.dag().findDownstreamEdge(plan.stageId()) == null;
         List<String> visibleColumns = queryContext == null ? List.of() : queryContext.preOptColumnNames();
         var compiled = measureDispatchWork(observations, plan.stageId(), generation, DispatchPhase.SERIALIZE_PLAN,
-                () -> state.compilePlan(plan, visibleColumns), null);
+                () -> state.compilePlan(plan, visibleColumns, queryContext), null);
         if (queryContext != null && !queryContext.retrievalArtifacts().isEmpty()) {
             LOG.info("event=retrieval_stage_hints queryId={} stageId={} hints={}",
                     state.queryId(), plan.stageId(), compiled.retrievalTopKHints().stream()
@@ -564,7 +574,8 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                         queryContext == null ? Map.of() : queryContext.snapshotOverrides(),
                         queryContext == null || queryContext.writeConfig() == null
                                 ? null : queryContext.writeConfig().writeMode(), state.filterForProbe(plan.stageId()),
-                        allowsRanges ? FileGranularity.BYTE_RANGES : FileGranularity.WHOLE_OBJECT),
+                        allowsRanges ? FileGranularity.BYTE_RANGES : FileGranularity.WHOLE_OBJECT,
+                        materializationScan(queryContext)),
                 result -> result.splits().size());
         List<QuerySplit> splits = fetched.splits();
         long planEpoch = Math.addExact(generation, 1L);

@@ -134,9 +134,18 @@ class ResultFlightStreamTest : public ::testing::Test {
     facebook::velox::test::VectorMaker maker(pool_.get());
     auto rows = maker.rowVector({"__column_0"},
         {maker.flatVector<int64_t>(std::vector<int64_t>{value})});
-    ResultPayloadProducer producer(canonical(), info.wire_schema, {}, allocator_, info.ownership);
-    ARROW_ASSIGN_OR_RAISE(auto frames, producer.prepare(rows, {}));
-    return info.queue->tryPush(frames.front());
+    ResultPayloadProducer producer(canonical(), info.wire_schema, {}, allocator_, info.ownership,
+        info.queue->windowBytes());
+    // The stage helper accepts the same deferred source API as a real Driver.
+    // Use the known one-row wire size so small test frames can coexist in the window.
+    ARROW_ASSIGN_OR_RAISE(auto probe, producer.source(rows, {}));
+    ARROW_ASSIGN_OR_RAISE(auto measured, probe(producer.maximumFrameBytes()));
+    const auto grant = measured.frame.wireBytes();
+    measured.frame = {};
+    probe = {};
+    ARROW_ASSIGN_OR_RAISE(auto source, producer.source(rows, {}));
+    ARROW_RETURN_NOT_OK(info.queue->submit(grant, std::move(source), [](const auto&) {}));
+    return true;
   }
 
   void prepareRunner(std::vector<RowVectorPtr> values, bool pause, int64_t windowBytes = 1024 * 1024) {
@@ -322,12 +331,20 @@ TEST_F(ResultFlightStreamTest, ActualRunnerKeepsLogicalWireNamesRequiredFlagsAnd
 }
 
 TEST_F(ResultFlightStreamTest, FullQueueSuspendsRealDriverUntilTransportReleasesCredit) {
-  prepareRunner(rowBatches({{41}, {42}, {43}}), false, 1);
+  auto probeInfo = registration();
+  ResultPayloadProducer probe(canonical(), probeInfo.wire_schema, {}, allocator_, probeInfo.ownership);
+  auto measure = probe.source(rowBatches({{41}}).front(), {}).ValueOrDie();
+  auto measured = measure(probe.maximumFrameBytes()).ValueOrDie();
+  ASSERT_TRUE(measured.finished);
+  const auto window = measured.frame.wireBytes();
+  measured.frame = {};
+  measure = {};
+  prepareRunner(rowBatches({{41}, {42}, {43}}), false, window);
   auto completion = runner_->startAsync().via(pangrova::jni::globalExecutor().get());
   const auto info = FlightResultServer::lookupTaskOutputInfo(task_id_);
   ASSERT_TRUE(info.has_value());
   ASSERT_TRUE(awaitActual([&] {
-    return info->queue->retainedBytes() > 1 && info->ownership->evidence().retained_batch_owners == 2;
+    return info->queue->retainedBytes() == window && info->ownership->evidence().retained_batch_owners == 2;
   }));
   open(info->authority);
   ASSERT_NE(reader_, nullptr);
@@ -357,25 +374,30 @@ TEST_F(ResultFlightStreamTest, FullQueueSuspendsRealDriverUntilTransportReleases
   EXPECT_TRUE(runner_->resultDrainEvidence().drained());
 }
 
-TEST_F(ResultFlightStreamTest, ProducerSplitsOverCeilingWithoutPublishingPartialInvalidBatches) {
+TEST_F(ResultFlightStreamTest, ProducerSplitsOverCeilingAndRejectsOversizedSingleRow) {
   auto info = registration();
   const auto longInput = rowBatches({std::vector<int64_t>(128, 123)});
   const auto one = rowBatches({{7}});
   ResultPayloadProducer probe(canonical(), info.wire_schema, {}, allocator_, info.ownership);
-  auto measured = probe.prepare(one.front(), {}).ValueOrDie();
-  auto options = arrow::ipc::IpcWriteOptions::Defaults();
-  const int64_t ceiling = arrow::ipc::GetPayloadSize(measured.front().flightPayload().ipc_message, options);
-  measured.clear();
+  auto measure = probe.source(one.front(), {}).ValueOrDie();
+  const auto ceiling = measure(probe.maximumFrameBytes()).ValueOrDie().frame.wireBytes();
+  measure = {};
   ResultPayloadProducer bounded(canonical(), info.wire_schema, {}, allocator_, info.ownership, ceiling * 2);
-  auto frames = bounded.prepare(longInput.front(), {}).ValueOrDie();
-  ASSERT_GT(frames.size(), 1);
-  for (const auto& frame : frames) {
-    EXPECT_LE(arrow::ipc::GetPayloadSize(frame.flightPayload().ipc_message, options), ceiling * 2);
+  auto source = bounded.source(longInput.front(), {}).ValueOrDie();
+  size_t frames = 0;
+  bool done = false;
+  while (!done) {
+    auto step = source(bounded.maximumFrameBytes()).ValueOrDie();
+    ++frames;
+    EXPECT_LE(step.frame.wireBytes(), ceiling * 2);
+    done = step.finished;
   }
-  frames.clear();
+  EXPECT_GT(frames, 1);
+  source = {};
   ResultPayloadProducer unfit(canonical(), info.wire_schema, {}, allocator_, info.ownership, ceiling - 1);
-  auto rejected = unfit.prepare(one.front(), {});
-  EXPECT_TRUE(rejected.status().IsCapacityError());
+  auto rejected = unfit.source(one.front(), {}).ValueOrDie();
+  EXPECT_TRUE(rejected(unfit.maximumFrameBytes()).status().IsCapacityError());
+  rejected = {};
   EXPECT_EQ(info.queue->retainedBytes(), 0);
   EXPECT_EQ(info.ownership->evidence().retained_batch_owners, 0u);
 }
@@ -393,8 +415,9 @@ TEST_F(ResultFlightStreamTest, LaterNullInRequiredBatchProducesNoPayload) {
   facebook::velox::test::VectorMaker maker(pool_.get());
   auto rows = maker.rowVector({"__column_0"}, {maker.flatVectorNullable<int64_t>({42, std::nullopt})});
   ResultPayloadProducer producer(canonical(), info.wire_schema, {}, allocator_, info.ownership);
-  auto result = producer.prepare(rows, {});
-  EXPECT_FALSE(result.ok());
+  auto source = producer.source(rows, {}).ValueOrDie();
+  EXPECT_FALSE(source(producer.maximumFrameBytes()).ok());
+  source = {};
   EXPECT_EQ(info.ownership->evidence().retained_batch_owners, 0u);
   EXPECT_EQ(info.queue->retainedBytes(), 0);
 }
@@ -462,6 +485,27 @@ TEST_F(ResultFlightStreamTest, OnlyExplicitTransportCloseCommitsPreparedEof) {
   stream.reset();
   EXPECT_EQ(commits, 1);
   EXPECT_EQ(failures, 1);
+}
+
+TEST_F(ResultFlightStreamTest, SchemaTransportAliasRetainsTaskOwnerAfterClose) {
+  auto info = registration();
+  info.claimed = true;
+  ASSERT_TRUE(info.queue->seal().ok());
+  info.ownership->stopProducer();
+  auto stream = resultFlightStream(info, 10, nullptr).ValueOrDie();
+  auto schema = stream->GetSchemaPayload().ValueOrDie();
+  auto metadata = schema.ipc_message.metadata;
+  ASSERT_NE(metadata, nullptr);
+  schema = {};
+  auto replay = stream->GetSchemaPayload().ValueOrDie();
+  EXPECT_EQ(replay.ipc_message.metadata.get(), metadata.get());
+  replay = {};
+  EXPECT_FALSE(stream->Next().ValueOrDie().ipc_message.metadata);
+  EXPECT_TRUE(stream->Close().ok());
+  stream.reset();
+  EXPECT_FALSE(info.ownership->evidence().drained());
+  metadata.reset();
+  EXPECT_TRUE(info.ownership->evidence().drained());
 }
 
 TEST_F(ResultFlightStreamTest, ReportsTheFirstPayloadAndCommittedCloseForANonemptyStream) {

@@ -1,13 +1,27 @@
 #include "engine/executor/driver/PlanExecutionConfiguration.h"
 
 #include <gtest/gtest.h>
+#include <folly/ScopeGuard.h>
+#include <chrono>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "CanonicalTestPlan.h"
+#include "engine/velox/CanonicalPublishedTaskTest.h"
+#include "TestMemoryHelper.h"
 
+#include "engine/executor/driver/DriverCountPolicy.h"
 #include "engine/executor/driver/PlanExecutionDriver.h"
+#include "engine/executor/queue/OutputQueue.h"
+#include "velox/core/PlanNode.h"
+#include "velox/exec/Task.h"
+#include "velox/vector/DecodedVector.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 #include "engine/executor/driver/TaskExecutor.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
@@ -21,12 +35,121 @@ TEST(PlanExecutionConfigurationTest, SessionDriverOverrideIsAppliedBeforeDriverS
   task.session_properties["velox.max_drivers"] = "7";
   velox::VeloxPlanConverter converter(task.function_registry);
   const auto runner = makeRunnerConfig(task, converter, {});
-  EXPECT_EQ(runner.max_drivers_override, 7);
   EXPECT_EQ(runner.max_drivers, 7);
   task.session_properties["velox.max_drivers"] = "1";
-  EXPECT_EQ(makeRunnerConfig(task, converter, {}).max_drivers, 2);
+  EXPECT_EQ(makeRunnerConfig(task, converter, {}).max_drivers, 1);
+  for (const auto* invalid : {"0", "-1", "4rows", "", " 2", "2147483648"}) {
+    task.session_properties["velox.max_drivers"] = invalid;
+    EXPECT_EQ(makeRunnerConfig(task, converter, {}).max_drivers, 3);
+  }
   task.session_properties.erase("velox.max_drivers");
   EXPECT_EQ(makeRunnerConfig(task, converter, {}).max_drivers, 3);
+}
+
+TEST(DriverCountPolicyTest, FullDecimalParseAndExistingDefaults) {
+  EXPECT_EQ(parseDriverCount("0"), 0);
+  EXPECT_EQ(parseDriverCount("1"), 1);
+  EXPECT_EQ(parseDriverCount("42"), 42);
+  EXPECT_EQ(parseDriverCount("2147483647"), std::numeric_limits<int32_t>::max());
+  for (const auto* invalid : {"", "-1", "+2", " 1", "1 ", "2rows", "2147483648"}) {
+    EXPECT_FALSE(parseDriverCount(invalid).has_value()) << invalid;
+  }
+  EXPECT_EQ(resolveDriverCount(1), 2);
+  EXPECT_EQ(resolveDriverCount(3, parseDriverCount("0")), 3);
+  EXPECT_EQ(resolveDriverCount(3, parseDriverCount("1")), 1);
+  EXPECT_EQ(resolveDriverCount(3, parseDriverCount("7")), 7);
+}
+
+class ResolvedDriverExecutionTest : public velox::test::CanonicalPublishedTaskTest {};
+
+TEST_F(ResolvedDriverExecutionTest, RealTaskStartsWithResolvedDriverCount) {
+  namespace sdk = facebook::velox;
+  auto pool = pangrova::test::testLeafPool("resolved-driver-values");
+  sdk::test::VectorMaker maker(pool.get());
+  const auto values = maker.rowVector({"id"}, {maker.flatVector<int64_t>({42})});
+  const std::vector<std::pair<std::string, int32_t>> cases{
+      {"1", 1}, {"3", 3}, {"2rows", 2}, {"0", 2}};
+  for (const auto& [value, expected] : cases) {
+    SCOPED_TRACE(value);
+    TaskExecutorConfig task;
+    task.function_registry = registry_;
+    task.task_id = "resolved-driver-values-" + value;
+    task.query_id = task.task_id;
+    task.resource_limit.max_threads = 2;
+    task.session_properties["velox.max_drivers"] = value;
+    velox::VeloxPlanConverter converter(registry_);
+    auto config = makeRunnerConfig(task, converter, {});
+    ASSERT_EQ(config.max_drivers, expected);
+    auto plan = std::make_shared<sdk::core::ValuesNode>(
+        "values", std::vector<sdk::RowVectorPtr>{values}, true);
+    OutputQueue queue(16);
+    auto runner = std::make_shared<velox::VeloxTaskRunner>(config, plan, &queue);
+    auto release = folly::makeGuard([&] {
+      queue.close();
+      queue.drain();
+      runner->releaseTaskAndWaitForDeletion();
+    });
+    runner->start({});
+    auto completion = runner->startAsync().via(pangrova::jni::globalExecutor().get());
+    completion.wait(std::chrono::seconds(10));
+    ASSERT_TRUE(completion.isReady()) << runner->veloxTask()->toString();
+    ASSERT_TRUE(std::move(completion).get()) << runner->errorMessage();
+    ASSERT_EQ(runner->veloxTask()->state(), sdk::exec::TaskState::kFinished);
+    EXPECT_EQ(runner->veloxTask()->taskStats().numTotalDrivers, static_cast<uint32_t>(expected));
+    EXPECT_EQ(runner->veloxTask()->numRunningDrivers(), 0);
+  }
+}
+
+TEST_F(ResolvedDriverExecutionTest, ExplicitOneDriverCompletesParallelJoinPipelines) {
+  namespace sdk = facebook::velox;
+  auto pool = pangrova::test::testLeafPool("resolved-driver-join");
+  sdk::test::VectorMaker maker(pool.get());
+  const auto probeRows = maker.rowVector({"probe"}, {maker.flatVector<int64_t>({1, 2, 3})});
+  const auto buildRows = maker.rowVector({"build"}, {maker.flatVector<int64_t>({2})});
+  auto probe = std::make_shared<sdk::core::ValuesNode>(
+      "probe-values", std::vector<sdk::RowVectorPtr>{probeRows});
+  auto build = std::make_shared<sdk::core::ValuesNode>(
+      "build-values", std::vector<sdk::RowVectorPtr>{buildRows});
+  using Field = sdk::core::FieldAccessTypedExpr;
+  std::vector<sdk::core::FieldAccessTypedExprPtr> left{
+      std::make_shared<Field>(sdk::BIGINT(), "probe")};
+  std::vector<sdk::core::FieldAccessTypedExprPtr> right{
+      std::make_shared<Field>(sdk::BIGINT(), "build")};
+  auto plan = std::make_shared<sdk::core::HashJoinNode>(
+      "join", sdk::core::JoinType::kInner, false,
+      left, right, nullptr, probe, build, probe->outputType());
+  TaskExecutorConfig task;
+  task.function_registry = registry_;
+  task.task_id = "resolved-driver-join";
+  task.query_id = task.task_id;
+  task.resource_limit.max_threads = 1;
+  task.session_properties["velox.max_drivers"] = "1";
+  velox::VeloxPlanConverter converter(registry_);
+  auto config = makeRunnerConfig(task, converter, {});
+  ASSERT_EQ(config.max_drivers, 1);
+  OutputQueue queue(8);
+  auto runner = std::make_shared<velox::VeloxTaskRunner>(config, plan, &queue);
+  auto release = folly::makeGuard([&] {
+    queue.close();
+    queue.drain();
+    runner->releaseTaskAndWaitForDeletion();
+  });
+  runner->start({});
+  auto completion = runner->startAsync().via(pangrova::jni::globalExecutor().get());
+  completion.wait(std::chrono::seconds(10));
+  ASSERT_TRUE(completion.isReady()) << runner->veloxTask()->toString();
+  ASSERT_TRUE(std::move(completion).get()) << runner->errorMessage();
+  ASSERT_EQ(runner->veloxTask()->state(), sdk::exec::TaskState::kFinished);
+  EXPECT_GE(runner->veloxTask()->taskStats().numTotalDrivers, 2);
+  EXPECT_EQ(runner->veloxTask()->numRunningDrivers(), 0);
+  sdk::RowVectorPtr output;
+  ASSERT_EQ(queue.pop(output, std::chrono::seconds(1)), PopResult::DATA);
+  ASSERT_NE(output, nullptr);
+  ASSERT_EQ(output->size(), 1);
+  sdk::DecodedVector key(*output->childAt(0));
+  EXPECT_FALSE(key.isNullAt(0));
+  EXPECT_EQ(key.valueAt<int64_t>(0), 2);
+  EXPECT_EQ(queue.size(), 0);
 }
 
 TEST(PlanExecutionConfigurationTest, ActualLimitsAuthorityAndTuningValuesArePreserved) {

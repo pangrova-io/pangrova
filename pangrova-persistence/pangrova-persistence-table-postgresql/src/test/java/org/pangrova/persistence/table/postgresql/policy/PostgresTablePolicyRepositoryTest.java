@@ -1,7 +1,7 @@
 package org.pangrova.persistence.table.postgresql.policy;
 
-import org.pangrova.table.api.policy.GovernanceBinding;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -41,13 +41,13 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
     @Test
     void bindingSurvivesARestartAndKeepsItsTableId() {
         UUID tableId = UUID.randomUUID();
-        GovernanceBinding binding = binding(tableId,
-                GovernanceBindingType.COLUMN_TAG, "pii_type", Map.of("value", "EMAIL"));
+        TablePolicyAssignment binding = binding(tableId,
+                TablePolicyAssignmentType.COLUMN_TAG, "pii_type", Map.of("value", "EMAIL"));
 
         store.save(binding);
 
-        GovernanceBinding reloaded = new PostgresTablePolicyRepository(dataSource)
-                .find(tableId, GovernanceBindingType.COLUMN_TAG, "pii_type").orElseThrow();
+        TablePolicyAssignment reloaded = new PostgresTablePolicyRepository(dataSource)
+                .find(tableId, TablePolicyAssignmentType.COLUMN_TAG, "pii_type").orElseThrow();
         assertThat(reloaded.bindingId()).isEqualTo(binding.bindingId());
         assertThat(reloaded.tableId()).isEqualTo(tableId);
         assertThat(reloaded.config()).containsEntry("value", "EMAIL");
@@ -59,14 +59,14 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
     void upsertReplacesConfigWithoutChangingCreationMetadata() {
         UUID tableId = UUID.randomUUID();
         store.save(binding(tableId,
-                GovernanceBindingType.QUALITY_RULE, "non_null_id", Map.of("max_null", "0")));
+                TablePolicyAssignmentType.QUALITY_RULE, "non_null_id", Map.of("max_null", "0")));
 
-        store.save(new GovernanceBinding(UUID.randomUUID(), tableId,
-                GovernanceBindingType.QUALITY_RULE, "non_null_id",
+        store.save(new TablePolicyAssignment(UUID.randomUUID(), tableId,
+                TablePolicyAssignmentType.QUALITY_RULE, "non_null_id",
                 Map.of("max_null", "5"), "bob", NOW, NOW.plusSeconds(30)));
 
-        GovernanceBinding stored = store.find(tableId,
-                GovernanceBindingType.QUALITY_RULE, "non_null_id").orElseThrow();
+        TablePolicyAssignment stored = store.find(tableId,
+                TablePolicyAssignmentType.QUALITY_RULE, "non_null_id").orElseThrow();
         assertThat(stored.config()).containsEntry("max_null", "5");
         assertThat(stored.createdBy()).isEqualTo("alice");
         assertThat(stored.createdAt()).isEqualTo(NOW);
@@ -77,32 +77,32 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
     void bindingsAreScopedByTableId() {
         UUID first = UUID.randomUUID();
         UUID second = UUID.randomUUID();
-        store.save(binding(first, GovernanceBindingType.COLUMN_MASK, "email_mask", Map.of()));
-        store.save(binding(second, GovernanceBindingType.COLUMN_MASK, "email_mask", Map.of()));
+        store.save(binding(first, TablePolicyAssignmentType.COLUMN_MASK, "email_mask", Map.of()));
+        store.save(binding(second, TablePolicyAssignmentType.COLUMN_MASK, "email_mask", Map.of()));
 
-        assertThat(store.list(first)).extracting(GovernanceBinding::tableId).containsOnly(first);
-        assertThat(store.list(second)).extracting(GovernanceBinding::tableId).containsOnly(second);
+        assertThat(store.list(first)).extracting(TablePolicyAssignment::tableId).containsOnly(first);
+        assertThat(store.list(second)).extracting(TablePolicyAssignment::tableId).containsOnly(second);
     }
 
     @Test
     void deleteRemovesOnlyTheNamedBinding() {
         UUID tableId = UUID.randomUUID();
-        store.save(binding(tableId, GovernanceBindingType.COLUMN_TAG, "pii_type", Map.of()));
-        store.save(binding(tableId, GovernanceBindingType.LINEAGE, "upstream", Map.of()));
+        store.save(binding(tableId, TablePolicyAssignmentType.COLUMN_TAG, "pii_type", Map.of()));
+        store.save(binding(tableId, TablePolicyAssignmentType.LINEAGE, "upstream", Map.of()));
 
-        store.delete(tableId, GovernanceBindingType.COLUMN_TAG, "pii_type");
+        store.delete(tableId, TablePolicyAssignmentType.COLUMN_TAG, "pii_type");
 
-        assertThat(store.find(tableId, GovernanceBindingType.COLUMN_TAG, "pii_type")).isEmpty();
-        assertThat(store.find(tableId, GovernanceBindingType.LINEAGE, "upstream")).isPresent();
+        assertThat(store.find(tableId, TablePolicyAssignmentType.COLUMN_TAG, "pii_type")).isEmpty();
+        assertThat(store.find(tableId, TablePolicyAssignmentType.LINEAGE, "upstream")).isPresent();
     }
 
     @Test
     void deleteAllRetiresEveryBindingForTheTable() {
         UUID tableId = UUID.randomUUID();
-        store.save(binding(tableId, GovernanceBindingType.COLUMN_TAG, "pii_type", Map.of()));
-        store.save(binding(tableId, GovernanceBindingType.ROW_FILTER, "tenant_filter", Map.of()));
+        store.save(binding(tableId, TablePolicyAssignmentType.COLUMN_TAG, "pii_type", Map.of()));
+        store.save(binding(tableId, TablePolicyAssignmentType.ROW_FILTER, "tenant_filter", Map.of()));
         store.save(binding(UUID.randomUUID(),
-                GovernanceBindingType.COLUMN_TAG, "pii_type", Map.of()));
+                TablePolicyAssignmentType.COLUMN_TAG, "pii_type", Map.of()));
 
         store.deleteAll(tableId);
 
@@ -112,9 +112,9 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
     @Test
     void upsertReceiptPreservesTheFirstCreationIdentity() {
         UUID tableId = UUID.randomUUID();
-        var first = binding(tableId, GovernanceBindingType.QUALITY_RULE, "rule", Map.of("value", "first"));
+        var first = binding(tableId, TablePolicyAssignmentType.QUALITY_RULE, "rule", Map.of("value", "first"));
         store.save(first);
-        var update = new GovernanceBinding(UUID.randomUUID(), tableId,
+        var update = new TablePolicyAssignment(UUID.randomUUID(), tableId,
                 first.bindingType(), first.bindingRef(), Map.of("value", "updated"),
                 "bob", NOW.plusSeconds(20), NOW.plusSeconds(30));
 
@@ -131,8 +131,8 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
     @Test
     void competingInitialUpsertsReturnOneCreationIdentity() throws Exception {
         UUID tableId = UUID.randomUUID();
-        var first = binding(tableId, GovernanceBindingType.QUALITY_RULE, "rule", Map.of("value", "first"));
-        var second = new GovernanceBinding(UUID.randomUUID(), tableId,
+        var first = binding(tableId, TablePolicyAssignmentType.QUALITY_RULE, "rule", Map.of("value", "first"));
+        var second = new TablePolicyAssignment(UUID.randomUUID(), tableId,
                 first.bindingType(), first.bindingRef(), Map.of("value", "second"),
                 "bob", NOW.plusSeconds(20), NOW.plusSeconds(30));
         var competingStore = new PostgresTablePolicyRepository(dataSource);
@@ -166,9 +166,9 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
             SQLException rollbackFailure) {
         UUID tableId = UUID.randomUUID();
         UUID otherId = UUID.randomUUID();
-        var target = binding(tableId, GovernanceBindingType.COLUMN_TAG, "pii", Map.of());
-        var retained = binding(tableId, GovernanceBindingType.ROW_FILTER, "tenant", Map.of());
-        var other = binding(otherId, GovernanceBindingType.COLUMN_TAG, "pii", Map.of());
+        var target = binding(tableId, TablePolicyAssignmentType.COLUMN_TAG, "pii", Map.of());
+        var retained = binding(tableId, TablePolicyAssignmentType.ROW_FILTER, "tenant", Map.of());
+        var other = binding(otherId, TablePolicyAssignmentType.COLUMN_TAG, "pii", Map.of());
         store.save(target);
         store.save(retained);
         store.save(other);
@@ -200,7 +200,7 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
     @Test
     void publicationParticipantReadsUncommittedChangesWithoutTakingConnectionOwnership() throws Exception {
         UUID tableId = UUID.randomUUID();
-        var original = binding(tableId, GovernanceBindingType.COLUMN_TAG, "pii", Map.of("value", "EMAIL"));
+        var original = binding(tableId, TablePolicyAssignmentType.COLUMN_TAG, "pii", Map.of("value", "EMAIL"));
         store.save(original);
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
@@ -226,9 +226,9 @@ class PostgresTablePolicyRepositoryTest extends ContainerTestBase {
                         failRollback ? new SQLException("rollback unavailable") : null))));
     }
 
-    private static GovernanceBinding binding(UUID tableId, GovernanceBindingType type,
+    private static TablePolicyAssignment binding(UUID tableId, TablePolicyAssignmentType type,
             String ref, Map<String, String> config) {
-        return new GovernanceBinding(UUID.randomUUID(), tableId, type, ref, config,
+        return new TablePolicyAssignment(UUID.randomUUID(), tableId, type, ref, config,
                 "alice", NOW, NOW);
     }
 }

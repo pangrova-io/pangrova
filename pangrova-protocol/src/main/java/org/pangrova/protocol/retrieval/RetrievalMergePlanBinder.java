@@ -39,13 +39,13 @@ public final class RetrievalMergePlanBinder {
     private RetrievalMergePlanBinder() {}
 
     public static byte[] bind(
-            byte[] planBytes, RetrievalMergeBinding binding, String planNodeId) {
+            byte[] planBytes, RetrievalMergeSpec binding, String planNodeId) {
         return bindExecution(planBytes, binding, planNodeId).planBytes();
     }
 
     /** Binds the merge relation and its task-level capability/policy contract. */
     public static BoundExecutionPlan bindExecution(
-            byte[] planBytes, RetrievalMergeBinding binding, String planNodeId) {
+            byte[] planBytes, RetrievalMergeSpec binding, String planNodeId) {
         if (planNodeId == null || planNodeId.isBlank()) {
             throw new IllegalArgumentException("retrieval merge plan node ID is required");
         }
@@ -92,7 +92,7 @@ public final class RetrievalMergePlanBinder {
      * tag is removed before the user-visible root.
      */
     public static BoundExecutionPlan bindFinalTopKExecution(
-            byte[] planBytes, RetrievalMergeBinding binding, String planNodeId) {
+            byte[] planBytes, RetrievalMergeSpec binding, String planNodeId) {
         return bindFinalTopKExecution(
                 planBytes, binding, binding.outputLimit(), planNodeId);
     }
@@ -103,7 +103,7 @@ public final class RetrievalMergePlanBinder {
      */
     public static BoundExecutionPlan bindFinalTopKExecution(
             byte[] planBytes,
-            RetrievalMergeBinding binding,
+            RetrievalMergeSpec binding,
             int expectedFinalLimit,
             String planNodeId) {
         if (expectedFinalLimit <= 0 || expectedFinalLimit > binding.outputLimit()) {
@@ -125,7 +125,7 @@ public final class RetrievalMergePlanBinder {
 
     private static BoundExecutionPlan bindFinalTopK(
             Plan plan,
-            RetrievalMergeBinding binding,
+            RetrievalMergeSpec binding,
             int expectedFinalLimit,
             String planNodeId) throws InvalidProtocolBufferException {
         requireRootedPlan(plan);
@@ -163,7 +163,7 @@ public final class RetrievalMergePlanBinder {
     }
 
     private static void validateFinalSchema(
-            RetrievalMergeBinding binding,
+            RetrievalMergeSpec binding,
             NamedStruct candidateSchema,
             RelationDetailEnvelope exchangeEnvelope) {
         if (binding.sourceIdFieldIndex()
@@ -221,9 +221,9 @@ public final class RetrievalMergePlanBinder {
     }
 
     private static OperatorBinding operatorBinding(
-            RetrievalMergeDetail detail, RetrievalMergeBinding binding) {
+            RetrievalMergeDetail detail, RetrievalMergeSpec binding) {
         long candidateLimit = binding.sources().stream()
-                .mapToLong(RetrievalMergeBinding.Source::candidateLimit)
+                .mapToLong(RetrievalMergeSpec.Source::candidateLimit)
                 .sum();
         return OperatorBinding.newBuilder()
                 .setPlanNodeId(detail.getPlanNodeId())
@@ -265,7 +265,7 @@ public final class RetrievalMergePlanBinder {
         return envelope;
     }
 
-    private static void validateIndexes(RetrievalMergeBinding binding, int fieldCount) {
+    private static void validateIndexes(RetrievalMergeSpec binding, int fieldCount) {
         if (binding.scoreFieldIndex() >= fieldCount
                 || binding.sourceIdFieldIndex() >= fieldCount
                 || binding.stableKeyFieldIndexes().stream()
@@ -276,7 +276,7 @@ public final class RetrievalMergePlanBinder {
     }
 
     private static RetrievalMergeDetail buildDetail(
-            RetrievalMergeBinding binding, NamedStruct schema, String planNodeId) {
+            RetrievalMergeSpec binding, NamedStruct schema, String planNodeId) {
         CandidateContract outputContract = contract(
                 schema,
                 ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
@@ -292,7 +292,7 @@ public final class RetrievalMergePlanBinder {
                     .setName("rrf_k")
                     .setValue(TypedValue.newBuilder().setInt64Value(binding.rrfK())));
         } else {
-            for (RetrievalMergeBinding.Source source : binding.sources()) {
+            for (RetrievalMergeSpec.Source source : binding.sources()) {
                 invocation.addOptions(NamedValue.newBuilder()
                         .setName("weight." + source.sourceId())
                         .setValue(TypedValue.newBuilder().setDoubleValue(source.weight())));
@@ -305,7 +305,7 @@ public final class RetrievalMergePlanBinder {
                 .setOutputLimit(binding.outputLimit())
                 .setMaxFanIn(binding.maxFanIn())
                 .setOutputContract(outputContract);
-        for (RetrievalMergeBinding.Source source : binding.sources()) {
+        for (RetrievalMergeSpec.Source source : binding.sources()) {
             detail.addInputs(RetrievalInputContract.newBuilder()
                     .setSourceId(source.sourceId())
                     .setContract(contract(schema, source.scoreDirection(), binding)));
@@ -316,7 +316,7 @@ public final class RetrievalMergePlanBinder {
     private static CandidateContract contract(
             NamedStruct schema,
             ScoreDirection direction,
-            RetrievalMergeBinding binding) {
+            RetrievalMergeSpec binding) {
         CandidateContract.Builder contract = CandidateContract.newBuilder()
                 .setSchemaVersion(CANDIDATE_SCHEMA_VERSION)
                 .setIdentityKind(RetrievalCandidateIdentity.kind(schema, binding.stableKeyFieldIndexes()))

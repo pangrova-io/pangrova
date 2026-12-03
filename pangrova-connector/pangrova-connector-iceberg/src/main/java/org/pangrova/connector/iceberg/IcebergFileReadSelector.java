@@ -1,8 +1,9 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.BaseTable;
@@ -17,44 +18,42 @@ import org.pangrova.connector.iceberg.handle.IcebergFileTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergManifestTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
+import org.pangrova.protocol.v2.IcebergReadableMetricField;
 
 /** Pins the child manifests behind Iceberg's exact metadata-table schema. */
 final class IcebergFileReadSelector {
-    private static final Set<String> NATIVE_COLUMNS = Set.of(
-            "content", "file_path", "file_format", "spec_id",
-            "record_count", "file_size_in_bytes", "column_sizes", "split_offsets",
-            "equality_ids", "sort_order_id", "partition");
-
     private IcebergFileReadSelector() {}
 
     static IcebergFileTableHandle select(IcebergTableHandle base, Table table) {
-        table = frozen(table);
-        IcebergManifestTableHandle list = IcebergManifestReadSelector.select(base, table);
-        var schema = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.FILES).schema();
-        var columns = IcebergTypeMapper.toPangrovaColumns(schema).stream()
-                .filter(column -> NATIVE_COLUMNS.contains(column.name()))
-                .toList();
-        int expected = NATIVE_COLUMNS.size() - (schema.findField("partition") == null ? 1 : 0);
-        if (columns.size() != expected) {
-            throw new UnsupportedOperationException(
-                    "Iceberg $files Native schema differs from the supported typed projection");
-        }
-        return new IcebergFileTableHandle(list, childObjects(list, table), columns);
+        return select(base, table, MetadataTableType.FILES);
     }
 
     static IcebergFileTableHandle selectEntries(IcebergTableHandle base, Table table) {
-        table = frozen(table);
-        IcebergManifestTableHandle list = IcebergManifestReadSelector.select(base, table);
-        var schema = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.ENTRIES).schema();
-        var projection = new ArrayList<>(List.of(
-                "status", "snapshot_id", "sequence_number", "file_sequence_number"));
-        for (String name : NATIVE_COLUMNS) {
-            String path = "data_file." + name;
-            if (schema.findField(path) != null) projection.add(path);
+        return select(base, table, MetadataTableType.ENTRIES);
+    }
+
+    private static IcebergFileTableHandle select(IcebergTableHandle base, Table input, MetadataTableType kind) {
+        var table = frozen(input);
+        var list = IcebergManifestReadSelector.select(base, table);
+        var schema = MetadataTableUtils.createMetadataTableInstance(table, kind).schema();
+        var source = table.schema();
+        var metrics = source.idToName().entrySet().stream()
+                .filter(entry -> source.findType(entry.getKey()).isPrimitiveType())
+                .sorted(Map.Entry.comparingByKey())
+                .map(entry -> IcebergReadableMetricField.newBuilder()
+                        .setSourceFieldId(entry.getKey()).setName(entry.getValue())
+                        .setIcebergType(source.findType(entry.getKey()).toString()).build())
+                .toList();
+        // Only expose a computed struct when all of its bound types can be decoded.
+        if (metrics.stream().map(IcebergReadableMetricField::getIcebergType)
+                .anyMatch(type -> type.equals("unknown") || type.equals("timestamptz_ns"))) {
+            var physical = schema.columns().stream().map(field -> field.name())
+                    .filter(name -> !name.equals("readable_metrics")).toList();
+            schema = schema.select(physical);
+            metrics = List.of();
         }
-        projection.add("data_file.first_row_id");
-        var columns = IcebergTypeMapper.toPangrovaColumns(schema.select(projection));
-        return new IcebergFileTableHandle(list, childObjects(list, table), columns, true);
+        return new IcebergFileTableHandle(list, childObjects(list, table),
+                IcebergTypeMapper.toPangrovaColumns(schema), kind == MetadataTableType.ENTRIES, metrics);
     }
 
     static Table frozen(Table table) {
@@ -82,6 +81,7 @@ final class IcebergFileReadSelector {
         }
         List<IcebergFileTableHandle.ManifestObject> children = new ArrayList<>();
         for (ManifestFile manifest : snapshot.allManifests(table.io())) {
+            IcebergManifestCompatibility.requireManifest(table.specs(), manifest);
             InputFile input = table.io().newInputFile(manifest.path());
             long length = input.getLength();
             if (length <= 0 || length != manifest.length()) {

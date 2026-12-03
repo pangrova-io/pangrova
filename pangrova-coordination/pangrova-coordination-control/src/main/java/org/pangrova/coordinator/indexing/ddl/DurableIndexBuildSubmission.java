@@ -8,6 +8,7 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.planner.generation.GenerationPlan;
@@ -33,8 +34,8 @@ record DurableIndexBuildSubmission(
         String sourceId = String.join(".",
                 definition.table().catalog(), definition.table().schema(),
                 definition.table().table());
-        GenerationDependencySet dependencies = GenerationDependencySet.sourceSnapshot(
-                sourceId, definition.descriptor().buildSnapshotId());
+        GenerationDependencySet dependencies = GenerationDependencySet.nativeSourceSnapshot(
+                sourceId, definition.descriptor().buildSnapshotId(), definition.sourceProof());
         ArtifactWriteBinding output = outputBinding(
                 definition, sourceId, dependencies);
         OperatorBinding binding = OperatorBinding.newBuilder()
@@ -76,10 +77,9 @@ record DurableIndexBuildSubmission(
                 .setRowLocator(definition.plan().rowLocator())
                 .setExecutionKind(org.pangrova.protocol.v2.ArtifactExecutionKind
                         .ARTIFACT_EXECUTION_KIND_BUILD)
-                .addDependencies(ArtifactDependency.newBuilder()
-                        .setKind("SOURCE_SNAPSHOT")
-                        .setId(sourceId)
-                        .setVersion(definition.descriptor().buildSnapshotId()))
+                .addAllDependencies(dependencies.dependencies().stream().map(dependency ->
+                        ArtifactDependency.newBuilder().setKind(dependency.kind()).setId(dependency.id())
+                                .setVersion(dependency.version()).build()).toList())
                 .setDependencySetChecksum(Checksum.newBuilder()
                         .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(
@@ -128,6 +128,7 @@ record DurableIndexBuildSubmission(
             String jobId,
             IndexDescriptor descriptor,
             QualifiedTableName table,
+            NativeSourceIdentity sourceProof,
             GenerationPlan plan,
             String artifactType,
             List<NamedValue> buildProperties,

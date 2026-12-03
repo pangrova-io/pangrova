@@ -13,6 +13,9 @@
  */
 package org.pangrova.ai.worker.function;
 
+import org.pangrova.ai.api.enums.AiFailureCategory;
+import org.pangrova.ai.api.enums.Modality;
+import org.pangrova.ai.api.exception.AiInvocationException;
 import org.pangrova.ai.api.invocation.ContentPart;
 import org.pangrova.ai.api.invocation.MultimodalPrompt;
 import org.pangrova.ai.worker.function.file.FileStruct;
@@ -21,6 +24,23 @@ import org.pangrova.types.value.ColumnValue;
 /** Constructs a prompt from the SQL scalar arguments and their governed FILE reference. */
 final class FilePrompt {
     private FilePrompt() {}
+
+    /** A specialized media function must not send an unrelated FILE modality to inference. */
+    static MultimodalPrompt forMedia(String function, String text, ColumnValue file, Modality modality) {
+        var reference = FileStruct.decodeReference(file);
+        String mime = reference.mimeType();
+        boolean matches = switch (modality) {
+            case IMAGE -> mime.startsWith("image/");
+            case DOCUMENT -> mime.startsWith("application/") || mime.startsWith("text/");
+            case AUDIO -> mime.startsWith("audio/");
+            default -> throw new IllegalArgumentException("Unsupported media function modality: " + modality);
+        };
+        if (!matches) {
+            throw new AiInvocationException(AiFailureCategory.CAPABILITY_MISMATCH, false,
+                    function + " requires " + modality + " FILE content; got " + mime);
+        }
+        return MultimodalPrompt.of(text, new ContentPart.FileRef(reference));
+    }
 
     static MultimodalPrompt from(String text, ColumnValue file) {
         var reference = FileStruct.decodeReference(file);

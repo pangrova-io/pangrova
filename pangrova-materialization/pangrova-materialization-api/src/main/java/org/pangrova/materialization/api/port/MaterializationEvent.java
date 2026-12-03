@@ -4,11 +4,13 @@ import org.pangrova.materialization.api.enums.MaterializationEventType;
 
 import java.time.Instant;
 import java.util.Optional;
+import java.util.UUID;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.Principal;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.execution.api.identity.QueryId;
 
 /**
@@ -62,5 +64,13 @@ public record MaterializationEvent(
         if (occurredAt == null) {
             throw new IllegalArgumentException("occurredAt must not be null");
         }
+    }
+    /** Audit of a requested configuration committed with its exact generation publication. */
+    public static MaterializationEvent modeConfigurationPublished(RefreshAttempt attempt, GenerationId generation,
+            AttemptCommandIntent.ModeChange mode, Instant now) {
+        return new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.OBJECT_ALTERED,
+                attempt.object(), Optional.of(attempt.commandId()), Optional.of(attempt.id()), Optional.of(generation),
+                Optional.empty(), attempt.requesting(), attempt.definer(), "refresh mode " + mode.mode()
+                        + mode.selectedStrategy().map(strategy -> ", strategy " + strategy.value()).orElse(""), now);
     }
 }

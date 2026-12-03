@@ -1,5 +1,7 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.config.file.FileStorageConfig;
+
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
 import org.junit.jupiter.api.AfterAll;
@@ -122,7 +124,8 @@ class WorkerBootstrapTest {
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1),
                 null, null,
                 null, null,
-                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                null, null, null, null, org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
     }
 
     private static WorkerBootstrap bootstrapWithCatalogRuntime(String workerId) {

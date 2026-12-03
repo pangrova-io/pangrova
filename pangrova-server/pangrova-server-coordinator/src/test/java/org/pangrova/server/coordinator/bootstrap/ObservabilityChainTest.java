@@ -1,4 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.query.runtime.QueryManager;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -262,7 +264,8 @@ class ObservabilityChainTest extends org.pangrova.server.coordinator.testinfra.S
                 new WorkerBootstrapConfig.RegistrationRetryConfig(1, 1, 1), null, null,
                 null, null,
                 null, null, null, null,
-                org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory());
+                org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory(),
+                FileStorageConfig.unconfigured());
         workerBootstrap = org.pangrova.coordinator.testinfra.NativeWorkerLifecycleFixture.create(
                 config, shuffleDirectory);
 

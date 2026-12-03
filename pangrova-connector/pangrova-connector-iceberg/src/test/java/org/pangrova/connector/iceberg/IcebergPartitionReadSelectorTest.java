@@ -4,6 +4,8 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+import org.pangrova.connector.api.enums.MetadataTableKind;
+
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.MetadataTableType;
@@ -56,7 +58,8 @@ class IcebergPartitionReadSelectorTest {
                     MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.PARTITIONS).schema()));
             assertThat(metadata.getColumnHandles(SESSION, selected).keySet()).containsExactlyInAnyOrderElementsOf(
                     metadata.getTableMetadata(SESSION, selected).columns());
-            assertThat(selected.derivedQuery().inputs()).hasSize(2);
+            assertThat(selected.derivedQuery().inputs()).extracting(input -> input.metadataKind().orElseThrow())
+                    .containsExactly(MetadataTableKind.ENTRIES, MetadataTableKind.SNAPSHOTS);
             var entries = (IcebergFileTableHandle) selected.derivedQuery().inputs().get(0).binding().handle();
             var snapshots = (IcebergSystemTableHandle) selected.derivedQuery().inputs().get(1).binding().handle();
             assertThat(entries.manifestSelection().metadataLocation()).isEqualTo(snapshots.metadataLocation());

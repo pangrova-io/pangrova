@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
 import ctypes
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +25,29 @@ class TaskInfo(ctypes.Structure):
 
 class Descriptor(ctypes.Structure):
     _fields_ = [("index", ctypes.c_int32), ("kind", ctypes.c_uint32)]
+
+
+def role_targets(text):
+    return re.findall(r"role=(coordinator|local-worker-[12]) pid=(\d+)", text)
+
+
+def recording_name(fork, role, pid):
+    return f"pangrova-{fork}-{role}-{pid}"
+
+
+def run_jfr(jcmd, pid, action, name, path=None):
+    command = [str(jcmd), str(pid), f"JFR.{action}", f"name={name}"]
+    if path is not None:
+        command.append(f"filename={path}")
+    if action == "start":
+        command.extend(["settings=profile", "dumponexit=true"])
+    result = subprocess.run(command, text=True, capture_output=True, timeout=15, check=False)
+    return {
+        "action": action,
+        "returncode": result.returncode,
+        "stdout": result.stdout.strip(),
+        "stderr": result.stderr.strip(),
+    }
 
 
 def observe(lib, mach_timebase, jstat, target):
@@ -57,6 +81,7 @@ def observe(lib, mach_timebase, jstat, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="Fork files named <fork>.log and <fork>.csv")
+    parser.add_argument("--jfr", action="store_true", help="Capture per-role JFR recordings")
     args = parser.parse_args()
     if sys.platform != "darwin" or not os.environ.get("JAVA_HOME"):
         parser.error("Requires macOS and JAVA_HOME pointing to the JDK 17 used by the Workers")
@@ -65,23 +90,60 @@ def main():
     if ctypes.CDLL(None).mach_timebase_info(ctypes.byref(mach_timebase)) != 0 or mach_timebase[1] == 0:
         raise RuntimeError("Cannot read the Mach CPU timebase")
     jstat = Path(os.environ["JAVA_HOME"]) / "bin/jstat"
+    jcmd = Path(os.environ["JAVA_HOME"]) / "bin/jcmd"
     root = args.directory
-    with (root / "role-samples.csv").open("x") as out, ThreadPoolExecutor(max_workers=3) as executor:
-        csvout = csv.writer(out)
-        csvout.writerow(["fork", "timestamp_ns", "accepted_queries", "role", "pid", "rss_bytes",
-                         "sampled_heap_used_bytes", "thread_count", "open_descriptors", "socket_descriptors",
-                         "cpu_time_ns"])
-        while not (root / "sampling-complete").exists():
-            for log in sorted(root.glob("*.log")):
-                matches = re.findall(r"role=(coordinator|local-worker-[12]) pid=(\d+)", log.read_text())
-                query_csv = log.with_suffix(".csv")
-                samples = max(0, len(query_csv.read_text().splitlines()) - 1) if query_csv.exists() else 0
-                targets = [(role, int(pid)) for role, pid in matches]
-                for record in executor.map(lambda t: observe(lib, mach_timebase, jstat, t), targets):
-                    if record is not None:
-                        csvout.writerow([log.stem, time.time_ns(), samples, *record])
-            out.flush()
-            time.sleep(3)
+    recordings = {}
+    try:
+        with (root / "role-samples.csv").open("x") as out, ThreadPoolExecutor(max_workers=3) as executor:
+            csvout = csv.writer(out)
+            csvout.writerow(["fork", "timestamp_ns", "accepted_queries", "role", "pid", "rss_bytes",
+                             "sampled_heap_used_bytes", "thread_count", "open_descriptors", "socket_descriptors",
+                             "cpu_time_ns"])
+            while not (root / "sampling-complete").exists():
+                now = time.time_ns()
+                for log in sorted(root.glob("*.log")):
+                    matches = role_targets(log.read_text())
+                    query_csv = log.with_suffix(".csv")
+                    samples = max(0, len(query_csv.read_text().splitlines()) - 1) if query_csv.exists() else 0
+                    targets = [(role, int(pid)) for role, pid in matches]
+                    for record in executor.map(lambda t: observe(lib, mach_timebase, jstat, t), targets):
+                        if record is not None:
+                            csvout.writerow([log.stem, now, samples, *record])
+                    if args.jfr:
+                        for role, pid in targets:
+                            key = (log.stem, role, pid)
+                            recording = recordings.get(key)
+                            if recording is None:
+                                path = root / f"{log.stem}-{role}-{pid}.jfr"
+                                name = recording_name(log.stem, role, pid)
+                                result = run_jfr(jcmd, pid, "start", name, path)
+                                recordings[key] = {
+                                    "fork": log.stem,
+                                    "role": role,
+                                    "pid": pid,
+                                    "name": name,
+                                    "path": str(path),
+                                    "started": result["returncode"] == 0,
+                                    "last_dump_ns": now,
+                                    "events": [result],
+                                }
+                            elif recording["started"] and now - recording["last_dump_ns"] >= 30_000_000_000:
+                                result = run_jfr(jcmd, pid, "dump", recording["name"], recording["path"])
+                                recording["events"].append(result)
+                                recording["last_dump_ns"] = now
+                out.flush()
+                time.sleep(3)
+    finally:
+        if args.jfr:
+            for recording in recordings.values():
+                if not recording["started"]:
+                    continue
+                recording["events"].append(run_jfr(
+                    jcmd, recording["pid"], "dump", recording["name"], recording["path"]))
+                recording["events"].append(run_jfr(
+                    jcmd, recording["pid"], "stop", recording["name"]))
+            (root / "jfr-recordings.json").write_text(
+                json.dumps(list(recordings.values()), indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

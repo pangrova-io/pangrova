@@ -21,6 +21,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.object.FileListing;
+import org.pangrova.filesystem.api.object.FileStat;
 
 /**
  * Performs Worker file-plane calls that the Coordinator delegates instead of imitating.
@@ -32,6 +33,7 @@ import org.pangrova.filesystem.api.object.FileListing;
 public final class WorkerFileClient implements FileListingClient, FileDeletionClient,
         FileUrlClient {
 
+    private static final int MAX_METADATA_BYTES = 64 * 1024;
     private static final int HTTP_OK = 200;
     private static final int HTTP_NO_CONTENT = 204;
     private static final int DEFAULT_LIST_PAGE_SIZE = 1000;
@@ -51,6 +53,41 @@ public final class WorkerFileClient implements FileListingClient, FileDeletionCl
     public static WorkerFileClient create(String internalAuthSecret) {
         return new WorkerFileClient(
                 HttpClient.newBuilder().connectTimeout(TIMEOUT).build(), internalAuthSecret);
+    }
+
+    /** Gets exact provider metadata through the existing signed Worker HEAD endpoint. */
+    public FileStat head(FileAccessGrant grant) {
+        Objects.requireNonNull(grant, "grant must not be null");
+        if (!"head".equals(grant.operation())) throw new IllegalArgumentException("Metadata grant required");
+        URI uri = URI.create(trimTrailingSlash(grant.workerUrl()) + "/v1/file-space/head?descriptor="
+                + URLEncoder.encode(grant.descriptor(), StandardCharsets.UTF_8)
+                + "&signature=" + URLEncoder.encode(grant.signature(), StandardCharsets.UTF_8));
+        HttpRequest.Builder builder = HttpRequest.newBuilder(uri).header("Accept", "application/json")
+                .timeout(TIMEOUT).POST(HttpRequest.BodyPublishers.noBody());
+        if (internalAuthSecret != null && !internalAuthSecret.isBlank()) {
+            builder.header(INTERNAL_AUTH_HEADER, internalAuthSecret);
+        }
+        try {
+            var response = httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+            try (var stream = response.body()) {
+                if (response.statusCode() != HTTP_OK) throw headFailed();
+                byte[] bytes = stream.readNBytes(MAX_METADATA_BYTES + 1);
+                if (bytes.length > MAX_METADATA_BYTES) throw headFailed();
+                var stat = mapper.readValue(bytes, FileStat.class);
+                if (stat == null || !grant.path().equals(stat.path())) throw headFailed();
+                return stat;
+            }
+        } catch (IOException | IllegalArgumentException failure) {
+            throw headFailed();
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            throw headFailed();
+        }
+    }
+
+    private static PangrovaException headFailed() {
+        return new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE,
+                "Worker Stage metadata receipt unavailable");
     }
 
     /** Lists one page under the grant's path prefix. */

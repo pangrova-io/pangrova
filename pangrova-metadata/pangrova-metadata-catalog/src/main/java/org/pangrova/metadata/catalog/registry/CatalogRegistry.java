@@ -3,6 +3,8 @@ package org.pangrova.metadata.catalog.registry;
 import org.pangrova.metadata.api.exception.CatalogAccessDeniedException;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.table.api.ownership.TableReadAuthority;
 import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -17,7 +19,7 @@ import org.pangrova.metadata.api.exception.CatalogProviderNotFoundException;
 import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
 import org.pangrova.persistence.table.api.provider.TableStores;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.table.policy.TableControlPolicyBinder;
+import org.pangrova.table.policy.TablePolicyAssignmentService;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.ownership.TableReadOwnerStore;
@@ -39,9 +41,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.metadata.api.catalog.FederationHandleFactory;
 import org.pangrova.metadata.catalog.handle.internal.InternalCatalogHandle;
@@ -49,10 +54,11 @@ import org.pangrova.metadata.catalog.handle.internal.InternalCatalogHandle;
 /**
  * Central registry for catalog lifecycle: register, unregister, lookup, health monitoring.
  *
- * <p>Thread safety: all mutable state is guarded by {@code synchronized} blocks on the
- * registry lock to ensure atomicity of compound check-then-act operations. The underlying
- * {@link ConcurrentHashMap} provides safe concurrent reads for {@link #getCatalog} and
- * {@link #listCatalogNames} without locking.</p>
+ * <p>Catalog membership and query lease counts are guarded by the registry lock.
+ * The retirement queue independently owns eligible obsolete handles. Its provider
+ * close attempts for acknowledged DDL and last-query release run outside that lock.
+ * The underlying {@link ConcurrentHashMap} provides concurrent membership reads for
+ * {@link #getCatalog} and {@link #listCatalogNames}.</p>
  *
  * <p>All dependencies are injected via the constructor. Optional factories may be null
  * when the corresponding catalog type is not supported in the deployment.</p>
@@ -64,13 +70,18 @@ public class CatalogRegistry implements CatalogReadAccess {
 
     // GuardedBy("this") for compound operations; ConcurrentHashMap for safe concurrent reads
     private final Map<String, CatalogHandle> catalogs = new ConcurrentHashMap<>();
+    // Only locally verified revision identities; never a serving handle or another durable authority.
+    private final Map<String, org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity> privateMetadata =
+            new ConcurrentHashMap<>();
     // Names currently being registered -- guards the window between check and loadCatalog
     private final java.util.Set<String> registering = ConcurrentHashMap.newKeySet();
     // A querying authority can retain metadata from this particular handle after a revision change.
     private final Map<CatalogHandle, Integer> queryLeases = new IdentityHashMap<>();
     // Listeners registered on an incarnation follow its revisions, never a different deployment.
     private final Map<String, List<CommitListener>> commitListeners = new HashMap<>();
-    private final Set<CatalogHandle> retired = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    // Obsolete handles still borrowed by queries. Unleased handles transfer to the retirement queue.
+    private final Set<CatalogHandle> retired = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+    private final CatalogRetirementQueue retirements = new CatalogRetirementQueue();
     private final CatalogDeploymentRepository store;
     private final CatalogDeploymentResolver catalogIdentities;
     private final CatalogHealthMonitor healthMonitor;
@@ -79,7 +90,7 @@ public class CatalogRegistry implements CatalogReadAccess {
     private final MetadataEventDispatcher eventDispatcher;
     // Ownership and write admission share this authority with DDL and resolution.
     private final TableControlService tableControl;
-    private final TableControlPolicyBinder governance;
+    private final Supplier<TablePolicyAssignmentService> governance;
     private final TableControlMaintenanceService tableMaintenance;
     // ANALYZE results bound to a controlled table's stable ID and version token.
     private final TableControlStatisticsService tableStatistics;
@@ -118,7 +129,8 @@ public class CatalogRegistry implements CatalogReadAccess {
         this.tableStatistics = new TableControlStatisticsService(this.tableControl, stores.statistics(),
                 java.time.Clock.systemUTC(), statisticsSnapshots == null ? null
                         : owners -> identities.observePlanningStatistics(statisticsSnapshots, owners));
-        this.governance = new TableControlPolicyBinder(tableControl, stores.governance());
+        var policyRepository = stores.governance();
+        this.governance = () -> new TablePolicyAssignmentService(tableControl, policyRepository);
         this.tableMaintenance = new TableControlMaintenanceService(stores.maintenance());
     }
 
@@ -132,9 +144,11 @@ public class CatalogRegistry implements CatalogReadAccess {
         this(stores, store, null, null, null);
     }
 
+    /** Hydrates the durable catalog declarations and starts local lifecycle maintenance. */
     public void initialize() {
         store.listAllCatalogDescriptors().forEach(this::loadCatalog);
         healthMonitor.start();
+        healthMonitor.scheduleRetirementRetries(retirements::retryPending);
         LOG.info("CatalogRegistry initialized, catalogCount={}", catalogs.size());
     }
 
@@ -143,10 +157,14 @@ public class CatalogRegistry implements CatalogReadAccess {
      * I/O (persist + load) runs outside the lock to avoid blocking concurrent reads.
      */
     public void register(CatalogDescriptor descriptor) {
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING) {
+            throw new IllegalArgumentException("Ordinary catalog registration requires a serving declaration");
+        }
         synchronized (this) {
-            if (catalogs.containsKey(descriptor.name()) || !registering.add(descriptor.name())) {
-                LOG.info("Catalog already registered, catalog={}, action=skip", descriptor.name());
-                return;
+            if (catalogs.containsKey(descriptor.name()) || privateMetadata.containsKey(descriptor.name())
+                    || !registering.add(descriptor.name())) {
+                throw new org.pangrova.metadata.api.exception.CatalogAlreadyExistsException(
+                        "Catalog already exists or is being registered: " + descriptor.name());
             }
         }
         try {
@@ -167,6 +185,25 @@ public class CatalogRegistry implements CatalogReadAccess {
 
     /** Resolves current durable deployment under its tenant admission policy. */
     public CatalogDescriptor requireVisibleDescriptor(String name, String tenant) {
+        var descriptor = requireTenantDescriptor(name, tenant);
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING) {
+            throw new CatalogNotFoundException("Catalog '" + name + "' not found");
+        }
+        return descriptor;
+    }
+
+    /** Only the trusted selected-source qualifier may inspect a verified nonserving declaration. */
+    @Internal
+    public CatalogDescriptor requireRetainedSourceDescriptor(String name, String tenant) {
+        var descriptor = requireTenantDescriptor(name, tenant);
+        if (descriptor.deploymentUse() == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA
+                && !descriptor.identity().equals(privateMetadata.get(name))) {
+            throw new CatalogAccessDeniedException("Private metadata catalog deployment is not locally verified");
+        }
+        return descriptor;
+    }
+
+    private CatalogDescriptor requireTenantDescriptor(String name, String tenant) {
         CatalogDescriptor descriptor = store.getCatalogDescriptor(name)
                 .orElseThrow(() -> new CatalogNotFoundException("Catalog '" + name + "' not found"));
         if (!descriptor.allowedTenants().isEmpty()
@@ -181,61 +218,77 @@ public class CatalogRegistry implements CatalogReadAccess {
      * immutable history and invalidation under the repository's predecessor fence.
      * Failed or unknown commits never compensate by deleting the durable deployment.
      */
-    public synchronized void alterProperties(String name, String tenant, Map<String, String> updates) {
-        CatalogDescriptor current = requireVisibleDescriptor(name, tenant);
-        if (registering.contains(name)) {
-            throw new CatalogBackendException("Catalog registration in progress: " + name);
+    public void alterProperties(String name, String tenant, Map<String, String> updates) {
+        CatalogHandle previous;
+        synchronized (this) {
+            CatalogDescriptor current = requireVisibleDescriptor(name, tenant);
+            if (registering.contains(name)) {
+                throw new CatalogBackendException("Catalog registration in progress: " + name);
+            }
+            if (updates.isEmpty() || updates.keySet().stream().anyMatch("connector"::equalsIgnoreCase)) {
+                throw new IllegalArgumentException(
+                        "ALTER CATALOG requires connector properties and cannot replace its provider");
+            }
+            var properties = new HashMap<>(current.properties());
+            properties.putAll(updates);
+            CatalogDescriptor next = new CatalogDescriptor(name, current.type(), current.provider(),
+                    current.state(), properties, current.comment(), current.allowedTenants(),
+                    current.incarnationId(), Math.incrementExact(current.revision()));
+            CatalogHandle replacement = createHandle(next);
+            try {
+                store.saveCatalogDescriptor(next);
+            } catch (RuntimeException | Error failure) {
+                abandonHandle(replacement, failure);
+                throw failure;
+            }
+            previous = catalogs.put(name, replacement);
+            if (previous != null) markRetired(previous);
         }
-        if (updates.isEmpty() || updates.keySet().stream().anyMatch("connector"::equalsIgnoreCase)) {
-            throw new IllegalArgumentException(
-                    "ALTER CATALOG requires connector properties and cannot replace its provider");
-        }
-        var properties = new HashMap<>(current.properties());
-        properties.putAll(updates);
-        CatalogDescriptor next = new CatalogDescriptor(name, current.type(), current.provider(),
-                current.state(), properties, current.comment(), current.allowedTenants(),
-                current.incarnationId(), Math.incrementExact(current.revision()));
-        CatalogHandle replacement = createHandle(next);
-        try {
-            store.saveCatalogDescriptor(next);
-        } catch (RuntimeException | Error failure) {
-            abandonHandle(replacement, failure);
-            throw failure;
-        }
-        CatalogHandle previous = catalogs.put(name, replacement);
-        if (previous != null) retireHandle(previous);
+        // Durable publication and membership have already changed. Provider cleanup is independent.
+        if (previous != null) retirements.tryClose(previous);
     }
 
     /** Binds tenant visibility and conditional deletion to exactly the same durable revision. */
-    public synchronized void unregister(String name, String tenant) {
-        var visible = requireVisibleDescriptor(name, tenant);
-        var handle = catalogs.get(name);
-        if (handle == null || !visible.identity().equals(handle.getDescriptor().identity())) {
-            throw new CatalogBackendException("Catalog deployment changed before drop: " + name);
+    public void unregister(String name, String tenant) {
+        CatalogHandle dropped;
+        synchronized (this) {
+            var visible = requireVisibleDescriptor(name, tenant);
+            var handle = catalogs.get(name);
+            if (handle == null || !visible.identity().equals(handle.getDescriptor().identity())) {
+                throw new CatalogBackendException("Catalog deployment changed before drop: " + name);
+            }
+            dropped = dropCurrentCatalog(name);
         }
-        unregister(name);
+        finishDrop(name, dropped);
     }
 
     /** Drops the deployment represented by the local handle using its immutable revision. */
     public void unregister(String name) {
-        CatalogHandle handle;
+        CatalogHandle dropped;
         synchronized (this) {
-            handle = catalogs.get(name);
-            if (handle == null) {
-                throw new CatalogNotFoundException("Catalog '" + name + "' not found");
-            }
-            if (!store.deleteCatalogDescriptor(handle.getDescriptor().identity())) {
-                throw new CatalogBackendException(
-                        "Catalog deployment changed before drop: " + name);
-            }
-            catalogs.remove(name);
-            commitListeners.remove(handle.getDescriptor().incarnationId());
+            dropped = dropCurrentCatalog(name);
         }
-        try {
-            retireHandle(handle);
-        } finally {
-            dispatchEvent(new MetadataEvent.CatalogDroppedEvent(name));
+        finishDrop(name, dropped);
+    }
+
+    /** Called under the registry lock; transfers ownership after the acknowledged conditional delete. */
+    private CatalogHandle dropCurrentCatalog(String name) {
+        CatalogHandle handle = catalogs.get(name);
+        if (handle == null) {
+            throw new CatalogNotFoundException("Catalog '" + name + "' not found");
         }
+        if (!store.deleteCatalogDescriptor(handle.getDescriptor().identity())) {
+            throw new CatalogBackendException("Catalog deployment changed before drop: " + name);
+        }
+        catalogs.remove(name);
+        commitListeners.remove(handle.getDescriptor().incarnationId());
+        markRetired(handle);
+        dispatchEvent(new MetadataEvent.CatalogDroppedEvent(name));
+        return handle;
+    }
+
+    private void finishDrop(String name, CatalogHandle handle) {
+        retirements.tryClose(handle);
         LOG.info("Unregistered catalog, catalog={}", name);
     }
 
@@ -312,26 +365,29 @@ public class CatalogRegistry implements CatalogReadAccess {
         return handle;
     }
 
-    /** Releases one query's reference and closes an obsolete handle after its last borrower exits. */
-    public synchronized void releaseFromQuery(CatalogHandle handle) {
-        Integer count = queryLeases.get(handle);
-        if (count == null) throw new IllegalStateException("Catalog handle has no query lease");
-        if (count > 1) {
-            queryLeases.put(handle, count - 1);
-        } else {
-            if (retired.contains(handle)) {
-                handle.shutdown();
-                retired.remove(handle);
+    /** Releases one query's reference; the last borrower transfers an obsolete handle to retirement. */
+    public void releaseFromQuery(CatalogHandle handle) {
+        synchronized (this) {
+            Integer count = queryLeases.get(handle);
+            if (count == null) throw new IllegalStateException("Catalog handle has no query lease");
+            if (count > 1) {
+                queryLeases.put(handle, count - 1);
+                return;
             }
             queryLeases.remove(handle);
+            if (!retired.remove(handle)) return;
+            retirements.enqueue(handle);
         }
+        // The query no longer owns this handle, even if the provider close needs a retry.
+        retirements.tryClose(handle);
     }
 
-    private synchronized void retireHandle(CatalogHandle handle) {
-        retired.add(handle);
-        if (!queryLeases.containsKey(handle)) {
-            handle.shutdown();
-            retired.remove(handle);
+    /** Transfers an evicted handle exactly once, preserving existing query leases. */
+    private synchronized void markRetired(CatalogHandle handle) {
+        if (queryLeases.containsKey(handle)) {
+            retired.add(handle);
+        } else {
+            retirements.enqueue(handle);
         }
     }
 
@@ -350,9 +406,41 @@ public class CatalogRegistry implements CatalogReadAccess {
         return tableControl;
     }
 
-    /** Shares the stable-identity governance authority with metadata DDL and replay. */
-    public TableControlPolicyBinder tableGovernance() {
-        return governance;
+    /** Exact private source proof is explicitly supplied by the authorized selected compiler. */
+    @Override
+    public TableReadAuthority retainedMetadataTableControl(QualifiedTableName table,
+            SourceCatalogDeployment deployment, String tenant) {
+        if (!table.catalog().equals(deployment.catalog()) || tenant == null || tenant.isBlank()) {
+            throw new CatalogAccessDeniedException("Exact metadata-only source has the wrong catalog or tenant");
+        }
+        var expected = new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision());
+        return tableControl.borrowRetainedMetadataAuthority(table, expected, () -> {
+            var descriptor = requireRetainedSourceDescriptor(deployment.catalog(), tenant);
+            if (!"paimon".equals(descriptor.provider()) || descriptor.state() != CatalogState.ACTIVE) {
+                throw new CatalogAccessDeniedException("Exact metadata-only Paimon catalog is unavailable");
+            }
+            return new CatalogDeploymentIdentity(descriptor.incarnationId(), descriptor.revision());
+        });
+    }
+
+    /** Revalidates the policy snapshot's exact owner using the same retained metadata read authority. */
+    public void requireRetainedMetadataPolicyTarget(
+            org.pangrova.security.api.authorization.TableReadPolicySource.Target target,
+            Optional<java.util.UUID> observedTableId) {
+        var scope = target.metadataScope().orElseThrow();
+        var table = new QualifiedTableName(target.catalog(), target.schema(), target.table());
+        var authority = retainedMetadataTableControl(table, scope.deployment(), scope.tenant());
+        var current = authority.findForRead(table, "Exact metadata policy target");
+        if (!current.map(TableControlRecord::tableId).equals(observedTableId)) {
+            throw new CatalogAccessDeniedException("Exact metadata policy table owner changed");
+        }
+        current.ifPresent(owner -> authority.requireRetainedReadIdentity(
+                owner, scope.physical(), "Exact metadata policy target"));
+    }
+
+    /** Returns a stateless policy facade over the shared stable-identity authority. */
+    public TablePolicyAssignmentService tableGovernance() {
+        return governance.get();
     }
 
     /** Fences an already observed PostgreSQL deployment against the serving catalog handle. */
@@ -370,9 +458,10 @@ public class CatalogRegistry implements CatalogReadAccess {
         return tableMaintenance;
     }
 
-    /** Reads the current durable catalog descriptor, independent of local handle state. */
+    /** Reads the current durable serving descriptor, independent of local handle state. */
     public Optional<CatalogDescriptor> getCatalogDescriptor(String name) {
-        return store.getCatalogDescriptor(name);
+        return store.getCatalogDescriptor(name).filter(descriptor ->
+                descriptor.deploymentUse() == CatalogDeploymentUse.SERVING);
     }
 
     /** Historical deployments are read from the durable store, not the live handle cache. */
@@ -381,14 +470,21 @@ public class CatalogRegistry implements CatalogReadAccess {
         return store.findCatalogDescriptorRevision(name, incarnationId, revision);
     }
 
-    /** Shuts down the health monitor and all registered catalogs. */
-    public synchronized void shutdown() {
+    /** Shuts down the health monitor and retires all registered catalogs. */
+    public void shutdown() {
         healthMonitor.stop();
-        commitListeners.clear();
-        retired.addAll(catalogs.values());
-        catalogs.clear();
-        for (var handle : List.copyOf(retired)) {
-            retireHandle(handle);
+        synchronized (this) {
+            commitListeners.clear();
+            catalogs.values().forEach(this::markRetired);
+            catalogs.clear();
+            privateMetadata.clear();
+        }
+        // Try every queued handle once; failures stay owned and are surfaced to the shutdown caller.
+        retirements.closePending();
+        synchronized (this) {
+            if (!retired.isEmpty() || retirements.size() != 0) {
+                throw new IllegalStateException("Catalog registry still owns borrowed or closing retired handles");
+            }
         }
         LOG.info("CatalogRegistry shut down");
     }
@@ -411,16 +507,20 @@ public class CatalogRegistry implements CatalogReadAccess {
      *
      * @return a report describing what was loaded, removed, and what failed
      */
-    public synchronized DivergenceReport reconcileFromStore() {
-        Map<String, CatalogDescriptor> storeByName = indexStoreDescriptors();
-        Set<String> localNames = new HashSet<>(catalogs.keySet());
-
+    public DivergenceReport reconcileFromStore() {
+        retirements.retryPending();
         List<String> loaded = new ArrayList<>();
         List<String> removed = new ArrayList<>();
         List<String> loadFailed = new ArrayList<>();
-
-        loadChangedCatalogs(storeByName, loaded, loadFailed);
-        removeObsoleteCatalogs(storeByName.keySet(), localNames, removed);
+        List<CatalogHandle> replaced = new ArrayList<>();
+        synchronized (this) {
+            Map<String, CatalogDescriptor> storeByName = indexStoreDescriptors();
+            Set<String> localNames = new HashSet<>(catalogs.keySet());
+            localNames.addAll(privateMetadata.keySet());
+            loadChangedCatalogs(storeByName, loaded, loadFailed, replaced);
+            removeObsoleteCatalogs(storeByName.keySet(), localNames, removed, replaced);
+        }
+        replaced.forEach(retirements::tryClose);
 
         DivergenceReport report = new DivergenceReport(loaded, removed, loadFailed);
 
@@ -445,22 +545,23 @@ public class CatalogRegistry implements CatalogReadAccess {
 
     /** Refreshes handles whose local incarnation or revision differs from current storage. */
     private void loadChangedCatalogs(Map<String, CatalogDescriptor> descriptors,
-            List<String> loaded, List<String> loadFailed) {
+            List<String> loaded, List<String> loadFailed, List<CatalogHandle> replaced) {
         for (CatalogDescriptor descriptor : descriptors.values()) {
             String name = descriptor.name();
             CatalogHandle current = catalogs.get(name);
-            if (registering.contains(name)
-                    || (current != null && current.getDescriptor().identity().equals(descriptor.identity()))) {
+            if (registering.contains(name) || isCurrentLocallyVerified(descriptor, current)) {
                 continue;
             }
             // Evict an obsolete handle even if creating its replacement fails.
             try {
+                privateMetadata.remove(name);
                 if (current != null) {
                     catalogs.remove(name);
                     if (!current.getDescriptor().incarnationId().equals(descriptor.incarnationId())) {
                         commitListeners.remove(current.getDescriptor().incarnationId());
                     }
-                    retireHandle(current);
+                    markRetired(current);
+                    replaced.add(current);
                 }
                 loadCatalog(descriptor);
                 loaded.add(name);
@@ -472,15 +573,26 @@ public class CatalogRegistry implements CatalogReadAccess {
         }
     }
 
+    private boolean isCurrentLocallyVerified(CatalogDescriptor descriptor, CatalogHandle serving) {
+        if (descriptor.deploymentUse() == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            return serving == null && descriptor.identity().equals(privateMetadata.get(descriptor.name()));
+        }
+        return serving != null && serving.getDescriptor().identity().equals(descriptor.identity());
+    }
+
     /** Removes catalogs present locally but missing from the store. */
     private void removeObsoleteCatalogs(Set<String> storeNames, Set<String> localNames,
-                                        List<String> removed) {
+                                        List<String> removed, List<CatalogHandle> replaced) {
         for (String localName : localNames) {
             if (!storeNames.contains(localName)) {
                 CatalogHandle handle = catalogs.remove(localName);
+                boolean privateRemoved = privateMetadata.remove(localName) != null;
                 if (handle != null) {
                     commitListeners.remove(handle.getDescriptor().incarnationId());
-                    retireHandle(handle);
+                    markRetired(handle);
+                    replaced.add(handle);
+                }
+                if (privateRemoved || handle != null) {
                     removed.add(localName);
                     LOG.info("event=catalog_reconcile_removed catalog={}", localName);
                 }
@@ -587,11 +699,23 @@ public class CatalogRegistry implements CatalogReadAccess {
     }
 
     private void loadCatalog(CatalogDescriptor descriptor) {
+        if (descriptor.deploymentUse() == CatalogDeploymentUse.PRIVATE_RETAINED_METADATA) {
+            if (connectorHandleFactory == null) {
+                throw new CatalogProviderNotFoundException(
+                        "No private metadata authority for '" + descriptor.name() + "'");
+            }
+            connectorHandleFactory.verifyPrivateMetadata(descriptor);
+            privateMetadata.put(descriptor.name(), descriptor.identity());
+            return;
+        }
         CatalogHandle handle = createHandle(descriptor);
         catalogs.put(descriptor.name(), handle);
     }
 
     private synchronized CatalogHandle createHandle(CatalogDescriptor descriptor) {
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING) {
+            throw new IllegalArgumentException("A private metadata declaration has no serving handle");
+        }
         var handle = switch (descriptor.type()) {
             case INTERNAL -> new InternalCatalogHandle(descriptor);
             case CONNECTOR -> createConnectorHandle(descriptor);
@@ -609,9 +733,11 @@ public class CatalogRegistry implements CatalogReadAccess {
     }
 
     private void abandonHandle(CatalogHandle handle, Throwable failure) {
+        markRetired(handle);
         try {
-            retireHandle(handle);
-        } catch (RuntimeException | Error cleanup) {
+            RuntimeException cleanup = retirements.tryClose(handle);
+            if (cleanup != null && cleanup != failure) failure.addSuppressed(cleanup);
+        } catch (Error cleanup) {
             if (cleanup != failure) failure.addSuppressed(cleanup);
         }
     }

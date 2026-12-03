@@ -60,13 +60,17 @@ class RecallEstimatorTest {
     }
 
     @Test
-    void annResultsBeyondKCountTowardRecall() {
-        // ANN returned 5 results (wider than k=3), but result at index 4 is in truth set.
-        // Recall must count it even though it's beyond position k.
-        List<Long> ann = List.of(10L, 20L, 30L, 40L, 3L);
-        List<Long> truth = List.of(1L, 2L, 3L);
-        double recall = RecallEstimator.recallAtK(ann, truth, 3);
-        assertEquals(1.0 / 3.0, recall, 1e-9);
+    void candidatePoolIsNotTheFinalResultAndDuplicatesCannotInflateRecall() {
+        var result = List.of(1L, 1L, 99L, 2L, 3L);
+        var truth = List.of(1L, 2L, 3L);
+        assertEquals(1.0 / 3.0, RecallEstimator.recallAtK(result, truth, 3));
+        assertEquals(1.0, RecallEstimator.candidateRecall(result, truth, 3));
+    }
+
+    @Test
+    void ambiguousOracleIsRejected() {
+        assertThrows(IllegalArgumentException.class,
+                () -> RecallEstimator.recallAtK(List.of(1L, 2L), List.of(1L, 1L), 2));
     }
 
     @Test

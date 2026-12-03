@@ -23,6 +23,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "capabilities/artifact/TrainingReadOperator.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
@@ -138,6 +139,16 @@ VeloxPlanConverter::convertExtensionLeafRel(
   if (envelope.has_table_function()) {
     return convertTableFunctionDetail(envelope.table_function());
   }
+  if (envelope.has_training_read()) {
+    if (!training_read_context_ || ext_rel.common().has_emit()) {
+      throw std::runtime_error("Training read requires one admitted direct root");
+    }
+    const auto& detail = envelope.training_read();
+    return std::make_shared<artifact::TrainingReadNode>(
+        detail, convertNamedStruct(detail.source_schema()),
+        physicalRowType(convertNamedStruct(detail.output_schema())),
+        training_read_context_);
+  }
   if (!envelope.has_exchange_input()) {
     throw std::runtime_error(
         "VeloxPlanConverter: unsupported typed extension leaf detail: " +
@@ -237,7 +248,8 @@ VeloxPlanConverter::convertExtensionSingleRel(
     }
     if (envelope.has_artifact_build()) {
       return convertArtifactBuild(
-          envelope.artifact_build(), input, input_type);
+          envelope.artifact_build(), input, input_type,
+          relation_output_schemas_.at(&ext_rel.input()));
     }
     if (envelope.has_table_function() &&
         pangrova::capability::isGeneratedValuesOverlay(

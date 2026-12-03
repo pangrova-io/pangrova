@@ -27,18 +27,19 @@ import java.util.Map;
  * Handles scalar coercion and recursive ARRAY, MAP, and ROW conversion.
  * Supports RowKind assignment for DELETE/UPDATE operations on primary key tables.
  */
-final class PaimonRowConverter {
+@org.pangrova.common.api.annotation.Internal
+public final class PaimonRowConverter {
 
     /** Nanoseconds in one millisecond, for nano-of-day to millis-of-day conversion. */
     private static final long NANOS_PER_MILLI = 1_000_000L;
 
     private final List<DataField> fields;
 
-    PaimonRowConverter(RowType rowType) {
+    public PaimonRowConverter(RowType rowType) {
         this.fields = rowType.getFields();
     }
 
-    GenericRow convert(TypedRow row) {
+    public GenericRow convert(TypedRow row) {
         return convert(row, RowKind.INSERT);
     }
 
@@ -53,7 +54,8 @@ final class PaimonRowConverter {
         return genericRow;
     }
 
-    int[] columnOrdinals(List<String> columns) {
+    /** Maps original target columns to a caller-owned columnar input. */
+    public int[] columnOrdinals(List<String> columns) {
         int[] ordinals = new int[fields.size()];
         for (int column = 0; column < fields.size(); column++) {
             ordinals[column] = columns.indexOf(fields.get(column).name());
@@ -61,7 +63,8 @@ final class PaimonRowConverter {
         return ordinals;
     }
 
-    GenericRow convertColumnarRow(ReadableBatch batch, int row, int[] ordinals, RowKind rowKind) {
+    /** Converts one original row without retaining the caller-owned batch. */
+    public GenericRow convertColumnarRow(ReadableBatch batch, int row, int[] ordinals, RowKind rowKind) {
         GenericRow result = new GenericRow(rowKind, fields.size());
         for (int column = 0; column < fields.size(); column++) {
             Object value = ordinals[column] < 0 ? null : batch.value(row, ordinals[column]);

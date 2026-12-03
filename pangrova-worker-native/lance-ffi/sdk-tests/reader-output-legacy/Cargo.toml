@@ -1,0 +1,17 @@
+[package]
+name = "pangrova-legacy-reader-output-qualification"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dev-dependencies]
+arrow-array = { version = "=53.4.1", features = ["ffi"] }
+arrow-schema = { version = "=53.4.1", features = ["ffi"] }
+chrono = "=0.4.39"
+
+[profile.dev]
+debug = 0
+incremental = false
+[profile.test]
+debug = 0
+incremental = false

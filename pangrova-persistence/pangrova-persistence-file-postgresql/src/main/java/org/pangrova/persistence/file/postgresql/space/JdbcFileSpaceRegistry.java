@@ -21,6 +21,7 @@ import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
 import org.pangrova.file.api.enums.FileSpaceType;
@@ -95,11 +96,12 @@ public final class JdbcFileSpaceRegistry implements FileSpaceRegistry {
                 if (mutation instanceof FileSpaceMutation.SetLocation) {
                     assertNoLocationConflict(connection, updated.location(), locked.id());
                 }
-                update(connection, current.type(), current.catalog(), current.schema(),
-                        current.name(), updated);
-                if (mutation instanceof FileSpaceMutation.SetLocation
+                boolean invalidateDirectory = mutation instanceof FileSpaceMutation.SetLocation
                         || mutation instanceof FileSpaceMutation.SetStorageProfile
-                        || mutation instanceof FileSpaceMutation.SetDirectoryEnabled) {
+                        || mutation instanceof FileSpaceMutation.SetDirectoryEnabled;
+                update(connection, current.type(), current.catalog(), current.schema(),
+                        current.name(), updated, invalidateDirectory);
+                if (invalidateDirectory) {
                     try (var clear = connection.prepareStatement(
                             "DELETE FROM file_directory_refresh WHERE file_space_id=?")) {
                         clear.setObject(1, locked.id());
@@ -275,23 +277,11 @@ public final class JdbcFileSpaceRegistry implements FileSpaceRegistry {
     }
 
     static String normalizeLocation(String raw) {
-        String value = raw == null ? "" : raw.trim();
-        if (value.isEmpty()) {
-            return "";
+        try {
+            return FileSpaceLayout.normalizeLocation(raw);
+        } catch (IllegalArgumentException failure) {
+            throw new FileStorageException("Location requires an absolute, credential-free storage URI");
         }
-        if (value.indexOf('\\') >= 0 || value.chars().anyMatch(Character::isWhitespace)) {
-            throw new FileStorageException("Location contains invalid characters: " + raw);
-        }
-        if (value.contains("/../") || value.endsWith("/..") || value.endsWith("/.")) {
-            throw new FileStorageException("Location must not contain path traversal: " + raw);
-        }
-        while (value.endsWith("/")) {
-            value = value.substring(0, value.length() - 1);
-        }
-        if (value.indexOf("://") <= 0) {
-            throw new FileStorageException("Location must be an absolute URI: " + raw);
-        }
-        return value;
     }
 
     private static FileSpace apply(FileSpace current, FileSpaceMutation mutation) {
@@ -343,10 +333,12 @@ public final class JdbcFileSpaceRegistry implements FileSpaceRegistry {
     }
 
     private static void update(Connection connection, FileSpaceType type, String catalog,
-            String schema, String name, FileSpace space) throws SQLException {
+            String schema, String name, FileSpace space, boolean invalidateDirectory) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 "UPDATE file_space_registry SET is_external=?, storage_profile=?, location=?, "
-                        + "directory_enabled=?, comment=?, owner_name=?, updated_at=? "
+                        + "directory_enabled=?, comment=?, owner_name=?, updated_at=?, "
+                        + "published_directory_generation_id=CASE WHEN ? THEN NULL "
+                        + "ELSE published_directory_generation_id END "
                         + "WHERE space_type=? AND catalog_name=? AND schema_name=? "
                         + "AND space_name=?")) {
             int index = 1;
@@ -357,6 +349,7 @@ public final class JdbcFileSpaceRegistry implements FileSpaceRegistry {
             statement.setString(index++, space.comment());
             statement.setString(index++, space.owner());
             JdbcOperations.setInstant(statement, index++, space.updatedAt());
+            statement.setBoolean(index++, invalidateDirectory);
             statement.setString(index++, type.name());
             statement.setString(index++, catalog);
             statement.setString(index++, schema);

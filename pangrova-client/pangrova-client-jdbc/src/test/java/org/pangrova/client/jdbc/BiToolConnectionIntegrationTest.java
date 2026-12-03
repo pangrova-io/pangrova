@@ -6,6 +6,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.client.query.SubmitQueryRequest;
+import org.pangrova.common.client.query.SqlSessionOpenRequest;
+import org.pangrova.common.client.query.SqlSessionSelection;
 import org.pangrova.testing.testkit.result.TestResultEndpoint;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,8 +23,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -31,7 +39,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /**
  * Integration test simulating DBeaver and IntelliJ JDBC connection patterns.
  *
- * <p>Validates the full BI tool workflow:
+ * <p>Validates the full BI tool workflow:</p>
  * <ol>
  *   <li>Connection establishment via DriverManager.getConnection</li>
  *   <li>DatabaseMetaData discovery (getCatalogs, getSchemas, getTables, getColumns)</li>
@@ -61,12 +69,22 @@ class BiToolConnectionIntegrationTest {
     @AfterEach
     void tearDown() throws Exception {
         Exception failure = null;
-        try { if (metadataPeer != null) metadataPeer.close(); } catch (Exception cleanup) { failure = cleanup; }
-        try { if (resultServer != null) resultServer.close(); } catch (Exception cleanup) {
-            if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
+        try {
+            if (metadataPeer != null) metadataPeer.close();
+        } catch (Exception cleanup) {
+            failure = cleanup;
         }
-        try { PangrovaDriver.shutdownSharedClient(); } catch (Exception cleanup) {
-            if (failure == null) failure = cleanup; else failure.addSuppressed(cleanup);
+        try {
+            if (resultServer != null) resultServer.close();
+        } catch (Exception cleanup) {
+            if (failure == null) failure = cleanup;
+            else failure.addSuppressed(cleanup);
+        }
+        try {
+            PangrovaDriver.shutdownSharedClient();
+        } catch (Exception cleanup) {
+            if (failure == null) failure = cleanup;
+            else failure.addSuppressed(cleanup);
         }
         if (failure != null) throw failure;
     }
@@ -74,11 +92,8 @@ class BiToolConnectionIntegrationTest {
     @Test
     @DisplayName("DBeaver pattern: connect → getMetaData → getCatalogs → getSchemas → getTables → getColumns → close")
     void dbeaverMetadataDiscoveryPattern() throws Exception {
-        startCatalogResultServer();
-        registerSubmitEndpoint(new AtomicReference<>());
-        httpServer.start();
-
-        try (Connection conn = DriverManager.getConnection("jdbc:pangrova://127.0.0.1:" + httpPort)) {
+        try (var peer = new NativeMetadataProtocolPeer();
+             Connection conn = DriverManager.getConnection("jdbc:pangrova://localhost:" + peer.port())) {
             assertThat(conn).isNotNull();
             assertThat(conn.isClosed()).isFalse();
 
@@ -86,8 +101,12 @@ class BiToolConnectionIntegrationTest {
             assertThat(metaData).isNotNull();
             assertThat(metaData.getDatabaseProductName()).isEqualTo("Pangrova");
             assertThat(metaData.getDriverName()).isEqualTo("Pangrova JDBC Driver");
-            assertThat(metaData.getURL()).contains("127.0.0.1:" + httpPort);
+            assertThat(metaData.getURL()).contains("localhost:" + peer.port());
 
+            conn.setCatalog("local_default");
+            conn.setSchema("other_default");
+
+            // Explicit metadata arguments do not inherit stateless query defaults.
             // getCatalogs — DBeaver calls this first to populate the catalog tree
             try (ResultSet catalogs = metaData.getCatalogs()) {
                 assertThat(catalogs).isNotNull();
@@ -121,6 +140,7 @@ class BiToolConnectionIntegrationTest {
                 assertThat(columns.getInt("DATA_TYPE")).isEqualTo(java.sql.Types.BIGINT);
                 assertThat(columns.getInt("ORDINAL_POSITION")).isEqualTo(1);
             }
+            peer.assertSequentialDrain();
         }
     }
 
@@ -128,12 +148,15 @@ class BiToolConnectionIntegrationTest {
     @DisplayName("IntelliJ pattern: connect → prepareStatement → setParameters → executeQuery → iterate ResultSet → close")
     void intellijPreparedStatementPattern() throws Exception {
         AtomicReference<String> capturedSql = new AtomicReference<>();
+        AtomicReference<SubmitQueryRequest> capturedRequest = new AtomicReference<>();
 
         startOrdersResultServer();
-        registerSubmitEndpoint(capturedSql);
+        registerSubmitEndpoint(capturedSql, "FINISHED", capturedRequest::set);
         httpServer.start();
 
         try (Connection conn = DriverManager.getConnection("jdbc:pangrova://127.0.0.1:" + httpPort)) {
+            conn.setCatalog("warehouse");
+            conn.setSchema("orders_schema");
             try (PreparedStatement ps = conn.prepareStatement(
                     "SELECT order_id, customer_name, amount FROM orders WHERE amount > ? AND customer_name = ?")) {
                 assertThat(ps).isNotNull();
@@ -159,6 +182,9 @@ class BiToolConnectionIntegrationTest {
             // Verify the SQL was sent with inlined parameters
             assertThat(capturedSql.get())
                     .isEqualTo("SELECT order_id, customer_name, amount FROM orders WHERE amount > 100.0 AND customer_name = 'Alice'");
+            assertThat(capturedRequest.get().sqlSession()).isNull();
+            assertThat(capturedRequest.get().sessionProperties())
+                    .isEqualTo(Map.of("catalog", "warehouse", "schema", "orders_schema"));
         }
     }
 
@@ -435,6 +461,372 @@ class BiToolConnectionIntegrationTest {
         }
     }
 
+    @Test
+    void preparedWritesAndGenericExecutionShareReceiptResultKindAndExactSelection() throws Exception {
+        startOrdersResultServer();
+        var captured = new CopyOnWriteArrayList<SubmitQueryRequest>();
+        var keys = new CopyOnWriteArrayList<String>();
+        httpServer.createContext("/v1/query/submit", exchange -> {
+            var request = JsonMapperFactory.create().readValue(exchange.getRequestBody(), SubmitQueryRequest.class);
+            captured.add(request);
+            keys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+            String queryId = UUID.randomUUID().toString();
+            if (request.query().startsWith("UPDATE")) {
+                sendJsonResponse(exchange, 200, """
+                        {"query_id":"%s","state":"FINISHED","result_disposition":"NONE"}
+                        """.formatted(queryId));
+            } else {
+                sendJsonResponse(exchange, 200, """
+                        {"query_id":"%s","state":"FINISHED","result_disposition":"STREAM",
+                         "result_endpoint":{"host":"127.0.0.1","port":%d,"ticket":"%s","protocol":"grpc"}}
+                        """.formatted(queryId, resultServer.endpoint().port(), resultServer.endpoint().ticket()));
+            }
+        });
+        httpServer.createContext("/v1/query/", exchange -> sendJsonResponse(exchange, 200, """
+                {"query_id":"%s","state":"FINISHED","result_disposition":"NONE",
+                 "version":2,"drained":true,"stats":{"rows_returned":4}}
+                """.formatted(exchange.getRequestURI().getPath().split("/")[3])));
+        httpServer.start();
+
+        var selection = new SqlSessionSelection(UUID.randomUUID(), 7);
+        try (var connection = DriverManager.getConnection("jdbc:pangrova://127.0.0.1:" + httpPort + "/warehouse");
+             var prepared = connection.prepareStatement("UPDATE orders SET amount = ? WHERE customer_name = ?")) {
+            connection.setSchema("sales");
+            var vendor = prepared.unwrap(PangrovaPreparedStatement.class);
+            prepared.setInt(1, 200);
+            assertThatThrownBy(prepared::executeUpdate).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("Parameter 2 not set");
+            assertThat(captured).isEmpty();
+            assertThat(vendor.lastAcceptedSubmission()).isEmpty();
+
+            prepared.setString(2, "Alice's order");
+            assertThat(prepared.executeUpdate()).isEqualTo(4);
+            assertThat(prepared.getUpdateCount()).isEqualTo(4);
+            assertThat(prepared.getResultSet()).isNull();
+            assertThat(vendor.lastAcceptedSubmission()).isPresent();
+            assertThat(prepared.getMoreResults()).isFalse();
+            assertThat(prepared.getUpdateCount()).isEqualTo(-1);
+
+            prepared.setInt(1, 300);
+            assertThat(prepared.execute()).isFalse();
+            assertThat(prepared.getUpdateCount()).isEqualTo(4);
+            assertThat(vendor.executeSessionUpdate(selection, Map.of("schema", "explicit"), "selected-write"))
+                    .isEqualTo(4);
+            assertThat(vendor.executeSession(selection, Map.of("timezone", "UTC"), "selected-generic"))
+                    .isFalse();
+            assertThat(prepared.getUpdateCount()).isEqualTo(4);
+
+            prepared.clearParameters();
+            prepared.setInt(1, 500);
+            assertThatThrownBy(prepared::execute).isInstanceOf(SQLException.class)
+                    .hasMessageContaining("Parameter 2 not set");
+            assertThat(captured).hasSize(4);
+            prepared.close();
+            assertThatThrownBy(prepared::executeUpdate).isInstanceOf(SQLException.class);
+            assertThat(captured).hasSize(4);
+
+            try (var read = connection.prepareStatement("SELECT * FROM orders WHERE amount > ?")) {
+                read.setInt(1, 100);
+                assertThat(read.execute()).isTrue();
+                assertThat(read.getUpdateCount()).isEqualTo(-1);
+                var rows = read.getResultSet();
+                assertThat(rows.getStatement()).isSameAs(read);
+                assertThat(rows.next()).isTrue();
+                while (rows.next()) {
+                    assertThat(rows.getInt(1)).isPositive();
+                }
+                assertThat(read.getMoreResults()).isFalse();
+                assertThat(rows.isClosed()).isTrue();
+                assertThat(read.getResultSet()).isNull();
+
+                var selectedRead = read.unwrap(PangrovaPreparedStatement.class);
+                assertThat(selectedRead.executeSession(selection, Map.of("schema", "read_explicit"), "selected-read"))
+                        .isTrue();
+                try (var selectedRows = read.getResultSet()) {
+                    assertThat(selectedRows.getStatement()).isSameAs(read);
+                    while (selectedRows.next()) {
+                        assertThat(selectedRows.getInt(1)).isPositive();
+                    }
+                }
+            }
+        }
+        assertThat(captured).hasSize(6);
+        assertThat(captured.get(0).query())
+                .isEqualTo("UPDATE orders SET amount = 200 WHERE customer_name = 'Alice''s order'");
+        assertThat(captured.get(1).query()).contains("amount = 300");
+        assertThat(captured.get(0).sessionProperties())
+                .isEqualTo(Map.of("catalog", "warehouse", "schema", "sales"));
+        assertThat(captured.get(0).sqlSession()).isNull();
+        assertThat(captured.get(1).sqlSession()).isNull();
+        assertThat(captured.get(2).sqlSession()).isEqualTo(selection);
+        assertThat(captured.get(2).sessionProperties()).isEqualTo(Map.of("schema", "explicit"));
+        assertThat(keys.get(2)).isEqualTo("selected-write");
+        assertThat(captured.get(3).sqlSession()).isEqualTo(selection);
+        assertThat(captured.get(3).sessionProperties()).isEqualTo(Map.of("timezone", "UTC"));
+        assertThat(keys.get(3)).isEqualTo("selected-generic");
+        assertThat(captured.get(4).sqlSession()).isNull();
+        assertThat(captured.get(4).sessionProperties())
+                .isEqualTo(Map.of("catalog", "warehouse", "schema", "sales"));
+        assertThat(captured.get(5).sqlSession()).isEqualTo(selection);
+        assertThat(captured.get(5).sessionProperties()).isEqualTo(Map.of("schema", "read_explicit"));
+        assertThat(keys.get(5)).isEqualTo("selected-read");
+    }
+
+    @Test
+    void preparedGenericMoreResultsClosesPartialStreamAndCancelsOnlyItsQuery() throws Exception {
+        startOrdersResultServer();
+        registerSubmitEndpoint(new AtomicReference<>(), "RUNNING");
+        var cancels = new CopyOnWriteArrayList<String>();
+        httpServer.createContext("/v1/query/", exchange -> {
+            String[] path = exchange.getRequestURI().getPath().split("/");
+            assertThat(path[4]).isEqualTo("cancel");
+            cancels.add(path[3]);
+            sendJsonResponse(exchange, 202, """
+                    {"query_id":"%s","outcome":"CANCEL_ACCEPTED","cancelled":true}
+                    """.formatted(path[3]));
+        });
+        httpServer.start();
+        try (var connection = DriverManager.getConnection("jdbc:pangrova://127.0.0.1:" + httpPort);
+             var prepared = connection.prepareStatement("SELECT * FROM orders WHERE amount > ?")) {
+            var vendor = prepared.unwrap(PangrovaPreparedStatement.class);
+            for (int execution = 0; execution < 2; execution++) {
+                prepared.setInt(1, 100 + execution);
+                assertThat(prepared.execute()).isTrue();
+                var accepted = vendor.lastAcceptedSubmission().orElseThrow();
+                var rows = prepared.getResultSet();
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getStatement()).isSameAs(prepared);
+                assertThat(prepared.getMoreResults()).isFalse();
+                assertThat(rows.isClosed()).isTrue();
+                assertThat(cancels.get(execution)).isEqualTo(accepted.queryId());
+                assertThat(prepared.getUpdateCount()).isEqualTo(-1);
+            }
+        }
+        assertThat(cancels).hasSize(2).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void statelessCatalogAndSchemaDefaultsAreConnectionLocalAndFrozenAtSubmission() throws Exception {
+        var captured = new CopyOnWriteArrayList<SubmitQueryRequest>();
+        var submitted = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        httpServer.createContext("/v1/query/submit", exchange -> {
+            var request = JsonMapperFactory.create().readValue(exchange.getRequestBody(), SubmitQueryRequest.class);
+            captured.add(request);
+            if (captured.size() == 1) {
+                submitted.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("Submission fixture timed out");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Submission fixture interrupted", interrupted);
+                }
+            }
+            sendJsonResponse(exchange, 200, """
+                    {"query_id":"%s","state":"FINISHED","result_disposition":"NONE"}
+                    """.formatted(UUID.randomUUID()));
+        });
+        httpServer.createContext("/v1/query/", exchange -> sendJsonResponse(exchange, 200, """
+                {"query_id":"%s","state":"FINISHED","result_disposition":"NONE",
+                 "version":2,"drained":true,"stats":{"rows_returned":4}}
+                """.formatted(exchange.getRequestURI().getPath().split("/")[3])));
+        httpServer.start();
+
+        String url = "jdbc:pangrova://127.0.0.1:" + httpPort + "/initial";
+        var executor = Executors.newSingleThreadExecutor();
+        try (var connection = DriverManager.getConnection(url);
+             var sibling = DriverManager.getConnection(url);
+             var statement = connection.createStatement()) {
+            assertThat(connection.getCatalog()).isEqualTo("initial");
+            assertThat(connection.getSchema()).isNull();
+            connection.setCatalog("warehouse");
+            connection.setSchema("sales");
+            var outstanding = executor.submit(() -> statement.executeUpdate("UPDATE orders SET n = 1"));
+            try {
+                assertThat(submitted.await(5, TimeUnit.SECONDS)).isTrue();
+                connection.setCatalog("analytics");
+                connection.setSchema("research");
+            } finally {
+                release.countDown();
+            }
+            assertThat(outstanding.get(10, TimeUnit.SECONDS)).isEqualTo(4);
+            assertThat(connection.getCatalog()).isEqualTo("analytics");
+            assertThat(connection.getSchema()).isEqualTo("research");
+            assertThat(sibling.getCatalog()).isEqualTo("initial");
+            assertThat(sibling.getSchema()).isNull();
+            assertThat(statement.executeUpdate("UPDATE orders SET n = 2")).isEqualTo(4);
+            connection.setCatalog(null);
+            connection.setSchema(null);
+            assertThat(connection.getCatalog()).isNull();
+            assertThat(connection.getSchema()).isNull();
+            assertThat(statement.executeUpdate("UPDATE orders SET n = 3")).isEqualTo(4);
+            connection.close();
+            assertThatThrownBy(connection::getCatalog).isInstanceOf(SQLException.class);
+            assertThatThrownBy(connection::getSchema).isInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> connection.setCatalog("closed")).isInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> connection.setSchema("closed")).isInstanceOf(SQLException.class);
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+        assertThat(captured).hasSize(3).allSatisfy(query -> assertThat(query.sqlSession()).isNull());
+        assertThat(captured.get(0).sessionProperties())
+                .isEqualTo(Map.of("catalog", "warehouse", "schema", "sales"));
+        assertThat(captured.get(1).query()).isEqualTo("UPDATE orders SET n = 2");
+        assertThat(captured.get(1).sessionProperties())
+                .isEqualTo(Map.of("catalog", "analytics", "schema", "research"));
+        assertThat(captured.get(2).sessionProperties()).isEmpty();
+    }
+
+    @Test
+    void selectedSessionUsesExistingJdbcResultAndExplicitReceiptOwner() throws Exception {
+        startOrdersResultServer();
+        var sessionId = UUID.randomUUID();
+        var assignmentId = UUID.randomUUID();
+        var capture = new java.util.concurrent.CopyOnWriteArrayList<SubmitQueryRequest>();
+        var keys = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var opens = new AtomicInteger();
+        var closes = new AtomicInteger();
+        var cancels = new AtomicInteger();
+        registerSelectedSessionEndpoints(sessionId, opens, closes);
+        registerSelectedQueryEndpoints(assignmentId, capture, keys, cancels);
+        httpServer.start();
+        try (var connection = DriverManager.getConnection("jdbc:pangrova://127.0.0.1:" + httpPort + "/legacy")) {
+            connection.setCatalog("local-catalog");
+            connection.setSchema("local-schema");
+            var vendor = connection.unwrap(PangrovaConnection.class);
+            var opened = vendor.openSqlSession(new SqlSessionOpenRequest(Map.of("schema", "initial"), 300_000),
+                    "jdbc-open");
+            assertThat(opened.selection()).isEqualTo(new SqlSessionSelection(sessionId, 0));
+            try (var statement = connection.createStatement()) {
+                var selected = statement.unwrap(PangrovaStatement.class);
+                assertThat(selected.executeSessionUpdate("UPDATE t SET n = 1", opened.selection(),
+                        Map.of("timezone", "UTC"), "jdbc-update")).isEqualTo(4);
+                assertThat(statement.getUpdateCount()).isEqualTo(4);
+                assertThat(selected.lastAcceptedSubmission()).get()
+                        .extracting(org.pangrova.common.client.query.SubmitQueryResponse::queryId)
+                        .isEqualTo(assignmentId.toString());
+                var head = vendor.getSqlSession(sessionId);
+                assertThat(vendor.getSqlSessionReceipt(sessionId, assignmentId)).isEqualTo(head);
+                // Ordinary statement use remains stateless. This selected read has only explicit overrides.
+                try (var result = selected.executeSessionQuery("SELECT * FROM orders", head.selection(),
+                        Map.of(), "jdbc-read")) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getInt(1)).isEqualTo(1);
+                    assertThat(statement.getUpdateCount()).isEqualTo(-1);
+                    while (result.next()) {
+                        assertThat(result.getInt(1)).isPositive();
+                    }
+                }
+                assertThat(selected.executeSession("SELECT * FROM orders", head.selection(),
+                        Map.of(), "jdbc-execute")).isTrue();
+                try (var result = statement.getResultSet()) {
+                    assertThat(result.next()).isTrue();
+                    while (result.next()) {
+                        assertThat(result.getInt(1)).isPositive();
+                    }
+                }
+                try (var result = statement.executeQuery("SELECT * FROM legacy")) {
+                    assertThat(result.next()).isTrue();
+                    while (result.next()) {
+                        assertThat(result.getInt(1)).isPositive();
+                    }
+                }
+            }
+            try (var prepared = connection.prepareStatement("SELECT * FROM orders WHERE amount > ?")) {
+                prepared.setInt(1, 100);
+                var selected = prepared.unwrap(PangrovaPreparedStatement.class);
+                try (var result = selected.executeSessionQuery(vendor.getSqlSession(sessionId).selection(),
+                        Map.of("schema", "explicit"), "jdbc-prepared")) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getString(2)).isEqualTo("Alice");
+                    while (result.next()) {
+                        assertThat(result.getInt(1)).isPositive();
+                    }
+                    assertThat(selected.lastAcceptedSubmission()).isPresent();
+                }
+            }
+            vendor.closeSqlSession(sessionId);
+            assertThat(vendor.getSqlSessionReceipt(sessionId, assignmentId).revision()).isEqualTo(1);
+        }
+        assertThat(opens).hasValue(1);
+        assertThat(closes).hasValue(1);
+        assertThat(cancels).hasValue(0);
+        assertThat(capture).hasSize(5);
+        assertThat(keys.get(0)).isEqualTo("jdbc-update");
+        assertThat(capture.get(0).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 0));
+        assertThat(capture.get(0).sessionProperties()).isEqualTo(Map.of("timezone", "UTC"));
+        assertThat(keys.get(1)).isEqualTo("jdbc-read");
+        assertThat(capture.get(1).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 1));
+        assertThat(capture.get(1).sessionProperties()).isEmpty();
+        assertThat(keys.get(2)).isEqualTo("jdbc-execute");
+        assertThat(capture.get(2).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 1));
+        assertThat(capture.get(3).sqlSession()).isNull();
+        assertThat(capture.get(3).sessionProperties())
+                .isEqualTo(Map.of("catalog", "local-catalog", "schema", "local-schema"));
+        assertThat(keys.get(4)).isEqualTo("jdbc-prepared");
+        assertThat(capture.get(4).query()).contains("amount > 100");
+        assertThat(capture.get(4).sqlSession()).isEqualTo(new SqlSessionSelection(sessionId, 1));
+        assertThat(capture.get(4).sessionProperties()).isEqualTo(Map.of("schema", "explicit"));
+    }
+
+    private void registerSelectedSessionEndpoints(UUID sessionId, AtomicInteger opens, AtomicInteger closes) {
+        httpServer.createContext("/v1/sql-sessions", exchange -> {
+            if ("POST".equals(exchange.getRequestMethod())) {
+                opens.incrementAndGet();
+                assertThat(exchange.getRequestHeaders().getFirst("Idempotency-Key")).isEqualTo("jdbc-open");
+                var request = JsonMapperFactory.create().readValue(exchange.getRequestBody(), SqlSessionOpenRequest.class);
+                assertThat(request.properties()).isEqualTo(Map.of("schema", "initial"));
+                sendJsonResponse(exchange, 200, sessionReceipt(sessionId, 0, "initial"));
+            } else if ("DELETE".equals(exchange.getRequestMethod())) {
+                closes.incrementAndGet();
+                assertThat(exchange.getRequestURI().getPath()).isEqualTo("/v1/sql-sessions/" + sessionId);
+                exchange.sendResponseHeaders(204, -1);
+                exchange.close();
+            } else {
+                sendJsonResponse(exchange, 200, sessionReceipt(sessionId, 1, "changed"));
+            }
+        });
+    }
+
+    private void registerSelectedQueryEndpoints(UUID assignmentId, List<SubmitQueryRequest> capture,
+            List<String> keys, AtomicInteger cancels) {
+        httpServer.createContext("/v1/query/submit", exchange -> {
+            var request = JsonMapperFactory.create().readValue(exchange.getRequestBody(), SubmitQueryRequest.class);
+            capture.add(request);
+            keys.add(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
+            if (request.query().startsWith("UPDATE")) {
+                sendJsonResponse(exchange, 200, """
+                        {"query_id":"%s","state":"FINISHED","result_disposition":"NONE"}
+                        """.formatted(assignmentId));
+            } else {
+                sendJsonResponse(exchange, 200, """
+                        {"query_id":"q-stream-%d","state":"FINISHED","result_disposition":"STREAM",
+                         "result_endpoint":{"host":"127.0.0.1","port":%d,"ticket":"%s","protocol":"grpc"}}
+                        """.formatted(capture.size(), resultServer.endpoint().port(), resultServer.endpoint().ticket()));
+            }
+        });
+        httpServer.createContext("/v1/query/" + assignmentId + "/state", exchange -> sendJsonResponse(exchange, 200,
+                """
+                {"query_id":"%s","state":"FINISHED","result_disposition":"NONE",
+                 "version":2,"drained":true,"stats":{"rows_returned":4}}
+                """.formatted(assignmentId)));
+        httpServer.createContext("/v1/query/", exchange -> {
+            cancels.incrementAndGet();
+            sendJsonResponse(exchange, 200, """
+                    {"query_id":"%s","outcome":"ALREADY_TERMINAL","cancelled":false}
+                    """.formatted(exchange.getRequestURI().getPath().split("/")[3]));
+        });
+    }
+
+    private static String sessionReceipt(UUID id, long revision, String schema) {
+        return """
+                {"session_id":"%s","revision":%d,"properties":{"schema":"%s"},
+                 "expires_at":"2026-12-01T00:00:00Z"}
+                """.formatted(id, revision, schema);
+    }
+
     // --- Test infrastructure ---
 
     private void startCatalogResultServer() throws Exception {
@@ -456,10 +848,18 @@ class BiToolConnectionIntegrationTest {
     }
 
     private void registerSubmitEndpoint(AtomicReference<String> capturedSql, String state) {
+        registerSubmitEndpoint(capturedSql, state, ignored -> {});
+    }
+
+    private void registerSubmitEndpoint(AtomicReference<String> capturedSql, String state,
+            java.util.function.Consumer<SubmitQueryRequest> accepted) {
         httpServer.createContext("/v1/query/submit", exchange -> {
-            String requestBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            String sql = extractSqlFromRequest(requestBody);
-            capturedSql.set(sql);
+            var request = JsonMapperFactory.create().readValue(exchange.getRequestBody(), SubmitQueryRequest.class);
+            if (request.query() == null || request.query().isBlank()) {
+                throw new IOException("Submission omitted the canonical query field");
+            }
+            capturedSql.set(request.query());
+            accepted.accept(request);
 
             String queryId = "q-bitest-" + System.nanoTime();
             String response = """
@@ -478,14 +878,6 @@ class BiToolConnectionIntegrationTest {
                     """.formatted(queryId, state, resultServer.endpoint().port(), resultServer.endpoint().ticket());
             sendJsonResponse(exchange, 200, response);
         });
-    }
-
-    private static String extractSqlFromRequest(String json) throws IOException {
-        var request = JsonMapperFactory.create().readValue(json, SubmitQueryRequest.class);
-        if (request.query() == null || request.query().isBlank()) {
-            throw new IOException("Submission omitted the canonical query field");
-        }
-        return request.query();
     }
 
     private static void sendJsonResponse(HttpExchange exchange, int statusCode, String body)

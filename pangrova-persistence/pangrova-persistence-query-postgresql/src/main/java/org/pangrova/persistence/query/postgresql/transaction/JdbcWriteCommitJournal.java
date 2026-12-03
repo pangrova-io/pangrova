@@ -3,23 +3,19 @@ package org.pangrova.persistence.query.postgresql.transaction;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.persistence.query.api.enums.JournalAdmissionOutcome;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.common.cdc.CdcWatermarkPolicyJson;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
-import org.pangrova.common.file.CopyFileCommitBinding;
+import org.pangrova.common.file.CopyFileCommitClaim;
 import org.pangrova.common.file.CopyFilePublication;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ArrayNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,7 +45,6 @@ import java.util.UUID;
 public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcWriteCommitJournal.class);
-    private static final ObjectMapper JSON = new ObjectMapper();
     private static final int NO_EXACT_PUBLICATION_INTENT = -2;
 
     private static final String SELECT_ADMISSION_RECEIPT =
@@ -62,8 +57,11 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "tenant_id, base_snapshot_id, commit_fingerprint, owner_incarnation, "
                     + "execution_fencing_token, write_output_binding, principal, deferred_authorization_scope, "
                     + "published_version, manifest_sha256, copy_claim_key, copy_load_generation, "
-                    + "copy_claim_digest, copy_table_uuid, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges) "
-                    + "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb "
+                    + "copy_claim_digest, copy_table_uuid, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges, "
+                    + "cdc_event_time_evidence, cdc_watermark_policy_evidence, cdc_source_provider, "
+                    + "cdc_source_incarnation) "
+                    + "SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                    + "?::jsonb, ?::jsonb, ?::jsonb, ?, ? "
                     + "WHERE NOT EXISTS (SELECT 1 FROM existing) "
                     + "ON CONFLICT (query_id) DO NOTHING RETURNING state, commit_fingerprint"
                     + ") SELECT state, commit_fingerprint FROM inserted UNION ALL "
@@ -156,7 +154,8 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "execution_fencing_token, write_output_binding, principal, deferred_authorization_scope, "
                     + "published_version, manifest_sha256, copy_claim_key, copy_load_generation, "
                     + "copy_claim_digest, copy_table_uuid, cdc_stream_id, cdc_source_epoch, "
-                    + "cdc_offset_ranges::text "
+                    + "cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text, "
+                    + "cdc_source_provider, cdc_source_incarnation "
                     + "FROM write_commit_journal WHERE query_id = ?";
 
     private static final String SELECT_PENDING_PREFIX =
@@ -166,11 +165,14 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "execution_fencing_token, write_output_binding, principal, deferred_authorization_scope, "
                     + "published_version, manifest_sha256, copy_claim_key, copy_load_generation, "
                     + "copy_claim_digest, copy_table_uuid, cdc_stream_id, cdc_source_epoch, "
-                    + "cdc_offset_ranges::text "
+                    + "cdc_offset_ranges::text, cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text, "
+                    + "cdc_source_provider, cdc_source_incarnation "
                     + "FROM write_commit_journal WHERE state = 'PENDING' AND query_id IN (";
 
     private static final String SELECT_CDC_CHECKPOINT = """
-            SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text
+            SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text,
+                cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
+                cdc_source_provider, cdc_source_incarnation
             FROM write_commit_receipts
             WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state IN ('PENDING', 'COMMITTED')
             ORDER BY (state = 'PENDING') DESC, cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
@@ -181,8 +183,12 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
             w.state = 'COMMITTED' AND w.deferred_work_acknowledged
             AND NOT EXISTS (SELECT 1 FROM index_commit_log e
                             WHERE e.commit_fingerprint = w.commit_fingerprint AND NOT e.processed)
+            AND NOT EXISTS (SELECT 1 FROM write_commit_reserved_objects s
+                            WHERE s.fingerprint = w.commit_fingerprint
+                              AND s.state IN ('STARTED','ACKNOWLEDGED'))
             """;
     public static final String RETIRABLE_WRITE = ACKNOWLEDGED_WRITE + """
+              AND NOT EXISTS (SELECT 1 FROM query_evidence_retention h WHERE h.execution_id = w.query_id)
               AND NOT EXISTS (
                   SELECT 1 FROM execution_anchor a WHERE a.execution_id = w.query_id
                   AND EXISTS (SELECT 1 FROM query_state_journal q WHERE q.query_id = w.query_id)
@@ -265,7 +271,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 ps.setLong(parameter++, entry.publication().publishedVersion());
                 ps.setBytes(parameter++, entry.publication().manifestSha256());
             }
-            CopyFileCommitBinding copyFile = entry.copyFile();
+            CopyFileCommitClaim copyFile = entry.copyFile();
             if (copyFile == null) {
                 ps.setNull(parameter++, java.sql.Types.CHAR);
                 ps.setNull(parameter++, java.sql.Types.BIGINT);
@@ -277,15 +283,38 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 ps.setString(parameter++, copyFile.claimDigest());
                 ps.setObject(parameter++, UUID.fromString(copyFile.tableUuid()));
             }
-            CdcSourceIdentity cdcSource = entry.cdcSource();
+            CdcSourceCommitIdentity cdcSource = entry.cdcSource();
             if (cdcSource == null) {
                 ps.setNull(parameter++, java.sql.Types.VARCHAR);
                 ps.setNull(parameter++, java.sql.Types.VARCHAR);
-                ps.setNull(parameter, java.sql.Types.OTHER);
+                ps.setNull(parameter++, java.sql.Types.OTHER);
+                ps.setNull(parameter++, java.sql.Types.OTHER);
+                ps.setNull(parameter++, java.sql.Types.OTHER);
+                ps.setNull(parameter++, java.sql.Types.VARCHAR);
+                ps.setNull(parameter, java.sql.Types.VARCHAR);
             } else {
                 ps.setString(parameter++, cdcSource.streamId());
                 ps.setString(parameter++, cdcSource.sourceEpoch());
-                ps.setString(parameter, encodeCdcRanges(cdcSource));
+                ps.setString(parameter++, CdcSourceJson.encodeRanges(cdcSource));
+                if (cdcSource.eventTimeEvidence().isEmpty()) {
+                    ps.setNull(parameter++, java.sql.Types.OTHER);
+                } else {
+                    ps.setString(parameter++,
+                            CdcSourceJson.encodeEvidence(cdcSource.eventTimeEvidence().orElseThrow()));
+                }
+                if (cdcSource.watermarkPolicy().isEmpty()) {
+                    ps.setNull(parameter++, java.sql.Types.OTHER);
+                } else {
+                    ps.setString(parameter++, CdcWatermarkPolicyJson.encode(cdcSource.watermarkPolicy().orElseThrow()));
+                }
+                if (cdcSource.physicalSource().isEmpty()) {
+                    ps.setNull(parameter++, java.sql.Types.VARCHAR);
+                    ps.setNull(parameter, java.sql.Types.VARCHAR);
+                } else {
+                    var physical = cdcSource.physicalSource().orElseThrow();
+                    ps.setString(parameter++, physical.provider());
+                    ps.setString(parameter, physical.incarnation());
+                }
             }
             WriteCommitState state = admitIntent(conn, ps, entry);
             LOG.info("event=write_commit_intent_resolved queryId={} catalog={} table={} state={}",
@@ -361,7 +390,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     private static Optional<CopyFilePublication> readCopyPublication(
             Connection connection, WriteCommitEntry entry) throws SQLException {
-        CopyFileCommitBinding binding = entry.copyFile();
+        CopyFileCommitClaim binding = entry.copyFile();
         try (PreparedStatement statement = connection.prepareStatement(SELECT_COPY_PUBLICATION)) {
             statement.setString(1, binding.fileKey());
             statement.setLong(2, binding.loadGeneration());
@@ -376,7 +405,7 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     private static CopyFilePublication copyPublicationFromRow(WriteCommitEntry entry, ResultSet result)
             throws SQLException {
-        CopyFileCommitBinding binding = entry.copyFile();
+        CopyFileCommitClaim binding = entry.copyFile();
         long snapshot = result.getLong("snapshot_id");
         if (!binding.claimDigest().equals(result.getString("claim_digest"))
                 || !entry.queryId().equals(result.getString("execution_id"))
@@ -807,60 +836,23 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                 readPublication(rs), readCopyFile(rs), readCdcSource(rs));
     }
 
-    private static CdcSourceIdentity readCdcSource(ResultSet result) throws SQLException {
+    private static CdcSourceCommitIdentity readCdcSource(ResultSet result) throws SQLException {
         String streamId = result.getString("cdc_stream_id");
         if (streamId == null) {
             return null;
         }
-        try {
-            JsonNode root = JSON.readTree(result.getString("cdc_offset_ranges"));
-            if (root == null || !root.isArray() || root.isEmpty()) {
-                throw new SQLException("CDC source identity has no offset ranges");
-            }
-            List<CdcSourceIdentity.OffsetRange> ranges = new ArrayList<>();
-            for (JsonNode node : root) {
-                if (!node.isObject() || node.size() != 4
-                        || !node.path("topic").isTextual()
-                        || !node.path("partition").isIntegralNumber()
-                        || !node.path("partition").canConvertToInt()
-                        || !node.path("startOffset").isIntegralNumber()
-                        || !node.path("startOffset").canConvertToLong()
-                        || !node.path("endOffset").isIntegralNumber()
-                        || !node.path("endOffset").canConvertToLong()) {
-                    throw new SQLException("CDC source identity has an invalid offset range");
-                }
-                ranges.add(new CdcSourceIdentity.OffsetRange(node.path("topic").asText(),
-                        node.path("partition").asInt(), node.path("startOffset").asLong(),
-                        node.path("endOffset").asLong()));
-            }
-            return new CdcSourceIdentity(streamId, result.getString("cdc_source_epoch"), ranges);
-        } catch (JsonProcessingException | IllegalArgumentException failure) {
-            throw new SQLException("CDC source identity is not canonical", failure);
-        }
+        return CdcSourceJson.decode(streamId, result.getString("cdc_source_epoch"),
+                result.getString("cdc_offset_ranges"), result.getString("cdc_event_time_evidence"),
+                result.getString("cdc_watermark_policy_evidence"), result.getString("cdc_source_provider"),
+                result.getString("cdc_source_incarnation"));
     }
 
-    private static String encodeCdcRanges(CdcSourceIdentity cdcSource) {
-        ArrayNode ranges = JSON.createArrayNode();
-        for (CdcSourceIdentity.OffsetRange range : cdcSource.ranges()) {
-            ObjectNode node = ranges.addObject();
-            node.put("topic", range.topic());
-            node.put("partition", range.partition());
-            node.put("startOffset", range.startOffset());
-            node.put("endOffset", range.endOffset());
-        }
-        try {
-            return JSON.writeValueAsString(ranges);
-        } catch (JsonProcessingException impossible) {
-            throw new IllegalStateException("Unexpected in-memory CDC range encoding failure", impossible);
-        }
-    }
-
-    private static CopyFileCommitBinding readCopyFile(ResultSet result) throws SQLException {
+    private static CopyFileCommitClaim readCopyFile(ResultSet result) throws SQLException {
         String key = result.getString("copy_claim_key");
         if (key == null) {
             return null;
         }
-        return new CopyFileCommitBinding(key, result.getLong("copy_load_generation"),
+        return new CopyFileCommitClaim(key, result.getLong("copy_load_generation"),
                 result.getString("copy_claim_digest"),
                 result.getObject("copy_table_uuid", UUID.class).toString());
     }

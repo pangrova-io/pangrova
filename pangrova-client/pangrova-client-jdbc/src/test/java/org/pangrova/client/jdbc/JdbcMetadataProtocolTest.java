@@ -4,8 +4,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.Arguments;
-import org.pangrova.client.http.PangrovaRestClient;
-import org.pangrova.common.client.session.RetryPolicy;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+
+import java.nio.file.Path;
 
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
@@ -23,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class JdbcMetadataProtocolTest {
     @Test
     void schemasIncludeEmptyNamespaceOnceAndHonorPattern() throws Exception {
-        try (var peer = new MetadataProtocolPeer(); var connection = connect(peer)) {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
             var metadata = connection.getMetaData();
             try (var schemas = metadata.getSchemas("lakehouse", null)) {
                 assertThat(names(schemas, "TABLE_SCHEM")).containsExactly("empty", "public");
@@ -40,12 +43,9 @@ class JdbcMetadataProtocolTest {
     @ParameterizedTest
     @MethodSource("patterns")
     void patternsAreJdbcWildcardsNotRegularExpressions(String pattern, List<String> expected) throws Exception {
-        try (var peer = new MetadataProtocolPeer()) {
-            String entries = Stream.of("a.b", "axb", "a_b", "a%b", "a[b]", "a😀b")
-                    .map(name -> "{\"namespace\":[\"lakehouse\",\"public\"],\"name\":\"" + name + "\"}")
-                    .collect(java.util.stream.Collectors.joining(","));
-            peer.response(MetadataProtocolPeer.TABLES, 200, "{\"identifiers\":[" + entries + "]}");
-            try (var connection = connect(peer); var tables = connection.getMetaData()
+        try (var peer = new NativeMetadataProtocolPeer()) {
+            peer.names(NativeMetadataProtocolPeer.TABLES, "table_name", "a.b", "axb", "a_b", "a%b", "a[b]", "a😀b");
+            try (var connection = peer.connect(); var tables = connection.getMetaData()
                     .getTables("lakehouse", "public", pattern, new String[]{"TABLE"})) {
                 assertThat(names(tables, "TABLE_NAME")).containsExactlyInAnyOrderElementsOf(expected);
             }
@@ -61,7 +61,7 @@ class JdbcMetadataProtocolTest {
 
     @Test
     void filteredColumnKeepsSourceOrdinalAndParameterizedType() throws Exception {
-        try (var peer = new MetadataProtocolPeer(); var connection = connect(peer);
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect();
              var columns = connection.getMetaData().getColumns("lakehouse", "public", "orders", "amount")) {
             assertThat(columns.getMetaData().getColumnCount()).isEqualTo(24);
             assertThat(columns.next()).isTrue();
@@ -69,24 +69,24 @@ class JdbcMetadataProtocolTest {
             assertThat(columns.getInt("ORDINAL_POSITION")).isEqualTo(3);
             assertThat(columns.getInt(17)).isEqualTo(3);
             assertThat(columns.getInt("DATA_TYPE")).isEqualTo(Types.DECIMAL);
-            assertThat(columns.getString("TYPE_NAME")).isEqualTo("decimal(12,2)");
+            assertThat(columns.getString("TYPE_NAME")).isEqualTo("DECIMAL(12,2)");
             assertThat(columns.getInt("COLUMN_SIZE")).isEqualTo(12);
             assertThat(columns.getInt("DECIMAL_DIGITS")).isEqualTo(2);
-            assertThat(columns.getInt("NULLABLE")).isEqualTo(DatabaseMetaData.columnNullable);
-            assertThat(columns.getString("IS_NULLABLE")).isEqualTo("YES");
+            assertThat(columns.getInt("NULLABLE")).isEqualTo(DatabaseMetaData.columnNullableUnknown);
+            assertThat(columns.getString("IS_NULLABLE")).isEmpty();
             assertThat(columns.next()).isFalse();
         }
     }
 
     @Test
-    void bigintIsNotIntegerAndRequiredColumnIsNotNullable() throws Exception {
-        try (var peer = new MetadataProtocolPeer(); var connection = connect(peer);
+    void bigintIsNotIntegerAndUpstreamNullabilityRemainsUnknown() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect();
              var columns = connection.getMetaData().getColumns("lakehouse", "public", "orders", "order\\_id")) {
             assertThat(columns.next()).isTrue();
             assertThat(columns.getInt("DATA_TYPE")).isEqualTo(Types.BIGINT);
             assertThat(columns.getInt("COLUMN_SIZE")).isEqualTo(19);
-            assertThat(columns.getInt("NULLABLE")).isEqualTo(DatabaseMetaData.columnNoNulls);
-            assertThat(columns.getString("IS_NULLABLE")).isEqualTo("NO");
+            assertThat(columns.getInt("NULLABLE")).isEqualTo(DatabaseMetaData.columnNullableUnknown);
+            assertThat(columns.getString("IS_NULLABLE")).isEmpty();
             assertThat(columns.getInt("ORDINAL_POSITION")).isEqualTo(1);
             assertThat(columns.next()).isFalse();
         }
@@ -94,32 +94,43 @@ class JdbcMetadataProtocolTest {
 
     @Test
     void emptyCatalogAndUnsupportedTableTypeDoNotSearchAllCatalogs() throws Exception {
-        try (var peer = new MetadataProtocolPeer(); var connection = connect(peer)) {
-            try (var rows = connection.getMetaData().getTables("", null, null, null)) { assertThat(rows.next()).isFalse(); }
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            try (var rows = connection.getMetaData().getTables("", null, null, null)) {
+                assertThat(rows.next()).isFalse();
+            }
             try (var rows = connection.getMetaData().getTables("lakehouse", null, null, new String[]{"VIEW"})) {
                 assertThat(rows.next()).isFalse();
             }
+            assertThat(peer.commands()).isEmpty();
         }
     }
 
     @Test
     void validEmptyResponsesRemainEmpty() throws Exception {
-        try (var peer = new MetadataProtocolPeer()) {
-            peer.response(MetadataProtocolPeer.NAMESPACES, 200, "{\"namespaces\":[]}");
-            peer.response(MetadataProtocolPeer.TABLES, 200, "{\"identifiers\":[]}");
-            peer.response(MetadataProtocolPeer.NAMESPACES + "?parent=lakehouse", 200, "{\"namespaces\":[]}");
-            try (var connection = connect(peer)) {
-                try (var catalogs = connection.getMetaData().getCatalogs()) { assertThat(catalogs.next()).isFalse(); }
-                try (var schemas = connection.getMetaData().getSchemas("lakehouse", null)) { assertThat(schemas.next()).isFalse(); }
-                try (var tables = connection.getMetaData().getTables("lakehouse", null, null, null)) { assertThat(tables.next()).isFalse(); }
-                try (var columns = connection.getMetaData().getColumns("lakehouse", null, null, null)) { assertThat(columns.next()).isFalse(); }
+        try (var peer = new NativeMetadataProtocolPeer()) {
+            peer.names(NativeMetadataProtocolPeer.CATALOGS, "catalog_name");
+            peer.names(NativeMetadataProtocolPeer.TABLES, "table_name");
+            peer.names(NativeMetadataProtocolPeer.SCHEMAS, "schema_name");
+            try (var connection = peer.connect()) {
+                try (var catalogs = connection.getMetaData().getCatalogs()) {
+                    assertThat(catalogs.next()).isFalse();
+                }
+                try (var schemas = connection.getMetaData().getSchemas("lakehouse", null)) {
+                    assertThat(schemas.next()).isFalse();
+                }
+                try (var tables = connection.getMetaData().getTables("lakehouse", null, null, null)) {
+                    assertThat(tables.next()).isFalse();
+                }
+                try (var columns = connection.getMetaData().getColumns("lakehouse", null, null, null)) {
+                    assertThat(columns.next()).isFalse();
+                }
             }
         }
     }
 
     @Test
     void indexInfoIsExplicitlyUnsupportedInsteadOfReturningMisleadingEmptyMetadata() throws Exception {
-        try (var peer = new MetadataProtocolPeer(); var connection = connect(peer)) {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
             assertThatThrownBy(() -> connection.getMetaData()
                     .getIndexInfo("lakehouse", "public", "orders", false, false))
                     .isInstanceOf(SQLFeatureNotSupportedException.class)
@@ -130,9 +141,9 @@ class JdbcMetadataProtocolTest {
     @ParameterizedTest
     @MethodSource("failures")
     void failuresAreSqlExceptionsWithOriginalCause(String path, int status, String body, String operation) throws Exception {
-        try (var peer = new MetadataProtocolPeer()) {
-            peer.response(path, status, body);
-            try (var connection = connect(peer)) {
+        try (var peer = new NativeMetadataProtocolPeer()) {
+            peer.failure(path, status, body);
+            try (var connection = peer.connect()) {
                 assertThatThrownBy(() -> discover(connection.getMetaData(), operation)).isInstanceOf(SQLException.class)
                         .hasCauseInstanceOf(org.pangrova.common.client.exception.PangrovaClientException.class);
             }
@@ -141,31 +152,140 @@ class JdbcMetadataProtocolTest {
 
     static Stream<Arguments> failures() {
         String denied = "{\"error_code\":\"FORBIDDEN\",\"message\":\"metadata denied\"}";
-        return Stream.of(Arguments.of(MetadataProtocolPeer.NAMESPACES, 403, denied, "catalogs"),
-                Arguments.of(MetadataProtocolPeer.NAMESPACES + "?parent=lakehouse", 500, denied, "schemas"),
-                Arguments.of(MetadataProtocolPeer.TABLES, 401, denied, "tables"),
-                Arguments.of(MetadataProtocolPeer.DETAILS, 404, denied, "columns"),
-                Arguments.of(MetadataProtocolPeer.NAMESPACES, 200, "{}", "catalogs"),
-                Arguments.of(MetadataProtocolPeer.TABLES, 200, "{\"identifiers\":null}", "tables"),
-                Arguments.of(MetadataProtocolPeer.DETAILS, 200, "{\"metadata\":{\"currentSchemaId\":9,\"schemas\":[]}}", "columns"),
-                Arguments.of(MetadataProtocolPeer.DETAILS, 200, MetadataProtocolPeer.fields("bigint", "varchar", "double")
-                        .replace("\"required\":false", "\"required\":\"false\""), "columns"));
+        return Stream.of(Arguments.of(NativeMetadataProtocolPeer.CATALOGS, 403, denied, "catalogs"),
+                Arguments.of(NativeMetadataProtocolPeer.SCHEMAS, 500, denied, "schemas"),
+                Arguments.of(NativeMetadataProtocolPeer.TABLES, 401, denied, "tables"),
+                Arguments.of(NativeMetadataProtocolPeer.ORDERS, 404, denied, "columns"),
+                Arguments.of(NativeMetadataProtocolPeer.CATALOGS, 200, "{}", "catalogs"));
+    }
+
+    @Test
+    void actualOneSlotMetadataTraversalConfirmsDrainBeforeEveryChild() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            var metadata = connection.getMetaData();
+            try (var catalog = metadata.getCatalogs()) {
+                assertThat(names(catalog, "TABLE_CAT")).containsExactly("lakehouse");
+            }
+            try (var columns = metadata.getColumns(null, null, null, null)) {
+                assertThat(names(columns, "COLUMN_NAME")).containsExactly(
+                        "order_id", "customer_name", "amount", "unqualified_decimal");
+            }
+            assertThat(peer.commands()).containsExactly(NativeMetadataProtocolPeer.CATALOGS,
+                    NativeMetadataProtocolPeer.CATALOGS, NativeMetadataProtocolPeer.SCHEMAS,
+                    NativeMetadataProtocolPeer.TABLES, NativeMetadataProtocolPeer.EMPTY_TABLES,
+                    NativeMetadataProtocolPeer.ORDERS);
+            peer.assertSequentialDrain();
+            assertThat(peer.cancellations()).isZero();
+        }
+    }
+
+    @Test
+    void decimalWithoutUpstreamPrecisionKeepsJdbcNull() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect();
+             var columns = connection.getMetaData().getColumns("lakehouse", "public", "orders", "unqualified%")) {
+            assertThat(columns.next()).isTrue();
+            assertThat(columns.getObject("COLUMN_SIZE")).isNull();
+            assertThat(columns.getObject("DECIMAL_DIGITS")).isNull();
+            assertThat(columns.getString("TYPE_NAME")).isEqualTo("DECIMAL");
+            assertThat(columns.next()).isFalse();
+        }
+    }
+
+    @Test
+    void wrongNativeArrowMetadataSchemaFailsAndReturnsNoPartialResults() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            peer.names(NativeMetadataProtocolPeer.ORDERS, "not_a_column_schema", "customer");
+            assertThatThrownBy(() -> connection.getMetaData().getColumns("lakehouse", "public", "orders", null))
+                    .isInstanceOf(SQLException.class)
+                    .hasCauseInstanceOf(org.pangrova.common.client.exception.PangrovaClientException.class);
+            assertThat(peer.cancellations()).isOne();
+        }
+    }
+
+    @Test
+    void terminalFailureAfterValidArrowRowsFailsWithoutPartialResults() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            peer.failAfterRows(NativeMetadataProtocolPeer.ORDERS);
+            assertThatThrownBy(() -> connection.getMetaData().getColumns("lakehouse", "public", "orders", null))
+                    .isInstanceOf(SQLException.class)
+                    .hasCauseInstanceOf(org.pangrova.common.client.exception.PangrovaClientException.class);
+            peer.assertSequentialDrain();
+        }
+    }
+
+    @Test
+    void exceedingDetachedRowLimitCancelsOwnedQueryAndReturnsNoPartialResults() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            String[] tables = java.util.stream.IntStream.range(0, 4097).mapToObj(i -> "table_" + i)
+                    .toArray(String[]::new);
+            peer.names(NativeMetadataProtocolPeer.TABLES, "table_name", tables);
+            assertThatThrownBy(() -> connection.getMetaData().getTables("lakehouse", "public", null, null))
+                    .isInstanceOfSatisfying(SQLException.class, failure -> assertThat(failure.getSQLState())
+                            .isEqualTo("HY001"));
+            assertThat(peer.cancellations()).isOne();
+        }
+    }
+
+    @Test
+    void exceedingDetachedByteLimitBeforeRowLimitReturnsNoPartialResults() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            String name = "a".repeat(4200);
+            String[] tables = java.util.stream.IntStream.range(0, 4096).mapToObj(i -> name + i)
+                    .toArray(String[]::new);
+            peer.names(NativeMetadataProtocolPeer.TABLES, "table_name", tables);
+            assertThatThrownBy(() -> connection.getMetaData().getTables("lakehouse", "public", null, null))
+                    .isInstanceOfSatisfying(SQLException.class, failure -> assertThat(failure.getSQLState())
+                            .isEqualTo("HY001"));
+            assertThat(peer.cancellations()).isOne();
+        }
+    }
+
+    @Test
+    void nativeTemporalAndBinaryTypeNamesKeepTheirJdbcTypes() throws Exception {
+        try (var peer = new NativeMetadataProtocolPeer(); var connection = peer.connect()) {
+            peer.describe(NativeMetadataProtocolPeer.ORDERS, List.of(List.of("instant", "TIMESTAMP_TZ"),
+                    List.of("precise", "TIMESTAMP_NS"), List.of("payload", "VARBINARY"), List.of("hash", "FIXED")));
+            try (var columns = connection.getMetaData().getColumns("lakehouse", "public", "orders", null)) {
+                var types = new ArrayList<Integer>();
+                while (columns.next()) {
+                    types.add(columns.getInt("DATA_TYPE"));
+                    assertThat(columns.getObject("COLUMN_SIZE")).isNull();
+                }
+                assertThat(types).containsExactly(Types.TIMESTAMP_WITH_TIMEZONE, Types.TIMESTAMP,
+                        Types.VARBINARY, Types.BINARY);
+            }
+            peer.assertSequentialDrain();
+        }
+    }
+
+    @Test
+    void actualTlsAndFlightMetadataUseTheSameBoundedOwner(@TempDir Path directory) throws Exception {
+        try (var authority = new TestTlsAuthority(directory)) {
+            var identity = authority.issue("jdbc-metadata", "localhost", false);
+            var trustStore = directory.resolve("trust.jks");
+            TestHttpsEndpoint.writeTrustStore(trustStore, authority.root(), "changeit".toCharArray());
+            try (var peer = new NativeMetadataProtocolPeer(authority, identity, trustStore);
+                 var connection = peer.connect()) {
+                try (var columns = connection.getMetaData().getColumns("lakehouse", "public", "orders", null)) {
+                    assertThat(names(columns, "COLUMN_NAME")).containsExactly(
+                            "order_id", "customer_name", "amount", "unqualified_decimal");
+                }
+                peer.assertSequentialDrain();
+            }
+        }
     }
 
     private static void discover(DatabaseMetaData metadata, String operation) throws SQLException {
-        try (var rows = switch (operation) {
+        var result = switch (operation) {
             case "catalogs" -> metadata.getCatalogs();
             case "schemas" -> metadata.getSchemas("lakehouse", null);
             case "tables" -> metadata.getTables("lakehouse", null, null, null);
             case "columns" -> metadata.getColumns("lakehouse", "public", "orders", null);
             default -> throw new IllegalArgumentException("Unknown operation");
-        }) { rows.next(); }
-    }
-
-    private static PangrovaConnection connect(MetadataProtocolPeer peer) {
-        peer.start();
-        return new PangrovaConnection(PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
-                .coordinatorPort(peer.port()).retryPolicy(RetryPolicy.NONE).build(), null);
+        };
+        try (result) {
+            result.next();
+        }
     }
 
     private static List<String> names(ResultSet rows, String column) throws SQLException {

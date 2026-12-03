@@ -57,6 +57,10 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
             List<ColumnHandle> columns,
             DynamicFilter dynamicFilter) {
         IcebergSplit icebergSplit = (IcebergSplit) split;
+        if ("AVRO".equalsIgnoreCase(icebergSplit.fileFormat())) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Iceberg ordinary Avro data files are not qualified for the JVM page source");
+        }
         IcebergTableHandle icebergHandle = (IcebergTableHandle) table;
         List<IcebergColumnHandle> projected = toIcebergColumns(columns);
 

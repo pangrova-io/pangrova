@@ -25,6 +25,7 @@ import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceDefinition;
+import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.file.api.space.FileSpaceMutation;
 import org.pangrova.persistence.file.api.space.FileSpaceRegistry;
 import org.pangrova.file.api.enums.FileSpaceType;
@@ -156,13 +157,13 @@ public final class VolumeTasks {
                     row.putRaw("name", space.name());
                     row.putRaw("type", space.external() ? "EXTERNAL" : "MANAGED");
                     row.putRaw("storage_profile", space.storageProfile());
-                    row.putRaw("location", space.location());
+                    row.putRaw("location", FileSpaceLayout.metadataLocation(space));
                     row.putRaw("comment", space.comment());
                     row.putRaw("owner", space.owner());
                     return row.build();
                 })
                 .toList();
-        return new StatementResult(rows, COLUMNS, null, StatementCategory.QUERY);
+        return FileSpaceMetadataResult.of(rows, COLUMNS, Map.of());
     }
 
     private static StatementResult describe(FileSpaceRegistry registry, AccessControl accessControl,
@@ -177,12 +178,11 @@ public final class VolumeTasks {
         row.putRaw("name", space.name());
         row.putRaw("type", space.external() ? "EXTERNAL" : "MANAGED");
         row.putRaw("storage_profile", space.storageProfile());
-        row.putRaw("location", space.location());
+        row.putRaw("location", FileSpaceLayout.metadataLocation(space));
         row.putRaw("comment", space.comment());
         row.putRaw("owner", space.owner());
         row.putRaw("created_at", space.createdAt().toString());
         row.putRaw("updated_at", space.updatedAt().toString());
-        return new StatementResult(List.of(row.build()), DESCRIBE_COLUMNS, null,
-                StatementCategory.QUERY);
+        return FileSpaceMetadataResult.of(List.of(row.build()), DESCRIBE_COLUMNS, Map.of());
     }
 }

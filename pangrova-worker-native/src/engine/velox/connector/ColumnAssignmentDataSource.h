@@ -9,6 +9,8 @@
 
 namespace pangrova::velox {
 
+class PangrovaVeloxDataSource;
+
 facebook::velox::RowTypePtr assignedSourceType(
     const facebook::velox::RowTypePtr& outputType,
     const facebook::velox::connector::ColumnHandleMap& assignments);
@@ -22,9 +24,10 @@ class ColumnAssignmentDataSource final
     : public facebook::velox::connector::DataSource {
  public:
   ColumnAssignmentDataSource(
-      std::unique_ptr<facebook::velox::connector::DataSource> source,
+      std::unique_ptr<PangrovaVeloxDataSource> source,
       facebook::velox::RowTypePtr outputType,
       facebook::velox::RowTypePtr sourceType);
+  ~ColumnAssignmentDataSource() override;
 
   void addSplit(std::shared_ptr<facebook::velox::connector::ConnectorSplit>) override;
   std::optional<facebook::velox::RowVectorPtr> next(
@@ -42,7 +45,7 @@ class ColumnAssignmentDataSource final
   void cancel() override;
 
  private:
-  std::unique_ptr<facebook::velox::connector::DataSource> source_;
+  std::unique_ptr<PangrovaVeloxDataSource> source_;
   facebook::velox::RowTypePtr output_type_;
   facebook::velox::RowTypePtr source_type_;
   // Velox delivers the complete, merged filter for an output ordinal under the scan driver lock.

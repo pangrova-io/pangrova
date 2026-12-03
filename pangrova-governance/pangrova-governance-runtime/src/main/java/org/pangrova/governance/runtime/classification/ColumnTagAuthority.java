@@ -1,8 +1,8 @@
 package org.pangrova.governance.runtime.classification;
 
-import org.pangrova.table.api.policy.TablePolicyBindings;
-import org.pangrova.table.api.policy.GovernanceBinding;
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.policy.TablePolicyAssignmentAuthority;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.identity.TableRef;
@@ -14,12 +14,12 @@ import java.util.UUID;
 
 /** Column tags have one durable authority: governance bindings keyed by stable table identity. */
 public final class ColumnTagAuthority {
-    private final TablePolicyBindings authority;
+    private final TablePolicyAssignmentAuthority authority;
     private final ColumnTagService events;
 
-    public ColumnTagAuthority(TablePolicyBindings authority) {
+    public ColumnTagAuthority(TablePolicyAssignmentAuthority authority) {
         this.authority = Objects.requireNonNull(authority, "authority");
-        this.events = new ColumnTagService(table -> authority.requireBindable(
+        this.events = new ColumnTagService(table -> authority.requireAssignableTable(
                 table.catalog(), table.schema(), table.table()).tableId());
     }
 
@@ -37,9 +37,9 @@ public final class ColumnTagAuthority {
         }
         String reference = reference(column, tagKey);
         TableControlRecord record = current(admitted);
-        String previous = authority.find(record.tableId(), GovernanceBindingType.COLUMN_TAG, reference)
+        String previous = authority.find(record.tableId(), TablePolicyAssignmentType.COLUMN_TAG, reference)
                 .map(binding -> binding.config().get("value")).orElse(null);
-        authority.bind(record, GovernanceBindingType.COLUMN_TAG,
+        authority.assignPolicy(record, TablePolicyAssignmentType.COLUMN_TAG,
                 reference, Map.of("column", column, "tagKey", tagKey, "value", value), actor);
         events.assignTag(record.tableId(), record.catalog(), record.schema(), record.table(),
                 column, tagKey, previous, value);
@@ -49,9 +49,9 @@ public final class ColumnTagAuthority {
     public void unsetTag(TableControlRecord admitted, String column, String tagKey) {
         String reference = reference(column, tagKey);
         TableControlRecord record = current(admitted);
-        var existing = authority.find(record.tableId(), GovernanceBindingType.COLUMN_TAG, reference);
+        var existing = authority.find(record.tableId(), TablePolicyAssignmentType.COLUMN_TAG, reference);
         if (existing.isEmpty()) return;
-        authority.unbind(record.tableId(), GovernanceBindingType.COLUMN_TAG, reference);
+        authority.removePolicyAssignment(record.tableId(), TablePolicyAssignmentType.COLUMN_TAG, reference);
         emitRemoval(record, existing.orElseThrow());
     }
 
@@ -60,8 +60,8 @@ public final class ColumnTagAuthority {
         Objects.requireNonNull(column, "column");
         TableControlRecord record = current(admitted);
         Map<String, String> result = new LinkedHashMap<>();
-        for (GovernanceBinding binding : authority.bindingsFor(record.tableId())) {
-            if (binding.bindingType() == GovernanceBindingType.COLUMN_TAG
+        for (TablePolicyAssignment binding : authority.assignmentsFor(record.tableId())) {
+            if (binding.bindingType() == TablePolicyAssignmentType.COLUMN_TAG
                     && column.equals(binding.config().get("column"))) {
                 result.put(binding.config().get("tagKey"), binding.config().get("value"));
             }
@@ -75,8 +75,8 @@ public final class ColumnTagAuthority {
         for (TableControlRecord record : authority.listLive()) {
             if (record.state() != TableControlState.ACTIVE) continue;
             authority.requireCurrentCatalog(record, "Governance replay");
-            for (GovernanceBinding binding : authority.bindingsFor(record.tableId())) {
-                if (binding.bindingType() != GovernanceBindingType.COLUMN_TAG) continue;
+            for (TablePolicyAssignment binding : authority.assignmentsFor(record.tableId())) {
+                if (binding.bindingType() != TablePolicyAssignmentType.COLUMN_TAG) continue;
                 Map<String, String> config = binding.config();
                 events.assignTag(record.tableId(), record.catalog(), record.schema(), record.table(),
                         Objects.requireNonNull(config.get("column"), "Persisted tag column"),
@@ -92,9 +92,9 @@ public final class ColumnTagAuthority {
     public int clearTable(UUID tableId) {
         TableControlRecord record = authority.findById(tableId).orElseThrow();
         int removed = 0;
-        for (GovernanceBinding binding : authority.bindingsFor(tableId)) {
-            if (binding.bindingType() != GovernanceBindingType.COLUMN_TAG) continue;
-            authority.unbind(tableId, GovernanceBindingType.COLUMN_TAG, binding.bindingRef());
+        for (TablePolicyAssignment binding : authority.assignmentsFor(tableId)) {
+            if (binding.bindingType() != TablePolicyAssignmentType.COLUMN_TAG) continue;
+            authority.removePolicyAssignment(tableId, TablePolicyAssignmentType.COLUMN_TAG, binding.bindingRef());
             emitRemoval(record, binding);
             removed++;
         }
@@ -109,8 +109,8 @@ public final class ColumnTagAuthority {
             throw new IllegalStateException("Tag projection requires the reserved rename identity");
         }
         int moved = 0;
-        for (GovernanceBinding binding : authority.bindingsFor(record.tableId())) {
-            if (binding.bindingType() != GovernanceBindingType.COLUMN_TAG) continue;
+        for (TablePolicyAssignment binding : authority.assignmentsFor(record.tableId())) {
+            if (binding.bindingType() != TablePolicyAssignmentType.COLUMN_TAG) continue;
             Map<String, String> config = binding.config();
             events.assignTag(record.tableId(), to.catalog(), to.schema(), to.table(),
                     config.get("column"), config.get("tagKey"), null, config.get("value"));
@@ -122,7 +122,7 @@ public final class ColumnTagAuthority {
     private TableControlRecord current(TableControlRecord admitted) {
         Objects.requireNonNull(admitted, "admitted");
         authority.requireReadOwner(admitted, "Column tags");
-        var current = authority.requireBindable(
+        var current = authority.requireAssignableTable(
                 admitted.catalog(), admitted.schema(), admitted.table());
         if (!current.tableId().equals(admitted.tableId())) {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
@@ -131,7 +131,7 @@ public final class ColumnTagAuthority {
         return admitted;
     }
 
-    private void emitRemoval(TableControlRecord record, GovernanceBinding binding) {
+    private void emitRemoval(TableControlRecord record, TablePolicyAssignment binding) {
         Map<String, String> config = binding.config();
         events.removeTag(record.tableId(), record.catalog(), record.schema(), record.table(),
                 config.get("column"), config.get("tagKey"), config.get("value"));

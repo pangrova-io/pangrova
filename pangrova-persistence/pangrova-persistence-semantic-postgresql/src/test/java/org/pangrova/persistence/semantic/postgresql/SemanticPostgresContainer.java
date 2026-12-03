@@ -18,13 +18,12 @@
 package org.pangrova.persistence.semantic.postgresql;
 
 import org.flywaydb.core.Flyway;
+import org.pangrova.testing.testkit.postgres.PostgresTestDatabases;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
-import java.util.Locale;
-import java.util.UUID;
 
 /** Shared PostgreSQL container for Semantic View store integration tests. */
 public final class SemanticPostgresContainer {
@@ -33,19 +32,9 @@ public final class SemanticPostgresContainer {
 
     private SemanticPostgresContainer() {}
 
-    /** Creates an isolated schema and applies the production migration chain. */
+    /** Creates an isolated database and applies the production migration chain. */
     public static DataSource migratedDataSource(String prefix) throws SQLException {
-        String normalized = prefix.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
-        if (normalized.length() > 24) {
-            normalized = normalized.substring(0, 24);
-        }
-        String schema = normalized + "_"
-                + UUID.randomUUID().toString().replace("-", "");
-        try (var connection = dataSource(null).getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
-        DataSource dataSource = dataSource(schema);
+        DataSource dataSource = PostgresTestDatabases.create(administrator(), prefix);
         Flyway.configure()
                 .dataSource(dataSource)
                 .locations("classpath:db/migration")
@@ -63,14 +52,11 @@ public final class SemanticPostgresContainer {
         return container;
     }
 
-    private static DataSource dataSource(String schema) {
+    private static PGSimpleDataSource administrator() {
         PGSimpleDataSource dataSource = new PGSimpleDataSource();
         dataSource.setURL(POSTGRES.getJdbcUrl());
         dataSource.setUser(POSTGRES.getUsername());
         dataSource.setPassword(POSTGRES.getPassword());
-        if (schema != null) {
-            dataSource.setCurrentSchema(schema);
-        }
         return dataSource;
     }
 }

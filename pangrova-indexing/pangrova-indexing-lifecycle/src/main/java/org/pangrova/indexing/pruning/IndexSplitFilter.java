@@ -17,6 +17,7 @@ import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.evaluation.IndexEvalHint;
 import org.pangrova.indexing.api.evaluation.IndexEvaluatedSplit;
 import org.pangrova.indexing.api.evaluation.SplitIndexEvalResult;
+import org.pangrova.connector.api.index.predicate.CompositeEqual;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.IndexPredicate;
 import org.pangrova.connector.api.index.predicate.InList;
@@ -77,50 +78,30 @@ public final class IndexSplitFilter implements AutoCloseable {
         ResourceCloser.shutdownExecutor(evalPool, java.time.Duration.ofSeconds(EXECUTOR_SHUTDOWN_SECONDS));
     }
 
-    /** Filters splits by evaluating index hints (convenience overload without snapshot). */
-    public List<ConnectorSplit> filterSplits(
-            List<ConnectorSplit> splits,
-            List<IndexHint> indexHints,
-            String catalogName,
-            CatalogIndexEvaluation accessorResolver) {
-        return filterSplits(splits, indexHints, catalogName, accessorResolver, null);
-    }
-
-    /** Filters splits with snapshot-aware consistency (convenience overload without L0/LIMIT). */
-    public List<ConnectorSplit> filterSplits(
-            List<ConnectorSplit> splits,
-            List<IndexHint> indexHints,
-            String catalogName,
-            CatalogIndexEvaluation accessorResolver,
-            String querySnapshotToken) {
-        return filterSplits(splits, indexHints, catalogName, accessorResolver,
-                querySnapshotToken, null, 0);
-    }
-
-    /**
-     * Filters splits with full context: snapshot consistency, L0 statistics, LIMIT pruning.
-     * Pipeline: L0 (min/max) → L1 (native eval) → attach L2 hints for worker.
-     */
+    /** Exact selected-source pruning admission; identity is verified against the active manifest. */
     public List<ConnectorSplit> filterSplits(
             List<ConnectorSplit> splits,
             List<IndexHint> indexHints,
             String catalogName,
             CatalogIndexEvaluation accessorResolver,
             String querySnapshotToken,
+            String sourceIdentity,
             Map<String, List<FileColumnStatistics>> fileStatistics,
             long limitK) {
         IndexEvaluationFailures.checkInterrupted();
-        if (indexHints.isEmpty()) {
-            return splits;
-        }
+        indexHints = indexHints.stream().filter(hint -> !hint.indexType().requiresNativeArtifact()).toList();
+        // This must precede L0 as well as L1/L2: no unbound or mismatched
+        // physical split may enter index-based evaluation.
+        if (!qualifiesSource(splits, indexHints, querySnapshotToken, sourceIdentity)) return splits;
 
         List<String> dataFilePaths = splits.stream()
-                .flatMap(split -> split.dataFilePaths().stream())
+                .flatMap(split -> split.indexPruningFilePaths().stream())
                 .distinct().toList();
         long metadataStart = System.nanoTime();
         Map<String, IndexFileSelection> selections = new HashMap<>();
         for (IndexHint hint : indexHints) {
-            var selection = new IndexFileSelection(hint.generation(), querySnapshotToken);
+            var selection = new IndexFileSelection(
+                    hint.generation(), querySnapshotToken, sourceIdentity, hint.indexType());
             var previous = selections.putIfAbsent(hint.indexId(), selection);
             if (previous != null && !previous.equals(selection)) {
                 throw new IllegalArgumentException("Conflicting generation selections for " + hint.indexId());
@@ -155,8 +136,7 @@ public final class IndexSplitFilter implements AutoCloseable {
                 indexFileMappings, querySnapshotToken,
                 fileStatistics, limitK, null);
 
-        boolean parallel = evalPool != null
-                && (long) splits.size() * effectiveHints.size() > PARALLEL_THRESHOLD;
+        boolean parallel = shouldParallelize(splits.size(), effectiveHints.size(), nativeEvaluator, fileStatistics);
 
         long evalStart = System.currentTimeMillis();
         List<ConnectorSplit> result = parallel
@@ -176,6 +156,28 @@ public final class IndexSplitFilter implements AutoCloseable {
         }
 
         return result;
+    }
+
+    private boolean shouldParallelize(int splitCount, int hintCount,
+            NativeIndexEvaluator evaluator, Map<String, List<FileColumnStatistics>> fileStatistics) {
+        // Ordinary dispatch with no qualified L0/L1 evidence only frames
+        // already-admitted L2 hints in memory. Do not enqueue one future per
+        // split for that work; actual L1 evaluation and explicit zero-wait
+        // timeout keep the existing pool path.
+        boolean hintsOnly = evaluator == null && evalConfig.evalTimeoutMs() > 0
+                && (fileStatistics == null || fileStatistics.isEmpty());
+        return evalPool != null && !hintsOnly && (long) splitCount * hintCount > PARALLEL_THRESHOLD;
+    }
+
+    private boolean qualifiesSource(List<ConnectorSplit> splits, List<IndexHint> hints,
+            String snapshotToken, String sourceIdentity) {
+        if (hints.isEmpty()) return false;
+        boolean qualified = sourceIdentity != null && !sourceIdentity.isBlank()
+                && IndexSplitSourceProof.qualifies(splits, hints, snapshotToken);
+        if (!qualified && evalConfig.evalMetrics() != null) {
+            evalConfig.evalMetrics().recordAvailabilityGapKeep();
+        }
+        return qualified;
     }
 
     private NativeIndexEvaluator resolveNativeEvaluator(
@@ -227,7 +229,8 @@ public final class IndexSplitFilter implements AutoCloseable {
         List<ConnectorSplit> result = new ArrayList<>(splits.size());
         int l0PruneCount = 0;
         for (ConnectorSplit split : splits) {
-            List<String> filePaths = split.dataFilePaths();
+            IndexEvaluationFailures.checkInterrupted();
+            List<String> filePaths = split.indexPruningFilePaths();
             if (filePaths.isEmpty() || shouldSkipL1Eval(l0PruneCount, splits.size())) {
                 result.add(split);
                 continue;
@@ -274,7 +277,7 @@ public final class IndexSplitFilter implements AutoCloseable {
         List<ConnectorSplit> survivors = new ArrayList<>(splits.size());
         int pruneCount = 0;
         for (ConnectorSplit split : splits) {
-            List<String> filePaths = split.dataFilePaths();
+            List<String> filePaths = split.indexPruningFilePaths();
             if (filePaths.isEmpty() || !tryL0PruneAllFiles(filePaths, indexHints, ctx)) {
                 survivors.add(split);
             } else {
@@ -288,7 +291,7 @@ public final class IndexSplitFilter implements AutoCloseable {
                                             SplitEvalContext ctx) {
         List<CompletableFuture<ConnectorSplit>> futures = survivors.stream()
                 .map(split -> CompletableFuture.supplyAsync(
-                        () -> evaluateAndWrapSplit(split, split.dataFilePaths(),
+                        () -> evaluateAndWrapSplit(split, split.indexPruningFilePaths(),
                                 indexHints, ctx), evalPool))
                 .toList();
         return collectL1Results(survivors, futures);
@@ -359,31 +362,12 @@ public final class IndexSplitFilter implements AutoCloseable {
         Map<String, List<IndexEvalHint>> fileHints = new HashMap<>();
         boolean anyKeep = false;
         for (String dataFilePath : dataFilePaths) {
-            anyKeep |= evaluateSingleFile(
-                    dataFilePath, split, indexHints, ctx, fileResults, fileHints);
+            anyKeep |= evaluateFileWithIndex(
+                    dataFilePath, indexHints, ctx, fileResults, fileHints);
         }
         return anyKeep
                 ? new IndexEvaluatedSplit(split, new SplitIndexEvalResult(fileResults, fileHints))
                 : null;
-    }
-
-    private boolean evaluateSingleFile(String dataFilePath, ConnectorSplit split,
-                                       List<IndexHint> indexHints, SplitEvalContext ctx,
-                                       Map<String, IndexEvalResult> fileResults,
-                                       Map<String, List<IndexEvalHint>> fileHints) {
-        if (AvailabilityWindowChecker.isOutsideAvailabilityWindow(split, indexHints, ctx)) {
-            return recordAvailabilityKeep(dataFilePath, fileResults);
-        }
-        return evaluateFileWithIndex(dataFilePath, indexHints, ctx, fileResults, fileHints);
-    }
-
-    private boolean recordAvailabilityKeep(String dataFilePath,
-                                           Map<String, IndexEvalResult> fileResults) {
-        fileResults.put(dataFilePath, IndexEvalResult.KEEP);
-        if (evalConfig.evalMetrics() != null) {
-            evalConfig.evalMetrics().recordAvailabilityGapKeep();
-        }
-        return true;
     }
 
     private boolean evaluateFileWithIndex(String dataFilePath, List<IndexHint> indexHints,
@@ -485,6 +469,9 @@ public final class IndexSplitFilter implements AutoCloseable {
     }
 
     static boolean hasNativeBTreeContract(IndexHint hint) {
+        if (hint.predicate() instanceof CompositeEqual composite) {
+            return hint.descriptor().columnNames().equals(composite.columns());
+        }
         if (hint.descriptor().columnNames().size() != 1) {
             return false;
         }

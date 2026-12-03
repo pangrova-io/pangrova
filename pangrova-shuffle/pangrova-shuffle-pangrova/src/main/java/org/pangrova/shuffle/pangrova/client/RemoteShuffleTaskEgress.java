@@ -49,7 +49,7 @@ final class RemoteShuffleTaskEgress {
     private int activeWrites;
     private boolean activeFinish;
 
-    RemoteShuffleTaskEgress(Binding binding, RemoteShuffleClientPool clientPool) {
+    RemoteShuffleTaskEgress(EgressPlan binding, RemoteShuffleClientPool clientPool) {
         this.shuffleId = binding.shuffleId();
         this.endpoints = binding.endpoints();
         this.commitAddress = binding.commitAddress();
@@ -411,7 +411,7 @@ final class RemoteShuffleTaskEgress {
         }
     }
 
-    record Binding(
+    record EgressPlan(
             String shuffleId,
             List<ShuffleServerEndpoint> endpoints,
             ShuffleServiceAddress commitAddress,

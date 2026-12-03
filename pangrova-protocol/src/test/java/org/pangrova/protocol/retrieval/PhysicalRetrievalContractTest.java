@@ -32,9 +32,9 @@ class PhysicalRetrievalContractTest {
     @Test
     void bindsVisibleKIndependentlyFromExplorationAndRetainsPhysicalChannels() throws Exception {
         NamedStruct schema = schema();
-        var binding = RetrievalTopKBinding.artifact(1, 3, 40,
+        var binding = RetrievalTopKSpec.artifact(1, 3, 40,
                 ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER, KEYS, schema.toByteArray(),
-                new RetrievalTopKBinding.PublishedGenerationInput("items",
+                new RetrievalTopKSpec.PublishedGenerationInput("items",
                         BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef(), List.of(),
                         ArtifactBinding.newBuilder().setArtifactId("index-generation").build(),
                         "filtered-diskann-pq-l2", 40, 0.95, 3));

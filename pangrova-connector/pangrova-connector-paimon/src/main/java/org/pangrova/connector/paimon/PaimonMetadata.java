@@ -25,7 +25,8 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
@@ -62,10 +63,14 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     /** Creates a metadata instance with a catalog borrowed from its owning connector. */
     public PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry) {
+        this(catalog, catalogName, splitRegistry, PaimonConnectorFactory.defaultTempDir());
+    }
+
+    PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry, String tempDir) {
         this.catalog = catalog;
         this.splitRegistry = java.util.Objects.requireNonNull(splitRegistry, "splitRegistry");
         this.catalogName = catalogName;
-        this.procedures = new PaimonProcedureExecutor(catalog);
+        this.procedures = new PaimonProcedureExecutor(catalog, tempDir);
         this.commitNotifier = new PaimonCommitNotifier(catalogName);
         this.writes = new PaimonWriteLifecycle(catalog, catalogName, commitNotifier);
     }
@@ -103,13 +108,32 @@ public class PaimonMetadata implements ConnectorMetadata,
     @Override
     public Optional<TableIdentity> getTableIdentity(
             ConnectorSession session, ConnectorTableHandle table) {
-        if (!(table instanceof PaimonTableHandle handle)) {
+        if (table instanceof PaimonTableHandle handle) {
+            FileStoreTable fileStore = loadFileStore(handle);
+            return Optional.of(new TableIdentity(
+                    "PAIMON", fileStore.uuid(), fileStore.location().toString(),
+                    PaimonMaterializationSourceProvider.schemaFingerprint(fileStore.schema())));
+        }
+        PaimonTableHandle base;
+        boolean unbound;
+        if (table instanceof PaimonPartitionReadBinder.Handle partitions) {
+            base = partitions.base();
+            unbound = partitions.input().isEmpty();
+        } else if (table instanceof PaimonSystemTableHandle system) {
+            base = system.baseTable();
+            unbound = !system.bound();
+        } else if (table instanceof PaimonFilesTableHandle files) {
+            base = files.baseTable();
+            unbound = !files.bound();
+        } else if (table instanceof PaimonBranchTableHandle branches) {
+            base = branches.baseTable();
+            unbound = !branches.bound();
+        } else {
             return Optional.empty();
         }
-        FileStoreTable fileStore = loadFileStore(handle);
-        return Optional.of(new TableIdentity(
-                "PAIMON", fileStore.uuid(), fileStore.location().toString(),
-                PaimonMaterializationSourceProvider.schemaFingerprint(fileStore.schema())));
+        var source = PaimonMetadataBase.requireCurrent(catalog, base, unbound);
+        return Optional.of(new TableIdentity("PAIMON", source.uuid(), source.location().toString(),
+                PaimonTableIdentity.schemaFingerprint(source.schema())));
     }
 
     @Override
@@ -142,15 +166,24 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
-        int separator = tableName.table().lastIndexOf('$');
-        String suffix = separator > 0
-                ? tableName.table().substring(separator + 1).toLowerCase(java.util.Locale.ROOT) : "";
+        // Compatibility entry point for existing callers of the decorated-name SPI.
+        var kind = MetadataTableKind.fromTableName(tableName.table());
+        if (kind.isPresent() && supportsNativeMetadata(kind.orElseThrow())) {
+            return getMetadataTableHandle(session,
+                    new SchemaTableName(tableName.schema(), MetadataTableKind.baseTableName(tableName.table())),
+                    kind.orElseThrow());
+        }
+        if (tableName.table().indexOf('$') >= 0) {
+            // Untyped dollar names must not silently select a physical table.
+            return null;
+        }
+        return getPhysicalTableHandle(session, tableName);
+    }
+
+    @Override
+    public ConnectorTableHandle getPhysicalTableHandle(ConnectorSession session, SchemaTableName tableName) {
         try {
-            if (java.util.Set.of("files", "branches", "snapshots", "tags", "options", "schemas").contains(suffix)) {
-                return nativeMetadataHandle(tableName.schema(), tableName.table().substring(0, separator), suffix);
-            }
-            Table table = PaimonTableIdentity.loadFresh(catalog,
-                    Identifier.create(tableName.schema(), tableName.table()));
+            Table table = PaimonTableIdentity.loadPhysical(catalog, tableName.schema(), tableName.table());
             return PaimonTableHandleFactory.fromTable(tableName.schema(), tableName.table(), table);
         } catch (Catalog.TableNotExistException missing) {
             LOG.debug("Table not found: {}", tableName);
@@ -158,9 +191,30 @@ public class PaimonMetadata implements ConnectorMetadata,
         }
     }
 
+    @Override
+    public ConnectorTableHandle getMetadataTableHandle(ConnectorSession session, SchemaTableName base,
+            MetadataTableKind kind) {
+        if (base.table().indexOf('$') >= 0 || !supportsNativeMetadata(kind)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Unsupported Paimon metadata relation: " + kind.suffix());
+        }
+        try {
+            return nativeMetadataHandle(base.schema(), base.table(), kind.suffix());
+        } catch (Catalog.TableNotExistException missing) {
+            return null;
+        }
+    }
+
+    private static boolean supportsNativeMetadata(MetadataTableKind kind) {
+        return switch (kind) {
+            case FILES, PARTITIONS, BRANCHES, SNAPSHOTS, TAGS, OPTIONS, SCHEMAS -> true;
+            default -> false;
+        };
+    }
+
     private ConnectorTableHandle nativeMetadataHandle(String schema, String name, String suffix)
             throws Catalog.TableNotExistException {
-        Table base = PaimonTableIdentity.loadFresh(catalog, Identifier.create(schema, name));
+        Table base = PaimonTableIdentity.loadPhysical(catalog, schema, name);
         if (!(base instanceof FileStoreTable)) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Paimon system tables require a physical base table");
@@ -168,6 +222,7 @@ public class PaimonMetadata implements ConnectorMetadata,
         var handle = PaimonTableHandleFactory.fromTable(schema, name, base);
         return switch (suffix) {
             case "files" -> PaimonFilesTableHandle.selector(handle);
+            case "partitions" -> PaimonPartitionReadBinder.Handle.selector(handle);
             case "branches" -> PaimonBranchTableHandle.selector(handle);
             default -> PaimonSystemTableHandle.selector(handle,
                     PaimonSystemTableKind.valueOf(suffix.toUpperCase(java.util.Locale.ROOT)));
@@ -181,8 +236,7 @@ public class PaimonMetadata implements ConnectorMetadata,
             return OptionalLong.empty();
         }
         try {
-            Table table = PaimonTableIdentity.loadFresh(catalog,
-                    Identifier.create(tableName.schema(), tableName.table()));
+            Table table = PaimonTableIdentity.loadPhysical(catalog, tableName.schema(), tableName.table());
             if (!(table instanceof FileStoreTable fileStore)) {
                 return OptionalLong.empty();
             }
@@ -202,6 +256,7 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof PaimonPartitionReadBinder.Handle partitions) return partitions.metadata();
         if (table instanceof PaimonBranchTableHandle branches) {
             var columns = branches.typedColumns();
             return new ConnectorTableMetadata(
@@ -232,6 +287,11 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public List<FileColumnDeclaration> getFileColumnDeclarations(ConnectorSession session, ConnectorTableHandle table) {
+        return getTableReadMetadata(session, table).requireExactDeclaration().fileColumns();
+    }
+
+    @Override
     public ConnectorTableReadMetadata getTableReadMetadata(
             ConnectorSession session, ConnectorTableHandle table) {
         return new ConnectorTableReadMetadata(getTableMetadata(session, table),
@@ -240,29 +300,11 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle table) {
-        if (table instanceof PaimonBranchTableHandle branches) {
+        if (!(table instanceof PaimonTableHandle)) {
             Map<String, ColumnHandle> columns = new java.util.LinkedHashMap<>();
             int fieldId = 1;
-            for (var column : branches.typedColumns()) {
-                columns.put(column.name(), new PaimonColumnHandle(
-                        fieldId++, column.name(), column.type()));
-            }
-            return Map.copyOf(columns);
-        }
-        if (table instanceof PaimonFilesTableHandle files) {
-            Map<String, ColumnHandle> columns = new java.util.LinkedHashMap<>();
-            int fieldId = 1;
-            for (var column : files.typedColumns()) {
+            for (var column : getTableMetadata(session, table).typedColumns()) {
                 columns.put(column.name(), new PaimonColumnHandle(fieldId++, column.name(), column.type()));
-            }
-            return Map.copyOf(columns);
-        }
-        if (table instanceof PaimonSystemTableHandle system) {
-            Map<String, ColumnHandle> columns = new java.util.LinkedHashMap<>();
-            int fieldId = 1;
-            for (var column : system.typedColumns()) {
-                columns.put(column.name(), new PaimonColumnHandle(
-                        fieldId++, column.name(), column.type()));
             }
             return Map.copyOf(columns);
         }
@@ -276,7 +318,10 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
-    public ConnectorReadBinding bindRead(ConnectorSession session, ConnectorTableHandle table) {
+    public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof PaimonPartitionReadBinder.Handle partitions) {
+            return PaimonPartitionReadBinder.bind(catalog, partitions);
+        }
         if (table instanceof PaimonFilesTableHandle files) return PaimonFilesReadBinder.bind(catalog, files);
         if (table instanceof PaimonBranchTableHandle branches) {
             return PaimonBranchReadBinder.bind(catalog, branches);
@@ -292,7 +337,11 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public void validateReadBinding(ConnectorSession session,
-            ConnectorReadBinding binding) {
+            ConnectorReadSelection binding) {
+        if (binding.handle() instanceof PaimonPartitionReadBinder.Handle partitions) {
+            PaimonPartitionReadBinder.validate(catalog, partitions, binding);
+            return;
+        }
         if (binding.handle() instanceof PaimonBranchTableHandle) {
             PaimonBranchReadBinder.validate(catalog, binding);
             return;
@@ -388,7 +437,7 @@ public class PaimonMetadata implements ConnectorMetadata,
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         PaimonTableHandle handle = (PaimonTableHandle) table;
-        Identifier id = Identifier.create(handle.schemaName(), handle.tableName());
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
         try {
             catalog.dropTable(id, false);
             LOG.info("event=paimon_table_dropped schema={} table={}", handle.schemaName(), handle.tableName());
@@ -402,8 +451,8 @@ public class PaimonMetadata implements ConnectorMetadata,
     public void renameTable(ConnectorSession session, ConnectorTableHandle table,
                             String newSchemaName, String newTableName) {
         PaimonTableHandle handle = (PaimonTableHandle) table;
-        Identifier from = Identifier.create(handle.schemaName(), handle.tableName());
-        Identifier to = Identifier.create(newSchemaName, newTableName);
+        Identifier from = PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
+        Identifier to = PaimonTableIdentity.physicalIdentifier(catalog, newSchemaName, newTableName);
         try {
             // F-SPI-001: Paimon's catalog supports table rename — expose it instead of the SPI
             // default that throws UnsupportedOperationException (closing the capability-matrix gap).
@@ -431,7 +480,8 @@ public class PaimonMetadata implements ConnectorMetadata,
     @Override
     public Optional<MetadataTableListing> getMetadataListing(ConnectorSession session, MetadataTableKind requested) {
         return switch (requested) {
-            case SNAPSHOTS, TAGS, BRANCHES, OPTIONS, SCHEMAS, FILES -> Optional.of(new MetadataTableListing(requested));
+            case SNAPSHOTS, TAGS, BRANCHES, OPTIONS, SCHEMAS, FILES, PARTITIONS ->
+                Optional.of(new MetadataTableListing(requested));
             default -> Optional.empty();
         };
     }
@@ -480,7 +530,7 @@ public class PaimonMetadata implements ConnectorMetadata,
      * Used when SDK Table object is needed for operations.
      */
     private Table loadFreshTable(String schemaName, String tableName) {
-        Identifier id = Identifier.create(schemaName, tableName);
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, schemaName, tableName);
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException e) {
@@ -535,11 +585,6 @@ public class PaimonMetadata implements ConnectorMetadata,
                     filesystemCatalog.fileIO()));
         }
         return Optional.empty();
-    }
-
-    @Override
-    public Optional<org.pangrova.connector.api.index.ColumnValueReader> getColumnValueReader() {
-        return Optional.of(new PaimonCatalogColumnValueReader(catalog));
     }
 
     @Override
@@ -657,7 +702,7 @@ public class PaimonMetadata implements ConnectorMetadata,
     public Optional<ConnectorTableHandle> applyLimit(
             ConnectorSession session, ConnectorTableHandle table, long limit) {
         if (table instanceof PaimonSystemTableHandle || table instanceof PaimonBranchTableHandle
-                || table instanceof PaimonFilesTableHandle) {
+                || table instanceof PaimonFilesTableHandle || table instanceof PaimonPartitionReadBinder.Handle) {
             return Optional.empty();
         }
         PaimonTableHandle handle = (PaimonTableHandle) table;

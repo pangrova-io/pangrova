@@ -26,6 +26,7 @@ import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.port.CommandRecord;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
+import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.materialization.api.port.ReclaimableSourcePin;
 
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
@@ -83,11 +84,17 @@ final class JdbcMaterializationQueries {
                 QualifiedName.parse(result.getString("downstream_object"))));
     }
 
-    public List<MaterializationObject> listObjects(TenantId tenant) {
-        String sql = "SELECT " + JdbcMaterializationRows.OBJECT_COLUMNS + " FROM materialization.objects "
-                + "WHERE tenant_id=? ORDER BY object_name";
-        return jdbc.queryList("listObjects", sql,
-                statement -> statement.setString(1, tenant.value()), JdbcMaterializationRows::mapObject);
+    public List<MaterializationStatus> listStatuses(TenantId tenant) {
+        return jdbc.queryList("listStatuses",
+                JdbcMaterializationStatusRows.SELECT + " WHERE o.tenant_id=? ORDER BY o.object_name",
+                statement -> statement.setString(1, tenant.value()), JdbcMaterializationStatusRows::map);
+    }
+
+    public Optional<MaterializationStatus> findStatus(MaterializationId object) {
+        return jdbc.queryOne("findStatus",
+                JdbcMaterializationStatusRows.SELECT + " WHERE o.tenant_id=? AND o.object_name=?",
+                statement -> JdbcMaterializationRows.bindObjectId(statement, 1, object),
+                JdbcMaterializationStatusRows::map);
     }
 
     public List<RefreshAttempt> findAttempts(TenantId tenant,
@@ -270,23 +277,11 @@ final class JdbcMaterializationQueries {
         if (attempts < 1) {
             throw new IllegalArgumentException("attempts must be positive");
         }
-        String sql = "SELECT p.attempt_id, a.tenant_id, p.connector_id, p.catalog_name, "
-                + "p.schema_name, p.table_name, p.snapshot_token, p.schema_fingerprint, "
-                + "p.policy_fingerprint, p.observed_at FROM materialization.source_pins p "
-                + "JOIN materialization.attempts a ON a.attempt_id=p.attempt_id "
-                + "WHERE p.state='ACQUIRED' AND p.attempt_id IN ("
-                + "  SELECT q.attempt_id FROM materialization.source_pins q "
-                + "  JOIN materialization.attempts b ON b.attempt_id=q.attempt_id "
-                + "  WHERE q.state='ACQUIRED' AND ("
-                + "    (b.state IN ('PUBLISHED','FAILED','ABANDONED','SUPERSEDED','QUARANTINED') "
-                + "      AND b.updated_at<?) OR q.expires_at<=?) "
-                + "  ORDER BY q.expires_at, q.attempt_id LIMIT ?) "
-                + "ORDER BY p.expires_at, p.attempt_id, p.catalog_name, p.schema_name, p.table_name";
-        return jdbc.queryList("findReclaimableSourcePins", sql, statement -> {
-            setInstant(statement, 1, settledBefore);
-            setInstant(statement, 2, now);
-            statement.setInt(3, attempts);
-        }, JdbcMaterializationRows::mapReclaimableSourcePin);
+        // The ordinary source_pins row records the planned target, not an exact original
+        // physical acquisition and all-reader drain receipt. Neither age nor a logical attempt
+        // terminal state establishes release authority. Private retained holds have their own
+        // exact release lifecycle and must not be reconstructed as ordinary source pins.
+        return List.of();
     }
     public List<ReaderPin> findReaderPins(GenerationId generation) {
         String sql = "SELECT generation_id, reader_kind, reader_id, owner, expires_at, heartbeat_at "
@@ -318,7 +313,11 @@ final class JdbcMaterializationQueries {
                 + "  OR (g.state='QUARANTINED' AND a.state='ABANDONED' AND g.created_at<=?)"
                 + ") "
                 + "AND NOT EXISTS (SELECT 1 FROM materialization.reader_pins p "
-                + "  WHERE p.generation_id=g.generation_id AND p.expires_at>?) "
+                + "  WHERE p.generation_id=g.generation_id AND (p.reader_kind='REFRESH_ATTEMPT' OR p.expires_at>?)) "
+                + "AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_holds h "
+                + "  WHERE h.base_generation_id=g.generation_id AND h.role='BASE_PHYSICAL' "
+                + "  AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c "
+                + "      WHERE c.attempt_id=h.attempt_id)) "
                 + "AND NOT EXISTS (SELECT 1 FROM materialization.generations d "
                 + "  WHERE d.base_generation_id=g.generation_id "
                 + "  AND d.state IN ('CANDIDATE','COMMITTED','PUBLISHED','QUARANTINED')) "

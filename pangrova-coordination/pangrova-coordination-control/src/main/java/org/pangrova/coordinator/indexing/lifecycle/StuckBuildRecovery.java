@@ -3,11 +3,13 @@ package org.pangrova.coordinator.indexing.lifecycle;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
+import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildCandidate;
+import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildRecoveryCursor;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.slf4j.Logger;
@@ -16,6 +18,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -31,6 +34,7 @@ public final class StuckBuildRecovery {
 
     private static final Logger LOG = LoggerFactory.getLogger(StuckBuildRecovery.class);
     private static final String RECOVERY_REASON = "scalar_build_timeout";
+    private static final int RECOVERY_PAGE_SIZE = 100;
 
     private final IndexCommitContext deps;
     private final Duration buildTimeout;
@@ -58,29 +62,33 @@ public final class StuckBuildRecovery {
      * @return number of generation fences committed or failed-build cleanups completed
      */
     public int recoverStuckBuilds() {
-        if (leaderElection != null && !leaderElection.tryAcquireOrRenew()) {
+        OptionalLong epoch = leaderElection == null
+                ? OptionalLong.empty() : leaderElection.acquireOrRenewEpoch();
+        if (leaderElection != null && epoch.isEmpty()) {
             LOG.debug("event=stuck_recovery_skip reason=not_leader");
             return 0;
         }
         Instant cutoff = computeStuckCutoff();
         IndexMetadataStore store = deps.metadataStore();
-        List<IndexBuildCandidate> candidates = store.findIndexBuildRecoveryCandidates().stream()
-                .filter(candidate -> isScalar(candidate.descriptor()))
-                .filter(candidate -> candidate.lastActivityAt().isBefore(cutoff))
-                .toList();
+        IndexBuildRecoveryCursor after = null;
         int recovered = 0;
-        for (IndexBuildCandidate candidate : candidates) {
-            try {
-                if ("BUILDING".equals(candidate.state())) {
-                    recovered += recoverBuilding(candidate, cutoff) ? 1 : 0;
-                } else if ("FAILED".equals(candidate.state())) {
-                    recovered += recoverFailedCleanup(candidate) ? 1 : 0;
+        while (continuesEpoch(epoch)) {
+            var page = store.loadScalarBuildRecoveryPage(cutoff, after, RECOVERY_PAGE_SIZE);
+            for (IndexBuildCandidate candidate : page.candidates()) {
+                if (!continuesEpoch(epoch)) {
+                    return recovered;
                 }
-            } catch (RuntimeException failure) {
-                LOG.error("event=stuck_build_recovery_failed indexId={} generation={} error={}",
-                        candidate.descriptor().indexId(), candidate.generation(),
-                        failure.getMessage(), failure);
+                // The storage selection is an observation, not cleanup authority.
+                if (recoverCandidate(candidate, cutoff, epoch)) {
+                    recovered++;
+                }
             }
+            if (page.exhausted()) {
+                break;
+            }
+            // The last observed key may be an exact-filtered legacy heartbeat.
+            // Never stop early or rescan it when the eligible page is empty.
+            after = page.lastScanned();
         }
         if (recovered > 0) {
             LOG.info("event=stuck_build_recovery_completed recoveredCount={}", recovered);
@@ -88,12 +96,33 @@ public final class StuckBuildRecovery {
         return recovered;
     }
 
+    private boolean recoverCandidate(IndexBuildCandidate candidate, Instant cutoff, OptionalLong epoch) {
+        try {
+            if (!isScalar(candidate.descriptor()) || !candidate.lastActivityAt().isBefore(cutoff)) {
+                return false;
+            }
+            return switch (candidate.state()) {
+                case "BUILDING" -> recoverBuilding(candidate, cutoff, epoch);
+                case "FAILED" -> recoverFailedCleanup(candidate, epoch);
+                default -> false;
+            };
+        } catch (RuntimeException failure) {
+            LOG.error("event=stuck_build_recovery_failed indexId={} generation={} error={}",
+                    candidate.descriptor().indexId(), candidate.generation(), failure.getMessage(), failure);
+            return false;
+        }
+    }
+
+    private boolean continuesEpoch(OptionalLong epoch) {
+        return leaderElection == null || leaderElection.acquireOrRenewEpoch().equals(epoch);
+    }
+
     private Instant computeStuckCutoff() {
         long stuckThresholdMillis = buildTimeout.toMillis() * stuckDetectionMultiplier;
         return Instant.now().minusMillis(stuckThresholdMillis);
     }
 
-    private boolean recoverBuilding(IndexBuildCandidate candidate, Instant cutoff) {
+    private boolean recoverBuilding(IndexBuildCandidate candidate, Instant cutoff, OptionalLong epoch) {
         IndexMetadataStore store = deps.metadataStore();
         IndexDescriptor descriptor = candidate.descriptor();
         Instant abandonedAt = Instant.now();
@@ -109,18 +138,22 @@ public final class StuckBuildRecovery {
         LOG.warn("event=stuck_build_recovered indexId={} generation={} state={} stuckDurationMs={}",
                 descriptor.indexId(), candidate.generation(), descriptor.state(),
                 Duration.between(candidate.lastActivityAt(), abandonedAt).toMillis());
-        if (!cleanup(fenced.descriptor(), candidate.generation(), abandonedAt)) {
+        if (!continuesEpoch(epoch) || !cleanup(fenced.descriptor(), candidate.generation(), abandonedAt)) {
             return true;
         }
-        rebuild(fenced.descriptor().indexId());
+        if (continuesEpoch(epoch)) {
+            rebuild(fenced.descriptor().indexId());
+        }
         return true;
     }
 
-    private boolean recoverFailedCleanup(IndexBuildCandidate candidate) {
+    private boolean recoverFailedCleanup(IndexBuildCandidate candidate, OptionalLong epoch) {
         if (!cleanup(candidate.descriptor(), candidate.generation(), candidate.updatedAt())) {
             return false;
         }
-        rebuild(candidate.descriptor().indexId());
+        if (continuesEpoch(epoch)) {
+            rebuild(candidate.descriptor().indexId());
+        }
         return true;
     }
 
@@ -144,6 +177,7 @@ public final class StuckBuildRecovery {
         IndexDescriptor current = store.findIndex(indexId)
                 .filter(descriptor -> descriptor.state() != IndexState.DROPPED)
                 .filter(StuckBuildRecovery::isScalar)
+                .filter(descriptor -> !IndexSchemaRebuildPolicy.requiresExplicitRebuild(descriptor))
                 .orElse(null);
         if (current == null) {
             return;

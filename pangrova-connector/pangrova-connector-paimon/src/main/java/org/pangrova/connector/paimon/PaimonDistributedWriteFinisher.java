@@ -55,7 +55,8 @@ final class PaimonDistributedWriteFinisher {
             Supplier<Optional<Snapshot>> existingPublication, CommitNotifier notifier) {
         List<CommitMessage> allMessages = parsed.messages();
         CommitEventType eventType = parsed.eventType();
-        if (allMessages.isEmpty() && eventType != CommitEventType.OVERWRITE) {
+        if (allMessages.isEmpty() && eventType != CommitEventType.OVERWRITE
+                && context.cdcSource() == null) {
             LOG.debug("event=paimon_distributed_write_empty schema={} table={}",
                     handle.schemaName(), handle.tableName());
             return;
@@ -127,7 +128,8 @@ final class PaimonDistributedWriteFinisher {
                     new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                             "Paimon publication previously started without a confirmed snapshot"));
         }
-        commitPrepared(innerTable, handle, allMessages, eventType, commitUser);
+        commitPrepared(innerTable, handle, allMessages, eventType, commitUser,
+                context.cdcSource() != null && allMessages.isEmpty());
         var publication = snapshots.latestSnapshotOfUser(commitUser).orElseThrow(() ->
                 new IllegalStateException("Paimon committed snapshot marker is absent after write completion"));
         LOG.info("event=paimon_distributed_write_committed schema={} table={} messageCount={}",
@@ -171,13 +173,19 @@ final class PaimonDistributedWriteFinisher {
 
     private static void commitPrepared(
             InnerTable innerTable, PaimonOutputTableHandle handle,
-            List<CommitMessage> allMessages, CommitEventType eventType, String commitUser) {
+            List<CommitMessage> allMessages, CommitEventType eventType, String commitUser,
+            boolean requireEmptyCdcMarker) {
         // The SDK owns conflict retry and snapshot idempotency state. Exceptions
         // escaping it can mean an atomic rename is still in flight; message
         // matching cannot prove failure or justify restarting the SDK commit.
         try (InnerTableCommit tableCommit = innerTable.newCommit(commitUser)) {
             if (eventType == CommitEventType.OVERWRITE) {
                 tableCommit.withOverwrite(handle.overwritePartition());
+            }
+            if (requireEmptyCdcMarker) {
+                // A fully traversed source interval may contain no visible rows. The
+                // official SDK must still publish its exact durable commit-user marker.
+                tableCommit.ignoreEmptyCommit(false).expireForEmptyCommit(false);
             }
             tableCommit.filterAndCommit(Map.of(0L, allMessages));
         } catch (Exception e) {

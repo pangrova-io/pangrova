@@ -104,6 +104,18 @@ class LazyMetadataSchemaSystemTableLookupTest {
     }
 
     @Test
+    void undecoratedLookupCannotMintMetadataAuthorityEvenWhenSpellingExists() {
+        var metadata = new TestMetadata();
+        metadata.tableNames.add("Orders$snapshots");
+        var schema = new LazyMetadataSchema(registry(metadata), CATALOG, SCHEMA,
+                MetadataPlanningTestSessions.session());
+        assertThat(schema.tables().get("Orders$snapshots")).isNull();
+        assertThat(schema.tables().getIgnoreCase("ORDERS$SNAPSHOTS")).isNull();
+        assertThat(metadata.lookups).isEmpty();
+        assertThat(schema.tables().getNames(LikePattern.any())).containsExactly("Orders");
+    }
+
+    @Test
     void ordinaryAndCaseSensitiveTablesStillResolve() {
         var lookup = schema(new TestMetadata()).tables();
 
@@ -275,7 +287,18 @@ class LazyMetadataSchemaSystemTableLookupTest {
     }
 
     private static LazyMetadataSchema schema(TestMetadata metadata) {
-        return new LazyMetadataSchema(registry(metadata), CATALOG, SCHEMA, MetadataPlanningTestSessions.session());
+        var catalogs = registry(metadata);
+        var service = new CatalogMetadata(catalogs, null, null, null);
+        var root = new MetadataSchemaBuilder(service, catalogs).buildRootSchema(
+                MetadataPlanningTestSessions.session());
+        var declare = MetadataSchemaBuilder.metadataRelationDeclarations(root, List.of(CATALOG, SCHEMA));
+        for (var base : List.of("Orders", "FRESH", "MISSING")) {
+            for (var kind : org.pangrova.connector.api.enums.MetadataTableKind.values()) {
+                declare.accept(new org.pangrova.parser.api.ast.SystemTableReference(
+                        org.pangrova.parser.api.ast.Identifier.of(CATALOG, SCHEMA, base), kind.suffix()));
+            }
+        }
+        return (LazyMetadataSchema) root.subSchemas().get(CATALOG).subSchemas().get(SCHEMA).schema;
     }
 
     private static CatalogRegistry registry(TestMetadata metadata) {
@@ -343,23 +366,22 @@ class LazyMetadataSchemaSystemTableLookupTest {
 
         @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
+            if (table.table().indexOf('$') >= 0) {
+                throw new AssertionError("Metadata relation used the legacy decorated lookup");
+            }
             lookups.add(table.table());
-            if (failSystemLookup && table.table().endsWith("$snapshots")) {
+            return tableNames.contains(table.table()) ? new TestHandle(table.table()) : null;
+        }
+
+        @Override
+        public ConnectorTableHandle getMetadataTableHandle(ConnectorSession session, SchemaTableName base,
+                org.pangrova.connector.api.enums.MetadataTableKind kind) {
+            var name = base.table() + "$" + kind.suffix();
+            lookups.add(name);
+            if (failSystemLookup && kind == org.pangrova.connector.api.enums.MetadataTableKind.SNAPSHOTS) {
                 throw new IllegalStateException("catalog metadata unavailable");
             }
-            String base = table.table().split("\\$", 2)[0];
-            boolean supported = table.table().equals(base)
-                    || table.table().equals(base + "$snapshots")
-                    || table.table().equals(base + "$history")
-                    || table.table().equals(base + "$refs")
-                    || table.table().equals(base + "$tags")
-                    || table.table().equals(base + "$options")
-                    || table.table().equals(base + "$schemas")
-                    || table.table().equals(base + "$branches")
-                    || table.table().equals(base + "$manifests")
-                    || table.table().equals(base + "$files")
-                    || table.table().equals(base + "$entries");
-            return tableNames.contains(base) && supported ? new TestHandle(table.table()) : null;
+            return tableNames.contains(base.table()) ? new TestHandle(name) : null;
         }
 
         @Override

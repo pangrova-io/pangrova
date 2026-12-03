@@ -26,19 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Property 13: Watermark advances monotonically via CdcPipelineLoop.
- *
- * <p>Validates: Requirements 10.7</p>
- *
- * <p>Verifies that the WatermarkTracker's watermark is non-decreasing
- * as the CdcPipelineLoop processes batches with varying event timestamps.</p>
- *
- * <p>NOTE: There is a separate WatermarkTrackerMonotonicityPropertyTest in the
- * watermark package that tests the tracker in isolation. This test focuses on
- * the CdcPipelineLoop's watermark update behavior specifically — ensuring the
- * loop correctly extracts max event time from envelopes and feeds it to the tracker.</p>
- */
+/** Unqualified CDC batches preserve the durable prior watermark without inventing a new one. */
 class WatermarkMonotonicityPropertyTest {
 
     private static final String STREAM = "wm-stream";
@@ -47,17 +35,18 @@ class WatermarkMonotonicityPropertyTest {
     /**
      * Validates: Requirements 10.7
      *
-     * After processing multiple batches with varying event timestamps,
-     * the watermark reported by WatermarkTracker is non-decreasing.
+     * All batches publish and acknowledge, but no qualified partition policy means no watermark advance.
      */
     @Property(tries = 10)
-    void watermarkNeverDecreasesThroughPipeline(
+    void unqualifiedPipelineDoesNotInferWatermark(
             @ForAll("eventTimeOffsets") List<List<Integer>> batchOffsets) {
         Assume.that(!batchOffsets.isEmpty());
         Assume.that(batchOffsets.stream().noneMatch(List::isEmpty));
 
         Instant base = Instant.parse("2026-01-01T00:00:00Z");
         RecordingWatermarkStore store = new RecordingWatermarkStore();
+        Instant prior = base.minusSeconds(100);
+        store.data.put(TABLE, prior);
         WatermarkTracker tracker = new WatermarkTracker(store);
 
         CdcPipelineLoop[] loopRef = new CdcPipelineLoop[1];
@@ -84,19 +73,10 @@ class WatermarkMonotonicityPropertyTest {
         loop.stop();
         try { t.join(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
 
-        // Verify watermark monotonicity from the store's save history
-        List<Instant> savedWatermarks = store.history(TABLE);
-        for (int i = 1; i < savedWatermarks.size(); i++) {
-            assertThat(savedWatermarks.get(i))
-                    .as("Watermark at index %d must be >= watermark at index %d", i, i - 1)
-                    .isAfterOrEqualTo(savedWatermarks.get(i - 1));
-        }
-
-        // Also verify the tracker's current watermark is the max of all batch max event times
-        if (!savedWatermarks.isEmpty()) {
-            Instant trackerWm = tracker.getWatermark(TABLE);
-            assertThat(trackerWm).isAfterOrEqualTo(savedWatermarks.get(0));
-        }
+        assertThat(store.history(TABLE)).isEmpty();
+        assertThat(tracker.getWatermark(TABLE)).isEqualTo(prior);
+        assertThat(reader.acknowledged.get()).isEqualTo(batchOffsets.size());
+        assertThat(writeSink.rows.get()).isEqualTo(batchOffsets.stream().mapToInt(List::size).sum());
     }
 
     @Provide
@@ -134,6 +114,7 @@ class WatermarkMonotonicityPropertyTest {
      *  Stops the loop when all batches are exhausted. */
     static class TimestampedSourceReader implements CdcSourceReader {
         private final AtomicInteger batchIdx = new AtomicInteger(0);
+        private final AtomicInteger acknowledged = new AtomicInteger(0);
         private final List<List<Integer>> batchOffsets;
         private final Instant base;
         private final CdcPipelineLoop[] loopRef;
@@ -167,7 +148,7 @@ class WatermarkMonotonicityPropertyTest {
             return List.of();
         }
 
-        @Override public void commitOffsets(Map<TopicPartitionOffset, Long> offsets) {}
+        @Override public void commitOffsets(Map<TopicPartitionOffset, Long> offsets) { acknowledged.incrementAndGet(); }
         @Override public void seekToOffsets(Map<TopicPartitionOffset, Long> offsets) {}
         @Override public void close() {}
     }
@@ -181,20 +162,23 @@ class WatermarkMonotonicityPropertyTest {
         @Override public String formatId() { return "timestamped-stub"; }
 
         @Override
-        public CdcEnvelope deserialize(byte[] payload) {
+        public CdcDecodedRecord decode(SourceRecord record) {
+            byte[] payload = record.value();
             int offset = 0;
             if (payload != null && payload.length >= 4) {
                 offset = ((payload[0] & 0xFF) << 24) | ((payload[1] & 0xFF) << 16)
                         | ((payload[2] & 0xFF) << 8) | (payload[3] & 0xFF);
             }
             Instant eventTime = base.plusSeconds(offset);
-            return new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null, eventTime, 1, Map.of());
+            return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(CdcOperation.INSERT, TABLE, null, null, java.util.Optional.of(eventTime), 1, Map.of())));
         }
     }
 
     static class SimpleWriteSink implements CdcWriteSink {
+        private final AtomicInteger rows = new AtomicInteger();
         @Override
         public CdcWriteResult writeBatch(List<CdcEnvelope> envelopes) {
+            rows.addAndGet(envelopes.size());
             return new CdcWriteResult(envelopes.size(), envelopes.size() * 256L, 1, TABLE);
         }
         @Override public void close() {}
@@ -207,16 +191,16 @@ class WatermarkMonotonicityPropertyTest {
 
     static class StubSpi implements TableMaintenance {
         @Override public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(new CompactionResult(t, 0, 0, 0L));
+            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0L));
         }
         @Override public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(new OrphanCleanupResult(t, 0, 0L));
+            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0L));
         }
         @Override public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(new SnapshotExpirationResult(t, 0));
+            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
         }
         @Override public MaintenanceStatus getMaintenanceStatus(String t) {
-            return new MaintenanceStatus(t, 0, 0, 0L, 0, 0, 0L, 0, null, null, null);
+            return MaintenanceStatus.unavailable(t);
         }
     }
 }

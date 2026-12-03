@@ -1,70 +1,168 @@
 import type {SidebarsConfig} from '@docusaurus/plugin-content-docs';
 
 /**
- * Pangrova documentation sidebar.
+ * Readers navigate by task in Guides and switch to Reference, Architecture,
+ * or Contribute when they need implementation detail. Each published page
+ * belongs to exactly one sidebar; use a ref to cross-link from another.
  *
- * Structure: Introduction → Getting Started → SQL Reference → Data Types →
- * Indexing → Configuration → Deployment → Architecture → Operations → Contributing
- *
- * Docs are read from the project-root `docs/` directory (see docusaurus.config.ts
- * `path: '../docs'`). File names are stable, lowercase, and independent of sidebar
- * order; navigation order is defined only in this file.
- *
- * Sidebar labels are set explicitly here so navigation stays consistent and fully
- * English regardless of a source file's H1 heading.
+ * Documents live in the project-root docs/ directory. The sidebar titles and
+ * order are independent of stable document IDs and URLs.
  */
 const sidebars: SidebarsConfig = {
   docs: [
+    {type: 'doc', id: 'introduction', label: 'Overview'},
+    {type: 'doc', id: 'getting-started/quickstart', label: 'Quickstart'},
     {
-      type: 'doc',
-      id: 'introduction',
-      label: 'Introduction',
+      type: 'category',
+      label: 'Deploy & Run',
+      link: {type: 'doc', id: 'deployment/index'},
+      items: [
+        {type: 'doc', id: 'deployment/docker', label: 'Docker'},
+        {type: 'doc', id: 'deployment/helm-kubernetes', label: 'Helm / Kubernetes'},
+        {type: 'doc', id: 'deployment/planning', label: 'Planning'},
+        {type: 'doc', id: 'deployment/distributed', label: 'Distributed'},
+        {type: 'doc', id: 'deployment/production-checklist', label: 'Production Checklist'},
+      ],
     },
     {
       type: 'category',
-      label: 'Getting Started',
-      collapsed: false,
+      label: 'Connect to Pangrova',
       items: [
-        {type: 'doc', id: 'getting-started/project-positioning', label: 'Positioning & Customers'},
-        {type: 'doc', id: 'getting-started/roadmap', label: 'Roadmap'},
-        {type: 'doc', id: 'getting-started/quickstart', label: 'Quickstart'},
+        {type: 'doc', id: 'getting-started/clients/cli', label: 'CLI'},
+        {type: 'doc', id: 'getting-started/clients/cli-demo', label: 'CLI Demo'},
+        {type: 'doc', id: 'getting-started/clients/jdbc', label: 'JDBC'},
+        {type: 'doc', id: 'getting-started/clients/python', label: 'Python SDK'},
+        {type: 'doc', id: 'getting-started/clients/rest-api', label: 'REST API'},
+        {type: 'doc', id: 'getting-started/clients/rest-catalog-api', label: 'REST Catalog API'},
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Catalogs & Storage',
+      items: [
+        {type: 'doc', id: 'getting-started/catalogs/catalog-management', label: 'Catalog Management'},
+        {type: 'doc', id: 'getting-started/catalogs/storage-backends', label: 'Storage Backends'},
         {
           type: 'category',
-          label: 'Clients',
-          items: [
-            {type: 'doc', id: 'getting-started/clients/jdbc', label: 'JDBC'},
-            {type: 'doc', id: 'getting-started/clients/rest-api', label: 'REST API'},
-            {type: 'doc', id: 'getting-started/clients/rest-catalog-api', label: 'REST Catalog API'},
-            {type: 'doc', id: 'getting-started/clients/cli', label: 'CLI'},
-            {type: 'doc', id: 'getting-started/clients/cli-demo', label: 'CLI Workflow Demo'},
-          ],
-        },
-        {
-          type: 'category',
-          label: 'Connectors',
+          label: 'Table Formats',
           link: {type: 'doc', id: 'getting-started/connectors/index'},
           items: [
             {type: 'doc', id: 'getting-started/connectors/iceberg', label: 'Iceberg'},
             {type: 'doc', id: 'getting-started/connectors/paimon', label: 'Paimon'},
             {type: 'doc', id: 'getting-started/connectors/lance', label: 'Lance'},
+            {type: 'doc', id: 'getting-started/connectors/lance-compatibility', label: 'Lance Compatibility'},
           ],
         },
-        {
-          type: 'category',
-          label: 'Catalogs',
-          items: [
-            {type: 'doc', id: 'getting-started/catalogs/catalog-management', label: 'Catalog Management'},
-            {type: 'doc', id: 'getting-started/catalogs/storage-backends', label: 'Storage Backends'},
-        {type: 'doc', id: 'getting-started/catalogs/volumes-stages-files', label: 'Volumes, Stages & Files'},
-            {type: 'doc', id: 'getting-started/catalogs/multi-catalog-example', label: 'Multi-Catalog Example'},
-          ],
-        },
+        {type: 'doc', id: 'getting-started/catalogs/multi-catalog-example', label: 'Multi-Catalog Example'},
       ],
     },
     {
       type: 'category',
+      label: 'Load & Manage Data',
+      link: {type: 'doc', id: 'guides/data-management'},
+      items: [
+        {type: 'doc', id: 'getting-started/catalogs/volumes-stages-files', label: 'Volumes, Stages & Files'},
+        {type: 'doc', id: 'getting-started/clients/python-training', label: 'Python Dataset Reader'},
+        {type: 'ref', id: 'sql-reference/ddl', label: 'Create & Manage Tables'},
+        {type: 'ref', id: 'sql-reference/dml', label: 'Load & Modify Data'},
+        {type: 'ref', id: 'sql-reference/versioning', label: 'Snapshots & Versioning'},
+        {type: 'ref', id: 'sql-reference/maintenance', label: 'Table Maintenance'},
+        {type: 'ref', id: 'sql-reference/streaming', label: 'Streaming & Refresh'},
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Analytics & Multimodal Data',
+      link: {type: 'doc', id: 'guides/analytics-and-retrieval'},
+      items: [
+        {type: 'doc', id: 'getting-started/clients/multimodal-pilot', label: 'Multimodal Storage with Python'},
+        {type: 'ref', id: 'sql-reference/queries', label: 'Relational Queries'},
+        {type: 'ref', id: 'data-types/ai-native/file', label: 'Governed FILE References'},
+        {type: 'ref', id: 'data-types/ai-native/vector', label: 'VECTOR'},
+        {type: 'ref', id: 'sql-reference/functions/vector-search', label: 'Vector Search'},
+        {type: 'ref', id: 'indexing/full-text', label: 'Full-Text Search'},
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Performance Optimization',
+      link: {type: 'doc', id: 'guides/performance'},
+      items: [
+        {
+          type: 'category',
+          label: 'Indexing',
+          link: {type: 'doc', id: 'indexing/index'},
+          items: [
+            {type: 'doc', id: 'indexing/index-ddl', label: 'Index DDL'},
+            {
+              type: 'category',
+              label: 'Data-Skipping',
+              items: [
+                {type: 'doc', id: 'indexing/data-skipping/bloom-filter', label: 'BLOOM_FILTER'},
+                {type: 'doc', id: 'indexing/data-skipping/ngram-bloom-filter', label: 'NGRAM_BLOOM_FILTER'},
+                {type: 'doc', id: 'indexing/data-skipping/bitmap', label: 'BITMAP'},
+                {type: 'doc', id: 'indexing/data-skipping/sparse', label: 'SPARSE'},
+              ],
+            },
+            {
+              type: 'category',
+              label: 'Lookup',
+              items: [
+                {type: 'doc', id: 'indexing/lookup/btree', label: 'BTREE'},
+                {type: 'doc', id: 'indexing/lookup/hash', label: 'HASH'},
+                {type: 'doc', id: 'indexing/lookup/prefix', label: 'PREFIX'},
+              ],
+            },
+            {type: 'doc', id: 'indexing/full-text', label: 'Full-Text'},
+            {type: 'doc', id: 'indexing/containment', label: 'Containment'},
+            {type: 'doc', id: 'indexing/spatial', label: 'Spatial (R_TREE)'},
+            {type: 'doc', id: 'indexing/vector', label: 'Vector Index'},
+          ],
+        },
+        {type: 'ref', id: 'architecture/query-optimization', label: 'Query Optimization Design'},
+        {type: 'ref', id: 'configuration/resources', label: 'Resource Configuration'},
+        {type: 'ref', id: 'testing/tpc-benchmark-methodology', label: 'Benchmark Methodology'},
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Security & Reliability',
+      items: [
+        {type: 'ref', id: 'configuration/security', label: 'Security Configuration'},
+        {type: 'ref', id: 'architecture/security', label: 'Security Model'},
+        {type: 'ref', id: 'architecture/multi-tenancy', label: 'Multi-Tenancy'},
+        {type: 'ref', id: 'architecture/data-governance', label: 'Data Governance'},
+        {type: 'ref', id: 'architecture/resilience', label: 'Resilience'},
+      ],
+    },
+    {
+      type: 'category',
+      label: 'Operations & Troubleshooting',
+      link: {type: 'doc', id: 'operations/index'},
+      items: [
+        {type: 'doc', id: 'operations/day-2', label: 'Day-2 Operations & SOPs'},
+        {
+          type: 'category',
+          label: 'Failure Recovery Runbooks',
+          link: {type: 'doc', id: 'operations/game-day/index'},
+          items: [
+            {type: 'doc', id: 'operations/game-day/runbooks/coordinator-failover-runbook', label: 'Coordinator Failover'},
+            {type: 'doc', id: 'operations/game-day/runbooks/worker-crash-runbook', label: 'Worker Crash'},
+            {type: 'doc', id: 'operations/game-day/runbooks/metadata-partition-runbook', label: 'Metadata Partition'},
+            {type: 'doc', id: 'operations/game-day/runbooks/network-partition-runbook', label: 'Network Partition'},
+            {type: 'doc', id: 'operations/game-day/runbooks/disk-full-runbook', label: 'Disk Full'},
+            {type: 'doc', id: 'operations/game-day/runbooks/clock-skew-runbook', label: 'Clock Skew'},
+          ],
+        },
+      ],
+    },
+    {type: 'doc', id: 'getting-started/project-positioning', label: 'Project Positioning'},
+  ],
+  reference: [
+    {
+      type: 'category',
       label: 'SQL Reference',
-      collapsed: false,
+      collapsed: true,
       link: {type: 'doc', id: 'sql-reference/index'},
       items: [
         {type: 'doc', id: 'sql-reference/queries', label: 'Queries'},
@@ -172,37 +270,6 @@ const sidebars: SidebarsConfig = {
     },
     {
       type: 'category',
-      label: 'Indexing',
-      link: {type: 'doc', id: 'indexing/index'},
-      items: [
-        {type: 'doc', id: 'indexing/index-ddl', label: 'Index DDL'},
-        {
-          type: 'category',
-          label: 'Data-Skipping',
-          items: [
-            {type: 'doc', id: 'indexing/data-skipping/bloom-filter', label: 'BLOOM_FILTER'},
-            {type: 'doc', id: 'indexing/data-skipping/ngram-bloom-filter', label: 'NGRAM_BLOOM_FILTER'},
-            {type: 'doc', id: 'indexing/data-skipping/bitmap', label: 'BITMAP'},
-            {type: 'doc', id: 'indexing/data-skipping/sparse', label: 'SPARSE'},
-          ],
-        },
-        {
-          type: 'category',
-          label: 'Lookup',
-          items: [
-            {type: 'doc', id: 'indexing/lookup/btree', label: 'BTREE'},
-            {type: 'doc', id: 'indexing/lookup/hash', label: 'HASH'},
-            {type: 'doc', id: 'indexing/lookup/prefix', label: 'PREFIX'},
-          ],
-        },
-        {type: 'doc', id: 'indexing/full-text', label: 'Full-Text'},
-        {type: 'doc', id: 'indexing/containment', label: 'Containment'},
-        {type: 'doc', id: 'indexing/spatial', label: 'Spatial (R_TREE)'},
-        {type: 'doc', id: 'indexing/vector', label: 'Vector Index'},
-      ],
-    },
-    {
-      type: 'category',
       label: 'Configuration',
       link: {type: 'doc', id: 'configuration/index'},
       items: [
@@ -217,27 +284,17 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'configuration/reference', label: 'Key Reference'},
       ],
     },
+  ],
+  architecture: [
     {
       type: 'category',
-      label: 'Deployment',
-      link: {type: 'doc', id: 'deployment/index'},
-      items: [
-        {type: 'doc', id: 'deployment/planning', label: 'Planning'},
-        {type: 'doc', id: 'deployment/docker', label: 'Docker'},
-        {type: 'doc', id: 'deployment/helm-kubernetes', label: 'Helm / Kubernetes'},
-        {type: 'doc', id: 'deployment/distributed', label: 'Distributed'},
-        {type: 'doc', id: 'deployment/production-checklist', label: 'Production Checklist'},
-      ],
-    },
-    {
-      type: 'category',
-      label: 'Architecture',
+      label: 'System Architecture',
       link: {type: 'doc', id: 'architecture/index'},
       items: [
         {
           type: 'category',
           label: 'Core Engine',
-          collapsed: false,
+          collapsed: true,
           items: [
             {type: 'doc', id: 'architecture/overview', label: 'System Overview'},
             {type: 'doc', id: 'architecture/distributed', label: 'Distributed Architecture'},
@@ -257,6 +314,9 @@ const sidebars: SidebarsConfig = {
             {type: 'doc', id: 'architecture/streaming', label: 'Streaming & CDC'},
             {type: 'doc', id: 'architecture/distributed-writes', label: 'Distributed Write'},
             {type: 'doc', id: 'architecture/file-storage', label: 'File & Blob Storage'},
+            {type: 'doc', id: 'architecture/large-object-streaming', label: 'Large-Object Streaming'},
+            {type: 'doc', id: 'architecture/training-dataset-read-adr', label: 'Dataset Read Strategy'},
+            {type: 'doc', id: 'architecture/iceberg-exact-jdbc-publication-adr', label: 'Exact Iceberg JDBC Publication'},
           ],
         },
         {
@@ -275,9 +335,10 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'category',
-          label: 'AI-Native',
+          label: 'Retrieval & Derived Data',
           items: [
-            {type: 'doc', id: 'architecture/ai-native', label: 'AI-Native (Draft)'},
+            {type: 'doc', id: 'architecture/ai-native', label: 'Retrieval & Derived Data (Current & Target)'},
+            {type: 'doc', id: 'architecture/product-boundary', label: 'Product Boundary'},
           ],
         },
         {
@@ -286,65 +347,25 @@ const sidebars: SidebarsConfig = {
           items: [
             {type: 'doc', id: 'architecture/jni-runtime', label: 'JNI Runtime'},
             {type: 'doc', id: 'architecture/dynamic-filtering', label: 'Dynamic Filter Lifecycle'},
-            {type: 'doc', id: 'architecture/domain-modularization-adr', label: 'Domain Modularization ADR'},
           ],
         },
       ],
     },
+  ],
+  contributing: [
     {
       type: 'category',
-      label: 'Operations',
-      link: {type: 'doc', id: 'operations/index'},
-      items: [
-        {type: 'doc', id: 'operations/day-2', label: 'Day-2 Operations & SOPs'},
-        {
-          type: 'category',
-          label: 'Game Day',
-          link: {type: 'doc', id: 'operations/game-day/index'},
-          items: [
-            {
-              type: 'category',
-              label: 'Scenarios',
-              items: [
-                {type: 'doc', id: 'operations/game-day/scenarios/gd-001-coordinator-failover', label: 'GD-001 Coordinator Failover'},
-                {type: 'doc', id: 'operations/game-day/scenarios/gd-002-worker-crash-shuffle', label: 'GD-002 Worker Crash / Shuffle'},
-                {type: 'doc', id: 'operations/game-day/scenarios/gd-003-metadata-partition', label: 'GD-003 Metadata Partition'},
-                {type: 'doc', id: 'operations/game-day/scenarios/gd-004-network-partition', label: 'GD-004 Network Partition'},
-                {type: 'doc', id: 'operations/game-day/scenarios/gd-005-disk-full-worker', label: 'GD-005 Disk-Full Worker'},
-                {type: 'doc', id: 'operations/game-day/scenarios/gd-006-clock-skew', label: 'GD-006 Clock Skew'},
-              ],
-            },
-            {
-              type: 'category',
-              label: 'Runbooks',
-              items: [
-                {type: 'doc', id: 'operations/game-day/runbooks/coordinator-failover-runbook', label: 'Coordinator Failover'},
-                {type: 'doc', id: 'operations/game-day/runbooks/worker-crash-runbook', label: 'Worker Crash'},
-                {type: 'doc', id: 'operations/game-day/runbooks/metadata-partition-runbook', label: 'Metadata Partition'},
-                {type: 'doc', id: 'operations/game-day/runbooks/network-partition-runbook', label: 'Network Partition'},
-                {type: 'doc', id: 'operations/game-day/runbooks/disk-full-runbook', label: 'Disk Full'},
-                {type: 'doc', id: 'operations/game-day/runbooks/clock-skew-runbook', label: 'Clock Skew'},
-              ],
-            },
-            {type: 'doc', id: 'operations/game-day/templates/post-mortem-template', label: 'Post-Mortem Template'},
-          ],
-        },
-      ],
-    },
-    {
-      type: 'category',
-      label: 'Contributing',
+      label: 'Project Development',
       items: [
         {type: 'doc', id: 'contributing/developer-guide', label: 'Developer Guide'},
         {type: 'doc', id: 'contributing/testing', label: 'Testing Framework'},
         {type: 'doc', id: 'contributing/documentation', label: 'Documentation Guide'},
         {type: 'doc', id: 'contributing/repository-guide', label: 'Repository & Scripts'},
-        {type: 'doc', id: 'contributing/script-inventory', label: 'Script Inventory'},
         {type: 'doc', id: 'testing/tpc-benchmark-methodology', label: 'TPC Benchmark Methodology'},
-        {type: 'doc', id: 'testing/dml-copy-on-write-policy', label: 'DML Copy-on-Write Policy'},
-        {type: 'doc', id: 'testing/speculative-process-e2e', label: 'Speculative Execution E2E'},
-        {type: 'doc', id: 'testing/shuffle-read-comparison', label: 'Shuffle Read Comparison'},
-        {type: 'doc', id: 'development/execution-backlog', label: 'Execution Backlog'},
+        {type: 'doc', id: 'testing/storage-performance-benchmark-methodology', label: 'Storage Benchmark Methodology'},
+        {type: 'doc', id: 'getting-started/clients/python-acceptance', label: 'Live Python SDK Acceptance'},
+        {type: 'doc', id: 'testing/production-acceptance', label: 'Production Acceptance Campaigns'},
+        {type: 'doc', id: 'getting-started/roadmap', label: 'Roadmap'},
       ],
     },
   ],

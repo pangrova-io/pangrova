@@ -4,11 +4,12 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.s3.blob.S3BlobStorage;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -67,6 +68,7 @@ class S3VersionedCopyStagerTimeoutTest {
                 int contentLength = trickle ? 100 : 2;
                 exchange.getResponseHeaders().set("Content-Length", Integer.toString(contentLength));
                 if ("HEAD".equals(exchange.getRequestMethod())) {
+                    exchange.getResponseHeaders().set("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT");
                     exchange.sendResponseHeaders(200, -1);
                     return;
                 }
@@ -97,7 +99,7 @@ class S3VersionedCopyStagerTimeoutTest {
             }
         });
         server.start();
-        long started = System.nanoTime();
+        Duration stageElapsed;
         try (S3Client source = S3Client.builder()
                 .region(Region.US_EAST_1)
                 .endpointOverride(URI.create("http://127.0.0.1:" + server.getAddress().getPort()))
@@ -107,7 +109,7 @@ class S3VersionedCopyStagerTimeoutTest {
                 .overrideConfiguration(config -> config
                         .apiCallTimeout(Duration.ofSeconds(4))
                         .apiCallAttemptTimeout(Duration.ofSeconds(3)))
-                .httpClientBuilder(ApacheHttpClient.builder()
+                .httpClientBuilder(Apache5HttpClient.builder()
                         .connectionTimeout(Duration.ofSeconds(1))
                         .socketTimeout(socketTimeout))
                 .build()) {
@@ -115,13 +117,15 @@ class S3VersionedCopyStagerTimeoutTest {
                     "managed-copy", "us-east-1", null, "copy",
                     new S3BlobStorage.Encryption(ServerSideEncryption.AES256, ""), "", true));
             Path drafts = temporaryDirectory.resolve("drafts");
-            var stager = new S3VersionedCopyStager(source, managed, drafts, 1024,
+            var stager = new VersionedCopyStager(managed, drafts, 1024,
                     stageWallTime);
             var profile = new StorageProfile("incoming", StorageType.S3, "source-copy",
-                    "data/", "", "us-east-1", Map.of(), Map.of());
-            assertThatThrownBy(() -> stager.stage(profile,
+                    "data/", "http://127.0.0.1:" + server.getAddress().getPort(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+            long started = System.nanoTime();
+            assertThatThrownBy(() -> stager.stage(S3ObjectStoreAccessor.forScopedClient(source, profile), profile,
                     "s3://source-copy/data/part.parquet", "tenant-one", budget()))
                     .isInstanceOf(IOException.class);
+            stageElapsed = Duration.ofNanos(System.nanoTime() - started);
             if (trickle) assertThat(bodyBytesSent.get()).isGreaterThan(1);
             try (var files = Files.list(drafts)) {
                 assertThat(files).isEmpty();
@@ -132,7 +136,7 @@ class S3VersionedCopyStagerTimeoutTest {
             server.stop(0);
             executor.shutdownNow();
         }
-        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(allowed);
+        assertThat(stageElapsed).isLessThan(allowed);
     }
     private static CopyPreparation budget() {
         return new CopyPreparation(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()

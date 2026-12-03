@@ -4,6 +4,7 @@ import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.shuffle.api.coordinator.ExternalShuffleDescriptorEncoder;
 
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
+import org.pangrova.execution.binding.TaskDispatchAuthority;
 import org.pangrova.execution.binding.TaskRequestFactory;
 import org.pangrova.execution.api.stage.TaskStage;
 import org.pangrova.execution.api.enums.TaskPurpose;
@@ -411,14 +412,14 @@ final class LeafStageDispatcher {
         var sources = prepared.exchangeInputs().bind(partition, localShuffle ? selectedWorker : null);
         List<DataSplit> taskSplits = prepared.partitionedSplits().get(partition);
         if (input.writeConfig() != null) {
-            return TaskRequestFactory.buildDmlWriteRequest(
+            return stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
                     new TaskRequestFactory.DmlWriteTask(
                             input.session(), prepared.stagePlan(),
                             dmlResourceGrant(limit), sources, taskBindings,
                             taskSplits, input.writeConfig(),
-                            taskTimeoutSeconds, attempt));
+                            taskTimeoutSeconds, attempt)));
         }
-        return TaskRequestFactory.buildLeafTaskRequest(
+        return stampMaterialization(input.execution(), TaskRequestFactory.buildLeafTaskRequest(
                 new TaskRequestFactory.LeafTask(
                         input.execution(), prepared.stagePlan(),
                         new TaskStage(input.plan().stageId(), TaskPurpose.valueOf(input.plan().taskType())),
@@ -428,7 +429,13 @@ final class LeafStageDispatcher {
                                 java.time.Duration.ofSeconds(taskTimeoutSeconds), java.time.Instant.now()),
                         attempt, taskBindings,
                         shuffleHandle(input.dag(), input.plan().stageId()),
-                        input.boundPlan().resultColumnTypes()), input.buildKeyOrdinals());
+                        input.boundPlan().resultColumnTypes()), input.buildKeyOrdinals()));
+    }
+
+    private static SubmitTaskRequest stampMaterialization(StageExecutionContext execution, SubmitTaskRequest request) {
+        return execution instanceof StageExecutionContext.Live live && live.materializationScan().isPresent()
+                ? TaskDispatchAuthority.bindMaterialization(request, live.materializationScan().orElseThrow())
+                : request;
     }
 
     private static org.pangrova.protocol.v2.StageResourceGrant dmlResourceGrant(

@@ -7,6 +7,7 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -146,7 +147,7 @@ public final class TableControlMaintenanceService {
             Map<String, String> details) {
         TableMaintenanceRun run = TableMaintenanceRun.running(
                 record, operation, mode, versionBefore, actor, clock.instant(), details);
-        store.saveRun(run);
+        store.createRun(run);
         return run;
     }
 
@@ -155,8 +156,8 @@ public final class TableControlMaintenanceService {
             String versionAfter, Map<String, String> details) {
         TableMaintenanceRun finished = run.finished(
                 state, versionAfter, details, clock.instant());
-        store.saveRun(finished);
-        return finished;
+        MaintenanceRunTransition transition = new MaintenanceRunTransition(run, finished);
+        return transition.requireConfirmedReceipt(store.applyTerminalTransition(transition));
     }
 
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {

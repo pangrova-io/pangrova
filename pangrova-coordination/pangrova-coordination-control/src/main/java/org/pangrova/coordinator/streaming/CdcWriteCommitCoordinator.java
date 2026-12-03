@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.streaming;
 
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
@@ -26,7 +26,7 @@ public final class CdcWriteCommitCoordinator {
     /** Acknowledges the exact admitted source interval after publication proof. */
     @FunctionalInterface
     public interface OffsetAcker {
-        void acknowledge(CdcSourceIdentity source, String commitFingerprint);
+        void acknowledge(CdcSourceCommitIdentity source, String commitFingerprint);
     }
 
     private final WriteCommitJournal journal;
@@ -43,7 +43,7 @@ public final class CdcWriteCommitCoordinator {
     /** Commits one immutable CDC intent and acknowledges its source only after proof. */
     public void commit(WriteCommitEntry intent) {
         Objects.requireNonNull(intent, "intent");
-        CdcSourceIdentity source = Objects.requireNonNull(
+        CdcSourceCommitIdentity source = Objects.requireNonNull(
                 intent.cdcSource(), "CDC commit requires its exact source identity");
         if (journal.recordIntent(intent) == WriteCommitState.COMMITTED) {
             offsetAcker.acknowledge(source, intent.commitFingerprint());

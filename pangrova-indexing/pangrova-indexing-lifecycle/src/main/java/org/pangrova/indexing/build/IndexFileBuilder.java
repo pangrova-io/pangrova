@@ -9,6 +9,7 @@ import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
@@ -36,23 +37,49 @@ final class IndexFileBuilder {
             DataFileInfo file,
             FileSystemAccessor fileSystemAccessor,
             ColumnValueReader reader,
-            BooleanSupplier cancelled)
+            BooleanSupplier cancelled,
+            ReadDrain readDrain)
             throws IOException {
         requireActive(cancelled);
         IndexStrategyProvider provider = context.engineRegistry().getProvider(descriptor.indexType());
-        CountingRows rows = new CountingRows(
-                reader.readColumns(file.filePath(), descriptor.columnNames()), cancelled);
-        requireActive(cancelled);
+        CountingRows rows = null;
+        ColumnValueReader.RowCursor acquired = null;
         IndexData data;
+        Throwable failure = null;
+        boolean drained = false;
+        readDrain.begin();
         try {
-            data = provider.build(rows, descriptor.properties());
-            if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle) {
-                rows.requireExhausted();
+            acquired = Objects.requireNonNull(
+                    reader.readColumns(file.filePath(), descriptor.columnNames()), "source cursor");
+            try (var cursor = acquired) {
+                rows = new CountingRows(cursor, cancelled);
+                try {
+                    requireActive(cancelled);
+                    data = provider.build(rows, descriptor.properties());
+                    if (context.snapshotPinProvider() instanceof ScalarSnapshotPinLifecycle) {
+                        rows.requireExhausted();
+                        if (rows.count() != file.rowCount()) {
+                            throw new IllegalStateException("Scalar source row count differs from its manifest: "
+                                    + file.filePath());
+                        }
+                    }
+                } finally {
+                    // Seal the non-owning strategy iterator before closing its source.
+                    rows.seal();
+                }
             }
+        } catch (IOException | RuntimeException | Error sourceFailure) {
+            failure = sourceFailure;
+            throw sourceFailure;
         } finally {
-            // A strategy must never keep reading this source after returning.
-            // Synchronization waits for any concurrent iterator access to finish.
-            rows.seal();
+            try {
+                drained = positiveDrain(acquired, rows, failure);
+            } finally {
+                readDrain.finish(drained);
+            }
+        }
+        if (!drained) {
+            throw new IllegalStateException("Scalar source cursor did not prove drain");
         }
         requireActive(cancelled);
         byte[] bytes = context.serializer().serialize(data);
@@ -78,6 +105,37 @@ final class IndexFileBuilder {
                 checksum(bytes));
     }
 
+    private static boolean positiveDrain(ColumnValueReader.RowCursor cursor, CountingRows rows, Throwable primary) {
+        if (cursor == null || rows == null || rows.readFailed()) return false;
+        try {
+            return cursor.isDrained();
+        } catch (RuntimeException | Error failure) {
+            if (primary == null) throw failure;
+            if (failure != primary) primary.addSuppressed(failure);
+            return false;
+        }
+    }
+
+    /** Sequential attempt-local source proof; an uncertain file can never be cleared by a later file. */
+    static final class ReadDrain {
+        private boolean pending;
+        private boolean unknown;
+
+        void begin() {
+            unknown |= pending;
+            pending = true;
+        }
+
+        void finish(boolean drained) {
+            unknown |= !drained;
+            pending = false;
+        }
+
+        boolean proven() {
+            return !pending && !unknown;
+        }
+    }
+
     private static void requireActive(BooleanSupplier cancelled) {
         if (cancelled.getAsBoolean()) {
             throw new CancellationException("Index build was cancelled");
@@ -95,6 +153,7 @@ final class IndexFileBuilder {
         private long count;
         private boolean exhausted;
         private boolean sealed;
+        private boolean readFailed;
 
         private CountingRows(Iterator<List<Comparable<?>>> delegate, BooleanSupplier cancelled) {
             this.delegate = delegate;
@@ -106,7 +165,12 @@ final class IndexFileBuilder {
             requireUnsealed();
             requireActive(cancelled);
             if (!exhausted) {
-                exhausted = !delegate.hasNext();
+                try {
+                    exhausted = !delegate.hasNext();
+                } catch (RuntimeException | Error failure) {
+                    readFailed = true;
+                    throw failure;
+                }
             }
             return !exhausted;
         }
@@ -117,7 +181,12 @@ final class IndexFileBuilder {
                 throw new NoSuchElementException("No more rows in data file");
             }
             count++;
-            return delegate.next();
+            try {
+                return delegate.next();
+            } catch (RuntimeException | Error failure) {
+                readFailed = true;
+                throw failure;
+            }
         }
 
         private synchronized void requireExhausted() {
@@ -134,6 +203,10 @@ final class IndexFileBuilder {
             if (sealed) {
                 throw new IllegalStateException("Scalar source cursor has been sealed");
             }
+        }
+
+        private synchronized boolean readFailed() {
+            return readFailed;
         }
 
         private synchronized long count() {

@@ -46,14 +46,26 @@ class IndexEvaluationPreparationTest {
         assertThat(evaluate(service, file, 1)).isEqualTo(IndexEvalResult.KEEP);
         IndexData first = provider.lastEvaluated;
         assertThat(first).isInstanceOf(CachedBloomFilterIndexData.class);
-        assertThat(cache.get("index", "data", 1)).isSameAs(first);
+        assertThat(cache.get(new IndexCache.CacheKey("index", "data", 1, file.toString()))).isSameAs(first);
         assertThat(evaluate(service, file, 1)).isEqualTo(IndexEvalResult.KEEP);
         assertThat(provider.lastEvaluated).isSameAs(first);
         assertThat(provider.preparations).isEqualTo(1);
         assertThat(evaluate(service, file, 2)).isEqualTo(IndexEvalResult.KEEP);
         assertThat(provider.preparations).isEqualTo(2);
         assertThat(provider.lastEvaluated).isNotSameAs(first);
-        assertThat(cache.get("index", "data", 1)).isNull();
+        assertThat(cache.get(new IndexCache.CacheKey("index", "data", 1, file.toString()))).isNull();
+    }
+
+    @Test
+    void sameGenerationCannotReusePreparedDataForAnotherArtifactUri() throws Exception {
+        Path first = write(validData());
+        Path absent = directory.resolve("does-not-exist.idx");
+        var provider = new TrackingProvider(bloom::prepareForEvaluation);
+        var service = service(provider, cache);
+        assertThat(evaluate(service, first, 1)).isEqualTo(IndexEvalResult.KEEP);
+        assertThat(evaluate(service, absent, 1)).isEqualTo(IndexEvalResult.UNKNOWN);
+        assertThat(evaluate(service, first, 1)).isEqualTo(IndexEvalResult.KEEP);
+        assertThat(provider.preparations).isOne();
     }
 
     @Test
@@ -110,7 +122,7 @@ class IndexEvaluationPreparationTest {
         Path file = write(raw);
         assertThat(evaluate(service(provider, smallCache), file, 1)).isEqualTo(IndexEvalResult.KEEP);
         assertThat(smallCache.currentSizeBytes()).isLessThanOrEqualTo(raw.estimatedSizeInBytes());
-        assertThat(smallCache.get("index", "data", 1)).isNull();
+        assertThat(smallCache.get(new IndexCache.CacheKey("index", "data", 1, file.toString()))).isNull();
     }
 
     private BloomFilterIndexData validData() {

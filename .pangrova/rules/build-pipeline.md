@@ -42,22 +42,25 @@ repository cache limit, and a restored cache must never contain partial
 dependency checkouts (the setup script verifies each pinned revision).
 `native-deps-baseline.yml` warms the same keys weekly and when the lock changes.
 
-On a clean machine, publish the patched Iceberg JDBC catalog candidate before Maven.
-It needs JDK 17 and Gradle 8.14.4 (`GRADLE_BIN` if not on `PATH`), verifies archive
-and patch checksums, and must not be replaced by the unpatched upstream 1.11.0:
+Maven resolves the pinned official Apache Iceberg 1.12.0 release. The runtime
+CI release gate checks its official publisher checksums without building the
+SDK from source, and all original connector regressions remain mandatory:
 
 ```bash
-.pangrova/scripts/build-iceberg-sdk-candidate.sh
+.pangrova/scripts/verify-iceberg-release.sh
 ```
 
 ## Java
 
 `test` and `verify` already compile; a separate compile is only a diagnostic.
+Use JDK 21 for the source-only Checkstyle command; use JDK 17 for product
+compilation, tests and SpotBugs/FindSecBugs. Both static gates are required.
 
 ```bash
 mvn -q -pl <module> -am compile test-compile        # focused compile
 mvn -q -pl <module> -am test                        # focused tests
-mvn -q -pl <module> -am verify -Pstatic-analysis    # Checkstyle + SpotBugs/FindSecBugs
+mvn -q -pl <module> -am checkstyle:check           # JDK 21 tool runtime only
+mvn -q -pl <module> -am verify -Pspotbugs-analysis  # JDK 17 bytecode analysis
 mvn -q -pl <module> -am verify -Pcoverage           # optional JaCoCo diagnosis
 mvn -q -DskipTests install                          # full reactor install
 mvn -q test                                         # full reactor, daily selection
@@ -110,7 +113,7 @@ python3 pangrova-worker-native/bin/run-native-tests.py --build-dir pangrova-work
 UBSan uses `dev-ubsan` and `--build-dir pangrova-worker-native/build-ubsan`. On macOS,
 pass `CMAKE_PROJECT_folly_INCLUDE=<repo>/pangrova-worker-native/cmake/AsanFollyCompat.cmake`
 to Folly's configure; on arm64 with Folly v2026.01.05.00 and LLVM 17.0.6 build the
-[qualified Darwin dependency](../../docs/development/execution-backlog.md#darwin-function).
+[qualified Darwin dependency](../../engineering-records/development/execution-backlog.md#darwin-function).
 The macOS gate runs `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` and does not qualify
 LeakSanitizer; Linux ASan/LSan is a separate release gate. The runner rejects a
 recoverable sanitizer diagnostic even when CTest succeeds.

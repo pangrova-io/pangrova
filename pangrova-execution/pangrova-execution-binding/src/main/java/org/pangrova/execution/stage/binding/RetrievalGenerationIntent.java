@@ -1,6 +1,7 @@
 package org.pangrova.execution.stage.binding;
 
 import org.pangrova.protocol.v2.CapabilityRef;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.protocol.v2.NamedValue;
 
 import java.util.List;
@@ -20,6 +21,7 @@ public record RetrievalGenerationIntent(
         String generation,
         String sourceId,
         String sourceSnapshot,
+        NativeSourceIdentity sourceProof,
         CapabilityRef capability,
         List<NamedValue> invocationOptions,
         int candidateLimit) {
@@ -32,14 +34,17 @@ public record RetrievalGenerationIntent(
         requireText(generation, "generation");
         requireText(sourceId, "sourceId");
         requireText(sourceSnapshot, "sourceSnapshot");
+        java.util.Objects.requireNonNull(sourceProof, "sourceProof");
         if (capability == null || capability.getCapabilityId().isBlank()
                 || capability.getSemanticVersion().isBlank()
                 || capability.getSignatureSha256().size() != 32) {
             throw new IllegalArgumentException("capability identity is incomplete");
         }
+        // Keep a canonical value owned by this intent; the wire message is immutable.
+        capability = capability.toBuilder().build();
         if (candidateLimit <= 0
                 || candidateLimit
-                        > org.pangrova.protocol.retrieval.RetrievalMergeBinding
+                        > org.pangrova.protocol.retrieval.RetrievalMergeSpec
                                 .MAX_CANDIDATE_ROWS) {
             throw new IllegalArgumentException("candidateLimit is outside the bounded range");
         }

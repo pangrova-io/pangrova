@@ -109,6 +109,31 @@ class IcebergJdbcWriteDeclarationIntegrationTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void reclusterUsesExactSdkLocationForFileUrisAcrossCatalogClients() throws IOException {
+        var name = TableIdentifier.of("db", "uri_recluster");
+        var installed = first.buildTable(name, SCHEMA)
+                .withLocation(warehouse.resolve("uri_recluster").toUri().toString())
+                .withProperty("format-version", "2").create();
+        installed.newAppend().appendFile(file(installed, 1)).commit();
+        var physical = new SchemaTableName("db", "uri_recluster");
+        var connector = new IcebergMetadata(second, "jdbc");
+        var declaration = metadata.clusteringMaintenance(SESSION, metadata.getTableHandle(SESSION, physical))
+                .orElseThrow();
+        declaration.setOrder(List.of("id"), org.pangrova.connector.api.enums.ClusteringMode.LINEAR, () -> {});
+        var planner = metadata.clusteringMaintenance(SESSION, metadata.getTableHandle(SESSION, physical)).orElseThrow();
+        var worker = connector.clusteringMaintenance(SESSION, connector.getTableHandle(SESSION, physical)).orElseThrow();
+        var run = UUID.randomUUID();
+        String revision = planner.revision();
+        var result = planner.rewrite(run, revision, (expected, active) -> {
+            var attempt = UUID.randomUUID();
+            return new org.pangrova.connector.api.clustering.ClusteringMaintenance.StagedRewrite(
+                    attempt, worker.stage(expected, attempt, active));
+        }, () -> {});
+        assertThat(result).isPresent();
+        assertThat(worker.reconcile(run, revision, () -> {}).snapshot()).isEqualTo(result);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void createdNestedSchemaUsesSdkCanonicalIdsBeforeAllocation(boolean jdbc) throws Exception {

@@ -12,6 +12,8 @@ import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CapabilityKind;
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.protocol.v2.ExecutionMode;
+import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
+import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.v2.ExecutionPlacement;
 import org.pangrova.protocol.v2.LogicalType;
 import org.pangrova.protocol.v2.ModelAvailability;
@@ -55,6 +57,38 @@ class WorkerCapabilityMatcherTest {
                 worker.capabilityInventory(), planRef.toBuilder()
                         .setSignatureSha256(FORMAT_SCHEMA).build(), null))
                 .isFalse();
+    }
+
+    @Test
+    void qualifiedDiskAnnWriterCannotBeDispatchedToLegacyWorkers() {
+        verifyGraphWriterPlacement(BuiltInCapabilityCatalog.diskAnnArtifactFormat(), List.of(
+                BuiltInCapabilityCatalog.diskAnnArtifactBuildPlanRef(),
+                BuiltInCapabilityCatalog.diskAnnRetrievalPlanRef(),
+                BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef()));
+    }
+
+    @Test
+    void qualifiedHnswWriterCannotBeDispatchedToLegacyWorkers() {
+        verifyGraphWriterPlacement(BuiltInCapabilityCatalog.hnswArtifactFormat(), List.of(
+                BuiltInCapabilityCatalog.hnswArtifactBuildPlanRef(), BuiltInCapabilityCatalog.hnswRetrievalPlanRef()));
+    }
+
+    private static void verifyGraphWriterPlacement(ArtifactFormatRef qualified, List<CapabilityRef> capabilities) {
+        var legacy = qualified.toBuilder()
+                .setWriterBuildId(BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build();
+        for (var required : capabilities) {
+            var oldDescriptor = capability(legacy.getWriterBuildId(), legacy).toBuilder()
+                    .setRef(required.toBuilder().setImplementationBuildId(legacy.getWriterBuildId())).build();
+            var newDescriptor = oldDescriptor.toBuilder().clearSupportedArtifactFormats()
+                    .addSupportedArtifactFormats(qualified).build();
+            // Deliberately isolate one advertised contract per simulated worker;
+            // the checked-in actual catalogue is tested separately by Native.
+            var oldInventory = CapabilityInventory.newBuilder().addCapabilities(oldDescriptor).build();
+            var newInventory = CapabilityInventory.newBuilder().addCapabilities(newDescriptor).build();
+            assertThat(WorkerCapabilityMatcher.supports(oldInventory, required, qualified)).isFalse();
+            assertThat(WorkerCapabilityMatcher.supports(newInventory, required, qualified)).isTrue();
+            assertThat(WorkerCapabilityMatcher.supports(newInventory, required, legacy)).isFalse();
+        }
     }
 
     @Test

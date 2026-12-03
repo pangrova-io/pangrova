@@ -1,6 +1,6 @@
 ---
 title: "Operations"
-description: "Operational entry points, day-2 tasks, runbooks, and game-day scenarios"
+description: "Operational entry points, day-2 tasks, and failure recovery runbooks"
 sidebar_position: 1
 ---
 
@@ -34,7 +34,7 @@ sidebar_position: 1
 | Observability | [Observability](../architecture/observability.md) |
 | Resource Management | [Resource Management](../architecture/resource-management.md) |
 | Resilience & SOPs | [Resilience](../architecture/resilience.md) |
-| Game Day Exercises | [Game Day](game-day/index.md) |
+| Failure recovery | [Operational resilience and runbooks](game-day/index.md) |
 
 ## Release Verification
 

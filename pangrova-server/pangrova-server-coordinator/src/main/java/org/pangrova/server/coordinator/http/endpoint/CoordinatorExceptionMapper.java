@@ -12,6 +12,7 @@ import org.pangrova.coordinator.exception.UnregisteredWorkerException;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.exception.TenantQuotaExceededException;
@@ -38,6 +39,7 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
 
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorExceptionMapper.class);
     private static final String COPY_SOURCE_READ_PATH = "v1/internal/copy-source-read/";
+    private static final String SQL_SESSION_PATH = "v1/sql-sessions";
 
     @Context private UriInfo requestUri;
 
@@ -49,6 +51,7 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
     private static final int HTTP_STATUS_NOT_ACCEPTABLE = 406;
     private static final int HTTP_STATUS_PAYLOAD_TOO_LARGE = 413;
     private static final int HTTP_STATUS_CONFLICT = 409;
+    private static final int HTTP_STATUS_GONE = 410;
     private static final int HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE = 415;
     private static final int HTTP_STATUS_TOO_MANY_REQUESTS = 429;
     private static final int HTTP_STATUS_SERVICE_UNAVAILABLE = 503;
@@ -62,12 +65,13 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         // JSON decoding fails before the resource method runs. Jackson can include
         // offending source text in an exception, which may contain the bearer nonce.
         boolean privateCopyRequest = requestUri != null
-                && requestUri.getPath().startsWith(COPY_SOURCE_READ_PATH);
+                && (requestUri.getPath().startsWith(COPY_SOURCE_READ_PATH)
+                        || requestUri.getPath().startsWith("v1/internal/stage-import-source/"));
         String message = privateCopyRequest
-                ? "COPY source-read request rejected" : resolveMessage(exception);
+                ? "Private source request rejected" : resolveMessage(exception);
 
         if (privateCopyRequest) {
-            LOG.warn("COPY source-read request rejected: status={} errorCode={}", status, errorCode);
+            LOG.warn("Private source request rejected: status={} errorCode={}", status, errorCode);
         } else {
             logException(status, errorCode, message, exception);
         }
@@ -75,6 +79,11 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         ErrorDetail detail = new ErrorDetail(errorCode, errorType, message);
         Response.ResponseBuilder response = exception instanceof WebApplicationException webException
                 ? Response.fromResponse(webException.getResponse()) : Response.status(status);
+        if (exception instanceof SqlSessionException || (requestUri != null
+                && (requestUri.getPath().equals(SQL_SESSION_PATH)
+                        || requestUri.getPath().startsWith(SQL_SESSION_PATH + "/")))) {
+            response.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
+        }
         // The JSON error replaces the original entity; retain protocol headers such as Allow,
         // WWW-Authenticate and Retry-After, but never stale body length or encoding metadata.
         return response.header("Content-Length", null).header("Content-Encoding", null)
@@ -108,6 +117,14 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
             };
             if (domainStatus != null) return domainStatus;
         }
+        if (exception instanceof SqlSessionException failure) {
+            return switch (failure.reason()) {
+                case UNAVAILABLE -> HTTP_STATUS_NOT_FOUND;
+                case ACTIVE_QUOTA -> HTTP_STATUS_TOO_MANY_REQUESTS;
+                case RECEIPT_EXPIRED -> HTTP_STATUS_GONE;
+                case REVISION_CONFLICT, MUTATION_CONFLICT, REVISION_LIMIT, OPEN_CONFLICT -> HTTP_STATUS_CONFLICT;
+            };
+        }
         if (exception instanceof TenantQuotaExceededException) {
             return HTTP_STATUS_TOO_MANY_REQUESTS;
         }
@@ -130,6 +147,9 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
     private static String resolveErrorCode(Exception exception, int status) {
         if (exception instanceof PangrovaException pangrovaEx) {
             return pangrovaEx.getErrorCode().getCode();
+        }
+        if (exception instanceof SqlSessionException failure) {
+            return "SQL_SESSION_" + failure.reason().name();
         }
         return switch (status) {
             case HTTP_STATUS_BAD_REQUEST -> "BAD_REQUEST";

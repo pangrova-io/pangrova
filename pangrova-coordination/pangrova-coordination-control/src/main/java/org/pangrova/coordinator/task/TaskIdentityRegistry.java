@@ -709,7 +709,9 @@ final class TaskIdentityRegistry {
             if (scope == null || scope.retired || scope.cleanupClaimed) {
                 throw new IllegalStateException("Execution drain has no live observer ownership scope");
             }
-            // Keep physical drain and observer acceptance as separate obligations.
+            // Physical drain and delivery of its exact observer obligations are
+            // distinct. Query cleanup must wait for both, including direct RPC
+            // cancellation receipts that have no report publication fact.
             releaseWorkerLoad(existing);
             scope.pendingDrainNotifications.put(taskId, report);
             return drained;
@@ -789,7 +791,8 @@ final class TaskIdentityRegistry {
         private int operations;
         private boolean cleanupClaimed;
         private final HashMap<String, Fact> publications = new HashMap<>();
-        // Retain the exact receipt until required observers complete.
+        // Retain the original exact receipt until observers complete, even if
+        // normal task compaction keeps only its physical exit identity.
         private final HashMap<String, org.pangrova.protocol.v2.TaskReport> pendingDrainNotifications = new HashMap<>();
         private final Set<String> notifyingDrains = new HashSet<>();
 

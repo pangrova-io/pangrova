@@ -1,6 +1,6 @@
 package org.pangrova.table.api.policy;
 
-import org.pangrova.table.api.enums.GovernanceBindingType;
+import org.pangrova.table.api.enums.TablePolicyAssignmentType;
 
 import org.pangrova.common.api.annotation.Internal;
 
@@ -20,14 +20,14 @@ public interface TablePolicyRepository {
      * input or a later read that another writer could have changed. A failed response
      * does not prove rollback when the commit outcome is unknown; confirm through find.
      */
-    GovernanceBinding save(GovernanceBinding binding);
+    TablePolicyAssignment save(TablePolicyAssignment binding);
 
-    Optional<GovernanceBinding> find(UUID tableId, GovernanceBindingType type,
+    Optional<TablePolicyAssignment> find(UUID tableId, TablePolicyAssignmentType type,
             String bindingRef);
 
-    List<GovernanceBinding> list(UUID tableId);
+    List<TablePolicyAssignment> list(UUID tableId);
 
-    void delete(UUID tableId, GovernanceBindingType type, String bindingRef);
+    void delete(UUID tableId, TablePolicyAssignmentType type, String bindingRef);
 
     void deleteAll(UUID tableId);
 }

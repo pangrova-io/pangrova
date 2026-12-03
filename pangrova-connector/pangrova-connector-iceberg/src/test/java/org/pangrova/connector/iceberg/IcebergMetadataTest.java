@@ -466,29 +466,45 @@ class IcebergMetadataTest {
     }
 
     @Test
+    void typedLiteralDollarTableDoesNotSelectBaseMetadata() {
+        createNamespace("db");
+        catalog.createTable(TableIdentifier.of("db", "orders"), TEST_SCHEMA);
+        catalog.createTable(TableIdentifier.of("db", "orders$snapshots"),
+                new Schema(Types.NestedField.required(1, "literal_id", Types.LongType.get())));
+        var physical = metadata.discoverRelation(SESSION, "db",
+                org.pangrova.connector.api.metadata.table.RelationName.physical("orders$snapshots"));
+        var system = metadata.discoverRelation(SESSION, "db",
+                org.pangrova.connector.api.metadata.table.RelationName.metadata("orders",
+                        org.pangrova.connector.api.enums.MetadataTableKind.SNAPSHOTS));
+        var physicalRead = physical.binder().bind(SESSION, physical.handle(), null);
+        var systemRead = system.binder().bind(SESSION, system.handle(), null);
+        assertThat(physicalRead.declaration().metadata().columns()).containsExactly("literal_id");
+        assertThat(systemRead.declaration().metadata().columns()).contains("snapshot_id").doesNotContain("literal_id");
+        assertThat(metadata.getTableHandle(SESSION, new SchemaTableName("db", "orders$snapshots")))
+                .isInstanceOf(org.pangrova.connector.iceberg.handle.IcebergSystemTableHandle.class);
+        assertThat(metadata.discoverRelation(SESSION, "db",
+                org.pangrova.connector.api.metadata.table.RelationName.physical("orders$history"))).isNull();
+    }
+
+    @Test
     void systemTablesProducePinnedTypedV2MetadataSplits() throws Exception {
         createNamespace("db");
         catalog.createTable(TableIdentifier.of("db", "orders"), TEST_SCHEMA);
         IcebergSplitManager splitManager = new IcebergSplitManager(
                 "test_catalog", catalog, new IcebergExpressionToSubstrait());
 
-        for (String suffix : List.of("snapshots", "history")) {
+        for (String suffix : List.of("snapshots", "history", "refs")) {
             ConnectorTableHandle handle = metadata.getTableHandle(
                     SESSION, new SchemaTableName("db", "orders$" + suffix));
             assertThat(handle).isInstanceOf(IcebergSystemTableHandle.class);
             IcebergSystemTableHandle system = (IcebergSystemTableHandle) handle;
             assertThat(system.metadataLocation()).isNotBlank();
             assertThat(system.metadataLength()).isPositive();
-            if (suffix.equals("snapshots")) {
-                var sdkSchema = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(
-                        catalog.loadTable(TableIdentifier.of("db", "orders")),
-                        org.apache.iceberg.MetadataTableType.SNAPSHOTS).schema();
-                var expected = org.pangrova.connector.iceberg.type.IcebergTypeMapper.toPangrovaColumns(sdkSchema);
-                assertThat(system.typedColumns()).usingRecursiveFieldByFieldElementComparatorIgnoringFields(
-                        "parameterizedType").containsExactlyElementsOf(expected);
-                assertThat(system.typedColumns().get(0).parameterizedType()).isEqualTo(expected.get(0).parameterizedType());
-                assertThat(system.typedColumns().get(5).parameterizedType()).isEqualTo(expected.get(5).parameterizedType());
-            }
+            var sdkSchema = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(
+                    catalog.loadTable(TableIdentifier.of("db", "orders")),
+                    org.apache.iceberg.MetadataTableType.from(suffix)).schema();
+            var expected = org.pangrova.connector.iceberg.type.IcebergTypeMapper.toPangrovaColumns(sdkSchema);
+            assertThat(system.typedColumns()).containsExactlyElementsOf(expected);
             assertThat(metadata.getTableMetadata(SESSION, system).typedColumns())
                     .containsExactlyElementsOf(system.typedColumns());
 
@@ -505,9 +521,7 @@ class IcebergMetadataTest {
                 var detail = DataSplitProtoCodec.fileDetail(proto);
                 assertThat(detail.getFileFormat()).isEqualTo(FileFormat.FILE_FORMAT_METADATA_JSON);
                 assertThat(detail.getSystemTable().getKind()).isEqualTo(
-                        suffix.equals("snapshots")
-                                ? SystemTableSplitDetail.Kind.ICEBERG_SNAPSHOTS
-                                : SystemTableSplitDetail.Kind.ICEBERG_HISTORY);
+                        SystemTableSplitDetail.Kind.valueOf("ICEBERG_" + suffix.toUpperCase(java.util.Locale.ROOT)));
             } finally {
                 source.close();
             }

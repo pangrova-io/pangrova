@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * dependencies or an actual {@code ServiceLoader} declaration — from at least
  * one {@code *BootstrapMain} / {@code *Main} entry point.
  *
- * <p>This is the structural twin of {@link SpiWiringVerificationTest}: it
+ * <p>This is the structural twin of {@link SpiReachabilityTest}: it
  * targets the long stateful collaborator classes (services, coordinators,
  * schedulers) that should be wired into the running process. An orphan in
  * this set indicates dead wiring: a service that compiles but is never

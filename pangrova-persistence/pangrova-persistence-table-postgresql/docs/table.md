@@ -37,5 +37,8 @@ canonical migration fixture. Backend tests accompany the providers, and domain/S
 integration tests remain with their consumers.
 
 ```sh
-mvn -B -pl :pangrova-persistence-table-api,:pangrova-persistence-table-postgresql,:pangrova-persistence-table-memory,:pangrova-table -am -Pfull-regression,static-analysis verify
+# With JDK 21 (Checkstyle tool runtime):
+mvn -B -pl :pangrova-persistence-table-api,:pangrova-persistence-table-postgresql,:pangrova-persistence-table-memory,:pangrova-table -am checkstyle:check
+# With JDK 17:
+mvn -B -pl :pangrova-persistence-table-api,:pangrova-persistence-table-postgresql,:pangrova-persistence-table-memory,:pangrova-table -am -Pfull-regression,spotbugs-analysis verify
 ```

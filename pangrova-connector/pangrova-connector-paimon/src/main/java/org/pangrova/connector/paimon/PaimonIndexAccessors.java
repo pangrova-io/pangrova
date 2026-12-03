@@ -68,7 +68,7 @@ final class PaimonIndexAccessors {
     /** Lists the physical data-file paths from one immutable current snapshot. */
     static List<String> listDataFiles(Catalog catalog, String schemaName, String tableName) {
         try {
-            Identifier tableId = Identifier.create(schemaName, tableName);
+            Identifier tableId = PaimonTableIdentity.physicalIdentifier(catalog, schemaName, tableName);
             Table table = PaimonTableIdentity.loadFresh(catalog, tableId);
             PaimonSnapshotAwareMetadata snapshotMetadata =
                     new PaimonSnapshotAwareMetadata(table);
@@ -86,7 +86,7 @@ final class PaimonIndexAccessors {
     static Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(
             Catalog catalog, String schemaName, String tableName) {
         try {
-            Table table = PaimonTableIdentity.loadFresh(catalog, Identifier.create(schemaName, tableName));
+            Table table = PaimonTableIdentity.loadPhysical(catalog, schemaName, tableName);
             return table instanceof FileStoreTable
                     ? Optional.of(new PaimonSnapshotAwareMetadata(table))
                     : Optional.empty();
@@ -101,7 +101,7 @@ final class PaimonIndexAccessors {
     static List<DataFileStatistics> getFileStatistics(
             Catalog catalog, String schemaName, String tableName, List<String> dataFilePaths) {
         try {
-            Identifier tableId = Identifier.create(schemaName, tableName);
+            Identifier tableId = PaimonTableIdentity.physicalIdentifier(catalog, schemaName, tableName);
             Table table = PaimonTableIdentity.loadFresh(catalog, tableId);
             if (!(table instanceof FileStoreTable)) {
                 return List.of();

@@ -7,6 +7,7 @@ import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
+import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.pangrova.testing.integration.e2e.fixture.TestLeaseNamespace;
 import org.pangrova.testing.integration.e2e.fixture.TableInvalidationProbe;
@@ -62,8 +63,8 @@ class MultiCoordinatorRoleRoutingE2ETest extends SqlE2ETestBase {
     }
 
     @BeforeAll
-    static void setupCatalog() {
-        stateDs = MigratedPostgres.create(pgJdbcUrl(), pgUsername(), pgPassword());
+    static void setupCatalog() throws Exception {
+        stateDs = MigratedPostgres.createOwnedDatabase(SharedTestContainers.POSTGRES, "role_routing");
         registerTestConnectors(List.of(
                 ConnectorTestConfig.icebergLocal(CATALOG, SCHEMA, icebergWarehouse().toString())));
     }

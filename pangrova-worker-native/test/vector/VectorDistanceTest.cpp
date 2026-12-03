@@ -9,16 +9,23 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "vector/VectorDistance.h"
 #include "vector/VectorDistanceFunctions.h"
+#include "vector/VectorDistanceInput.h"
 #include "TestMemoryHelper.h"
+#include "velox/buffer/Buffer.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/expression/EvalCtx.h"
 #include "velox/expression/VectorFunction.h"
@@ -30,6 +37,36 @@ namespace pangrova::vector {
 namespace {
 
 constexpr double kEpsilon = 1e-5;
+
+template <typename T>
+void verifyContiguousFiniteValidation() {
+  const std::vector<T> finite{
+      T{0}, -T{0}, std::numeric_limits<T>::denorm_min(),
+      -std::numeric_limits<T>::max(), T{1}, T{-2}, T{3}};
+  EXPECT_TRUE(detail::finiteContiguous(std::span<const T>(finite).subspan(1)));
+  EXPECT_TRUE(detail::finiteContiguous(std::span<const T>{}));
+  for (T invalid : {std::numeric_limits<T>::infinity(),
+                    -std::numeric_limits<T>::infinity(),
+                    std::numeric_limits<T>::quiet_NaN()}) {
+    auto values = finite;
+    values[4] = invalid;
+    EXPECT_FALSE(detail::finiteContiguous(std::span<const T>(values).subspan(1)));
+  }
+}
+
+TEST(VectorDistanceTest, ContiguousValidationAndWideningPreserveFiniteBitPatterns) {
+  verifyContiguousFiniteValidation<float>();
+  verifyContiguousFiniteValidation<double>();
+  const std::vector<float> source{
+      0.0F, -0.0F, std::numeric_limits<float>::denorm_min(),
+      std::numeric_limits<float>::max(), -0.3F};
+  std::vector<double> widened(source.size());
+  detail::widenReal(source, widened.data());
+  for (std::size_t i = 0; i < source.size(); ++i) {
+    EXPECT_EQ(std::bit_cast<uint64_t>(widened[i]),
+              std::bit_cast<uint64_t>(static_cast<double>(source[i])));
+  }
+}
 
 TEST(VectorDistanceTest, DimensionMismatchFailsClosed) {
   EXPECT_NO_THROW(validateVectorDimensions(768, 768));
@@ -173,10 +210,11 @@ class VectorDistanceFunctionBoundaryTest : public ::testing::Test {
     return maker_->arrayVector<T>(std::vector<std::vector<T>>{value});
   }
 
-  double evaluate(
+  facebook::velox::VectorPtr evaluateBatch(
       const std::string& name,
       facebook::velox::VectorPtr left,
-      facebook::velox::VectorPtr right) {
+      facebook::velox::VectorPtr right,
+      const facebook::velox::SelectivityVector& rows) {
     facebook::velox::core::QueryConfig config{{}};
     auto function = facebook::velox::exec::getVectorFunction(
         name, {left->type(), right->type()}, {}, config);
@@ -185,11 +223,30 @@ class VectorDistanceFunctionBoundaryTest : public ::testing::Test {
     }
     facebook::velox::core::ExecCtx execution(pool_.get(), nullptr);
     facebook::velox::exec::EvalCtx context(&execution);
-    facebook::velox::SelectivityVector rows(1);
     std::vector<facebook::velox::VectorPtr> args{std::move(left), std::move(right)};
     facebook::velox::VectorPtr result;
     function->apply(rows, args, facebook::velox::DOUBLE(), context, result);
+    return result;
+  }
+
+  double evaluate(
+      const std::string& name,
+      facebook::velox::VectorPtr left,
+      facebook::velox::VectorPtr right) {
+    auto result = evaluateBatch(name, std::move(left), std::move(right),
+        facebook::velox::SelectivityVector(1));
     return result->asFlatVector<double>()->valueAt(0);
+  }
+
+  facebook::velox::VectorPtr dictionary(
+      const facebook::velox::VectorPtr& values,
+      const std::vector<facebook::velox::vector_size_t>& mapping) {
+    auto indices = facebook::velox::AlignedBuffer::allocate<facebook::velox::vector_size_t>(
+        mapping.size(), pool_.get());
+    std::copy(mapping.begin(), mapping.end(),
+        indices->asMutable<facebook::velox::vector_size_t>());
+    return facebook::velox::BaseVector::wrapInDictionary(
+        nullptr, indices, static_cast<facebook::velox::vector_size_t>(mapping.size()), values);
   }
 
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
@@ -229,6 +286,133 @@ TEST_F(VectorDistanceFunctionBoundaryTest, RejectsNonFiniteInputsAndResults) {
   }
   EXPECT_THROW(evaluate("inner_product",
       array<double>({std::numeric_limits<double>::max()}), array<float>({2.0F})),
+      std::exception);
+}
+
+TEST_F(VectorDistanceFunctionBoundaryTest, FlatAndRepeatedOuterEncodingsMatchUnmodifiedKernels) {
+  namespace sdk = facebook::velox;
+  const std::vector<std::vector<float>> base{{1.0F, -2.0F}, {3.0F, 4.0F}, {0.0F, 0.0F}};
+  std::vector<sdk::vector_size_t> mapping;
+  for (int i = 0; i < 64; ++i) mapping.push_back((i * 2) % 3);
+  auto left = dictionary(maker_->arrayVector<float>(base), mapping);
+  const std::vector<float> needle{1.0F, 3.0F};
+  const auto rowCount = static_cast<sdk::vector_size_t>(mapping.size());
+  auto right = sdk::BaseVector::wrapInConstant(rowCount, 0, array<float>(needle));
+  auto direct = maker_->arrayVector<float>(base);
+  const sdk::SelectivityVector rows(rowCount);
+  for (const auto* name : {"l2_distance", "cosine_distance", "inner_product",
+                           "pangrova_cosine_similarity"}) {
+    auto owned = evaluateBatch(name, left, right, rows);
+    const auto* result = owned->asFlatVector<double>();
+    const auto expectedRight = array<float>(needle);
+    for (sdk::vector_size_t row = 0; row < rowCount; ++row) {
+      const auto& value = base[mapping[row]];
+      const auto expected = std::string(name) == "l2_distance" ? l2Distance(value.data(), needle.data(), value.size())
+          : std::string(name) == "inner_product" ? innerProduct(value.data(), needle.data(), value.size())
+          : std::string(name) == "cosine_distance" ? cosineDistance(value.data(), needle.data(), value.size())
+          : 1.0 - cosineDistance(value.data(), needle.data(), value.size());
+      EXPECT_DOUBLE_EQ(result->valueAt(row), expected);
+    }
+    // Exercise the identity mapping and a repeated REAL->DOUBLE conversion too.
+    auto original = evaluateBatch(name, direct, sdk::BaseVector::wrapInConstant(3, 0, expectedRight),
+        sdk::SelectivityVector(3));
+    auto widened = evaluateBatch(name, left, sdk::BaseVector::wrapInConstant(rowCount, 0,
+        array<double>({1.0, 3.0})), rows);
+    for (sdk::vector_size_t row = 0; row < rowCount; ++row) {
+      const std::vector<double> a(base[mapping[row]].begin(), base[mapping[row]].end());
+      const std::vector<double> b{1.0, 3.0};
+      const auto expected = std::string(name) == "l2_distance" ? l2Distance(a.data(), b.data(), a.size())
+          : std::string(name) == "inner_product" ? innerProduct(a.data(), b.data(), a.size())
+          : std::string(name) == "cosine_distance" ? cosineDistance(a.data(), b.data(), a.size())
+          : 1.0 - cosineDistance(a.data(), b.data(), a.size());
+      EXPECT_DOUBLE_EQ(original->asFlatVector<double>()->valueAt(mapping[row]), result->valueAt(row));
+      EXPECT_DOUBLE_EQ(widened->asFlatVector<double>()->valueAt(row), expected);
+    }
+  }
+}
+
+TEST_F(VectorDistanceFunctionBoundaryTest, DoubleDictionaryRetainsExactStoredPrecision) {
+  namespace sdk = facebook::velox;
+  const std::vector<std::vector<double>> values{
+      {1.0000000001, 1e-200}, {1e200, -1e-200}, {-2.0, 3.0}};
+  const std::vector<double> needle{1.0, 0.0};
+  std::vector<sdk::vector_size_t> indices;
+  for (int i = 0; i < 65; ++i) indices.push_back((i * 2) % 3);
+  const auto count = static_cast<sdk::vector_size_t>(indices.size());
+  auto left = dictionary(maker_->arrayVector<double>(values), indices);
+  auto right = sdk::BaseVector::wrapInConstant(count, 0, array<double>(needle));
+  auto result = evaluateBatch("l2_distance", left, right, sdk::SelectivityVector(count));
+  for (sdk::vector_size_t row = 0; row < count; ++row) {
+    const auto& value = values[indices[row]];
+    EXPECT_DOUBLE_EQ(result->asFlatVector<double>()->valueAt(row),
+        l2Distance(value.data(), needle.data(), value.size()));
+  }
+}
+
+TEST_F(VectorDistanceFunctionBoundaryTest, EncodedChildrenAndVaryingMixedDimensionsUseOnlyTheirLogicalSlices) {
+  namespace sdk = facebook::velox;
+  auto encodedChild = dictionary(maker_->flatVector<float>({1.0F, 2.0F, 3.0F, 4.0F}), {3, 0, 2, 1, 0, 3});
+  auto left = maker_->arrayVector({0, 1, 5, 6}, encodedChild);
+  auto right = maker_->arrayVector<double>({{2.0}, {5.0, 6.0, 7.0, 8.0}, {9.0}, {}});
+  auto output = evaluateBatch("inner_product", left, right, sdk::SelectivityVector(4));
+  EXPECT_DOUBLE_EQ(output->asFlatVector<double>()->valueAt(0), -8.0);
+  EXPECT_DOUBLE_EQ(output->asFlatVector<double>()->valueAt(1), -(5.0 + 18.0 + 14.0 + 8.0));
+  EXPECT_DOUBLE_EQ(output->asFlatVector<double>()->valueAt(2), -36.0);
+  EXPECT_DOUBLE_EQ(output->asFlatVector<double>()->valueAt(3), -0.0);
+
+  auto constantChild = sdk::BaseVector::wrapInConstant(6, 0, maker_->flatVector<double>({2.0}));
+  auto repeated = maker_->arrayVector({0, 1, 5, 6}, constantChild);
+  auto widened = evaluateBatch("inner_product", repeated, left, sdk::SelectivityVector(4));
+  EXPECT_DOUBLE_EQ(widened->asFlatVector<double>()->valueAt(0), -8.0);
+  EXPECT_DOUBLE_EQ(widened->asFlatVector<double>()->valueAt(1), -14.0);
+  EXPECT_DOUBLE_EQ(widened->asFlatVector<double>()->valueAt(2), -8.0);
+}
+
+TEST_F(VectorDistanceFunctionBoundaryTest, NullsAndSparseSelectionNeverInspectUnselectedElements) {
+  namespace sdk = facebook::velox;
+  using Nullable = std::optional<std::vector<std::optional<float>>>;
+  std::vector<Nullable> values{
+      std::vector<std::optional<float>>{1.0F},
+      std::vector<std::optional<float>>{std::nullopt},
+      std::nullopt,
+      std::vector<std::optional<float>>{3.0F}};
+  auto source = maker_->arrayVectorNullable<float>(values);
+  auto right = maker_->arrayVector<float>({{2.0F}, {2.0F}, {2.0F}, {2.0F}});
+  sdk::SelectivityVector selected(4, true);
+  selected.setValid(1, false);
+  selected.updateBounds();
+  auto answer = evaluateBatch("inner_product", source, right, selected);
+  EXPECT_DOUBLE_EQ(answer->asFlatVector<double>()->valueAt(0), -2.0);
+  EXPECT_TRUE(answer->isNullAt(2));
+  EXPECT_DOUBLE_EQ(answer->asFlatVector<double>()->valueAt(3), -6.0);
+  EXPECT_THROW(evaluateBatch("l2_distance", source, right, sdk::SelectivityVector(4)), std::exception);
+
+  auto allNull = sdk::BaseVector::wrapInConstant(4, 2, source);
+  auto nullOutput = evaluateBatch("cosine_distance", allNull, right, sdk::SelectivityVector(4));
+  for (sdk::vector_size_t row = 0; row < 4; ++row) EXPECT_TRUE(nullOutput->isNullAt(row));
+  // A valid Velox flat child can have no values allocation when every
+  // physical element is null. Reject without computing a pointer offset.
+  auto nullElements = std::make_shared<sdk::FlatVector<float>>(
+      pool_.get(), sdk::REAL(), sdk::allocateNulls(2, pool_.get(), sdk::bits::kNull),
+      2, nullptr, std::vector<sdk::BufferPtr>{});
+  auto innerNulls = maker_->arrayVector({0}, nullElements);
+  EXPECT_THROW(evaluate("inner_product", innerNulls, array<float>({1.0F, 2.0F})),
+      std::exception);
+  EXPECT_THROW(evaluate("inner_product", innerNulls, array<double>({1.0, 2.0})),
+      std::exception);
+  auto finiteAndNaN = maker_->arrayVector<float>(
+      {{1.0F}, {std::numeric_limits<float>::quiet_NaN()}, {3.0F}});
+  sdk::SelectivityVector finiteRows(3, true);
+  finiteRows.setValid(1, false);
+  finiteRows.updateBounds();
+  auto finiteOutput = evaluateBatch("l2_distance", finiteAndNaN,
+      maker_->arrayVector<float>({{1.0F}, {2.0F}, {3.0F}}), finiteRows);
+  EXPECT_DOUBLE_EQ(finiteOutput->asFlatVector<double>()->valueAt(0), 0.0);
+  EXPECT_DOUBLE_EQ(finiteOutput->asFlatVector<double>()->valueAt(2), 0.0);
+  auto nonFinite = maker_->arrayVector<double>({{std::numeric_limits<double>::quiet_NaN()}});
+  EXPECT_THROW(evaluateBatch("cosine_distance", sdk::BaseVector::wrapInConstant(1, 2, source),
+      nonFinite, sdk::SelectivityVector(1)), std::exception);
+  EXPECT_THROW(evaluate("inner_product", array<float>({1.0F}), array<double>({1.0, 2.0})),
       std::exception);
 }
 

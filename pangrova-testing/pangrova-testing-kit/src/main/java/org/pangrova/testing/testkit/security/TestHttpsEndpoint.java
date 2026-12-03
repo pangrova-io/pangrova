@@ -85,7 +85,8 @@ public final class TestHttpsEndpoint implements AutoCloseable {
         }
     }
 
-    private static SSLContext serverContext(Path root, TestTlsAuthority.Identity identity) throws Exception {
+    /** Creates an actual server TLS context for a dedicated test protocol endpoint. */
+    public static SSLContext serverContext(Path root, TestTlsAuthority.Identity identity) throws Exception {
         char[] password = UUID.randomUUID().toString().toCharArray();
         byte[] encoded = privateKey(identity.privateKey());
         try {
@@ -103,6 +104,19 @@ public final class TestHttpsEndpoint implements AutoCloseable {
             java.util.Arrays.fill(password, '\0');
             java.util.Arrays.fill(encoded, (byte) 0);
         }
+    }
+
+    /** Creates an isolated client trust context containing exactly the test CA. */
+    public static SSLContext trustContext(Path root) throws Exception {
+        var store = KeyStore.getInstance("JKS");
+        store.load(null, null);
+        store.setCertificateEntry("test-root", certificate(root));
+        var trust = javax.net.ssl.TrustManagerFactory.getInstance(
+                javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+        trust.init(store);
+        var context = SSLContext.getInstance("TLS");
+        context.init(null, trust.getTrustManagers(), null);
+        return context;
     }
 
     private static byte[] privateKey(Path path) throws Exception {

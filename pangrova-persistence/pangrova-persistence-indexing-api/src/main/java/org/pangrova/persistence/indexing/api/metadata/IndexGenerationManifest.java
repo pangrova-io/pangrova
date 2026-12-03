@@ -3,6 +3,8 @@ package org.pangrova.persistence.indexing.api.metadata;
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.time.Instant;
+import java.util.Objects;
+import java.util.Optional;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -11,6 +13,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public record IndexGenerationManifest(
         String indexId,
         String sourceId,
+        Optional<ScalarSourceAuthority> scalarSourceAuthority,
         int generation,
         String sourceSnapshot,
         String artifactType,
@@ -26,8 +29,13 @@ public record IndexGenerationManifest(
         requireText(indexId, "indexId");
         requireText(sourceId, "sourceId");
         requireText(artifactType, "artifactType");
+        Objects.requireNonNull(scalarSourceAuthority, "scalarSourceAuthority");
         requireCounts(generation, objectCount, rowCount, totalBytes);
         requirePublication(format, manifestSha256, publicationEpoch, publishedAt);
+        boolean requiresOwner = IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER.equals(format.writerBuildId());
+        if (requiresOwner != scalarSourceAuthority.isPresent()) {
+            throw new IllegalArgumentException("Only the current scalar semantic writer has an owner witness");
+        }
         sourceSnapshot = sourceSnapshot == null ? "" : sourceSnapshot;
     }
 

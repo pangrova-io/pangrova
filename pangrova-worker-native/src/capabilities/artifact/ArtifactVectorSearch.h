@@ -26,14 +26,16 @@ struct VectorSearchUsage {
   uint64_t downloaded_bytes = 0;
   uint64_t expanded = 0;
   uint64_t rescored = 0;
-  // Rows the graph could not reach under deletions or a selective allowlist.
-  // Reported instead of failing the query; zero means the full population was found.
-  uint64_t recall_shortfall = 0;
+  // Missing result cardinality relative to min(K, eligible population).
+  // Zero does not prove Recall@K: a filled heap may still omit closer rows.
+  uint64_t candidate_shortfall = 0;
 };
 
 /** One real checksum-verified DiskANN source bundle and its physical locators. */
 class ArtifactVectorSearch final {
  public:
+  enum class LocatorMode { TRACK_ELIGIBILITY, UNFILTERED };
+
   static std::vector<float> boundQuery(const protocol::v2::CapabilityInvocation& invocation);
   ArtifactVectorSearch(
       std::span<const protocol::v2::ArtifactObject> objects,
@@ -41,7 +43,8 @@ class ArtifactVectorSearch final {
       uint64_t remaining_read_bytes,
       pangrova::resource::OwnerMemoryResource& resource,
       const std::function<void()>& checkpoint,
-      std::shared_ptr<pangrova::resource::TaskObjectReadBudget> task_budget = nullptr);
+      std::shared_ptr<pangrova::resource::TaskObjectReadBudget> task_budget = nullptr,
+      LocatorMode locatorMode = LocatorMode::TRACK_ELIGIBILITY);
   ~ArtifactVectorSearch();
 
   ArtifactVectorSearch(const ArtifactVectorSearch&) = delete;

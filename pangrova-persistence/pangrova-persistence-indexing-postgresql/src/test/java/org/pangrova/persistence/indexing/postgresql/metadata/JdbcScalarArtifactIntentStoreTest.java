@@ -7,6 +7,7 @@ import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -30,6 +31,7 @@ class JdbcScalarArtifactIntentStoreTest extends ContainerTestBase {
         var source = SharedPostgresContainer.migratedDataSource("scalar_artifact_intents");
         verifyLifecycle(source);
         verifyIndependentPurgeFences(source);
+        verifyUnknownHistoricalPinRemainsHeld(source);
     }
 
     static void verifyIndependentPurgeFences(DataSource source) {
@@ -45,7 +47,10 @@ class JdbcScalarArtifactIntentStoreTest extends ContainerTestBase {
         var owner = new SnapshotPinOwner(indexId, 0, ownerId);
         var artifact = new ScalarArtifactIntent(indexId, 0, ownerId, "source", "/fixture/independent-purge.idx");
         assertThat(claims.tryClaim(indexId, 0, ownerId, START)).isTrue();
-        assertThat(store.reserveScalarSnapshotPin(descriptor, snapshot, owner, START)).isTrue();
+        var physicalOwner = new PhysicalSourceOwner("a".repeat(64));
+        var independentOwner = new PhysicalSourceOwner("b".repeat(64));
+        assertThat(store.reserveScalarSnapshotPin(descriptor, snapshot, owner, physicalOwner, START)).isTrue();
+        assertThat(store.findScalarSnapshotPin(owner).orElseThrow().physicalOwner()).contains(physicalOwner);
         store.beginScalarArtifactWrite(artifact);
         assertThat(claims.release(indexId, 0, ownerId)).isTrue();
         store.dropIndex(indexId, START.plusSeconds(1));
@@ -53,8 +58,12 @@ class JdbcScalarArtifactIntentStoreTest extends ContainerTestBase {
                 .hasMessageContaining("snapshot pin cleanup");
 
         store.markScalarSnapshotPinDrained(owner, snapshot, START.plusSeconds(2));
-        assertThat(store.claimScalarSnapshotPinCleanup(owner, START.plusSeconds(3))).isPresent();
-        store.markScalarSnapshotPinReleased(owner, snapshot, START.plusSeconds(4));
+        assertThat(store.claimScalarSnapshotPinCleanup(owner, independentOwner, START.plusSeconds(3))).isEmpty();
+        assertThat(store.claimScalarSnapshotPinCleanup(owner, physicalOwner, START.plusSeconds(3))).isPresent();
+        assertThatThrownBy(() -> store.markScalarSnapshotPinReleased(owner, snapshot, independentOwner,
+                START.plusSeconds(4))).isInstanceOf(IllegalStateException.class);
+        assertThat(store.findScalarSnapshotPin(owner).orElseThrow().state()).isEqualTo("RELEASING");
+        store.markScalarSnapshotPinReleased(owner, snapshot, physicalOwner, START.plusSeconds(4));
         assertThatThrownBy(() -> store.purgeIndex(indexId)).isInstanceOf(MetastoreException.class);
         assertThat(store.findIndex(indexId)).isPresent();
 
@@ -66,12 +75,48 @@ class JdbcScalarArtifactIntentStoreTest extends ContainerTestBase {
         assertThat(store.findIndex(indexId)).isEmpty();
     }
 
+    static void verifyUnknownHistoricalPinRemainsHeld(DataSource source) throws Exception {
+        for (String state : List.of("DRAINED", "RELEASED")) {
+            var store = new JdbcIndexMetadataStore(source, TableWriteAuthorityFixture.create()::requireCurrent);
+            String id = "historical-pin-" + state;
+            var descriptor = new IndexDescriptor(id, id, "lake", "raw", "events",
+                    List.of("value"), IndexType.HASH, Map.of(), IndexState.BUILDING, null, 0,
+                    "snapshot-0", null, START, START, "tenant");
+            store.registerIndexWithBuildAuthority(descriptor, "builder");
+            var owner = new SnapshotPinOwner(descriptor.indexId(), 0, UUID.randomUUID().toString());
+            // Historical V126 row without the new physical owner column. No
+            // connector effect or invented original proof is asserted.
+            try (var connection = source.getConnection();
+                 var statement = connection.prepareStatement("""
+                         INSERT INTO index_scalar_snapshot_pins
+                             (index_id,generation,attempt_owner,tenant_id,catalog_name,schema_name,table_name,
+                              source_snapshot,state,created_at,updated_at,next_attempt_at)
+                         VALUES (?,0,?,'tenant','lake','raw','events','snapshot-0',?,
+                                 CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                         """)) {
+                statement.setString(1, descriptor.indexId());
+                statement.setString(2, owner.attemptId());
+                statement.setString(3, state);
+                assertThat(statement.executeUpdate()).isOne();
+            }
+            store.dropIndex(descriptor.indexId(), START.plusSeconds(1));
+            assertThat(store.findScalarSnapshotPin(owner).orElseThrow().physicalOwner()).isEmpty();
+            assertThat(store.listScalarSnapshotPinCleanupCandidates(FUTURE, 100))
+                    .noneMatch(pin -> pin.owner().equals(owner));
+            assertThat(store.claimScalarSnapshotPinCleanup(owner,
+                    new PhysicalSourceOwner("a".repeat(64)), FUTURE)).isEmpty();
+            assertThatThrownBy(() -> store.purgeIndex(descriptor.indexId()))
+                    .hasMessageContaining("snapshot pin cleanup");
+            assertThat(store.findScalarSnapshotPin(owner).orElseThrow().state()).isEqualTo(state);
+        }
+    }
+
     static void verifyLifecycle(DataSource source) {
         var store = new JdbcIndexMetadataStore(source, TableWriteAuthorityFixture.create()::requireCurrent);
         var claims = new JdbcIndexBuildClaimRepository(source);
         store.registerIndex(new IndexDescriptor("index", "idx", "lake", "raw", "events", List.of("value"),
                 IndexType.HASH, Map.of(), IndexState.BUILDING, null, 0, "snapshot-0", null,
-                START, START, "tenant"));
+                START, START, "tenant").withSourceSchemaFingerprint("v2:" + "5".repeat(64)));
         String oldOwner = UUID.randomUUID().toString();
         String newOwner = UUID.randomUUID().toString();
         var uncertain = intent(0, oldOwner, "uncertain");

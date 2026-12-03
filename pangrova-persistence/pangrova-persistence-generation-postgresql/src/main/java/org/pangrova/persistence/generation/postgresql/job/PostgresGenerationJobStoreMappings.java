@@ -8,6 +8,7 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.enums.GenerationPageKind;
@@ -113,7 +114,11 @@ abstract class PostgresGenerationJobStoreMappings {
                 GenerationOutputScope.valueOf(result.getString("object_scope")),
                 result.getLong("size_bytes"),
                 result.getLong("row_count"), result.getString("checksum_sha256"),
-                result.getString("encryption_key_ref"));
+                result.getString("encryption_key_ref"),
+                java.util.Objects.toString(result.getString("s3_version_id"), ""),
+                ExactObjectRevision.restore(result.getString("exact_revision_provider"),
+                        result.getString("exact_revision_scope_sha256"), result.getString("exact_revision_key"),
+                        result.getString("exact_revision_version"), result.getLong("size_bytes")));
     }
 
     protected static long fencingToken(long ownerEpoch, int attemptId) {

@@ -1,6 +1,7 @@
 package org.pangrova.streaming.api.cdc;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.streaming.api.source.SourceRecord;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -26,34 +27,20 @@ public interface CdcRecordConverter {
     String formatId();
 
     /**
-     * Deserialize a raw byte payload into a CdcEnvelope.
-     *
-     * @param payload raw message bytes from the source
-     * @return parsed CDC envelope, never null
-     * @throws CdcRecordConversionException if the payload cannot be parsed
+     * Decode every data change in one exact source record, or its explicit supported control kind.
+     * Malformed records and unsupported controls must be rejected, never represented as an empty change.
      */
-    CdcEnvelope deserialize(byte[] payload);
+    CdcDecodedRecord decode(SourceRecord record);
 
-    /**
-     * Deserialize a batch of raw payloads, returning successfully parsed envelopes
-     * and routing failures to the dead-letter callback.
-     *
-     * <p>The default implementation iterates over each payload, calling
-     * {@link #deserialize(byte[])} and routing any exception to the dead-letter
-     * callback. Implementations may override for batch-optimized parsing.</p>
-     *
-     * @param payloads   raw message bytes
-     * @param deadLetter callback for unparseable records (payload, exception)
-     * @return list of successfully parsed envelopes
-     */
-    default List<CdcEnvelope> convertBatch(List<byte[]> payloads,
-                                           BiConsumer<byte[], Exception> deadLetter) {
+    /** Decodes whole source records, routing an entire failed record to the dead-letter callback. */
+    default List<CdcEnvelope> convertBatch(List<SourceRecord> records,
+                                           BiConsumer<SourceRecord, Exception> deadLetter) {
         List<CdcEnvelope> results = new ArrayList<>();
-        for (byte[] payload : payloads) {
+        for (SourceRecord record : records) {
             try {
-                results.add(deserialize(payload));
+                results.addAll(decode(record).requireSourceRecord(record).envelopes());
             } catch (Exception e) {
-                deadLetter.accept(payload, e);
+                deadLetter.accept(record, e);
             }
         }
         return results;

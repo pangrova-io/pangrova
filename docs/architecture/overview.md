@@ -17,9 +17,12 @@ This page summarizes source ownership and design constraints. Use the
 
 ## 1. Product Direction
 
-The intended product is a distributed SQL engine over existing lakehouse assets,
-with relational processing and bounded AI/retrieval paths in a shared execution
-framework. The [positioning guide](../getting-started/project-positioning.md)
+The intended product is a distributed SQL and governed data foundation over
+existing lakehouse assets, with relational processing, versioned tables and
+files, and bounded retrieval in a shared execution framework. Curated Dataset
+versions provide an access boundary for downstream applications; training,
+model serving, evaluation and data-loader orchestration remain external.
+See the [roadmap](../getting-started/roadmap.md) for scope and priorities. The [positioning guide](../getting-started/project-positioning.md)
 explains the problems, proposed customer profiles, advantages, and evidence limits.
 
 ## 2. Planning and Execution Stack
@@ -190,11 +193,10 @@ Worker bootstrap wires Native loading, admission, transport, and provider callba
 
 ### 5.3 Parser
 
-`pangrova-parser` aggregates `parser-api` and `parser-core`. API owns portable AST,
+`pangrova-parser` is one flat Maven artifact. API packages own portable AST,
 dialect, diagnostic/recovery values and the parsing/statement-extension contracts.
 Core owns ANTLR, cache, builders, formatting, type syntax parsing and mutable
-source locations. The generated grammar package is `core.build.antlr`; no generated
-source is hand-edited. API recovery returns a partial AST and errors, while explicit
+source locations. Generated grammar sources are not hand-edited. API recovery returns a partial AST and errors, while explicit
 Core tooling may inspect `RecoveryParseDetails` and its invocation-local ANTLR tree.
 The extension registry publishes one immutable sorted snapshot per change. Default
 parser construction creates an empty registry; service discovery remains explicit,
@@ -232,7 +234,7 @@ This is a selected ownership map, not a fixed count of Maven reactor modules.
 | Shared contracts/configuration | `pangrova-protocol`, `pangrova-common`, `pangrova-config`, `pangrova-types`, `pangrova-batch` |
 | Parsing and planning | `pangrova-parser`, `pangrova-planner` |
 | Coordination and metadata | `pangrova-coordination/pangrova-coordination-control`, `pangrova-metadata/pangrova-metadata-catalog` |
-| Query and durable generation contracts/runtime | `pangrova-query`, `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-persistence/pangrova-persistence-generation-api` / `pangrova-persistence-generation-postgresql`, with borrowed-connection ports in `pangrova-persistence/pangrova-persistence-jdbc-api` (authority/publication adapters still reside in Metadata) |
+| Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-persistence/pangrova-persistence-generation-api` / `pangrova-persistence-generation-postgresql`, with borrowed-connection ports in `pangrova-persistence/pangrova-persistence-jdbc-api` (authority/publication adapters still reside in Metadata) |
 | Execution | `pangrova-worker`, `pangrova-worker-native`, `pangrova-shuffle`, `pangrova-transport` |
 | Connectors | `pangrova-connector/pangrova-connector-api` (API/SPI), `pangrova-connector/pangrova-connector-runtime`, `pangrova-connector-{iceberg,paimon,lance}` providers |
 | Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-operations`, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |

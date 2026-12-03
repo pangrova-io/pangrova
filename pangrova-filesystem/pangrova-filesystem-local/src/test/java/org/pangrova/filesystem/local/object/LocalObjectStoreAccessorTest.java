@@ -45,6 +45,12 @@ class LocalObjectStoreAccessorTest {
     }
 
     @Test
+    void ordinaryLocalWritesDoNotAdvertiseOriginalVersionedReservationCapability() throws IOException {
+        assertThat(accessor.supportsReservedPut(location)).isFalse();
+        assertThat(accessor.put(location, "ordinary", stream("data"), 4, null).size()).isEqualTo(4);
+    }
+
+    @Test
     void invalidNegativeRangeLengthIsRejectedConsistentlyAcrossBackends() throws IOException {
         accessor.put(location, "range.bin", stream("data"), 4, null);
         assertThatThrownBy(() -> accessor.openRange(location, "range.bin", 0, -2, null))

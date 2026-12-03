@@ -135,6 +135,12 @@ public record MaterializationObject(
      * @return updated header with an incremented revision
      */
     public MaterializationObject publish(GenerationId generation, long expectedRevision, Instant now) {
+        return publishWithConfiguration(generation, expectedRevision, now, refreshMode, incrementalStrategy);
+    }
+
+    /** Publishes the generation and its original requested configuration in the same head revision. */
+    public MaterializationObject publishWithConfiguration(GenerationId generation, long expectedRevision, Instant now,
+            RefreshMode mode, Optional<StrategyId> selectedStrategy) {
         requireRevision(expectedRevision);
         if (state != ObjectState.CREATING
                 && state != ObjectState.ACTIVE
@@ -144,8 +150,9 @@ public record MaterializationObject(
                     "cannot publish in object state " + state);
         }
         return new MaterializationObject(id, kind, incarnation, definitionRevision, revision + 1,
-                Optional.of(requireNonNullField(generation, "generation")), ObjectState.ACTIVE,
-                definer, securityMode, refreshMode, incrementalStrategy, createdAt, now);
+                Optional.of(requireNonNullField(generation, "generation")),
+                state == ObjectState.SUSPENDED ? ObjectState.SUSPENDED : ObjectState.ACTIVE,
+                definer, securityMode, mode, selectedStrategy, createdAt, now);
     }
 
     /**

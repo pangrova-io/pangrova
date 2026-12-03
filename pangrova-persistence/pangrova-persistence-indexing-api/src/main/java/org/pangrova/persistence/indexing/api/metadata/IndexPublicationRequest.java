@@ -9,6 +9,7 @@ import java.time.Instant;
 public record IndexPublicationRequest(
         String indexId,
         String sourceId,
+        String scalarSourceOwnerIdentity,
         int generation,
         String sourceSnapshot,
         String artifactType,
@@ -19,8 +20,12 @@ public record IndexPublicationRequest(
 
     public IndexPublicationRequest {
         requireIdentities(indexId, sourceId, artifactType);
+        ScalarSourceAuthority.requireCanonicalOwner(scalarSourceOwnerIdentity);
         requireCounts(generation, expectedObjectCount);
         requirePublicationFields(format, expectedUpdatedAt, publishedAt);
+        if (!format.equals(IndexGenerationFormat.currentScalar())) {
+            throw new IllegalArgumentException("New scalar publication requires the current exact semantic writer");
+        }
         sourceSnapshot = sourceSnapshot == null ? "" : sourceSnapshot;
     }
 

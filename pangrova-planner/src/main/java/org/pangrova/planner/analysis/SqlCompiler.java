@@ -4,6 +4,8 @@ import org.pangrova.planner.api.fragment.SerializedPlanFragment;
 
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.planner.api.invocation.AiInvocationPlanHint;
+import org.pangrova.planner.retrieval.FullTextProducerRequirement;
+import org.pangrova.protocol.retrieval.FullTextRetrievalMarkers;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.planner.substrait.ConversionResult;
@@ -105,6 +107,9 @@ public class SqlCompiler {
     /** Captures the query-local planner and authenticated revision for the full compilation. */
     public SqlCompiler forSession(ConnectorSession session, OptionalLong publicationRevision) {
         if (sessionPlanner == null) {
+            if (PlanningSnapshotSelectors.hasExactSourceScope(session)) {
+                throw new IllegalStateException("Exact source compilation requires a query-local planner");
+            }
             if (sessionScope != null && !sessionScope.equals(CompilerSessionScope.of(session, publicationRevision))) {
                 throw new IllegalArgumentException("A query compiler cannot be rebound to another session");
             }
@@ -268,17 +273,32 @@ public class SqlCompiler {
     /** Compiles and validates the live fragment before any wire boundary. */
     public CompiledStagePlan compileStagePlan(
             RelNode relNode, List<String> preOptColumnNames) {
+        return compileStagePlan(relNode, preOptColumnNames, null);
+    }
+
+    /** Compiles only a proven live text retrieval producer for mandatory artifact binding. */
+    public CompiledStagePlan compileFullTextProducer(RelNode relNode, List<String> names,
+                                                     FullTextProducerRequirement requirement) {
+        return compileStagePlan(relNode, names, Objects.requireNonNull(requirement, "requirement"));
+    }
+
+    private CompiledStagePlan compileStagePlan(RelNode relNode, List<String> preOptColumnNames,
+                                                FullTextProducerRequirement fullText) {
         ConversionResult convResult = converter.convertWithResult(relNode, preOptColumnNames);
+        if (fullText != null) {
+            fullText.requirePlan(relNode, convResult.retrievalTopKHints());
+        }
         PlanValidationResult result = validator.validate(convResult.plan());
-        // Only converter-produced governed AI intents are deferred to exact
-        // Worker/model binding. All other unsupported nodes fail before dispatch.
+        // Governed AI intents and the separately proven live text producer
+        // are deferred to exact typed binding. All other unsupported nodes fail.
         var deferredFunctions = convResult.aiInvocationHints().stream()
                 .map(AiInvocationPlanHint::functionName)
                 .collect(java.util.stream.Collectors.toUnmodifiableSet());
         var unsupported = result.unsupportedNodes().stream()
                 .filter(node -> node.kind()
                         != org.pangrova.planner.enums.UnsupportedNodeKind.FUNCTION
-                        || !deferredFunctions.contains(node.nodeType().toLowerCase(java.util.Locale.ROOT)))
+                        || (!deferredFunctions.contains(node.nodeType().toLowerCase(java.util.Locale.ROOT))
+                            && (fullText == null || !FullTextRetrievalMarkers.isMarker(node.nodeType()))))
                 .toList();
         if (!unsupported.isEmpty()) {
             throw new PlannerException(PangrovaErrorCode.NATIVE_UNSUPPORTED_PLAN,
@@ -287,7 +307,7 @@ public class SqlCompiler {
         return new CompiledStagePlan(
                 serializer.toProto(convResult.plan()),
                 convResult.retrievalTopKHints(),
-                convResult.aiInvocationHints());
+                convResult.aiInvocationHints(), fullText != null);
     }
 
     /** Compiles SQL through the single Calcite optimization and Substrait conversion path. */

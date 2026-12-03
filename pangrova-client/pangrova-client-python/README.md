@@ -1,0 +1,38 @@
+# Pangrova Python SDK
+
+The Python client uses Coordinator REST API version 2 and its published Arrow
+Flight result tickets. The base wheel has no runtime dependencies; install its
+`arrow` extra for query results and SQL catalog discovery.
+
+```sh
+python -m pip install './pangrova-client/pangrova-client-python[arrow]'
+```
+
+```python
+import os
+from pangrova import Client
+
+with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as client:
+    client.server_info()
+    query = client.submit("SELECT ?", [42])
+    with query.batches() as batches:
+        for batch in batches:
+            print(batch)
+        assert batches.terminal_status.state == "FINISHED"
+```
+
+`Client.submit` supports positional value parameters using the Pangrova SQL
+lexer and typed literals. It does **not** create a server-side prepared
+statement. A result stream can only be opened once; successfully reaching
+Flight EOF is followed by a Coordinator terminal check. An abandoned iterator
+does not claim a query succeeded. Use `query.cancel()` then
+`query.wait("DRAINED")` when physical release evidence is needed. A managed
+Query's `close()` raises if logical cancellation is unconfirmed; a later
+explicit close on that same handle can retry cancellation while the Client
+remains open. It does not replay SQL or establish physical drain.
+
+See the repository's [Python SDK guide](../../docs/getting-started/clients/python.md)
+for authentication, SQL/session/query-control, client parity and local validation.
+The same guide links the governed FILE/Stage and immutable Dataset readers.
+PyTorch and other training frameworks are optional application integrations,
+not SDK runtime dependencies.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/split/RetrievalCandidateRows.h"
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -17,6 +19,8 @@ class IndexEvalHintDetail;
 }  // namespace pangrova::protocol::v2
 
 namespace pangrova::split {
+
+struct ExactSourceReadContext;
 
 // File format for data files. Mirrors proto FileFormat enum.
 enum class FileFormatType : uint8_t {
@@ -88,6 +92,12 @@ struct IcebergManifestPartitionField {
   std::string result_type;
   int32_t field_id = 0;
   std::string name;
+};
+
+struct IcebergMetricField {
+  int32_t id;
+  std::string name;
+  std::string type;
 };
 
 struct IcebergManifestPartitionSpec {
@@ -162,6 +172,8 @@ struct SplitConfig {
   std::string table_name;    // Logical table name for split routing in multi-table joins.
   std::string source_snapshot;  // Immutable table snapshot pinned by the query.
   std::string data_object_id;   // Stable object identity within source_snapshot.
+  // Original snapshot member and the Worker-local lease chosen during admission.
+  std::shared_ptr<const ExactSourceReadContext> exact_source;
   // JNI-local catalog credentials.
   std::string storage_binding;
   std::shared_ptr<const facebook::velox::config::ConfigBase> file_system_config;
@@ -197,6 +209,7 @@ struct SplitConfig {
   int32_t system_table_iceberg_format_version = 0;
   uint64_t system_table_iceberg_snapshot_sequence_number = 0;
   std::vector<IcebergManifestPartitionSpec> system_table_iceberg_partition_specs;
+  std::vector<IcebergMetricField> system_table_iceberg_metric_fields;
   std::string system_table_iceberg_manifest_list_uri;
   uint64_t system_table_iceberg_manifest_list_length = 0;
   std::string system_table_iceberg_manifest_list_sha256;
@@ -214,16 +227,9 @@ struct SplitConfig {
   std::unordered_map<std::string, std::vector<std::string>> required_subfields;
 
   // Native retrieval may bind a source-object-scoped set of physical row
-  // positions. The separate enabled bit distinguishes an empty ANN result
+  // positions. A non-null selection distinguishes an empty ANN result
   // (scan no rows) from an ordinary exact scan (no filter).
-  bool row_position_filter_enabled = false;
-  std::vector<uint64_t> row_position_allowlist;
-  // Some retrieval capabilities (for example BM25) materialize their exact
-  // score while searching the immutable artifact. The scan injects this
-  // bounded source-object map into a reserved DOUBLE column; it is never
-  // serialized across the Coordinator control plane.
-  bool materialized_retrieval_score_enabled = false;
-  std::unordered_map<uint64_t, double> materialized_retrieval_scores;
+  std::shared_ptr<const RetrievalCandidateRows> retrieval_candidates;
 };
 
 }  // namespace pangrova::split

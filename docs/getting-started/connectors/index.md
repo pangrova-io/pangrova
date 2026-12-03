@@ -5,8 +5,7 @@ description: "Choose between Iceberg, Paimon, and Lance, and understand the shar
 
 # Connectors
 
-Connectors translate SQL planning and execution into table-format metadata, splits, page
-sinks, and catalog commits. The same Connector SPI also provides classloader-isolated
+Connectors translate SQL planning and execution into table-format metadata, read splits, write fragments, and fenced catalog publication. The same Connector SPI also provides classloader-isolated
 plugins for additional formats.
 
 ## Built-in connectors

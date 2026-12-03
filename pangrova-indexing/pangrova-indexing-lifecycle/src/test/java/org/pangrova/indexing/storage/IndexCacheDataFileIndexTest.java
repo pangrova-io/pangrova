@@ -112,4 +112,50 @@ class IndexCacheDataFileIndexTest {
         cache.invalidateDataFile(file);
         assertThat(cache.size()).isEqualTo(0);
     }
+
+    @Test
+    void zeroPayloadAndEvictedOrInvalidatedScopesAreBoundedByResidentEntries() {
+        var cache = new IndexCache(8192);
+        var empty = new org.pangrova.indexing.api.data.BTreeIndexData(java.util.List.of());
+        for (int i = 0; i < 20000; i++) {
+            cache.put("idx-" + i, "file-" + i, 0, empty);
+        }
+        assertThat(cache.size()).isBetween(1, 80);
+        assertThat(cache.retainedScopes()).isEqualTo(2 * cache.size());
+        for (int i = 0; i < 20000; i++) {
+            if (i % 2 == 0) cache.invalidateIndex("idx-" + i);
+            else cache.invalidateDataFile("file-" + i);
+        }
+        assertThat(cache.size()).isZero();
+        assertThat(cache.retainedScopes()).isZero();
+    }
+
+    @Test
+    void concurrentMembershipChangesLeaveNoUnreachableReverseKeys() throws Exception {
+        var cache = new IndexCache(8192);
+        var data = new org.pangrova.indexing.api.data.BTreeIndexData(java.util.List.of());
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int n = 0; n < 4; n++) {
+                final int worker = n;
+                tasks.add(pool.submit(() -> {
+                    for (int i = 0; i < 2500; i++) {
+                        var id = "index" + ((i + worker) % 9);
+                        var file = "file" + ((i * 7 + worker) % 67);
+                        cache.put(id, file, i % 3, data);
+                        if (i % 5 == 0) cache.invalidateDataFile(file);
+                        if (i % 11 == 0) cache.invalidateIndex(id);
+                        cache.get(id, file, (i + 1) % 3);
+                    }
+                }));
+            }
+            for (var task : tasks) task.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+        for (int i = 0; i < 9; i++) cache.invalidateIndex("index" + i);
+        assertThat(cache.size()).isZero();
+        assertThat(cache.retainedScopes()).isZero();
+    }
 }

@@ -93,7 +93,10 @@ public final class PangrovaPlanner {
      */
     public PangrovaPlanner(CalciteSchema rootSchema, List<String> defaultSchemaPath,
                          PlannerContext deps) {
-        this.parserFactory = new PangrovaParserFactory();
+        this.parserFactory = new PangrovaParserFactory(
+                new org.pangrova.parser.syntax.AntlrSqlParser(),
+                org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder.metadataRelationDeclarations(rootSchema,
+                        List.copyOf(defaultSchemaPath)));
         this.recursiveCteExpander = new RecursiveCteExpander(this.parserFactory);
         this.typeFactory = new PlannerTypeFactory();
         this.catalogReader = PlannerComponentFactory.buildCatalogReader(

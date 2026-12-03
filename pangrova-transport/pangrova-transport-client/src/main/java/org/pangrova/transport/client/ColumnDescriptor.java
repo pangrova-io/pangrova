@@ -30,18 +30,21 @@ import java.util.Optional;
  * @param typeName  server-side type name string
  * @param precision column precision (0 if not applicable)
  * @param scale     column scale (0 if not applicable)
+ * @param allowsNull nullability declared by the actual Arrow field
  * @param logicalType complete canonical declaration when the field is a VECTOR
  */
 public record ColumnDescriptor(String name, int sqlType, String typeName, int precision, int scale,
-                               Optional<LogicalType> logicalType) {
+                               boolean allowsNull, Optional<LogicalType> logicalType) {
     /** Requires VECTOR presentation metadata to agree with its complete schema declaration. */
     public ColumnDescriptor {
         Objects.requireNonNull(logicalType, "logicalType");
         if (logicalType.isPresent()) {
             LogicalType declaration = logicalType.orElseThrow();
             int dimension = VectorLogicalType.requireStorageDimension(declaration);
+            boolean vectorAllowsNull = declaration.getSubstraitType().getList().getNullability()
+                    == Type.Nullability.NULLABILITY_NULLABLE;
             if (sqlType != Types.ARRAY || !declaration.getCanonicalSql().equals(typeName)
-                    || precision != dimension || scale != 0) {
+                    || precision != dimension || scale != 0 || allowsNull != vectorAllowsNull) {
                 throw new IllegalArgumentException("VECTOR metadata differs from its canonical declaration");
             }
         } else if (typeName.startsWith("VECTOR(")) {
@@ -62,9 +65,4 @@ public record ColumnDescriptor(String name, int sqlType, String typeName, int pr
         });
     }
 
-    /** Ordinary columns and nullable VECTOR rows permit nulls in result metadata. */
-    public boolean allowsNull() {
-        return logicalType.isEmpty() || logicalType.orElseThrow().getSubstraitType().getList().getNullability()
-                != Type.Nullability.NULLABILITY_REQUIRED;
-    }
 }

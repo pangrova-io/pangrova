@@ -54,6 +54,20 @@
             <artifactId>pangrova-protocol</artifactId>
         </dependency>
 
+        <!-- Shared provider SPI supplies listing; Iceberg SDK retains format FileIO semantics. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-s3</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-filesystem-oss</artifactId>
+        </dependency>
+
         <!-- Apache Iceberg SDK -->
         <dependency>
             <groupId>org.apache.iceberg</groupId>
@@ -62,6 +76,39 @@
         <dependency>
             <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-aws</artifactId>
+        </dependency>
+        <!-- Official OSS qualification candidate; no implicit public runtime provider. -->
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-aliyun</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.aliyun.oss</groupId>
+            <artifactId>aliyun-sdk-oss</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <!-- Pinned Iceberg AWS module compiles against the AWS SDK, but does not publish
+             its compile-only service/transport dependencies as runtime dependencies. -->
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>s3</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>sts</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>apache5-client</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>software.amazon.awssdk</groupId>
+            <artifactId>netty-nio-client</artifactId>
         </dependency>
         <!-- JDBC catalogs need the driver at runtime; assemblies own deployment wiring. -->
         <dependency>
@@ -118,6 +165,12 @@
         </dependency>
 
         <!-- Test dependencies -->
+        <!-- IcebergGenerics and InternalRecordWrapper are published in the standalone data SDK. -->
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-data</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.junit.jupiter</groupId>
             <artifactId>junit-jupiter</artifactId>

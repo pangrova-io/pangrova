@@ -6,7 +6,7 @@
 
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
 #include "capabilities/capability/FunctionCatalogPublication.h"
-#include "capabilities/capability/RegisteredFunctionBinding.h"
+#include "capabilities/capability/RegisteredFunctionResolver.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 
 namespace pangrova::velox {

@@ -39,7 +39,7 @@ public class PaimonConnector implements Connector {
         this.catalogName = catalogName;
         this.catalog = catalog;
         this.splitRegistry = new PaimonSplitRegistry();
-        this.metadata = new PaimonMetadata(catalog, catalogName, splitRegistry);
+        this.metadata = new PaimonMetadata(catalog, catalogName, splitRegistry, tempDir);
         this.splitManager = new PaimonSplitManager(catalog, splitRegistry);
         this.pageSourceProvider = new PaimonPageSourceProvider(splitRegistry);
         this.pageSinkProvider = new PaimonPageSinkProvider(catalog, tempDir);

@@ -106,6 +106,9 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
 
     @Override
     public SnapshotFileDelta diffFiles(String fromSnapshotId, String toSnapshotId) {
+        // Retention is mutable: cached file lists may not extend an expired snapshot's lifetime.
+        if (fromSnapshotId != null) validateSnapshotExists(fromSnapshotId);
+        validateSnapshotExists(toSnapshotId);
         String cacheKey = fromSnapshotId + ":" + toSnapshotId;
         return diffCache.get(cacheKey, key -> computeDiff(fromSnapshotId, toSnapshotId));
     }
@@ -129,39 +132,73 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
         }
         try {
             Table snapshotView = retainedSnapshotView(fileStoreTable, snapshotId);
-            ReadBuilder readBuilder = snapshotView.newReadBuilder();
-            Map<String, SnapshotDataFile> files = new LinkedHashMap<>();
-            for (Split split : readBuilder.newScan().plan().splits()) {
-                collectFilesFromSplit(split, files);
-            }
-            return Map.copyOf(files);
+            return collectSelectedFiles(snapshotView, Long.parseLong(snapshotId));
         } catch (Exception e) {
             throw new IllegalStateException(
                     "Failed to read complete Paimon snapshot " + snapshotId, e);
         }
     }
 
+    /** Complete physical inventory of an operation-local, exactly selected snapshot view. */
+    public static List<SnapshotDataFile> selectedFiles(Table snapshotView, long snapshotId) {
+        return collectSelectedFiles(snapshotView, snapshotId).values().stream()
+                .sorted(Comparator.comparing(SnapshotDataFile::path)).toList();
+    }
+
+    private static Map<String, SnapshotDataFile> collectSelectedFiles(Table snapshotView, long snapshotId) {
+        ReadBuilder readBuilder = snapshotView.newReadBuilder();
+        Map<String, SnapshotDataFile> files = new LinkedHashMap<>();
+        for (Split split : readBuilder.newScan().plan().splits()) {
+            if (!(split instanceof DataSplit data) || data.snapshotId() != snapshotId) {
+                throw new IllegalStateException("Paimon split differs from the selected snapshot");
+            }
+            collectFilesFromSplit(split, files);
+        }
+        return Map.copyOf(files);
+    }
+
     private static void collectFilesFromSplit(
             Split split, Map<String, SnapshotDataFile> files) {
-        if (split instanceof DataSplit dataSplit) {
-            for (DataFileMeta fileMeta : dataSplit.dataFiles()) {
-                String path = resolvePath(dataSplit, fileMeta);
-                String format = fileMeta.fileFormat();
-                if (format == null || format.isBlank()) {
-                    format = detectFormat(path);
-                }
-                SnapshotDataFile previous = files.put(path, new SnapshotDataFile(
-                        path, fileMeta.rowCount(), fileMeta.fileSize(),
-                        format.toLowerCase(Locale.ROOT)));
-                if (previous != null) {
-                    throw new IllegalStateException(
-                            "Duplicate data file in Paimon snapshot: " + path);
-                }
+        if (!(split instanceof DataSplit dataSplit)) {
+            throw new IllegalStateException(
+                    "Cannot prove file coverage for Paimon split " + split.getClass().getName());
+        }
+
+        for (DataFileMeta fileMeta : dataSplit.dataFiles()) {
+            SnapshotDataFile file = describeFile(dataSplit, fileMeta);
+            if (files.put(file.path(), file) != null) {
+                throw new IllegalStateException(
+                        "Duplicate data file in Paimon snapshot: " + file.path());
             }
         }
     }
 
-    private static String resolvePath(DataSplit split, DataFileMeta file) {
+    /** Raw independent file admission; merged and deletion-vector reads are not scalar file values. */
+    public static boolean isIndependentlyReadable(DataSplit split, int position) {
+        var deletionFiles = split.deletionFiles();
+        return split.rawConvertible() && (deletionFiles.isEmpty()
+                || (deletionFiles.orElseThrow().size() == split.dataFiles().size()
+                    && deletionFiles.orElseThrow().get(position) == null));
+    }
+
+    /** Every physical file in the complete selected split is an independent raw read. */
+    public static boolean hasIndependentlyReadableFiles(DataSplit split) {
+        return java.util.stream.IntStream.range(0, split.dataFiles().size())
+                .allMatch(position -> isIndependentlyReadable(split, position));
+    }
+
+    /** Exact physical file facts shared by inventory and selected scalar reader admission. */
+    public static SnapshotDataFile describeFile(DataSplit split, DataFileMeta file) {
+        String path = dataFilePath(split, file);
+        String format = file.fileFormat();
+        if (format == null || format.isBlank()) {
+            format = detectFormat(path);
+        }
+        return new SnapshotDataFile(path, file.rowCount(), file.fileSize(), format.toLowerCase(Locale.ROOT));
+    }
+
+    /** Returns the format-owned physical file path shared by exact inventory consumers. */
+    public static String dataFilePath(DataSplit split, DataFileMeta file) {
         return file.externalPath().orElseGet(() -> {
             String bucketPath = split.bucketPath();
             if (bucketPath == null || bucketPath.isBlank()) {

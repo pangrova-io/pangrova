@@ -7,7 +7,7 @@ import java.util.UUID;
 
 import org.pangrova.security.api.mask.ColumnMask;
 import org.pangrova.security.api.rowfilter.RowPolicy;
-import org.pangrova.table.api.policy.GovernanceBinding;
+import org.pangrova.table.api.policy.TablePolicyAssignment;
 
 /**
  * Owner-supplied projections that bind named policies and governance bindings to the live stable
@@ -20,5 +20,5 @@ public interface TableControlPolicyProjections {
             List<RowPolicy> rows);
 
     List<ColumnMask> projectColumns(UUID tableId, String catalog, String schema, String table,
-            List<ColumnMask> masks, List<GovernanceBinding> bindings);
+            List<ColumnMask> masks, List<TablePolicyAssignment> bindings);
 }

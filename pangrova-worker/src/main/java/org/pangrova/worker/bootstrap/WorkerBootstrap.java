@@ -19,6 +19,7 @@ import org.pangrova.worker.bootstrap.phase.WorkerTelemetryInitializer;
 import org.pangrova.worker.bootstrap.phase.WorkerResourceBootstrap;
 import org.pangrova.worker.bootstrap.phase.WorkerTaskBootstrap;
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.function.NativeFunctionConfig;
 import org.pangrova.worker.task.TaskManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -94,11 +95,12 @@ public final class WorkerBootstrap {
         WorkerResourceBootstrap.startResources(config, refs);
         NativeRuntimeBootstrap.initialize(config, refs, nativeCacheConfig);
         WorkerResourceBootstrap.startShuffleServiceLease(config, refs);
-        NativeFunctionBootstrap.initialize(refs, config.nativeFunctionConfig());
+        var functionConfig = config.nativeFunctionConfigWithStorage();
+        NativeFunctionBootstrap.initialize(refs, functionConfig);
         // Capability admission is sampled only after every JVM callback has
         // been installed successfully. A Worker must never advertise a
         // governed relation whose callback registration failed or was disabled.
-        loadNativeCapabilities(refs, config.nativeFunctionConfig());
+        loadNativeCapabilities(refs, functionConfig);
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);
         WorkerResourceBootstrap.startWorkerMetrics(refs, observability);
         WorkerTaskBootstrap.startTaskManager(config, refs, observability);
@@ -158,7 +160,7 @@ public final class WorkerBootstrap {
 
     /** Loads and fail-closed validates native capabilities via the JNI channel. */
     private static void loadNativeCapabilities(
-            WorkerComponentRefs refs, org.pangrova.worker.function.NativeFunctionConfig functionConfig) {
+            WorkerComponentRefs refs, NativeFunctionConfig functionConfig) {
         if (!refs.nativeAvailable()) {
             LOG.info("event=phase_skipped phase=native_capabilities reason=native_unavailable");
             return;

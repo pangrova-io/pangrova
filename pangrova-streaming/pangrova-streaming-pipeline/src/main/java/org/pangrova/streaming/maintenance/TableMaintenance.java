@@ -1,5 +1,6 @@
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.ScheduledMaintenanceOutcome;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
@@ -33,10 +34,10 @@ public interface TableMaintenance {
      *
      * <p>Schedulers call this for periodic scans so a single table visit can
      * compact, expire snapshots, and clean orphan files under one lease and one
-     * recorded history entry per operation. The default keeps compaction-only
-     * implementations working.</p>
+     * recorded history entry per operation. Returns whether compaction, another operation, or no operation
+     * completed. A completed procedure does not imply any unreported metric.</p>
      */
-    default CompletableFuture<Void> runScheduledMaintenanceAsync(String tableName) {
-        return compactAsync(tableName).thenApply(ignored -> null);
+    default CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName) {
+        return compactAsync(tableName).thenApply(result -> ScheduledMaintenanceOutcome.forCompaction(result.outcome()));
     }
 }

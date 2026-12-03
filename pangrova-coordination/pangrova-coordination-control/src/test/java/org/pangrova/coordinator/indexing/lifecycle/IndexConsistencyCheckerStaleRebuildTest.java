@@ -126,7 +126,8 @@ class IndexConsistencyCheckerStaleRebuildTest {
                 indexId, "test-index", "cat", "sch", "tbl",
                 List.of("col1"), IndexType.BITMAP, Map.of(),
                 state, state == IndexState.STALE ? "data-change" : null, 0, null, null,
-                Instant.now().minusSeconds(3600), Instant.now().minusSeconds(1800), "default");
+                Instant.now().minusSeconds(3600), Instant.now().minusSeconds(1800), "default")
+                .withSourceSchemaFingerprint("v2:" + "5".repeat(64));
     }
 
     /**
@@ -266,10 +267,9 @@ class IndexConsistencyCheckerStaleRebuildTest {
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(
-                List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {}
-        @Override public List<String> filterUnindexedFiles(String id, List<String> paths) { return List.of(); }
+
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
         @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}

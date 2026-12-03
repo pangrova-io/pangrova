@@ -3,9 +3,15 @@
 
 #include <gtest/gtest.h>
 #include <stdexcept>
+#include <future>
+#include <limits>
+#include <numeric>
+#include <optional>
+#include <utility>
 
 #include "TestMemoryHelper.h"
 #include "engine/shuffle/ShuffleBatchSerializer.h"
+#include "engine/shuffle/ShufflePagePlanning.h"
 #include "engine/shuffle/ShufflePartitionAccumulator.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 
@@ -331,12 +337,182 @@ TEST_F(ShuffleBatchSerializerTest, MultipleTypes) {
 }
 
 TEST(ShuffleBatchSerializerBoundaryTest, PlansMoreThanFourMiBIntoBoundedBatches) {
-  const std::vector<uint64_t> estimated_row_bytes(300, 1024 * 1024);
-  const auto row_counts = planShuffleBatchRowCounts(
-      estimated_row_bytes, kMaxCanonicalShuffleBatchBytes);
+  size_t next = 0;
+  size_t pages = 0;
+  EXPECT_TRUE(forEachPlannedShuffleRange(300, 1024 * 1024,
+      kMaxCanonicalShuffleBatchBytes - kSerializedPageOverheadBytes, 1000,
+      [&](size_t first, size_t rows) {
+        EXPECT_EQ(first, next);
+        EXPECT_EQ(rows, 3);
+        next += rows;
+        ++pages;
+        return true;
+      }));
+  EXPECT_EQ(next, 300);
+  EXPECT_EQ(pages, 100);
+}
 
-  ASSERT_EQ(row_counts.size(), 100);
-  for (const auto rows : row_counts) EXPECT_EQ(rows, 3);
+TEST(ShuffleBatchSerializerBoundaryTest, UniformPlanningPreservesLegacyGroupAndRowBoundaries) {
+  for (size_t rows : {0, 1, 2, 41, 300, 1001}) {
+    for (uint64_t average : {0, 1, 8, 1024, 1000000}) {
+      for (size_t budget : {1, 512, 4096}) {
+        for (size_t maximumRows : {1, 2, 19, 1000}) {
+          std::vector<std::pair<size_t, size_t>> reference, actual;
+          size_t first = 0;
+          size_t group = 0;
+          uint64_t bytes = 0;
+          const auto estimate = std::min<uint64_t>(average, budget);
+          auto flush = [&] {
+            for (size_t offset = 0; offset < group;) {
+              const auto length = std::min(maximumRows, group - offset);
+              reference.emplace_back(first + offset, length);
+              offset += length;
+            }
+            first += group;
+            group = 0;
+            bytes = 0;
+          };
+          for (size_t row = 0; row < rows; ++row) {
+            if (group && estimate > budget - bytes) flush();
+            ++group;
+            bytes += estimate;
+          }
+          flush();
+          EXPECT_TRUE(forEachPlannedShuffleRange(rows, average, budget, maximumRows,
+              [&](size_t begin, size_t length) { actual.emplace_back(begin, length); return true; }));
+          EXPECT_EQ(actual, reference);
+        }
+      }
+    }
+  }
+  size_t calls = 0;
+  EXPECT_FALSE(forEachPlannedShuffleRange(std::numeric_limits<size_t>::max(), 8, 4096, 11,
+      [&](size_t begin, size_t length) {
+        EXPECT_EQ(begin, 0);
+        EXPECT_EQ(length, 11);
+        ++calls;
+        return false;
+      }));
+  EXPECT_EQ(calls, 1);
+  EXPECT_THROW(forEachPlannedShuffleRange(1, 8, 0, 1, [](auto, auto) { return true; }), std::invalid_argument);
+}
+
+TEST_F(ShuffleBatchSerializerTest, StreamedPagesStopBeforeEncodingRejectedSuffix) {
+  ShuffleBatchSerializer::Config config;
+  config.batch_size = 2;
+  config.compression_codec = "none";
+  ShuffleBatchSerializer writer(declaredConfig(config, {
+      schema::computed("id", schema::primitive("i64", substrait::Type::NULLABILITY_REQUIRED))}));
+  facebook::velox::test::VectorMaker maker(leafPool_.get());
+  auto input = maker.rowVector({"id"}, {maker.flatVectorNullable<int64_t>({1, 2, std::nullopt})});
+  const auto type = std::dynamic_pointer_cast<const facebook::velox::RowType>(input->type());
+  size_t callbacks = 0;
+  EXPECT_FALSE(writer.forEachSerializedBatch(input, leafPool_.get(), 128 * 1024,
+      [&](SerializedShuffleSlice page) {
+        ++callbacks;
+        auto actual = writer.deserialize(std::move(*page.data), type, leafPool_.get());
+        EXPECT_EQ(page.row_count, 2);
+        EXPECT_TRUE(actual->equalValueAt(input.get(), 0, 0));
+        EXPECT_TRUE(actual->equalValueAt(input.get(), 1, 1));
+        return false;
+      }));
+  EXPECT_EQ(callbacks, 1);
+  // Prove the suffix would fail if an eager serializer had encoded it.
+  EXPECT_THROW(writer.serializeBatches(input, leafPool_.get()), std::exception);
+}
+
+TEST_F(ShuffleBatchSerializerTest, NonCoalescedFullPartitionHonorsTheQueueByteGrant) {
+  ShuffleBatchSerializer writer(declaredConfig({"none", 10000}, {
+      schema::computed("id", schema::primitive("i64", substrait::Type::NULLABILITY_REQUIRED)),
+      schema::computed("payload", schema::primitive("string", substrait::Type::NULLABILITY_REQUIRED))}));
+  SerializedShuffleQueue queue(16, 128 * 1024);
+  ShufflePartitionAccumulator accumulator(2, &writer, &queue, std::chrono::seconds(5));
+  facebook::velox::test::VectorMaker maker(leafPool_.get());
+  std::vector<int64_t> ids(5);
+  std::iota(ids.begin(), ids.end(), 1);
+  auto input = maker.rowVector({"id", "payload"}, {maker.flatVector<int64_t>(ids),
+      maker.flatVector<std::string>(std::vector<std::string>(5, std::string(40 * 1024, 'v')))});
+  ASSERT_TRUE(accumulator.accumulateAll(1, input));
+  auto producer = std::async(std::launch::async, [&] {
+    try {
+      const auto all = accumulator.flushAll(leafPool_.get());
+      if (all) queue.commit();
+      else queue.abort();
+      return all;
+    } catch (...) {
+      queue.abort();
+      throw;
+    }
+  });
+  auto type = std::dynamic_pointer_cast<const facebook::velox::RowType>(input->type());
+  facebook::velox::vector_size_t rows = 0;
+  size_t pages = 0;
+  auto readPool = pool_->addLeafChild("read");
+  ShuffleBatch page;
+  while (queue.pop(page, std::chrono::seconds(5)) == pangrova::executor::PopResult::DATA) {
+    ++pages;
+    EXPECT_EQ(page.partition_id, 1);
+    EXPECT_LE(page.data->computeChainDataLength(), queue.maximumPayloadBytes());
+    auto actual = writer.deserialize(std::move(*page.data), type, readPool.get());
+    for (facebook::velox::vector_size_t i = 0; i < actual->size(); ++i) {
+      EXPECT_TRUE(actual->equalValueAt(input.get(), i, rows++));
+    }
+  }
+  ASSERT_TRUE(producer.get());
+  EXPECT_EQ(rows, input->size());
+  EXPECT_GT(pages, 1);
+}
+
+TEST_F(ShuffleBatchSerializerTest, SmallActualArrowPageCanFitBelowThePlanningAllowance) {
+  ShuffleBatchSerializer writer(declaredConfig({"none", 1000}, {
+      schema::computed("id", schema::primitive("i64", substrait::Type::NULLABILITY_REQUIRED))}));
+  SerializedShuffleQueue queue(4, 4 * 1024);
+  ShufflePartitionAccumulator accumulator(2, &writer, &queue, std::chrono::milliseconds(100));
+  facebook::velox::test::VectorMaker maker(leafPool_.get());
+  auto input = maker.rowVector({"id"}, {maker.flatVector<int64_t>({42})});
+  ASSERT_TRUE(accumulator.accumulateAll(0, input));
+  ASSERT_TRUE(accumulator.flushAll(leafPool_.get()));
+  ShuffleBatch page;
+  ASSERT_EQ(queue.pop(page, std::chrono::milliseconds(0)), pangrova::executor::PopResult::DATA);
+  EXPECT_LE(page.data->computeChainDataLength(), queue.maximumPayloadBytes());
+  auto actual = writer.deserialize(std::move(*page.data),
+      std::dynamic_pointer_cast<const facebook::velox::RowType>(input->type()), leafPool_.get());
+  EXPECT_TRUE(actual->equalValueAt(input.get(), 0, 0));
+}
+
+TEST_F(ShuffleBatchSerializerTest, FullAndPartialSelectionsPreserveOrderDuplicatesAndOuterNulls) {
+  ShuffleBatchSerializer writer(declaredConfig({"none", 10000}, {
+      schema::computed("id", schema::primitive("i64", substrait::Type::NULLABILITY_NULLABLE))}));
+  SerializedShuffleQueue queue(16, 128 * 1024);
+  ShufflePartitionAccumulator accumulator(2, &writer, &queue, std::chrono::milliseconds(50));
+  facebook::velox::test::VectorMaker maker(leafPool_.get());
+  auto input = maker.rowVector({"id"}, {maker.flatVectorNullable<int64_t>({1, std::nullopt, 3, 4, 5})});
+  auto other = maker.rowVector({"id"}, {maker.flatVectorNullable<int64_t>({6, 7})});
+  ASSERT_TRUE(accumulator.accumulateAll(0, input));
+  ASSERT_TRUE(accumulator.accumulate(0, other, {}));
+  ASSERT_TRUE(accumulator.accumulate(0, other, {1, 0, 1}));
+  ASSERT_TRUE(accumulator.accumulate(1, input, {1, 2, 3}));
+  ASSERT_TRUE(accumulator.flushAll(leafPool_.get()));
+  std::vector<std::vector<std::optional<int64_t>>> expected{
+      {1, std::nullopt, 3, 4, 5, 7, 6, 7}, {std::nullopt, 3, 4}};
+  std::vector<facebook::velox::vector_size_t> offsets(2);
+  ShuffleBatch page;
+  while (queue.pop(page, std::chrono::milliseconds(0)) == pangrova::executor::PopResult::DATA) {
+    auto actual = writer.deserialize(std::move(*page.data),
+        std::dynamic_pointer_cast<const facebook::velox::RowType>(input->type()), leafPool_.get());
+    auto reference = maker.rowVector({"id"}, {maker.flatVectorNullable<int64_t>(expected[page.partition_id])});
+    for (facebook::velox::vector_size_t i = 0; i < actual->size(); ++i) {
+      EXPECT_TRUE(actual->equalValueAt(reference.get(), i, offsets[page.partition_id]++));
+    }
+  }
+  EXPECT_EQ(static_cast<size_t>(offsets[0]), expected[0].size());
+  EXPECT_EQ(static_cast<size_t>(offsets[1]), expected[1].size());
+
+  // A sparse selection of a null parent ROW must not turn the containing row
+  // into ordinary values just by dictionary-wrapping its children.
+  input->setNull(1, true);
+  ASSERT_TRUE(accumulator.accumulate(1, input, {4, 1}));
+  EXPECT_THROW(accumulator.flushAll(leafPool_.get()), std::exception);
 }
 
 TEST(ShuffleBatchSerializerBoundaryTest, RejectsPageLimitAboveFlightContract) {

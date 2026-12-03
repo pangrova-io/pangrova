@@ -134,8 +134,13 @@ public final class WorkerManager {
         AtomicBoolean accepted = new AtomicBoolean();
         workers.compute(registered.workerId(), (id, existing) -> {
             // Serialize persistence and local publication with conditional withdrawal.
-            WorkerInfo next = existing != null
-                    && existing.workerExecutionIdentity().equals(registered.workerExecutionIdentity())
+            boolean sameProcess = existing != null
+                    && existing.workerExecutionIdentity().equals(registered.workerExecutionIdentity());
+            if (sameProcess && !java.util.Objects.equals(existing.stagePreparation(), registered.stagePreparation())) {
+                if (refresh) return existing;
+                throw new IllegalArgumentException("Worker Stage capability cannot change within one incarnation");
+            }
+            WorkerInfo next = sameProcess
                     && existing.healthState() == HealthState.DECOMMISSIONING
                     ? existing : registered;
             if (refresh) {
@@ -410,7 +415,7 @@ public final class WorkerManager {
                 existing.rackId(), existing.dataLocality(),
                 cacheSummary != null ? cacheSummary : existing.cacheSummary(),
                 existing.admittedInventory(), existing.copyTaskTlsPort(), existing.workerExecutionIdentity(),
-                existing.shuffleDeployment(), existing.cdcIngestSupported());
+                existing.shuffleDeployment(), existing.cdcIngestSupported(), existing.stagePreparation());
     }
 
     /**
@@ -431,7 +436,8 @@ public final class WorkerManager {
                 if (existing != null && toSnapshot(existing).registrationIdentity().equals(
                         current.registrationIdentity())
                         && java.util.Objects.equals(existing.shuffleDeployment(), current.shuffleDeployment())
-                        && existing.cdcIngestSupported() == current.cdcIngestSupported()) {
+                        && existing.cdcIngestSupported() == current.cdcIngestSupported()
+                        && java.util.Objects.equals(existing.stagePreparation(), current.stagePreparation())) {
                     if (current.lastHeartbeatMs() < existing.lastHeartbeat().toEpochMilli()) {
                         return existing;
                     }
@@ -494,7 +500,8 @@ public final class WorkerManager {
                 info.cacheSummary(),
                 inventoryPool.encode(info.admittedInventory()),
                 info.copyTaskTlsPort(), info.workerExecutionIdentity().admissionDomainId(),
-                info.workerExecutionIdentity().incarnationId(), info.shuffleDeployment(), info.cdcIngestSupported());
+                info.workerExecutionIdentity().incarnationId(), info.shuffleDeployment(), info.cdcIngestSupported(),
+                info.stagePreparation());
     }
 
     private static HeartbeatSnapshot toHeartbeatSnapshot(HeartbeatData data) {
@@ -529,7 +536,7 @@ public final class WorkerManager {
                 snapshot.copyTaskTlsPort(),
                 new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
                         snapshot.admissionDomainId(), snapshot.incarnationId()),
-                snapshot.shuffleDeployment(), snapshot.cdcIngestSupported());
+                snapshot.shuffleDeployment(), snapshot.cdcIngestSupported(), snapshot.stagePreparation());
     }
 
     private HealthState classifyHealth(long elapsedMs) {

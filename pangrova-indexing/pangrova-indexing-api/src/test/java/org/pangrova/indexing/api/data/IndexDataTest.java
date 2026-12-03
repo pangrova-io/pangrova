@@ -1,6 +1,7 @@
 package org.pangrova.indexing.api.data;
 
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -151,11 +153,26 @@ class IndexDataTest {
 
     @Test
     void sparseDefensiveCopyOfEntries() {
-        var entry = new SparseEntry("key", 0L);
-        var mutableList = new ArrayList<>(List.of(entry));
+        var first = new SparseEntry("a", 10L);
+        var second = new SparseEntry("b", 0L);
+        var mutableList = new ArrayList<>(List.of(second, first));
         var data = new SparseIndexData(mutableList, 1024);
-        mutableList.add(entry);
-        assertEquals(1, data.entries().size());
+        assertEquals(List.of(second, first), mutableList);
+        mutableList.clear();
+        assertEquals(List.of(first, second), data.entries());
+        assertThrows(UnsupportedOperationException.class, () -> data.entries().add(first));
+
+        var sortedInput = new ArrayList<>(List.of(first, second));
+        var sortedData = new SparseIndexData(sortedInput, 1024);
+        sortedInput.clear();
+        assertEquals(List.of(first, second), sortedData.entries());
+        assertThrows(UnsupportedOperationException.class, () -> sortedData.entries().clear());
+    }
+
+    @Test
+    void sparseEntryRequiresNonNullImmutableCodecValues() {
+        assertThrows(IllegalArgumentException.class, () -> new SparseEntry(null, 0L));
+        assertThrows(IllegalArgumentException.class, () -> new SparseEntry(new Date(0L), 0L));
     }
 
     @Test

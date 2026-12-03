@@ -9,6 +9,7 @@ import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.common.enums.MemoryPressure;
+import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.scheduler.api.placement.PlacementWorker;
 import org.pangrova.coordination.api.heartbeat.CacheCatalogSummary;
@@ -41,7 +42,8 @@ public record WorkerInfo(
         int copyTaskTlsPort,
         WorkerExecutionIdentity workerExecutionIdentity,
         org.pangrova.coordination.api.membership.WorkerShuffleDeployment shuffleDeployment,
-        boolean cdcIngestSupported) implements PlacementWorker {
+        boolean cdcIngestSupported,
+        StagePreparationCapability stagePreparation) implements PlacementWorker {
     private static final int MAX_TCP_PORT = 65535;
 
     /** Retains the one verified catalogue across health and heartbeat snapshots. */
@@ -60,12 +62,29 @@ public record WorkerInfo(
                       CacheCatalogSummary cacheSummary, CapabilityInventory capabilityInventory,
                       int copyTaskTlsPort, WorkerExecutionIdentity workerExecutionIdentity,
                       org.pangrova.coordination.api.membership.WorkerShuffleDeployment shuffleDeployment,
-                      boolean cdcIngestSupported) {
+                      boolean cdcIngestSupported, StagePreparationCapability stagePreparation) {
         this(workerId, host, httpPort, transportPort, resultServerPort, healthState,
                 memoryPressure, cpuUtilization, inFlightTaskCount, availableMemoryBytes, lastHeartbeat,
                 performanceScore, resourcePoolId, protocolVersion, rackId, dataLocality, cacheSummary,
                 new AdmittedInventory(capabilityInventory), copyTaskTlsPort, workerExecutionIdentity,
-                shuffleDeployment, cdcIngestSupported);
+                shuffleDeployment, cdcIngestSupported, stagePreparation);
+    }
+
+    /** Creates a Worker view with no installed managed Stage owner. */
+    public WorkerInfo(String workerId, String host, int httpPort, int transportPort,
+                      int resultServerPort, HealthState healthState, MemoryPressure memoryPressure,
+                      double cpuUtilization, int inFlightTaskCount, long availableMemoryBytes,
+                      Instant lastHeartbeat, double performanceScore, String resourcePoolId,
+                      int protocolVersion, String rackId, List<String> dataLocality,
+                      CacheCatalogSummary cacheSummary, CapabilityInventory capabilityInventory,
+                      int copyTaskTlsPort, WorkerExecutionIdentity workerExecutionIdentity,
+                      org.pangrova.coordination.api.membership.WorkerShuffleDeployment shuffleDeployment,
+                      boolean cdcIngestSupported) {
+        this(workerId, host, httpPort, transportPort, resultServerPort, healthState,
+                memoryPressure, cpuUtilization, inFlightTaskCount, availableMemoryBytes, lastHeartbeat,
+                performanceScore, resourcePoolId, protocolVersion, rackId, dataLocality, cacheSummary,
+                capabilityInventory, copyTaskTlsPort, workerExecutionIdentity,
+                shuffleDeployment, cdcIngestSupported, null);
     }
 
     /** Creates a Worker view without a registered JVM CDC backend. */
@@ -136,6 +155,9 @@ public record WorkerInfo(
         if (copyTaskTlsPort < 0 || copyTaskTlsPort > MAX_TCP_PORT) {
             throw new IllegalArgumentException("copyTaskTlsPort must be a valid optional TCP port");
         }
+        if (stagePreparation != null && copyTaskTlsPort == 0) {
+            throw new IllegalArgumentException("Stage preparation requires a private COPY listener");
+        }
         if (protocolVersion != CanonicalProtocolIdentity.PROTOCOL_MAJOR) {
             throw new IllegalArgumentException(
                     "protocolVersion must equal canonical v2");
@@ -158,7 +180,7 @@ public record WorkerInfo(
                 availableMemoryBytes, lastHeartbeat, performanceScore,
                 resourcePoolId, protocolVersion,
                 rackId, dataLocality, cacheSummary, admittedInventory, copyTaskTlsPort, workerExecutionIdentity,
-                        shuffleDeployment, cdcIngestSupported);
+                        shuffleDeployment, cdcIngestSupported, stagePreparation);
     }
 
     /** Returns a Worker snapshot with the updated cache summary. */
@@ -168,7 +190,7 @@ public record WorkerInfo(
                 availableMemoryBytes, lastHeartbeat, performanceScore,
                 resourcePoolId, protocolVersion,
                 rackId, dataLocality, summary, admittedInventory, copyTaskTlsPort, workerExecutionIdentity,
-                        shuffleDeployment, cdcIngestSupported);
+                        shuffleDeployment, cdcIngestSupported, stagePreparation);
     }
 
     WorkerInfo withCapabilityInventory(AdmittedInventory inventory) {
@@ -176,6 +198,6 @@ public record WorkerInfo(
                 healthState, memoryPressure, cpuUtilization, inFlightTaskCount,
                 availableMemoryBytes, lastHeartbeat, performanceScore, resourcePoolId,
                 protocolVersion, rackId, dataLocality, cacheSummary, inventory, copyTaskTlsPort,
-                workerExecutionIdentity, shuffleDeployment, cdcIngestSupported);
+                workerExecutionIdentity, shuffleDeployment, cdcIngestSupported, stagePreparation);
     }
 }

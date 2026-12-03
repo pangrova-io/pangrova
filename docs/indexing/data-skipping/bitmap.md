@@ -5,9 +5,7 @@ description: "Roaring bitmap index for low-cardinality columns"
 
 # BITMAP Index
 
-A bitmap index stores a Roaring Bitmap per distinct value, marking the rows that
-contain it. Bitmaps for combined predicates can be intersected cheaply during
-planning to skip non-matching row groups.
+The JVM bitmap artifact tracks distinct values. Bitmap intersection is an artifact-level operation; the current Native scalar hint path does not consume BITMAP hints.
 
 ## When to Use
 
@@ -28,19 +26,18 @@ WITH ('bitmap.max_cardinality' = '1000');
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `bitmap.max_cardinality` | `10000` | Upper bound of distinct values accepted at build time |
+| `bitmap.max_cardinality` | `10000` | Maximum distinct values tracked by the artifact |
 
 ## Query Behavior
 
 ```sql
 SELECT * FROM prod.analytics.orders WHERE status = 'SHIPPED';
 
--- Bitmaps are intersected for compound predicates
+-- Ordinary compound SQL predicate
 SELECT * FROM prod.analytics.orders
 WHERE status = 'SHIPPED' AND order_date >= DATE '2025-01-01';
 ```
 
-Columns whose cardinality exceeds `bitmap.max_cardinality` are rejected at build
-time; prefer [BLOOM_FILTER](bloom-filter.md) for high-cardinality columns.
+Columns above `bitmap.max_cardinality` produce a partial artifact. Untracked values are unknown, not proven absent. See [BLOOM_FILTER](bloom-filter.md) for eligible whole-file pruning.
 
 **See Also:** [Index DDL](../index-ddl.md)

@@ -107,6 +107,24 @@ public record PaimonSplit(
         return primaryFile.path();
     }
 
+    @Override
+    public List<String> dataFilePaths() {
+        if (lsmLevels.isEmpty()) return List.of(primaryFile.path());
+        return lsmLevels.stream().flatMap(level -> level.files().stream())
+                .map(file -> file.physical().path()).distinct().toList();
+    }
+
+    @Override
+    public List<String> indexPruningFilePaths() {
+        // An aggregate or partial-update row can satisfy a predicate even when no
+        // individual on-disk row does. A changelog is not a final snapshot either.
+        if (needsMerge || changelogMode || deletionVectorsEnabled || !primaryKeys.isEmpty()
+                || !"APPEND".equalsIgnoreCase(readMode)) {
+            return List.of();
+        }
+        return dataFilePaths();
+    }
+
     private static String emptyIfNull(String value) {
         return value == null ? "" : value;
     }

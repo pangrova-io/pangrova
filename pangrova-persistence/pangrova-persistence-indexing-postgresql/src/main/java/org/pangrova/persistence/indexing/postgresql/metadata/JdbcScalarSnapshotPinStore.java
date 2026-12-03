@@ -1,6 +1,7 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.persistence.indexing.api.metadata.ScalarSnapshotPins.ScalarPin;
 
@@ -23,9 +24,9 @@ final class JdbcScalarSnapshotPinStore extends JdbcIndexMetadataStoreBase {
     private static final String RESERVE = """
             INSERT INTO index_scalar_snapshot_pins
               (index_id,generation,attempt_owner,tenant_id,catalog_name,schema_name,table_name,
-               source_snapshot,state,created_at,updated_at,next_attempt_at)
+               source_snapshot,physical_owner_identity,state,created_at,updated_at,next_attempt_at)
             SELECT d.index_id,c.generation,c.owner_id,d.tenant_id,d.catalog_name,d.schema_name,d.table_name,
-                   ?,'INTENDED',?,?,?
+                   ?,?,'INTENDED',?,?,?
             FROM index_descriptors d JOIN index_build_claims c ON c.index_id=d.index_id
             WHERE d.index_id=? AND d.tenant_id=? AND d.catalog_name=? AND d.schema_name=? AND d.table_name=?
               AND c.generation=? AND c.owner_id=? AND d.index_type NOT IN ('VECTOR','INVERTED')
@@ -39,6 +40,7 @@ final class JdbcScalarSnapshotPinStore extends JdbcIndexMetadataStoreBase {
             """;
     private static final String ELIGIBLE = """
             p.next_attempt_at<=? AND p.state IN ('DRAINED','RELEASING')
+            AND p.physical_owner_identity IS NOT NULL
             AND NOT EXISTS (SELECT 1 FROM index_build_claims c WHERE c.index_id=p.index_id
                 AND c.generation=p.generation AND c.owner_id=p.attempt_owner)
             AND EXISTS (SELECT 1 FROM index_descriptors d WHERE d.index_id=p.index_id
@@ -57,20 +59,24 @@ final class JdbcScalarSnapshotPinStore extends JdbcIndexMetadataStoreBase {
     private static final String LIST = "SELECT p.* FROM index_scalar_snapshot_pins p WHERE " + ELIGIBLE
             + " ORDER BY p.next_attempt_at,p.created_at,p.index_id,p.generation,p.attempt_owner LIMIT ?";
     private static final String CLAIM = "UPDATE index_scalar_snapshot_pins p "
-            + "SET state='RELEASING',updated_at=?,next_attempt_at=? WHERE " + KEY + " AND " + ELIGIBLE
+            + "SET state='RELEASING',updated_at=?,next_attempt_at=? WHERE " + KEY
+            + " AND physical_owner_identity=? AND " + ELIGIBLE
             + " RETURNING p.*";
 
     JdbcScalarSnapshotPinStore(DataSource dataSource) {
         super(dataSource);
     }
 
-    boolean reserve(IndexDescriptor descriptor, String snapshot, SnapshotPinOwner owner, Instant now) {
-        if (!descriptor.indexId().equals(owner.indexId()) || snapshot == null || snapshot.isBlank()) {
+    boolean reserve(IndexDescriptor descriptor, String snapshot, SnapshotPinOwner owner,
+            PhysicalSourceOwner physicalOwner, Instant now) {
+        if (!descriptor.indexId().equals(owner.indexId()) || snapshot == null || snapshot.isBlank()
+                || physicalOwner == null) {
             throw new IllegalArgumentException("Exact scalar attempt and source snapshot are required");
         }
         return executeUpdateCount(RESERVE, statement -> {
             int parameter = 1;
             statement.setString(parameter++, snapshot);
+            statement.setString(parameter++, physicalOwner.identity());
             setInstant(statement, parameter++, now);
             setInstant(statement, parameter++, now);
             setInstant(statement, parameter++, now);
@@ -98,8 +104,9 @@ final class JdbcScalarSnapshotPinStore extends JdbcIndexMetadataStoreBase {
         });
     }
 
-    boolean hasUnreleased(String indexId) {
-        return executeQuery("SELECT 1 FROM index_scalar_snapshot_pins WHERE index_id=? AND state<>'RELEASED' LIMIT 1",
+    boolean hasUnresolvedRetirement(String indexId) {
+        return executeQuery("SELECT 1 FROM index_scalar_snapshot_pins WHERE index_id=? "
+                        + "AND (state<>'RELEASED' OR physical_owner_identity IS NULL) LIMIT 1",
                 statement -> statement.setString(1, indexId), ResultSet::next);
     }
 
@@ -125,22 +132,25 @@ final class JdbcScalarSnapshotPinStore extends JdbcIndexMetadataStoreBase {
         });
     }
 
-    Optional<ScalarPin> claim(SnapshotPinOwner owner, Instant now) {
+    Optional<ScalarPin> claim(SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner, Instant now) {
         return executeQuery(CLAIM, statement -> {
             setInstant(statement, 1, now);
             setInstant(statement, 2, now.plus(RELEASE_RETRY_DELAY));
             bindOwner(statement, 3, owner);
-            setInstant(statement, 6, now);
+            statement.setString(6, physicalOwner.identity());
+            setInstant(statement, 7, now);
         }, rows -> rows.next() ? Optional.of(map(rows)) : Optional.empty());
     }
 
-    void markReleased(SnapshotPinOwner owner, String snapshot, Instant now) {
+    void markReleased(SnapshotPinOwner owner, String snapshot, PhysicalSourceOwner physicalOwner, Instant now) {
         String sql = "UPDATE index_scalar_snapshot_pins SET state='RELEASED',updated_at=? "
-                + "WHERE " + KEY + " AND source_snapshot=? AND state IN ('RELEASING','RELEASED')";
+                + "WHERE " + KEY + " AND source_snapshot=? AND physical_owner_identity=? "
+                + "AND state IN ('RELEASING','RELEASED')";
         int changed = executeUpdateCount(sql, statement -> {
             setInstant(statement, 1, now);
             bindOwner(statement, 2, owner);
             statement.setString(5, snapshot);
+            statement.setString(6, physicalOwner.identity());
         });
         if (changed != 1) {
             throw new IllegalStateException("Scalar snapshot pin release claim is absent");
@@ -151,7 +161,9 @@ final class JdbcScalarSnapshotPinStore extends JdbcIndexMetadataStoreBase {
         return new ScalarPin(rows.getString("tenant_id"), rows.getString("catalog_name"),
                 rows.getString("schema_name"), rows.getString("table_name"), rows.getString("source_snapshot"),
                 new SnapshotPinOwner(rows.getString("index_id"), rows.getInt("generation"),
-                        rows.getString("attempt_owner")), rows.getString("state"));
+                        rows.getString("attempt_owner")),
+                Optional.ofNullable(rows.getString("physical_owner_identity")).map(PhysicalSourceOwner::new),
+                rows.getString("state"));
     }
 
     private static void bindOwner(PreparedStatement statement, int offset, SnapshotPinOwner owner)

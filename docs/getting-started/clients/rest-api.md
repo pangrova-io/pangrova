@@ -23,6 +23,10 @@ require `result_disposition`.
 
 ### Endpoints
 
+Use the service's configured HTTPS endpoint for credential-bearing requests.
+Examples with `http://localhost:8080` assume an isolated local development
+profile; they do not prescribe a production transport.
+
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/v1/server/info` | Discover current and minimum supported API versions |
@@ -33,10 +37,20 @@ require `result_disposition`.
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
 | `GET` | `/v1/query/profile/{queryId}/json` | Get audit totals and retained Native task-attempt counters |
 | `GET` | `/v1/health` | Health check (`503` when not ready) |
-| `POST` | `/v1/workers/register` | Worker registration (internal) |
-| `POST` | `/v1/worker/heartbeat` | Worker heartbeat (internal) |
-| `POST` | `/v1/streaming/cdc/register` | Register a CDC stream consumer (internal) |
-| `POST` | `/v1/streaming/cdc/heartbeat` | CDC stream heartbeat (internal) |
+
+#### Internal control-plane endpoints
+
+Worker and CDC registrations and heartbeats belong to cluster components, not
+applications. See the [distributed architecture](../../architecture/distributed.md)
+for component ownership.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| `POST` | `/v1/workers/register` | Worker registration |
+| `POST` | `/v1/worker/heartbeat` | Worker heartbeat |
+| `POST` | `/v1/streaming/cdc/register` | CDC consumer registration |
+| `POST` | `/v1/streaming/cdc/heartbeat` | CDC consumer heartbeat |
+
 
 ### Query Profile
 
@@ -46,6 +60,38 @@ The JSON profile uses the owning Coordinator's retained terminal audit record.
 It returns HTTP 404 until that record is available or after it leaves local retention.
 Use `?history=true` on either JSON profile endpoint to read durable audit history.
 The history lookup still requires the submitting principal.
+
+The Java SDK exposes the existing JSON profile through an explicitly selected
+diagnostic source:
+
+```java
+import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.client.http.enums.QueryProfileSource;
+
+try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
+    var profile = client.queryDiagnostics().profile(
+            queryId, QueryProfileSource.DURABLE_HISTORY);
+    System.out.println(profile.timing().totalWallMs());
+    System.out.println(profile.taskAttempts().size());
+}
+```
+
+The same Java diagnostic facade also exposes the current live flame graph as
+raw `byte[]` using `client.queryDiagnostics().flameGraph(queryId)`. Like the
+Python `query_profile_svg` operation, it requires an available authorized SVG
+profile, uses a bounded 16 MiB GET, and does not render or interpret the bytes.
+It does not read durable history or acquire result authority.
+
+Use `CURRENT_COORDINATOR` for the local retained owner profile and
+`DURABLE_HISTORY` for the recorded audit history. Each call is a single bounded
+GET (16 MiB maximum response), with no implicit retry or owner receipt recovery.
+The detached snapshot has typed audit totals and a deeply immutable
+`document()` containing all current fields, including the complete recorded
+attempts, operator counters, Native I/O and execution graph where available.
+Numbers retain exact signed 64-bit values; missing nullable telemetry remains
+null. An empty attempt list does not imply that no execution occurred.
+The profile can contain the submitting principal's SQL: do not log the entire
+document. It never grants access to query results or asserts physical drain.
 
 The JSON profile returns query audit timing and memory totals. Each element of `attempts`
 identifies an issued stage, partition, plan epoch, task attempt, and Worker. `reportState`
@@ -211,6 +257,48 @@ Poll the state endpoint for later transitions. A rejection before durable accept
 releases the key, while a failure after acceptance remains attached to the accepted
 query ID.
 
+### Durable SQL sessions
+
+On a query-serving Coordinator using PostgreSQL metadata, authenticated
+tenancy, signed query peers and persistent admission ownership:
+
+| Method and path | Receipt |
+|---|---|
+| `POST /v1/sql-sessions` | Open with an explicit `Idempotency-Key`, `properties` string map and integer `lifetime_ms` from 1,000 through 86,400,000. Returns the original revision-zero receipt, also on matching retries within the replay contract. |
+| `GET /v1/sql-sessions/{sessionId}` | Observe the active head. |
+| `GET /v1/sql-sessions/{sessionId}/receipts/{queryId}` | Retrieve an accepted SET assignment receipt by query UUID, including after active closure. |
+| `DELETE /v1/sql-sessions/{sessionId}` | Close the active head (204); already admitted queries retain their frozen defaults. |
+
+Each revision receipt contains `session_id`, `revision`, `properties` and
+`expires_at`. Only `catalog`, `schema`, `timezone` and `locale` can be stored
+as SQL session defaults. A selected query submits the exact receipt identity,
+not a mutable connection preference, and requires its own retained
+`Idempotency-Key`:
+
+```json
+{
+  "query": "SET 'schema' = 'sales'",
+  "session_properties": {},
+  "sql_session": {
+    "session_id": "12345678-1234-1234-1234-123456789abc",
+    "revision": 0
+  }
+}
+```
+
+Use the actual session UUID and revision returned by the open or head receipt.
+After accepting SET, consume the normal Arrow Flight result containing
+`session_id` and `revision`; recover the immutable assignment receipt by its
+accepted query ID if necessary. Subsequent submissions explicitly select
+the new revision. An expired original open replay horizon returns HTTP 410,
+and exceeding eight active sessions per principal or 128 per tenant returns
+HTTP 429. Closing releases active capacity. These are logical retention and
+quota rules, not physical receipt garbage collection.
+
+Without durable Session prerequisites, the lifecycle route is absent and
+ordinary stateless requests remain unchanged. See [SQL Session](../../sql-reference/session.md)
+for release qualification boundaries and client examples.
+
 ### Query Lifecycle
 
 ```
@@ -370,6 +458,23 @@ cancellation requests are scoped to the submitting principal.
 `GET /v1/query/{queryId}/state?history=true` reads diagnostic history and returns
 only `query_id` and the recorded `state`.
 
+The Java SDK exposes this exact diagnostic observation separately from the live
+query handle:
+
+```java
+try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
+    QueryHistoryStatus history = client.queryDiagnostics().history(queryId);
+    System.out.println(history.state());
+}
+```
+
+It reads the selected query with one bounded request (64 KiB maximum metadata
+response), through the existing authenticated REST ingress. It neither waits for
+a live owner nor recovers a signed receipt, and it does not automatically replay a
+failed request. The immutable history response has no result endpoint, live
+version, physical drain assertion, or authority to read query data, including
+when the recorded state is terminal.
+
 #### Recover a signed receipt
 
 After `QUERY_OWNER_UNAVAILABLE`, call
@@ -410,7 +515,495 @@ malformed or conflicting replies. Logical outcomes require the exact requested
 contract. `CANCEL_ACCEPTED`, `ALREADY_TERMINAL` and `NOT_FOUND` are not physical
 execution or network-drain evidence; even a 404 from an unrelated proxy is rejected.
 
-### Troubleshooting
+## Java SDK Stage import lifecycle
+
+The Java REST SDK exposes the existing public Stage-to-managed-FILE job
+operations through `client.stageImports()`. Supply one caller-retained
+import UUID, the exact logical Stage and managed destination table IDs,
+and one typed selection of bounded distinct relative object paths. No provider URLs,
+credentials, or direct object reads are required by this control-plane API.
+
+```java
+var stage = client.stageImports();
+var request = new StageImportRequest(importId, stageId, destinationTableId,
+        StageSourceSelection.discoverCurrent(List.of("images/first.jpg", "documents/first.txt")));
+var submitted = stage.submitImport(request);
+var progress = stage.status(submitted.importId());
+var terminal = stage.await(submitted.importId(), Duration.ofMinutes(10));
+```
+
+To require previously observed exact source revisions, use the same request
+with `StageSourceSelection.expectedExact`:
+
+```java
+var exactSelection = StageSourceSelection.expectedExact(List.of(
+        new StageSourceSelection.Source("images/first.jpg", immutableVersionId, sizeBytes)));
+var exactRequest = new StageImportRequest(importId, stageId, destinationTableId, exactSelection);
+```
+
+Use the actual FILE stat immutable version ID and exact size, never a provider
+version hint or current-path substitution. Current discovery has no assertion
+of an earlier revision; exact selection must match each assertion before
+positive discovery is accepted. Both modes use the same canonical request
+and cannot be mixed. Source paths are ordered canonically and duplicates are
+rejected. The selection type is in `org.pangrova.common.file`.
+
+These request and receipt types live in `org.pangrova.common.client.stage`. Submission and
+cancellation are one-shot SDK HTTP operations; retain the exact intent UUID
+and request for explicit recovery after an uncertain response.
+`stage.cancel(id)` requests cancellation and returns current job state, not
+physical-drain proof. Only `PUBLISHED`, `ABORTED`, and `FAILED` are terminal;
+inspect the actual outcome instead of treating all terminal jobs as success.
+A wait uses one monotonic deadline, does not implicitly cancel, and propagates
+HTTP/protocol errors rather than inventing success. The facade borrows the
+existing REST client and its authentication, TLS and lifetime; it has no
+independent transport or storage authority. This does not qualify new
+connector or provider transfer paths.
+
+The same facade exposes the bounded positive source observations. A single
+`sourcePage(id)` requests at most 64 entries; `sourcePage(id, offset, limit)`
+allows explicit continuation with a maximum limit of 128.
+`stage.sources(id, pageSize)` returns a lazy iterable holding one page at a
+time. It checks the immutable requested count, contiguous ordinals, exact
+continuation, logical path order, and non-regressing positive job evidence.
+Stopping iteration early creates no additional request. Pages are current
+authorized observations, not a frozen cross-page snapshot or access grants;
+progress may legitimately advance between page reads. A verified source is
+not a published job, and the response never authorizes reading media bytes.
+
+## Java SDK streaming FILE reads
+
+The Java client reads named Stage and Volume objects through the existing
+Coordinator authorization and the signed Worker FILE data plane. Configure the
+reachable Worker HTTPS origins explicitly. Worker trust is independent of REST
+trust; supply a separate PEM CA path through `FileTransportConfig` when using a
+private deployment CA. The Worker client does not forward Coordinator
+credentials, use ambient proxies, follow redirects, or access provider keys.
+
+```java
+import org.pangrova.client.http.FileTransportConfig;
+import org.pangrova.client.http.enums.FileSpaceKind;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.FileSpace;
+
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Set;
+
+var policy = FileTransportConfig.secure(Set.of(URI.create("https://worker.example:8443")));
+try (var files = client.files(policy)) {
+    var space = new FileSpace(FileSpaceKind.STAGE, "lake", "raw", "media");
+    var location = new FileLocation(space, "images/example.jpg");
+    var version = files.stat(location); // fresh HEAD; requires a real current version
+    var page = files.listPage(space, "images", null, 128);
+    long end = Math.min(version.size(), 64L * 1024 * 1024);
+    try (var reader = files.openRange(version, 0, end);
+         var output = Files.newOutputStream(Path.of("example.part"))) {
+        reader.transferTo(output);
+    }
+}
+```
+
+`metadata(location)` returns current provider metadata even if a version is
+unavailable. `stat(location)` requires a real current conditional-read version;
+`FileStat.immutableVersionId()` is separately optional and must not be inferred
+from an ETag or a generic provider version. Listing pages use exact opaque
+continuations, bounded page size, and live observations rather than a snapshot.
+
+Each range is half-open, checked against the observed size, and requests a fresh
+authorized read. A changed current object fails the precondition; this API
+does not read arbitrary historical versions or silently restat/replay partial
+transfers. For very large files, use the same observed version and an application-owned
+`FileRangeCheckpoint`. Its JSON encoding is the same as the Python SDK's
+`FileRangeCheckpoint.to_dict()`: only the logical location, current version,
+size, optional ETag/content type, original range and confirmed next offset.
+It contains no provider URL, access grant, or fabricated metadata.
+
+```java
+import org.pangrova.client.http.file.FileRangeCheckpoint;
+
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+
+// Inside the FILE facade scope, using its previously observed version.
+var checkpoint = FileRangeCheckpoint.begin(version);
+try (var channel = FileChannel.open(Path.of("example.part"),
+        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+    var output = Channels.newOutputStream(channel);
+    while (!checkpoint.complete()) {
+        var window = checkpoint.nextWindow(64L * 1024 * 1024).orElseThrow();
+        try (var reader = files.openCheckpoint(checkpoint, 64L * 1024 * 1024).orElseThrow()) {
+            reader.transferTo(output);
+        }
+        channel.force(true); // confirm the destination before advancing
+        checkpoint = checkpoint.advance(window.start(), window.stop());
+        var persisted = checkpoint.toJson(); // durably replace the application's checkpoint state
+    }
+}
+```
+
+Restore with `FileRangeCheckpoint.fromJson(persisted)`. The application must
+durably retain the checkpoint (for example, write a temporary state file, fsync,
+and atomically replace it), verify the destination's committed length, and
+position its output at the confirmed offset before resuming. Read completion
+does not advance the immutable checkpoint automatically. A complete checkpoint
+opens no grant or Worker request. The reader accepts caller-owned buffers and caps each read;
+`transferTo` uses one bounded buffer, never accumulates the file, and does not
+close the caller's destination. The configured timeout and signed grant expiry
+bound a read; a stalled body is closed rather than waiting indefinitely.
+Close each reader on early stop and close the FILE facade before its borrowed
+REST owner. The facade owns its independent Worker transport and active ranges.
+
+For range-aware Java consumers, open a standard read-only
+`SeekableByteChannel`. It does not materialize the object or expose Worker
+grants:
+
+```java
+try (var channel = files.openSeekable(version, 1024 * 1024, 256 * 1024)) {
+    channel.position(knownMediaOffset); // signed 64-bit offset; no request yet
+    var buffer = ByteBuffer.allocate(256 * 1024);
+    int count = channel.read(buffer);
+}
+```
+
+The adapter holds one aligned cache window, at most 8 MiB, and caps each read
+into the caller's buffer; standard channel reads may return fewer bytes than
+the requested capacity. A newly needed window is conditionally read against
+the same observed current version. EOF, seeking and cached reads make no new
+request. A failed window cannot advance the cursor or substitute a changed
+version. Close the channel to release its cache and active range; closing the
+parent FILE facade also invalidates its channels.
+
+## Java SDK streaming FILE upload
+
+Use `putFile` for one complete binary Stage or Volume object of known length,
+including an empty object, up to 5 GiB. The SDK streams the local source through
+bounded buffers and sends one signed Worker request with the exact declared
+length and `application/octet-stream` content type. It never forwards
+Coordinator credentials, accumulates the file, or silently replays a write.
+
+```java
+var path = Path.of("images/example.jpg");
+try (var files = client.files(policy)) {
+    var version = files.putFile(location, path, Files.size(path));
+    try (var reader = files.openRange(version)) {
+        reader.transferTo(destination);
+    }
+}
+```
+
+The overload accepting a `SeekableByteChannel` transfers ownership to the SDK;
+the channel must start at position zero, have exactly the declared size, stay
+unchanged, and support closing a pending read. The SDK closes it on any outcome.
+The returned version comes from the completed upload receipt, not a later HEAD.
+A failed, cancelled, malformed or timed-out receipt is inconclusive: the object
+may already have committed. Reconcile actual object evidence before deciding
+whether to submit a new mutation. Closing the FILE facade cancels its active
+request and closes its source; cancellation does not prove rollback.
+
+### Multipart uploads with durable source evidence
+
+Use explicit multipart for nonempty objects requiring multiple upload parts
+or a caller-selected MIME type. The current Worker advertises a 64 MiB part
+size, at most 10,000 parts. The part count and total length are validated;
+file bytes are always read in the configured bounded chunks (at most 8 MiB),
+not buffered as an entire part or file. The session has its own absolute
+expiry and every operation obtains a fresh signed write grant.
+
+```java
+// persist implements org.pangrova.client.http.MultipartReceiptWriter:
+// atomically write and fsync
+// the supplied receipt in application-owned private durable storage.
+var source = Path.of("media/sample.wav");
+var receipt = files.beginUpload(location, Files.size(source), "audio/wav");
+persist.write(receipt); // preserve the returned opaque token immediately
+receipt = files.bindUploadSource(receipt, source, persist);
+while (receipt.acceptedBytes() < receipt.totalBytes()) {
+    receipt = files.uploadNextPart(receipt, source, persist);
+}
+var version = files.completeUpload(receipt, persist);
+```
+
+The source-binding scan is bounded and computes the whole and each exact
+part's SHA-256 before any part request. This is local source evidence, not a
+provider-confirmed digest. Each upload part independently verifies its actual
+streamed bytes before recording the accepted part. The path overload reopens
+at the confirmed offset; channel overloads transfer ownership and close their
+source on each call. Keep the local data unchanged across calls.
+
+`org.pangrova.client.http.file.MultipartReceipt` provides `toJson()` and
+`fromJson()`, sharing the exact current Python SDK receipt encoding, including the explicit nullable `sourceManifest` at
+new-session state and mandatory per-part source digests after binding. The
+receipt contains a sensitive upload token; never log or expose it. One
+application owns the session and serializes its mutations; the receipt is
+not server status or a cross-process concurrency lock. Restore the last
+atomically persisted receipt before resuming, and preserve the completed
+`FileVersion` separately when the final upload returns successfully.
+
+The SDK records mutation intent before sending each part/completion and
+records a validated part acknowledgement before proceeding. A
+`org.pangrova.client.http.exception.MultipartOutcomeUncertain` carries the
+attempted receipt. Do not replay an uncertain part or completion. Explicit abort is available before completion
+was attempted, including an uncertain part; an attempted completion must be
+reconciled from actual object/provider evidence. A local digest or current
+path and length alone does not prove that this multipart transaction committed.
+
+### Exact-version deletion and explicit delivery URLs
+
+`files.delete(version)` requires a previously observed exact `FileVersion`.
+It obtains a fresh authorized delete grant and succeeds only on the Worker’s
+actual `204 No Content` acknowledgement. A missing object, unknown outcome,
+failed precondition, or other service error is not success and is never
+silently replayed. The operation targets the observed data version; it is
+not a promise that the logical key and all earlier versions disappeared, nor
+is it the engine's physical garbage collection protocol.
+
+For a Stage, `files.stageUrl(location)` returns a stable authenticated link
+at the same Coordinator, requiring authorization on every subsequent access.
+The SDK does not follow this link or promise historical-version retention.
+
+When the storage provider supports presigning, explicitly request one
+bearer delivery receipt:
+
+```java
+import org.pangrova.client.http.enums.ProviderUrlMode;
+
+var signed = files.presign(location, ProviderUrlMode.READ, 30);
+// signed.uri() is sensitive bearer material; do not log or share it unintentionally.
+var expiry = signed.expiresAt();
+```
+
+The SDK validates the path, read/write mode, HTTPS URL and actual expiry;
+it never sends Coordinator credentials to or follows the provider URL.
+A requested lifetime is an upper bound, not a guaranteed duration. The
+current S3 adapter implements provider presigning; Local and OSS currently
+return an unsupported-storage error through this existing route. No
+synthetic URL or successful receipt is returned for those backends.
+
+## Versioned Dataset reads
+
+Dataset lifecycle SQL creates a logical version with an explicit read strategy.
+See [Dataset SQL](../../sql-reference/versioning.md#dataset-versions). A completed
+MATERIALIZED PUBLISH statement is a submission acknowledgement, not a published
+artifact manifest. SNAPSHOT publication establishes retained logical identity
+without an export job. In either case, inspect the authoritative state before
+reading. The following routes require a Coordinator with durable
+Dataset and tenant authorization services. All require the authenticated owning
+principal and current tenant, resource and publication authorization.
+
+| Method | Route | Result |
+| --- | --- | --- |
+| GET | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}` | Exact version metadata and state |
+| POST | `/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/open-snapshot` | Ordinary authorized snapshot query and Flight endpoint |
+| POST | `/v1/training-datasets/next-page` | Authorized bounded prefix of an immutable materialized range |
+| POST | `/v1/training-datasets/open-range` | One authorized immutable range and signed Worker endpoint |
+| DELETE | `/v1/training-datasets/reads/{readId}` | 204 close/cancel intent; not physical drain evidence |
+
+Version metadata contains `catalog`, `schema`, `name`, positive `version`,
+`state`, `generation`, `manifestSha256`, `schemaSha256`, ordered `columns`,
+`splitRowCounts`, `orderVersion`, `epoch`, `retentionUntilEpochMs`, `jobId`,
+`readStrategy`, `readCapability` and the nonempty canonical `sourceVersions`
+list of logical source IDs, formats and opaque source snapshots. Manifest fields
+are populated when a durable publication exists. Only an unexpired `PUBLISHED`
+version may be considered for a new read; actual admission reauthorizes it.
+
+The Java REST SDK exposes this exact observation through the existing
+authenticated client owner:
+
+```java
+import org.pangrova.common.client.metadata.DatasetVersionId;
+
+var status = client.trainingDatasets().versionStatus(
+        new DatasetVersionId("lakehouse", "training", "samples", 7));
+System.out.println(status.state());
+System.out.println(status.sourceVersions());
+```
+
+The response is a detached immutable status, including pending, failed and
+retired versions. The bounded GET never opens a read lease or follows a
+Worker endpoint; it does not infer a row count for a logical snapshot or
+claim read authority from publication alone.
+
+For a published, unexpired **materialized** version, the typed Java SDK also
+discovers a nonempty bounded prefix without opening a read:
+
+```java
+import org.pangrova.common.client.metadata.DatasetRangeRequest;
+
+var request = new DatasetRangeRequest(status, 0, Math.min(status.rowCount(), 1000),
+        java.util.List.of("id"));
+var page = client.trainingDatasets().nextPage(request);
+System.out.println(page.request().stop());
+System.out.println(page.fullObjectBytes());
+```
+
+Use this only when the materialized version contains at least one row and the
+requested columns exist. The returned range is the next contiguous immutable
+prefix, with up to 256 referenced objects and 64 MiB of full referenced object
+bytes, not the bytes of a projected Arrow batch. The SDK checks the exact
+range echo, retention timestamp and counters in one bounded request; it does
+not retry the observation, follow object paths or acquire a read lease.
+Actual data reads remain a separate operation. Use the returned exact page
+to open one bounded row cursor:
+
+```java
+try (var cursor = client.trainingDatasets().openRange(
+        page.request(), java.time.Duration.ofMinutes(5))) {
+    while (cursor.next()) {
+        System.out.println(cursor.value(0));
+    }
+    var completion = cursor.completion().orElseThrow();
+    System.out.println(completion.drained());
+}
+```
+
+For a published logical snapshot, use
+`client.trainingDatasets().openSnapshot(status, timeout)` instead. It streams
+the complete defined projection without promising a row count, ordinal
+range, or resume position. The Java SDK borrows its existing Flight result
+transport and retains a bounded current batch, plus the final detached
+materialized row until actual EOF and live FINISHED are confirmed. The read
+cursor must be closed before its REST client. Admission, live status and
+close stay on the original admitting Coordinator; an uncertain admission
+or close is not replayed. Successful completion includes the actual accepted
+close intent and the independently observed drain flag, not an inferred
+physical drain. Application consumption and checkpoint advancement remain
+the caller's responsibility.
+
+| Strategy | Capability | Published manifest | Physical fields |
+| --- | --- | --- | --- |
+| `SNAPSHOT` | `SNAPSHOT_SQL` | Logical source, selection, schema, policy and retention identity | `generation`, `splitRowCounts`, `orderVersion`, `epoch`, `jobId` have no value |
+| `MATERIALIZED` | `MATERIALIZED_RANGE` | Exact immutable output manifest | Generation, row counts, order, epoch and export job identity |
+
+### Ordinary snapshot read
+
+Send exactly this body to the version-specific `open-snapshot` route:
+
+```json
+{ "manifestSha256": "<exact published logical SHA-256>" }
+```
+
+The response contains `manifestSha256`, `readId` (the normal query ID),
+`resultEndpoint` (the ordinary Flight endpoint), and
+`admissionDeadlineEpochMs`. The client must stop delivery by that deadline;
+it is not a guarantee that Workers have drained. The server reauthorizes the
+current owner, validates the immutable source and plan, and runs the complete
+published projection through ordinary query execution. No client projection,
+ordinal range, epoch or cursor is accepted. Query status at the originating
+ingress must confirm FINISHED after consuming the stream; EOF alone does not
+prove success. If status cannot be confirmed, fail the read rather than silently
+retrying it. Close through the common read DELETE route. The source remains
+held until normal execution retirement proves all participants are drained.
+Snapshot mode exposes no count, stable row order, or resumable position.
+Reopening is a new authorized query beginning at the start of the same logical
+version. With a published multi-source SNAPSHOT, the same manifest selects
+every enrolled table at its respective original snapshot. Opening the read
+requires current SELECT on each source and a valid retention owner for each.
+
+### Materialized range reads
+
+The materialized wire contract retains split `all`, epoch 0 and order version
+`artifact-manifest-order-v1` as fixed compatibility values, not a training
+policy or schedule.
+
+Submit the exact manifest identity and a nonempty half-open global ordinal
+interval, with a unique ordered column projection:
+
+```json
+{
+  "catalog": "lake",
+  "schema": "training",
+  "name": "samples",
+  "version": 7,
+  "manifestSha256": "<exact published SHA-256>",
+  "split": "all",
+  "epoch": 0,
+  "orderVersion": "artifact-manifest-order-v1",
+  "start": 0,
+  "stop": 128,
+  "columns": ["feature", "label"]
+}
+```
+
+For large logical intervals, submit this same request first to
+`/v1/training-datasets/next-page`. Its response contains only an exact
+`range` echo of the request, `pageStop` (exclusive global row ordinal),
+`fullObjectBytes`, and `objectCount`. A nonempty page is the maximal contiguous
+prefix under both bounds: at most 64 MiB of full referenced immutable object
+bytes and at most 256 objects. Even partially selected objects are charged
+their full bytes because the Worker must verify their checksums. A page may
+end before the requested stop; it is never allowed to skip rows or change
+projection/order. Empty versions have no nonempty read to open.
+
+Open exactly the returned half-open interval using `/open-range`, replacing only
+`stop` with `pageStop`; after complete acknowledged consumption, advance
+`start` to that global row ordinal and discover the next page. An oversized
+open is rejected before Worker dispatch, never silently truncated. Discovery
+creates no lease, ticket, or storage grant. Both discovery and each open
+independently reauthorize the current owner, manifest, retention and storage
+authority and verify immutable manifest metadata. The server does not expose
+object locations or issue an unbounded manifest segment list. Publication
+atomically validates and indexes the complete canonical manifest. Each
+operation uses a bounded row-offset seek and verifies the selected immutable
+object receipts and contiguous range against the exact publication proof.
+The page limits are admission and metadata-work bounds, not a latency SLA.
+An old oversized object cannot be read as a partial-byte page.
+
+The actual admitted Worker must independently advertise the Native-configured
+immutable artifact cache capacity and exact cache/materializer and tabular
+export capabilities. Zero/unadvertised or insufficient capacity cannot qualify.
+The configured capacity is a ceiling, not free cache space or a reservation;
+the Worker still enforces its exact resource grant, physical cache pinning and
+concurrent admission.
+
+The successful open response contains an exact `range` echo, `readId` (the
+actual query execution ID), `resultEndpoint` (host, port, protocol and opaque
+signed Flight ticket), and `expiresAtEpochMs`. The expiry is bounded by the
+request's actual execution owner lease, configured task deadline and version
+retention; no automatic ticket renewals or replays. The Coordinator derives
+object ranges from verified immutable export metadata, not paths supplied by
+clients, and the Worker enforces the exact storage authority and version
+receipts. It uses one Native direct-result task and requires a configured
+immutable artifact cache, sufficient capacity for the selected whole objects,
+and the ordinary Worker admission budget. The Coordinator checks the current
+Native cache capability; exact cache capacity is enforced on the Worker.
+
+A range is not visible until normal query/tenant admission, exact Worker
+issuance, durable read-lease preparation and a real authenticated Worker
+acknowledgement have succeeded. An explicit close is idempotent and can be
+sent through a different Coordinator; the execution owner observes durable
+close intent and cancels the exact query. Closing or expiring a ticket is
+never evidence of physical release. Normal and recovered exact Worker drain
+receipts settle the durable read lease before reclamation can advance.
+The client is documented in [Python Dataset reads](python-training.md),
+with a distinct [live acceptance procedure](python-acceptance.md).
+
+### Stage import source observations
+
+When the Stage import runtime is explicitly enabled, read the submitting
+principal's current authorized progress without accessing media:
+
+```http
+GET /v1/stage-imports/{importId}/sources?offset=0&limit=64
+```
+
+Responses include the existing job `status`, zero-based `offset`,
+`nextOffset` (null at the end), and the bounded source observations
+(`relativePath`, `ordinal`, `phase` and positive identity/content metadata).
+The default page contains 64 sources, with a maximum of 128. Requested names
+are immutable across pages; observed progress can advance between requests.
+Neither a prepared source nor cancellation intent is proof of publication
+or physical cleanup. Content SHA-256 and MIME are only reported after
+governed FILE verification. The response contains no provider URI, raw
+version, grant or bearer, and does not open media or take an execution lease.
+
+See [Stage import metadata progress](../catalogs/volumes-stages-files.md#stage-import-metadata-progress)
+for exact phase/field semantics and the qualification boundary.
+
+## Troubleshooting
 
 | Issue | Cause | Fix |
 |-------|-------|-----|
@@ -419,3 +1012,89 @@ execution or network-drain evidence; even a 404 from an unrelated proxy is rejec
 | `SSL handshake failed` | Wrong trust roots, missing client certificate, or hostname mismatch | REST HTTPS uses `sslTrustStore`/`sslTrustStorePassword`; result transport uses independent PEM `ResultTransportSecurity` trust roots and a paired client certificate/key for mutual TLS |
 | Slow first query | Possible JVM warmup, cold caches, Native initialization, or storage latency | Inspect the query profile and logs; do not assume subsequent queries will be faster |
 | `Query not found` after submit | Query was removed or results are no longer available | Inspect query status and result authorization deadline; Worker terminal retention does not extend either |
+
+
+## Java native catalog metadata
+
+The Java HTTP SDK exposes connector-neutral native SQL catalog queries through
+`client.catalogMetadata()`. This is distinct from the open-catalog REST
+interop API. Results follow the submitting identity and existing SQL authority;
+there is no additional provider routing or credential handling.
+
+```java
+try (var tables = client.catalogMetadata().listTables(
+        List.of("lake"), "raw%", "%", Duration.ofSeconds(30))) {
+    while (tables.next()) {
+        var table = tables.row();
+        System.out.println(table.namespace() + "." + table.name());
+    }
+    // Complete only after all observed child queries consumed results and drained.
+    if (!tables.complete()) throw new IllegalStateException("Incomplete catalog listing");
+}
+```
+
+Use `listCatalogs`, `listSchemas`, `listTables`, `describeTable`,
+`describeTableExtended`, `listColumns`, and `describeCatalog` for typed native
+metadata. Name patterns use case-sensitive JDBC percent, underscore, and
+backslash-escape semantics. Names and rows retain their actual native query
+identity and order. Extended column metadata includes nullable MANAGED or
+EXTERNAL FILE ownership; it does not fabricate a declaration for ordinary
+columns.
+
+Single-query metadata cursors yield detached typed rows within the underlying
+bounded Flight transport. EOF is not success until the actual terminal query
+status is FINISHED. `completion()` retains that evidence; `awaitDrained()`
+requires actual physical drain within the original observation budget.
+Closing an abandoned owned metadata cursor releases its Flight stream and
+requests query cancellation once; an uncertain outcome is not replayed or
+reported as drained. Detached query-job control remains separately explicit.
+
+Catalog-wide table listing builds only a bounded unique schema-name manifest
+(defaults: at most 4096 names and 16 MiB of UTF-8 names; callers may lower the
+limits with `TableScanOptions`). It consumes and actually drains the schema
+query before issuing any table query, then processes table queries sequentially
+with actual drain between them. No two query slots are required, no spill is
+hidden, and table rows are not buffered as a complete list. Exceeding the
+manifest bound fails explicitly; select an exact schema instead. This is live
+metadata traversal, not a cross-query snapshot.
+
+
+Native file-space discovery also supports typed `listViews`, `listStages`,
+`listVolumes`, `describeStage` and `describeVolume`. The Stage and Volume
+contracts retain their own declared INTERNAL/MANAGED/EXTERNAL types and
+Stage directory status. Native descriptions include observed creation and
+update times; they are not object versions. An external location is the
+declared structural storage URI, not a signed URL or a permission to access
+the provider. These metadata methods do not follow the location.
+
+Use `listSnapshots`, `listDataFiles`, `listManifests`, and `listPartitions` for
+connector-native metadata. The format determines whether a relation exists
+and the actual schema it exposes. A `CatalogMetadataRow` contains its real
+column descriptors and detached typed values, including SQL nulls. The
+cursor's `columns()` is available before reading rows, including an empty
+result; no fields are fabricated to make different formats look alike.
+
+```java
+try (var snapshots = client.catalogMetadata().listSnapshots(
+        new MetadataTableIdentifier(List.of("lake", "raw"), "items"),
+        Duration.ofSeconds(30))) {
+    System.out.println(snapshots.columns());
+    while (snapshots.next()) {
+        var row = snapshots.row();
+        System.out.println(row.values());
+    }
+    snapshots.awaitDrained();
+}
+```
+
+`listTableControls` returns the stable native table ownership, version and
+statistics schema, including nullable metadata and 64-bit revision/statistics
+values. An uncollected statistic remains the native `-1` sentinel.
+
+`listStreams` and `describeStream` expose only the declared public stream
+metadata and observed lifecycle state. Provider configuration and private
+runtime diagnostics do not cross this metadata boundary. `listIndexes`
+returns actual native index descriptors, including the 32-bit generation
+field. `listBranches` and `listTags` retain their connector-defined native
+schemas. Unavailable relations are reported by the actual query; the client
+does not emulate them.

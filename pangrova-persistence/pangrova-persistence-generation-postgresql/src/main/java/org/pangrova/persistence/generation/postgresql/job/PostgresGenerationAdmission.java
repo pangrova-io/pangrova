@@ -61,6 +61,13 @@ final class PostgresGenerationAdmission {
         }
         List<GenerationPage> validated = validatePages(job, pages);
         validateStageCohorts(dispatchSpec.stageGraph(), validated);
+        if (org.pangrova.generation.codec.format.TabularOutputCohortContract.isTrainingArtifact(job.artifactId())) {
+            for (var stage : dispatchSpec.stageGraph().stages()) {
+                org.pangrova.generation.codec.format.TabularOutputCohortContract.fromFrozenStage(stage,
+                        job.artifactId(), job.stagingGeneration(), job.sourceId(), job.sourceSnapshot())
+                        .ifPresent(contract -> contract.requireJob(job));
+            }
+        }
         return validated;
     }
 

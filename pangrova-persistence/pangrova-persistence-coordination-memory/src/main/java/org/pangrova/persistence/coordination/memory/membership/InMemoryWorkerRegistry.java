@@ -21,7 +21,13 @@ public final class InMemoryWorkerRegistry implements WorkerRegistry {
     @Override
     public void register(WorkerSnapshot worker) {
         Objects.requireNonNull(worker, "worker must not be null");
-        workers.put(worker.workerId(), worker);
+        workers.compute(worker.workerId(), (id, existing) -> {
+            if (existing != null && existing.registrationIdentity().equals(worker.registrationIdentity())
+                    && !Objects.equals(existing.stagePreparation(), worker.stagePreparation())) {
+                throw new IllegalArgumentException("Worker Stage capability cannot change within one incarnation");
+            }
+            return worker;
+        });
     }
 
     @Override
@@ -29,7 +35,8 @@ public final class InMemoryWorkerRegistry implements WorkerRegistry {
         Objects.requireNonNull(worker, "worker must not be null");
         var accepted = new java.util.concurrent.atomic.AtomicBoolean();
         workers.compute(worker.workerId(), (id, existing) -> {
-            if (existing != null && !existing.registrationIdentity().equals(worker.registrationIdentity())) {
+            if (existing != null && (!existing.registrationIdentity().equals(worker.registrationIdentity())
+                    || !Objects.equals(existing.stagePreparation(), worker.stagePreparation()))) {
                 return existing;
             }
             accepted.set(true);
@@ -66,7 +73,7 @@ public final class InMemoryWorkerRegistry implements WorkerRegistry {
                 snapshot.cacheSummary() != null ? snapshot.cacheSummary() : existing.cacheSummary(),
                 existing.capabilityInventory(),
                 existing.copyTaskTlsPort(), existing.admissionDomainId(), existing.incarnationId(),
-                        existing.shuffleDeployment(), existing.cdcIngestSupported()
+                        existing.shuffleDeployment(), existing.cdcIngestSupported(), existing.stagePreparation()
             );
             updated.set(next);
             return next;

@@ -166,6 +166,7 @@ endif()
 # ==============================================================================
 # Options
 # ==============================================================================
+option(PANGROVA_LINK_OSS_READER "Link the official SDK for exact-version OSS reads" OFF)
 option(PANGROVA_BUILD_TESTS "Build C++ tests" ON)
 option(PANGROVA_ENABLE_OTEL "Enable OpenTelemetry C++ SDK for native tracing" ON)
 # Warnings-as-errors for first-party code. On by default to catch issues
@@ -472,6 +473,18 @@ if(VELOX_FOUND)
 endif()
 target_link_libraries(pangrova_native_deps INTERFACE lance_c_ffi)
 
+if(PANGROVA_LINK_OSS_READER)
+  include(PangrovaOssSdk)
+  set(_oss_reader "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedVersionReader.cc")
+  target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}")
+  set_source_files_properties("${_oss_reader}" PROPERTIES INCLUDE_DIRECTORIES "${_oss_source}/sdk/include")
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedArtifactStorage.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  add_dependencies(pangrova_native_core_objects pangrova_oss_sdk_qualification)
+  target_link_libraries(pangrova_native_deps INTERFACE
+    pangrova_oss_qualified_sdk CURL::libcurl OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+endif()
+
 include(PangrovaFunctionCatalog)
 
   # SHARED library: uses the OBJECT targets + adds visibility hidden + Velox force-load.
@@ -718,6 +731,11 @@ if(PANGROVA_BUILD_TESTS)
       target_link_libraries(pangrova_native_tests PRIVATE pangrova_proto)
     endif()
 
+    if(PANGROVA_LINK_OSS_READER)
+      target_sources(pangrova_native_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/oss-range-qualification/OssLinkedSourceReaderTest.cpp")
+      target_include_directories(pangrova_native_tests PRIVATE "${_oss_source}/sdk/include")
+    endif()
     gtest_discover_tests(pangrova_native_tests
       DISCOVERY_MODE PRE_TEST
       DISCOVERY_TIMEOUT 120
@@ -728,6 +746,9 @@ if(PANGROVA_BUILD_TESTS)
   # silent regression there breaks the build long before any C++ test runs, so
   # its unit tests belong in the same `ctest` invocation as everything else.
   find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PANGROVA_PRODUCTION_BUILD)
+    include(PangrovaOssQualification)
+  endif()
   if(Python3_Interpreter_FOUND)
     add_test(
       NAME patch_flight_types

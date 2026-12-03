@@ -24,6 +24,11 @@ public interface IndexDescriptors {
         throw new UnsupportedOperationException("Durable Native submission admission is unavailable");
     }
 
+    /** Registers the Native attempt and its exact submitting subject before any job or pin exists. */
+    default void registerNativeIndex(IndexDescriptor descriptor, String attemptId, String principal) {
+        throw new UnsupportedOperationException("Durable Native registration authority is unavailable");
+    }
+
     /** Atomically registers a scalar descriptor with its real deferred build subject. */
     default void registerIndexWithBuildAuthority(IndexDescriptor descriptor, String principal) {
         throw new UnsupportedOperationException("Durable scalar index authority is unavailable");
@@ -151,6 +156,16 @@ public interface IndexDescriptors {
     List<IndexDescriptor> findReadyIndexesForColumns(
             String tenantId, String catalog, String schema, String table,
             List<String> columns, boolean includeStale);
+
+    /**
+     * Exact READY candidates whose active publication belongs to the selected
+     * snapshot. Stores unable to prove this contract fail closed.
+     */
+    default List<PublishedIndexCandidate> findPublishedIndexCandidates(
+            String tenantId, String catalog, String schema, String table,
+            String sourceSnapshot, List<String> columns) {
+        return List.of();
+    }
 
     /** Marks an index as DROPPED. */
     void dropIndex(String indexId, Instant timestamp);

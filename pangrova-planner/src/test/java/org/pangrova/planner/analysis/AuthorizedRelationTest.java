@@ -4,7 +4,6 @@ import org.pangrova.planner.enums.StageTerminalPurpose;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
-import org.pangrova.planner.analysis.AuthorizedStageGraph;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
@@ -18,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,6 +55,44 @@ class AuthorizedRelationTest {
                 "digest", true, Map.of(), Map.of(), graph())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new AuthorizedRelation(new byte[] {1}, List.of(), List.of("id"), List.of(),
                 "digest", true, Map.of(), Map.of(), graph())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void returnsAllProtectedReadsInCanonicalOrderWithTheirActualPolicy() {
+        var first = source("a");
+        var last = source("z");
+        var filter = new PolicySnapshot(Optional.of("id > 5"), Map.of("id", Optional.empty()));
+        var mask = new PolicySnapshot(Optional.empty(), Map.of("id", Optional.of("id + 1")));
+        var compiled = compiled(List.of(last, first),
+                Map.of(first.qualifiedName(), filter, last.qualifiedName(), mask));
+        var permissions = compiled.requireReadPermissions();
+        assertThat(permissions).extracting(permission -> permission.table().table()).containsExactly("a", "z");
+        assertThat(permissions).extracting(permission -> permission.observedPolicy()).containsExactly(filter, mask);
+    }
+
+    @Test
+    void refusesMissingExtraOrAmbiguousSourceEvidence() {
+        var source = source("a");
+        var mask = new PolicySnapshot(Optional.empty(), Map.of("id", Optional.empty()));
+        var exact = Map.of(source.qualifiedName(), mask);
+        var incomplete = Map.of(source.qualifiedName(), PolicySnapshot.empty());
+        var extra = Map.of(source.qualifiedName(), mask, "cat.schema.extra", mask);
+        for (var invalid : List.of(compiled(List.of(source), Map.of()), compiled(List.of(source), extra),
+                compiled(List.of(source), incomplete), compiled(List.of(source, source), exact))) {
+            assertThatThrownBy(invalid::requireReadPermissions)
+                    .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        }
+    }
+
+    private static SplitSourceDescriptor source(String table) {
+        return new SplitSourceDescriptor("cat", "schema", table, org.pangrova.connector.api.metadata.Constraint.EMPTY,
+                List.of("id"), Optional.empty());
+    }
+
+    private static AuthorizedRelation compiled(List<SplitSourceDescriptor> sources,
+            Map<String, PolicySnapshot> policies) {
+        return new AuthorizedRelation(new byte[] {1}, sources, List.of("id"), List.of("BIGINT"),
+                "digest", false, Map.of(), policies, graph());
     }
 
     private static AuthorizedStageGraph graph() {

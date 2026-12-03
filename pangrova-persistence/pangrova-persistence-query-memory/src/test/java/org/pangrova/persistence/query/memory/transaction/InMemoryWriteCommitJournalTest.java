@@ -4,13 +4,14 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
-import org.pangrova.persistence.query.api.commit.CdcSourceIdentity;
+import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -52,8 +53,8 @@ class InMemoryWriteCommitJournalTest {
     @Test
     void cdcSourceIdentitySurvivesTheJournalLifecycle() {
         var journal = new InMemoryWriteCommitJournal();
-        var cdc = new CdcSourceIdentity("stream-orders", "epoch-1",
-                List.of(new CdcSourceIdentity.OffsetRange("orders", 0, 10, 20)));
+        var cdc = new CdcSourceCommitIdentity("stream-orders", "epoch-1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty(), Optional.empty());
         var intent = intent(cdc);
         journal.recordIntent(intent);
 
@@ -87,7 +88,7 @@ class InMemoryWriteCommitJournalTest {
         return intent(null);
     }
 
-    private static WriteCommitEntry intent(CdcSourceIdentity cdcSource) {
+    private static WriteCommitEntry intent(CdcSourceCommitIdentity cdcSource) {
         var table = new QualifiedTableName("catalog", "schema", "table");
         var declaration = new WriteDeclarationSnapshot(table, "0".repeat(64), "0".repeat(64), false);
         // Storage-only test: opaque receipt bytes are fingerprinted, never used as permission to execute.

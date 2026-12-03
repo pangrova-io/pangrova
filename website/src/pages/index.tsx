@@ -83,9 +83,9 @@ const features: {
   },
   {
     icon: 'sparkles',
-    title: 'Analytics and AI in SQL',
+    title: 'Storage-native analytics and retrieval',
     description:
-      'Relational SQL, vector and full-text retrieval, and governed model invocation share one planning, execution, and governance path.',
+      'Relational SQL, governed data, scalar, vector and full-text retrieval share one planning and execution path. Optional external model integrations consume the same data boundary.',
     link: '/docs/architecture/ai-native/',
     linkLabel: 'AI-native architecture',
   },
@@ -293,7 +293,7 @@ function QuickStart() {
               <li>
                 <span>1</span>
                 <div>
-                  Install JDK 17, Maven 3.9+, Gradle 8.14.4, Python 3.10+, CMake, Ninja, and a C++20
+                  Install JDK 17, Maven 3.9+, Python 3.10+, CMake, Ninja, and a C++20
                   compiler.
                 </div>
               </li>
@@ -321,8 +321,7 @@ function QuickStart() {
             <Tabs>
               <TabItem value="standalone" label="Standalone" default>
                 <CodeBlock language="bash">
-{`.pangrova/scripts/build-iceberg-sdk-candidate.sh
-./pangrova-worker-native/bin/build-native.sh
+{`./pangrova-worker-native/bin/build-native.sh
 mvn clean package -DskipTests
 ./bin/pangrova-standalone.sh`}
                 </CodeBlock>

@@ -20,6 +20,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.ByteBuffer;
@@ -125,6 +126,29 @@ class IcebergColumnarPageSinkTest {
             assertThat(metadata).isEmpty();
         }
         assertThat(readFiles(table, metadata)).isEmpty();
+        try (var files = Files.walk(warehouse)) {
+            assertThat(files.filter(path -> path.toString().endsWith(".parquet"))).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cdcAppendEmptyCompletionIsTypedButOrdinaryEmptyAndAbortRemainDistinct(boolean partitioned)
+            throws Exception {
+        var table = createTable(partitioned);
+        var context = new IcebergWriteContext(table, table.schema(), "db", "table");
+        try (var sink = IcebergPageSink.forCdcAppend(context)) {
+            assertThat(sink.finishWithMetadata()).isEqualTo("[]".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertThat(sink.finishWithMetadata()).isEqualTo("[]".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        try (var sink = IcebergPageSink.forCdcAppend(context)) {
+            sink.abort();
+            assertThat(sink.finishWithMetadata()).isEmpty();
+        }
+        try (var sink = new IcebergPageSink(context)) {
+            assertThat(sink.finishWithMetadata()).isEmpty();
+        }
+        assertThat(table.currentSnapshot()).isNull();
         try (var files = Files.walk(warehouse)) {
             assertThat(files.filter(path -> path.toString().endsWith(".parquet"))).isEmpty();
         }

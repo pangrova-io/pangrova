@@ -1,5 +1,7 @@
 package org.pangrova.planner.metadata;
 
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
+import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.parser.api.enums.FileStorageMode;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.api.enums.BaseType;
@@ -11,9 +13,6 @@ import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.RowField;
 import org.pangrova.types.RowType;
 import org.pangrova.types.Type;
-import org.pangrova.types.primitive.BigIntType;
-import org.pangrova.types.primitive.VarcharType;
-import org.pangrova.types.primitive.temporal.TimestampType;
 
 import java.util.List;
 import java.util.Map;
@@ -21,12 +20,7 @@ import java.util.Map;
 /** Maps DDL type declarations to connector types and structural properties. */
 public final class DdlTypeMapper {
 
-    private static final RowType FILE_STRUCT_TYPE = new RowType(List.of(
-            new RowField("uri", VarcharType.UNBOUNDED),
-            new RowField("mime_type", VarcharType.UNBOUNDED),
-            new RowField("size", BigIntType.INSTANCE),
-            new RowField("checksum", VarcharType.UNBOUNDED),
-            new RowField("created_at", TimestampType.WITHOUT_TIMEZONE)));
+    private static final Type FILE_STRUCT_TYPE = PangrovaTypeConverter.fromSqlTypeName("FILE");
 
     private DdlTypeMapper() {}
 
@@ -34,22 +28,34 @@ public final class DdlTypeMapper {
             List<CreateTableStatement.ColumnDefinition> columns,
             Map<String, String> properties) {
         for (CreateTableStatement.ColumnDefinition column : columns) {
-            DataTypeSpec type = column.type();
-            if (type instanceof DataTypeSpec.VectorType vector) {
-                properties.put("pangrova.vector.dimension." + column.name(),
-                        String.valueOf(vector.dimension()));
-            }
-            if (type instanceof DataTypeSpec.ArrayType array) {
-                properties.put("pangrova.array.element." + column.name(),
-                        array.elementType().toCanonicalString());
-            }
-            if (type instanceof DataTypeSpec.FileType file) {
-                properties.put("pangrova.file.column." + column.name(), "true");
-                if (file.storage() == FileStorageMode.MANAGED) {
-                    properties.put("pangrova.file.storage." + column.name(), "MANAGED");
-                }
+            properties.putAll(columnStructuralProperties(column.name(), column.type()));
+        }
+    }
+
+    /** Preserves exact ALTER declarations just as CREATE retains structural type parameters. */
+    public static org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column typedColumn(
+            String name, DataTypeSpec spec) {
+        return new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
+                name, map(spec), java.util.OptionalInt.empty(), parameterizedType(spec));
+    }
+
+    /** Format-independent SQL structural attributes of exactly one declared column. */
+    public static Map<String, String> columnStructuralProperties(String name, DataTypeSpec type) {
+        Map<String, String> properties = new java.util.HashMap<>();
+        if (type instanceof DataTypeSpec.VectorType vector) {
+            properties.put("pangrova.vector.dimension." + name, String.valueOf(vector.dimension()));
+        }
+        if (type instanceof DataTypeSpec.ArrayType array) {
+            properties.put("pangrova.array.element." + name, array.elementType().toCanonicalString());
+        }
+        if (type instanceof DataTypeSpec.FileType file) {
+            properties.put(FileColumnDeclaration.COLUMN_PREFIX + name, "true");
+            if (file.storage() == FileStorageMode.MANAGED) {
+                properties.put(FileColumnDeclaration.STORAGE_PREFIX + name,
+                        FileColumnStorageMode.MANAGED.name());
             }
         }
+        return Map.copyOf(properties);
     }
 
     /** Maps a parsed DDL type to the engine logical type. */

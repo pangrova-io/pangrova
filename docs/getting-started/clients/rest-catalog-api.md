@@ -7,7 +7,10 @@ description: "Iceberg-style REST catalog endpoints served by the Coordinator"
 
 When the Coordinator runs with the metadata service enabled, it serves an
 Iceberg-style REST catalog API under `/v1`. Catalog tooling, notebooks, and external
-engines can list, create, and drop namespaces and tables over plain HTTP.
+engines can use the documented namespace and table operations over HTTP.
+Use HTTPS and the configured authentication method for credential-bearing
+connections. The local plaintext examples are for isolated development
+only; they are not production deployment instructions.
 
 All endpoints produce and consume `application/json`. Identifier characters are
 restricted to alphanumerics, underscore, dot, and dash.

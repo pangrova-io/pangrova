@@ -1,5 +1,7 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
+import org.pangrova.metadata.testinfra.GenerationArtifactReportFixture;
+
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.generation.submission.GenerationStageGraphFactory;
@@ -9,7 +11,6 @@ import org.pangrova.persistence.generation.postgresql.publication.JdbcGeneratedV
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildDescriptor;
@@ -20,8 +21,6 @@ import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.page.GenerationSplit;
-import org.pangrova.generation.api.execution.GenerationExecutionOwner;
-import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
@@ -42,7 +41,6 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 
 import javax.sql.DataSource;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
@@ -231,7 +229,6 @@ class GenerationPublicationFenceLockIntegrationTest {
             var producer = anchors.tryAcquire(key.executionId(), "producer", "producer-process", Duration.ofSeconds(30))
                     .orElseThrow();
             var lease = buildStore.claimNextPage("tenant", "job", producer, 1, Duration.ofSeconds(30), start).orElseThrow();
-            byte[] report = "metadata-publication-report".getBytes(StandardCharsets.UTF_8);
             List<String> roles = kind == Kind.INDEX ? List.of("DISKANN_GRAPH", "RAW_VECTORS", "ROW_LOCATORS")
                     : export ? List.of("TABULAR_DATA") : List.of("GENERATED_VALUES", "ROW_LOCATORS");
             var outputs = new java.util.ArrayList<GenerationOutput>();
@@ -241,9 +238,8 @@ class GenerationPublicationFenceLockIntegrationTest {
                         export ? GenerationOutputScope.WORK_UNIT : GenerationOutputScope.SOURCE_OBJECT,
                         32, 4, "b".repeat(64), ""));
             }
-            assertThat(buildStore.completePage(new GenerationPageCompletion("tenant", "job", lease.pageId(),
-                    lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report), outputs, start,
-                    GenerationExecutionOwner.from(producer)))).isTrue();
+            assertThat(buildStore.completePage(GenerationArtifactReportFixture.completion(job, lease, outputs, start)))
+                    .isTrue();
             assertThat(anchors.yield(producer)).isTrue();
             var anchor = anchors.tryAcquire(key.executionId(), "publisher", "publisher-process", Duration.ofSeconds(5))
                     .orElseThrow();

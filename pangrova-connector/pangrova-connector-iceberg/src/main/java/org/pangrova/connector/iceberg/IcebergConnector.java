@@ -37,7 +37,6 @@ public class IcebergConnector implements Connector {
     private final IcebergMetadata metadata;
     private final IcebergSplitManager splitManager;
     private final IcebergPageSourceProvider pageSourceProvider;
-    private final IcebergPageSinkProvider pageSinkProvider;
     private final IcebergMaterializationSourceProvider materializationSourceProvider;
     private final ScheduledExecutorService pinEvictionScheduler;
     private final AtomicBoolean shutdownInProgress = new AtomicBoolean();
@@ -69,15 +68,20 @@ public class IcebergConnector implements Connector {
 
     IcebergConnector(String catalogName, Catalog catalog, FileIO fileIO,
                      java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup) {
+        this(catalogName, catalog, fileIO, accessibleEncryptionKeys, exactTableNameLookup, IcebergAcceptedReads.NONE);
+    }
+
+    IcebergConnector(String catalogName, Catalog catalog, FileIO fileIO,
+                     java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup,
+                     IcebergAcceptedReads reads) {
         this.catalogName = catalogName;
         this.catalog = catalog;
         this.ownedFileIO = fileIO;
         this.metadata = new IcebergMetadata(catalog, catalogName,
                 IcebergMetadata.DEFAULT_PIN_TTL_MS, IcebergMetadata.DEFAULT_COMMIT_TIMEOUT_MS,
-                accessibleEncryptionKeys, fileIO, exactTableNameLookup);
+                accessibleEncryptionKeys, fileIO, exactTableNameLookup, reads);
         this.splitManager = new IcebergSplitManager(catalogName, catalog, new IcebergExpressionToSubstrait(), metadata);
         this.pageSourceProvider = new IcebergPageSourceProvider(catalog);
-        this.pageSinkProvider = new IcebergPageSinkProvider(catalog);
         this.materializationSourceProvider = new IcebergMaterializationSourceProvider(catalogName, catalog);
         this.pinEvictionScheduler = ManagedExecutorFactory
                 .newSingleThreadScheduledExecutor("iceberg-pin-eviction");
@@ -117,7 +121,7 @@ public class IcebergConnector implements Connector {
 
     @Override
     public ConnectorPageSinkProvider getPageSinkProvider() {
-        return pageSinkProvider;
+        return new IcebergPageSinkProvider(catalog);
     }
 
     @Override

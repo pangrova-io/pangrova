@@ -147,6 +147,9 @@ message CapabilityInventory {
   repeated ModelAvailability models = 10;
   repeated FunctionAvailability functions = 11;
   FunctionCatalogManifest function_catalog = 12;
+  // Native's configured immutable artifact cache ceiling, not currently free
+  // disk or a reservation. Zero means unavailable/unadvertised.
+  uint64 immutable_artifact_cache_capacity_bytes = 13;
 }
 
 // Generic function contracts share canonical Substrait concrete types. This

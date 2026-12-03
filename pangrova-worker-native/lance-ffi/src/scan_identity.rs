@@ -6,7 +6,7 @@ use arrow_schema::{DataType, Field, Schema};
 use lance_core::{utils::address::RowAddress, ROW_ADDR};
 use lance_table::format::Fragment;
 
-pub(crate) const POSITION: &str = "$pangrova$row_position";
+pub(crate) use crate::reader_output::ROW_POSITION as POSITION;
 
 pub(crate) fn requested(columns: Option<&[String]>) -> bool {
     columns.is_some_and(|columns| columns.iter().any(|column| column == POSITION))

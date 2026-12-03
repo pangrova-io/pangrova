@@ -1,5 +1,6 @@
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.streaming.enums.TriggerPriority;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
@@ -27,7 +28,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>Concurrency strategy: a single monitor lock ({@code lock}) guards all
  * check-then-act sequences that span multiple ConcurrentHashMap instances
- * ({@code inFlightTasks}, {@code lastMaintenanceTime}) and the task queue.
+ * ({@code inFlightTasks}, {@code lastCompactionTime}) and the task queue.
  * Individual map reads outside the lock are safe because ConcurrentHashMap
  * provides volatile-read semantics, but any compound operation (read-then-write
  * or read-from-A-then-write-to-B) must hold the lock.</p>
@@ -41,7 +42,7 @@ public class MaintenanceScheduler implements AutoCloseable {
     private final MaintenanceConfig config;
     private final Semaphore concurrencyLimiter;
     private final PriorityBlockingQueue<MaintenanceTask> taskQueue;
-    private final ConcurrentHashMap<String, Instant> lastMaintenanceTime;
+    private final ConcurrentHashMap<String, Instant> lastCompactionTime;
     private final ConcurrentHashMap<String, Boolean> inFlightTasks;
     private final ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock> tableMaintenanceLocks;
     private final ExecutorService taskExecutor;
@@ -58,7 +59,7 @@ public class MaintenanceScheduler implements AutoCloseable {
         this.config = config;
         this.concurrencyLimiter = new Semaphore(config.maxConcurrentTasks());
         this.taskQueue = new PriorityBlockingQueue<>(config.taskQueueCapacity());
-        this.lastMaintenanceTime = new ConcurrentHashMap<>();
+        this.lastCompactionTime = new ConcurrentHashMap<>();
         this.inFlightTasks = new ConcurrentHashMap<>();
         this.tableMaintenanceLocks = new ConcurrentHashMap<>();
         this.taskExecutor = ManagedExecutorFactory.newFixedThreadPool(
@@ -213,7 +214,8 @@ public class MaintenanceScheduler implements AutoCloseable {
 
     private TriggerPriority evaluatePriority(String tableName) {
         MaintenanceStatus status = maintenance.getMaintenanceStatus(tableName);
-        if (status.equalityDeleteFiles() >= config.maxEqualityDeleteFiles()) {
+        if (status.equalityDeleteFiles().isPresent()
+                && status.equalityDeleteFiles().getAsLong() >= config.maxEqualityDeleteFiles()) {
             return TriggerPriority.THRESHOLD;
         }
         if (hasSmallFilesReady(tableName, status)) {
@@ -226,12 +228,13 @@ public class MaintenanceScheduler implements AutoCloseable {
     }
 
     private boolean hasSmallFilesReady(String tableName, MaintenanceStatus status) {
-        return status.smallFilesCount() >= config.minFilesToCompact()
+        return status.smallFilesCount().isPresent()
+            && status.smallFilesCount().getAsLong() >= config.minFilesToCompact()
             && isIntervalElapsed(tableName, config.compactionScanInterval());
     }
 
     private boolean isIntervalElapsed(String tableName, Duration interval) {
-        Instant last = lastMaintenanceTime.get(tableName);
+        Instant last = lastCompactionTime.get(tableName);
         return last == null || Instant.now().isAfter(last.plus(interval));
     }
 
@@ -270,7 +273,7 @@ public class MaintenanceScheduler implements AutoCloseable {
             // the periodic scan visits the full retention policy, so expiry and
             // orphan cleanup cannot be triggered by a single write on a node that
             // does not hold maintenance leadership.
-            CompletableFuture<Void> awaited;
+            CompletableFuture<ScheduledMaintenanceOutcome> awaited;
             if (task.priority() == TriggerPriority.SCHEDULED_SCAN) {
                 awaited = maintenance.runScheduledMaintenanceAsync(task.tableName());
                 issued = awaited;
@@ -278,16 +281,23 @@ public class MaintenanceScheduler implements AutoCloseable {
                 CompletableFuture<CompactionResult> compaction =
                         maintenance.compactAsync(task.tableName());
                 issued = compaction;
-                awaited = compaction.thenApply(ignored -> null);
+                awaited = compaction.thenApply(result -> ScheduledMaintenanceOutcome.forCompaction(result.outcome()));
             }
-            awaited
+            ScheduledMaintenanceOutcome outcome = awaited
                 .orTimeout(config.taskTimeout().toMillis(), TimeUnit.MILLISECONDS)
                 .join();
-            synchronized (lock) {
-                lastMaintenanceTime.put(task.tableName(), Instant.now());
+            if (outcome == ScheduledMaintenanceOutcome.COMPACTION_COMPLETED) {
+                synchronized (lock) {
+                    lastCompactionTime.put(task.tableName(), Instant.now());
+                }
             }
-            LOG.info("event=maintenance_cycle_completed table={} priority={}",
-                    task.tableName(), task.priority());
+            if (outcome == ScheduledMaintenanceOutcome.SKIPPED) {
+                LOG.info("event=maintenance_cycle_skipped table={} priority={}",
+                        task.tableName(), task.priority());
+            } else {
+                LOG.info("event=maintenance_cycle_completed table={} priority={} outcome={}",
+                        task.tableName(), task.priority(), outcome);
+            }
         } catch (Exception e) {
             // On timeout (or any failure), cancel the future issued by the SPI so the
             // underlying operation is interrupted rather than left running indefinitely.

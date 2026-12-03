@@ -111,7 +111,7 @@ class IcebergMaterializationSourceProviderTest {
 
             ChangeSetPlan plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
             assertThat(plan.mode()).isEqualTo(ChangeSetMode.APPEND_ONLY);
-            ChangeProof proof = provider.verify(plan);
+            ChangeProof proof = provider.verify(from, to, plan);
             assertThat(proof.complete()).isTrue();
             proof.requireComplete();
 
@@ -120,6 +120,122 @@ class IcebergMaterializationSourceProviderTest {
                     .isInstanceOf(MaterializationSourceException.class)
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
                     .isEqualTo(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED);
+        }
+    }
+
+    @Test
+    void changeSetRequiresBothIndependentPhysicalHolds() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+        try (var catalog = catalog()) {
+            Table table = table(catalog);
+            append(table, "first");
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var from = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            table.refresh();
+            append(table, "second");
+            var to = provider.pin(source, "t1", describe(provider, source, table), "attempt-2");
+            assertThat(provider.verify(from, to, provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY)).complete()).isTrue();
+            provider.unpin(from);
+            assertThatThrownBy(() -> provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.PIN_UNSUPPORTED);
+        }
+    }
+
+    @Test
+    void verifiesOnlyExactSupportedPlansAndRequiresLegacyReplanning() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+        try (var catalog = catalog()) {
+            Table table = table(catalog);
+            append(table, "first");
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            PinnedSource from = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            table.refresh();
+            append(table, "second");
+            PinnedSource to = provider.pin(source, "t1", describe(provider, source, table), "attempt-2");
+            ChangeSetPlan plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
+
+            String legacy = org.pangrova.common.crypto.Sha256Digests.sha256Hex("iceberg-change-set-v2|"
+                    + source.canonicalName() + '|' + from.snapshot().snapshotToken() + '|'
+                    + to.snapshot().snapshotToken() + "|APPEND_ONLY|");
+            ChangeSetPlan oldPlan = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
+                    ChangeSetMode.APPEND_ONLY, legacy, java.time.Instant.now(), java.util.List.of());
+            assertThat(provider.verify(from, to, oldPlan).complete()).isFalse();
+            ChangeSetPlan wrongFingerprint = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
+                    ChangeSetMode.APPEND_ONLY, "0".repeat(64), java.time.Instant.now(), java.util.List.of());
+            assertThat(provider.verify(from, to, wrongFingerprint).complete()).isFalse();
+            ChangeSetPlan incomplete = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
+                    ChangeSetMode.AFFECTED_KEY, plan.planFingerprint(), java.time.Instant.now(), java.util.List.of());
+            assertThatThrownBy(() -> provider.verify(from, to, incomplete))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.PROOF_INCOMPLETE);
+            ChangeSetPlan unsupported = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
+                    ChangeSetMode.CDC, plan.planFingerprint(), java.time.Instant.now(), java.util.List.of());
+            assertThatThrownBy(() -> provider.verify(from, to, unsupported))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED);
+            table.refresh();
+            table.updateSchema().addColumn("extra", Types.IntegerType.get()).commit();
+            assertThat(provider.verify(from, to, plan).complete()).isFalse();
+        }
+    }
+
+    @Test
+    void noChangePlanStillRequiresItsRetainedSnapshotToExist() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+        try (var catalog = catalog()) {
+            Table table = partitionedTable(catalog);
+            appendPartition(table, "first", "eu");
+            long firstId = table.currentSnapshot().snapshotId();
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var retained = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            var plans = java.util.List.of(
+                    provider.changeSet(retained, retained, ChangeSetMode.APPEND_ONLY),
+                    provider.changeSet(retained, retained, ChangeSetMode.PARTITION_REPLACE));
+            assertThat(plans).allSatisfy(plan -> assertThat(provider.verify(retained, retained, plan).complete()).isTrue());
+            provider.unpin(retained);
+            assertThat(plans).allSatisfy(plan -> assertThatThrownBy(() -> provider.verify(retained, retained, plan))
+                    .isInstanceOf(MaterializationSourceException.class));
+            table.refresh();
+            appendPartition(table, "second", "us");
+            table.expireSnapshots().expireSnapshotId(firstId).cleanExpiredFiles(false).commit();
+            table.refresh();
+            assertThat(table.snapshot(firstId)).isNull();
+            assertThat(plans).allSatisfy(plan -> assertThatThrownBy(() -> provider.verify(retained, retained, plan))
+                    .isInstanceOf(MaterializationSourceException.class)
+                    .extracting(failure -> ((MaterializationSourceException) failure).reason())
+                    .isEqualTo(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE));
+        }
+    }
+
+    @Test
+    void decimalIdentityPartitionPreservesFullDecimal38() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            catalog.createNamespace(Namespace.of("db"));
+            var schema = new Schema(Types.NestedField.required(1, "amount", Types.DecimalType.of(38, 0)));
+            var spec = org.apache.iceberg.PartitionSpec.builderFor(schema).identity("amount").build();
+            Table table = catalog.createTable(TableIdentifier.of("db", "items"), schema, spec);
+            String large = "9".repeat(38);
+            table.newAppend().appendFile(DataFiles.builder(spec).withPath(table.location() + "/data/first.parquet")
+                    .withFileSizeInBytes(64).withRecordCount(1).withPartitionPath("amount=42").build()).commit();
+            SourceRef source = new SourceRef("iceberg", "lake", "db", "items");
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            PinnedSource from = provider.pin(source, "t1", describe(provider, source, table), "attempt-1");
+            table.newAppend().appendFile(DataFiles.builder(spec).withPath(table.location() + "/data/second.parquet")
+                    .withFileSizeInBytes(64).withRecordCount(1).withPartitionPath("amount=" + large).build()).commit();
+            PinnedSource to = provider.pin(source, "t1", describe(provider, source, table), "attempt-2");
+            ChangeSetPlan plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            assertThat(plan.changedPartitions()).containsExactly(new PartitionChange(
+                    java.util.List.of(new PartitionValue("amount", large + "E+0"))));
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
         }
     }
 
@@ -144,7 +260,7 @@ class IcebergMaterializationSourceProviderTest {
             ChangeSetPlan unproven = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
                     ChangeSetMode.APPEND_ONLY, "plan:delete", java.time.Instant.now(),
                     java.util.List.of());
-            assertThat(provider.verify(unproven).complete()).isFalse();
+            assertThat(provider.verify(from, to, unproven).complete()).isFalse();
         }
     }
 
@@ -221,13 +337,13 @@ class IcebergMaterializationSourceProviderTest {
             assertThat(plan.changedPartitions().get(1).values())
                     .extracting(value -> value.column() + '=' + value.literal())
                     .containsExactly("region='us'");
-            assertThat(provider.verify(plan).complete()).isTrue();
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
 
             ChangeSetPlan partial = new ChangeSetPlan(source, from.snapshot(), to.snapshot(),
                     ChangeSetMode.PARTITION_REPLACE, "plan:partial", java.time.Instant.now(),
                     java.util.List.of(new PartitionChange(
                             java.util.List.of(new PartitionValue("region", "'eu'")))));
-            assertThat(provider.verify(partial).complete()).isFalse();
+            assertThat(provider.verify(from, to, partial).complete()).isFalse();
         }
     }
 
@@ -260,7 +376,7 @@ class IcebergMaterializationSourceProviderTest {
             assertThat(plan.changedPartitions().get(0).values())
                     .extracting(value -> value.column() + '=' + value.literal())
                     .containsExactly("region='eu'");
-            assertThat(provider.verify(plan).complete()).isTrue();
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
         }
     }
 

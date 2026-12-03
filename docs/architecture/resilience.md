@@ -90,22 +90,10 @@ not by the exception itself.
 
 ### 3.2 Native Error Protocol
 
-
-
-```protobuf
-// Authoritative definition: native-execution.md §5.3 TaskStatus.error_detail
-message NativeError {
-    int32 error_code = 1;
-    string error_type = 2;
-    string message = 3;
-    string stack_trace = 4;
-    string task_id = 5;
-    string operator_type = 6;
-    int32 operator_id = 7;
-    int64 rows_processed = 8;
-    map<string, string> properties = 9;
-}
-```
+The canonical TaskReport carries a typed ExecutionError. The current fields
+include error class, code, message, retryability, failed component and failed
+partition identities. Use the canonical common.proto and result.proto
+definitions, not an independent native error schema.
 
 ### 3.3 Native → Java Error-Code Mapping
 

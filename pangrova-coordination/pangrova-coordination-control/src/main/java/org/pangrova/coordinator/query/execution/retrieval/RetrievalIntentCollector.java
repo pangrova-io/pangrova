@@ -20,9 +20,14 @@ import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
 import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.planner.rerank.RerankerPlanNode;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
-import org.pangrova.protocol.retrieval.RetrievalMergeBinding;
+import org.pangrova.protocol.retrieval.RetrievalMergeSpec;
 import org.pangrova.protocol.v2.CapabilityRef;
 import org.pangrova.protocol.v2.LogicalType;
 import org.pangrova.protocol.v2.NamedValue;
@@ -45,7 +50,8 @@ public final class RetrievalIntentCollector {
 
     /** Builds immutable artifact intents for indexed vector and full-text sources. */
     public List<RetrievalGenerationIntent> collectRetrievalArtifactIntents(
-            Optional<VectorSearchNode> vectorSearch, Optional<RerankerPlanNode> rerankerPlan, String tenantId) {
+            Optional<VectorSearchNode> vectorSearch, Optional<RerankerPlanNode> rerankerPlan, String tenantId,
+            List<SplitSourceDescriptor> selectedSources) {
         Map<String, RetrievalGenerationIntent> intents = new java.util.LinkedHashMap<>();
         vectorSearch.ifPresent(node -> {
             if (node.indexId() != null && !node.indexId().isBlank()
@@ -54,6 +60,8 @@ public final class RetrievalIntentCollector {
                     && (node.serializedPreFilters().isEmpty()
                         || node.retrievalCapability().getCapabilityId().equals(
                                 BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID))) {
+                var identity = selectedSourceProof(selectedSources, node.tableName(), node.indexSnapshot());
+                if (identity.isEmpty()) return; // The original exact SQL plan remains admissible.
                 int candidateLimit = vectorCandidateLimit(vectorSearch, rerankerPlan, node);
                 String sourceKey = "VECTOR:" + node.vectorColumn();
                 intents.put(sourceKey, new RetrievalGenerationIntent(
@@ -61,7 +69,7 @@ public final class RetrievalIntentCollector {
                         sourceKey,
                         node.indexId(), GenerationOutputTypeIds.VECTOR_INDEX,
                         Integer.toString(node.indexGeneration()), node.tableName(),
-                        node.indexSnapshot(),
+                        node.indexSnapshot(), identity.orElseThrow(),
                         node.retrievalCapability(),
                         vectorInvocationOptions(
                                 node.queryVector(), node.retrievalCapability(),
@@ -78,18 +86,46 @@ public final class RetrievalIntentCollector {
                         && !node.indexSnapshot().isBlank()
                         && node.serializedPreFilters().isEmpty())
                 .forEach(node -> {
+                    NativeSourceIdentity identity = selectedSourceProof(
+                            selectedSources, node.tableName(), node.indexSnapshot())
+                            .orElseThrow(() -> new PangrovaException(PangrovaErrorCode.RUNTIME_TASK_FAILED,
+                                    "BM25_SCORE requires an exact selected source at the query snapshot: "
+                                            + node.indexId()));
                     String sourceKey = "FULL_TEXT:" + node.column();
                     intents.put(sourceKey, new RetrievalGenerationIntent(
                             tenantId,
                             sourceKey,
                             node.indexId(), GenerationOutputTypeIds.TEXT_INDEX,
                             Integer.toString(node.indexGeneration()), node.tableName(),
-                            node.indexSnapshot(),
+                            node.indexSnapshot(), identity,
                             BuiltInCapabilityCatalog.bm25RetrievalPlanRef(),
                             bm25InvocationOptions(node.queryText()),
                             fullTextCandidateLimit(vectorSearch, rerankerPlan, node.column())));
                 }));
         return List.copyOf(intents.values());
+    }
+
+    private static Optional<NativeSourceIdentity> selectedSourceProof(List<SplitSourceDescriptor> sources,
+            String table, String snapshot) {
+        // Compare the already-resolved physical authority; never interpret a metadata
+        // relation display name as a physical source or look up a newer catalog.
+        var matching = sources.stream()
+                .filter(source -> source.relationAuthority().relation().metadataKind().isEmpty()
+                        && source.relationAuthority().base().toString().equals(table))
+                .toList();
+        if (matching.size() != 1) return Optional.empty();
+        var source = matching.get(0);
+        var base = source.relationAuthority().base();
+        return source.readBinding()
+                .filter(selected -> selected.state() == ReadSnapshotState.SNAPSHOT
+                        && Long.toString(selected.snapshotId().orElseThrow()).equals(snapshot)
+                        && selected.declaration().declarationEvidence() == TableDeclarationEvidence.EXACT
+                        && selected.declaration().metadata().table().equals(new SchemaTableName(
+                                base.schema(), base.table()))
+                        && selected.schemaIdentity().isPresent()
+                        && selected.handle().incrementalRange().isEmpty())
+                .flatMap(selected -> selected.physicalOwner().map(owner ->
+                        new NativeSourceIdentity(selected.sourceIdentity(), owner.identity())));
     }
 
     /** Builds the global Native merge contract for a hybrid retrieval plan. */
@@ -281,7 +317,7 @@ public final class RetrievalIntentCollector {
             RerankerPlanNode plan,
             RerankerPlanNode.RetrievalSource source) {
         int sourceCount = plan.sources().size();
-        int perSourceLimit = RetrievalMergeBinding.MAX_CANDIDATE_ROWS / sourceCount;
+        int perSourceLimit = RetrievalMergeSpec.MAX_CANDIDATE_ROWS / sourceCount;
         int mergeLimit = preRerankLimit(plan);
         if (mergeLimit > perSourceLimit) {
             throw new PangrovaException(

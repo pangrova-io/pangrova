@@ -182,18 +182,40 @@ class RegressionSelectionTest {
         assertThat(inspectStart).isGreaterThan(bakeStart);
         assertThat(image.substring(bakeStart, inspectStart).trim())
                 .startsWith("docker buildx bake --load -f deploy/docker/docker-bake.hcl ")
-                .contains("--allow \"fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk\"",
-                        "--set \"pangrova.contexts.iceberg-sdk=$RUNNER_TEMP/pangrova-iceberg-sdk\"")
+                .doesNotContain("pangrova-iceberg-sdk", "contexts.iceberg-sdk", "fs.read=$RUNNER_TEMP/pangrova-iceberg-sdk")
                 .endsWith(" pangrova");
         assertThat(production.indexOf("docker image load")).isLessThan(production.indexOf("docker image inspect"));
         assertThat(production.indexOf("docker image inspect"))
                 .isLessThan(production.indexOf("stage-production-regression-native"));
         assertThat(production.indexOf("stage-production-regression-native"))
                 .isLessThan(production.indexOf("full-regression verify"));
-        for (var property : List.of("-Dpangrova.e2e.image=\"$PANGROVA_E2E_IMAGE\"",
-                "-Dpangrova.e2e.image-id=\"$PANGROVA_E2E_IMAGE_ID\"")) {
-            assertThat(production.split(java.util.regex.Pattern.quote(property), -1).length - 1).isEqualTo(2);
+        // Each independent execution must consume the actual packaged image. A global
+        // occurrence count neither identifies the command nor protects the new capability capture.
+        var capture = productionStep(production, "Capture actual packaged Worker capability handshake");
+        var regression = productionStep(production, "Run full regression");
+        var isolated = productionStep(production, "Run isolated Native runtime owner E2E");
+        assertThat(capture).contains("-Dtest=NativeCapabilityHandshakeE2ETest -DfailIfNoTests=true",
+                "-Dpangrova.e2e.excludedGroups=none", "-Dpangrova.e2e.native-inventory-output=");
+        assertThat(regression).contains("-Pnative-runtime,full-regression verify")
+                .doesNotContain("-Dtest=", "-DskipTests", "-Dmaven.test.skip");
+        assertThat(isolated).contains("-Dtest=\"$suite\" test", "-Dpangrova.e2e.excludedGroups=none");
+        for (var invocation : List.of(capture, regression, isolated)) {
+            // Limit the evidence to this step's Maven execution, not a later artifact command.
+            int maven = invocation.indexOf("mvn -B -Pnative-runtime,full-regression");
+            assertThat(maven).isGreaterThanOrEqualTo(0);
+            for (var property : List.of("-Dpangrova.e2e.image=\"$PANGROVA_E2E_IMAGE\"",
+                    "-Dpangrova.e2e.image-id=\"$PANGROVA_E2E_IMAGE_ID\"")) {
+                assertThat(invocation.substring(maven).split(java.util.regex.Pattern.quote(property), -1).length - 1)
+                        .as("Packaged image property in %s", invocation.substring(0, maven)).isEqualTo(1);
+            }
         }
+    }
+
+    private static String productionStep(String production, String name) {
+        int start = production.indexOf("- name: " + name);
+        assertThat(start).as("Production step %s", name).isGreaterThanOrEqualTo(0);
+        int end = production.indexOf("- name:", start + 1);
+        return production.substring(start, end < 0 ? production.length() : end);
     }
 
     private static Element read(Path file) throws Exception {

@@ -5,7 +5,7 @@ description: "CREATE / DROP / ALTER / SHOW INDEX statements and the index type c
 
 # Index DDL
 
-Indexes accelerate predicate evaluation and ANN search over lakehouse tables. All
+Index artifacts can support predicate evaluation and ANN search over lakehouse tables. All
 index types share the same DDL surface; behavior differs by `USING <type>`.
 A recognized index type or successful metadata operation does not prove build,
 publication, freshness, background authorization, or query acceleration. Verify the
@@ -27,6 +27,8 @@ index artifact and actual query plan. See the
 | [`GIN`](containment.md) | Containment | Composite value containment (arrays, maps) |
 | [`R_TREE`](spatial.md) | Spatial | Bounding-box and geospatial predicates |
 | [`VECTOR`](vector.md) | Vector | Approximate nearest neighbor (ANN) search |
+
+The Native scalar hint path consumes eligible BLOOM_FILTER and BTREE whole-file hints. Other scalar families have JVM strategies; build success is not proof of Native indexed execution. Full-text and vector retrieval require separate plan and generation bindings.
 
 ## CREATE INDEX
 
@@ -86,6 +88,46 @@ populated results.
 | `build_snapshot_id` | Snapshot reserved by the current build, or empty |
 | `last_indexed_snapshot_id` | Last published source snapshot, or empty |
 | `updated_at` | Last descriptor transition timestamp |
+
+### Exact publication status (opt-in)
+
+```sql
+SHOW INDEXES ON prod.analytics.events WITH STATUS;
+```
+
+The original descriptor columns and ordering remain unchanged. This opt-in
+form appends a typed, read-only observation:
+
+| Column | Meaning |
+|---|---|
+| `current_snapshot_id` | Exact selected current snapshot, or `EMPTY` for a proven empty source |
+| `publication_generation` | ACTIVE manifest generation |
+| `publication_snapshot_id` | Published source snapshot |
+| `published_at` | Manifest publication timestamp |
+| `freshness_status` | `CURRENT_SOURCE`, `SOURCE_CHANGED`, `NO_PUBLICATION`, `NOT_READY`, `UNQUALIFIED`, `UNKNOWN`, `RESTRICTED`, or `OBSERVATION_CHANGED` |
+| `coverage_status` | `COMPLETE`, `PARTIAL`, `INCONSISTENT`, or `UNKNOWN` |
+| `published_source_objects` | Observed published mapping or durable Native source-allocation count |
+| `current_files` | Complete selected physical file inventory count when proven |
+| `covered_files` | Current physical files with exact scalar mappings or validated Native source allocations |
+| `coverage_ratio` | Fraction of current files covered; 1 only for proven complete/empty coverage |
+
+Status never changes a descriptor or submits a build. Current coverage
+requires the same ACTIVE generation, selected source incarnation, snapshot and
+indexed schema plus the complete connector inventory. Native generations keep
+the source FQN and a separate canonical selected-source dependency. Status
+matches that dependency in the immutable artifact publication to the ACTIVE
+index manifest and counts validated source allocations, not physical output
+roles. A snapshot-only publication, legacy scalar writer, source drift or
+missing evidence leaves current coverage unknown. Publication aggregate or
+unexpected-path inconsistencies are not reported as complete coverage.
+Unknown counts/ratios are SQL NULL, never a fabricated zero or one.
+
+Physical status requires authority to read unfiltered base-table metadata; row
+and column policy restrictions preserve descriptor visibility but return
+`RESTRICTED` with null physical status. The original SELECT check still applies.
+A changed source/publication during observation yields
+`OBSERVATION_CHANGED` rather than mixed-generation counts. Mapping coverage
+does not establish object health, query latency or ANN Recall@K.
 
 ## Result and error contracts
 

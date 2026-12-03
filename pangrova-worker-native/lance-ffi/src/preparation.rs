@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use lance::dataset::{CommitBuilder, transaction::{Operation, Transaction}};
 use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_table::format::Manifest;
 use object_store::path::Path;
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -89,6 +90,8 @@ fn validate(request: &wire::PrepareDistributedWriteRequest) -> Result<Inputs, St
     let reservation = request.reservation.clone().ok_or("Missing metadata reservation")?;
     if reservation.table_id.is_empty() || reservation.table_generation == 0
         || reservation.tenant_id != security.tenant_id
+        || (!reservation.exact_revision_scope_sha256.is_empty()
+            && (!binding.dataset_uri.starts_with("s3://") || reservation.exact_revision_scope_sha256.len() != 32))
         || reservation.manifest_relative_path != format!("_pangrova/prepared/{}.manifest", request.commit_fingerprint)
         || reservation.base_snapshot != binding.base_snapshot
         || (binding.expected_read_version == 0) != reservation.base_snapshot.is_none() {
@@ -135,7 +138,7 @@ fn validate(request: &wire::PrepareDistributedWriteRequest) -> Result<Inputs, St
     Ok(Inputs { binding, reservation, operation, tenant: security.tenant_id.clone(), references })
 }
 
-fn data_objects(fragments: &[lance_table::format::Fragment]) -> Result<HashSet<String>, String> {
+pub(crate) fn data_objects(fragments: &[lance_table::format::Fragment]) -> Result<HashSet<String>, String> {
     let mut objects = HashSet::new();
     for fragment in fragments {
         // SQL CREATE/APPEND/OVERWRITE emits only immutable data files. Other SDK
@@ -150,6 +153,15 @@ fn data_objects(fragments: &[lance_table::format::Fragment]) -> Result<HashSet<S
         }
     }
     Ok(objects)
+}
+
+pub(crate) fn managed_data_objects(manifest: &Manifest) -> Result<HashSet<String>, String> {
+    if manifest.index_section.is_some() || manifest.blob_dataset_version.is_some() {
+        return Err("Managed SQL source contains unsupported SDK index/blob objects".into());
+    }
+    let schema: arrow_schema::Schema = (&manifest.schema).into();
+    crate::blob_contract::require_managed_dataset_schema(&schema)?;
+    data_objects(&manifest.fragments)
 }
 
 async fn aggregate(storage: &StorageContext, inputs: &Inputs, fingerprint: &str)
@@ -179,6 +191,8 @@ async fn aggregate(storage: &StorageContext, inputs: &Inputs, fingerprint: &str)
         match transaction.operation {
             Operation::Append { fragments } => combined.extend(fragments),
             Operation::Overwrite { fragments, schema, config_upsert_values } => {
+                let physical_schema: arrow_schema::Schema = (&schema).into();
+                crate::blob_contract::require_managed_dataset_schema(&physical_schema)?;
                 if config_upsert_values.is_some_and(|values| !values.is_empty()) { return Err("SQL sidecar mutates SDK config".into()); }
                 if overwrite_schema.as_ref().is_some_and(|value| value != &schema) { return Err("Winning schemas disagree".into()); }
                 overwrite_schema = Some(schema);
@@ -197,20 +211,20 @@ async fn aggregate(storage: &StorageContext, inputs: &Inputs, fingerprint: &str)
 async fn candidate_reference(store: &ObjectStore, base: &Path, inputs: &Inputs, fingerprint: &str)
         -> Result<Option<wire::AcceptedSourceSnapshotRef>, String> {
     let path = crate::object_path(base, &inputs.reservation.manifest_relative_path)?;
-    let metadata = match store.inner.head(&path).await {
+    let metadata = match crate::control_metadata::observe(store.inner.as_ref(), &path, None).await {
         Ok(value) => value, Err(object_store::Error::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(format!("Candidate HEAD outcome is unknown: {error}")),
     };
-    if metadata.size == 0 || metadata.size > MAX_MANIFEST_BYTES { return Err("Candidate manifest exceeds its bound".into()); }
-    let bytes = store.inner.get(&path).await.map_err(|e| e.to_string())?.bytes().await.map_err(|e| e.to_string())?;
-    if bytes.len() != metadata.size { return Err("Candidate manifest changed while reading".into()); }
+    let bytes = crate::control_metadata::read_observed(store.inner.as_ref(), &metadata, None, MAX_MANIFEST_BYTES)
+        .await.map_err(|error| error.to_string())?;
     Ok(Some(wire::AcceptedSourceSnapshotRef { catalog: inputs.binding.catalog.clone(),
         table_id: inputs.reservation.table_id.clone(), table_generation: inputs.reservation.table_generation,
         dataset_uri: inputs.binding.dataset_uri.clone(), version: inputs.binding.expected_read_version + 1,
         manifest_relative_path: inputs.reservation.manifest_relative_path.clone(), manifest_sha256: Some(checksum(sha256(&bytes))),
         physical_schema_sha256: inputs.binding.schema_fence_sha256.clone(), size_bytes: metadata.size as u64,
         naming_scheme: "V2".into(), membership_id: fingerprint.into(), tenant_id: inputs.tenant.clone(),
-        accepted_origin_catalog_revision: inputs.binding.catalog.as_ref().ok_or("Missing candidate catalog")?.catalog_revision }))
+        accepted_origin_catalog_revision: inputs.binding.catalog.as_ref().ok_or("Missing candidate catalog")?.catalog_revision,
+        exact_revision_scope_sha256: inputs.reservation.exact_revision_scope_sha256.clone() }))
 }
 
 pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDistributedWriteRequest)
@@ -218,6 +232,8 @@ pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDist
     let inputs = validate(&request)?;
     storage.require_binding(inputs.binding.catalog.as_ref().ok_or("Missing catalog binding")?, &inputs.tenant)?;
     storage.require_uri(&inputs.binding.dataset_uri, Some(&inputs.tenant))?;
+    storage.require_source_revision_scope(&inputs.binding.dataset_uri,
+        &inputs.reservation.exact_revision_scope_sha256)?;
     let params = storage.params(AtomicCommitStore::for_uri(&inputs.binding.dataset_uri)?.store_params());
     let (store, base) = ObjectStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &inputs.binding.dataset_uri, &params).await.map_err(|e| e.to_string())?;
@@ -250,19 +266,14 @@ pub(crate) async fn prepare(storage: &StorageContext, request: wire::PrepareDist
     if lance_table::format::pb::Transaction::from(&actual) != lance_table::format::pb::Transaction::from(&transaction) {
         return Err("Reserved candidate contains a different canonical winning transaction".into());
     }
-    if candidate.manifest().index_section.is_some() || candidate.manifest().blob_dataset_version.is_some() {
-        return Err("SQL candidate unexpectedly references SDK index/blob objects".into());
-    }
-    let actual_data = data_objects(&candidate.manifest().fragments)?;
+    let actual_data = managed_data_objects(candidate.manifest())?;
     let new_data = data_objects(operation_fragments(&transaction.operation)?)?;
     let mut expected_data = new_data;
     if inputs.operation == LanceWriteOperation::Append {
         let accepted = inputs.reservation.base_snapshot.as_ref().ok_or("APPEND has no accepted base")?;
         let base_dataset = managed::open(storage, accepted).await?;
-        if base_dataset.manifest().index_section.is_some() || base_dataset.manifest().blob_dataset_version.is_some() {
-            return Err("SQL accepted base contains unsupported SDK index/blob objects".into());
-        }
-        for path in data_objects(&base_dataset.manifest().fragments)? {
+        let actual_base = managed_data_objects(base_dataset.manifest())?;
+        for path in actual_base {
             if !expected_data.insert(path) { return Err("APPEND winner aliases an accepted data object".into()); }
         }
     }

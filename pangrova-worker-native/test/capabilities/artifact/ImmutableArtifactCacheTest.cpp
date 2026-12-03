@@ -9,6 +9,7 @@
 
 #include "TestTempDirectory.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 
 namespace pangrova::artifact::test {
 namespace {
@@ -156,6 +157,103 @@ TEST(ImmutableArtifactCacheTest, DoesNotEvictTaskPinnedObject) {
       std::runtime_error);
   EXPECT_TRUE(std::filesystem::exists(pinned.local_path));
   EXPECT_EQ(ImmutableArtifactCache::instance().usedBytes(), 64u);
+}
+
+TEST(ImmutableArtifactCacheTest, ConflictingSizeAndShutdownCannotRetirePinnedContent) {
+  CacheTestDirectory directory;
+  const std::string contents = "original immutable bytes";
+  auto object = createObject(directory.path() / "source.bin", contents);
+  auto& cache = ImmutableArtifactCache::instance();
+  cache.configure((directory.path() / "cache").string(), contents.size());
+  auto pinned = cache.materialize(object, contents.size());
+  auto conflict = object;
+  conflict.set_size_bytes(contents.size() + 1);
+  EXPECT_THROW(cache.materialize(conflict, contents.size() + 1), std::invalid_argument);
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_TRUE(std::filesystem::exists(pinned.local_path));
+  EXPECT_THROW(cache.shutdown(), std::logic_error);
+  auto again = cache.materialize(object, 0);
+  EXPECT_EQ(again.local_path, pinned.local_path);
+  EXPECT_EQ(again.downloaded_bytes, 0u);
+  pinned = {};
+  again = {};
+  EXPECT_NO_THROW(cache.shutdown());
+}
+
+TEST(ImmutableArtifactCacheTest, FailedWarmVerificationRetiresOnlyProvenAbsentLocalBytes) {
+  CacheTestDirectory directory;
+  const std::string contents = "canonical contents";
+  auto object = createObject(directory.path() / "source.bin", contents);
+  auto& cache = ImmutableArtifactCache::instance();
+  const auto cachePath = directory.path() / "cache";
+  cache.configure(cachePath.string(), contents.size());
+  auto first = cache.materialize(object, contents.size());
+  const auto path = first.local_path;
+  first = {};
+  cache.shutdown();
+  {
+    std::ofstream corrupt(path, std::ios::binary | std::ios::trunc);
+    corrupt << std::string(contents.size(), 'x');
+  }
+  cache.configure(cachePath.string(), contents.size());
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_THROW(cache.materialize(object, 0), std::runtime_error);
+  EXPECT_FALSE(std::filesystem::exists(path));
+  EXPECT_EQ(cache.usedBytes(), 0u);
+  auto retry = cache.materialize(object, contents.size());
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_EQ(retry.downloaded_bytes, contents.size());
+}
+
+TEST(ImmutableArtifactCacheTest, CancelledTaskDoesNotAcquireAnAlreadyVerifiedCacheEntry) {
+  CacheTestDirectory directory;
+  const std::string contents = "verified immutable artifact";
+  auto object = createObject(directory.path() / "remote.bin", contents);
+  ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 1024);
+  auto leader = ImmutableArtifactCache::instance().materialize(object, 1024);
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(1024);
+  budget->requestCancel();
+  EXPECT_THROW(ImmutableArtifactCache::instance().materialize(
+      object, 0, budget), std::runtime_error);
+  EXPECT_THROW(ImmutableArtifactCache::instance().materialize(
+      object, 0, nullptr, {}, {}, [] { return true; }), std::runtime_error);
+  // The cancelled follower cannot evict or alter the existing leader lease.
+  EXPECT_TRUE(std::filesystem::exists(leader.local_path));
+  auto another = ImmutableArtifactCache::instance().materialize(object, 0);
+  EXPECT_EQ(another.local_path, leader.local_path);
+  EXPECT_EQ(another.downloaded_bytes, 0u);
+}
+
+TEST(ImmutableArtifactCacheTest, StoppedLeaderDoesNotAdmitAnotherRangeOrPublishItsArtifact) {
+  CacheTestDirectory directory;
+  constexpr uint64_t window = 8U * 1024U * 1024U;
+  const std::string contents(window + 7, 'a');
+  auto object = createObject(directory.path() / "remote.bin", contents);
+  const auto cache_path = directory.path() / "cache";
+  auto& cache = ImmutableArtifactCache::instance();
+  cache.configure(cache_path.string(), contents.size());
+
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(contents.size());
+  // The caller's deadline/cancellation predicate becomes true as soon as
+  // the first real local-filesystem range has been admitted.
+  EXPECT_THROW(cache.materialize(object, contents.size(), budget, {}, {},
+      [&] { return budget->requestedBytes() >= window; }), std::runtime_error);
+  const auto stopped = budget->snapshot();
+  EXPECT_EQ(stopped.requested_bytes, window);
+  EXPECT_EQ(stopped.returned_bytes, window);
+  EXPECT_EQ(stopped.payload_calls, 1u);
+  EXPECT_EQ(budget->activeReads(), 0u);
+  EXPECT_EQ(cache.usedBytes(), 0u);
+  EXPECT_EQ(countCachedObjects(cache_path), 0u);
+
+  auto retry = std::make_shared<resource::TaskObjectReadBudget>(contents.size());
+  auto materialized = cache.materialize(object, contents.size(), retry);
+  EXPECT_EQ(materialized.downloaded_bytes, contents.size());
+  EXPECT_EQ(retry->requestedBytes(), contents.size());
+  EXPECT_EQ(retry->snapshot().payload_calls, 2u);
+  EXPECT_EQ(retry->activeReads(), 0u);
+  EXPECT_EQ(cache.usedBytes(), contents.size());
+  EXPECT_EQ(countCachedObjects(cache_path), 1u);
 }
 
 }  // namespace pangrova::artifact::test

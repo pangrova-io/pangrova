@@ -1,9 +1,13 @@
 package org.pangrova.materialization.usecase;
 
+import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -15,7 +19,14 @@ import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.materialization.api.enums.TriggerKind;
+import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.api.port.SchedulingTargetLagCommand;
 import org.pangrova.materialization.api.port.CommandRecord;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
+import org.pangrova.materialization.api.port.AttemptCommandReceipt;
+import org.pangrova.materialization.api.port.MaterializationCommandReceipt;
+import org.pangrova.materialization.api.port.UnchangedCommandReceipt;
+import org.pangrova.materialization.api.port.DefinitionChange;
 import org.pangrova.materialization.api.enums.MaterializationAction;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.port.PlannedDefinition;
@@ -36,7 +47,6 @@ public final class MaterializationService {
     private static final Duration DEFAULT_SOURCE_PIN_TTL = Duration.ofHours(2);
 
     private final KernelPorts ports;
-    private final MaterializationSchedules schedules;
     private final MaterializationRemoval removal;
     private final MaterializationDefinitionPlanner definitions;
     private final MaterializationAttemptExecutor attemptExecutor;
@@ -59,8 +69,8 @@ public final class MaterializationService {
             throw new IllegalArgumentException("sourcePinTtl must be positive");
         }
         this.ports = ports;
-        this.schedules = new MaterializationSchedules(ports.repository());
-        this.removal = new MaterializationRemoval(ports.repository(), ports.authorizer(), ports.clock(), schedules);
+        this.removal = new MaterializationRemoval(ports.repository(), ports.authorizer(), ports.clock(),
+                new MaterializationSchedules(ports.repository()));
         this.definitions = new MaterializationDefinitionPlanner(ports.planner());
         this.attemptExecutor = new MaterializationAttemptExecutor(ports, executionLease,
                 sourcePinTtl);
@@ -69,11 +79,27 @@ public final class MaterializationService {
 
     /** Creates an object and publishes its first generation. */
     public MaterializationOutcome create(CreateMaterialization command) {
-        Optional<CommandRecord> receipt = ports.repository().findCommand(
+        return create(command, definitionIntent(command, MaterializationDefinitionOperation.CREATE));
+    }
+
+    private MaterializationOutcome create(CreateMaterialization command, AttemptCommandIntent.Definition intent) {
+        Optional<MaterializationCommandReceipt> receipt = ports.repository().findMaterializationCommand(
                 command.object().tenant(), command.commandId());
         if (receipt.isPresent()) {
-            requireReceiptScope(receipt.orElseThrow(), command.object());
-            return resumeCreate(command);
+            var original = receipt.orElseThrow();
+            var header = commandHeader(original, command.object(), command.requester());
+            original.requireInvocation(intent);
+            if (original instanceof UnchangedCommandReceipt unchanged) {
+                ports.authorizer().requireRead(command.object(), command.requester());
+                return replay(unchanged, header);
+            }
+            var attempt = (AttemptCommandReceipt) original;
+            attempt.requireIntent(MaterializationAttemptAdmission.CREATED, TriggerKind.CREATION);
+            if (attempt.publication().isPresent()) {
+                ports.authorizer().requireRead(command.object(), command.requester());
+                return replay(attempt, header);
+            }
+            return resumeCreate(command, intent);
         }
         Optional<MaterializationObject> existing = ports.repository().findObject(command.object());
         MaterializationObject dropped = null;
@@ -83,7 +109,7 @@ public final class MaterializationService {
                 // durable audit trail of the previous one.
                 dropped = existing.get();
             } else if (command.ifNotExists()) {
-                return existingOutcome(command, existing.get());
+                return existingOutcome(command, existing.get(), intent);
             } else {
                 throw MaterializationException.requestRejected(
                         "materialization " + command.object().canonicalName() + " already exists");
@@ -111,13 +137,13 @@ public final class MaterializationService {
                 .orElseGet(() -> Schedule.manual(command.object()));
         boolean created = dropped == null
                 ? ports.repository().createObjectIfAbsent(header, definition, schedule,
-                        command.commandId(),
+                        command.commandId(), intent,
                         MaterializationEvents.of(MaterializationEventType.OBJECT_CREATED, command.object(),
                                 command.requester(), command.definer(), command.commandId(),
                                 Optional.empty(), Optional.empty(),
                                 "created " + command.kind(), now))
                 : ports.repository().reclaimDroppedObject(dropped, header, definition, schedule,
-                        command.commandId(),
+                        command.commandId(), intent,
                         MaterializationEvents.of(MaterializationEventType.OBJECT_CREATED, command.object(),
                                 command.requester(), command.definer(), command.commandId(),
                                 Optional.empty(), Optional.empty(),
@@ -128,14 +154,14 @@ public final class MaterializationService {
                             "a conflicting create disappeared for "
                                     + command.object().canonicalName(), null));
             if (command.ifNotExists() && conflicting.state() != ObjectState.DROPPED) {
-                return existingOutcome(command, conflicting);
+                return existingOutcome(command, conflicting, intent);
             }
             throw MaterializationException.requestRejected(
                     "materialization " + command.object().canonicalName() + " already exists");
         }
 
         return attemptExecutor.execute(header, definition, planned, command.requester(),
-                command.sessionProperties(), command.commandId(), TriggerKind.CREATION,
+                command.sessionProperties(), command.commandId(), intent, TriggerKind.CREATION, Optional.empty(),
                 resolutionPolicy.full());
     }
 
@@ -151,20 +177,36 @@ public final class MaterializationService {
             throw MaterializationException.requestRejected(
                     "OR REPLACE and IF NOT EXISTS are mutually exclusive");
         }
-        Optional<CommandRecord> receipt = ports.repository().findCommand(
+        var intent = definitionIntent(command, MaterializationDefinitionOperation.CREATE_OR_REPLACE);
+        Optional<AttemptCommandReceipt> receipt = ports.repository().findAttemptCommand(
                 command.object().tenant(), command.commandId());
         if (receipt.isPresent()) {
-            requireReceiptScope(receipt.orElseThrow(), command.object());
-            return resumeReplace(command);
+            var original = receipt.orElseThrow();
+            var header = commandHeader(original, command.object(), command.requester());
+            original.requireInvocation(intent);
+            if (original.admission() == MaterializationAttemptAdmission.CREATED) {
+                original.requireIntent(MaterializationAttemptAdmission.CREATED, TriggerKind.CREATION);
+                if (original.publication().isPresent()) {
+                    ports.authorizer().requireRead(command.object(), command.requester());
+                    return replay(original, header);
+                }
+                return resumeCreate(command, intent);
+            }
+            original.requireIntent(MaterializationAttemptAdmission.REDEFINED, TriggerKind.REPAIR);
+            if (original.publication().isPresent()) {
+                ports.authorizer().requireManage(command.object(), command.requester(), MaterializationAction.ALTER);
+                return replay(original, header);
+            }
+            return resumeReplace(command, intent);
         }
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElse(null);
         if (header == null) {
-            return create(command);
+            return create(command, intent);
         }
         if (header.state() == ObjectState.DROPPED) {
             // Replacing a dropped name is a fresh incarnation, not a redefine.
-            return create(command);
+            return create(command, intent);
         }
         if (header.kind() != command.kind()) {
             throw MaterializationException.requestRejected(
@@ -196,25 +238,19 @@ public final class MaterializationService {
                 command.refreshMode(), command.incrementalStrategy(), command.definer(),
                 header.revision(), now);
         ports.repository().replaceDefinition(definition, replacement, header.revision(),
-                command.commandId(),
+                command.commandId(), new DefinitionChange.Replace(intent),
                 MaterializationEvents.of(MaterializationEventType.OBJECT_ALTERED, command.object(),
                         command.requester(), header.definer(), command.commandId(),
                         Optional.empty(), Optional.empty(),
                         "replaced definition at revision " + nextRevision, now));
-        command.targetLag().ifPresent(lag -> schedules.update(command.object(),
-                schedule -> schedule.changeTargetLag(lag, now)));
         return attemptExecutor.execute(replacement, definition, planned, command.requester(),
-                command.sessionProperties(), command.commandId(), TriggerKind.REPAIR,
+                command.sessionProperties(), command.commandId(), intent, TriggerKind.REPAIR, Optional.empty(),
                 resolutionPolicy.full());
     }
 
     /**
-     * Switches refresh mode and rebuilds the published head with a full refresh.
-     *
-     * <p>The configuration is committed only after the forced full generation
-     * publishes, so a failed rebuild leaves the previous mode and head intact.
-     * A retry after a crash between publication and configuration update applies
-     * the remaining configuration change without recomputing data.</p>
+     * Switches refresh mode with a full generation and the configuration in one publication CAS.
+     * An unchanged configuration records the exact existing generation, without starting an attempt.
      */
     public MaterializationOutcome setRefreshMode(SetRefreshMode command) {
         MaterializationObject header = ports.repository().findObject(command.object())
@@ -222,19 +258,39 @@ public final class MaterializationService {
         Optional<StrategyId> strategy = command.mode() == RefreshMode.INCREMENTAL
                 ? command.strategy().or(() -> header.incrementalStrategy())
                 : Optional.empty();
-        if (header.refreshMode() == command.mode()
-                && header.incrementalStrategy().equals(strategy)) {
-            ports.authorizer().requireManage(command.object(), command.requester(),
-                    MaterializationAction.ALTER);
-            return replay(command.object());
-        }
-        Optional<CommandRecord> receipt = ports.repository().findCommand(
+        AttemptCommandIntent.ModeChange intent = new AttemptCommandIntent.ModeChange(
+                command.mode(), command.strategy(), strategy);
+        Optional<MaterializationCommandReceipt> receipt = ports.repository().findMaterializationCommand(
                 command.object().tenant(), command.commandId());
         if (receipt.isPresent()) {
-            requireReceiptScope(receipt.orElseThrow(), command.object());
-            ports.authorizer().requireManage(command.object(), command.requester(),
-                    MaterializationAction.ALTER);
-            return applyRefreshConfiguration(command, strategy, header, false);
+            var original = receipt.orElseThrow();
+            original.requireScope(header, command.requester());
+            var admitted = original.intent().filter(AttemptCommandIntent.ModeChange.class::isInstance)
+                    .map(AttemptCommandIntent.ModeChange.class::cast)
+                    .orElseThrow(() -> MaterializationException.requestRejected(
+                            "command has unknown original mode intent"));
+            if (!admitted.matchesRequest(command.mode(), command.strategy())) {
+                throw MaterializationException.requestRejected("command has different original refresh mode intent");
+            }
+            intent = admitted;
+            strategy = admitted.selectedStrategy();
+            ports.authorizer().requireManage(command.object(), command.requester(), MaterializationAction.ALTER);
+            if (original instanceof UnchangedCommandReceipt unchanged) {
+                return replay(unchanged, header);
+            }
+            var attempt = (AttemptCommandReceipt) original;
+            attempt.requireIntent(MaterializationAttemptAdmission.RESERVED, TriggerKind.REPAIR);
+            if (attempt.publication().isPresent()) {
+                if (!attempt.publication().orElseThrow().modeConfigurationApplied()) {
+                    throw MaterializationException.evidenceMismatch(
+                            "original publication does not prove completed refresh configuration");
+                }
+                return replay(attempt, header);
+            }
+        } else if (header.refreshMode() == command.mode() && header.incrementalStrategy().equals(strategy)) {
+            ports.authorizer().requireManage(command.object(), command.requester(), MaterializationAction.ALTER);
+            return replay(ports.repository().observeUnchanged(header, command.commandId(), command.requester(),
+                    intent), header);
         }
         if (header.state() != ObjectState.ACTIVE) {
             throw MaterializationException.invalidStateTransition(
@@ -248,31 +304,10 @@ public final class MaterializationService {
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), definition,
                 header.definer(), definition.definerGroups(), definition.sessionProperties());
-        resolutionPolicy.requireConfiguration(command.mode(), strategy,
-                planned.supportedRefreshKinds());
-        MaterializationOutcome rebuilt = attemptExecutor.execute(header, definition, planned,
-                command.requester(), definition.sessionProperties(), command.commandId(),
-                TriggerKind.REPAIR, resolutionPolicy.full());
-        return applyRefreshConfiguration(command, strategy, rebuilt.object(), true);
-    }
-
-    private MaterializationOutcome applyRefreshConfiguration(SetRefreshMode command,
-            Optional<StrategyId> strategy, MaterializationObject header, boolean rebuilt) {
-        Instant now = ports.clock().now();
-        MaterializationObject configured = header.withRefreshConfiguration(
-                command.mode(), strategy, header.revision(), now);
-        ports.repository().updateObject(configured, header.revision(), command.commandId(),
-                MaterializationEvents.of(MaterializationEventType.OBJECT_ALTERED, command.object(),
-                        command.requester(), header.definer(), command.commandId(),
-                        Optional.empty(), Optional.empty(),
-                        "refresh mode " + command.mode() + strategy
-                                .map(value -> ", strategy " + value.value()).orElse(""),
-                        now));
-        Generation published = ports.repository().findPublishedGeneration(command.object())
-                .orElseThrow(() -> MaterializationException.invalidStateTransition(
-                        "configured materialization has no published generation: "
-                                + command.object().canonicalName()));
-        return new MaterializationOutcome(configured, published, rebuilt);
+        resolutionPolicy.requireConfiguration(command.mode(), strategy, planned.supportedRefreshKinds());
+        return attemptExecutor.execute(header, definition, planned,
+                command.requester(), definition.sessionProperties(), command.commandId(), intent,
+                TriggerKind.REPAIR, Optional.empty(), resolutionPolicy.full());
     }
 
     /**
@@ -325,39 +360,20 @@ public final class MaterializationService {
     }
 
     private MaterializationOutcome existingOutcome(CreateMaterialization command,
-            MaterializationObject header) {
-        if (header.kind() != command.kind()) {
-            throw MaterializationException.requestRejected(
-                    "materialization " + command.object().canonicalName()
-                            + " already exists as " + header.kind());
-        }
-        if (header.publishedGeneration().isEmpty()) {
-            throw MaterializationException.requestRejected(
-                    "materialization " + command.object().canonicalName()
-                            + " already exists in state " + header.state().stateName());
-        }
-        Generation published = ports.repository().findPublishedGeneration(command.object())
-                .orElseThrow(() -> MaterializationException.repositoryFailure(
-                        "existing materialization has no published generation: "
-                                + command.object().canonicalName(), null));
-        return new MaterializationOutcome(header, published, false);
+            MaterializationObject header, AttemptCommandIntent.Definition intent) {
+        ports.authorizer().requireRead(command.object(), command.requester());
+        return replay(ports.repository().observeUnchanged(header, command.commandId(), command.requester(), intent),
+                header);
     }
 
-    private MaterializationOutcome resumeReplace(CreateMaterialization command) {
+    private MaterializationOutcome resumeReplace(CreateMaterialization command,
+            AttemptCommandIntent.Definition intent) {
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         if (header.kind() != command.kind()) {
             throw MaterializationException.requestRejected(
                     "materialization " + command.object().canonicalName()
                             + " already exists as " + header.kind());
-        }
-        Optional<Generation> published = ports.repository()
-                .findPublishedGeneration(command.object());
-        if (published.isPresent()
-                && published.get().definitionRevision() == header.definitionRevision()) {
-            ports.authorizer().requireManage(command.object(), command.requester(),
-                    MaterializationAction.ALTER);
-            return new MaterializationOutcome(header, published.get(), false);
         }
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
@@ -369,24 +385,31 @@ public final class MaterializationService {
         ports.authorizer().requireCreate(
                 command.object(), header.kind(), command.requester(), planned.sources());
         return attemptExecutor.execute(header, definition, planned, command.requester(),
-                definition.sessionProperties(), command.commandId(), TriggerKind.REPAIR,
+                definition.sessionProperties(), command.commandId(), intent, TriggerKind.REPAIR, Optional.empty(),
                 resolutionPolicy.full());
     }
 
     /** Recomputes an active object and publishes the new generation. */
     public MaterializationOutcome refresh(RefreshMaterialization command) {
-        Optional<CommandRecord> receipt = ports.repository().findCommand(
+        var intent = new AttemptCommandIntent.Refresh(command.trigger(),
+                command.scheduleClaim().flatMap(claim -> claim.schedule().nextDueAt()));
+        Optional<AttemptCommandReceipt> receipt = ports.repository().findAttemptCommand(
                 command.object().tenant(), command.commandId());
-        if (receipt.isPresent()) {
-            requireReceiptScope(receipt.orElseThrow(), command.object());
-            if (command.trigger() == TriggerKind.MANUAL) {
-                ports.authorizer().requireManage(command.object(), command.requester(),
-                        MaterializationAction.REFRESH);
-            }
-            return replay(command.object());
-        }
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
+        if (command.trigger() == TriggerKind.MANUAL) {
+            ports.authorizer().requireManage(command.object(), command.requester(), MaterializationAction.REFRESH);
+        }
+        if (receipt.isPresent()) {
+            var original = receipt.orElseThrow();
+            original.requireIntent(MaterializationAttemptAdmission.RESERVED, command.trigger());
+            original.requireScope(header, command.requester());
+            original.requireInvocation(intent);
+            if (original.publication().isPresent()) {
+                return replay(original, header);
+            }
+        }
+        command.scheduleClaim().ifPresent(claim -> claim.requireHeader(header));
         if (header.state() != ObjectState.ACTIVE) {
             throw MaterializationException.invalidStateTransition(
                     "refresh requires an active materialization, found " + header.state().stateName());
@@ -397,16 +420,12 @@ public final class MaterializationService {
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
-        if (command.trigger() == TriggerKind.MANUAL) {
-            ports.authorizer().requireManage(command.object(), command.requester(),
-                    MaterializationAction.REFRESH);
-        }
-
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), definition,
                 header.definer(), definition.definerGroups(), definition.sessionProperties());
         RefreshResolution resolution = resolutionPolicy.resolve(header, planned, published);
         return attemptExecutor.execute(header, definition, planned, command.requester(),
-                definition.sessionProperties(), command.commandId(), command.trigger(), resolution);
+                definition.sessionProperties(), command.commandId(), intent, command.trigger(),
+                command.scheduleClaim(), resolution);
     }
 
     /** Records a new definition revision; the next refresh publishes it. */
@@ -445,7 +464,7 @@ public final class MaterializationService {
         MaterializationObject redefined =
                 header.withDefinitionRevision(nextRevision, header.revision(), now);
         ports.repository().replaceDefinition(definition, redefined, header.revision(),
-                command.commandId(),
+                command.commandId(), new DefinitionChange.Redefine(),
                 MaterializationEvents.of(MaterializationEventType.OBJECT_ALTERED, command.object(),
                         command.requester(), header.definer(), command.commandId(),
                         Optional.empty(), Optional.empty(),
@@ -457,58 +476,30 @@ public final class MaterializationService {
         removal.drop(command);
     }
 
-    /** Suspends automatic refresh; already suspended objects are unchanged. */
+    /** Suspends automatic refresh and preserves the published generation. */
     public void suspend(SuspendMaterialization command) {
-        MaterializationObject header = requireAlterable(command.object(), command.requester());
-        Schedule current = ports.repository().findSchedule(command.object())
-                .orElseThrow(() -> MaterializationException.requestRejected(
-                        "materialization " + command.object().canonicalName()
-                                + " has no schedule"));
-        // A manual-only object has nothing to suspend, and pausing its header
-        // would strand it because resume requires a target lag.
-        if (current.state() == org.pangrova.materialization.api.enums.ScheduleState.DISABLED) {
-            return;
-        }
-        if (header.state() == ObjectState.ACTIVE) {
-            Instant now = ports.clock().now();
-            MaterializationObject suspended = header.transitionTo(
-                    ObjectState.SUSPENDED, header.revision(), now);
-            ports.repository().updateObject(suspended, header.revision(), command.commandId(),
-                    MaterializationEvents.of(MaterializationEventType.OBJECT_ALTERED, command.object(),
-                            command.requester(), header.definer(), command.commandId(),
-                            Optional.empty(), Optional.empty(), "suspended", now));
-        }
-        schedules.update(command.object(), schedule -> schedule.state()
-                == org.pangrova.materialization.api.enums.ScheduleState.ACTIVE
-                ? schedule.suspend() : schedule);
+        controlSchedule(command.object(), command.requester(), command.commandId(),
+                SchedulePauseAction.SUSPEND);
     }
 
-    /** Resumes automatic refresh; already active objects are unchanged. */
+    /** Resumes automatic refresh without changing the published generation. */
     public void resume(ResumeMaterialization command) {
-        MaterializationObject header = requireAlterable(command.object(), command.requester());
-        schedules.update(command.object(), schedule -> switch (schedule.state()) {
-            case ACTIVE -> schedule;
-            case SUSPENDED -> schedule.resume(ports.clock().now());
-            case DISABLED -> throw MaterializationException.invalidStateTransition(
-                    "materialization " + command.object().canonicalName()
-                            + " has no target lag to resume");
-        });
-        if (header.state() == ObjectState.SUSPENDED) {
-            Instant now = ports.clock().now();
-            MaterializationObject active = header.transitionTo(
-                    ObjectState.ACTIVE, header.revision(), now);
-            ports.repository().updateObject(active, header.revision(), command.commandId(),
-                    MaterializationEvents.of(MaterializationEventType.OBJECT_ALTERED, command.object(),
-                            command.requester(), header.definer(), command.commandId(),
-                            Optional.empty(), Optional.empty(), "resumed", now));
-        }
+        controlSchedule(command.object(), command.requester(), command.commandId(),
+                SchedulePauseAction.RESUME);
+    }
+
+    private void controlSchedule(MaterializationId object, Principal requester, CommandId commandId,
+            SchedulePauseAction action) {
+        var header = requireAlterable(object, requester);
+        ports.repository().controlSchedule(new SchedulingPauseCommand(object, header.incarnation(), action,
+                requester, commandId));
     }
 
     /** Changes the freshness target, activating a manual schedule. */
     public void setTargetLag(SetTargetLag command) {
-        requireAlterable(command.object(), command.requester());
-        schedules.update(command.object(),
-                schedule -> schedule.changeTargetLag(command.targetLag(), ports.clock().now()));
+        var header = requireAlterable(command.object(), command.requester());
+        ports.repository().controlSchedule(new SchedulingTargetLagCommand(command.object(), header.incarnation(),
+                command.targetLag(), command.requester(), command.commandId()));
     }
 
     private MaterializationObject requireAlterable(
@@ -524,12 +515,9 @@ public final class MaterializationService {
         return header;
     }
 
-    private MaterializationOutcome resumeCreate(CreateMaterialization command) {
+    private MaterializationOutcome resumeCreate(CreateMaterialization command, AttemptCommandIntent.Definition intent) {
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
-        if (header.publishedGeneration().isPresent()) {
-            return replay(command.object());
-        }
         if (header.state() != ObjectState.CREATING) {
             throw MaterializationException.invalidStateTransition(
                     "cannot resume creation of " + command.object().canonicalName()
@@ -543,17 +531,48 @@ public final class MaterializationService {
         ports.authorizer().requireCreate(
                 command.object(), header.kind(), command.requester(), planned.sources());
         return attemptExecutor.execute(header, definition, planned, command.requester(),
-                definition.sessionProperties(), command.commandId(), TriggerKind.CREATION,
+                definition.sessionProperties(), command.commandId(), intent, TriggerKind.CREATION, Optional.empty(),
                 resolutionPolicy.full());
     }
 
-    private MaterializationOutcome replay(MaterializationId object) {
+    private AttemptCommandIntent.Definition definitionIntent(CreateMaterialization command,
+            MaterializationDefinitionOperation operation) {
+        return new AttemptCommandIntent.Definition(operation, command.kind(),
+                definitions.canonicalDefinitionSql(command.definitionSql()), command.definer(), command.definerGroups(),
+                command.securityMode(), command.refreshMode(), command.incrementalStrategy(), command.targetLag(),
+                command.sessionProperties(), command.ifNotExists());
+    }
+
+    private MaterializationObject commandHeader(MaterializationCommandReceipt receipt, MaterializationId object,
+            Principal requester) {
         MaterializationObject header = ports.repository().findObject(object)
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
-        Generation published = ports.repository().findPublishedGeneration(object)
-                .orElseThrow(() -> MaterializationException.invalidStateTransition(
-                        "replayed command has no published generation: " + object.canonicalName()));
-        return new MaterializationOutcome(header, published, false);
+        receipt.requireScope(header, requester);
+        return header;
+    }
+
+    private MaterializationOutcome replay(AttemptCommandReceipt receipt, MaterializationObject header) {
+        var publication = receipt.publication().orElseThrow();
+        Generation generation = ports.repository().findGeneration(publication.generation())
+                .orElseThrow(() -> MaterializationException.evidenceMismatch(
+                        "recorded publication generation is missing"));
+        if (!generation.object().equals(receipt.object())
+                || !generation.incarnation().equals(receipt.incarnation())
+                || !generation.producingAttempt().equals(publication.attempt())
+                || generation.evidence().isEmpty() || generation.publishedAt().isEmpty()) {
+            throw MaterializationException.evidenceMismatch("recorded command does not own its published generation");
+        }
+        return new MaterializationOutcome(header, generation, false);
+    }
+
+    private MaterializationOutcome replay(UnchangedCommandReceipt receipt, MaterializationObject header) {
+        Generation generation = ports.repository().findGeneration(receipt.generation()).orElseThrow(() ->
+                MaterializationException.evidenceMismatch("recorded existing publication is missing"));
+        if (!generation.object().equals(receipt.object()) || !generation.incarnation().equals(receipt.incarnation())
+                || generation.evidence().isEmpty() || generation.publishedAt().isEmpty()) {
+            throw MaterializationException.evidenceMismatch("unchanged receipt does not own its existing generation");
+        }
+        return new MaterializationOutcome(header, generation, false);
     }
 
     /** Checks SEL/read authority on one materialization. */

@@ -5,6 +5,8 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 
 import org.pangrova.table.api.ownership.TableControlRecord;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -40,9 +42,12 @@ public record TableMaintenanceRun(
         versionAfter = versionAfter == null ? "" : versionAfter;
         details = details == null ? Map.of() : Map.copyOf(details);
         actor = actor == null ? "" : actor;
-        Objects.requireNonNull(startedAt, "startedAt");
-        if (state == MaintenanceRunState.RUNNING && finishedAt != null) {
-            throw new IllegalArgumentException("a running maintenance run cannot have finishedAt");
+        startedAt = Objects.requireNonNull(startedAt, "startedAt").truncatedTo(ChronoUnit.MICROS);
+        if (finishedAt != null) {
+            finishedAt = finishedAt.truncatedTo(ChronoUnit.MICROS);
+        }
+        if (state == MaintenanceRunState.RUNNING && (finishedAt != null || !versionAfter.isEmpty())) {
+            throw new IllegalArgumentException("a running maintenance run cannot have terminal evidence");
         }
         if (state != MaintenanceRunState.RUNNING && finishedAt == null) {
             throw new IllegalArgumentException("a terminal maintenance run requires finishedAt");
@@ -62,9 +67,22 @@ public record TableMaintenanceRun(
                 MaintenanceRunState.RUNNING, versionBefore, "", details, actor, startedAt, null);
     }
 
+    /** Proposes a terminal receipt without replacing any original admission detail. */
     public TableMaintenanceRun finished(MaintenanceRunState finalState, String newVersion,
             Map<String, String> finalDetails, Instant completedAt) {
+        if (state != MaintenanceRunState.RUNNING || finalState == MaintenanceRunState.RUNNING) {
+            throw new IllegalArgumentException("Only a RUNNING maintenance run can settle to a terminal state");
+        }
+        Map<String, String> evidence = new LinkedHashMap<>(details);
+        if (finalDetails != null) {
+            finalDetails.forEach((key, value) -> {
+                String prior = evidence.putIfAbsent(key, value);
+                if (prior != null && !prior.equals(value)) {
+                    throw new IllegalArgumentException("Cannot replace maintenance admission evidence: " + key);
+                }
+            });
+        }
         return new TableMaintenanceRun(runId, tableId, operation, mode, finalState,
-                versionBefore, newVersion, finalDetails, actor, startedAt, completedAt);
+                versionBefore, newVersion, evidence, actor, startedAt, completedAt);
     }
 }

@@ -10,6 +10,7 @@ name = "lance_c_ffi"
 crate-type = ["staticlib"]
 
 [dependencies]
+pangrova-lance-schema-fence = { path = "schema-fence" }
 lance = "0.20"
 lance-io = "0.20"
 lance-core = "0.20"
@@ -24,7 +25,12 @@ futures = "0.3"
 prost = "0.13"
 prost-types = "0.13"
 sha2 = "0.10"
+# Use the same official HTTP-date decoder already locked by object_store.
+chrono = { version = "=0.4.39", default-features = false, features = ["clock"] }
 object_store = "0.10"
+# The already locked transport, with explicit no-proxy/no-redirect/no-retry policies
+# for scoped exact-generation reads. SigV4 stays in object_store::aws::AwsAuthorizer.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
 async-trait = "0.1"
 uuid = { version = "1", features = ["v4"] }
 url = "2"

@@ -21,5 +21,7 @@ package org.pangrova.ai.control.enums;
 public enum FeatureSplitKind {
     RANDOM,
     TEMPORAL,
-    ENTITY
+    ENTITY,
+    /** No statistical partitioning; one immutable all-rows split. */
+    ALL
 }

@@ -5,6 +5,7 @@ import java.util.Set;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
+import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.OutputSchema;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.enums.RefreshKind;
@@ -16,6 +17,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
  *
  * @param object object identity
  * @param kind object kind
+ * @param state observed object lifecycle; ACTIVE and SUSPENDED retain a readable published head
  * @param generation published generation
  * @param physicalTable physical generation table
  * @param definitionRevision published definition revision
@@ -29,6 +31,7 @@ import org.pangrova.connector.api.materialization.SourceRef;
 public record PublishedMaterialization(
         MaterializationId object,
         MaterializationKind kind,
+        ObjectState state,
         GenerationId generation,
         PhysicalTableRef physicalTable,
         long definitionRevision,
@@ -42,6 +45,9 @@ public record PublishedMaterialization(
     public PublishedMaterialization {
         if (object == null || kind == null || generation == null || physicalTable == null) {
             throw new IllegalArgumentException("object, kind, generation, and physicalTable must not be null");
+        }
+        if (state != ObjectState.ACTIVE && state != ObjectState.SUSPENDED) {
+            throw new IllegalArgumentException("Only an active or suspended published head is readable");
         }
         if (definitionRevision < 1) {
             throw new IllegalArgumentException("definitionRevision must be positive");

@@ -24,7 +24,6 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -254,13 +253,17 @@ class IndexingBootstrapStartOrderingTest {
         }
 
         @Override
-        public List<org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildCandidate>
-                findIndexBuildRecoveryCandidates() {
+        public org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildRecoveryPage
+                loadScalarBuildRecoveryPage(
+                        Instant cutoff,
+                        org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildRecoveryCursor after,
+                        int limit) {
             recoveryLookups++;
             if (failRecovery) {
                 throw new IllegalStateException("Injected startup recovery failure");
             }
-            return List.of();
+            return new org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildRecoveryPage(
+                    List.of(), null, true);
         }
 
         @Override public void registerIndex(IndexDescriptor d) {}
@@ -284,12 +287,9 @@ class IndexingBootstrapStartOrderingTest {
             return Set.of();
         }
         @Override public List<IndexFileMapping> getIndexFileMappings(String id) { return List.of(); }
-        @Override public Map<String, Map<String, String>> batchGetIndexFileMappings(
-                List<String> ids, List<String> paths) { return Map.of(); }
+
         @Override public void removeIndexFileMapping(String id, String path) {}
-        @Override public List<String> filterUnindexedFiles(String id, List<String> paths) {
-            return List.of();
-        }
+
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
         @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}

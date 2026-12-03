@@ -1,6 +1,7 @@
 package org.pangrova.persistence.workflow.postgresql.security;
 
 import org.pangrova.persistence.workflow.api.security.TableControlPolicyProjections;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.mask.ColumnMask;
@@ -23,6 +24,7 @@ import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 /** PostgreSQL row and column policies bound to one current table identity. */
 public final class PostgresTableReadPolicyAuthority implements TableReadPolicySource {
     private final Consumer<CatalogDeploymentIdentity> localCatalog;
+    private final MetadataPolicyTarget metadataTarget;
     private final TableControlPolicyProjections projections;
     private final PostgresReadPolicySnapshot policyStore;
     private final RowPolicyRenderer rowRenderer;
@@ -40,11 +42,27 @@ public final class PostgresTableReadPolicyAuthority implements TableReadPolicySo
         Optional<String> render(UserIdentity user, Set<String> roles, String column, List<ColumnMask> masks);
     }
 
+    /** Revalidates a typed selected identity against the existing joined table/catalog owner. */
+    @FunctionalInterface
+    public interface MetadataPolicyTarget {
+        void requireCurrent(Target target, Optional<UUID> tableId);
+    }
+
     /** Composes the durable policy stores with the live table identity and governance projections. */
     public PostgresTableReadPolicyAuthority(DataSource dataSource,
             Consumer<CatalogDeploymentIdentity> localCatalog, TableControlPolicyProjections projections,
             RowPolicyRenderer rowRenderer, ColumnMaskRenderer maskRenderer) {
+        this(dataSource, localCatalog, (target, id) -> {
+            throw new AuthorizationDeniedException("Exact metadata policy authority is unavailable");
+        }, projections, rowRenderer, maskRenderer);
+    }
+
+    /** Uses the same policy snapshot, with explicit revalidation for selected metadata-only reads. */
+    public PostgresTableReadPolicyAuthority(DataSource dataSource,
+            Consumer<CatalogDeploymentIdentity> localCatalog, MetadataPolicyTarget metadataTarget,
+            TableControlPolicyProjections projections, RowPolicyRenderer rowRenderer, ColumnMaskRenderer maskRenderer) {
         this.localCatalog = Objects.requireNonNull(localCatalog, "localCatalog");
+        this.metadataTarget = Objects.requireNonNull(metadataTarget, "metadataTarget");
         this.projections = Objects.requireNonNull(projections, "projections");
         this.policyStore = new PostgresReadPolicySnapshot(Objects.requireNonNull(dataSource, "dataSource"));
         this.rowRenderer = Objects.requireNonNull(rowRenderer, "rowRenderer");
@@ -57,10 +75,23 @@ public final class PostgresTableReadPolicyAuthority implements TableReadPolicySo
         var subjectRoles = Set.copyOf(roles);
         Map<Target, PolicyRead> reads = new LinkedHashMap<>();
         snapshots.forEach((target, policies) -> {
-            policies.identity().ifPresent(identity -> localCatalog.accept(
-                    new CatalogDeploymentIdentity(target.catalog(), identity.incarnation(), identity.revision())));
-            UUID tableId = policies.identity().map(PostgresPolicyTableIdentity.VerifiedTable::tableId).orElse(null);
-            var table = new PolicyTable(target.catalog(), target.schema(), target.table(), tableId);
+            var identity = policies.identity();
+            var tableId = identity.map(PostgresPolicyTableIdentity.VerifiedTable::tableId);
+            if (target.metadataScope().isPresent()) {
+                var scope = target.metadataScope().orElseThrow();
+                identity.ifPresent(registered -> {
+                    if (!registered.activeCatalog()
+                            || !scope.deployment().incarnation().equals(registered.incarnation())
+                            || scope.deployment().revision() != registered.revision()) {
+                        throw new AuthorizationDeniedException("Exact metadata policy deployment changed");
+                    }
+                });
+                metadataTarget.requireCurrent(target, tableId);
+            } else {
+                identity.ifPresent(registered -> localCatalog.accept(new CatalogDeploymentIdentity(
+                        target.catalog(), registered.incarnation(), registered.revision())));
+            }
+            var table = new PolicyTable(target.catalog(), target.schema(), target.table(), tableId.orElse(null));
             reads.put(target, new BoundPolicies(user, subjectRoles, table, policies));
         });
         return Map.copyOf(reads);

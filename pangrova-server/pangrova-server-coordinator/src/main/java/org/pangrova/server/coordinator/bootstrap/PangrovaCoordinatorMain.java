@@ -232,12 +232,18 @@ public final class PangrovaCoordinatorMain {
     private static CoordinatorBootstrapConfig.MetadataJdbcConfig loadMetadataJdbcConfig(
             PangrovaConfiguration config) {
         String jdbcUrl = config.getString(CoordinatorOptions.METADATA_JDBC_URL);
+        String directory = config.getString(CoordinatorOptions.METADATA_CATALOG_SEED_DIRECTORY);
+        if (directory != null && (directory.isBlank() || !config.getBoolean(CoordinatorOptions.METADATA_ENABLED)
+                || jdbcUrl == null || jdbcUrl.isBlank())) {
+            throw new IllegalArgumentException("Catalog seeds require a directory and enabled JDBC metadata");
+        }
         if (jdbcUrl == null || jdbcUrl.isBlank()) {
             return null;
         }
         return new CoordinatorBootstrapConfig.MetadataJdbcConfig(jdbcUrl,
                 config.getString(CoordinatorOptions.METADATA_JDBC_USERNAME),
-                config.getString(CoordinatorOptions.METADATA_JDBC_PASSWORD), MetadataCacheDeployment.from(config));
+                config.getString(CoordinatorOptions.METADATA_JDBC_PASSWORD), MetadataCacheDeployment.from(config),
+                java.util.Optional.ofNullable(directory).map(java.nio.file.Path::of));
     }
 
     /**

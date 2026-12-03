@@ -65,7 +65,7 @@ final class LimitPruningStrategy {
     /** Returns total rows if all files fully match, or -1 if not. */
     private static long countFullyMatchingRows(ConnectorSplit split, List<IndexHint> indexHints,
                                                SplitEvalContext ctx) {
-        List<String> paths = split.dataFilePaths();
+        List<String> paths = split.indexPruningFilePaths();
         if (paths.isEmpty()) {
             return -1;
         }

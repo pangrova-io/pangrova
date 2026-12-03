@@ -12,6 +12,7 @@ import org.pangrova.common.client.query.SubmitQueryRequest;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.stream.Stream;
@@ -30,7 +31,8 @@ class JdbcSqlForwardingBoundaryTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("statementOverloads")
-    void statementOverloadTransmitsTheExactCallerSql(String name, StatementInvocation invocation) throws Exception {
+    void statementOverloadHonorsTheSupportedForwardingBoundary(String name, boolean supported,
+            StatementInvocation invocation) throws Exception {
         var received = new ConcurrentLinkedQueue<String>();
         try (var peer = new MetadataProtocolPeer()) {
             peer.server().createContext("/v1/query/submit", exchange -> {
@@ -48,11 +50,17 @@ class JdbcSqlForwardingBoundaryTest {
             });
             peer.start();
             try (var connection = connect(peer); var statement = connection.createStatement()) {
-                assertThatThrownBy(() -> invocation.execute(statement, SQL))
-                        .as(name)
-                        .isInstanceOf(SQLException.class)
-                        .hasMessage("[FORWARDING_TEST_REJECTED] SQL forwarding boundary rejected execution");
-                assertThat(received).as(name).containsExactly(SQL);
+                if (supported) {
+                    assertThatThrownBy(() -> invocation.execute(statement, SQL))
+                            .as(name)
+                            .isInstanceOf(SQLException.class)
+                            .hasMessage("[FORWARDING_TEST_REJECTED] SQL forwarding boundary rejected execution");
+                    assertThat(received).as(name).containsExactly(SQL);
+                } else {
+                    assertThatThrownBy(() -> invocation.execute(statement, SQL))
+                            .as(name).isInstanceOf(SQLFeatureNotSupportedException.class);
+                    assertThat(received).as(name).isEmpty();
+                }
                 assertThat(statement.getResultSet()).isNull();
             }
         }
@@ -60,53 +68,59 @@ class JdbcSqlForwardingBoundaryTest {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("connectionOverloads")
-    void connectionOverloadPreservesTheExactTemplateBeforeBinding(String name, Preparation preparation)
-            throws Exception {
+    void connectionOverloadHonorsTheSupportedPreparationBoundary(String name, boolean supported,
+            Preparation preparation) throws Exception {
         try (var peer = new MetadataProtocolPeer()) {
             peer.start();
-            try (var connection = connect(peer);
-                 var statement = (PangrovaPreparedStatement) preparation.prepare(connection, TEMPLATE)) {
-                assertThat(statement.getParameterMetaData().getParameterCount()).as(name).isEqualTo(2);
-                statement.setInt(1, 7);
-                statement.setString(2, "a'b雪");
-                assertThat(statement.substituteParameters()).as(name).isEqualTo(BOUND_SQL);
-                statement.clearParameters();
-                assertThatThrownBy(statement::substituteParameters)
-                        .as(name)
-                        .isInstanceOf(SQLException.class)
-                        .hasMessageContaining("Parameter 1 not set");
+            try (var connection = connect(peer)) {
+                if (!supported) {
+                    assertThatThrownBy(() -> preparation.prepare(connection, TEMPLATE))
+                            .as(name).isInstanceOf(SQLFeatureNotSupportedException.class);
+                    return;
+                }
+                try (var statement = (PangrovaPreparedStatement) preparation.prepare(connection, TEMPLATE)) {
+                    assertThat(statement.getParameterMetaData().getParameterCount()).as(name).isEqualTo(2);
+                    statement.setInt(1, 7);
+                    statement.setString(2, "a'b雪");
+                    assertThat(statement.substituteParameters()).as(name).isEqualTo(BOUND_SQL);
+                    statement.clearParameters();
+                    assertThatThrownBy(statement::substituteParameters)
+                            .as(name)
+                            .isInstanceOf(SQLException.class)
+                            .hasMessageContaining("Parameter 1 not set");
+                }
             }
         }
     }
 
     private static Stream<Arguments> statementOverloads() {
         return Stream.of(
-                Arguments.of("execute(String,int)",
+                Arguments.of("execute(String,int)", true,
                         (StatementInvocation) (statement, sql) -> statement.execute(sql, Statement.NO_GENERATED_KEYS)),
-                Arguments.of("execute(String,int[])",
+                Arguments.of("execute(String,int[])", false,
                         (StatementInvocation) (statement, sql) -> statement.execute(sql, new int[] {1})),
-                Arguments.of("execute(String,String[])",
+                Arguments.of("execute(String,String[])", false,
                         (StatementInvocation) (statement, sql) -> statement.execute(sql, new String[] {"id"})),
-                Arguments.of("executeUpdate(String,int)", (StatementInvocation) (statement, sql) ->
+                Arguments.of("executeUpdate(String,int)", true, (StatementInvocation) (statement, sql) ->
                         statement.executeUpdate(sql, Statement.NO_GENERATED_KEYS)),
-                Arguments.of("executeUpdate(String,int[])",
+                Arguments.of("executeUpdate(String,int[])", false,
                         (StatementInvocation) (statement, sql) -> statement.executeUpdate(sql, new int[] {1})),
-                Arguments.of("executeUpdate(String,String[])",
+                Arguments.of("executeUpdate(String,String[])", false,
                         (StatementInvocation) (statement, sql) -> statement.executeUpdate(sql, new String[] {"id"})));
     }
 
     private static Stream<Arguments> connectionOverloads() {
         return Stream.of(
-                Arguments.of("prepareStatement(String,int)", (Preparation) (connection, sql) ->
+                Arguments.of("prepareStatement(String,int)", true, (Preparation) (connection, sql) ->
                         connection.prepareStatement(sql, Statement.NO_GENERATED_KEYS)),
-                Arguments.of("prepareStatement(String,int,int)", (Preparation) (connection, sql) ->
+                Arguments.of("prepareStatement(String,int,int)", true, (Preparation) (connection, sql) ->
                         connection.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)),
-                Arguments.of("prepareStatement(String,int,int,int)", (Preparation) (connection, sql) ->
+                Arguments.of("prepareStatement(String,int,int,int)", true, (Preparation) (connection, sql) ->
                         connection.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY,
                                 ResultSet.CLOSE_CURSORS_AT_COMMIT)),
-                Arguments.of("prepareStatement(String,int[])",
+                Arguments.of("prepareStatement(String,int[])", false,
                         (Preparation) (connection, sql) -> connection.prepareStatement(sql, new int[] {1})),
-                Arguments.of("prepareStatement(String,String[])",
+                Arguments.of("prepareStatement(String,String[])", false,
                         (Preparation) (connection, sql) -> connection.prepareStatement(sql, new String[] {"id"})));
     }
 

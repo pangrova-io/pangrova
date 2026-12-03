@@ -15,6 +15,7 @@
 #include "substrait/plan.pb.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
 #include "engine/velox/plan/ArtifactBuildOperator.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
 #include "engine/velox/plan/GeneratedVectorShape.h"
 #include "velox/core/Expressions.h"
@@ -711,6 +712,58 @@ TEST(ArtifactBuildPlanConversionTest, RejectsMissingWorkerLocalScratchPolicy) {
           serializePlan(rel), {},
           {{binding.plan_node_id(), binding}}, context),
       std::runtime_error);
+}
+
+TEST(ArtifactBuildPlanConversionTest, OrderedTabularCohortRequiresExplicitScopedRuntimeContext) {
+  auto rel = tabularExportRelation();
+  auto binding = tabularExportBinding();
+  auto* output = binding.mutable_output_artifact();
+  output->set_tabular_output_cohort(protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
+  auto registry = facebook::velox::exec::FunctionRegistrySnapshot::capture();
+  VeloxPlanConverter converter(registry);
+  EXPECT_THROW(converter.convert(serializePlan(rel), {}, {{binding.plan_node_id(), binding}},
+      runtimeContext()), std::runtime_error);
+
+  auto context = runtimeContext();
+  auto* authority = output->mutable_storage_authority();
+  authority->mutable_catalog()->set_catalog_name("lake");
+  authority->set_root_uri(output->staging_uri());
+  context->storage_binding = "worker-local-binding-fixture";
+  context->read_budget = std::make_shared<resource::TaskObjectReadBudget>(context->max_object_store_read_bytes);
+  context->deadline_epoch_ms = 9999999999999LL;
+  EXPECT_THROW(converter.convert(serializePlan(rel), {}, {{binding.plan_node_id(), binding}}, context),
+      std::runtime_error);
+  rel.mutable_extension_single()->mutable_input()->mutable_read()->mutable_base_schema()
+      ->mutable_struct_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  auto* schema = output->mutable_tabular_output_schema();
+  *schema = rel.extension_single().input().read().base_schema();
+  auto node = converter.convert(serializePlan(rel), {}, {{binding.plan_node_id(), binding}}, context);
+  auto artifact = std::dynamic_pointer_cast<const ArtifactBuildNode>(node);
+  ASSERT_NE(artifact, nullptr);
+  EXPECT_EQ(artifact->config().output.tabular_output_cohort(),
+      protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
+  auto renamed = binding;
+  renamed.mutable_output_artifact()->mutable_tabular_output_schema()->set_names(0, "wrong");
+  EXPECT_THROW(converter.convert(serializePlan(rel), {}, {{renamed.plan_node_id(), renamed}}, context),
+      std::runtime_error);
+  auto retyped = binding;
+  retyped.mutable_output_artifact()->mutable_tabular_output_schema()->mutable_struct_()
+      ->mutable_types(0)->mutable_fp64()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  EXPECT_THROW(converter.convert(serializePlan(rel), {}, {{retyped.plan_node_id(), retyped}}, context),
+      std::runtime_error);
+
+  auto wrong_nullability = binding;
+  wrong_nullability.mutable_output_artifact()->mutable_tabular_output_schema()->mutable_struct_()
+      ->mutable_types(0)->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  EXPECT_THROW(converter.convert(serializePlan(rel), {},
+      {{wrong_nullability.plan_node_id(), wrong_nullability}}, context), std::runtime_error);
+
+  // A non-tabular artifact cannot opt into an unrelated publication shape.
+  auto other = artifactBinding();
+  other.mutable_output_artifact()->set_tabular_output_cohort(
+      protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
+  EXPECT_THROW(converter.convert(serializePlan(artifactRelation()), {},
+      {{other.plan_node_id(), other}}, context), std::runtime_error);
 }
 
 }  // namespace pangrova::velox::test

@@ -131,7 +131,7 @@ executor::WriteConfigInfo parsePhysicalWriteOptions(
   config.write_mode = options.write_mode();
   config.target_file_size = options.target_file_size();
   config.file_format = split::FileFormatType::LANCE;
-  executor::WriteConfigInfo::PhysicalOutputBinding output;
+  executor::WriteConfigInfo::PhysicalFileWriteTarget output;
   output.binding = binding;
   const auto canonical = bytes(attempt);
   output.task_attempt.assign(canonical.begin(), canonical.end());

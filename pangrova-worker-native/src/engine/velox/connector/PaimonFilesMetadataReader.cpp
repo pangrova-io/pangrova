@@ -92,7 +92,8 @@ void putString(const VectorPtr& vector, int row, const std::string& value) {
 
 const std::unordered_map<std::string, TypeKind>& columns() {
   static const std::unordered_map<std::string, TypeKind> kinds{
-      {"partition", TypeKind::VARCHAR}, {"bucket", TypeKind::INTEGER}, {"file_path", TypeKind::VARCHAR},
+      {"partition_identity", TypeKind::VARBINARY}, {"partition_label", TypeKind::VARCHAR},
+      {"total_buckets", TypeKind::INTEGER}, {"partition", TypeKind::VARCHAR}, {"bucket", TypeKind::INTEGER}, {"file_path", TypeKind::VARCHAR},
       {"file_format", TypeKind::VARCHAR}, {"schema_id", TypeKind::BIGINT}, {"level", TypeKind::INTEGER},
       {"record_count", TypeKind::BIGINT}, {"file_size_in_bytes", TypeKind::BIGINT}, {"min_key", TypeKind::VARCHAR},
       {"max_key", TypeKind::VARCHAR}, {"null_value_counts", TypeKind::VARCHAR}, {"min_value_stats", TypeKind::VARCHAR},
@@ -111,6 +112,7 @@ PaimonFilesMetadataReader::Schema PaimonFilesMetadataReader::schema(const std::s
   const auto& fields = optional(object, "fields");
   if (!fields.isArray()) throw std::runtime_error("Invalid Paimon file schema fields");
   Schema result;
+  if (const auto* name = object.get_ptr("partitionDefaultName")) result.partition_default_name = name->asString();
   std::unordered_set<int64_t> ids;
   std::unordered_set<std::string> names;
   for (const auto& field : fields) {
@@ -179,7 +181,12 @@ PaimonFilesMetadataReader::PaimonFilesMetadataReader(const protocol::v2::PinnedM
 
 void PaimonFilesMetadataReader::validateOutput() const {
   for (uint32_t index = 0; index < output_type_->size(); ++index) {
-    auto it = columns().find(output_type_->nameOf(index));
+    const auto& name = output_type_->nameOf(index);
+    if ((name == "partition_label" || name == "partition_identity" || name == "total_buckets")
+        && !schemas_.at(read_schema_id_).partition_default_name) {
+      throw std::runtime_error("Paimon partition metadata projection requires its naming declaration");
+    }
+    auto it = columns().find(name);
     const auto& type = output_type_->childAt(index);
     if (it == columns().end() || type->kind() != it->second ||
         (type->isArray() && !type->childAt(0)->isVarchar()))
@@ -231,18 +238,34 @@ std::string PaimonFilesMetadataReader::identifier(const folly::dynamic& entry) {
   return std::string(reinterpret_cast<const char*>(output.data()), output.size());
 }
 
-std::string PaimonFilesMetadataReader::partition(const folly::dynamic& entry) const {
+std::string PaimonFilesMetadataReader::partition(const folly::dynamic& entry, bool label) const {
   const auto& read = schemas_.at(read_schema_id_);
   PaimonBinaryRowView value(text(entry, "_PARTITION"));
   if (value.arity() != static_cast<int>(read.partitions.size()))
     throw std::runtime_error("Paimon partition field count differs");
-  std::string result = "{";
+  std::string result = label ? "" : "{";
   for (size_t index = 0; index < read.partitions.size(); ++index) {
-    if (index) result += ", ";
-    const auto& type = read.fields[read.partitions[index]].type;
-    result += value.text(index, type, type, true).value_or("null");
+    if (index) result += label ? "/" : ", ";
+    const auto& field = read.fields[read.partitions[index]];
+    auto part = value.text(index, field.type, field.type, true);
+    if (label) {
+      if (!read.partition_default_name) throw std::runtime_error("Missing Paimon partition naming declaration");
+      result += field.name + "=";
+      if (part) {
+        const auto units = javaKey(*part);
+        // Paimon's partition computer uses Java Character.isWhitespace.
+        if (std::all_of(units.begin(), units.end(), [](char16_t c) {
+              return (c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) || c == 0x1680 ||
+                  (c >= 0x2000 && c <= 0x200a && c != 0x2007) || c == 0x2028 ||
+                  c == 0x2029 || c == 0x205f || c == 0x3000;
+            })) part.reset();
+      }
+      result += part.value_or(*read.partition_default_name);
+    } else {
+      result += part.value_or("null");
+    }
   }
-  return result + "}";
+  return label ? result : result + "}";
 }
 
 std::string PaimonFilesMetadataReader::key(const folly::dynamic& data, bool lower) const {
@@ -337,7 +360,13 @@ void PaimonFilesMetadataReader::emit(const folly::dynamic& entry, const std::str
         vector->asFlatVector<int32_t>()->set(row, value.asInt());
       } else vector->asFlatVector<int64_t>()->set(row, value.asInt());
     } else if (name == "bucket") vector->asFlatVector<int32_t>()->set(row, number(entry, "_BUCKET"));
-    else if (name == "partition") putString(vector, row, partition(entry));
+    else if (name == "partition_identity") putString(vector, row, text(entry, "_PARTITION"));
+    else if (name == "partition_label") putString(vector, row, partition(entry, true));
+    else if (name == "total_buckets") {
+      const auto buckets = number(entry, "_TOTAL_BUCKETS");
+      if (buckets < INT32_MIN || buckets > INT32_MAX) throw std::runtime_error("Invalid Paimon bucket count");
+      vector->asFlatVector<int32_t>()->set(row, buckets);
+    } else if (name == "partition") putString(vector, row, partition(entry));
     else if (name == "file_path") putString(vector, row, uri);
     else if (name == "file_format") {
       auto fileName = text(data, "_FILE_NAME");

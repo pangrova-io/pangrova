@@ -2523,7 +2523,6 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                     sharedIndexingBootstrap.registerDurableCommitProcessor(sharedGeneratedValueCoordinator));
             sharedIndexingBootstrap.onLeaderElected();
             var indexExecutor = sharedIndexingBootstrap.getDdlExecutor();
-            var accessorResolver = sharedIndexingBootstrap.getAccessorResolver();
 
             var metadataFactory = new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(
                     java.util.Map.of());
@@ -2543,8 +2542,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             }
 
             var indexAwareSplitFetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore,
-                    accessorResolver);
+                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore);
 
             LOG.info("event=index_infrastructure_initialized_in_e2e executor_type={} pruning=enabled",
                     indexExecutor.getClass().getSimpleName());
@@ -2732,8 +2730,9 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             var features = aiStores.features();
             var service = new org.pangrova.coordinator.feature.FeatureViewStatementService(
                     features, exports, featureAccessControl,
-                    (sql, actor) -> java.util.Objects.requireNonNull(queryDispatcherRef.get(),
-                            "QueryDispatcher must be initialized").compileAuthorizedRelation(sql, actor));
+                    (sql, actor, selections, metadataOnlyDeployments) ->
+                            java.util.Objects.requireNonNull(queryDispatcherRef.get(), "QueryDispatcher must be initialized")
+                                    .compileAuthorizedRelation(sql, actor, selections, metadataOnlyDeployments));
             org.pangrova.coordinator.feature.FeatureViewMetadataTasks.register(metadataFactory, service);
         }
         if (embeddingRegistry != null) {

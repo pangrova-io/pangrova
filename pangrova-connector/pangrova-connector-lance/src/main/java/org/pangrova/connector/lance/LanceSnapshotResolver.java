@@ -2,8 +2,10 @@ package org.pangrova.connector.lance;
 
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
 
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -24,32 +26,132 @@ final class LanceSnapshotResolver {
         this.warehouse = Objects.requireNonNull(warehouse);
     }
 
+    record Selection(LanceTableHandle table,
+            Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication,
+            Optional<NativeDatasetScanPage> firstPage) {
+        Selection {
+            Objects.requireNonNull(table, "table");
+            Objects.requireNonNull(publication, "publication");
+            Objects.requireNonNull(firstPage, "firstPage");
+            if (publication.isEmpty() && firstPage.isPresent()) {
+                throw new IllegalArgumentException("A first manifest page requires an accepted publication");
+            }
+        }
+
+        Selection(LanceTableHandle table,
+                Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> publication) {
+            this(table, publication, Optional.empty());
+        }
+
+        long workUnits() {
+            return publication.isEmpty() ? 0 : firstPage.map(NativeDatasetScanPage::totalPartitions).orElse(-1L);
+        }
+
+        String sourceIdentity() {
+            return publication.map(reference -> "lance-v1:" + reference.membershipId() + ":"
+                    + LanceTableHandle.hex(reference.manifestSha256())).orElseGet(() ->
+                    "lance-empty-v1:" + table.tableId() + ":" + table.revision() + ":"
+                            + LanceTableHandle.hex(table.schemaFence()));
+        }
+
+        boolean matchesSourceIdentity(String identity) {
+            // Existing empty read selections can be revalidated using their original identity,
+            // but only after select() has established their exact durable definition.
+            return sourceIdentity().equals(identity)
+                    || (publication.isEmpty() && (table.tableId() + ":0").equals(identity));
+        }
+    }
+
     LanceTableHandle resolve(ConnectorSession session, LanceTableHandle selector) {
+        return select(session, selector).table();
+    }
+
+    LanceTableHandle catalogDefinition(ConnectorSession session, LanceTableHandle selector) {
+        return exactCatalogSelection(session, selector).table();
+    }
+
+    Selection select(ConnectorSession session, LanceTableHandle selector) {
+        var selection = exactCatalogSelection(session, selector);
+        if (selection.publication().isEmpty()) {
+            return selection;
+        }
+        var historical = selection.table();
+        var evidence = selection.publication().orElseThrow();
+        var page = control.orElseThrow(() -> new IllegalStateException("Lance snapshot requires Native control"))
+                .scanPartitions(session, evidence, OptionalLong.empty(), 1);
+        if (page.version() != historical.version()
+                || !MessageDigest.isEqual(page.schemaFingerprint(), historical.schemaFence())
+                || !MessageDigest.isEqual(page.manifestSha256(), evidence.manifestSha256())) {
+            throw new IllegalStateException("Lance Native manifest differs from historical publication evidence");
+        }
+        requireFirstPage(historical, page);
+        // The first exact immutable page is useful to split enumeration too.
+        // Keep the validated probe instead of requesting it again from the start.
+        return new Selection(historical, selection.publication(), Optional.of(page));
+    }
+
+    private static void requireFirstPage(LanceTableHandle table,
+            org.pangrova.connector.api.metadata.NativeDatasetScanPage page) {
+        long total = page.totalPartitions();
+        int count = page.partitions().size();
+        if (count != Math.min(1, total) || page.nextAfter().isPresent() != (total > 1)) {
+            throw new IllegalStateException("Lance initial manifest page differs from exact partition count");
+        }
+        long rows = count == 0 ? 0 : page.partitions().get(0).physicalRows();
+        if (rows > table.rowCount() || (total <= 1 && rows != table.rowCount())) {
+            throw new IllegalStateException("Lance initial manifest page differs from accepted physical rows");
+        }
+    }
+
+    private Selection exactCatalogSelection(ConnectorSession session, LanceTableHandle selector) {
         if (!catalog.equals(selector.catalog()) || !selector.datasetUri().startsWith(warehouse + "/")) {
             throw new IllegalArgumentException("Lance snapshot belongs to another catalog or warehouse");
         }
         LanceSessionIdentity.requireTenant(session, selector.tenantId());
-        var current = store.get().load(selector.catalog(), selector.tenantId(), selector.table());
+        var authority = store.get();
+        var current = authority.load(selector.catalog(), selector.tenantId(), selector.table());
         if (current == null || !current.tableId().equals(selector.tableId())
                 || !current.datasetUri().equals(selector.datasetUri())) {
             throw new IllegalStateException("Lance snapshot table incarnation is no longer visible");
         }
         if (selector.version() == 0) {
-            // EMPTY is a selected snapshot, not a request to refresh to the latest publication.
-            // The incarnation check above still rejects a dropped or replaced table.
-            return selector;
+            return new Selection(selectEmpty(authority, current, selector), Optional.empty());
         }
-        var evidence = store.get().loadSnapshot(selector);
+        var evidence = authority.loadSnapshot(selector);
         var historical = evidence.table();
         requireHistoricalIdentity(historical, selector);
-        var page = control.orElseThrow(() -> new IllegalStateException("Lance snapshot requires Native control"))
-                .scanPartitions(session, evidence.reference(), OptionalLong.empty(), 1);
-        if (page.version() != historical.version()
-                || !MessageDigest.isEqual(page.schemaFingerprint(), historical.schemaFence())
-                || !MessageDigest.isEqual(page.manifestSha256(), evidence.manifestDigest())) {
-            throw new IllegalStateException("Lance Native manifest differs from historical publication evidence");
+        return new Selection(historical, Optional.of(evidence.reference()));
+    }
+
+    private static LanceTableHandle selectEmpty(LanceCatalogStore authority,
+            LanceTableHandle current, LanceTableHandle selector) {
+        if (current.version() == 0) {
+            return requireExactEmptyDefinition(current, selector);
         }
-        return historical;
+        // The first accepted publication preserves the exact preceding definition and
+        // advances its catalog revision once. It alone can prove that version-zero
+        // definition after publication. Earlier replaced definitions have no durable
+        // history; never reconstruct one from the caller or the latest schema.
+        var firstSelector = (LanceTableHandle) current.withTimeTravelSnapshot("1");
+        var first = authority.loadSnapshot(firstSelector).table();
+        requireHistoricalIdentity(first, firstSelector);
+        if (first.revision() <= 1) {
+            throw new IllegalStateException("Lance first publication has no preceding definition");
+        }
+        var preceding = new LanceTableHandle(first.catalog(), first.tenantId(), first.table(), first.tableId(),
+                first.datasetUri(), first.columns(), first.properties(), first.schemaFence(),
+                0, first.revision() - 1, 0);
+        return requireExactEmptyDefinition(preceding, selector);
+    }
+
+    static LanceTableHandle requireExactEmptyDefinition(LanceTableHandle authority, LanceTableHandle selector) {
+        if (authority == null || authority.version() != 0 || authority.rowCount() != 0
+                || selector.version() != 0 || selector.rowCount() != 0
+                || !Arrays.equals(LanceCatalogStore.state(authority).payload(),
+                        LanceCatalogStore.state(selector).payload())) {
+            throw new IllegalStateException("Unpublished Lance definition is stale or lacks exact durable evidence");
+        }
+        return authority;
     }
 
     private static void requireHistoricalIdentity(

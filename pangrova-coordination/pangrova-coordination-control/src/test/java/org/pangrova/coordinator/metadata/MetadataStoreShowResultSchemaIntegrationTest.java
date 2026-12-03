@@ -8,6 +8,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
 import org.pangrova.coordinator.query.execution.dispatch.task.ShowIndexesTask;
 import org.pangrova.coordinator.query.execution.dispatch.task.stream.ShowStreamsTask;
+import org.pangrova.coordinator.query.execution.dispatch.task.stream.DescribeStreamTask;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
@@ -20,6 +21,7 @@ import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.ShowIndexesStatement;
 import org.pangrova.parser.api.ast.statement.stream.ShowStreamsStatement;
+import org.pangrova.parser.api.ast.statement.stream.DescribeStreamStatement;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
@@ -29,7 +31,6 @@ import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.pangrova.streaming.coordinator.StreamDdlContext;
 import org.pangrova.streaming.coordinator.StreamDdlExecutor;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.testing.testkit.constants.TestObservability;
 
 import javax.sql.DataSource;
 import java.time.Instant;
@@ -100,20 +101,41 @@ class MetadataStoreShowResultSchemaIntegrationTest extends ContainerTestBase {
     static void verifyStreamSchemas(DataSource source) throws Exception {
         var states = new JdbcStreamStateStore(source);
         try (var results = new MetadataShowResultSchemaTest.ResultHarness()) {
-            var task = new ShowStreamsTask(new StreamDdlExecutor(new StreamDdlContext(states,
-                    new CdcRecordConverterRegistry(List.of()), 10,
-                    new CdcSourceRegistry(List.of()))));
-            var stmt = new ShowStreamsStatement();
-            List<String> columns = List.of("stream_name", "tenant_id", "state", "target_table", "source_format", "created_at");
-            assertThat(results.execute(stmt, task, columns)).isEmpty();
+            var executor = new StreamDdlExecutor(new StreamDdlContext(states,
+                    new CdcRecordConverterRegistry(List.of()), new CdcSourceRegistry(List.of())));
+            var show = new ShowStreamsTask(executor);
+            var describe = new DescribeStreamTask(executor);
+            var showStatement = new ShowStreamsStatement();
+            var describeStatement = new DescribeStreamStatement(Identifier.of("orders-stream"));
+            List<String> columns = List.of("stream_name", "tenant_id", "state", "target_table", "source_format",
+                    "created_at");
+            List<String> descriptionColumns = List.of("stream_name", "tenant_id", "state", "target_table",
+                    "source_format", "created_at", "source_provider", "updated_at");
+            assertThat(results.execute(showStatement, show, columns)).isEmpty();
+            assertThat(results.execute(describeStatement, describe, descriptionColumns)).isEmpty();
 
-            assertThat(states.createState(StreamState.builder().streamName("orders-stream").tenantId("tenant-a")
-                    .sourceProvider("kafka").sourceProperties(Map.of()).sourceFormat("debezium-json")
-                    .targetTable("test_cat.default.orders").lifecycleState(StreamLifecycleState.SUSPENDED)
-                    .streamProperties(Map.of()).createdAt(Instant.EPOCH).updatedAt(Instant.EPOCH).build())).isTrue();
-            assertThat(results.execute(stmt, task, columns)).containsExactly(List.of(
+            var state = StreamState.builder().streamName("orders-stream").tenantId("tenant-a")
+                    .sourceProvider("kafka").sourceProperties(Map.of("topic", "orders"))
+                    .sourceFormat("debezium-json").targetTable("test_cat.default.orders")
+                    .lifecycleState(StreamLifecycleState.SUSPENDED).streamProperties(Map.of("batch_size", "100"))
+                    .createdAt(Instant.EPOCH).updatedAt(Instant.EPOCH).build();
+            assertThat(states.createState(state)).isTrue();
+            assertThat(results.execute(showStatement, show, columns)).containsExactly(List.of(
                     "orders-stream", "tenant-a", "SUSPENDED", "test_cat.default.orders", "debezium-json",
                     Instant.EPOCH.toString()));
+            assertThat(results.execute(describeStatement, describe, descriptionColumns)).containsExactly(List.of(
+                    "orders-stream", "tenant-a", "SUSPENDED", "test_cat.default.orders", "debezium-json",
+                    Instant.EPOCH.toString(), "kafka", Instant.EPOCH.toString()));
+            assertThat(states.loadState("orders-stream").orElseThrow().sourceProperties()).isEqualTo(
+                    state.sourceProperties());
+            assertThat(states.loadState("orders-stream").orElseThrow().streamProperties()).isEqualTo(
+                    state.streamProperties());
+            var failed = state.withError("Source temporarily unavailable").toBuilder()
+                    .updatedAt(Instant.EPOCH.plusSeconds(1)).build();
+            states.saveState(failed);
+            assertThat(results.execute(describeStatement, describe, descriptionColumns)).containsExactly(List.of(
+                    "orders-stream", "tenant-a", "FAILED", "test_cat.default.orders", "debezium-json",
+                    Instant.EPOCH.toString(), "kafka", failed.updatedAt().toString()));
         }
     }
 }

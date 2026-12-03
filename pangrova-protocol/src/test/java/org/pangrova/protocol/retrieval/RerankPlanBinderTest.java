@@ -28,7 +28,7 @@ class RerankPlanBinderTest {
 
         BoundExecutionPlan bound = RerankPlanBinder.bindExecution(
                 plan(schema),
-                new RerankBinding(
+                new RerankSpec(
                         2,
                         1,
                         List.of(0),
@@ -79,7 +79,7 @@ class RerankPlanBinderTest {
         NamedStruct schema = schema();
         byte[] signature = MessageDigest.getInstance("SHA-256")
                 .digest("reranker@v7".getBytes(StandardCharsets.UTF_8));
-        RerankBinding binding = new RerankBinding(
+        RerankSpec binding = new RerankSpec(
                 2, 1, List.of(0), 80, 10,
                 "reranker", "v7", signature,
                 doubleOutput(),

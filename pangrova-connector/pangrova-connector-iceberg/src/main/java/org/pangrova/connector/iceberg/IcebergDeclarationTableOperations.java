@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.TableMetadata;
@@ -18,7 +19,7 @@ final class IcebergDeclarationTableOperations implements TableOperations {
     private final IcebergOutputTableHandle handle;
     private final TableMetadata exactBase;
     private final Runnable requireAuthority;
-    private boolean committed;
+    private TableMetadata acknowledgedMetadata;
 
     IcebergDeclarationTableOperations(TableOperations delegate, IcebergOutputTableHandle handle) {
         this.delegate = Objects.requireNonNull(delegate, "delegate");
@@ -43,36 +44,48 @@ final class IcebergDeclarationTableOperations implements TableOperations {
 
     @Override
     public void commit(TableMetadata base, TableMetadata metadata) {
-        if (committed) {
+        if (acknowledgedMetadata != null) {
             throw new IllegalStateException("Iceberg declaration-fenced operations already published a commit");
         }
         checked(base);
         if (exactBase == null) {
             checked(metadata);
         } else if (!exactBase.uuid().equals(metadata.uuid())) {
-            throw new IllegalStateException("Iceberg clustering publication changed table identity");
+            throw new IllegalStateException("Iceberg exact metadata publication changed table identity");
         }
         requireAuthority.run();
         // A concurrent ALTER after checked(base) makes the backend CAS fail.
         // The SDK may retry a fresh data-only base, but checked(refresh())
         // rejects a changed declaration before any subsequent commit attempt.
         delegate.commit(base, metadata);
-        committed = true;
+        acknowledgedMetadata = metadata;
+    }
+
+    /** Count only removals in the exact SDK metadata publication acknowledged by the backend. */
+    int acknowledgedExpiredSnapshotCount() {
+        if (exactBase == null || acknowledgedMetadata == null) {
+            throw new IllegalStateException("Iceberg exact metadata publication is not acknowledged");
+        }
+        return Math.toIntExact(exactBase.snapshots().stream()
+                .filter(snapshot -> acknowledgedMetadata.snapshot(snapshot.snapshotId()) == null).count());
     }
 
     private TableMetadata checked(TableMetadata metadata) {
         // Post-CAS refresh belongs to SDK cleanup, not admission. A subsequent
         // ALTER cannot undo an acknowledged publication; another commit through
         // these operations is forbidden even if the declaration is unchanged.
-        if (committed) return metadata;
+        if (acknowledgedMetadata != null) return metadata;
         if (exactBase != null) {
             if (metadata != null && exactBase.uuid().equals(metadata.uuid())
                     && Objects.equals(exactBase.metadataFileLocation(), metadata.metadataFileLocation())) {
                 return metadata;
             }
-            throw new IllegalStateException("Iceberg table metadata changed during clustering maintenance");
+            throw new IllegalStateException("Iceberg table metadata changed during exact maintenance");
         }
-        if (matches(metadata)) return metadata;
+        if (matches(metadata)) {
+            IcebergManifestCompatibility.requireWrite(metadata, delegate.io(), handle.baseSnapshotId());
+            return metadata;
+        }
         throw new IllegalStateException("Iceberg write declaration changed since allocation: "
                 + handle.schemaName() + "." + handle.tableName());
     }

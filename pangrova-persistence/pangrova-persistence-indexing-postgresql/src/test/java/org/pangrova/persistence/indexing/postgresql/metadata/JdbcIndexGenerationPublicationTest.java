@@ -1,6 +1,9 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 
 import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
 import java.lang.reflect.InvocationTargetException;
@@ -12,6 +15,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +52,7 @@ class JdbcIndexGenerationPublicationTest {
     @Test
     void publicationIsAtomicAndGenerationFenced() throws Exception {
         IndexDescriptor descriptor = descriptor();
-        store.registerIndex(descriptor);
+        registerScalarDescriptor(descriptor);
 
         assertThatThrownBy(() -> store.publishIndexGeneration(request(descriptor, 1)))
                 .isInstanceOf(IllegalStateException.class)
@@ -80,6 +84,8 @@ class JdbcIndexGenerationPublicationTest {
         IndexDescriptor reservedGeneration = ready.withGeneration(1, nextTimestamp)
                 .withBuildSnapshotId("snapshot-2", nextTimestamp);
         var second = store.publishIndexGeneration(request(reservedGeneration, 1));
+        assertThat(second.scalarSourceAuthority()).hasValueSatisfying(authority ->
+                assertThat(authority.verifies(second)).isTrue());
         assertThat(store.isIndexGenerationBuildable(ready.indexId(), 1)).isFalse();
 
         assertThat(second.generation()).isEqualTo(1);
@@ -87,6 +93,12 @@ class JdbcIndexGenerationPublicationTest {
                 .orElseThrow().generation()).isEqualTo(1);
         assertThat(store.publishIndexGeneration(request(reservedGeneration, 1)))
                 .isEqualTo(second);
+        var repeated = request(reservedGeneration, 1);
+        var otherOwner = new IndexPublicationRequest(repeated.indexId(), repeated.sourceId(), "b".repeat(64),
+                repeated.generation(), repeated.sourceSnapshot(), repeated.artifactType(), repeated.format(),
+                repeated.expectedObjectCount(), repeated.expectedUpdatedAt(), repeated.publishedAt());
+        assertThatThrownBy(() -> store.publishIndexGeneration(otherOwner)).isInstanceOf(IllegalStateException.class);
+        assertThat(store.findActiveIndexGeneration(ready.indexId())).contains(second);
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(
                 "SELECT retired_at,retirement_reason FROM index_generation_manifests "
                         + "WHERE index_id=? AND generation=0")) {
@@ -102,7 +114,7 @@ class JdbcIndexGenerationPublicationTest {
     @Test
     void pendingSchemaOperationBlocksScalarPublication() {
         IndexDescriptor descriptor = descriptor();
-        store.registerIndex(descriptor);
+        registerScalarDescriptor(descriptor);
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim(
                 descriptor.indexId(), 0, OWNER, Instant.now())).isTrue();
         store.registerIndexFile(OWNER, mapping(0));
@@ -119,7 +131,7 @@ class JdbcIndexGenerationPublicationTest {
     @Test
     void failedOnlineGenerationLeavesActiveGenerationQueryable() {
         IndexDescriptor descriptor = descriptor();
-        store.registerIndex(descriptor);
+        registerScalarDescriptor(descriptor);
         assertThat(new JdbcIndexBuildClaimRepository(dataSource).tryClaim("idx", 0, OWNER, Instant.now())).isTrue();
         store.registerIndexFile(OWNER, mapping(0));
         store.publishIndexGeneration(request(descriptor, 1));
@@ -146,7 +158,7 @@ class JdbcIndexGenerationPublicationTest {
     @Test
     void orphanRemovalTargetsExactFileGenerationAndObservedDescriptor() {
         IndexDescriptor descriptor = descriptor();
-        store.registerIndex(descriptor);
+        registerScalarDescriptor(descriptor);
         IndexFileMapping oldFile = new IndexFileMapping(
                 descriptor.indexId(), "same-data", "v1/shared.idx",
                 10, 256, "a".repeat(64), 0,
@@ -478,12 +490,18 @@ class JdbcIndexGenerationPublicationTest {
                         "blocked:snapshot-1");
     }
 
+    private void registerScalarDescriptor(IndexDescriptor descriptor) {
+        var source = new QualifiedTableName(descriptor.catalogName(), descriptor.schemaName(), descriptor.tableName());
+        GenerationAuthorityFixtures.provision(dataSource, descriptor.tenantId(), "builder",
+                DeferredAuthorizationScope.raw(source, Set.copyOf(descriptor.columnNames()), source));
+        store.registerIndexWithBuildAuthority(descriptor, "builder");
+    }
+
     private IndexPublicationRequest request(IndexDescriptor descriptor, long objects) {
         return new IndexPublicationRequest(
-                descriptor.indexId(), descriptor.indexId(), descriptor.generation(),
+                descriptor.indexId(), descriptor.indexId(), "a".repeat(64), descriptor.generation(),
                 descriptor.buildSnapshotId(), descriptor.indexType().name(),
-                new IndexGenerationFormat(
-                        "pangrova.index-file", 1, 0, "b".repeat(64), "test-writer"),
+                IndexGenerationFormat.currentScalar(),
                 objects, descriptor.updatedAt(), descriptor.updatedAt().plusMillis(1));
     }
 
@@ -491,7 +509,7 @@ class JdbcIndexGenerationPublicationTest {
         Instant now = Instant.parse("2026-09-05T00:00:00Z");
         return new IndexDescriptor(
                 "idx", "idx_name", "catalog", "schema", "table",
-                List.of("embedding"), IndexType.VECTOR, Map.of(),
+                List.of("value"), IndexType.BTREE, Map.of(),
                 IndexState.BUILDING, null, 0, "snapshot-1", null,
                 now, now, "tenant");
     }

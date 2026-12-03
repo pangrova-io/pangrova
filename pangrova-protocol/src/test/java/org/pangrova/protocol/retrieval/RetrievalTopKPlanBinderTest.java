@@ -32,7 +32,7 @@ class RetrievalTopKPlanBinderTest {
         NamedStruct schema = candidateSchema();
         byte[] bound = RetrievalTopKPlanBinder.bind(
                 plan(schema).toByteArray(),
-                List.of(RetrievalTopKBinding.exact(
+                List.of(RetrievalTopKSpec.exact(
                         1, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                         List.of(0), schema.toByteArray())),
                 "query-1-stage-0");
@@ -61,7 +61,7 @@ class RetrievalTopKPlanBinderTest {
 
         BoundExecutionPlan bound = RetrievalTopKPlanBinder.bindExecution(
                 sqlPlan.toByteArray(),
-                List.of(RetrievalTopKBinding.exact(
+                List.of(RetrievalTopKSpec.exact(
                         1, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                         List.of(0, 2), duplicated.toByteArray())),
                 "duplicate-join-key");
@@ -78,7 +78,7 @@ class RetrievalTopKPlanBinderTest {
 
         BoundExecutionPlan bound = RetrievalTopKPlanBinder.bindExecution(
                 plan(actual).toByteArray(),
-                List.of(RetrievalTopKBinding.exact(
+                List.of(RetrievalTopKSpec.exact(
                         1, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                         List.of(0), requested.toByteArray())),
                 "drifted-candidate-name");
@@ -106,7 +106,7 @@ class RetrievalTopKPlanBinderTest {
                 .build();
 
         byte[] bound = RetrievalTopKPlanBinder.bind(plannerPlan.toByteArray(),
-                List.of(RetrievalTopKBinding.exact(
+                List.of(RetrievalTopKSpec.exact(
                         1, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                         List.of(0), schema.toByteArray())), "query-1-stage-0");
 
@@ -117,7 +117,7 @@ class RetrievalTopKPlanBinderTest {
     @Test
     void unmatchedBindingFailsClosed() {
         NamedStruct schema = candidateSchema();
-        RetrievalTopKBinding wrongLimit = RetrievalTopKBinding.exact(
+        RetrievalTopKSpec wrongLimit = RetrievalTopKSpec.exact(
                 1, 11, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                 List.of(0), schema.toByteArray());
 
@@ -149,7 +149,7 @@ class RetrievalTopKPlanBinderTest {
                 .build();
         byte[] bound = RetrievalTopKPlanBinder.bind(
                 planWithInput(input).toByteArray(),
-                List.of(RetrievalTopKBinding.exact(
+                List.of(RetrievalTopKSpec.exact(
                         1, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER,
                         List.of(0), schema.toByteArray())),
                 "query-1-stage-1");
@@ -166,10 +166,10 @@ class RetrievalTopKPlanBinderTest {
     @Test
     void bindsBm25ScoreToNativeMaterializedScanColumn() throws Exception {
         NamedStruct schema = candidateSchema();
-        RetrievalTopKBinding binding = RetrievalTopKBinding.artifact(
+        RetrievalTopKSpec binding = RetrievalTopKSpec.artifact(
                 1, 10, ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
                 List.of(0), schema.toByteArray(),
-                new RetrievalTopKBinding.PublishedGenerationInput(
+                new RetrievalTopKSpec.PublishedGenerationInput(
                         "items", BuiltInCapabilityCatalog.bm25RetrievalPlanRef(),
                         bm25Options(), ArtifactBinding.newBuilder()
                                 .setArtifactId("text-index")
@@ -203,10 +203,10 @@ class RetrievalTopKPlanBinderTest {
     @Test
     void rejectsBm25BindingAgainstAnUnrelatedScoreExpression() {
         NamedStruct schema = candidateSchema();
-        RetrievalTopKBinding binding = RetrievalTopKBinding.artifact(
+        RetrievalTopKSpec binding = RetrievalTopKSpec.artifact(
                 1, 10, ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
                 List.of(0), schema.toByteArray(),
-                new RetrievalTopKBinding.PublishedGenerationInput(
+                new RetrievalTopKSpec.PublishedGenerationInput(
                         "items", BuiltInCapabilityCatalog.bm25RetrievalPlanRef(),
                         bm25Options(), ArtifactBinding.newBuilder()
                                 .setArtifactId("text-index")
@@ -234,7 +234,7 @@ class RetrievalTopKPlanBinderTest {
         var root = original.getRelations(0).getRoot().toBuilder().setInput(Rel.newBuilder().setFetch(
                 fetch.toBuilder().setInput(Rel.newBuilder().setSort(sort)).setCommon(emit(2, 1, 2))));
         Plan remapped = original.toBuilder().setRelations(0, original.getRelations(0).toBuilder().setRoot(root)).build();
-        var bound = RetrievalTopKPlanBinder.bind(remapped.toByteArray(), List.of(RetrievalTopKBinding.exact(
+        var bound = RetrievalTopKPlanBinder.bind(remapped.toByteArray(), List.of(RetrievalTopKSpec.exact(
                 1, 10, ScoreDirection.SCORE_DIRECTION_LOWER_IS_BETTER, List.of(0), candidateSchema().toByteArray())), "remapped");
         var extension = Plan.parseFrom(bound).getRelations(0).getRoot().getInput().getExtensionSingle();
         assertThat(extension.getCommon().getEmit().getOutputMappingList()).containsExactly(1, 0, 1);
@@ -259,8 +259,8 @@ class RetrievalTopKPlanBinderTest {
         var updatedRoot = original.getRelations(0).getRoot().toBuilder().setInput(Rel.newBuilder()
                 .setFetch(fetch.toBuilder().setInput(Rel.newBuilder().setSort(updatedSort))));
         Plan remapped = original.toBuilder().setRelations(0, original.getRelations(0).toBuilder().setRoot(updatedRoot)).build();
-        var binding = RetrievalTopKBinding.artifact(1, 10, ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
-                List.of(0), candidateSchema().toByteArray(), new RetrievalTopKBinding.PublishedGenerationInput("items",
+        var binding = RetrievalTopKSpec.artifact(1, 10, ScoreDirection.SCORE_DIRECTION_HIGHER_IS_BETTER,
+                List.of(0), candidateSchema().toByteArray(), new RetrievalTopKSpec.PublishedGenerationInput("items",
                         BuiltInCapabilityCatalog.bm25RetrievalPlanRef(), bm25Options(),
                         ArtifactBinding.newBuilder().setArtifactId("text-index").build(), "bm25-shard-exact", 10, 1.0, 10));
         var bound = RetrievalTopKPlanBinder.bind(remapped.toByteArray(), List.of(binding), "remapped-bm25");

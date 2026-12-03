@@ -84,7 +84,10 @@ public class PaimonPageSinkProvider implements ConnectorPageSinkProvider {
      * happened after the write was planned.
      */
     private FileStoreTable loadFreshTable(PaimonOutputTableHandle handle) {
-        Identifier id = Identifier.create(handle.schemaName(), handle.tableName());
+        if (handle.authoritativeAppend().isPresent()) {
+            throw new IllegalArgumentException("Authoritative Paimon writes require the original task resource owner");
+        }
+        Identifier id = PaimonTableIdentity.physicalIdentifier(catalog, handle.schemaName(), handle.tableName());
         Table fresh;
         try {
             fresh = PaimonTableIdentity.loadFresh(catalog, id);

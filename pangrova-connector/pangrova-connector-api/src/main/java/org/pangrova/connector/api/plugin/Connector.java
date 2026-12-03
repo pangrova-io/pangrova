@@ -132,8 +132,9 @@ public interface Connector {
 
     /**
      * Shuts down this connector and releases any held resources.
-     *
-     * <p>The default implementation is a no-op.</p>
+     * <p>A failed invocation leaves cleanup ownership with the caller. Implementations
+     * must permit a sequential retry and preserve progress on resources already closed.
+     * The default implementation is a no-op.</p>
      */
     default void shutdown() {
     }

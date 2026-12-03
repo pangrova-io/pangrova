@@ -4,7 +4,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -62,7 +61,7 @@ final class PaimonWriteLifecycle {
     PaimonOutputTableHandle create(org.pangrova.connector.api.metadata.table.ConnectorTableMetadata metadata) {
         PaimonTableHandleFactory.requireWriteDeclarationSupported(metadata.properties());
         var schema = org.pangrova.connector.paimon.schema.PaimonSchemaBuilder.buildPaimonSchema(metadata);
-        var id = Identifier.create(metadata.table().schema(), metadata.table().table());
+        var id = PaimonTableIdentity.physicalIdentifier(catalog, metadata.table().schema(), metadata.table().table());
         try {
             catalog.createTable(id, schema, false);
             return PaimonTableHandleFactory.outputFromTable(
@@ -134,7 +133,7 @@ final class PaimonWriteLifecycle {
         requireSameTarget(handle, journaled);
         String tenant = tenantId(session);
         validateFingerprint(tenant, journaled, fragments, context, bindingBytes);
-        var identifier = Identifier.create(journaled.schemaName(), journaled.tableName());
+        var identifier = PaimonTableIdentity.physicalIdentifier(catalog, journaled.schemaName(), journaled.tableName());
         Table table;
         try {
             table = PaimonTableIdentity.loadFresh(catalog, identifier);
@@ -171,7 +170,7 @@ final class PaimonWriteLifecycle {
      * The journaled output binding is the authoritative write identity for a first attempt and
      * crash recovery. Reconstructed handles may only restate the same target.
      */
-    private static PaimonOutputTableHandle boundHandle(WriteOutputBinding binding) {
+    static PaimonOutputTableHandle boundHandle(WriteOutputBinding binding) {
         var serialized = binding.hasPhysical()
                 ? binding.getPhysical().getOutputHandle()
                 : binding.hasConnector() ? binding.getConnector().getOutputHandle() : null;
@@ -205,30 +204,19 @@ final class PaimonWriteLifecycle {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Paimon commit context does not match the bound write handle");
         }
-        var cdcSource = context.cdcSource() == null ? null
-                : new org.pangrova.persistence.query.api.commit.CdcSourceIdentity(
-                        context.cdcSource().streamId(),
-                        context.cdcSource().sourceEpoch(),
-                        context.cdcSource().ranges().stream()
-                                .map(range ->
-                                        new org.pangrova.persistence.query.api.commit
-                                                .CdcSourceIdentity.OffsetRange(
-                                                range.topic(), range.partition(),
-                                                range.startOffset(), range.endOffset()))
-                                .toList());
         String expected = org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(context.executionId(),
                         context.tenantId(), catalogName,
                         new SchemaTableName(handle.schemaName(), handle.tableName()).toString(),
                         handle.writeMode(), handle.baseSnapshotId(), bindingBytes,
-                        context.principal(), context.authorizationReceipt(), null, cdcSource), fragments);
+                        context.principal(), context.authorizationReceipt(), null, context.cdcSource()), fragments);
         if (!expected.equals(context.commitFingerprint())) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Paimon write payload does not match durable commit fingerprint");
         }
     }
 
-    private static WriteOutputBinding parseWriteBinding(byte[] binding) {
+    static WriteOutputBinding parseWriteBinding(byte[] binding) {
         try {
             return WriteOutputBinding.parseFrom(binding);
         } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
@@ -246,7 +234,7 @@ final class PaimonWriteLifecycle {
     }
 
     private Table load(String schema, String table) {
-        var id = Identifier.create(schema, table);
+        var id = PaimonTableIdentity.physicalIdentifier(catalog, schema, table);
         try {
             return PaimonTableIdentity.loadFresh(catalog, id);
         } catch (Catalog.TableNotExistException failure) {

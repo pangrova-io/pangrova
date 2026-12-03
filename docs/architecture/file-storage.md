@@ -8,12 +8,27 @@ description: "Filesystem artifact ownership, blob transfer, and file-plane statu
 Physical I/O belongs to `pangrova-filesystem`; domain control belongs to its caller.
 The parent contains api/local/s3/oss artifacts and supplies no runtime JAR.
 
+The filesystem API is the shared provider SPI boundary. Storage operations, exact
+object identity, streaming and resource lifetime belong to its contracts; S3 and
+OSS are distinct providers, not interchangeable URI aliases. SQL planning, catalog
+control, FILE/Blob, Dataset and index code must not instantiate provider SDK clients.
+An official table-format FileIO is an adapter boundary, not a reason to duplicate
+provider routing or transfer logic in format operations. Iceberg prefix listing
+uses the shared filesystem provider SPI; its official SDK FileIO retains logical
+key deletion, which is not the same contract as physical deletion of a selected
+object version. The scoped Iceberg format adapter uses provider-owned SDK client construction and
+shared listing. Worker COPY uses provider-neutral exact revision and transfer
+contracts. Shuffle uses a separate lifecycle-scoped versioned object namespace contract;
+exact object-version reclaim and fenced whole-namespace retirement remain
+distinct. The repository test rejects downstream raw SDK clients. Native SDK headers remain
+confined to Native provider adapters.
+
 | Artifact | Owns | Boundary |
 |---|---|---|
 | `pangrova-filesystem-api` | Blob/object transfer, locations, multipart receipts, presigned URLs and immutable storage profiles | Common/JDK only; no SPI, persistence, runtime or cloud SDK |
 | `pangrova-filesystem-local` | Confined LOCAL transfer, byte-derived receipts, durable multipart state and mutation locks | Filesystem API/Common only |
 | `pangrova-filesystem-s3` | S3 transfer, publication, cancellation, owned clients and presigners | Filesystem API/Common plus S3 SDK |
-| `pangrova-filesystem-oss` | OSS governed FILE publication | Filesystem API/Common plus OSS SDK; object transfer/COPY remains pending |
+| `pangrova-filesystem-oss` | OSS governed FILE publication and isolated versioned object-transfer SPI | Filesystem API/Common plus OSS SDK; Native and cloud end-to-end qualification remains pending |
 | `pangrova-file` | Namespace definitions, grants, authorization, URL issuance, directory refresh and Worker HTTP client | Compiles against Filesystem and Security contracts. Jackson handles the signed descriptor in the implementation; the File API can be loaded on its own contract classpath. |
 | `pangrova-persistence-file-api` | File space/profile revision, directory attempts and COPY claim/admission ports | Control-plane contracts; no JDBC, backend SDK or Worker dependency |
 | `pangrova-persistence-file-postgresql` | File PostgreSQL implementations | Implements File persistence contracts; Security authority gates are supplied by `pangrova-persistence-security-postgresql`; initialization remains in `pangrova-schema-migrations` |
@@ -97,10 +112,11 @@ or other cloud deployment. See the official
 
 `pangrova-filesystem-api` has a separate content-publication contract used by governed
 FILE values. Its LOCAL, S3 and OSS implementations do not grant Volume/Stage
-access or provide directory metadata. In particular, OSS governed FILE support
-does not implement OSS FileSpace transfer, COPY source admission or managed
-storage. Those paths require their own authority, immutable-version and transfer
-contracts.
+access or provide directory metadata. Ordinary OSS FileSpace transfer uses the
+separate object-accessor SPI, including qualified component tests for explicit
+CNAME addressing. OSS governed FILE publication does not by itself qualify
+COPY source admission or managed storage; those require their own durable
+authority and transfer contracts.
 
 Metadata provider tests live with the JDBC artifact and apply the canonical migrations
 through the shared test kit. Object-transfer tests live with their physical provider;
@@ -110,6 +126,489 @@ that supplies the other provider, while Coordinator and integration tests retain
 the production assembly and HTTP/SQL paths. Filesystem API tests load every API class using only its own output and Common.
 SPI and Persistence API have separate exhaustive contract-classpath tests; no provider
 URLs are filtered out of a larger runtime classpath.
+
+## Private OSS addressing qualification
+
+OSS CNAME is a bucket-bound custom DNS origin, not a virtual-hosted or path-style
+alias. The private typed route keeps the legacy boolean field for old wire
+consumers; an explicit mode must agree with it. The old path/virtual exact scope
+digest retains the v1 framing byte for byte. CNAME alone uses a distinct v2 mode
+and literal HTTPS DNS origin, rejecting IPs and single-label endpoints that the
+official Java V2 SDK can otherwise reinterpret as path-style. Credential rotation
+does not alter any of these scope identities. The shared filesystem OSS provider
+and scoped Native component use their official SDK mode setting, without
+constructing a second provider URL in a caller. Paimon metadata remains gated for
+CNAME until its pinned format SDK supports and qualifies the corresponding route.
+No Native public execution, catalog dispatch, data retention or write/GC gate is
+opened by this component qualification.
+
+## Private exact Worker source qualification
+
+The private ordinary Iceberg exact-file reader accepts a Worker-enriched
+canonical task and split index, not an independently chosen storage setting.
+It validates the existing task/attempt/resource authority shape and resolves
+one matching catalog and tenant entry, then checks the original version scope
+and actual provider. Its owner still supplies the admitted shared byte budget
+and task fence. The absolute task deadline is checked before metadata and each
+bounded range, including after provider acquisition, after reservation and
+before publishing the output position. This does not claim interruption of an
+already-entered provider transport before its own bounded timeout. Provider
+closure joins the synchronous reader and preserves the original cleanup failure
+on repeated close, rather than reporting a false successful drain. S3 and OSS
+historical reads, including the OSS CNAME TLS route, are exercised through the
+same private task entry; this does not install a Native DWIO adapter or qualify
+actual cloud throughput or public scan admission.
+
+The private catalog-owned Paimon append and retained scan have a combined
+protocol regression originally run with Paimon 1.4.1 and the OSS Java V2 SDK, the
+shared filesystem provider, actual PostgreSQL reservation and publication
+authority, and an isolated HTTPS object fixture. It verifies three partitioned
+Parquet publications, original version/readback receipts, same-key later
+provider writes, exact historical row and private Worker range reads, and
+replay of an already accepted catalog request without another physical PUT.
+V215 also enrolls the actual SDK-authored initial schema bytes, physical schema
+URI and digest in the same transaction as an empty exclusive catalog head.
+The coordinator metadata bootstrap discovers a bundled SDK-free format port,
+uses the existing fenced journal to derive the original plan, and calls the
+same prepared-publication CAS through the SDK's embedded snapshot callback.
+The format connector alone constructs the SDK schema object, canonical
+output handle and shared filesystem route. The original SDK qualification
+observed retry both after a negative snapshot CAS and after callback
+exceptions. The current Paimon 2.1.1 exact-parent writer uses the SDK's
+operational zero-retry setting without changing the durable schema declaration;
+only the original host journal may replay its sealed request.
+The provider receipt for the
+initial schema must match the durable declaration in every accepted closure.
+The private factory can reopen an enrolled, owner-pinned historical publication
+after the host is recreated, without reading a movable metadata pointer or
+recreating a revoked owner. The actual OSS TLS/PG regression covers creation,
+planning, replay, a competing parent, and retained reads after same-key later
+versions. Current Paimon 2.1.1 regression also exercises the private
+authoritative host and retained descriptors from three generations through
+each isolated S3 and OSS provider fixture with PostgreSQL. These are internal
+post-admission coordinator/SDK qualifications, not a public DDL/query,
+external catalog adoption, distributed Worker write, Native OSS route or
+production cloud qualification.
+Iceberg's private issued Worker receipt path uses the same isolated OSS protocol
+fixture, including an unacknowledged PUT held without publication or deletion.
+Its private append and retained-closure metadata parser also supports Iceberg's
+SDK canonical gzip metadata files via one shared, exact-version FileIO route.
+Both physical object size and decoded JSON are bounded at 64 MiB; the SDK
+metadata writer is sized before creating the candidate output, and the original
+physical compressed bytes retain their own size, digest and version receipt.
+The gzip integration exercises the original journal/CAS, two publications,
+historical rows and replay without a second metadata PUT on the official OSS
+SDK and isolated TLS fixture.
+The same private SDK coordinator also stages and accepts a nonempty whole-table
+replacement of a previously accepted, unpartitioned Iceberg v2 Parquet snapshot.
+Its original overwrite handle, parent and SDK winner fragments determine the
+new live closure; the existing PostgreSQL pointer CAS and journal decision
+preserve all earlier accepted receipts and history. The regression reads the
+replacement and both preceding snapshots, recovers the original stage after a
+rolled-back database transaction, and refuses a concurrent stale predecessor.
+The private issued Worker JVM write adapter uses the same canonical task and
+output-handle identity for append and whole-table overwrite, with the original
+V156 allocation and opaque receipt bytes unchanged for append. Actual Arrow IPC
+batches exercise both SDK Parquet writers and the V196 original ACK adoption
+before the same catalog CAS. Only the elected version is published; cancelled
+or empty tasks contribute no file, and an unknown PUT acknowledgement remains
+unadopted. The nonempty whole-table replacement requirement still applies to
+all original winners together. This grants no physical reclamation or public
+Native Worker admission.
+These are small-scale SDK/protocol and database integration tests, not real OSS
+cloud, Native DWIO, distributed runtime, production throughput or GC acceptance.
+S3 remains separately qualified by its own provider tests; the file-backed
+S3 format integration is not an actual AWS provider-wire qualification.
+
+## Reservation-addressed immutable object writes
+
+Both providers use the filesystem SPI's single-pass exact upload window for
+reservation-addressed PUTs. S3 conditional immutable creation uses the same
+window but retains its separate atomic precondition and version-specific
+verification. The bounded window borrows the stream, prevents SDK mark/replay,
+and requires complete consumption before an acknowledgement is accepted.
+The pinned AWS SDK 2.44.4 local protocol regression transfers 96 MiB in a
+64 MiB heap and checks complete wire content, single submission, and ownership;
+an independent TLS request exercises the same non-replay contract. These
+component proofs are not real-cloud or distributed Native qualification.
+
+A versioned object PUT is not a compare-and-set. The shared filesystem
+`putReservedRevision` SPI requires an independently durable, never-reused physical
+key and a consumed single-submit permit before dispatch. Its receipt identifies
+only the version acknowledged by that PUT. Uncertain outcomes remain held for
+reconciliation; neither latest HEAD nor matching content authorizes resubmission
+or reclaim of an unacknowledged version.
+
+The OSS implementation sends the declared borrowed byte window once through the
+bounded, non-replayable filesystem stream. It accepts only the documented
+PutObject success status and an unambiguous immutable version and encryption
+acknowledgement. When a specific KMS key is required, its proof comes from a HEAD
+of the authored version, never the current key. A short source cannot produce a
+receipt. This transfer contract keeps SDK mark/reset behavior from retaining the
+entire source on the heap. The pinned SDK/TLS test exercises 96 MiB using a 64 MiB
+JVM heap and a streaming sink, but does not qualify actual cloud throughput.
+
+OSS
+[PutObject](https://www.alibabacloud.com/help/en/oss/developer-reference/putobject)
+and
+[CompleteMultipartUpload](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+ignore the overwrite-forbid condition when bucket versioning is enabled or
+suspended. Therefore S3 conditional-create semantics must not be mapped to an OSS
+versioned bucket. Native's existing content-addressed staging paths can be reused
+by another attempt and do not establish a durable single-submit permit. The Native
+OSS write route remains disabled.
+
+The shared multipart transfer manifest validates the contiguous acknowledged
+part numbers, provider ETags and exact total length before any completion
+request on either S3 or OSS. Both providers consume single-pass borrowed part
+windows and suppress hidden retries of initiation, part, completion and abort;
+explicit reconciliation/retry belongs to the caller's lifecycle. A completed
+object is not reported until the original completion identity and total size
+are confirmed. S3's older unversioned ETag-conditioned cohort remains distinct:
+a versionless acknowledgement cannot be promoted to a later immutable version
+observed by HEAD. Neither an unacknowledged operation nor a successful abort
+alone proves durable publication or reader drain.
+
+Large multipart publication must additionally retain the original upload ID and
+the ordered part receipts (length, expected digest and provider ETag), fence
+completion to one durable permit, and retain only its original immutable version
+acknowledgement. UploadPart can replace an earlier part with the same number; an
+ETag is not a SHA-256 proof of those bytes. Completion can proceed after a client
+disconnect and the completed upload ID then ceases to exist. Neither latest HEAD,
+a missing upload ID, a retry of completion, nor abort of an unknown result proves
+the original outcome. Recovery must retain unresolved ownership until the exact
+generation and accepted lifecycle are proved. The generic multipart transfer SPI
+does not by itself supply this durable Native publication authority.
+
+## Stage import retention foundation
+
+A copy-to-managed import freezes explicit source paths with their exact provider
+version IDs, independently of ETags and checksums. The durable manifest owns
+its tenant, Stage incarnation/revision, storage-profile incarnation/revision,
+approved managed backend and destination table identity. Worker preparation
+uses an exact owner and a single-use opaque ticket; the database retains only
+the ticket digest. Prepared content identities remain held until actual readback,
+Worker exit and the physical table commit can be reconciled.
+
+The child write's immutable row-emission and query identity are retained before
+dispatch. Ordinary query and redo cleanup cannot remove that evidence before
+the import associates an accepted snapshot or establishes an unpublished abort.
+An accepted append retains the parent snapshot's known content roots together
+with its new roots. This is internal retention groundwork, not a physical deletion
+permit or a public Stage import availability claim. Legacy and unknown writers
+must remain held until their complete references are proved.
+
+A newly sealed Stage import can additionally record retirement of its own
+prepared copy roots when its public job cancelled before any child submission,
+no child intent or publication evidence exists, every exact copy attempt has
+closed, and every acknowledged multipart transfer has resolved. The fenced abort
+transaction records the original manifest, deterministic child identity, owner,
+and custody counts together. Prior manifests are not promoted on upgrade, and a
+bound or published import does not enter this cohort. The original positive roots
+and global unknown fence remain unchanged: retirement of one import's hold
+does not establish that a content object is owned by that import, unreferenced
+by other snapshots, or eligible for physical deletion.
+
+Managed-source query tasks retain exact accepted snapshot roots with durable
+network issuance. An individual task's verified physical exit does not release
+the source while the execution may issue further participants. Original
+issuance cannot be retired while its exact reader is undrained. Recovery checks
+the durable root ledger before confirming exit, even if an earlier version
+cached a drain confirmation. Lost historical issuance remains an explicit hold,
+not proof of cleanup. These are positive retention facts, not a physical GC
+permission or a completeness claim for legacy readers.
+
+The existing typed winner-sidecar reclaim cohort retains distinct facts for
+retirement authorization and completion. The original immutable version and
+content checksum fence the provider operation; the filesystem SPI returns an
+explicit exact-version absence observation (already absent, or confirmed
+after the deletion request). Current-owner completion joins every observation
+to its original ordered reservation and commits an immutable receipt with
+retirement. A generic 404, delete marker, uncertain response or request hash
+echo cannot complete it. The existing owner fence also applies throughout
+bounded byte verification, immediately before provider mutation and before
+accepting the final absence observation. Cancellation stops new I/O and receipt
+issuance; an already in-flight request remains subject to exact reconciliation
+by a subsequent authorized owner. Pre-upgrade retired batches are not backfilled
+with invented receipt evidence. This does not qualify ordinary FILE or snapshot
+data for physical GC.
+
+### Versioned managed object publication boundary
+
+The existing Stage content receipt (V160) proves content identity and holds
+that content. The multipart record (V166) retains an upload ID and may retain
+an authored version, but does not bind a typed provider, original target key
+and routing scope for every physical publication. An old single PUT has no
+equivalent original-write receipt. V171/V172 positive snapshot roots are still
+logical content roots; they do not identify an exact provider generation by
+themselves.
+
+A future versioned managed backend must join these facts rather than reinterpret
+a current-object HEAD or the existing content capability as an original ACK:
+
+1. Bind a reserved physical target to the exact prepared Stage content and owner
+   before initiating any payload write. Distinct attempts use distinct physical
+   targets, even when their logical content identity is the same.
+2. Persist the original typed `ExactObjectRevision` acknowledged by the existing
+   filesystem SPI, bound to its reserved target. A multipart producer retains
+   its exact upload ID and original completion acknowledgement under the same
+   ownership. An unobserved or ambiguous acknowledgement remains held.
+3. Verify the acknowledged version, complete byte count and SHA-256 by bounded
+   historical reads. Only a verified original acknowledgement can participate
+   in the durable per-tenant, per-backend content selection transaction.
+4. Resolve future managed reads from the immutable selected receipt, never from
+   the current object. Existing content-only governed references keep their
+   original interpretation; an exact-revision cohort requires an explicitly
+   compatible reference/reader rollout across all emitters and consumers.
+   A losing or unresolved attempt retains separate custody facts and is not a
+   physical deletion permit.
+
+The `OssManagedRevisionAuthorityTest` uses the existing versioned OSS accessor
+through the official SDK and local verified TLS, independent pre-reserved
+destinations, bounded historical source and destination reads, and an isolated
+PostgreSQL compare-and-set fixture. It establishes one selected original
+acknowledgement under concurrent selection; a different content write with no
+durable original acknowledgement remains reserved even when metadata is later
+visible. The selected historical bytes remain readable after the fixture's
+current version advances. The test ledger is not a production schema or
+publication authority.
+
+OSS's [conditional multipart completion](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+does not honor overwrite prohibition when versioning is enabled or suspended.
+The existing never-versioned governed Blob backend therefore cannot substitute
+for this versioned receipt contract.
+
+V200 implements the first **private**, single-object (< 8 MiB) exact
+publication cohort in the existing prepared Stage/nonce authority. A new
+prepared root and its target reservation are atomic; the original ACK, verified
+readback and selected revision are append-only positive facts. The original
+nonce cannot reissue a physical write. A later drained-owner retry must reserve
+a different target; its predecessor remains held. The original content-only
+cohort cannot be adopted after upgrade. A private selection does not produce
+the old governed URI, a child table write, or an unbound-copy retirement marker.
+The actual SDK/TLS and PostgreSQL Stage integration also verifies concurrent
+same-content selection and bounded readback.
+
+V201 extends the same private authority to multipart publication. It retains
+the deterministic part plan, original upload ID, each issued byte window and
+its original acknowledgement. An actual drained predecessor can transfer
+custody only for a contiguous acknowledged prefix; an unresolved part or
+completion remains held. A known original completion may proceed to exact
+historical readback without another write. V202 retains a definitive original
+late response from its joined in-process producer as evidence only; it
+neither revives the owner nor advances an active publication.
+
+The S3 provider implements this same reserved multipart SPI with the official
+AWS SDK. The private route requires a declared bucket-owner account, an exact
+dedicated prefix and explicit AES256 or a canonical regional KMS key ARN.
+The installed factory projects only a standard AWS route; custom compatible
+endpoints are not qualified by that projection. Configuration is not live
+bucket qualification: issuance still requires enabled versioning, original
+acknowledgements and exact historical verification. S3 negotiates full-object
+CRC32, checks each originating part's acknowledged CRC32 against its consumed
+byte window, then retains immutable completion before verifying encryption and
+SHA-256 of that exact version. Ordinary and reserved S3 abort use the same
+bounded original-upload absence observation (AbortMultipartUpload followed by
+ListParts); it is not a proof that no completed object exists or a GC permit.
+The local official SDK TLS tests establish these transfer contracts and
+bounded streaming only, not real AWS cloud, public managed FILE, Native
+or accepted child publication.
+
+The private normal active transport uses the same durable Stage task and
+original issuance. A read-only multipart proposal does not grant custody;
+the Worker validates its target through the filesystem SPI and the Coordinator
+rechecks that proposal before admitting it. Completion freezes once, then
+returns contiguous immutable original part receipts in pages capped at 128
+entries and a conservative 48 KiB wire budget below the existing 64 KiB HTTP
+response ceiling. The Worker holds only the bounded SDK-required receipt
+manifest, not the media payload, in memory.
+
+V214 completes the private task-close evidence, not a public FILE publication.
+The issued Stage preparation explicitly selects governed-content or exact
+versioned publication. Its canonical task digest includes that mode. An exact
+Worker result carries the selected publication ID and an immutable typed
+filesystem revision, never a governed URI or a relational managed-object URI.
+The Worker must join both provider owners and its bounded draft before returning
+success. The Coordinator verifies the original issued task and current exact
+candidate's ACK/readback, then atomically closes that task with an append-only
+witness of its candidate, retained CAS winner and exact result digest. The
+witness does not mark the governed receipt joined or dispatch a child table
+write. A joined unsuccessful attempt cannot invent a successful selection;
+an independent Worker replay of the closed successful task uses the retained
+proof without reading or writing media.
+
+Independent local Worker processes, the authenticated Coordinator HTTP
+resource, PostgreSQL and the official OSS SDK over verified fixture TLS
+qualify the private ordinary single, multipart and drained multipart-resume
+contracts. They also verify that maximum-size receipt metadata remains
+bounded without allocating the media payload. The typed task-close qualification
+uses actual original task issuance, the existing Stage PostgreSQL authority and
+the private exact resource; its isolated OSS source projection is not a change
+to public Stage provider eligibility. This does not qualify real cloud
+deployments, Native execution, real large-file workloads, production scheduler
+registration, child acceptance or all managed-reference readers. The exact
+publication resource is not registered in the production control plane;
+normal active transport does not expose a remote late-receipt operation.
+No new public managed-provider route or physical GC is admitted by these
+private proofs.
+
+V220 separates installed Java Stage preparation from the Native capability
+inventory. Only a real started private COPY TLS listener with an assembled
+managed Stage owner advertises its typed publication mode and nonsecret
+backend scope. The current Worker membership retains that pair only for
+the original process incarnation, unchanged by heartbeats or refresh; a
+different process may explicitly register another configuration. A port-only
+registration, including a prior registration with no positive Stage evidence,
+does not qualify for Stage preparation.
+
+Both governed and private exact preparation selection require the current
+active Worker to advertise the matching mode and backend scope before any
+task-journal issuance or Stage nonce. Private exact preparation preserves the
+original joined Worker receipt and does not admit the public child write.
+A dedicated pure exact root projection and private host assembly reuse the
+configured filesystem factory, current typed ObjectLocation and per-task
+provider ownership. The isolated official OSS TLS/actual Java endpoint and
+PostgreSQL membership lifecycle are verified; current same-SHA Native
+catalogue registration and complete scheduler integration remain separate
+hosted gates. No exact public deployment mode, public Stage selection or
+physical GC is enabled; the existing governed product path remains distinct.
+
+V222 makes the Stage publication mode an explicit immutable submission and
+manifest property, included in the canonical manifest digest. Host policy
+selects the mode; a request path, registration port or storage URI cannot
+select it. Governed public imports, private exact preparation, task issuance,
+row projection and child intent validation must match the original mode.
+The migration refuses unresolved work without one proven consistent mode;
+rollout therefore requires draining pre-mode work before migration. Drained
+historical terminal records and their exact durable ownership evidence are
+retained verbatim, not reinterpreted, assigned a default or removed. This does
+not activate exact public import, child acceptance, public reads or reclamation.
+
+The explicit private exact host uses the same Stage job reconciler, current
+subject/source and table authority, installed filesystem location, Worker
+preparation contract and existing durable original task receipts. It has
+no public resource or child writer, and neither the source provider policy
+nor public governed admission changes. Only positive closed original exact
+selections advance private source work. Once every source has joined, the
+existing V216 intent freezes the original locators and explicit key generation
+under the same current owner and uncancelled job. A verified freeze retires
+only its HA reconciliation claim; the job remains nonterminal, its roots
+retained, and it is no longer runnable. Recovery verifies that same frozen
+intent with its retained generation without a new storage operation. Early
+cancellation follows actual predecessor drain and retains exact roots; a
+frozen cancellation remains held for separate no-child qualification.
+There is no automatically installed exact route, accepted snapshot, public
+reader or GC authority in this private composition. Full current Native
+registration and production source/provider qualification still apply.
+
+Private exact row inventory verification compares an independently inspected
+physical row multiset with the original frozen row/SQL digests and retained
+locator generation. Duplicate content across different source paths is not a
+single observed row: multiplicity, MIME, size, timestamp and canonical locator
+all matter. The bounded verifier consumes each inspected row once; wrong or
+incomplete observations cannot qualify a partial result. A real Lance SDK
+fixture can correlate separately prepared physical data files with the exact
+committed append's assigned fragment IDs, scan those fragments and distinguish
+inherited rows at the historical format version even after its head advances.
+This is format-local evidence only. Actual connector publication must still
+prove the authorized accepted child, exact winning data files and that every
+written row was inspected; the verifier alone neither accepts table membership
+nor grants a read or GC authority.
+
+### Retained exact managed FILE reads
+
+The private exact Stage selection has a distinct typed managed FILE revision:
+its logical publication, content identity, MIME type and immutable filesystem
+revision. A separate opaque locator signs that identity in its own tenant
+domain and never carries a provider URI, key, version or credentials. It is
+not the governed-content URI, nor is a valid signature sufficient authority
+to read it.
+
+The Stage authority resolves the selected revision from the actual successful
+joined task, exact retained winner and current owner/target identity. A single
+source lookup retains the same transaction/manifest validation and restricts
+copy receipt and successful admission queries to that source. The read host
+must supply current authority and an independent read budget. It checks the
+selection before and after every bounded range, and at admission validates
+the exact historical provider metadata using the shared filesystem SPI. Range
+transfer uses at most 64 KiB scratch, at most 8 MiB per admitted window and
+does not commit buffer progress before the response joins and the current
+authority is confirmed.
+
+The isolated PostgreSQL and official OSS SDK/TLS fixture verifies historical
+bytes when the current object changes, canonical empty content, owner yield,
+and a real multi-source Stage selection without loading other source receipts.
+This is a private Stage proof reader, not a row-serving route. A production
+managed FILE reader must still have positive accepted table/snapshot
+membership, current query authorization and a retained reader lifecycle.
+No public managed-provider eligibility, Native or physical GC is enabled.
+
+### Canonical exact FILE row projection
+
+The private row-emission proof requires the current Stage execution owner,
+the same immutable manifest and destination authority, every original
+source's successful V214 joined witness, its retained selected physical
+revision, and no unresolved original copy attempt. It uses the historical
+positive witness, not a recovered Worker bearer: a new legitimate execution
+owner can reconstruct the same ordered projection after the predecessor
+has yielded. A prepared object or an incomplete source set cannot produce
+a row plan.
+
+The governed-content and private exact cohorts use one canonical FILE row
+projection, one SQL renderer, and the original manifest-order row digest
+and child request fingerprint. Exact rows contain only the opaque signed
+FILE locator and the canonical four metadata values, not a provider route.
+The isolated actual PostgreSQL/Worker/OSS proof is checked against the
+official pinned Lance SDK's written and reopened five-field struct. This
+local format oracle does not provide a Pangrova accepted snapshot or child
+write receipt.
+
+V216 freezes the exact emitted locator sequence and its generation in the
+original immutable child-intent table. It does so only for a complete
+positive joined source set under current private authority. The shared
+storage capability registry owns external cluster secret references, one
+active mint generation and explicitly retained verification generations.
+An opaque exact FILE locator includes the generation identity, never a
+secret or provider route. A legitimate successor owner can reconstruct the
+identical frozen row plan under a new active generation by verifying the old
+explicit retained generation, not reminting the locator. If that generation
+is unavailable, the original intent remains held; no replay or new provider
+I/O follows. The exact private intent remains excluded from ordinary
+scheduler state and actual query/redo/publication admission.
+
+Key generations must remain available for verification until their durable
+reference and live-reader lifecycle is positively resolved. V216 does not
+automatically retire keys or release roots. Existing public governed-content
+minting remains its current contract. The private storage registry is a
+qualification component, not a newly registered public child or provider
+route; production composition, accepted table membership and current query
+reader authority remain separate requirements.
+
+### Semantic FILE declarations across formats
+
+SQL `FILE` declares a canonical named five-field `STRUCT`
+(`uri`, `mime_type`, `size`, `checksum`, `created_at`) and an explicit
+FILE-column property. A same-shaped ordinary struct has no implied FILE
+semantics. The original marker without a storage property means EXTERNAL;
+MANAGED must be declared explicitly. The shared connector metadata resolver
+checks the complete logical type and the exact named declaration, including
+the storage mode. Iceberg, Paimon and Lance reject malformed FILE declarations
+before creating tables. Stage admission and its existing bound child write
+reuse this resolver, without widening the qualified destination or storage
+cohort.
+
+Explicit connector FILE metadata lookup selects the same exact format
+declaration rather than opening row or media payloads. Paimon uses the
+selected snapshot's own schema/options; Lance uses the accepted catalog
+definition and exact manifest evidence. Iceberg's original generated/vector
+snapshot summary did not contain FILE markers. Historical FILE metadata
+therefore requires the existing proven adjacent creation-metadata chain,
+not the current table's properties or a missing key in an older summary.
+Without that evidence, FILE declaration lookup reports unavailable. Ordinary
+historical generated/vector metadata lookup and the existing snapshot/write
+codec are unchanged. The current public DESCRIBE table shape is unchanged;
+this connector contract does not qualify a public managed FILE reader,
+format write, cloud route or reclamation.
 
 ## Current status and gaps
 

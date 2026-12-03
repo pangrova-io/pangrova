@@ -165,7 +165,7 @@ class TaskResourceCanonicalControlTest {
                 "127.0.0.1",
                 runtime.resultPort(),
                 null,
-                new TaskResource.ResultBinding("grpc", runtime.resultTickets()));
+                new TaskResource.ResultTicketTransport("grpc", runtime.resultTickets()));
     }
 
     private static byte[] seal(SubmitTaskRequest original) {

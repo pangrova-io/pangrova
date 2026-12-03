@@ -1,0 +1,126 @@
+package org.pangrova.connector.iceberg;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.iceberg.enums.IcebergOverwriteScope;
+import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
+import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+
+import java.net.URI;
+import java.util.Locale;
+
+/** Trusted format verifier for the original journal handle and exact current unresolved catalog deployment. */
+@Internal
+public final class IcebergReservedWritePlan {
+    private IcebergReservedWritePlan() {}
+
+    /** Non-secret, table-rooted route; the provider owner resolves credentials separately. */
+    public static ObjectLocation location(SourceCatalogDeclaration declaration, String tableRoot) {
+        var properties = declaration.properties();
+        String type = properties.get("type");
+        String alias = properties.get("catalog-type");
+        if (!"iceberg".equals(declaration.provider()) || properties.containsKey("catalog-impl")
+                || (type != null && alias != null && !type.equals(alias))
+                || !"jdbc".equals(type == null ? alias : type)) {
+            throw new IllegalArgumentException("Reserved Iceberg objects require the private SDK JDBC catalog cohort");
+        }
+        String provider = URI.create(tableRoot).getScheme();
+        StorageObjectScope.object(provider, properties.get("warehouse"), tableRoot);
+        var storage = switch (provider) {
+            case "s3" -> StorageType.S3;
+            case "oss" -> StorageType.OSS;
+            default -> throw new IllegalArgumentException("Reserved Iceberg writes require an exact object provider");
+        };
+        return IcebergStorageProfile.exactTableLocation(tableRoot, storage, properties);
+    }
+
+    /** Revalidate the actual original handle, exact storage route and each qualified immutable SDK output. */
+    public static void verify(WriteCommitEntry intent, SourceCatalogDeclaration declaration,
+            CatalogWriteObjectReservation.Plan plan, String objectUri) {
+        var handle = verifiedHandle(intent, declaration, plan);
+        requireTable(intent, plan, handle);
+        var location = location(declaration, handle.tableLocation());
+        if (plan.provider() != location.profile().type()
+                || !Sha256Digests.equalSha256(plan.scope().namespaceId(), location.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Reserved Iceberg write differs from its original exact storage route");
+        }
+        if (objectUri != null) requireOutput(location, handle.tableLocation(), objectUri);
+    }
+
+    static IcebergOutputTableHandle verifiedHandle(WriteCommitEntry intent,
+            SourceCatalogDeclaration declaration, CatalogWriteObjectReservation.Plan plan) {
+        var binding = parse(intent.writeOutputBinding());
+        var connector = binding.getConnector();
+        var catalog = connector.getCatalog();
+        var output = connector.getOutputHandle();
+        var deployment = declaration.deployment();
+        var codec = new IcebergOutputHandleCodec();
+        if (!binding.hasConnector() || !connector.hasCatalog() || !connector.hasOutputHandle()
+                || !deployment.equals(plan.deployment()) || !"iceberg".equals(catalog.getConnectorProvider())
+                || !deployment.catalog().equals(catalog.getCatalogName())
+                || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
+                || deployment.revision() != catalog.getCatalogRevision()
+                || !CatalogDeploymentFingerprint.matches(catalog.getConfigurationFingerprint(), declaration)
+                || !codec.typeUrl().equals(output.getTypeUrl()) || codec.codecVersion() != output.getCodecVersion()
+                || !ProtocolChecksums.sha256(output.getPayload()).equals(output.getPayloadChecksum())) {
+            throw new IllegalArgumentException("Reserved Iceberg write differs from its original catalog binding");
+        }
+        return (IcebergOutputTableHandle) codec.deserialize(output.getCodecVersion(),
+                output.getPayload().toByteArray());
+    }
+
+    private static void requireTable(WriteCommitEntry intent, CatalogWriteObjectReservation.Plan plan,
+            IcebergOutputTableHandle handle) {
+        if (handle.formatVersion() != 2 || !plan.tableUuid().toString().equals(handle.tableUuid())
+                || !plan.scope().tableRoot().equals(handle.tableLocation())
+                || !plan.schema().equals(handle.schemaName())
+                || !plan.table().equals(handle.tableName()) || plan.baseSnapshot() != handle.baseSnapshotId()
+                || !intent.writeMode().equals(handle.writeMode())
+                || (!"INSERT".equals(handle.writeMode()) && !"DELETE".equals(handle.writeMode())
+                    && !"OVERWRITE".equals(handle.writeMode()))) {
+            throw new IllegalArgumentException("Reserved Iceberg write differs from its original v2 table handle");
+        }
+        if (!"DELETE".equals(handle.writeMode())) requireExactOperation(handle);
+    }
+
+    static IcebergPublicationOperation requireExactOperation(IcebergOutputTableHandle handle) {
+        var operation = IcebergPublicationOperation.require(handle.writeMode(), handle.baseSnapshotId());
+        if (operation == IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE
+                && (handle.overwriteScope() != IcebergOverwriteScope.WHOLE_TABLE
+                    || org.apache.iceberg.PartitionSpecParser.fromJson(IcebergTableHandleFactory.parseSchema(handle),
+                            handle.partitionSpecJson()).isPartitioned())) {
+            throw new IllegalArgumentException(
+                    "Exact Iceberg overwrite requires the original unpartitioned whole-table scope");
+        }
+        return operation;
+    }
+
+    private static void requireOutput(ObjectLocation location, String root, String objectUri) {
+        String relative = StorageObjectScope.object(location.profile().type().name().toLowerCase(Locale.ROOT),
+                root, objectUri).substring(root.length() + 1);
+        if (!(relative.startsWith("data/") && relative.endsWith(".parquet"))
+                && !(relative.startsWith("metadata/") && (relative.endsWith(".avro")
+                    || relative.endsWith(".metadata.json") || relative.endsWith(".metadata.json.gz")))) {
+            throw new IllegalArgumentException("Object is outside qualified immutable Iceberg v2 SDK output layout");
+        }
+    }
+
+    private static WriteOutputBinding parse(byte[] bytes) {
+        try {
+            return WriteOutputBinding.parseFrom(bytes);
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Malformed original Iceberg write binding", failure);
+        }
+    }
+}

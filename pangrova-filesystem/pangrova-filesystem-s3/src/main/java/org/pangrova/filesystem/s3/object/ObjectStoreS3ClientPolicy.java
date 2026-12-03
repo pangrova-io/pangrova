@@ -1,6 +1,6 @@
 package org.pangrova.filesystem.s3.object;
 
-import software.amazon.awssdk.http.apache.ApacheHttpClient;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.services.s3.S3ClientBuilder;
 
 import java.time.Duration;
@@ -29,10 +29,19 @@ public final class ObjectStoreS3ClientPolicy {
 
     /** Applies the bounded call, attempt, connection and socket timeouts used for object-store clients. */
     public static void configure(S3ClientBuilder builder) {
-        builder.overrideConfiguration(config -> config
-                .apiCallTimeout(CALL_TIMEOUT)
-                .apiCallAttemptTimeout(ATTEMPT_TIMEOUT));
-        builder.httpClientBuilder(ApacheHttpClient.builder()
+        configure(builder, false);
+    }
+
+    /** Conditional create uses exactly one transport attempt; ambiguous responses remain failures. */
+    static void configure(S3ClientBuilder builder, boolean singleAttempt) {
+        builder.overrideConfiguration(config -> {
+            config.apiCallTimeout(CALL_TIMEOUT).apiCallAttemptTimeout(ATTEMPT_TIMEOUT);
+            if (singleAttempt) {
+                config.retryStrategy(software.amazon.awssdk.retries.StandardRetryStrategy.builder()
+                        .maxAttempts(1).build());
+            }
+        });
+        builder.httpClientBuilder(Apache5HttpClient.builder()
                 .maxConnections(MAX_CONNECTIONS)
                 .connectionTimeout(CONNECT_TIMEOUT)
                 .connectionAcquisitionTimeout(CONNECTION_ACQUISITION_TIMEOUT)

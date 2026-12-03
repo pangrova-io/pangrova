@@ -69,6 +69,8 @@ class NativeCapabilityHandshakeE2ETest extends SqlE2ETestBase {
         assertThat(inventory.getSupportedRelationTypeUrlsList()).containsExactly(
                 "type.googleapis.com/pangrova.protocol.v2.RelationDetailEnvelope");
         assertThat(inventory.getCandidateSchemaVersion()).isEqualTo(2);
+        // The fixture initializes the actual Native immutable artifact cache at 256 MiB.
+        assertThat(inventory.getImmutableArtifactCacheCapacityBytes()).isEqualTo(256L * 1024 * 1024);
         CapabilityInventoryCodec.validate(inventory);
         CapabilityInventory publication = e2eNativeCapabilityInventory();
         CapabilityInventoryCodec.validate(publication);

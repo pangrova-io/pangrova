@@ -1,5 +1,9 @@
 package org.pangrova.streaming.property.cdc;
 
+import org.pangrova.streaming.api.source.SourceRecord;
+
+import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
+
 import net.jqwik.api.*;
 import net.jqwik.api.constraints.IntRange;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
@@ -50,10 +54,10 @@ class DeadLetterRoutingPropertyTest {
         List<byte[]> deadLetteredPayloads = new ArrayList<>();
 
         List<CdcEnvelope> envelopes = converter.convertBatch(
-                payloads,
-                (payload, ex) -> {
+                records(payloads),
+                (record, ex) -> {
                     deadLetterCount.incrementAndGet();
-                    deadLetteredPayloads.add(payload);
+                    deadLetteredPayloads.add(record.value());
                 });
 
         assertThat(envelopes).hasSize(validCount);
@@ -73,8 +77,8 @@ class DeadLetterRoutingPropertyTest {
         List<byte[]> payloads = buildPayloads(validCount, invalidCount);
 
         List<CdcEnvelope> envelopes = converter.convertBatch(
-                payloads,
-                (payload, ex) -> { /* discard */ });
+                records(payloads),
+                (record, ex) -> { /* discard */ });
 
         for (CdcEnvelope envelope : envelopes) {
             assertThat(envelope).isNotNull();
@@ -100,9 +104,9 @@ class DeadLetterRoutingPropertyTest {
         List<Exception> capturedExceptions = new ArrayList<>();
 
         converter.convertBatch(
-                payloads,
-                (payload, ex) -> {
-                    capturedPayloads.add(payload);
+                records(payloads),
+                (record, ex) -> {
+                    capturedPayloads.add(record.value());
                     capturedExceptions.add(ex);
                 });
 
@@ -127,8 +131,8 @@ class DeadLetterRoutingPropertyTest {
 
         AtomicInteger deadLetterCount = new AtomicInteger(0);
         List<CdcEnvelope> envelopes = converter.convertBatch(
-                payloads,
-                (payload, ex) -> deadLetterCount.incrementAndGet());
+                records(payloads),
+                (record, ex) -> deadLetterCount.incrementAndGet());
 
         assertThat(envelopes).hasSize(count);
         assertThat(deadLetterCount.get()).isZero();
@@ -147,8 +151,8 @@ class DeadLetterRoutingPropertyTest {
 
         AtomicInteger deadLetterCount = new AtomicInteger(0);
         List<CdcEnvelope> envelopes = converter.convertBatch(
-                payloads,
-                (payload, ex) -> deadLetterCount.incrementAndGet());
+                records(payloads),
+                (record, ex) -> deadLetterCount.incrementAndGet());
 
         assertThat(envelopes).isEmpty();
         assertThat(deadLetterCount.get()).isEqualTo(count);
@@ -174,6 +178,11 @@ class DeadLetterRoutingPropertyTest {
      * CdcRecordConversionException for INVALID_MARKER payloads.
      * No mock frameworks — real stub implementation per project standards.
      */
+    private static List<SourceRecord> records(List<byte[]> payloads) {
+        return java.util.stream.IntStream.range(0, payloads.size())
+                .mapToObj(i -> new SourceRecord("fixture", 0, i, new byte[]{1}, payloads.get(i), 0)).toList();
+    }
+
     private static CdcRecordConverter validInvalidStubConverter() {
         return new CdcRecordConverter() {
             @Override
@@ -182,16 +191,17 @@ class DeadLetterRoutingPropertyTest {
             }
 
             @Override
-            public CdcEnvelope deserialize(byte[] payload) {
+            public CdcDecodedRecord decode(SourceRecord record) {
+                byte[] payload = record.value();
                 if (payload.length > 0 && payload[0] == 1) {
-                    return new CdcEnvelope(
+                    return CdcDecodedRecord.data(java.util.List.of(new CdcEnvelope(
                             CdcOperation.INSERT,
                             "test-table",
                             null,
                             CdcRow.of(Map.of("id", 1)),
-                            Instant.EPOCH,
+                            java.util.Optional.of(Instant.EPOCH),
                             0,
-                            Map.of());
+                            Map.of())));
                 }
                 throw new CdcRecordConversionException(
                         "Invalid payload: marker byte is not 1", null);

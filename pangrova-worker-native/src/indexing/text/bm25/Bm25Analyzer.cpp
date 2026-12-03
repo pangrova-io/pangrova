@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <utility>
 
 namespace pangrova::text::bm25 {
 namespace {
@@ -88,42 +89,63 @@ bool isWord(uint32_t code_point) {
       !(code_point >= 0xFF00 && code_point <= 0xFF65);
 }
 
-void flush(std::string& token, std::vector<std::string>& output) {
+template <typename Emit>
+void flush(std::string& token, Emit& emit) {
   if (!token.empty()) {
-    output.push_back(std::move(token));
+    emit(token);
     token.clear();
   }
 }
 
-}  // namespace
-
-std::vector<std::string> Bm25Analyzer::tokenize(
-    std::string_view text,
-    std::string_view analyzer) {
+template <typename Emit>
+void scanTokens(std::string_view text, std::string_view analyzer, Emit emit) {
   if (analyzer != kStandardAnalyzer) {
     throw std::invalid_argument("Unsupported BM25 analyzer: " +
                                 std::string(analyzer));
   }
-  std::vector<std::string> tokens;
   std::string token;
   size_t offset = 0;
   while (offset < text.size()) {
     uint32_t code_point = nextCodePoint(text, offset);
     if (isCjk(code_point)) {
-      flush(token, tokens);
-      std::string cjk;
-      appendCodePoint(cjk, code_point);
-      tokens.push_back(std::move(cjk));
+      flush(token, emit);
+      appendCodePoint(token, code_point);
+      flush(token, emit);
     } else if (isWord(code_point)) {
       if (code_point >= 'A' && code_point <= 'Z') {
         code_point += 'a' - 'A';
       }
       appendCodePoint(token, code_point);
     } else {
-      flush(token, tokens);
+      flush(token, emit);
     }
   }
-  flush(token, tokens);
+  flush(token, emit);
+}
+
+}  // namespace
+
+void Bm25Analyzer::visitTokens(
+    std::string_view text,
+    const std::function<void(std::string&&)>& visitor,
+    std::string_view analyzer) {
+  if (!visitor) {
+    throw std::invalid_argument("BM25 token visitation requires a visitor");
+  }
+  // A consumer that only inspects a token retains the tokenizer buffer.
+  // A consumer that needs ownership may move it, just like tokenize().
+  scanTokens(text, analyzer, [&](std::string& token) {
+    visitor(std::move(token));
+  });
+}
+
+std::vector<std::string> Bm25Analyzer::tokenize(
+    std::string_view text,
+    std::string_view analyzer) {
+  std::vector<std::string> tokens;
+  scanTokens(text, analyzer, [&](std::string& token) {
+    tokens.push_back(std::move(token));
+  });
   return tokens;
 }
 

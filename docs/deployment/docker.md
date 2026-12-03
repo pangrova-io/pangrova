@@ -40,12 +40,7 @@ docker compose -f docker-compose-cluster.yml up -d
 docker compose -f docker-compose-cluster.yml ps
 ```
 
-This starts PostgreSQL, 2 independent non-HA Coordinators (ports 8080, 8082),
-and 3 Workers (ports 8081, 8083, 8084). The development configuration disables
-HA: Workers 1 and 2 register with Coordinator 1, Worker 3 with Coordinator 2.
-The two endpoints have separate Worker registries and do not provide failover.
-Use a shared JDBC state store and the production HA configuration before
-claiming failover behavior.
+This starts PostgreSQL, two Coordinators (8080, 8082) and three Workers (8081, 8083, 8084). The Workers have their specified initial registration targets. The Coordinators share the configured PostgreSQL authority and JDBC registry/control election; the development profile does not by itself qualify failover or automatic replay.
 Each Coordinator has a separate admission directory on the persistent
 `coordinator-data` volume so a container replacement can prove the former
 process exited.
@@ -71,10 +66,9 @@ The Native build consumes both Protocol schema trees, the function-contract
 resources and their Python generators. Java-only Protocol changes reuse the
 same Native layers and rebuild the Java runtime.
 
-A standalone build compiles and tests the locked, patched Iceberg SDK with
-Gradle 8.14.4 before resolving the Pangrova Java reactor. CI passes the tested
-same-run SDK as a named context and grants Bake read access to that directory.
-Both paths work on a fresh builder without a host Maven repository.
+Both a standalone build and CI resolve the official Iceberg 1.12.0 artifacts
+from Maven as part of the Pangrova reactor. No locally built SDK or special
+Bake context is needed; a fresh builder does not need a host Maven repository.
 
 Hosted CI passes Maven's strict checksum option and the repository's CI Maven
 settings to the Java image build. Those settings use Google Cloud's public

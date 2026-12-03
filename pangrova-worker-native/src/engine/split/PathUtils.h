@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "engine/split/LocalFileUri.h"
 
@@ -16,13 +19,18 @@ inline std::string stripFilePrefix(const std::string& path) {
   return path;
 }
 
-// P1-MISC-12: Generalized S3-compatible URI normalization.
-// Converts cos://, obs://, oss:// schemes to s3:// for Velox S3FileSystem.
-// These cloud object stores (Tencent COS, Huawei OBS, Alibaba OSS) all
-// provide S3-compatible APIs.
+// Legacy COS/OBS compatibility remains separate from Native OSS. Native
+// OSS requires an admitted provider-specific exact-version reader, never an
+// S3 route through the ambient filesystem (including metadata/prefetch).
 inline std::string normalizeToS3Uri(const std::string& path) {
-  if (path.rfind("oss://", 0) == 0) {
-    return "s3://" + path.substr(6);
+  constexpr std::string_view oss_scheme = "oss:";
+  if (path.size() >= oss_scheme.size() &&
+      std::equal(oss_scheme.begin(), oss_scheme.end(), path.begin(),
+          [](char expected, char value) {
+            return expected == value || (value >= 'A' && value <= 'Z' &&
+                expected == value + ('a' - 'A'));
+          })) {
+    throw std::invalid_argument("Native OSS exact-version route is not qualified");
   }
   if (path.rfind("cos://", 0) == 0) {
     return "s3://" + path.substr(6);

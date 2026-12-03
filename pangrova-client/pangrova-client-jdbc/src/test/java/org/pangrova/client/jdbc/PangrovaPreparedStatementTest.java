@@ -13,7 +13,10 @@ import java.net.InetSocketAddress;
 import java.sql.Date;
 import java.sql.ParameterMetaData;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Duration;
@@ -250,15 +253,20 @@ class PangrovaPreparedStatementTest {
         }
 
         @Test
-        @DisplayName("all prepareStatement overloads return functional instances")
-        void allOverloads() throws SQLException {
-            PangrovaConnection conn = createConnection();
-            assertThat(conn.prepareStatement("SELECT 1", java.sql.ResultSet.TYPE_FORWARD_ONLY, java.sql.ResultSet.CONCUR_READ_ONLY))
-                    .isInstanceOf(PangrovaPreparedStatement.class);
-            assertThat(conn.prepareStatement("SELECT 1", java.sql.ResultSet.TYPE_FORWARD_ONLY, java.sql.ResultSet.CONCUR_READ_ONLY, java.sql.ResultSet.CLOSE_CURSORS_AT_COMMIT))
-                    .isInstanceOf(PangrovaPreparedStatement.class);
-            assertThat(conn.prepareStatement("SELECT 1", java.sql.Statement.RETURN_GENERATED_KEYS))
-                    .isInstanceOf(PangrovaPreparedStatement.class);
+        @DisplayName("supported prepareStatement overloads return functional instances")
+        void supportedOverloads() throws SQLException {
+            try (PangrovaConnection conn = createConnection();
+                 PreparedStatement forward = conn.prepareStatement("SELECT 1", ResultSet.TYPE_FORWARD_ONLY,
+                         ResultSet.CONCUR_READ_ONLY);
+                 PreparedStatement closeAtCommit = conn.prepareStatement("SELECT 1", ResultSet.TYPE_FORWARD_ONLY,
+                         ResultSet.CONCUR_READ_ONLY, ResultSet.CLOSE_CURSORS_AT_COMMIT);
+                 PreparedStatement noKeys = conn.prepareStatement("SELECT 1", Statement.NO_GENERATED_KEYS)) {
+                assertThat(forward).isInstanceOf(PangrovaPreparedStatement.class);
+                assertThat(closeAtCommit).isInstanceOf(PangrovaPreparedStatement.class);
+                assertThat(noKeys).isInstanceOf(PangrovaPreparedStatement.class);
+                assertThatThrownBy(() -> conn.prepareStatement("SELECT 1", Statement.RETURN_GENERATED_KEYS))
+                        .isInstanceOf(SQLFeatureNotSupportedException.class);
+            }
         }
     }
 

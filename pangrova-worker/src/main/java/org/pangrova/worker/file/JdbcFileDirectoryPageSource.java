@@ -21,9 +21,10 @@ import org.pangrova.filesystem.api.object.FileStat;
  * Worker-owned, bounded reads of the published PostgreSQL directory index.
  *
  * <p>One read-only repeatable-read transaction pins the directory across refresh,
- * rename and drop. The admitted reference must match before that snapshot opens;
- * name reuse can never rebind a scan. This class is a storage reader, not an
- * authorization boundary or a SQL execution implementation. Callers must bind
+ * rename and drop. The admitted definition and published generation must both
+ * match before that snapshot opens; a refresh or name reuse cannot rebind a scan.
+ * This class is a storage reader, not an authorization boundary or a SQL execution
+ * implementation. Callers must bind
  * an authorized reference and retain this owner until {@link #close()} succeeds.</p>
  */
 public final class JdbcFileDirectoryPageSource implements AutoCloseable {
@@ -157,13 +158,15 @@ public final class JdbcFileDirectoryPageSource implements AutoCloseable {
 
     private synchronized void validateReference() throws SQLException {
         try (var query = connection.prepareStatement("SELECT 1 FROM file_space_registry "
-                + "WHERE file_space_id=? AND space_type='STAGE' AND directory_enabled AND updated_at=?")) {
+                + "WHERE file_space_id=? AND space_type='STAGE' AND directory_enabled AND updated_at=? "
+                + "AND published_directory_generation_id=?")) {
             query.setQueryTimeout(queryTimeout());
             query.setObject(1, reference.spaceId());
             query.setTimestamp(2, Timestamp.from(reference.definitionRevision()));
+            query.setObject(3, reference.generationId());
             try (var row = query.executeQuery()) {
                 if (!row.next()) {
-                    throw new IllegalStateException("Directory reference was dropped, disabled or changed");
+                    throw new IllegalStateException("Directory definition or published generation changed");
                 }
             }
         }

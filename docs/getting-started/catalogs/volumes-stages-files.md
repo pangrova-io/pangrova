@@ -62,6 +62,14 @@ expiry. It carries no access keys. The Worker rebuilds the storage profile from 
 own secret boundary and rejects any descriptor whose operation does not match the
 target endpoint.
 
+Ordinary OSS Stage and Volume tickets preserve an explicitly configured
+`addressing-mode=cname` HTTPS DNS origin. This route is signed along with the
+existing scope and reconstructed by the Worker through the filesystem SPI.
+Path-style and virtual-hosted tickets retain their historical wire representation.
+An older Worker that cannot interpret an explicit CNAME ticket rejects the
+unavailable legacy endpoint; upgrade Workers before selecting this mode. This
+does not qualify managed Stage import or Native format execution on OSS.
+
 ## Requesting access
 
 ```
@@ -85,6 +93,95 @@ The response contains the Worker base URL, the base64url descriptor, its
 signature, the operation, the normalized path, and the expiry in epoch
 milliseconds. Paths are normalized before signing; empty or `.`/`..` segments,
 backslashes, `%`, `?`, `#`, and prefix escapes are rejected.
+
+## Stage import source selection
+
+When the explicitly configured import runtime is available, submit a single
+typed request to `POST /v1/stage-imports`. The target is an existing managed
+Lance FILE column, and the source is an authorized versioned S3 external Stage.
+Other provider/format combinations are not qualified by this operation.
+
+```json
+{
+  "importId": "11111111-1111-4111-8111-111111111111",
+  "stageId": "22222222-2222-4222-8222-222222222222",
+  "destinationTableId": "33333333-3333-4333-8333-333333333333",
+  "selection": {
+    "mode": "EXPECTED_EXACT",
+    "sources": [
+      {
+        "relativePath": "media/image.png",
+        "immutableVersionId": "observed-provider-version",
+        "sizeBytes": 128
+      }
+    ]
+  }
+}
+```
+
+Use `DISCOVER_CURRENT` with the same shape and both `immutableVersionId`
+and `sizeBytes` explicitly null when the importer should asynchronously
+select the currently visible immutable revision for each logical path.
+Use `EXPECTED_EXACT` to import a previously observed upload or corpus:
+each source requires the immutable version and byte size reported by an
+authorized FILE metadata HEAD. The Stage importer still performs its own
+authorized current HEAD. It does not use the submitted version as permission
+to read an arbitrary historical object. A definitive positive mismatch fails
+with `STAGE_SOURCE_VERSION_CHANGED` or `STAGE_SOURCE_SIZE_MISMATCH` before any
+source manifest, physical copy or child write is admitted. In either mode, a
+successful current HEAD without immutable metadata fails with
+`STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE`, not a mismatch or source absence.
+Transport, permission and unavailable-object errors remain pending.
+
+The selection contains 1–4,096 distinct logical paths of the same mode.
+Names must survive signed HEAD normalization without alteration: leading or
+trailing ASCII spaces, malformed Unicode and unsafe path segments are
+rejected rather than silently selecting a different name. Valid non-ASCII
+object names are retained exactly. Do not mix exact preconditions and current discovery. The same import UUID and
+identical selection may be replayed without starting a different import; a
+different selection requires a new UUID. No object URI, credentials, or
+provider access grants belong in the request.
+
+## Stage import metadata progress
+
+When the explicitly configured Stage import runtime is available, the submitting
+principal may observe an existing import using
+`GET /v1/stage-imports/{importId}/sources?offset=0&limit=64`.
+Job status and cancellation use the same import identity. This read checks
+the same current tenant, exact Stage and profile
+revision, and destination authority as the existing job status. It does not take
+an execution lease, read source or managed payloads, issue FILE grants, or
+change an import.
+
+Each response contains `status` (the existing job status object), `offset`,
+`nextOffset` (null at the end), and `sources`. The page size is 1–128,
+default 64. Requested relative names are in canonical Java string order with
+zero-based immutable ordinals. Each page is a single consistent PostgreSQL
+metadata observation, not a frozen multi-page progress snapshot. Only the
+requested page's source identities are used to read and validate copy receipts;
+the complete explicit membership remains bounded by the existing 4,096-source
+job contract.
+
+| Source field | Meaning |
+| --- | --- |
+| `ordinal`, `relativePath` | Immutable requested logical source membership; no provider location |
+| `phase` | Highest positively observed checkpoint: `DISCOVERY_PENDING`, `DISCOVERED`, `PREPARED`, `VERIFIED`, `JOINED`, `PUBLISHED` |
+| `sourceSha256`, `sizeBytes` | Exact opaque source identity digest and discovered byte size (absent before discovery); not a content checksum |
+| `contentSha256`, `mimeType` | Original verified content metadata, absent until governed FILE verification; private exact publication reservations/selections are not public verification |
+| `discoveryFailureCode` | Explicit null except for the single positively observed rejection: `STAGE_SOURCE_VERSION_CHANGED`, `STAGE_SOURCE_SIZE_MISMATCH` or `STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE`; no admitted discovery metadata |
+
+`JOINED` is the original successful Worker-result lineage, not child table
+publication. `PUBLISHED` requires the accepted Stage snapshot and public
+terminal evidence. On `ABORTED`/`FAILED`, the last positive source checkpoints
+remain visible; they are not claims that bytes were deleted or that an
+individual file failed. Only the exact source whose observed HEAD could not
+meet the immutable discovery contract receives a `discoveryFailureCode`. Unattempted paths retain `DISCOVERY_PENDING` and null
+failure metadata; no expected or observed provider version is exposed.
+If the job changes to terminal failure during paging, a rejection can occur
+on a page already consumed. Start a new observation of the terminal job
+when the rejection must be located; the API never silently re-reads earlier
+pages or invents a failure for a remaining file. This endpoint does not change existing provider,
+managed import, Native, or physical GC qualification.
 
 ## SQL stage listing
 
@@ -315,6 +412,17 @@ when upgrading across this contract change.
 When another upload starts, the originating Worker aborts sessions past their
 24-hour deadline. A failed abort retains ownership for a later cleanup attempt;
 expiration of an individual request descriptor does not abort an active session.
+For OSS, the Worker must have both `oss:AbortMultipartUpload` and `oss:ListParts`
+on the authorized object path. An acknowledged or uncertain abort is settled only
+by an independent, bounded ListParts observation returning `NoSuchUpload` for
+the same bucket, key and upload ID. A permission denial, generic not-found
+response or still-open upload leaves cleanup pending. This proves only that the
+incomplete session is no longer addressable, not that a committed object is
+absent or that in-flight part bytes have been reclaimed. See the OSS
+[abort](https://www.alibabacloud.com/help/en/oss/developer-reference/abortmultipartupload)
+and [ListParts](https://www.alibabacloud.com/help/en/oss/developer-reference/listparts)
+contracts.
+
 Configure bucket lifecycle cleanup of incomplete multipart uploads as a backstop
 for Worker crashes. Cleanup ownership is currently in memory and cleanup is
 triggered by new uploads, so autonomous durable reclamation remains pending.
@@ -354,8 +462,12 @@ an otherwise unexpired ticket after an RBAC change.
 `version` is a provider-version precondition, not an HTTP entity tag or a request
 for historical content. A stale version returns `412`. Every download also pins
 the opened stream to the version observed during metadata lookup, even when the
-client supplies no condition. S3 reads use an exact version ID, or a conditional
-GET when the bucket is unversioned. The local backend computes SHA-256 with a
+client supplies no condition. When the installed provider proves an immutable
+version (S3 or OSS), the Worker selects the exact revision once using that
+metadata lookup and opens its bytes directly through the shared filesystem SPI.
+It never resolves the current object again for that response; a missing selected
+version fails the read. An unversioned S3 object still uses a conditional GET.
+The local backend computes SHA-256 with a
 bounded buffer and checks the opened file handle, so same-size replacements
 with preserved timestamps invalidate the old validator. This adds content-read
 I/O to local metadata/listing operations; large directory performance is not yet

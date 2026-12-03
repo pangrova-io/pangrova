@@ -27,14 +27,13 @@ public final class TopKSplitPruner {
             Map<String, List<FileColumnStatistics>> statsMap,
             String orderByColumn, boolean descending) {
         List<ConnectorSplit> sorted = new ArrayList<>(splits);
-        sorted.sort(Comparator.comparing(split -> {
-            Comparable<Object> sortKey = extractSortKey(
-                    split, statsMap, orderByColumn, descending);
-            return sortKey != null ? sortKey : (Comparable<Object>) (Comparable<?>) Long.MAX_VALUE;
-        }));
-        if (descending) {
-            java.util.Collections.reverse(sorted);
+        Map<ConnectorSplit, Comparable<Object>> keys = new java.util.IdentityHashMap<>();
+        for (var split : splits) {
+            keys.put(split, extractSortKey(split, statsMap, orderByColumn, descending));
         }
+        Comparator<Comparable<Object>> compare = (left, right) -> left.getClass().equals(right.getClass())
+                ? left.compareTo(right) : left.getClass().getName().compareTo(right.getClass().getName());
+        sorted.sort(Comparator.comparing(keys::get, Comparator.nullsLast(descending ? compare.reversed() : compare)));
         return List.copyOf(sorted);
     }
 
@@ -61,45 +60,17 @@ public final class TopKSplitPruner {
     private static boolean canPrune(ConnectorSplit split,
                                     Map<String, List<FileColumnStatistics>> statsMap,
                                     TopKBoundary boundary) {
-        FileColumnStatistics stats = findStats(split, statsMap, boundary.orderByColumn());
-        if (stats == null) {
-            return false;
-        }
-        Comparable<Object> boundaryVal = (Comparable<Object>) boundary.boundaryValue();
-        Comparable<Object> edge = boundary.descending()
-                ? (Comparable<Object>) stats.maxValue()
-                : (Comparable<Object>) stats.minValue();
-        if (edge == null) {
-            return false;
-        }
+        var range = SplitColumnRange.complete(split, statsMap, boundary.orderByColumn());
+        if (range == null || !range.matches(boundary.boundaryValue())) return false;
         return boundary.descending()
-                ? edge.compareTo(boundaryVal) < 0
-                : edge.compareTo(boundaryVal) > 0;
+                ? range.max().compareTo(boundary.boundaryValue()) < 0
+                : range.min().compareTo(boundary.boundaryValue()) > 0;
     }
 
-    @SuppressWarnings("unchecked")
     private static Comparable<Object> extractSortKey(
-            ConnectorSplit split,
-            Map<String, List<FileColumnStatistics>> statsMap,
+            ConnectorSplit split, Map<String, List<FileColumnStatistics>> stats,
             String column, boolean descending) {
-        FileColumnStatistics stats = findStats(split, statsMap, column);
-        if (stats == null) return null;
-        return descending
-                ? (Comparable<Object>) stats.maxValue()
-                : (Comparable<Object>) stats.minValue();
-    }
-
-    private static FileColumnStatistics findStats(
-            ConnectorSplit split,
-            Map<String, List<FileColumnStatistics>> statsMap,
-            String column) {
-        for (String path : split.dataFilePaths()) {
-            List<FileColumnStatistics> colStats = statsMap.get(path);
-            if (colStats == null) continue;
-            for (FileColumnStatistics s : colStats) {
-                if (column.equals(s.columnName())) return s;
-            }
-        }
-        return null;
+        var range = SplitColumnRange.complete(split, stats, column);
+        return range == null ? null : (descending ? range.max() : range.min());
     }
 }

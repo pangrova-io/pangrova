@@ -5,6 +5,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.generation.api.job.GenerationSubmissionAuthority;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.storage.NativeIndexArtifactLayout;
@@ -39,18 +40,61 @@ final class DeferredIndexAuthorityResolver {
 
     static Resolved resolveExisting(GenerationJobStore store, IndexMetadataStore indexes, IndexDescriptor descriptor) {
         String tenant = descriptor.tenantId();
-        // Prefer the exact immutable published attempt, never an arbitrary failed generation sibling.
-        String jobId = store.findPublishedGeneration(tenant, descriptor.indexId(),
-                Integer.toString(descriptor.generation()), descriptor.buildSnapshotId())
-                .map(manifest -> manifest.jobId())
-                .orElseGet(() -> indexes.findIndexGenerationSubmissionAttempt(
-                                descriptor.indexId(), descriptor.generation(), descriptor.buildSnapshotId())
-                        .map(attempt -> NativeIndexArtifactLayout.attempt(tenant, descriptor, attempt).jobId())
-                        .orElseThrow(() -> new AccessDeniedException("Exact Native submission authority is absent")));
-        var authority = store.loadAuthorizedDispatchSpec(tenant, jobId);
         var table = new QualifiedTableName(descriptor.catalogName(), descriptor.schemaName(), descriptor.tableName());
         var expected = DeferredAuthorizationScope.raw(table, Set.copyOf(descriptor.columnNames()), table);
-        if (!authority.authorizationScope().equals(expected)) {
+        var published = store.findPublishedGeneration(tenant, descriptor.indexId(),
+                Integer.toString(descriptor.generation()), descriptor.buildSnapshotId());
+        if (published.isPresent()) {
+            return authorizedDispatch(store, tenant, published.orElseThrow().jobId(), table, expected);
+        }
+
+        // No published generation exists. The exact captured attempt can still
+        // retain its original subject after a failure before job publication.
+        var attempt = indexes.findIndexGenerationSubmissionAttempt(
+                descriptor.indexId(), descriptor.generation(), descriptor.buildSnapshotId());
+        if (attempt.isPresent()) {
+            String prepared = attempt.orElseThrow();
+            String jobId = NativeIndexArtifactLayout.attempt(tenant, descriptor, prepared).jobId();
+            if (store.findJob(tenant, jobId).isPresent()) {
+                return authorizedDispatch(store, tenant, jobId, table, expected);
+            }
+            var pinOwner = new SnapshotPinOwner(descriptor.indexId(), descriptor.generation(), prepared);
+            var pin = store.loadAuthorizedSnapshotPin(tenant, pinOwner.id());
+            if (pin.isPresent()) {
+                var intent = pin.orElseThrow();
+                if (!intent.indexId().equals(descriptor.indexId()) || intent.generation() != descriptor.generation()
+                        || !intent.attemptId().equals(prepared) || !tenant.equals(intent.tenantId())
+                        || !intent.sourceId().equals(String.join(".", table.catalog(), table.schema(), table.table()))
+                        || !intent.sourceSnapshot().equals(descriptor.buildSnapshotId())
+                        || !intent.authority().authorizationScope().equals(expected)) {
+                    throw new AccessDeniedException("Index metadata differs from its exact snapshot submission");
+                }
+                if (intent.jobId() != null) {
+                    if (!jobId.equals(intent.jobId())) {
+                        throw new AccessDeniedException("Snapshot intent belongs to another Native submission");
+                    }
+                    return authorizedDispatch(store, tenant, jobId, table, expected);
+                }
+                // The ledger proves only the submitting identity. Its current pin state
+                // does not authorize source I/O; the replacement must acquire its own pin.
+                return new Resolved(tenant, table,
+                        new DeferredIndexSession(intent.authority().principal(), tenant, table));
+            }
+        }
+        // CREATE may have failed before even reserving a snapshot pin. Reauthorize
+        // only the atomically persisted registration owner; never invent a service user.
+        if (descriptor.state() == org.pangrova.indexing.api.enums.IndexState.DROPPED) {
+            throw new AccessDeniedException("A dropped Native index has no source-build authority");
+        }
+        return new Resolved(tenant, table, new DeferredIndexSession(
+                indexes.loadAuthorizedBuildPrincipal(descriptor), tenant, table));
+    }
+
+    private static Resolved authorizedDispatch(
+            GenerationJobStore store, String tenant, String jobId, QualifiedTableName table,
+            DeferredAuthorizationScope expected) {
+        var authority = store.loadAuthorizedDispatchSpec(tenant, jobId);
+        if (!tenant.equals(authority.tenantId()) || !authority.authorizationScope().equals(expected)) {
             throw new AccessDeniedException("Index metadata differs from its persisted exact authorization scope");
         }
         return new Resolved(tenant, table, new DeferredIndexSession(authority.principal(), tenant, table));

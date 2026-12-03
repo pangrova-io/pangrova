@@ -6,7 +6,6 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
-import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.table.FileStoreTable;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -15,7 +14,8 @@ import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.paimon.scan.PaimonReadSchema;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.exception.ConnectorException;
-import org.pangrova.connector.api.metadata.table.ConnectorReadBinding;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -31,7 +31,7 @@ import java.util.OptionalLong;
 final class PaimonReadBinder {
     private PaimonReadBinder() {}
 
-    static ConnectorReadBinding bind(Catalog catalog, PaimonTableHandle selector) {
+    static ConnectorReadSelection bind(Catalog catalog, PaimonTableHandle selector) {
         FileStoreTable table = load(catalog, selector);
         Snapshot snapshot = selectedSnapshot(table, selector);
         String identity = identity(table, snapshot);
@@ -55,7 +55,10 @@ final class PaimonReadBinder {
         var statistics = snapshot != null && selector.incrementalRange().isPresent()
                 ? TableStatistics.UNKNOWN : PaimonTableStatisticsReader.build(table, snapshot, schema.rowType());
         validateSelected(table, bound);
-        return new ConnectorReadBinding(bound, declaration, statistics,
+        var physicalOwner = "main".equals(table.snapshotManager().branch()) && selector.incrementalRange().isEmpty()
+                ? Optional.of(new PhysicalSourceOwner(identity(table, null)))
+                : Optional.<PhysicalSourceOwner>empty();
+        return new ConnectorReadSelection(bound, declaration, statistics,
                 snapshot == null ? ReadSnapshotState.EMPTY
                         : ReadSnapshotState.SNAPSHOT,
                 snapshot == null ? OptionalLong.empty() : OptionalLong.of(snapshot.id()), identity,
@@ -66,7 +69,7 @@ final class PaimonReadBinder {
                         org.pangrova.connector.api.enums.FieldIdStability
                                 .SELECTED_SOURCE)),
                 selector.snapshotId().isEmpty() && selector.incrementalRange().isEmpty()
-                        ? Optional.of(version(table, snapshot)) : Optional.empty());
+                        ? Optional.of(version(table, snapshot)) : Optional.empty(), physicalOwner);
     }
 
     static TableVersionToken version(FileStoreTable table, Snapshot snapshot) {
@@ -75,13 +78,19 @@ final class PaimonReadBinder {
                 Long.toString(table.schema().id()), Sha256Digests.sha256Hex(table.location().toString()));
     }
 
-    static void validate(Catalog catalog, ConnectorReadBinding binding) {
-        var handle = (PaimonTableHandle) binding.handle();
+    static void validate(Catalog catalog, ConnectorReadSelection binding) {
+        if (!(binding.handle() instanceof PaimonTableHandle handle)) {
+            throw new IllegalArgumentException("Ordinary Paimon reads require a catalog-selected SDK handle");
+        }
         var table = load(catalog, handle);
         var snapshot = binding.state() == ReadSnapshotState.EMPTY
                 ? null : selectedSnapshot(table, handle);
         if (!binding.sourceIdentity().equals(identity(table, snapshot))) {
             throw new IllegalStateException("Selected source identity changed");
+        }
+        if (binding.physicalOwner().filter(owner -> !"main".equals(table.snapshotManager().branch())
+                || !owner.identity().equals(identity(table, null))).isPresent()) {
+            throw new IllegalStateException("Selected physical source owner changed");
         }
     }
 
@@ -140,10 +149,9 @@ final class PaimonReadBinder {
         }
     }
 
-    private static FileStoreTable load(Catalog catalog, PaimonTableHandle handle) {
+    static FileStoreTable load(Catalog catalog, PaimonTableHandle handle) {
         try {
-            var table = PaimonTableIdentity.loadFresh(catalog,
-                    Identifier.create(handle.schemaName(), handle.tableName()));
+            var table = PaimonTableIdentity.loadPhysical(catalog, handle.schemaName(), handle.tableName());
             if (!(table instanceof FileStoreTable fileStore)) {
                 throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                         "Selected native read requires physical table snapshots");
@@ -155,7 +163,7 @@ final class PaimonReadBinder {
         }
     }
 
-    private static String identity(FileStoreTable table, Snapshot snapshot) {
+    static String identity(FileStoreTable table, Snapshot snapshot) {
         // The SDK may synthesize uuid() from name and earliest schema time. It is
         // additional evidence, not a replacement for the actual manifest identity.
         return Sha256Digests.sha256Hex(table.uuid() + "\0" + table.location() + "\0"
