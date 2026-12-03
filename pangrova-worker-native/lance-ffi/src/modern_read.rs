@@ -5,12 +5,14 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
 };
 
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StructArray};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use futures::TryStreamExt;
+use arrow_schema::{ffi::FFI_ArrowSchema, DataType, Field, Schema, SchemaRef};
+use futures::{stream::BoxStream, Stream, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore as LanceStore;
 use lance_table::{
@@ -463,11 +465,28 @@ impl SnapshotReadSession {
 }
 
 /// A resolved range, not an object capability. A consumer cannot widen it or
-/// use the underlying object key for another read. It owns the admitted
-/// snapshot until the Blob handle closes; an active stream borrows that handle.
+/// use the underlying object key for another read. The handle and each
+/// active range stream independently retain the same immutable admission.
 pub(crate) struct BlobRead {
-    session: Arc<SnapshotReadSession>,
     blob: ResolvedBlob,
+    // Drop the resolved object before releasing the snapshot admission.
+    session: Arc<SnapshotReadSession>,
+}
+
+/// An opaque future Native stream handle can own this stream directly. No
+/// self-referential borrow or full-object collection is needed.
+pub(crate) struct BlobRangeStream {
+    inner: BoxStream<'static, object_store::Result<bytes::Bytes>>,
+    // Fields drop in declaration order: release the stream before its owner.
+    _session: Arc<SnapshotReadSession>,
+}
+
+impl Stream for BlobRangeStream {
+    type Item = object_store::Result<bytes::Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().inner.as_mut().poll_next(cx)
+    }
 }
 
 impl BlobRead {
@@ -479,9 +498,13 @@ impl BlobRead {
         &self,
         relative: Range<u64>,
         chunk_size: usize,
-    ) -> Result<futures::stream::BoxStream<'_, object_store::Result<bytes::Bytes>>> {
+    ) -> Result<BlobRangeStream> {
         self.session.manifest_object.verify().await?;
-        self.blob.stream_range(relative, chunk_size).await
+        let inner = self.blob.stream_range(relative, chunk_size).await?;
+        Ok(BlobRangeStream {
+            inner,
+            _session: Arc::clone(&self.session),
+        })
     }
 }
 
@@ -497,7 +520,6 @@ struct PartitionProjection {
 pub(crate) struct PartitionReader {
     // An eventual opaque Native handle can own this cursor without a
     // self-referential borrow. The immutable manifest owns the fragment.
-    session: Arc<SnapshotReadSession>,
     fragment_index: usize,
     next_offset: u64,
     columns: Option<Vec<String>>,
@@ -505,6 +527,8 @@ pub(crate) struct PartitionReader {
     projection: Option<PartitionProjection>,
     metadata: MetadataReadBudget,
     progress: ReadProgress,
+    // Drop visibility and file readers before releasing their admitted session.
+    session: Arc<SnapshotReadSession>,
 }
 
 impl PartitionReader {
@@ -512,6 +536,12 @@ impl PartitionReader {
         // Only the admitted constructor chooses the index against this exact
         // immutable manifest; no caller can substitute another fragment.
         &self.session.manifest.fragments[self.fragment_index]
+    }
+
+    /// The same full accepted schema used to resolve the existing C ABI's
+    /// projection; the caller need not retain a separate snapshot handle.
+    pub(crate) fn export_schema(&self) -> Result<FFI_ArrowSchema> {
+        Ok(FFI_ArrowSchema::try_from(&self.session.schema())?)
     }
 
     pub(crate) fn set_projection(&mut self, columns: &[&str]) -> Result<()> {
@@ -704,19 +734,15 @@ impl PartitionReader {
                 "Exact partition output violates row or decoded byte bound",
             ));
         }
-        // The shared emitter builds its C Data array from a StructArray,
-        // whose root has no table-level metadata. Preserve the independently
-        // accepted semantic V3 schema explicitly; do not change the existing
-        // V1 emitter or its array ownership and release behavior.
-        let semantic = if matches!(self.session.membership, ReadMembership::CatalogV3 { .. }) {
-            Some(arrow_schema::ffi::FFI_ArrowSchema::try_from(
-                output.schema().as_ref(),
-            )?)
+        // Select the already admitted schema identity contract explicitly.
+        // The historical V1 emitter is unchanged; V3 exports its full
+        // semantic schema directly through the same owned array contract.
+        let exported = if matches!(self.session.membership, ReadMembership::CatalogV3 { .. }) {
+            self.progress.emit_semantic(output)
         } else {
-            None
-        };
-        let (array, schema) = self.progress.emit(output).map_err(invalid)?;
-        let exported = (array, semantic.unwrap_or(schema));
+            self.progress.emit(output)
+        }
+        .map_err(invalid)?;
         self.next_offset = page.next_offset();
         Ok(Some(exported))
     }

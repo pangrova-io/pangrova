@@ -109,6 +109,7 @@ fn owned_partition_retains_exact_snapshot_until_close_and_c_data_lives_on() {
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
         let session = open(input(&root, fixture, &store).await).await.unwrap();
         let weak = Arc::downgrade(&session);
+        let expected_schema = session.schema();
         let fragment = &fixture["fragments"][0];
         let id = number(&fragment["id"]);
         let rows = fixture["rows"]
@@ -128,6 +129,9 @@ fn owned_partition_retains_exact_snapshot_until_close_and_c_data_lives_on() {
         reader.set_projection(&["key", ROW_POSITION]).unwrap();
         drop(session);
         assert!(weak.upgrade().is_some());
+        let declared = reader.export_schema().unwrap();
+        assert_eq!(Schema::try_from(&declared).unwrap(), expected_schema);
+        drop(declared);
         let mut exported = Vec::new();
         while let Some(pair) = reader.next(2).await.unwrap() {
             exported.push(pair);
@@ -188,16 +192,18 @@ fn owned_blob_retains_exact_snapshot_until_range_handle_closes() {
         drop(session);
         assert!(weak.upgrade().is_some());
         let mut stream = blob.stream_range(0..blob.size(), 17).await.unwrap();
+        drop(blob);
+        assert!(weak.upgrade().is_some());
         let mut bytes = 0u64;
         let mut digest = Sha256::new();
         while let Some(chunk) = stream.try_next().await.unwrap() {
+            assert!(!chunk.is_empty() && chunk.len() <= 17);
             bytes += chunk.len() as u64;
             digest.update(chunk);
         }
         assert_eq!(bytes, number(&row["size"]));
         assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&row["sha256"]));
         drop(stream);
-        drop(blob);
         assert!(weak.upgrade().is_none());
     });
 }

@@ -23,6 +23,13 @@ pub(crate) fn next_nonempty<E>(
     }
 }
 
+/// The existing physical ABI keeps its historical metadata-free root;
+/// semantic identities require the actual RecordBatch schema on the wire.
+enum SchemaExport {
+    Physical,
+    Semantic,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 enum State {
     #[default]
@@ -76,14 +83,36 @@ impl ReadProgress {
     }
 
     pub(crate) fn emit(&mut self, batch: RecordBatch) -> Result<ExportedBatch, String> {
+        self.emit_with_schema(batch, SchemaExport::Physical)
+    }
+
+    pub(crate) fn emit_semantic(&mut self, batch: RecordBatch) -> Result<ExportedBatch, String> {
+        self.emit_with_schema(batch, SchemaExport::Semantic)
+    }
+
+    fn emit_with_schema(
+        &mut self,
+        batch: RecordBatch,
+        schema_export: SchemaExport,
+    ) -> Result<ExportedBatch, String> {
         if self.state != State::Failed {
             return Err("Lance reader has no in-progress read".into());
         }
         if batch.num_rows() == 0 {
             return Err("Lance reader cannot emit an empty successful batch".into());
         }
-        let pair = ffi::to_ffi(&StructArray::from(batch).into_data())
-            .map_err(|error| format!("Arrow FFI export error: {error}"))?;
+        let pair = match schema_export {
+            SchemaExport::Physical => ffi::to_ffi(&StructArray::from(batch).into_data())
+                .map_err(|error| format!("Arrow FFI export error: {error}"))?,
+            SchemaExport::Semantic => {
+                // Export the actual schema once, rather than building then
+                // discarding the metadata-free StructArray root schema.
+                let schema = FFI_ArrowSchema::try_from(batch.schema().as_ref())
+                    .map_err(|error| format!("Arrow FFI schema export error: {error}"))?;
+                let data = StructArray::from(batch).into_data();
+                (ffi::FFI_ArrowArray::new(&data), schema)
+            }
+        };
         self.state = State::Started;
         Ok(pair)
     }
@@ -125,6 +154,49 @@ mod tests {
         assert_eq!(progress.begin(1, 4096).unwrap(), Some(1));
         assert!(progress.emit(empty).is_err());
         assert!(progress.begin(1, 4096).is_err());
+    }
+
+    #[test]
+    fn semantic_output_preserves_complete_schema_with_existing_array_ownership() {
+        use std::collections::HashMap;
+
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("id", DataType::Int64, false)
+                .with_metadata(HashMap::from([("unit".into(), "count".into())]))],
+            HashMap::from([("dataset-policy".into(), "original".into())]),
+        ));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![7, 8]))])
+                .unwrap();
+
+        let mut legacy = ReadProgress::default();
+        legacy.begin(2, 4096).unwrap();
+        let (legacy_array, legacy_schema) = legacy.emit(batch.clone()).unwrap();
+        let legacy_type = Schema::try_from(&legacy_schema).unwrap();
+        assert_eq!(legacy_type.fields(), schema.fields());
+        assert!(legacy_type.metadata().is_empty());
+
+        let mut semantic = ReadProgress::default();
+        semantic.begin(2, 4096).unwrap();
+        let (array, actual_schema) = semantic.emit_semantic(batch).unwrap();
+        drop(legacy);
+        drop(semantic);
+        assert_eq!(Schema::try_from(&actual_schema).unwrap(), *schema);
+        for (array, c_schema) in [(legacy_array, legacy_schema), (array, actual_schema)] {
+            let data = unsafe { ffi::from_ffi(array, &c_schema) }.unwrap();
+            let output = RecordBatch::from(StructArray::from(data));
+            assert_eq!(output.schema().fields(), schema.fields());
+            assert_eq!(
+                output
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .as_ref(),
+                &[7, 8]
+            );
+        }
     }
 
     #[test]
