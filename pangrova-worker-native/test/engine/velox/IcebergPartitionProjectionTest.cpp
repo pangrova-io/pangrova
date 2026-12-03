@@ -4,7 +4,7 @@
 #include <bit>
 
 #include "TestMemoryHelper.h"
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "velox/functions/prestosql/types/UuidType.h"
 #include "folly/json.h"
 #include "engine/velox/connector/IcebergPartitionProjection.h"

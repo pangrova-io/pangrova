@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "StructuralContractIdentities.h"
 
 namespace pangrova::capability {

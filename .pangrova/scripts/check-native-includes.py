@@ -17,7 +17,7 @@ EXISTING_CYCLIC_EDGES = {
     "engine": {"capabilities", "indexing", "jni", "lance", "udf", "vector"},
     "indexing": {"engine"},
     "jni": {"capabilities", "command", "engine", "indexing", "udf"},
-    "lance": {"capabilities", "engine"},
+    "lance": {"engine"},
     "udf": {"engine", "jni"},
     "vector": {"engine"},
 }
@@ -106,7 +106,8 @@ def check(source, report=False, verify_baseline=False):
         for file, header in zip(cycle, cycle[1:]):
             print(f"  {file}:{edges[file][header]} includes {header}", file=sys.stderr)
         return 1
-    for origin, target in (("engine", "command"), ("lance", "command"), ("lance", "jni"), ("udf", "command")):
+    for origin, target in (("engine", "command"), ("lance", "command"), ("lance", "jni"),
+                           ("lance", "capabilities"), ("udf", "command")):
         witness = components.get(origin, {}).get(target)
         if witness:
             file, line, header = witness

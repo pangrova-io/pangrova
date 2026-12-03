@@ -1,4 +1,4 @@
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 
 #include <array>
 #include <cstdint>

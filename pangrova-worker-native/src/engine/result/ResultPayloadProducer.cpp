@@ -3,7 +3,7 @@
 
 #include <stdexcept>
 
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 #include "engine/columnar/CanonicalArrowValidation.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
 #include "engine/velox/serde/CanonicalArrowSchema.h"

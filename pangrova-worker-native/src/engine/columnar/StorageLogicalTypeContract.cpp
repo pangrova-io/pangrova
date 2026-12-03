@@ -1,4 +1,4 @@
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 
 #include <arrow/type.h>
 #include <arrow/extension/uuid.h>

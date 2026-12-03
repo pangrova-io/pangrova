@@ -129,7 +129,7 @@ Protocol sources are generated from `pangrova-protocol`.
 | `engine/executor/` | `engine/{velox,memory,shuffle,result,observability,write,lance}/`; `capabilities/artifact/ArtifactWorkReportState.h` as task-local report state |
 | `engine/shuffle/` | Arrow Flight, `engine/velox/serde/` VectorSerde boundary, `engine/{columnar,memory,observability}/` |
 | `engine/memory/` | Velox memory, Arrow allocation, `engine/observability/`, JVM allocation upcall |
-| `engine/columnar/` | Arrow, `engine/memory/` |
+| `engine/columnar/` | Arrow, Protocol typed schemas, `engine/memory/` |
 | `engine/{merge,delete,split}/` | `engine/velox/connector/`, `engine/memory/` |
 | `engine/result/` | Arrow Flight, Velox output buffers, Protocol, `engine/{columnar,memory}/`, shuffle ticket-security APIs only |
 | `engine/observability/` | OpenTelemetry only; no business logic |
@@ -138,7 +138,13 @@ Protocol sources are generated from `pangrova-protocol`.
 | `indexing/` | Velox, `engine/{observability,resource,split}/` |
 | `vector/` | Arrow, `engine/{memory,resource,velox}/` |
 | `udf/` | Velox, `command/resource/` handle registry, `engine/` |
-| `lance/` | Lance C FFI, Arrow, `engine/observability/`, `capabilities/` |
+| `lance/` | Lance C FFI, Arrow, `engine/observability/`, `engine/velox/type/`, `engine/columnar/` |
+
+Canonical Substrait-to-Velox physical type projection belongs to
+`engine/velox/type/`; logical storage/Arrow validation belongs to
+`engine/columnar/`. Lance and the execution engine use these common contracts.
+The stricter AI/model FLOAT32 embedding validator remains capability-owned; it
+is not part of the storage or Lance type contract.
 
 The shared parsed-artifact cache belongs to `engine/resource/`: it owns the
 weighted in-memory quota and retained lease accounting for immutable parsed
@@ -157,6 +163,7 @@ Red lines:
   `engine/memory/PangrovaAllocationListener.h`, `engine/shuffle/ShuffleEgressExecutor.h`,
   `engine/write/NativeWriteExecutor.h`, `engine/velox/runtime/NativeEngineLifecycle.h`
   and `udf/JvmScalarFunction.h`.
+- Lance must not depend on command, JNI, or capability-owned headers.
 - No local include cycles and no new edges inside a cyclic component group; remove a
   resolved edge from `check-native-boundaries.sh` in the same change. Inspect edges
   with `python3 .pangrova/scripts/check-native-includes.py pangrova-worker-native/src --components`.

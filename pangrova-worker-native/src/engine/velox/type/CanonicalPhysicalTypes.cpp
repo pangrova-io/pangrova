@@ -1,4 +1,4 @@
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "CanonicalPhysicalTypeProjection.h"
 #include "StructuralContractIdentities.h"
 

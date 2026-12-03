@@ -37,6 +37,12 @@ class NativeIncludeGraphTest(unittest.TestCase):
         self.assertEqual(1, result.returncode)
         self.assertIn("lance -> command: lance/control.cpp:1 includes command/task/Storage.h", result.stderr)
 
+    def test_lance_uses_engine_owned_generic_type_contracts(self):
+        result = self.scan({"capabilities/type.h": "",
+                            "lance/types.cpp": '#include <capabilities/type.h>\n'})
+        self.assertEqual(1, result.returncode)
+        self.assertIn("lance -> capabilities: lance/types.cpp:1 includes capabilities/type.h", result.stderr)
+
     def test_jni_assembles_lance_memory_and_udf_error_reporting(self):
         for origin, target in (("lance", "jni"), ("udf", "command")):
             with self.subTest(origin=origin, target=target):
