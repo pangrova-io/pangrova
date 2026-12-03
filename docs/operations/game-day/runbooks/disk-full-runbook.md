@@ -9,7 +9,7 @@ description: "Diagnose and recover from exhausted worker storage"
 
 **Risk and recovery contract:** Capacity exhaustion can fail spill or cache operations. Worker survival and transparent cache fallback are not guaranteed.
 
-[Repository qualification scenario](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/operations/game-day/scenarios/gd-005-disk-full-worker.md). It is a staging exercise, not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
+A staging exercise is not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
 
 ## Step 1: Identify exhausted resources
 

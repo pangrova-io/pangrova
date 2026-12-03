@@ -16,6 +16,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.ObjectsFile;
+import org.pangrova.connector.paimon.enums.PaimonManifestSelectionKind;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 
@@ -36,19 +37,6 @@ import java.util.TreeMap;
  * The caller must supply the previously admitted FileIO; the public object route must not install a current-key one.
  */
 final class PaimonManifestClosure {
-    private enum Kind {
-        APPEND(Snapshot.CommitKind.APPEND, "append"),
-        COMPACT(Snapshot.CommitKind.COMPACT, "compaction");
-
-        private final Snapshot.CommitKind commitKind;
-        private final String label;
-
-        Kind(Snapshot.CommitKind commitKind, String label) {
-            this.commitKind = commitKind;
-            this.label = label;
-        }
-    }
-
     record Budget(long metadataBytes, int metadataOpens, int records, int uniqueObjects, long pathBytes) {
         private static final long MAX_METADATA_BYTES = 256L * 1024 * 1024;
         private static final int MAX_OPENS = 32768;
@@ -75,7 +63,7 @@ final class PaimonManifestClosure {
     private final FileStorePathFactory paths;
     private final Budget budget;
     private final Runnable checkpoint;
-    private final Kind kind;
+    private final PaimonManifestSelectionKind kind;
     private final Map<FileEntry.Identifier, ManifestEntry> merged = new LinkedHashMap<>();
     private long mergedIdentityBytes;
     private final TreeMap<String, CatalogObjectMembership.Required> selected =
@@ -87,7 +75,7 @@ final class PaimonManifestClosure {
     private int records;
 
     private PaimonManifestClosure(FileStoreTable table, FileIO reader, Budget budget, Runnable checkpoint,
-            Kind kind) {
+            PaimonManifestSelectionKind kind) {
         this.table = Objects.requireNonNull(table);
         this.reader = Objects.requireNonNull(reader);
         this.budget = Objects.requireNonNull(budget);
@@ -132,7 +120,7 @@ final class PaimonManifestClosure {
 
     static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint) throws IOException {
-        return inspect(table, s, reader, budget, checkpoint, Kind.APPEND);
+        return inspect(table, s, reader, budget, checkpoint, PaimonManifestSelectionKind.APPEND);
     }
 
     /**
@@ -141,11 +129,11 @@ final class PaimonManifestClosure {
      */
     static Selection inspectCompactionSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint) throws IOException {
-        return inspect(table, s, reader, budget, checkpoint, Kind.COMPACT);
+        return inspect(table, s, reader, budget, checkpoint, PaimonManifestSelectionKind.COMPACT);
     }
 
     private static Selection inspect(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
-            Runnable checkpoint, Kind kind) throws IOException {
+            Runnable checkpoint, PaimonManifestSelectionKind kind) throws IOException {
         checkpoint.run();
         var walk = new PaimonManifestClosure(table, reader, budget, checkpoint, kind);
         walk.inspect(s);
@@ -158,11 +146,11 @@ final class PaimonManifestClosure {
         schema(s.schemaId());
         readList(s.baseManifestList(), s.baseManifestListSize());
         readList(s.deltaManifestList(), s.deltaManifestListSize());
-        if (kind == Kind.COMPACT) addCompactedMembers();
+        if (kind == PaimonManifestSelectionKind.COMPACT) addCompactedMembers();
     }
 
     private void requireSnapshotScope(Snapshot s) {
-        if (s.version() != 3 || s.commitKind() != kind.commitKind || !table.primaryKeys().isEmpty()
+        if (s.version() != 3 || s.commitKind() != kind.commitKind() || !table.primaryKeys().isEmpty()
                 || s.changelogManifestList() != null || s.changelogManifestListSize() != null
                 || s.indexManifest() != null || s.statistics() != null
                 || table.schema().id() != s.schemaId() || !ordinarySchema(table.rowType())
@@ -171,7 +159,7 @@ final class PaimonManifestClosure {
             throw unsupported();
         }
         if (!ordinaryStorage(table.coreOptions())) throw unsupported();
-        if (kind == Kind.COMPACT) requireOrdinaryCompaction();
+        if (kind == PaimonManifestSelectionKind.COMPACT) requireOrdinaryCompaction();
     }
 
     private void addCompactedMembers() {
@@ -231,7 +219,7 @@ final class PaimonManifestClosure {
     private void readManifest(ManifestFileMeta metadata) throws IOException {
         name(metadata.fileName());
         if (metadata.numDeletedFiles() < 0 || metadata.numAddedFiles() < 0
-                || (kind == Kind.APPEND && metadata.numDeletedFiles() != 0)
+                || (kind == PaimonManifestSelectionKind.APPEND && metadata.numDeletedFiles() != 0)
                 || metadata.numAddedFiles() > budget.records() - records
                 || metadata.numDeletedFiles() > budget.records() - records - metadata.numAddedFiles()) {
             throw unsupported();
@@ -241,7 +229,7 @@ final class PaimonManifestClosure {
         var file = table.store().manifestFileFactory().create();
         beforeOpen(file, path, metadata.fileSize());
         var codec = new ManifestEntrySerializer();
-        if (kind == Kind.APPEND) {
+        if (kind == PaimonManifestSelectionKind.APPEND) {
             // Preserve the original additive traversal and its exact count.
             long adds = readRows(file, path, metadata.fileSize(), row -> addFile(codec.fromRow(row)));
             if (adds != metadata.numAddedFiles()) {
@@ -302,7 +290,7 @@ final class PaimonManifestClosure {
         for (int i = 0; i < members.size(); i++) {
             var path = members.get(i);
             if (!add(path, i == 0 ? file.fileSize() : -1)) {
-                throw new IllegalArgumentException("Repeated Paimon " + kind.label + " file or sidecar");
+                throw new IllegalArgumentException("Repeated Paimon " + kind.label() + " file or sidecar");
             }
             aligned.add(selected.get(path.toString()));
         }
@@ -422,7 +410,7 @@ final class PaimonManifestClosure {
     }
 
     private IllegalArgumentException unsupported() {
-        return new IllegalArgumentException("Unqualified Paimon " + kind.label
+        return new IllegalArgumentException("Unqualified Paimon " + kind.label()
                 + " manifest scope or exceeded traversal budget");
     }
 

@@ -41,14 +41,19 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
             RETURNING expires_at
             """;
     private static final String READ_OPEN = """
-            SELECT s.session_id, s.expires_at, s.open_lifetime_ms, r.properties,
-                   sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
-            FROM sql_sessions s JOIN sql_session_revisions r ON r.session_id = s.session_id AND r.revision = 0
-            WHERE s.open_key_sha256 IS NOT NULL
-              AND sql_session_open_scope(s.tenant_id, s.principal, s.open_key_sha256) =
-                  sql_session_open_scope(?, ?, ?)
-              AND s.tenant_id COLLATE "C" = ? AND s.principal COLLATE "C" = ?
-              AND s.open_key_sha256 COLLATE "C" = ?
+            WITH receipt AS (
+                SELECT s.session_id, s.expires_at, s.open_lifetime_ms, r.properties,
+                       sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
+                FROM sql_sessions s JOIN sql_session_revisions r ON r.session_id = s.session_id AND r.revision = 0
+                WHERE s.open_key_sha256 IS NOT NULL
+                  AND sql_session_open_scope(s.tenant_id, s.principal, s.open_key_sha256) =
+                      sql_session_open_scope(?, ?, ?)
+                  AND s.tenant_id COLLATE "C" = ? AND s.principal COLLATE "C" = ?
+                  AND s.open_key_sha256 COLLATE "C" = ?
+            )
+            SELECT session_id, expires_at, replay_allowed, open_lifetime_ms,
+                   CASE WHEN replay_allowed THEN properties END AS properties
+            FROM receipt
             """;
     private static final String LOCK_HEAD = """
             SELECT current_revision, expires_at, closed_at IS NOT NULL AS closed
@@ -66,19 +71,20 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
             WHERE s.session_id = ? AND s.tenant_id = ? AND s.principal = ?
             """;
     private static final String READ_RECEIPT = """
-            SELECT s.expires_at, r.revision, r.properties,
-                   sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
-            FROM sql_sessions s JOIN sql_session_revisions r ON r.session_id = s.session_id
-            WHERE s.session_id = ? AND s.tenant_id = ? AND s.principal = ? AND r.operation_id = ?
+            WITH receipt AS (
+                SELECT s.expires_at, r.revision, r.properties, r.property_name, r.property_value,
+                       sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
+                FROM sql_sessions s JOIN sql_session_revisions r ON r.session_id = s.session_id
+                WHERE s.session_id = ? AND s.tenant_id = ? AND s.principal = ? AND r.operation_id = ?
+            )
+            SELECT expires_at, revision, replay_allowed,
+                   CASE WHEN replay_allowed THEN properties END AS properties,
+                   CASE WHEN replay_allowed THEN property_name END AS property_name,
+                   CASE WHEN replay_allowed THEN property_value END AS property_value
+            FROM receipt
             """;
     private static final String READ_REVISION = """
             SELECT properties FROM sql_session_revisions WHERE session_id = ? AND revision = ?
-            """;
-    private static final String READ_MUTATION = """
-            SELECT r.revision, r.properties, r.property_name, r.property_value,
-                   sql_session_receipt_replay_allowed(s.receipt_replay_until, clock_timestamp()) AS replay_allowed
-            FROM sql_session_revisions r JOIN sql_sessions s ON s.session_id = r.session_id
-            WHERE r.session_id = ? AND r.operation_id = ?
             """;
     private static final String APPEND = """
             INSERT INTO sql_session_revisions(session_id, revision, properties, operation_id,
@@ -164,10 +170,10 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
                 // The unique scope index is only a lookup accelerator. Complete owner and key
                 // equality are required separately even in the event of a digest collision.
                 if (!rows.next()) return Optional.empty();
+                requireReplayAllowed(rows.getBoolean("replay_allowed"));
                 if (rows.getLong("open_lifetime_ms") != request.lifetimeMillis()) throw openConflict();
                 var properties = properties(rows);
                 if (!properties.equals(request.properties())) throw openConflict();
-                requireReplayAllowed(rows.getBoolean("replay_allowed"));
                 var selection = new SqlSessionState.Selection(rows.getObject("session_id", UUID.class), 0);
                 return Optional.of(new SqlSessionState(owner, selection, properties, instant(rows)));
             }
@@ -296,19 +302,19 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
 
     private static SqlSessionState replay(Connection connection, SqlSessionState.Owner owner,
             SqlSessionState.Mutation mutation, Head head) throws SQLException {
-        try (var statement = connection.prepareStatement(READ_MUTATION)) {
-            statement.setObject(1, mutation.expected().sessionId());
-            statement.setString(2, mutation.operationId());
+        try (var statement = connection.prepareStatement(READ_RECEIPT)) {
+            scope(statement, 1, mutation.expected().sessionId(), owner);
+            statement.setString(4, mutation.operationId());
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) return null;
+                // This query observes the database clock after acquiring the head lock.
+                requireReplayAllowed(rows.getBoolean("replay_allowed"));
                 long revision = rows.getLong("revision");
                 if (revision - 1 != mutation.expected().revision()
                         || !mutation.property().equals(rows.getString("property_name"))
                         || !mutation.value().equals(rows.getString("property_value"))) {
                     throw new SqlSessionException(SqlSessionFailureReason.MUTATION_CONFLICT);
                 }
-                // Observe database time after the row lock, not before a delayed lock acquisition.
-                requireReplayAllowed(rows.getBoolean("replay_allowed"));
                 return new SqlSessionState(owner,
                         new SqlSessionState.Selection(mutation.expected().sessionId(), revision),
                         properties(rows), head.expiresAt());

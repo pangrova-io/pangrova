@@ -14,6 +14,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.paimon.enums.PaimonCompactionObservation;
 import org.pangrova.types.value.TypedRow;
 
 import java.util.HashSet;
@@ -33,17 +34,11 @@ final class PaimonCompaction {
 
     private record PartitionBucket(BinaryRow partition, int bucket) {}
 
-    enum Observation {
-        NO_WORK,
-        COMMITTED,
-        ACKNOWLEDGED_UNOBSERVED
-    }
-
     /** The actual SDK snapshot, not a guessed current catalog head. */
     record Receipt(long snapshotId, String snapshotUuid, String commitUser) {}
 
     /** Missing statistics are left absent rather than reported as zero. */
-    record Result(int plannedBuckets, Observation observation, Optional<Receipt> receipt,
+    record Result(int plannedBuckets, PaimonCompactionObservation observation, Optional<Receipt> receipt,
                   Optional<PaimonCompactionMetrics> metrics) {
         TypedRow summary(String table, long durationMs, Optional<ConnectorMaintenanceRun> run) {
             var row = TypedRow.builder()
@@ -139,7 +134,7 @@ final class PaimonCompaction {
                             && commitUser.equals(own.commitUser())) {
                         var receipt = Optional.of(new Receipt(own.id(), own.uuid(), own.commitUser()));
                         if (own.commitKind() == Snapshot.CommitKind.COMPACT) {
-                            return new Result(plannedBuckets, Observation.COMMITTED, receipt,
+                            return new Result(plannedBuckets, PaimonCompactionObservation.COMMITTED, receipt,
                                     PaimonCompactionMetrics.observe(table, own));
                         }
                         if (noDataChange && own.commitKind() == Snapshot.CommitKind.APPEND) {
@@ -154,12 +149,12 @@ final class PaimonCompaction {
         } catch (RuntimeException failure) {
             LOG.warn("event=paimon_compaction_receipt_unavailable user={}", commitUser, failure);
         }
-        return new Result(plannedBuckets, Observation.ACKNOWLEDGED_UNOBSERVED,
+        return new Result(plannedBuckets, PaimonCompactionObservation.ACKNOWLEDGED_UNOBSERVED,
                 Optional.empty(), Optional.empty());
     }
 
     private static Result noWork(int plannedBuckets, Optional<Receipt> receipt) {
-        return new Result(plannedBuckets, Observation.NO_WORK, receipt,
+        return new Result(plannedBuckets, PaimonCompactionObservation.NO_WORK, receipt,
                 Optional.of(PaimonCompactionMetrics.NONE));
     }
 }

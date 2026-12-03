@@ -4,6 +4,8 @@ import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.fs.IcebergSnapshotColumnValueReader;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.iceberg.fs.IcebergFileSystemAccessor;
@@ -40,6 +42,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -57,14 +60,21 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     private final FileIO fileIO;
     private final IcebergNativeIndexEvaluator nativeIndexEvaluator;
     private final IcebergCommitNotifier notifier;
+    private final IcebergAcceptedReads reads;
 
     IcebergIndexAccessors(Catalog catalog, FileIO fileIO,
                           IcebergNativeIndexEvaluator nativeIndexEvaluator,
-                          IcebergCommitNotifier notifier) {
+                          IcebergCommitNotifier notifier, IcebergAcceptedReads reads) {
         this.catalog = catalog;
         this.fileIO = fileIO;
         this.nativeIndexEvaluator = nativeIndexEvaluator;
         this.notifier = notifier;
+        this.reads = reads;
+    }
+
+    private boolean ordinary(IcebergTableHandle handle) {
+        return !handle.capabilities().equals(IcebergTableHandle.RETAINED_READ_CAPABILITIES)
+                && !reads.hasReceiptBackedPublication(new SchemaTableName(handle.schemaName(), handle.tableName()));
     }
 
     @Override
@@ -78,7 +88,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     @Override
     public Optional<ColumnValueReader> getColumnValueReader(
             ConnectorReadSelection source, List<SnapshotDataFile> requestedFiles) {
-        if (!(source.handle() instanceof IcebergTableHandle handle)
+        if (!(source.handle() instanceof IcebergTableHandle handle) || !ordinary(handle)
                 || source.state() != ReadSnapshotState.SNAPSHOT || source.schemaIdentity().isEmpty()
                 || handle.incrementalRange().isPresent()) {
             return Optional.empty();
@@ -93,7 +103,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     @Override
     public Optional<List<SnapshotDataFile>> selectedScalarFiles(ConnectorReadSelection source) {
-        if (!(source.handle() instanceof IcebergTableHandle handle)
+        if (!(source.handle() instanceof IcebergTableHandle handle) || !ordinary(handle)
                 || (source.state() != ReadSnapshotState.SNAPSHOT && source.state() != ReadSnapshotState.EMPTY)
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
             return Optional.empty();
@@ -107,7 +117,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     @Override
     public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
-        if (!(source.handle() instanceof IcebergTableHandle handle)
+        if (!(source.handle() instanceof IcebergTableHandle handle) || !ordinary(handle)
                 || source.physicalOwner().isEmpty()
                 || (source.state() != ReadSnapshotState.EMPTY && source.state() != ReadSnapshotState.SNAPSHOT)
                 || source.schemaIdentity().isEmpty() || handle.incrementalRange().isPresent()) {
@@ -120,7 +130,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     @Override
     public boolean hasVisibilityIndependentScalarValues(ConnectorReadSelection source) {
-        return source.handle() instanceof IcebergTableHandle handle
+        return source.handle() instanceof IcebergTableHandle handle && ordinary(handle)
                 && source.state() == ReadSnapshotState.SNAPSHOT && source.schemaIdentity().isPresent()
                 && handle.incrementalRange().isEmpty();
     }
@@ -182,19 +192,33 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
     @Override
     public Optional<SnapshotAwareMetadata> getSnapshotAwareMetadata(
             String schemaName, String tableName) {
-        return Optional.of(new IcebergSnapshotAwareMetadata(catalog, schemaName, tableName));
+        var name = new SchemaTableName(schemaName, tableName);
+        if (reads.hasReceiptBackedPublication(name)) return Optional.empty();
+        return Optional.of(new IcebergSnapshotAwareMetadata(catalog, schemaName, tableName,
+                () -> reads.requireOrdinaryTable(name)));
     }
 
     @Override
     public Optional<SnapshotPinProvider> getSnapshotPinProvider() {
-        return Optional.of(new IcebergSnapshotPinProvider(catalog));
+        return Optional.of(new IcebergSnapshotPinProvider(catalog, reads, null));
+    }
+
+    SnapshotPinProvider retainedSnapshotPinProvider(ConnectorSession session) {
+        return new IcebergSnapshotPinProvider(catalog, reads, session);
+    }
+
+    SnapshotPinProvider qualificationSnapshotPinProvider(ConnectorSession session) {
+        return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(session), true);
     }
 
     @Override
     public List<String> listDataFiles(String catalogName, String schemaName, String tableName) {
+        var name = new SchemaTableName(schemaName, tableName);
+        reads.requireOrdinaryTable(name);
         try {
             IcebergSnapshotAwareMetadata metadata =
-                    new IcebergSnapshotAwareMetadata(catalog, schemaName, tableName);
+                    new IcebergSnapshotAwareMetadata(catalog, schemaName, tableName,
+                            () -> reads.requireOrdinaryTable(name));
             return metadata.currentSnapshotFiles()
                     .map(snapshot -> snapshot.files().stream().map(SnapshotDataFile::path).toList())
                     .orElseGet(List::of);
@@ -211,6 +235,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
      */
     List<DataFileStatistics> getFileStatistics(String schemaName, String tableName,
                                                List<String> dataFilePaths) {
+        reads.requireOrdinaryTable(new SchemaTableName(schemaName, tableName));
         try {
             TableIdentifier tableId = TableIdentifier.of(schemaName, tableName);
             Table table = catalog.loadTable(tableId);
