@@ -66,6 +66,44 @@ TEST(ExactObjectRouteTest, RetainsOriginalTypedArtifactAndLegacyProjectionForThe
   EXPECT_NO_THROW(requireTypedArtifactRevision(authority, restored));
 }
 
+// Same managed-source-v2 ObjectLocation scope as Java and the existing
+// official Rust storage fixture. This tests typed root arithmetic only;
+// it does not admit public managed OSS reads.
+TEST(ExactObjectRouteTest, PreservesTheSharedManagedRootScopeForBothProviders) {
+  for (const auto provider : {ExactObjectRevisionRef::PROVIDER_S3, ExactObjectRevisionRef::PROVIDER_OSS}) {
+    const bool s3 = provider == ExactObjectRevisionRef::PROVIDER_S3;
+    const std::string root = s3 ? "s3://bucket/warehouse/table.lance" : "oss://bucket/warehouse/table.lance";
+    const std::string endpoint = s3 ? "https://localhost:9000" : "https://127.0.0.1:9000";
+    const std::string region = s3 ? "us-east-1" : "cn-hangzhou";
+    const std::string scope = fixture::unhex(s3 ?
+        "56aaf95b6811e83b88dbb1dad273dca29b8f865825ea433be3049c6b9a46804c" :
+        "b7376ad67b698514cce7c415369eb0ffe55207cbf33f7e992757cdcf066d043d");
+    ObjectStoreExecutionBinding storage;
+    *storage.mutable_catalog() = fixture::qualifiedOss().catalog();
+    storage.mutable_catalog()->set_connector_provider("lance");
+    storage.set_tenant_id("tenant");
+    storage.set_warehouse_uri(s3 ? "s3://bucket/warehouse" : "oss://bucket/warehouse");
+    if (s3) {
+      auto* settings = storage.mutable_s3();
+      settings->set_endpoint(endpoint); settings->set_region(region);
+      settings->set_path_style_access(true); settings->set_tls_enabled(true);
+    } else {
+      auto* settings = storage.mutable_oss();
+      settings->set_endpoint(endpoint); settings->set_region(region);
+      settings->set_path_style_access(true); settings->set_tls_enabled(true);
+    }
+    const auto catalog = storage.catalog().SerializeAsString();
+    const auto uri = root + "/data/member.lance";
+    const auto route = requireExactObjectRoute({provider, uri, "warehouse/table.lance/data/member.lance",
+        scope, catalog, root, ExactObjectRouteProfile::ManagedSource}, storage, "tenant");
+    EXPECT_EQ(route.bucket, "bucket");
+    EXPECT_EQ(route.endpoint, endpoint);
+    EXPECT_EQ(route.region, region);
+    EXPECT_TRUE(route.pathStyle());
+    EXPECT_TRUE(route.tls);
+  }
+}
+
 // Independent canonical eleven-field framing with the artifact-generation-v2
 // profile. This is identity arithmetic, not a provider or publication grant.
 TEST(ExactObjectRouteTest, PreservesArtifactRootIdentityAcrossQualifiedAddressingModes) {

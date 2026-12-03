@@ -453,6 +453,34 @@ std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
       std::move(route), storage, workerCaBundle);
 }
 
+ScopedVersionReadLease openPrivateOssRetainedObjectReader(const pb::ExactObjectRevisionRef& original,
+    std::string_view uri, const pb::CatalogExecutionBinding& catalog, std::string_view root,
+    ExactObjectRouteProfile profile, const pb::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, std::shared_ptr<StorageReadLease> lease,
+    uint64_t taskDeadlineEpochMs, StorageReadLease::Deadline until,
+    const std::string& workerCaBundle) {
+  const auto& fingerprint = catalog.configuration_fingerprint();
+  if (!validExactObjectRevisionEnvelope(original) || original.provider() != pb::ExactObjectRevisionRef::PROVIDER_OSS
+      || !boundedExactObjectField(catalog.catalog_name(), 4096)
+      || !boundedExactObjectField(catalog.connector_provider(), 4096)
+      || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
+      || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
+      || fingerprint.algorithm() != pb::Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
+      || !fingerprint.GetReflection()->GetUnknownFields(fingerprint).empty()
+      || (profile != ExactObjectRouteProfile::ArtifactGeneration && profile != ExactObjectRouteProfile::ManagedSource)
+      || root.empty() || root.size() > 8192) {
+    invalidScope();
+  }
+  const auto catalogBytes = catalog.SerializeAsString();
+  auto route = requireExactObjectRoute({original.provider(), uri, original.object_key(),
+      original.scope_sha256(), catalogBytes, root, profile}, storage, tenant);
+  return ScopedVersionReadLease::openRetained(original, std::move(lease), taskDeadlineEpochMs, until,
+      [&](const auto& receipt) {
+        return openOssReader(receipt.object_key(), receipt.version_id(), receipt.size_bytes(),
+            std::move(route), storage, workerCaBundle);
+      });
+}
+
 void readPrivateOssArtifact(const pb::ArtifactObject& object,
     const pb::CatalogExecutionBinding& catalog, std::string_view generationRoot,
     const pb::ObjectStoreExecutionBinding& storage,
@@ -461,7 +489,6 @@ void readPrivateOssArtifact(const pb::ArtifactObject& object,
     std::span<char> scratch, const std::function<void(std::string_view)>& consume,
     const std::string& workerCaBundle) {
   constexpr uint64_t kMaximumVersionedArtifactBytes = 64ULL * 1024 * 1024;
-  const auto& fingerprint = catalog.configuration_fingerprint();
   const auto& original = object.exact_revision();
   const auto& checksum = object.checksum();
   if (!object.has_exact_revision() || !object.has_checksum()
@@ -472,38 +499,18 @@ void readPrivateOssArtifact(const pb::ArtifactObject& object,
       || !validExactObjectRevisionEnvelope(original) || original.provider() != pb::ExactObjectRevisionRef::PROVIDER_OSS
       || original.size_bytes() == 0 || original.size_bytes() > kMaximumVersionedArtifactBytes
       || object.size_bytes() != original.size_bytes()
-      || !boundedExactObjectField(catalog.catalog_name(), 4096)
-      || !boundedExactObjectField(catalog.connector_provider(), 4096)
-      || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
-      || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
-      || fingerprint.algorithm() != pb::Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
-      || !fingerprint.GetReflection()->GetUnknownFields(fingerprint).empty()
-      || generationRoot.empty() || generationRoot.size() > 8192
       || !lease || !taskDeadlineEpochMs || scratch.empty() || scratch.size() > kExactReadRangeBytes || !consume) {
     invalidScope();
   }
-  const auto catalogBytes = catalog.SerializeAsString();
-  auto route = requireExactObjectRoute({original.provider(), object.opaque_uri(), original.object_key(),
-      original.scope_sha256(), catalogBytes, generationRoot, ExactObjectRouteProfile::ArtifactGeneration},
-      storage, tenant);
-  auto task = lease->exactReadDeadline(taskDeadlineEpochMs);
-  if (!task) throw ScopedRangeReadError(RangeStatus::DEADLINE);
-  const auto taskUntil = task->callDeadline();
-  if (!taskUntil) throw ScopedRangeReadError(RangeStatus::DEADLINE);
-  auto reader = lease->openReader(std::min(until, *taskUntil), [&] {
-    lease->requireReadActive(*task, until);
-    auto opened = openOssReader(original.object_key(), original.version_id(), original.size_bytes(),
-        std::move(route), storage, workerCaBundle);
-    lease->requireReadActive(*task, until);
-    return opened;
-  });
+  auto reader = openPrivateOssRetainedObjectReader(original, object.opaque_uri(), catalog, generationRoot,
+      ExactObjectRouteProfile::ArtifactGeneration, storage, tenant, lease, taskDeadlineEpochMs, until, workerCaBundle);
   copyExactFileRanges({checksum.digest(), original.size_bytes()}, scratch,
       [&](uint64_t offset, std::span<char> window) -> std::string_view {
-        const auto status = lease->readOriginalRange(*reader, original.size_bytes(), *task, offset,
+        const auto status = reader.readAt(offset,
             {reinterpret_cast<uint8_t*>(window.data()), window.size()}, until);
         if (status != RangeStatus::OK) throw ScopedRangeReadError(status);
         return {window.data(), window.size()};
-      }, consume, [&] { lease->requireReadActive(*task, until); });
+      }, consume, [&] { reader.requireActive(until); });
 }
 
 }  // namespace pangrova::resource

@@ -23,6 +23,13 @@ public final class ExactMetadataObjectTransfer {
     private final ObjectLocation location;
     private final Supplier<ObjectStoreAccessorProvider> providers;
 
+    /**
+     * Creates a transfer for the nonempty immutable metadata directory at the exact storage location.
+     *
+     * @param root original provider directory URI
+     * @param location original scoped object location for the directory
+     * @param providers factory of closeable provider owners for individual joined transfers
+     */
     public ExactMetadataObjectTransfer(String root, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> providers) {
         this.location = Objects.requireNonNull(location);

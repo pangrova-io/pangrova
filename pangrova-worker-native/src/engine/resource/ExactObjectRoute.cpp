@@ -41,6 +41,7 @@ std::string_view profileName(ExactObjectRouteProfile profile) {
     case ExactObjectRouteProfile::IcebergWarehouse: return "iceberg-warehouse";
     case ExactObjectRouteProfile::PaimonRetainedSource: return "paimon-retained-source-v1";
     case ExactObjectRouteProfile::ArtifactGeneration: return "artifact-generation-v2";
+    case ExactObjectRouteProfile::ManagedSource: return "managed-source-v2";
   }
   throw std::invalid_argument("Unknown exact object route profile");
 }
