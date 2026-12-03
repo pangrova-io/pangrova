@@ -40,13 +40,14 @@ use crate::{
 };
 
 const PAGE_ROWS: usize = 4096;
-const MAX_FIELDS: usize = 256;
+pub(crate) const MAX_FIELDS: usize = 256;
 const MAX_BASES: usize = 4096;
 const MAX_RECEIPTS: usize = 65_536;
 // Same bounded selection size as the existing private catalog receipt query.
 // A format requirement does not confer an original provider object revision.
-const MAX_PARTITION_REQUIREMENTS: usize = 256;
-const MAX_PARTITION_REQUIREMENT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_PARTITION_REQUIREMENTS: usize = 256;
+pub(crate) const MAX_PARTITION_REQUIREMENT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_input(message.into())
@@ -87,7 +88,7 @@ impl ReadMembership {
         }
     }
 
-    fn require_path(&self, dataset_root: &Path, manifest_path: &Path) -> Result<()> {
+    pub(crate) fn require_path(&self, dataset_root: &Path, manifest_path: &Path) -> Result<()> {
         match self {
             Self::CatalogV1 { id, .. } | Self::CatalogV3 { id, .. } => {
                 if id.len() != 64
@@ -273,7 +274,7 @@ impl SnapshotReadSession {
             || metadata_budget == 0
             || metadata_budget > METADATA_BUDGET
             || decoded_budget == 0
-            || decoded_budget > 64 * 1024 * 1024
+            || decoded_budget > MAX_DECODED_BYTES
             || input.bases.len() > MAX_BASES
             || input.objects.len() > MAX_RECEIPTS
         {
@@ -810,25 +811,49 @@ impl PartitionReader {
     /// hydrated only the original accepted receipts required for that read
     /// unit. Check actual SDK metadata before carrier IO, then freeze it.
     pub(crate) fn into_exact_selection(self) -> Result<SelectedPartitionReader> {
+        self.require_exact_receipts(&self.session.objects.receipts)?;
+        Ok(SelectedPartitionReader { reader: self })
+    }
+
+    /// Hydrate an exclusive, pristine metadata-only reader exactly once.
+    /// Its actual manifest was already opened to determine the projection;
+    /// retaining that same immutable manifest avoids opening it twice.
+    /// No already shared or read session can change its receipt inventory.
+    pub(crate) fn hydrate_exact_selection(
+        mut self,
+        receipts: HashMap<(Option<u32>, Path), ExactObject>,
+    ) -> Result<SelectedPartitionReader> {
+        self.require_exact_receipts(&receipts)?;
+        let session = Arc::get_mut(&mut self.session)
+            .ok_or_else(|| invalid("Metadata reader already shared its accepted session"))?;
+        if !session.objects.receipts.is_empty() || session.stable_rows.get().is_some() {
+            return Err(invalid("Metadata reader already owns an accepted receipt inventory"));
+        }
+        session.objects.receipts = receipts;
+        Ok(SelectedPartitionReader { reader: self })
+    }
+
+    fn require_exact_receipts(
+        &self,
+        receipts: &HashMap<(Option<u32>, Path), ExactObject>,
+    ) -> Result<()> {
         let required = self.required_objects()?;
-        let objects = &self.session.objects;
-        if required.len() != objects.receipts.len() {
+        if required.len() != receipts.len() {
             return Err(invalid(
                 "Partition receipt inventory differs from its exact selected carriers",
             ));
         }
         for object in &required {
-            let receipt = objects.require(object.base, &object.path)?;
-            if object
-                .expected_bytes
-                .is_some_and(|size| size != receipt.size())
-            {
+            let receipt = receipts.get(&(object.base, object.path.clone()))
+                .filter(|receipt| receipt.location() == &object.path)
+                .ok_or_else(|| invalid("Missing original selected object receipt"))?;
+            if object.expected_bytes.is_some_and(|size| size != receipt.size()) {
                 return Err(invalid(
                     "Selected partition receipt size differs from its SDK manifest",
                 ));
             }
         }
-        Ok(SelectedPartitionReader { reader: self })
+        Ok(())
     }
 
     fn fragment(&self) -> &Fragment {

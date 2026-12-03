@@ -65,8 +65,28 @@ df -h "$work"
 # normal library without test-only authority, before the real SDK corpus.
 cargo build --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
-  --no-default-features --features snapshot-reader,staged-writer,schema-project,ordinary-append --lib
+  --no-default-features --features snapshot-reader,staged-writer,schema-project,ordinary-append,native-read-abi --lib
+export PANGROVA_LANCE_MODERN_READ_ABI_FIXTURE_ROOT="$work/modern-read-abi"
 cargo test --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
-  --features schema-fixtures,transaction-compatibility -- --test-threads=1
+  --features schema-fixtures,transaction-compatibility,native-read-abi -- --test-threads=1
+
+# Link only this official SDK15 static library into an ordinary C++ consumer.
+# The same genuine prepared manifest and original files were produced by the
+# Rust ABI round trip above. Use the official Arrow C header from the pinned
+# wheel; no Arrow C++/legacy Rust library is linked.
+CARGO_TERM_COLOR=never cargo rustc --locked --jobs 1 --target "$host" \
+  --manifest-path "$fixture/Cargo.toml" --no-default-features \
+  --features snapshot-reader,staged-writer,schema-project,ordinary-append,native-read-abi \
+  --lib --crate-type staticlib -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
+archive="$CARGO_TARGET_DIR/$host/debug/libpangrova_lance_modern_catalog_proof.a"
+test -f "$archive"
+link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
+test -n "$link_flags"
+read -r -a native_libs <<< "$link_flags"
+arrow_include="$("$modern" -c 'import pyarrow; print(pyarrow.get_include())')"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
+  -I "$sdk_tests/../include" -I "$arrow_include" \
+  "$fixture/modern_read_abi_probe.cc" "$archive" "${native_libs[@]}" -o "$work/modern-read-abi-probe"
+"$work/modern-read-abi-probe" "$PANGROVA_LANCE_MODERN_READ_ABI_FIXTURE_ROOT/read-unit.txt"
 "$legacy" "$fixture/physical_fixtures.py" verify-reverse "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"

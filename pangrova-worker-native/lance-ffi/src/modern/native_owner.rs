@@ -5,18 +5,18 @@
 use super::*;
 use std::ffi::c_void;
 
-type StatCall = unsafe extern "C" fn(*mut c_void, *mut LanceCObjectStat) -> i32;
-type ReadCall = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i32;
-type OwnerCall = unsafe extern "C" fn(*mut c_void);
+pub(crate) type StatCall = unsafe extern "C" fn(*mut c_void, *mut LanceCObjectStat) -> i32;
+pub(crate) type ReadCall = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i32;
+pub(crate) type OwnerCall = unsafe extern "C" fn(*mut c_void);
 
 #[repr(C)]
-struct LanceCObjectStat {
-    size: u64,
-    last_modified_seconds: i64,
-    version_len: u32,
-    etag_len: u32,
-    version: [u8; 1024],
-    etag: [u8; 4096],
+pub(crate) struct LanceCObjectStat {
+    pub(crate) size: u64,
+    pub(crate) last_modified_seconds: i64,
+    pub(crate) version_len: u32,
+    pub(crate) etag_len: u32,
+    pub(crate) version: [u8; 1024],
+    pub(crate) etag: [u8; 4096],
 }
 
 impl Default for LanceCObjectStat {
@@ -37,11 +37,25 @@ impl Default for LanceCObjectStat {
 /// context is the close callback after every retained invocation joins.
 #[repr(C)]
 pub(crate) struct LanceCJoinedReadOwner {
-    owner: *mut c_void,
-    stat: Option<StatCall>,
-    read: Option<ReadCall>,
-    cancel: Option<OwnerCall>,
-    close: Option<OwnerCall>,
+    pub(crate) owner: *mut c_void,
+    pub(crate) stat: Option<StatCall>,
+    pub(crate) read: Option<ReadCall>,
+    pub(crate) cancel: Option<OwnerCall>,
+    pub(crate) close: Option<OwnerCall>,
+}
+
+impl LanceCJoinedReadOwner {
+    /// A mutable ABI slot transfers its context exactly once. Empty slots
+    /// tell the caller which contexts were consumed, including failed opens.
+    pub(crate) fn take_slot(&mut self) -> Self {
+        std::mem::replace(self, Self {
+            owner: std::ptr::null_mut(),
+            stat: None,
+            read: None,
+            cancel: None,
+            close: None,
+        })
+    }
 }
 
 struct CallbackLease {

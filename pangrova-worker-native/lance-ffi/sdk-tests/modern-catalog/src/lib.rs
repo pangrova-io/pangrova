@@ -66,6 +66,9 @@ mod arrow_fence_v3_tests;
 #[cfg(feature = "snapshot-reader")]
 #[path = "../../../src/modern_read.rs"]
 mod modern_read;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/modern_read_ffi.rs"]
+mod modern_read_ffi;
 #[cfg(feature = "arrow-fence")]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;
