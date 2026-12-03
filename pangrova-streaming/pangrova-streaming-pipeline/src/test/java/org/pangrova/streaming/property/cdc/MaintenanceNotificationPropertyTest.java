@@ -14,13 +14,11 @@ import org.pangrova.streaming.api.checkpoint.*;
 import org.pangrova.streaming.api.source.*;
 import org.pangrova.streaming.api.watermark.*;
 import org.pangrova.streaming.cdc.*;
-import org.pangrova.streaming.maintenance.*;
 import org.pangrova.streaming.watermark.WatermarkTracker;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -31,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Validates: Requirements 14.1, 14.3</p>
  *
- * <p>Verifies that MaintenanceScheduler.onWriteComplete is called after each
+ * <p>Verifies that CdcWriteCompletionListener.onWriteComplete is called after each
  * successful batch write by the CdcPipelineLoop.</p>
  */
 class MaintenanceNotificationPropertyTest {
@@ -42,14 +40,14 @@ class MaintenanceNotificationPropertyTest {
     /**
      * Validates: Requirements 14.1, 14.3
      *
-     * For N successful batch writes, MaintenanceScheduler.onWriteComplete
+     * For N successful batch writes, CdcWriteCompletionListener.onWriteComplete
      * is called exactly N times with the correct table name.
      */
     @Property(tries = 10)
     void maintenanceNotifiedOncePerSuccessfulWrite(
             @ForAll @IntRange(min = 1, max = 10) int batchCount) {
 
-        NotifyingMaintenanceScheduler maintenance = new NotifyingMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         SimpleWriteSink writeSink = new SimpleWriteSink();
 
         CdcPipelineConfig config = new CdcPipelineConfig(
@@ -96,7 +94,7 @@ class MaintenanceNotificationPropertyTest {
     void maintenanceReceivesValidWriteResult(
             @ForAll @IntRange(min = 1, max = 5) int batchCount) {
 
-        NotifyingMaintenanceScheduler maintenance = new NotifyingMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         SimpleWriteSink writeSink = new SimpleWriteSink();
 
         CdcPipelineConfig config = new CdcPipelineConfig(
@@ -138,14 +136,14 @@ class MaintenanceNotificationPropertyTest {
     /**
      * Validates: Requirements 14.1
      *
-     * When a write fails, MaintenanceScheduler.onWriteComplete is NOT called
+     * When a write fails, CdcWriteCompletionListener.onWriteComplete is NOT called
      * for that failed batch.
      */
     @Property(tries = 10)
     void noMaintenanceNotificationOnWriteFailure(
             @ForAll @IntRange(min = 1, max = 5) int batchCount) {
 
-        NotifyingMaintenanceScheduler maintenance = new NotifyingMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         FailingWriteSink writeSink = new FailingWriteSink();
 
         CdcPipelineConfig config = new CdcPipelineConfig(
@@ -178,11 +176,9 @@ class MaintenanceNotificationPropertyTest {
 
     // --- Fakes ---
 
-    static class NotifyingMaintenanceScheduler extends MaintenanceScheduler {
+    static class RecordingWriteCompletionListener implements CdcWriteCompletionListener {
         final List<String> notifiedTables = new CopyOnWriteArrayList<>();
         final List<WriteResult> notifiedResults = new CopyOnWriteArrayList<>();
-
-        NotifyingMaintenanceScheduler() { super(new StubSpi(), MaintenanceConfig.defaults()); }
 
         @Override
         public void onWriteComplete(String tableName, WriteResult result) {
@@ -246,18 +242,4 @@ class MaintenanceNotificationPropertyTest {
         @Override public Optional<Instant> load(String t) { return Optional.empty(); }
     }
 
-    static class StubSpi implements TableMaintenance {
-        @Override public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0L));
-        }
-        @Override public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0L));
-        }
-        @Override public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
-        }
-        @Override public MaintenanceStatus getMaintenanceStatus(String t) {
-            return MaintenanceStatus.unavailable(t);
-        }
-    }
 }

@@ -12,7 +12,7 @@
 
     <artifactId>pangrova-streaming-pipeline</artifactId>
     <name>Pangrova Streaming Pipeline</name>
-    <description>Streaming domain flow, CDC pipeline, commit protocol, maintenance, watermark and scheduling</description>
+    <description>Streaming domain flow, CDC pipeline, commit protocol and watermark processing</description>
 
     <properties>
         <module.name>org.pangrova.streaming.pipeline</module.name>

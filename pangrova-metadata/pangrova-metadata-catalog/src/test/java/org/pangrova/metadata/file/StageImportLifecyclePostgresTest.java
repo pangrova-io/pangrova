@@ -1,5 +1,6 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 import org.pangrova.persistence.file.api.enums.StageImportTerminal;
 import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import org.pangrova.common.enums.StagePublicationMode;
@@ -795,7 +796,7 @@ class StageImportLifecyclePostgresTest {
     }
 
     /** Separate fixture authority, not a production source/commit provider. */
-    private static final class CurrentAuthority implements JdbcStageImportStore.CurrentAuthority {
+    private static final class CurrentAuthority implements StageImportTransactionAuthority {
         private boolean allowed = true;
         private boolean verified;
         private boolean joined;

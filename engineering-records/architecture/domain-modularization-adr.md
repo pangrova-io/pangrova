@@ -40,18 +40,24 @@ unimplemented targets must not be written as current state.
   `org.pangrova.common.client` organizes shared contracts by query, result,
   metadata, session, version, and error. Result endpoints and protocol values
   belong to result, and Common does not depend on Transport.
+  The HTTP SDK owns endpoint-pool and failover configuration in
+  `org.pangrova.client.http.session.ConnectionPoolConfig`; the JDBC driver
+  consumes it through its existing HTTP SDK dependency. The REST retry policy
+  remains in Common's session package.
 - Common's `org.pangrova.common.json` exclusively owns the JSON mapper, persistence
   encoding, and pure-JDK string escaping. Jackson databind and JSR-310 are optional
   dependencies in Common; artifacts that call the mapper declare the required
   dependencies explicitly, and client DTOs depend only on Jackson annotations.
   The HTTP SDK owns real REST requests, credentials, and retries; Transport Client
-  owns result transport and Arrow decoding. The CLI consumes QueryClient directly,
+  owns result transport and Arrow decoding, not engine Page serialization. It
+  does not directly depend on Batch or Types; Protocol still carries them
+  transitively. The CLI consumes QueryClient directly,
   and the HTTP classes implement that interface.
 - QueryId and ExecutionAnchor identify cross-protocol queries and cross-query/
   background-task execution ownership, respectively, and belong to Execution API.
   Query publishes lifecycle, audit, and journal point-lookup contracts. Pre-submission
   validation and binding that depend on concrete task requests, generated-column
-  protocols, and Native runtime capability are implemented by Execution Binding.
+  protocols, and Native runtime capability are implemented by Execution Context.
 - Table publishes the operations required by ownership, statistics, maintenance,
   and governance binding. Table Persistence API independently owns backend
   factories and a set of repository instances belonging to the same authority.
@@ -104,7 +110,7 @@ unimplemented targets must not be written as current state.
   drain are recorded separately; one completion flag does not replace them.
 - All query writes share Query API's WriteAuthorityRequest / WriteAuthorityResolver;
   ordinary writes and generated-column writes both validate the real current
-  authority receipt through Execution Binding's WriteAuthorityAdmission before
+  authority receipt through Execution Context's WriteAuthorityAdmission before
   allocation. Server fixes the authority implementation at construction time and
   cannot replace it through a runtime setter; writes are explicitly rejected when
   it is not configured. The generated-column Catalog property codec belongs to
@@ -141,7 +147,7 @@ unimplemented targets must not be written as current state.
   capability wire identity.
 - Query API holds query sessions and DAG terminal notifications; QueryExecutionScope,
   which binds live/durable authority, wire write configuration, and retrieval
-  intent, belongs to Execution Binding and does not depend on the Coordinator
+  intent, belongs to Execution Context and does not depend on the Coordinator
   scheduling entry. Fragment queries receive only the real session, snapshot
   selection, and write mode; serialization receives only column names. Control-plane
   Worker adapters, generated-result reads, and shuffle persistence evidence stay
@@ -153,7 +159,10 @@ unimplemented targets must not be written as current state.
   immutable tracing snapshot. Capture and activation contracts belong to
   Observability API in the same artifact, and Server injects the SDK implementation
   explicitly; Session does not select a provider implicitly, and tenant/property
-  enrichment must preserve all trusted execution fields.
+  enrichment must preserve all trusted execution fields. Provider-neutral
+  QueryTracer belongs to Observability Instrumentation, while Server still
+  selects the actual SDK provider. Coordinator Control consumes provider-neutral
+  instrumentation, not SDK implementation classes.
 - Parser API owns AST and parse/recovery diagnostic contracts; the ANTLR tree,
   mutable position registry, cache, and type-string parsing stay in Core.
   Extensions delegate through API parsers and do not receive implementation
@@ -179,8 +188,11 @@ unimplemented targets must not be written as current state.
   test quota fakes do not become production providers.
 - Metadata owns Catalog deployment, parsing, projection, synchronization, and
   invalidation; Table owns engine table identity, ownership, observation,
-  registration, rename, maintenance, and statistics. External catalogs still own
-  external table facts.
+  registration, rename, maintenance, and statistics. Table owns maintenance policy
+  scheduling, task priorities and result contracts; Streaming only reports completed
+  generic CDC writes through a borrowed typed notification, with unchanged order
+  relative to checkpoint and acknowledgement. Coordinator still owns assembly and
+  leader-gated maintenance scheduling. External catalogs still own external table facts.
 - One fact, state machine, and resource have exactly one authoritative owner.
   Copying state, weakening CAS, fencing, authority checks, atomic commit, or
   failure handling on the grounds of module splitting is forbidden.
@@ -236,6 +248,20 @@ type actually called. HTTP, Flight, JNI, OpenTelemetry, and database transaction
 are named by concrete protocol or capability. Interfaces must explain the origin of
 credentials, caller-visible errors, and resource-release order.
 
+Typed configuration owns its option values, YAML loading and validation. The
+standalone Config artifact uses YAML and logging without importing an internal
+domain or acquiring Common's JSON stack. Process roles declare their actual
+domain dependencies; configuration must not become an incidental carrier for
+those dependencies. Coordinator Control uses its own resilience option loader
+and no Config artifact in production; its native Worker fixture keeps Config at
+test scope while Server Coordinator owns actual process configuration.
+
+Operational policy and recovery composition belongs to Server Coordinator,
+which constructs the RecoveryPlaybook directly. Coordination Control does not
+import Operations or require it in its runtime closure; the Server role declares
+that dependency explicitly. The reusable control plane and the Worker role
+therefore do not acquire the operational policy implementation transitively.
+
 ## Actual Package Boundaries of Flat Domains
 
 Each of these domains publishes one JAR from its root POM.
@@ -246,13 +272,13 @@ domain.
 | Artifact | Responsibilities within the same JAR | Calls across the boundary |
 |---|---|---|
 | Parser | `api.ast` is organized by expression, statement family, and type. `parse/build/format/diagnostic` consume these types. | Callers depend on parse results and AST; ANTLR tree construction details stay inside the implementation. |
-| Batch | `api.block/page/reader` describes data access. `arrow` owns the Arrow representation, stream validation, and value conversion after detaching from buffers. | Callers that only read generic interfaces can load the contracts in an independent classloader. |
+| Batch | `api.block/page/reader` describes data access. `arrow` owns the Arrow representation, stream validation, and value conversion after detaching from buffers. `codec` owns the existing Arrow-free CUSTOM_BINARY page representation. | Callers that only read generic interfaces can load the contracts in an independent classloader. |
 | File | `api.space/profile/authority` describes the read operations required for access. `access/directory` performs authorization and directory management, and `worker` implements delegated access. | PostgreSQL may load the same File JAR, but its source may reference only File's `.api`. Server injects the repository. |
 | Planner | `api.fragment/metadata/statistics` exposes planning inputs and outputs. `analysis/validation/optimization/cost/substrait` analyze, validate, optimize, estimate, and serialize. | Coordinator borrows Planner to prepare plans. Workers read the protocol and need not load Planner. |
 | Query | `api.submission/session/lifecycle/journal` describes sessions, state, and exact receipt lookup. `lifecycle/stage/dispatch/retention` execute business flows. | Query owns state transitions. The Coordinator's takeover path uses the execution lease and, for issued tasks, confirmed Worker exit facts from the persistence backend. |
 | Semantic | `api.identity/version/validation/publication` defines identity, immutable versions, validation results, and publication constraints. `validation` validates definitions. | The backend owns atomic writes of versions and published pointers, and the version contract retains CAS results. |
 | Table | `api.ownership/observation/rename/maintenance/statistics/policy` separates table identity, maintenance operations, and bindings. Implementations organize calls by same-named capability. | Backend transactions and repository selection belong to Persistence and Server. |
-| Worker | `task.state` owns task state constraints, `task.report` owns status reporting and acknowledgement, `execution` executes tasks, and `jni` manages the JNI boundary. | Bootstrap holds the production status-reporting client, and TaskManager borrows it. Failed startup and normal shutdown both release that client after task exit. |
+| Worker | `task.state` owns task state constraints, `task.report` owns status reporting and acknowledgement, `execution` executes tasks, and `jni` manages the JNI boundary. | Bootstrap holds the production status-reporting client, and TaskManager borrows it. Failed startup and normal shutdown both release that client after task exit. Coordinator recovery, scaling and upgrade policies remain with Operations, outside the Worker role dependency closure. |
 
 ## Rationale for the Seven Multi-Artifact Families
 
@@ -264,13 +290,41 @@ dependencies are all considered.
 | Family | Artifact boundaries | Why the boundary is retained |
 |---|---|---|
 | Scheduler | Scheduling contracts, scheduling flow, builtin placement implementation | Query uses placement contracts directly. The scheduling flow needs Query, quotas, and cluster state. Server loads the configured strategy through `WorkerSelectionStrategyFactory`. Only the builtin load-balanced factory ships with the package. |
-| Streaming | CDC and update contracts, streaming runtime, format and write implementations, Worker-JVM mutation backend | Both PostgreSQL and Coordinator consume streaming contracts. The runtime owns recovery, checkpoints, and watermarks. Canal, Debezium, and Maxwell each have service-descriptor entries. The Worker backend consumes the runtime's exact-range ingestor and the Worker task SPI; it never publishes a catalog snapshot. Writer runtime entry points and capabilities are accepted separately. |
+| Streaming | CDC and update contracts, streaming runtime, format and write implementations, Worker-JVM mutation backend | Both PostgreSQL and Coordinator consume streaming contracts. The runtime owns recovery, checkpoints, and watermarks. Canal, Debezium, and Maxwell each have service-descriptor entries. Coordinator and Worker composition roots install the Kafka source and builtin format providers only at runtime; neither role compiles against those implementations. The Worker backend consumes the runtime's exact-range ingestor and the Worker task SPI; it never publishes a catalog snapshot. Writer runtime entry points and capabilities are accepted separately. |
 | Cache | `cache-api`, `cache-memory`, `cache-redis` | Cache API constrains concurrent population by group and entry generation, and the two providers discover and close independently. Metadata borrows the contract to hold rebuildable projections, while Connector Catalog and the PostgreSQL outbox retain their own authority. Server Coordinator's Redis dependency is installed only at runtime. |
-| Metadata | Catalog contracts, Catalog and projection runtime, table projection encoding | `metadata-catalog → persistence-catalog-api → metadata-api`. Catalog PostgreSQL and cross-domain Workflow PostgreSQL need the same table projection encoding, and neither needs to create a Catalog registry. General Jackson configuration belongs to Common. |
+| Metadata | Catalog contracts, Catalog and projection runtime, table projection encoding | `metadata-catalog → persistence-catalog-api → metadata-api`. Catalog PostgreSQL and cross-domain Workflow PostgreSQL need the same table projection encoding, and neither needs to create a Catalog registry. General Jackson configuration belongs to Common. Metadata Catalog uses no Generation runtime or storage ports in production; its shared fixture JAR retains their test-scoped dependencies. Server composes the real providers; the schema migration resource remains runtime. |
 | Materialization | Definition and extension contracts, materialization flow, builtin refresh strategies | `materialization-lifecycle → persistence-materialization-api → materialization-api`. The flow owns attempts and publication order. All three refresh strategies consume the same snapshot input, and results are still published by the same materialization flow. |
-| Indexing | Index contracts, build and lifecycle, query predicate encoding, builtin strategies | `indexing-lifecycle → persistence-indexing-api → indexing-api`. Iceberg and Protocol use the contracts. The build flow owns attempts, and neither strategy factories nor encoders need to create a build coordinator; the builtin artifact registers nine `IndexStrategyProvider` implementations. |
-| Generation | Generation identity and values, shared encoding, commit and publication flow | `generation-workflow → persistence-generation-api → generation-api`. Iceberg, Paimon, Planner, and PostgreSQL all use the encoding directly. The commit and publication flow selects existing generations, binds inputs, and validates commit results. |
-| Execution | Execution identity and deadlines, pre-submission task binding | `execution-binding → generation-api → execution-api`, with another path returning identity contracts through Protocol. Query, persistence, and wire can load identity contracts separately. The other artifact is responsible only for pre-submission task requests, options, splits, authority, and lease binding. |
+| Indexing | Index contracts, build and lifecycle, query predicate encoding, builtin strategies | `indexing-lifecycle → persistence-indexing-api → indexing-api`. Iceberg and Protocol use the contracts. The build flow owns attempts, and neither strategy factories nor encoders need to create a build coordinator; the builtin artifact registers nine `IndexStrategyProvider` implementations. Calcite vector recognition and retrieval-plan selection live in Planner, which consumes Indexing API; Indexing Lifecycle excludes Planner from its production dependency closure. |
+| Generation | Generation identity and values, shared encoding, commit and publication flow | `generation-workflow → persistence-generation-api → generation-api`. Iceberg, Paimon, Planner, and PostgreSQL all use the encoding directly. The commit and publication flow selects existing generations, binds inputs, and validates commit results. The process-local `CurrentGenerationAuthority` read view belongs to Generation API; Execution Context consumes it without depending on Generation or Query Persistence ports. PostgreSQL still establishes and verifies the current authority. |
+| Execution | Execution identity and deadlines, pre-submission task binding | `execution-context → generation-api → execution-api`, with another path returning identity contracts through Protocol. Query, persistence, and wire can load identity contracts separately. The other artifact is responsible only for pre-submission task requests, options, splits, authority, and lease binding. |
+
+Protocol owns canonical execution messages and their schema codecs. Its internal
+compile and runtime contracts do not depend on HTTP, Flight, or Client Transport
+implementations. Protocol tests consume the same contract boundary. Transport and
+process composition select their own adapters without reversing that ownership.
+Transport Client does not import HTTP transport implementation; HTTP Client uses
+Transport Client for results rather than directly importing Protocol.
+
+Format providers depend on Connector API and the applicable shared data contracts,
+not the plugin host. The fixed split factory belongs to Connector API and exposes
+only the split-source contract; the CUSTOM_BINARY page codec belongs to Batch.
+Iceberg and Paimon use both without a Connector Runtime dependency. Lance already
+uses the contract boundary. Plugin loading, lifecycle and shared-class policy
+remain owned by Connector Runtime; the codec implementation remains plugin-local
+while its Page and NativePage parameters preserve host class identity. The
+Coordinator and Worker server composition roots each explicitly install Iceberg,
+Paimon and Lance at runtime. Coordination Control and Worker Core retain only
+test-scoped format providers where their tests require them; their production
+closures do not select a concrete format.
+
+Indexing Lifecycle owns index construction, evaluation, and storage contracts.
+Its production closure excludes Generation Workflow, generation persistence,
+Query, and query persistence. Coordination and the Coordinator assembly declare the generation
+and indexing implementations independently; neither domain acquires the other
+through an implicit production dependency. Backend integration fixtures remain
+test-scoped. Types and Batch remain production dependencies wherever a direct
+test declaration would otherwise shadow Connector API's transitive typed
+metadata and batch contracts on the published artifact's runtime classpath.
 
 Helper code that truly serves a single implementation is maintained in the same
 package as its callers. For process artifacts that already have a set of capability
@@ -649,7 +703,7 @@ the existence of a class or interface must not be used to claim support.
 ## Implemented Execution Base and Shared Encoding Boundaries
 
 `pangrova-execution-api` owns SDK-free task stage/purpose/deadline;
-`pangrova-execution-binding` owns canonical request/option/split binding,
+`pangrova-execution-context` owns canonical request/option/split construction,
 authority context, and exact lease identity. Inputs no longer depend on Planner
 StageNode, and Core does not depend on Coordinator, Worker, or PostgreSQL
 implementations. This boundary does not take over scheduling, authority

@@ -12,8 +12,8 @@
 #include <stdexcept>
 #include <utility>
 
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 #include "google/protobuf/io/coded_stream.h"
 #include "google/protobuf/io/zero_copy_stream_impl_lite.h"
 #include "lance/LanceStorageContext.h"

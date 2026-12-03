@@ -30,7 +30,7 @@ import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
 import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.result.ResultEndpoint;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;

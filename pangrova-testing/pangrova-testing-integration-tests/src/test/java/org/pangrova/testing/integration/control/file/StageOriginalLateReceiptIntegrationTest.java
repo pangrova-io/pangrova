@@ -1,5 +1,8 @@
 package org.pangrova.testing.integration.control.file;
 
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import java.io.ByteArrayInputStream;
@@ -70,7 +73,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.JournalEventContext;
-import org.pangrova.server.coordinator.http.endpoint.file.StageImportCurrentAuthority;
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -534,8 +537,10 @@ class StageOriginalLateReceiptIntegrationTest {
         var fence = new JdbcExecutionTransactionFence();
         var jobs = new JdbcStageImportJobStore(db, fence);
         // Actual production issuance check; the unrelated subject/catalog fixture is never exercised.
-        var real = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                null, null, null, null, null, null, null), db, unusedCatalogs(), destination.revisionScopeSha256(), StagePublicationMode.EXACT_VERSIONED);
+        var current = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
+                null, null, null, null, null, null, null), new JdbcStageImportBaseReader(db),
+                unusedCatalogs(), destination.revisionScopeSha256(), StagePublicationMode.EXACT_VERSIONED);
+        var real = new JdbcStageImportAuthority(current);
         var store = new JdbcStageImportStore(db, fence, new FixtureAuthority(real), destination);
         var target = new StageImportJobStore.Destination("table-uuid",
                 new StageImportRows.Target("catalog", "schema", "table", "file"),
@@ -742,9 +747,11 @@ class StageOriginalLateReceiptIntegrationTest {
 
     static JdbcStageImportStore exactOrchestrationStore(DataSource db, ObjectLocation destination,
             ManagedFileCapabilityKeyring keys) {
-        var real = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                null, null, null, null, null, null, null), db, unusedCatalogs(), destination.revisionScopeSha256(),
+        var current = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
+                null, null, null, null, null, null, null), new JdbcStageImportBaseReader(db),
+                unusedCatalogs(), destination.revisionScopeSha256(),
                 StagePublicationMode.EXACT_VERSIONED);
+        var real = new JdbcStageImportAuthority(current);
         return new JdbcStageImportStore(db, new JdbcExecutionTransactionFence(), new FixtureAuthority(real, keys),
                 destination);
     }
@@ -756,13 +763,13 @@ class StageOriginalLateReceiptIntegrationTest {
     }
 
     /** Existing Stage current-authority interface with explicit isolated actor/exit fixtures; no public producer. */
-    private static final class FixtureAuthority implements JdbcStageImportStore.CurrentAuthority {
-        private final StageImportCurrentAuthority issuance;
+    private static final class FixtureAuthority implements StageImportTransactionAuthority {
+        private final JdbcStageImportAuthority issuance;
         private final ManagedFileCapabilityKeyring exactKeys;
 
         FixtureAuthority() { this(null); }
-        FixtureAuthority(StageImportCurrentAuthority issuance) { this(issuance, null); }
-        FixtureAuthority(StageImportCurrentAuthority issuance, ManagedFileCapabilityKeyring exactKeys) {
+        FixtureAuthority(JdbcStageImportAuthority issuance) { this(issuance, null); }
+        FixtureAuthority(JdbcStageImportAuthority issuance, ManagedFileCapabilityKeyring exactKeys) {
             this.issuance = issuance;
             this.exactKeys = exactKeys;
         }

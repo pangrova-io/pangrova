@@ -68,7 +68,8 @@
             <scope>test</scope>
         </dependency>
 
-        <!-- Keep the Flight transport and IPC implementation in the attached executable. -->
+        <!-- Transport Client owns Arrow execution. Keep Flight and IPC available in the
+             attached executable; test scope would shadow the production dependencies. -->
         <dependency>
             <groupId>org.apache.arrow</groupId>
             <artifactId>flight-core</artifactId>

@@ -64,6 +64,33 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void coordinatorCoreDoesNotCarryProcessConfigurationAtRuntime() {
+        String control = "pangrova-coordination-control";
+        String config = "pangrova-config";
+        assertThat(MODEL.pomDependencies(control)).containsEntry(config, "test");
+        assertThat(MODEL.imports(control).get("main")).doesNotContain(config);
+        assertThat(MODEL.policies().get(control).forbiddenImports()).contains(config);
+        assertProductionClosureExcludes(control, Set.of(config));
+        assertThat(MODEL.pomDependencies("pangrova-server-coordinator")).containsEntry(config, "compile");
+    }
+
+    @Test
+    void typedConfigurationHasNoInternalModuleDependencies() {
+        String config = "pangrova-config";
+        assertThat(MODEL.pomDependencies(config)).isEmpty();
+        assertThat(MODEL.imports(config).get("main")).isEmpty();
+        assertThat(MODEL.imports(config).get("test")).isEmpty();
+    }
+
+    @Test
+    void providerNeutralQueryTracingDoesNotRequireObservabilitySdkAtRuntime() {
+        String sdk = "pangrova-observability-sdk";
+        assertThat(MODEL.pomDependencies("pangrova-coordination-control")).containsEntry(sdk, "test");
+        assertProductionClosureExcludes("pangrova-coordination-control", Set.of(sdk));
+        assertProductionClosureExcludes("pangrova-observability-instrumentation", Set.of(sdk));
+    }
+
+    @Test
     void shuffleProvidersAndServiceProductionClosuresExcludeEngineCoreAndProcessAssembly() {
         Set<String> forbidden = Set.of("pangrova-shuffle-exchange", "pangrova-worker",
                 "pangrova-coordination-control", "pangrova-server-coordinator", "pangrova-testing-kit",
@@ -93,6 +120,57 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void stageImportSelectionUsesWorkflowApiWithoutCouplingFilePersistence() {
+        assertThat(MODEL.pomDependencies("pangrova-persistence-file-api"))
+                .doesNotContainKeys("pangrova-table", "pangrova-persistence-workflow-api",
+                        "pangrova-persistence-workflow-postgresql");
+        Set<String> crossDomain = Set.of("pangrova-table", "pangrova-persistence-workflow-api",
+                "pangrova-persistence-workflow-postgresql");
+        assertProductionClosureExcludes("pangrova-persistence-file-api", crossDomain);
+        assertProductionClosureExcludes("pangrova-persistence-file-postgresql", crossDomain);
+        assertThat(MODEL.pomDependencies("pangrova-persistence-file-postgresql"))
+                .containsEntry("pangrova-persistence-file-api", "compile")
+                .doesNotContainKeys("pangrova-persistence-workflow-api", "pangrova-persistence-workflow-postgresql");
+        assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-api"))
+                .containsEntry("pangrova-file", "compile")
+                .containsEntry("pangrova-persistence-file-api", "compile")
+                .containsEntry("pangrova-table", "compile");
+        assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-postgresql"))
+                .containsEntry("pangrova-persistence-file-api", "compile")
+                .doesNotContainKeys("pangrova-persistence-file-postgresql", "pangrova-coordination-control",
+                        "pangrova-server-coordinator");
+        assertThat(MODEL.pomDependencies("pangrova-coordination-control"))
+                .containsEntry("pangrova-persistence-workflow-api", "compile")
+                .containsEntry("pangrova-persistence-workflow-postgresql", "test");
+        assertThat(MODEL.imports("pangrova-coordination-control").get("main"))
+                .doesNotContain("pangrova-persistence-workflow-postgresql");
+    }
+
+    @Test
+    void metadataCatalogProductionClosureExcludesGenerationAndIndexingFixtureDependencies() {
+        String catalog = "pangrova-metadata-catalog";
+        Set<String> fixtureDependencies = Set.of("pangrova-security-codec", "pangrova-generation-api",
+                "pangrova-persistence-jdbc-api", "pangrova-persistence-query-api", "pangrova-generation-codec",
+                "pangrova-persistence-jdbc-support", "pangrova-persistence-generation-api", "pangrova-generation-workflow");
+        for (String fixture : fixtureDependencies) {
+            assertThat(MODEL.pomDependencies(catalog)).containsEntry(fixture, "test");
+        }
+        assertThat(MODEL.pomDependencies(catalog)).doesNotContainKey("pangrova-indexing-api")
+                .containsEntry("pangrova-schema-migrations", "runtime");
+        // Query persistence remains reachable through Governance Runtime; it is not a direct catalog contract.
+        assertProductionClosureExcludes(catalog, Set.of("pangrova-function-api", "pangrova-generation-api",
+                "pangrova-generation-codec", "pangrova-generation-workflow", "pangrova-indexing-api",
+                "pangrova-persistence-generation-api", "pangrova-persistence-jdbc-api", "pangrova-persistence-jdbc-support",
+                "pangrova-protocol", "pangrova-security-codec", "pangrova-shuffle-api"));
+    }
+
+    @Test
+    void executionContextProductionClosureExcludesGenerationAndQueryPersistencePorts() {
+        assertProductionClosureExcludes("pangrova-execution-context",
+                Set.of("pangrova-persistence-generation-api", "pangrova-persistence-query-api"));
+    }
+
+    @Test
     void queryProductionClosureExcludesBackendsAndProcessAssembly() {
         Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
                 "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
@@ -118,7 +196,22 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void tableAndStreamingProductionClosuresKeepMaintenanceOwnershipSeparate() {
+        assertProductionClosureExcludes("pangrova-table",
+                Set.of("pangrova-streaming-api", "pangrova-streaming-pipeline", "pangrova-streaming-worker"));
+        for (String artifact : List.of("pangrova-streaming-pipeline", "pangrova-streaming-worker")) {
+            assertProductionClosureExcludes(artifact, Set.of("pangrova-table"));
+        }
+    }
+
+    @Test
     void indexingApiProductionClosureExcludesImplementations() {
+        // Direct test scope would shadow the Connector API's typed production contract.
+        assertThat(MODEL.pomDependencies("pangrova-indexing-api"))
+                .containsEntry("pangrova-types", "compile")
+                .containsEntry("pangrova-batch", "compile");
+        assertThat(MODEL.pomDependencies("pangrova-indexing-lifecycle"))
+                .containsEntry("pangrova-types", "compile");
         Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
                 "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
                 "pangrova-persistence-file-postgresql",
@@ -132,7 +225,10 @@ class ModuleDependencyPropertyTest {
     @Test
     void indexingImplementationBoundariesExcludeReverseDependencies() {
         Map<String, Set<String>> boundaries = Map.of(
-                "pangrova-indexing-lifecycle", Set.of("pangrova-indexing-strategies-builtin"),
+                "pangrova-indexing-lifecycle", Set.of("pangrova-indexing-strategies-builtin", "pangrova-planner",
+                        "pangrova-generation-workflow", "pangrova-persistence-generation-api",
+                        "pangrova-query", "pangrova-persistence-query-api"),
+                "pangrova-planner", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-codec", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-strategies-builtin", Set.of("pangrova-indexing-lifecycle",
                         "pangrova-planner", "pangrova-coordination-control", "pangrova-worker"));
@@ -214,13 +310,114 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
-    void workerProductionClosureExcludesCoordinatorAndPlanner() {
-        Set<String> forbidden = Set.of("pangrova-server-coordinator", "pangrova-coordination-control", "pangrova-planner");
+    void formatProvidersExcludeConnectorPluginRuntime() {
+        Set<String> forbidden = Set.of("pangrova-connector-runtime");
+        for (String format : List.of("pangrova-connector-iceberg", "pangrova-connector-paimon",
+                "pangrova-connector-lance")) {
+            assertThat(MODEL.imports(format).get("main")).doesNotContainAnyElementsOf(forbidden);
+            assertProductionClosureExcludes(format, forbidden);
+        }
+    }
+
+    @Test
+    void operationalPoliciesAreAssembledByServerNotCoordinationCore() {
+        String core = "pangrova-coordination-control";
+        String server = "pangrova-server-coordinator";
+        String operations = "pangrova-operations";
+        assertThat(MODEL.imports(core).get("main")).doesNotContain(operations);
+        assertProductionClosureExcludes(core, Set.of(operations));
+        assertThat(MODEL.pomDependencies(server)).containsEntry(operations, "compile");
+        assertThat(MODEL.imports(server).get("main")).contains(operations);
+    }
+
+    @Test
+    void workerProductionClosureExcludesCoordinatorPlannerAndOperationalPolicies() {
+        Set<String> forbidden = Set.of("pangrova-server-coordinator", "pangrova-coordination-control",
+                "pangrova-planner", "pangrova-operations");
         assertProductionClosureExcludes("pangrova-worker", forbidden);
         assertProductionClosureExcludes("pangrova-server-worker", forbidden);
     }
 
+    @Test
+    void aiConfigurationAndWorkerRolesExcludeAiControlState() {
+        assertThat(MODEL.pomDependencies("pangrova-ai-config").entrySet().stream()
+                .filter(dependency -> !dependency.getValue().equals("test"))
+                .map(Map.Entry::getKey).toList())
+                .containsExactlyInAnyOrder("pangrova-ai-api", "pangrova-common");
+        assertProductionClosureExcludes("pangrova-ai-config", Set.of("pangrova-ai-control",
+                "pangrova-persistence-ai-postgresql", "pangrova-protocol", "pangrova-ai-worker",
+                "pangrova-worker", "pangrova-ai-http", "pangrova-ai-openai", "pangrova-ai-qwen"));
+
+        Set<String> stateArtifacts = Set.of("pangrova-ai-control", "pangrova-persistence-ai-postgresql");
+        for (String role : List.of("pangrova-worker", "pangrova-ai-worker", "pangrova-server-worker")) {
+            assertProductionClosureExcludes(role, stateArtifacts);
+        }
+    }
+
+    @Test
+    void formatProvidersAreInstalledByServerRolesNotEngineCores() {
+        Set<String> providers = Set.of("pangrova-connector-iceberg", "pangrova-connector-paimon",
+                "pangrova-connector-lance");
+        for (String core : List.of("pangrova-coordination-control", "pangrova-worker")) {
+            assertThat(MODEL.pomDependencies(core)).containsEntry("pangrova-connector-lance", "test");
+            assertThat(MODEL.imports(core).get("main")).doesNotContainAnyElementsOf(providers);
+            assertProductionClosureExcludes(core, providers);
+        }
+        for (String role : List.of("pangrova-server-worker", "pangrova-server-coordinator")) {
+            for (String provider : providers) {
+                assertThat(MODEL.pomDependencies(role)).containsEntry(provider, "runtime");
+            }
+            assertThat(MODEL.imports(role).get("main")).doesNotContainAnyElementsOf(providers);
+            assertDeclaredClosureExcludes(role, providers, Set.of("compile", "provided"));
+        }
+        assertDeclaredClosureExcludes("pangrova-standalone", providers, Set.of("compile", "provided"));
+    }
+
+    @Test
+    void cdcProvidersRemainRuntimePluginsOfServerRoles() {
+        Set<String> providers = Set.of("pangrova-streaming-source-kafka", "pangrova-streaming-formats-builtin");
+        for (String role : List.of("pangrova-server-worker", "pangrova-server-coordinator")) {
+            assertThat(MODEL.pomDependencies(role))
+                    .containsEntry("pangrova-streaming-api", "compile")
+                    .containsEntry("pangrova-streaming-source-kafka", "runtime")
+                    .containsEntry("pangrova-streaming-formats-builtin", "runtime");
+            assertThat(MODEL.imports(role).get("main")).doesNotContainAnyElementsOf(providers);
+            assertDeclaredClosureExcludes(role, providers, Set.of("compile", "provided"));
+        }
+        assertDeclaredClosureExcludes("pangrova-standalone", providers, Set.of("compile", "provided"));
+    }
+
+    @Test
+    void workerFilesystemProvidersRemainRuntimePlugins() {
+        Set<String> providers = Set.of("pangrova-filesystem-s3", "pangrova-filesystem-oss",
+                "pangrova-filesystem-local");
+        for (String role : List.of("pangrova-worker", "pangrova-server-worker")) {
+            assertThat(MODEL.pomDependencies(role))
+                    .containsEntry("pangrova-filesystem-api", "compile")
+                    .containsEntry("pangrova-filesystem-s3", "runtime")
+                    .containsEntry("pangrova-filesystem-oss", "runtime");
+            assertThat(MODEL.imports(role).get("main")).doesNotContainAnyElementsOf(providers);
+            assertDeclaredClosureExcludes(role, providers, Set.of("compile", "provided"));
+        }
+        assertDeclaredClosureExcludes("pangrova-ai-worker", providers, Set.of("compile", "provided"));
+
+        Element workerPom = parseXml(ROOT.resolve("pangrova-worker/pom.xml")).getDocumentElement();
+        for (Element dependencies : childElements(workerPom, "dependencies")) {
+            for (Element dependency : childElements(dependencies, "dependency")) {
+                if (!"test".equals(childText(dependency, "scope"))) {
+                    assertThat(childText(dependency, "groupId"))
+                            .as("Filesystem provider SDKs belong in the installed provider artifact")
+                            .isNotIn("software.amazon.awssdk", "com.aliyun", "com.aliyun.oss");
+                }
+            }
+        }
+    }
+
     private static void assertProductionClosureExcludes(String root, Set<String> forbidden) {
+        assertDeclaredClosureExcludes(root, forbidden, Set.of("compile", "runtime"));
+    }
+
+    private static void assertDeclaredClosureExcludes(String root, Set<String> forbidden, Set<String> includedScopes) {
         var pending = new ArrayDeque<List<String>>();
         var visited = new HashSet<String>();
         pending.add(List.of(root));
@@ -230,16 +427,60 @@ class ModuleDependencyPropertyTest {
             if (!visited.add(artifact)) {
                 continue;
             }
-            assertThat(forbidden).as("Production dependency path: %s", path).doesNotContain(artifact);
+            assertThat(forbidden).as("Dependency path %s for scopes %s", path, includedScopes)
+                    .doesNotContain(artifact);
             Policy policy = MODEL.policies().get(artifact);
             assertThat(policy).as("Production artifact %s has an owner", artifact).isNotNull();
             MODEL.pomDependencies(artifact).forEach((target, scope) -> {
-                if (scope.equals("compile") || scope.equals("runtime")) {
+                if (includedScopes.contains(scope)) {
                     var next = new ArrayList<>(path);
                     next.add(target);
                     pending.addLast(next);
                 }
             });
+        }
+    }
+
+    @Test
+    void canonicalProtocolOwnsContractsWithoutTransportImplementations() {
+        String protocol = "pangrova-protocol";
+        Set<String> transports = Set.of("pangrova-transport-http", "pangrova-transport-flight",
+                "pangrova-transport-client");
+        var policy = MODEL.policies().get(protocol);
+        assertThat(policy.allowedImports()).doesNotContainAnyElementsOf(transports);
+        assertThat(policy.forbiddenImports()).containsAll(transports);
+        assertThat(MODEL.pomDependencies(protocol).keySet()).doesNotContainAnyElementsOf(transports);
+        for (String scope : List.of("main", "test")) {
+            assertThat(MODEL.imports(protocol).get(scope)).doesNotContainAnyElementsOf(transports);
+        }
+        assertProductionClosureExcludes(protocol, transports);
+    }
+
+    @Test
+    void clientTransportAndHttpSdkKeepTheirDirectOwnerBoundaries() {
+        Map<String, String> boundaries = Map.of("pangrova-transport-client", "pangrova-transport-http",
+                "pangrova-client-http", "pangrova-protocol");
+        boundaries.forEach((source, target) -> {
+            var policy = MODEL.policies().get(source);
+            assertThat(policy.allowedImports()).doesNotContain(target);
+            assertThat(policy.forbiddenImports()).contains(target);
+            assertThat(MODEL.pomDependencies(source)).doesNotContainKey(target);
+            for (String scope : List.of("main", "test")) {
+                assertThat(MODEL.imports(source).get(scope)).doesNotContain(target);
+            }
+        });
+        // Result decoding still needs the canonical Protocol contracts through Transport Client.
+        assertThat(MODEL.pomDependencies("pangrova-transport-client"))
+                .containsEntry("pangrova-protocol", "compile");
+    }
+
+    @Test
+    void transportClientDoesNotDirectlyDependOnEnginePagesOrTypes() {
+        String transport = "pangrova-transport-client";
+        Set<String> engineArtifacts = Set.of("pangrova-batch", "pangrova-types");
+        assertThat(MODEL.pomDependencies(transport).keySet()).doesNotContainAnyElementsOf(engineArtifacts);
+        for (String scope : List.of("main", "test")) {
+            assertThat(MODEL.imports(transport).get(scope)).doesNotContainAnyElementsOf(engineArtifacts);
         }
     }
 

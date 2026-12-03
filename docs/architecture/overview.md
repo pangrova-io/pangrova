@@ -147,6 +147,14 @@ in `pangrova-indexing-api`, AI in `pangrova-ai-api`, and admission/placement in
 `pangrova-scheduler-api`'s `.api` packages. Production callers and bootstrap wiring
 determine which providers are active. Not every contract is discovered through
 `ServiceLoader`; `.pangrova/modules.yaml` records the registered providers.
+AI model configuration and installed provider discovery live in
+`pangrova-ai-config`, separate from the pure API and control-plane data
+catalogue. The Worker consumes that configuration boundary without importing
+the AI control implementation; installed provider factories remain optional
+runtime plugins. Worker compiles against `pangrova-filesystem-api`; S3 and OSS
+are peer runtime providers discovered through the same SPI. Their SDKs are owned
+by the provider artifacts, and installed providers do not by themselves prove
+every storage operation is qualified.
 
 The former central `pangrova-spi` artifact and namespace have been removed.
 Indexing API owns both calling contracts and extension interfaces. Descriptor
@@ -234,7 +242,7 @@ This is a selected ownership map, not a fixed count of Maven reactor modules.
 | Shared contracts/configuration | `pangrova-protocol`, `pangrova-common`, `pangrova-config`, `pangrova-types`, `pangrova-batch` |
 | Parsing and planning | `pangrova-parser`, `pangrova-planner` |
 | Coordination and metadata | `pangrova-coordination/pangrova-coordination-control`, `pangrova-metadata/pangrova-metadata-catalog` |
-| Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-persistence/pangrova-persistence-generation-api` / `pangrova-persistence-generation-postgresql`, with borrowed-connection ports in `pangrova-persistence/pangrova-persistence-jdbc-api` (authority/publication adapters still reside in Metadata) |
+| Query and durable generation contracts/runtime | `pangrova-query`; `pangrova-generation` contains API, codec and core leaves; immutable generation values belong to Generation API, wire layouts/encoding to Codec, and storage contracts and PostgreSQL implementations live in `pangrova-persistence/pangrova-persistence-generation-api` / `pangrova-persistence-generation-postgresql`, with borrowed-connection ports in `pangrova-persistence/pangrova-persistence-jdbc-api` (cross-domain transaction providers live in Workflow PostgreSQL, publication stores in Generation PostgreSQL, and Server composes them) |
 | Execution | `pangrova-worker`, `pangrova-worker-native`, `pangrova-shuffle`, `pangrova-transport` |
 | Connectors | `pangrova-connector/pangrova-connector-api` (API/SPI), `pangrova-connector/pangrova-connector-runtime`, `pangrova-connector-{iceberg,paimon,lance}` providers |
 | Platform services | Security API/Core, PostgreSQL/Tenant-memory persistence, and authentication/policy/secret/KMS Providers, `pangrova-operations`, `pangrova-governance`, `pangrova-streaming`, `pangrova-observability`, `pangrova-indexing` |
@@ -249,7 +257,7 @@ permitted access across modules and the Java/Native boundary; a dependency graph
 sketch is not a substitute for those rules. Coordinator production dependencies
 exclude the Worker JAR and JNI. The shared result address lives in Common.
 Client HTTP owns REST requests and authentication. Transport Client fetches and
-decodes result batches, and Transport Flight serves results. Execution Core
+decodes result batches, and Transport Flight serves results. Execution Context
 retains task dispatch outcomes with their exact Protocol shuffle descriptors. Scheduler-facing Query/Task adapters borrow
 the authoritative registries and are explicitly composed by Server Coordinator.
 
