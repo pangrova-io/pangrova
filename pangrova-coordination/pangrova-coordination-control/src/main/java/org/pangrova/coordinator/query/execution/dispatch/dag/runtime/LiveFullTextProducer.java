@@ -3,7 +3,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.runtime;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.execution.stage.QueryExecutionScope;
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
+import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.execution.stage.enums.RetrievalSourceKind;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;

@@ -1,7 +1,7 @@
 package org.pangrova.client.http;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 
 import java.net.http.HttpClient;
 import java.util.concurrent.ExecutorService;

@@ -30,6 +30,13 @@ sidebar_label: "Streaming & CDC"
 > the streaming bootstrap; it does not own a second registration, scheduler or
 > offset/watermark store.
 
+Both Coordinator and Worker composition roots install the Kafka source and builtin
+Canal, Debezium, and Maxwell JSON decoders as runtime SPI providers. When CDC is
+configured for that role, startup discovers their factories through the same
+streaming registries; role compilation
+uses the streaming contracts and pipeline, not concrete source or format classes.
+This packaging boundary does not add a format or qualify a new ingestion path.
+
 The active maintenance Coordinator holds one dedicated PostgreSQL connection for
 stream definition notifications. The metadata JDBC endpoint must preserve
 PostgreSQL session semantics for this connection. The listener subscribes
@@ -361,10 +368,14 @@ See [Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publi
 
 ### 2.9 TableMaintenance
 
-This interface describes maintenance operations, not their statement wiring. The
-default bootstrap injects `ControlledTableMaintenance` into `MaintenanceExecutor`;
-mutating catalog-qualified `CALL` operations share the same policy and lease checks. See
-[Maintenance SQL](../sql-reference/maintenance.md).
+Table owns this internal asynchronous interface in `org.pangrova.table.api.maintenance`
+and the periodic scheduler in `org.pangrova.table.maintenance`. Coordinator composition
+supplies `CoordinatorTableMaintenance` through the existing controlled-table policy
+and lease path; catalog-qualified `CALL` maintenance uses the same authority. The
+current startup flag and leader-gated scheduling behavior remain unchanged. Streaming
+does not depend on Table: the generic CDC loop only emits its existing synchronous
+write-completion notification before source acknowledgement, not a durable commit
+or maintenance receipt. See [Maintenance SQL](../sql-reference/maintenance.md).
 
 A unified table maintenance interface supporting compaction, orphan cleanup, and snapshot expiration.
 
@@ -920,7 +931,7 @@ See [14 §7](./observability.md) for structured logging format.
 > source acknowledgement, with a failure window between the two operations.
 
 
-> **TableMaintenance Authoritative Definition**: The authoritative async interface is defined in §2.9 of this document. All references in [00 §5.1](./overview.md) and [02 §13.2](./query-execution.md) have been updated to match the async signatures here. Method names use `*Async` suffix with `CompletableFuture<*>` return types.
+> **TableMaintenance Authoritative Definition**: The authoritative source is Table's internal `org.pangrova.table.api.maintenance.TableMaintenance`; §2.9 describes its async interface. All references in [00 §5.1](./overview.md) and [02 §13.2](./query-execution.md) have been updated to match the async signatures here. Method names use `*Async` suffix with `CompletableFuture<*>` return types.
 
 
 > **Watermark State Machine (§5, design only)**:

@@ -80,7 +80,6 @@ class HnswIndexCache final {
   static HnswIndexCache& instance();
   std::shared_ptr<HnswIndex> getOrLoad(
       const std::string& path, int64_t dimension);
-  bool enabled() const;
 
  private:
   HnswIndexCache() = default;

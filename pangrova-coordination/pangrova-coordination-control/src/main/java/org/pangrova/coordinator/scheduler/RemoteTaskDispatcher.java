@@ -42,7 +42,7 @@ import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.execution.binding.TaskDispatchAuthority;
+import org.pangrova.execution.context.TaskDispatchAuthority;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.slf4j.Logger;

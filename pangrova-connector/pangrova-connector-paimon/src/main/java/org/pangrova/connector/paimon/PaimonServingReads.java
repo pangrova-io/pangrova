@@ -34,7 +34,6 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
-import org.pangrova.connector.runtime.scan.FixedSplitSource;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonServingCatalog.Selected;
@@ -207,7 +206,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                     || !binding.schemaIdentity().equals(checked.schemaIdentity())) {
                 throw new IllegalStateException("Paimon SDK scan differs from the selected publication");
             }
-            return new FixedSplitSource(List.copyOf(splits));
+            return ConnectorSplitSource.fixed(splits);
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot scan the selected Paimon publication", failure);
         } catch (RuntimeException failure) {

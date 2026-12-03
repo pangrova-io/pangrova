@@ -78,8 +78,8 @@ table-policy checks and delegates model validation through Security's
 `persistence.jdbc.api.security.model.CurrentModelAuthority` on that same connection. The process
 root constructs AI Control's `persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority`
 with the real `JdbcCurrentDirectRoleReader`, then explicitly passes it to
-`new GenerationStores(modelAuthority)` and the managed-source and generated-write
-consumers. The instance factory supplies that adapter to build, stage, exchange,
+`PostgresGenerationStores(modelAuthority, tableAuthority)` in Server composition and
+the managed-source and generated-write consumers. The instance factory supplies that adapter to build, stage, exchange,
 publication and generated-submission stores; it has no static current-authority
 singleton, default model provider or mutable global injection point.
 AI Control's catalog-export adapter receives `GenerationJobSubmissionTransactions`
@@ -94,8 +94,8 @@ checks to consumers without requiring the concrete JDBC implementation.
 same connection. The real JDBC reader implements the port directly and retains
 auto-commit reads, exact tenant/job scope and corrupt-input rejection. Authority
 and publication consumers receive it explicitly; SQL-reader construction remains
-in assembly. The common publication output validator still owns SQL in Metadata
-and is a separate migration step.
+in assembly. The common publication output validator and its SQL live with the
+Generation PostgreSQL publication stores.
 
 The model provider observes the exact incarnation, configuration version,
 deployment version and signature, and rechecks direct invocation roles before
@@ -109,12 +109,13 @@ and SQL triggers are separate ownership concerns; this provider migration does
 not change them or the optional Indexing activation path.
 
 Immutable dispatch/dependency/page/split reads are owned by
-`generation.store.postgresql.query.PostgresGenerationQueries`. They retain the caller's
+`org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries`. They retain the caller's
 connection and do not begin, commit or close its transaction. The canonical historical SQL sequence is now owned by the resource-only
 `pangrova-schema-migrations` artifact, consumed by Metadata as a runtime dependency.
 Its `db/migration` location, filenames, versions and bytes are unchanged;
 `META-INF/pangrova/schema-migrations.tsv` records their original hashes.
-Metadata retains bootstrap execution and cross-domain composition. `PostgresCurrentGenerationAuthority`
+Server owns generation bootstrap and cross-domain provider composition; Metadata
+Catalog contributes the catalog and table-control policy projection. `PostgresCurrentGenerationAuthority`
 still has a private constructor and is resolved through current authority plus the
 real backend execution anchor. It rejects a port result for a different tenant or
 job before constructing that context.
@@ -160,15 +161,16 @@ direct roles on the same connection after current authorization and execution
 fencing. It never owns the caller's transaction or substitutes IdP groups.
 
 Publication candidate selection uses `persistence.jdbc.api.generation.GenerationPublicationCandidates`,
-implemented by Metadata's shared-database projection. The SQL filters live owners
+implemented by the Workflow PostgreSQL shared-database projection. The SQL filters live owners
 before sorting/limiting candidates and reads persisted publication ownership without
 acquiring an anchor lock after the job lock. This read projection is not an execution
 ownership authority. Generic storage failures use `GenerationStorageException` while
 retaining the existing persistence error code, original cause and rollback failures.
 
-Domain publication, generated-value submission and cross-domain composition
-remain in Metadata pending their owner migration. Current model authority is already
-implemented by AI Control through the Security-owned transaction port. Historical SQL resources have their
+Generation publication and generated-value submission belong to the Generation
+PostgreSQL provider; cross-domain transaction composition belongs to Workflow
+PostgreSQL and Server assembly. Current model authority is supplied through the
+Security-owned transaction port by the AI PostgreSQL provider. Historical SQL resources have their
 separate schema-migrations owner; their location does not make Metadata the writer
 for every domain table.
 Stage/exchange consumers now depend on `persistence.generation.api` contracts and their
@@ -183,11 +185,18 @@ Generation storage contracts and PostgreSQL implementations now belong to
 interfaces belong to `pangrova-persistence-jdbc-api`. Generation Core owns canonical
 encoding, graph construction and publication routing, with no JDBC dependency.
 The private `PostgresCurrentGenerationAuthority` is issued only by fresh provider
-resolution; its `CurrentGenerationAuthority` view is not an authorization input.
-This split does not complete domain publication and process-assembly migration.
-Metadata still composes real providers, and its `GenerationStores.builds()` return
-type currently exposes `PostgresGenerationJobStore`. Indexing/AI publication
-writers and the shared publication-output SQL validator remain separate work.
+resolution; its read-only `CurrentGenerationAuthority` view belongs to Generation API
+and is not an authorization input. Execution Context consumes only this domain view;
+the persistence provider still establishes and verifies current authority.
+Metadata Catalog runtime depends on its catalog/table contracts, codecs and
+governance services, not the Generation workflow or transaction ports. Generation
+codec, generation/persistence authority and security-codec dependencies used by
+shared metadata test fixtures are test-scoped; the schema migration bundle remains
+a runtime resource. Governance Runtime still owns its Query contract dependencies;
+Metadata Catalog declares no direct production Query persistence dependency.
+The Server process composes the actual `PostgresGenerationStores`; its `builds()`
+returns `PostgresGenerationJobStore` from the Workflow PostgreSQL factory. This
+classpath separation does not change transaction ownership, publication or recovery.
 Dynamic Table/Materialized View lifecycle ownership stays in `pangrova-materialization`.
 
 ## 1. Design Background and Goals

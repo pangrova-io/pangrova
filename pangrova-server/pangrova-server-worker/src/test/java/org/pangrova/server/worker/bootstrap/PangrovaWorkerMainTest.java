@@ -14,11 +14,29 @@ import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Unit tests for {@link PangrovaWorkerMain} config loading and CLI arg parsing.
  */
 class PangrovaWorkerMainTest {
+
+    @Test
+    void actualWorkerRoleClasspathExcludesCoordinatorOperationalPolicies() throws Exception {
+        ClassLoader loader = PangrovaWorkerMain.class.getClassLoader();
+        for (String absent : java.util.List.of(
+                "org.pangrova.operations.recovery.RecoveryPlaybook",
+                "org.pangrova.operations.scaling.AutoScalingController",
+                "org.pangrova.operations.upgrade.RollingUpgradeController")) {
+            assertThatThrownBy(() -> Class.forName(absent, false, loader))
+                    .as("Worker role must not carry Coordinator policy %s", absent)
+                    .isInstanceOf(ClassNotFoundException.class);
+        }
+        String classpath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
+        assertThat(classpath).isNotBlank().doesNotContain("pangrova-operations");
+        assertThat(java.util.Collections.list(loader.getResources(
+                "META-INF/maven/org.pangrova/pangrova-operations/pom.properties"))).isEmpty();
+    }
 
     @Test
     void loggingSanitizationPreservesTheActualConfiguredFilename(@TempDir Path directory)
