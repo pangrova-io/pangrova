@@ -96,8 +96,7 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
         started = true;
         Runnable active = () -> checkpoint(requireActive);
         active.run();
-        requireSource();
-        long expectedRows = preflight(table, input, limits);
+        long expectedRows = verifyInput(table, sourceSnapshot, input, limits);
         active.run();
         var sample = input.get(0);
         output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
@@ -122,11 +121,14 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
         }
     }
 
-    private void requireSource() {
+    /** Metadata-only admission check shared by the immutable task codec and actual SDK owner. */
+    static long verifyInput(Table table, long sourceSnapshot, List<FileScanTask> tasks, Limits limits) {
         if (table.currentSnapshot() == null || table.currentSnapshot().snapshotId() != sourceSnapshot
-                || (table.sortOrder() != null && !table.sortOrder().isUnsorted())) {
+                || (table.sortOrder() != null && !table.sortOrder().isUnsorted())
+                || tasks.isEmpty() || tasks.size() > limits.maxInputFiles()) {
             throw new IllegalArgumentException("Iceberg data stage requires its admitted plain source group");
         }
+        return preflight(table, tasks, limits);
     }
 
     private void checkpoint(Runnable requireActive) {

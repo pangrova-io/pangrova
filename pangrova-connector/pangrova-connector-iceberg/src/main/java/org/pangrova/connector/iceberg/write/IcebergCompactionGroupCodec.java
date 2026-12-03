@@ -1,0 +1,154 @@
+package org.pangrova.connector.iceberg.write;
+
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.PartitionSpecParser;
+import org.apache.iceberg.ScanTaskParser;
+import org.apache.iceberg.SchemaParser;
+import org.apache.iceberg.Table;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.text.Utf8Order;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+
+/**
+ * Bounded metadata-only representation of one plain Iceberg SDK compaction input.
+ * Shared execution transports an immutable reference and digest, not SDK objects.
+ * The original trusted host must prove its membership and exact accepted SDK source
+ * before encoding; a wire digest never creates catalog or physical authority.
+ */
+@Internal
+public final class IcebergCompactionGroupCodec {
+    private static final int WIRE_VERSION = 1;
+    private static final int MAX_TASK_BYTES = 1024 * 1024;
+    private static final int MAX_WIRE_BYTES = 8 * 1024 * 1024;
+    private static final int HEADER_BYTES = Integer.BYTES + Long.BYTES + Integer.BYTES;
+
+    private IcebergCompactionGroupCodec() {}
+
+    /** Original encoded metadata and content SHA, detached from caller buffers. */
+    public record Encoded(byte[] bytes, String sha256) {
+        public Encoded {
+            bytes = bytes.clone();
+        }
+
+        @Override
+        public byte[] bytes() {
+            return bytes.clone();
+        }
+    }
+
+    /**
+     * Encode actual host-selected SDK tasks in canonical URI order. Size bounds
+     * cover the framed wire; independently bound input metadata before SDK serialization.
+     * @param table verified immutable source
+     * @param sourceSnapshot original exact snapshot
+     * @param tasks admitted plain full-file tasks
+     * @param limits admitted group bounds
+     * @return canonical framed SDK metadata and its digest
+     * @throws IOException encoding or metadata footprint failure
+     */
+    public static Encoded encode(Table table, long sourceSnapshot, List<FileScanTask> tasks,
+            IcebergCompactionDataStage.Limits limits) throws IOException {
+        IcebergCompactionDataStage.verifyInput(table, sourceSnapshot, tasks, limits);
+        var identity = SourceSchema.from(table);
+        var sorted = tasks.stream().sorted(Comparator.comparing(task -> task.file().location(),
+                Utf8Order::compareUnsigned)).toList();
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            out.writeInt(WIRE_VERSION);
+            out.writeLong(sourceSnapshot);
+            out.writeInt(sorted.size());
+            for (var task : sorted) {
+                identity.requireTask(task);
+                byte[] sdk = ScanTaskParser.toJson(task).getBytes(StandardCharsets.UTF_8);
+                if (sdk.length > MAX_TASK_BYTES || sdk.length > MAX_WIRE_BYTES - bytes.size() - Integer.BYTES) {
+                    throw new IOException("Iceberg compaction task metadata exceeds its immutable wire budget");
+                }
+                out.writeInt(sdk.length);
+                out.write(sdk);
+            }
+        }
+        byte[] wire = bytes.toByteArray();
+        return new Encoded(wire, Sha256Digests.sha256Hex(wire));
+    }
+
+    /**
+     * Restore the exact bounded SDK task metadata from the trusted immutable reference.
+     * Physical object revisions and complete input membership are independently admitted.
+     * @param table verified immutable source
+     * @param sourceSnapshot original exact snapshot
+     * @param wire bytes from the host's admitted reference
+     * @param expectedSha256 independently bound original wire digest
+     * @param limits admitted group bounds
+     * @return detached full-file SDK tasks in canonical URI order
+     * @throws IOException metadata decoding or group scope failure
+     */
+    public static List<FileScanTask> decode(Table table, long sourceSnapshot, byte[] wire,
+            String expectedSha256, IcebergCompactionDataStage.Limits limits) throws IOException {
+        if (wire.length <= HEADER_BYTES || wire.length > MAX_WIRE_BYTES
+                || !Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(wire))) {
+            throw new IOException("Iceberg compaction group differs from its original immutable metadata");
+        }
+        var identity = SourceSchema.from(table);
+        try (var in = new DataInputStream(new ByteArrayInputStream(wire))) {
+            if (in.readInt() != WIRE_VERSION || in.readLong() != sourceSnapshot) {
+                throw new IOException("Iceberg compaction metadata differs from its original snapshot");
+            }
+            int count = in.readInt();
+            if (count <= 0 || count > limits.maxInputFiles() || count > in.available() / (Integer.BYTES + 1)) {
+                throw new IOException("Iceberg compaction group metadata has an invalid file count");
+            }
+            var tasks = new ArrayList<FileScanTask>(count);
+            String previous = null;
+            for (int i = 0; i < count; i++) {
+                var task = readTask(in);
+                identity.requireTask(task);
+                String path = task.file().location();
+                if (previous != null && Utf8Order.compareUnsigned(previous, path) >= 0) {
+                    throw new IOException("Iceberg compaction tasks differ from their original URI order");
+                }
+                previous = path;
+                tasks.add(task);
+            }
+            if (in.available() != 0) throw new IOException("Iceberg compaction group has extra metadata");
+            IcebergCompactionDataStage.verifyInput(table, sourceSnapshot, tasks, limits);
+            return List.copyOf(tasks);
+        }
+    }
+
+    private static FileScanTask readTask(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        if (length <= 0 || length > MAX_TASK_BYTES || length > in.available()) {
+            throw new IOException("Iceberg compaction SDK task wire exceeds its admitted length");
+        }
+        var bytes = in.readNBytes(length);
+        try {
+            var task = ScanTaskParser.fromJson(new String(bytes, StandardCharsets.UTF_8), true);
+            return task;
+        } catch (RuntimeException failure) {
+            throw new IOException("Cannot decode the original Iceberg SDK task metadata", failure);
+        }
+    }
+
+    private record SourceSchema(String schema, String spec) {
+        static SourceSchema from(Table table) {
+            return new SourceSchema(SchemaParser.toJson(table.schema()), PartitionSpecParser.toJson(table.spec()));
+        }
+
+        void requireTask(FileScanTask task) throws IOException {
+            if (!schema.equals(SchemaParser.toJson(task.schema()))
+                    || !spec.equals(PartitionSpecParser.toJson(task.spec()))) {
+                throw new IOException("Iceberg compaction task differs from its verified source schema or spec");
+            }
+        }
+    }
+}

@@ -169,8 +169,16 @@ class IcebergCompactionExecutorTest {
         UUID attempt = UUID.randomUUID();
         var limits = new IcebergCompactionDataStage.Limits(2, 4L * 1024 * 1024,
                 1, 4L * 1024 * 1024, 2L * 1024 * 1024);
+        // The actual official SDK tasks cross the immutable format-local metadata boundary.
+        var encoded = IcebergCompactionGroupCodec.encode(table, snapshot, input, limits);
+        var decoded = IcebergCompactionGroupCodec.decode(table, snapshot, encoded.bytes(), encoded.sha256(), limits);
+        assertThat(decoded).extracting(task -> task.file().location())
+                .containsExactlyInAnyOrderElementsOf(input.stream().map(task -> task.file().location()).toList());
+        var second = IcebergCompactionGroupCodec.encode(table, snapshot, decoded, limits);
+        assertThat(second.sha256()).isEqualTo(encoded.sha256());
+        assertThat(second.bytes()).isEqualTo(encoded.bytes());
         IcebergCompactionDataStage.Result result;
-        try (var stage = new IcebergCompactionDataStage(table, snapshot, input, attempt, limits,
+        try (var stage = new IcebergCompactionDataStage(table, snapshot, decoded, attempt, limits,
                 () -> unusedDiscard.set(true))) {
             result = stage.execute(attempts::incrementAndGet);
         }
