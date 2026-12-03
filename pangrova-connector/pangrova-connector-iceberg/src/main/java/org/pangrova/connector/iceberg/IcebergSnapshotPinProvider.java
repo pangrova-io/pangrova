@@ -23,7 +23,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-/** Persists one index attempt's snapshot hold as an Iceberg tag in source table metadata. */
+/** Ordinary SDK tags and catalog-owned Dataset holds use their respective publication authorities. */
 final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     private final Catalog catalog;
     private final IcebergAcceptedReads reads;
@@ -139,30 +139,61 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        mutate(schemaName, tableName,
-                () -> pin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner));
+        requireDatasetScope(catalogName, schemaName, owner, expected);
+        if (!reads.retainDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+                snapshotId(snapshotToken), expected, owner, false)) {
+            mutate(schemaName, tableName,
+                    () -> pin(guardedDatasetTable(schemaName, tableName, expected), snapshotToken, owner));
+        }
     }
 
     @Override
     public void validateRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        requireOrdinary(schemaName, tableName);
-        validate(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+        requireDatasetScope(catalogName, schemaName, owner, expected);
+        if (!reads.retainDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+                snapshotId(snapshotToken), expected, owner, true)) {
+            requireOrdinary(schemaName, tableName);
+            validate(guardedDatasetTable(schemaName, tableName, expected), snapshotToken, owner);
+        }
     }
 
     @Override
     public void unpinRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        requireDatasetScope(catalogName, schemaName, owner, expected);
+        var retired = reads.retireDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+                snapshotId(snapshotToken), expected, owner, false);
+        if (retired.isPresent()) {
+            if (!retired.orElseThrow()) {
+                throw new IllegalStateException("Iceberg Dataset owner retirement is unconfirmed");
+            }
+            return;
+        }
         mutate(schemaName, tableName,
-                () -> unpin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner));
+                () -> unpin(guardedDatasetTable(schemaName, tableName, expected), snapshotToken, owner));
     }
 
-    private Table guardedDatasetTable(String schema, String name, SnapshotPinOwner owner, TableIdentity expected) {
-        if (!owner.indexId().matches("training-dataset:[0-9a-f]{64}") || owner.generation() != 0
-                || !owner.attemptId().equals("dataset-v1") || !expected.format().equals("ICEBERG")
-                || !expected.hasFormatUuid()) {
+    @Override
+    public boolean revokeUnconfirmedRetainedSnapshot(String catalogName, String schemaName, String tableName,
+            String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        requireDatasetScope(catalogName, schemaName, owner, expected);
+        return reads.retireDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+                snapshotId(snapshotToken), expected, owner, true).orElse(false);
+    }
+
+    private void requireDatasetScope(String catalogName, String schemaName, SnapshotPinOwner owner,
+            TableIdentity expected) {
+        owner.requireTrainingDataset();
+        if (!"ICEBERG".equals(expected.format()) || !expected.hasFormatUuid()
+                || (retainedSession != null
+                    && (!retainedSession.getCatalog().equals(java.util.Optional.of(catalogName))
+                        || !retainedSession.getSchema().equals(java.util.Optional.of(schemaName))))) {
             throw new IllegalArgumentException("Incarnation-bound snapshot retention requires an exact dataset owner");
         }
+    }
+
+    private Table guardedDatasetTable(String schema, String name, TableIdentity expected) {
         Table table = load(schema, name);
         if (!(table instanceof HasTableOperations operations)) {
             throw new IllegalStateException("Dataset snapshot retention requires authoritative Iceberg metadata");

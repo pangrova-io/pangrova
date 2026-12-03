@@ -164,6 +164,8 @@ final class IcebergServingReadFixture {
             var materializations = connector.getMaterializationSourceProvider().orElseThrow();
             assertThat(materializations.capabilities(new SourceRef("iceberg", "lake", "db", "docs"))
                     .snapshotPin()).isFalse();
+            verifyDatasetOwners(db, metadata, session, snapshot, bound.schemaIdentity().orElseThrow().tableIdentity(),
+                    first.plan().fingerprint());
             if (!verifyUnqualifiedRewrites) verifyOrdinaryLifecycle(metadata, session, materializations);
             var splits = connector.getSplitManager().getBoundSplits(null, session, metadata, bound, null,
                     Constraint.EMPTY, SplitPlanningBudget.standard());
@@ -176,6 +178,58 @@ final class IcebergServingReadFixture {
             }
         } finally {
             connector.shutdown();
+        }
+    }
+
+    private static void verifyDatasetOwners(DataSource db, ConnectorMetadata metadata, ConnectorSession session,
+            long snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity, String fingerprint) {
+        var pins = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
+        String token = Long.toString(snapshot);
+        var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
+        var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
+        var uncertain = SnapshotPinOwner.forTrainingDataset("3".repeat(64));
+        pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity); // idempotent retry
+        pins.pinRetainedSnapshot("lake", "db", "docs", token, second, identity);
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, second, identity);
+        pins.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, second, identity);
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, second, identity))
+                .isTrue();
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, second, identity))
+                .isTrue();
+        // The two callers share historical membership but have distinct terminal owner records.
+        assertThatThrownBy(() -> pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .hasMessageContaining("terminally revoked");
+        // A possibly lost historical ordinary SDK acquisition is not declared released merely by
+        // the absence of a host owner; the only proven effect is a terminal new-owner tombstone.
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, uncertain, identity))
+                .isFalse();
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, uncertain, identity))
+                .isFalse();
+        assertThatThrownBy(() -> pins.pinRetainedSnapshot("lake", "db", "docs", token, uncertain, identity))
+                .hasMessageContaining("terminally revoked");
+        try (var connection = db.getConnection(); var owners = connection.prepareStatement("""
+                SELECT fingerprint,acquired,revoked_at IS NOT NULL FROM iceberg_retained_publication_owners
+                WHERE tenant_id=? AND owner_id IN (?,?,?) ORDER BY owner_id
+                """)) {
+            owners.setString(1, session.getProperties().get("tenant_id"));
+            owners.setString(2, first.id());
+            owners.setString(3, second.id());
+            owners.setString(4, uncertain.id());
+            try (var rows = owners.executeQuery()) {
+                for (boolean acquired : List.of(true, true, false)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo(fingerprint);
+                    assertThat(rows.getBoolean(2)).isEqualTo(acquired);
+                    assertThat(rows.getBoolean(3)).isTrue();
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        } catch (java.sql.SQLException failure) {
+            throw new AssertionError("Cannot verify original Iceberg Dataset owner records", failure);
         }
     }
 

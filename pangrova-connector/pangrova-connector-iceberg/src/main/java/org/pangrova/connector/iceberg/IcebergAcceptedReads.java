@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
@@ -45,6 +46,39 @@ final class IcebergAcceptedReads {
             });
             return selected;
         });
+    }
+
+    /** Uses the original SDK schema and exact publication, then asks the host to record or validate the owner. */
+    boolean retainDataset(ConnectorSession session, SchemaTableName name, long snapshot,
+            TableIdentity expected, SnapshotPinOwner pin, boolean validate) {
+        if (session == null || authority.isEmpty()) return false;
+        pin.requireTrainingDataset();
+        var selected = lookup(session, name, OptionalLong.of(snapshot));
+        if (selected.isEmpty()) return false;
+        var publication = selected.orElseThrow();
+        withTable(publication, table -> {
+            var handle = IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table)
+                    .withSnapshotId(snapshot);
+            var actual = IcebergReadSchema.fromAcceptedPublication(handle, table, table.operations().current(),
+                    table.snapshot(snapshot)).tableIdentity();
+            if (!expected.equals(actual)) {
+                throw new IllegalStateException(
+                        "Dataset snapshot schema differs from the original Iceberg publication");
+            }
+            return null;
+        });
+        var owner = authority.orElseThrow();
+        if (validate) owner.validateIcebergRetainedOwner(publication.key(), publication.identity(), pin);
+        else owner.pinIcebergRetainedOwner(publication.key(), publication.identity(), pin);
+        return true;
+    }
+
+    Optional<Boolean> retireDataset(ConnectorSession session, SchemaTableName name, long snapshot,
+            TableIdentity table, SnapshotPinOwner pin, boolean uncertain) {
+        if (session == null || authority.isEmpty()) return Optional.empty();
+        pin.requireTrainingDataset();
+        var owner = authority.orElseThrow();
+        return owner.retireIcebergRetainedOwner(sessionKey(session, owner, name), snapshot, table, pin, uncertain);
     }
 
     boolean hasReceiptBackedPublication(SchemaTableName name) {

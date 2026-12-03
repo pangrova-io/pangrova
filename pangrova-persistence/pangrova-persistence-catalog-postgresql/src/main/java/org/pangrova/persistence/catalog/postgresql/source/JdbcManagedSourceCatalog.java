@@ -387,6 +387,28 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public void pinIcebergRetainedOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
+            SnapshotPinOwner owner) {
+        transaction(connection -> {
+            JdbcIcebergRetainedOwners.pin(connection, deployment, key, publication, owner);
+            return null;
+        });
+    }
+
+    @Override public void validateIcebergRetainedOwner(SourceTableKey key,
+            RetainedIcebergSnapshot.Identity publication, SnapshotPinOwner owner) {
+        transaction(connection -> {
+            JdbcIcebergRetainedOwners.validate(connection, deployment, key, publication, owner);
+            return null;
+        });
+    }
+
+    @Override public Optional<Boolean> retireIcebergRetainedOwner(SourceTableKey key, long snapshot,
+            TableIdentity table, SnapshotPinOwner owner, boolean uncertain) {
+        return transaction(connection -> JdbcIcebergRetainedOwners.retire(
+                connection, deployment, key, snapshot, table, owner, uncertain));
+    }
+
     private JdbcRetainedSourceSnapshotAuthority.ReadAccess retainedReads() {
         return new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
                 (connection, key) -> head(connection, key, false), this::mapSnapshot, this::requireSnapshotScope);
