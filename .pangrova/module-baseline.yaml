@@ -1745,11 +1745,11 @@ artifacts:
       - org.pangrova.indexing.api.strategy
       - org.pangrova.indexing.api.vector
     pomDependencies:
-      pangrova-batch: test
+      pangrova-batch: compile
       pangrova-common: compile
       pangrova-connector-api: compile
       pangrova-filesystem-api: test
-      pangrova-types: test
+      pangrova-types: compile
     imports:
       main:
         - pangrova-common
@@ -1815,7 +1815,6 @@ artifacts:
       pangrova-connector-api: compile
       pangrova-connector-iceberg: test
       pangrova-generation-api: test
-      pangrova-generation-workflow: compile
       pangrova-indexing-api: compile
       pangrova-indexing-codec: compile
       pangrova-indexing-strategies-builtin: test
@@ -1835,7 +1834,7 @@ artifacts:
       pangrova-security-api: compile
       pangrova-security-policy-builtin: test
       pangrova-testing-kit: test
-      pangrova-types: test
+      pangrova-types: compile
     imports:
       main:
         - pangrova-common

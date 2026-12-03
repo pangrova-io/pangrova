@@ -296,6 +296,15 @@ Paimon and Lance at runtime. Coordination Control and Worker Core retain only
 test-scoped format providers where their tests require them; their production
 closures do not select a concrete format.
 
+Indexing Lifecycle owns index construction, evaluation, and storage contracts.
+Its production closure excludes Generation Workflow, generation persistence,
+Query, and query persistence. Coordination and the Coordinator assembly declare the generation
+and indexing implementations independently; neither domain acquires the other
+through an implicit production dependency. Backend integration fixtures remain
+test-scoped. Types and Batch remain production dependencies wherever a direct
+test declaration would otherwise shadow Connector API's transitive typed
+metadata and batch contracts on the published artifact's runtime classpath.
+
 Helper code that truly serves a single implementation is maintained in the same
 package as its callers. For process artifacts that already have a set of capability
 packages, do not create another `core` under each capability package, and do not

@@ -497,8 +497,8 @@ artifacts:
     testPackageRoots: [org.pangrova.indexing.property]
     packageRoots: [org.pangrova.indexing.build, org.pangrova.indexing.config, org.pangrova.indexing.descriptor, org.pangrova.indexing.enums, org.pangrova.indexing.evaluation, org.pangrova.indexing.evolution, org.pangrova.indexing.pruning, org.pangrova.indexing.storage, org.pangrova.indexing.strategy]
     exports: [org.pangrova.indexing.build, org.pangrova.indexing.config, org.pangrova.indexing.descriptor, org.pangrova.indexing.enums, org.pangrova.indexing.evaluation, org.pangrova.indexing.evolution, org.pangrova.indexing.pruning, org.pangrova.indexing.storage, org.pangrova.indexing.strategy]
-    allowedImports: [pangrova-persistence-indexing-api, pangrova-common, pangrova-query, pangrova-generation-workflow, pangrova-observability-api, pangrova-connector-api, pangrova-security-api, pangrova-indexing-api, pangrova-indexing-codec, pangrova-protocol]
-    forbiddenImports: [pangrova-persistence-indexing-postgresql, pangrova-coordination-control, pangrova-worker, pangrova-planner]
+    allowedImports: [pangrova-persistence-indexing-api, pangrova-common, pangrova-observability-api, pangrova-connector-api, pangrova-security-api, pangrova-indexing-api, pangrova-indexing-codec, pangrova-protocol]
+    forbiddenImports: [pangrova-persistence-indexing-postgresql, pangrova-generation-workflow, pangrova-persistence-generation-api, pangrova-query, pangrova-persistence-query-api, pangrova-coordination-control, pangrova-worker, pangrova-planner]
     providers: {}
 
   pangrova-streaming-api:

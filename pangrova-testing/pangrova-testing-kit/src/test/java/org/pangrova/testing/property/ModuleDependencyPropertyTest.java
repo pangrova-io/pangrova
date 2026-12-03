@@ -179,6 +179,12 @@ class ModuleDependencyPropertyTest {
 
     @Test
     void indexingApiProductionClosureExcludesImplementations() {
+        // Direct test scope would shadow the Connector API's typed production contract.
+        assertThat(MODEL.pomDependencies("pangrova-indexing-api"))
+                .containsEntry("pangrova-types", "compile")
+                .containsEntry("pangrova-batch", "compile");
+        assertThat(MODEL.pomDependencies("pangrova-indexing-lifecycle"))
+                .containsEntry("pangrova-types", "compile");
         Set<String> forbidden = Set.of("pangrova-persistence-generation-postgresql", "pangrova-persistence-memory",
                 "pangrova-persistence-table-postgresql", "pangrova-persistence-table-memory",
                 "pangrova-persistence-file-postgresql",
@@ -192,7 +198,9 @@ class ModuleDependencyPropertyTest {
     @Test
     void indexingImplementationBoundariesExcludeReverseDependencies() {
         Map<String, Set<String>> boundaries = Map.of(
-                "pangrova-indexing-lifecycle", Set.of("pangrova-indexing-strategies-builtin", "pangrova-planner"),
+                "pangrova-indexing-lifecycle", Set.of("pangrova-indexing-strategies-builtin", "pangrova-planner",
+                        "pangrova-generation-workflow", "pangrova-persistence-generation-api",
+                        "pangrova-query", "pangrova-persistence-query-api"),
                 "pangrova-planner", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-codec", Set.of("pangrova-indexing-lifecycle", "pangrova-indexing-strategies-builtin"),
                 "pangrova-indexing-strategies-builtin", Set.of("pangrova-indexing-lifecycle",
