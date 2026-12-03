@@ -7,11 +7,13 @@ import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.FileEntry;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.manifest.ManifestEntrySerializer;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.manifest.ManifestFileMetaSerializer;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.utils.FileStorePathFactory;
 import org.apache.paimon.utils.ObjectsFile;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -20,17 +22,32 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * Dependency inventory for plain append-only Paimon 2.1.1 snapshot v3. Decodes actual metadata rows, never
- * lists a warehouse or reads row payloads. A traversal by itself does NOT authenticate the FileIO's versions.
+ * Bounded dependency inventory of the current Paimon 2.1.1 plain append-only table cohort.
+ * APPEND and COMPACT have distinct entry points and manifest semantics. Decodes actual metadata rows,
+ * never lists a warehouse or reads row payloads. A traversal by itself does NOT authenticate FileIO versions.
  * The caller must supply the previously admitted FileIO; the public object route must not install a current-key one.
  */
-final class PaimonAppendManifestClosure {
+final class PaimonManifestClosure {
+    private enum Kind {
+        APPEND(Snapshot.CommitKind.APPEND, "append"),
+        COMPACT(Snapshot.CommitKind.COMPACT, "compaction");
+
+        private final Snapshot.CommitKind commitKind;
+        private final String label;
+
+        Kind(Snapshot.CommitKind commitKind, String label) {
+            this.commitKind = commitKind;
+            this.label = label;
+        }
+    }
+
     record Budget(long metadataBytes, int metadataOpens, int records, int uniqueObjects, long pathBytes) {
         private static final long MAX_METADATA_BYTES = 256L * 1024 * 1024;
         private static final int MAX_OPENS = 32768;
@@ -57,27 +74,32 @@ final class PaimonAppendManifestClosure {
     private final FileStorePathFactory paths;
     private final Budget budget;
     private final Runnable checkpoint;
+    private final Kind kind;
+    private final Map<FileEntry.Identifier, ManifestEntry> merged = new LinkedHashMap<>();
+    private long mergedIdentityBytes;
     private final TreeMap<String, CatalogObjectMembership.Required> selected =
-            new TreeMap<>(PaimonAppendManifestClosure::utf8Order);
-    private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonAppendManifestClosure::utf8Order);
+            new TreeMap<>(PaimonManifestClosure::utf8Order);
+    private final TreeMap<String, DataFile> dataFiles = new TreeMap<>(PaimonManifestClosure::utf8Order);
     private long pathBytes;
     private long encoded;
     private int opens;
     private int records;
 
-    private PaimonAppendManifestClosure(FileStoreTable table, FileIO reader, Budget budget, Runnable checkpoint) {
+    private PaimonManifestClosure(FileStoreTable table, FileIO reader, Budget budget, Runnable checkpoint,
+            Kind kind) {
         this.table = Objects.requireNonNull(table);
         this.reader = Objects.requireNonNull(reader);
         this.budget = Objects.requireNonNull(budget);
         this.checkpoint = Objects.requireNonNull(checkpoint);
+        this.kind = Objects.requireNonNull(kind);
         this.paths = table.store().pathFactory();
         if (table.fileIO() != reader || !table.location().equals(paths.root())) throw unsupported();
     }
 
     /** Returns a sorted unique complete selection only after the whole traversal succeeded, never a partial result. */
-    static Iterator<CatalogObjectMembership.Required> inspect(FileStoreTable table, Snapshot s, FileIO reader,
+    static Iterator<CatalogObjectMembership.Required> inspectAppend(FileStoreTable table, Snapshot s, FileIO reader,
             Budget budget) throws IOException {
-        return inspectSelection(table, s, reader, budget).objects().iterator();
+        return inspectAppendSelection(table, s, reader, budget).objects().iterator();
     }
 
     /** The primary data-file subset comes from SDK manifest entries, not filename conventions. */
@@ -90,22 +112,44 @@ final class PaimonAppendManifestClosure {
         }
     }
 
-    static Selection inspectSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
+    static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget)
             throws IOException {
-        return inspectSelection(table, s, reader, budget, () -> {});
+        return inspectAppendSelection(table, s, reader, budget, () -> {});
     }
 
-    static Selection inspectSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
+    static Selection inspectAppendSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
             Runnable checkpoint) throws IOException {
+        return inspect(table, s, reader, budget, checkpoint, Kind.APPEND);
+    }
+
+    /**
+     * Private structural proof of one SDK COMPACT closure. It admits no new
+     * publication or public reader, and is distinct from the existing APPEND proof.
+     */
+    static Selection inspectCompactionSelection(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
+            Runnable checkpoint) throws IOException {
+        return inspect(table, s, reader, budget, checkpoint, Kind.COMPACT);
+    }
+
+    private static Selection inspect(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
+            Runnable checkpoint, Kind kind) throws IOException {
         checkpoint.run();
-        var walk = new PaimonAppendManifestClosure(table, reader, budget, checkpoint);
+        var walk = new PaimonManifestClosure(table, reader, budget, checkpoint, kind);
         walk.inspect(s);
         checkpoint.run();
         return new Selection(List.copyOf(walk.selected.values()), walk.dataFiles);
     }
 
     private void inspect(Snapshot s) throws IOException {
-        if (s.version() != 3 || s.commitKind() != Snapshot.CommitKind.APPEND || !table.primaryKeys().isEmpty()
+        requireSnapshotScope(s);
+        schema(s.schemaId());
+        readList(s.baseManifestList(), s.baseManifestListSize());
+        readList(s.deltaManifestList(), s.deltaManifestListSize());
+        if (kind == Kind.COMPACT) addCompactedMembers();
+    }
+
+    private void requireSnapshotScope(Snapshot s) {
+        if (s.version() != 3 || s.commitKind() != kind.commitKind || !table.primaryKeys().isEmpty()
                 || s.changelogManifestList() != null || s.changelogManifestListSize() != null
                 || s.indexManifest() != null || s.statistics() != null
                 || table.schema().id() != s.schemaId() || !ordinarySchema(table.rowType())
@@ -114,9 +158,24 @@ final class PaimonAppendManifestClosure {
             throw unsupported();
         }
         if (!ordinaryStorage(table.coreOptions())) throw unsupported();
-        schema(s.schemaId());
-        readList(s.baseManifestList(), s.baseManifestListSize());
-        readList(s.deltaManifestList(), s.deltaManifestListSize());
+        if (kind == Kind.COMPACT) requireOrdinaryCompaction();
+    }
+
+    private void addCompactedMembers() {
+        // The SDK merge keeps unmatched DELETE tombstones in its map for
+        // incremental manifest merging. They are not live read dependencies.
+        for (var entry : merged.values()) {
+            if (entry.kind() == FileKind.ADD) addFile(entry);
+        }
+    }
+
+    private void requireOrdinaryCompaction() {
+        var options = table.coreOptions();
+        if (options.rowTrackingEnabled() || options.dataEvolutionEnabled()
+                || options.deletionVectorsEnabled()
+                || options.changelogProducer() != CoreOptions.ChangelogProducer.NONE) {
+            throw unsupported();
+        }
     }
 
     static boolean ordinaryStorage(CoreOptions options) {
@@ -152,15 +211,39 @@ final class PaimonAppendManifestClosure {
 
     private void readManifest(ManifestFileMeta metadata) throws IOException {
         name(metadata.fileName());
-        if (metadata.numDeletedFiles() != 0 || metadata.numAddedFiles() < 0
-                || metadata.numAddedFiles() > budget.records() - records) throw unsupported();
+        if (metadata.numDeletedFiles() < 0 || metadata.numAddedFiles() < 0
+                || (kind == Kind.APPEND && metadata.numDeletedFiles() != 0)
+                || metadata.numAddedFiles() > budget.records() - records
+                || metadata.numDeletedFiles() > budget.records() - records - metadata.numAddedFiles()) {
+            throw unsupported();
+        }
         requireCurrentSchema(metadata.schemaId());
         var path = paths.toManifestFilePath(metadata.fileName());
         var file = table.store().manifestFileFactory().create();
         beforeOpen(file, path, metadata.fileSize());
         var codec = new ManifestEntrySerializer();
-        long adds = readRows(file, path, metadata.fileSize(), row -> addFile(codec.fromRow(row)));
-        if (adds != metadata.numAddedFiles()) throw new IllegalArgumentException("Paimon manifest ADD count differs");
+        if (kind == Kind.APPEND) {
+            // Preserve the original additive traversal and its exact count.
+            long adds = readRows(file, path, metadata.fileSize(), row -> addFile(codec.fromRow(row)));
+            if (adds != metadata.numAddedFiles()) {
+                throw new IllegalArgumentException("Paimon manifest ADD count differs");
+            }
+        } else {
+            readCompactionManifest(metadata, path, file, codec);
+        }
+    }
+
+    private void readCompactionManifest(ManifestFileMeta metadata, Path path, ObjectsFile<?> file,
+            ManifestEntrySerializer codec) throws IOException {
+        long[] counts = new long[2];
+        readRows(file, path, metadata.fileSize(), row -> {
+            var entry = codec.fromRow(row);
+            counts[entry.kind() == FileKind.ADD ? 0 : 1]++;
+            mergeCompactionEntry(entry);
+        });
+        if (counts[0] != metadata.numAddedFiles() || counts[1] != metadata.numDeletedFiles()) {
+            throw new IllegalArgumentException("Paimon compaction manifest ADD/DELETE count differs");
+        }
     }
 
     private long readRows(ObjectsFile<?> file, Path path, long bytes, RowVisitor callback) throws IOException {
@@ -190,27 +273,71 @@ final class PaimonAppendManifestClosure {
     }
 
     private void addFile(ManifestEntry entry) {
+        if (entry.kind() != FileKind.ADD) throw unsupported();
+        var layout = requireFile(entry);
         var file = entry.file();
-        if (entry.kind() != FileKind.ADD || file.fileSize() < 0 || file.rowCount() < 0
-                || file.externalPath().isPresent()) throw unsupported();
-        requireCurrentSchema(file.schemaId());
-        name(file.fileName());
-        if (file.extraFiles().size() > budget.uniqueObjects() - selected.size()) throw unsupported();
-        file.extraFiles().forEach(PaimonAppendManifestClosure::name);
-        var layout = paths.createDataFilePathFactory(entry.partition(), entry.bucket());
-        if (layout.isExternalPath()) throw unsupported();
-        // Official SDK resolves the primary file and all aligned sidecars (e.g. a non-embedded per-file index).
+        // The official SDK resolves primary files and aligned sidecars.
         var members = file.collectFiles(layout);
         if (members.isEmpty() || !members.get(0).equals(layout.toPath(file))) throw unsupported();
         for (int i = 0; i < members.size(); i++) {
             if (!add(members.get(i), i == 0 ? file.fileSize() : -1)) {
-                throw new IllegalArgumentException("Repeated Paimon append file or sidecar");
+                throw new IllegalArgumentException("Repeated Paimon " + kind.label + " file or sidecar");
             }
         }
         String primary = members.get(0).toString();
         dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
                 entry.partition().copy()));
     }
+
+    private org.apache.paimon.io.DataFilePathFactory requireFile(ManifestEntry entry) {
+        var file = entry.file();
+        if (file.fileSize() < 0 || file.rowCount() < 0 || file.externalPath().isPresent()) throw unsupported();
+        requireCurrentSchema(file.schemaId());
+        name(file.fileName());
+        if (file.extraFiles().size() > budget.uniqueObjects() - selected.size()) throw unsupported();
+        file.extraFiles().forEach(this::name);
+        var layout = paths.createDataFilePathFactory(entry.partition(), entry.bucket());
+        if (layout.isExternalPath()) throw unsupported();
+        return layout;
+    }
+
+    private void mergeCompactionEntry(ManifestEntry entry) {
+        requireFile(entry);
+        var file = entry.file();
+        if (!SimpleStats.EMPTY_STATS.equals(file.keyStats()) || file.firstRowId() != null
+                || (file.writeCols() != null && !file.writeCols().isEmpty())
+                || (file.writeColsSequences() != null && file.writeColsSequences().length != 0)) {
+            throw unsupported();
+        }
+        // Detach the partition, drop value statistics, and require the original
+        // append-only empty key stats. Retained keys and embedded index bytes
+        // are charged to the bounded merge metadata budget.
+        var detached = ManifestEntry.create(entry.kind(), entry.partition().copy(), entry.bucket(),
+                entry.totalBuckets(), file.copyWithoutStats());
+        if (!entry.identifier().equals(detached.identifier())) throw unsupported();
+        accountMergedIdentity(detached);
+        if (!merged.containsKey(detached.identifier()) && merged.size() >= budget.uniqueObjects()) {
+            throw unsupported();
+        }
+        // Use the pinned SDK's exact partition/bucket/file identifier and
+        // ADD/DELETE merge, not a pathname-only replacement assumption.
+        FileEntry.mergeEntries(List.of(detached), merged);
+    }
+
+    private void accountMergedIdentity(ManifestEntry entry) {
+        var file = entry.file();
+        long bytes = entry.partition().getSizeInBytes() + binarySize(file.minKey()) + binarySize(file.maxKey())
+                + utf8Length(file.fileName()) + 64L;
+        byte[] embedded = file.embeddedIndex();
+        if (embedded != null) bytes = Math.addExact(bytes, embedded.length);
+        for (String extra : file.extraFiles()) bytes = Math.addExact(bytes, utf8Length(extra));
+        // A cumulative bound also caps tombstones and transient replacements.
+        if (bytes > budget.pathBytes() - mergedIdentityBytes) throw unsupported();
+        mergedIdentityBytes += bytes;
+    }
+
+    private static long binarySize(BinaryRow row) { return row == null ? 0 : row.getSizeInBytes(); }
+    private static long utf8Length(String value) { return value.getBytes(StandardCharsets.UTF_8).length; }
 
     private void requireCurrentSchema(long id) {
         // Older declarations may contain external/blob fields even when the present one no longer does.
@@ -257,14 +384,15 @@ final class PaimonAppendManifestClosure {
         records++;
     }
 
-    private static void name(String name) {
+    private void name(String name) {
         if (name == null || name.isBlank() || name.equals(".") || name.equals("..")
                 || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0 || name.indexOf('%') >= 0
                 || name.indexOf('?') >= 0 || name.indexOf('#') >= 0) throw unsupported();
     }
 
-    private static IllegalArgumentException unsupported() {
-        return new IllegalArgumentException("Unqualified Paimon append manifest scope or exceeded traversal budget");
+    private IllegalArgumentException unsupported() {
+        return new IllegalArgumentException("Unqualified Paimon " + kind.label
+                + " manifest scope or exceeded traversal budget");
     }
 
     // Unsigned UTF-8 ordering is code point ordering, not UTF-16 String ordering for supplementary characters.

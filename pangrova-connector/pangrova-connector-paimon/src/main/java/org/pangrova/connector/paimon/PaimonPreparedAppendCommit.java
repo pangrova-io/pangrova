@@ -22,7 +22,7 @@ import java.util.Objects;
  */
 final class PaimonPreparedAppendCommit implements SnapshotCommit {
     record Plan(PaimonSnapshotCommitPolicy.Head parent, String baseSnapshotUuid, String schemaFingerprint,
-            String fingerprint, PaimonAppendManifestClosure.Budget budget) {
+            String fingerprint, PaimonManifestClosure.Budget budget) {
         Plan {
             Objects.requireNonNull(parent);
             Objects.requireNonNull(budget);

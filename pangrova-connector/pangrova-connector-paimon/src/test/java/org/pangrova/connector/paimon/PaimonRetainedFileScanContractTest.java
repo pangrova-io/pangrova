@@ -24,8 +24,8 @@ class PaimonRetainedFileScanContractTest {
             PaimonAppendManifestClosureTest.append(table, 10);
             PaimonAppendManifestClosureTest.append(table, 20);
             var snapshot = table.snapshotManager().latestSnapshot();
-            var closure = PaimonAppendManifestClosure.inspectSelection(
-                    table, snapshot, io, PaimonAppendManifestClosure.Budget.maximum());
+            var closure = PaimonManifestClosure.inspectAppendSelection(
+                    table, snapshot, io, PaimonManifestClosure.Budget.maximum());
             assertThat(closure.dataFiles()).hasSize(2);
             for (var data : closure.dataFiles().values()) {
                 assertThat(data.rows()).isOne();

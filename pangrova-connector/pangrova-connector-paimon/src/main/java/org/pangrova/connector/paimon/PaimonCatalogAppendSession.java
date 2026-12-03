@@ -58,8 +58,8 @@ public final class PaimonCatalogAppendSession {
             }
         }
 
-        PaimonAppendManifestClosure.Budget closure() {
-            return new PaimonAppendManifestClosure.Budget(metadataBytes, metadataOpens, records, uniqueObjects,
+        PaimonManifestClosure.Budget closure() {
+            return new PaimonManifestClosure.Budget(metadataBytes, metadataOpens, records, uniqueObjects,
                     identityBytes);
         }
     }
@@ -185,7 +185,7 @@ public final class PaimonCatalogAppendSession {
         try (var selected = openAccepted(accepted, members, location, stores)) {
             Snapshot snapshot = selected.loader().load().orElseThrow();
             var raw = PaimonRetainedSchema.open(selected.head(), root.schemaFingerprint(),
-                    snapshot, selected.io(), PaimonAppendManifestClosure.Budget.maximum());
+                    snapshot, selected.io(), PaimonManifestClosure.Budget.maximum());
             // Before exposing a row, prove the complete append closure, including each exact data revision.
             requireAcceptedClosure(accepted, selected, snapshot, raw);
             long expected = snapshot.totalRecordCount();
@@ -235,7 +235,7 @@ public final class PaimonCatalogAppendSession {
 
     private static TableSchema originalSchema(PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication.Root root,
             PaimonOriginalAppendParent parent, PaimonRetainedObjects prior, ObjectLocation location,
-            Supplier<ObjectStoreAccessorProvider> stores, PaimonAppendManifestClosure.Budget budget)
+            Supplier<ObjectStoreAccessorProvider> stores, PaimonManifestClosure.Budget budget)
             throws IOException {
         try (var io = owned(stores, owner -> PaimonSharedObjectFileIO.published(head.tableRoot(), location,
                 owner, prior, parent))) {
@@ -366,8 +366,8 @@ public final class PaimonCatalogAppendSession {
                     row.version(), row.bytes());
             var member = new PaimonRetainedObjects.Member(row.namespaceId(), version, row.sha256());
             used += member.identityBytes() + row.uri().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
-            if (used > PaimonAppendManifestClosure.Budget.MAX_PATH_BYTES
-                    || map.size() >= PaimonAppendManifestClosure.Budget.MAX_OBJECTS
+            if (used > PaimonManifestClosure.Budget.MAX_PATH_BYTES
+                    || map.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
                     || map.putIfAbsent(row.uri(), member) != null) {
                 throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
             }

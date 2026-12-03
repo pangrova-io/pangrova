@@ -99,7 +99,7 @@ public final class PaimonSnapshotCommitPolicy {
      * admitted historical view; the prepared ledger must match these selected paths and all format-declared sizes.
      */
     static AppendSelection appendMembership(Head head, String schemaFingerprint, Snapshot snapshot,
-            PaimonSharedObjectFileIO historical, PaimonAppendManifestClosure.Budget budget) throws IOException {
+            PaimonSharedObjectFileIO historical, PaimonManifestClosure.Budget budget) throws IOException {
         historical.requireRetainedScope(head.scope());
         var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
         return appendSelection(head, snapshot, bound, historical);
@@ -114,7 +114,7 @@ public final class PaimonSnapshotCommitPolicy {
             PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
         checkpoint.run();
         historical.requireRetainedScope(head.scope());
-        var selected = PaimonAppendManifestClosure.inspectSelection(
+        var selected = PaimonManifestClosure.inspectAppendSelection(
                 bound.table(), snapshot, historical, bound.remaining(), checkpoint);
         var exact = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
         for (var object : selected.objects()) {
@@ -131,7 +131,7 @@ public final class PaimonSnapshotCommitPolicy {
     }
 
     record AppendSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts,
-            Map<String, PaimonAppendManifestClosure.DataFile> dataFiles) {
+            Map<String, PaimonManifestClosure.DataFile> dataFiles) {
         AppendSelection {
             receipts = java.util.List.copyOf(receipts);
             dataFiles = Map.copyOf(dataFiles);
