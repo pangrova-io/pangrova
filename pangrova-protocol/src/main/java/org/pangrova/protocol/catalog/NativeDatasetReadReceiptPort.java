@@ -20,6 +20,7 @@ import java.util.Objects;
  */
 public interface NativeDatasetReadReceiptPort {
     long MAX_PARTITION_ROWS = 1_048_576;
+    long PARTITION_ID_LIMIT = Integer.toUnsignedLong(-1);
 
     /** A format-derived exact root-relative requirement; -1 means no recorded size. */
     record ObjectRequirement(String relativePath, long expectedBytes) {
@@ -38,8 +39,6 @@ public interface NativeDatasetReadReceiptPort {
      */
     record Requirements(SourceRetentionIdentity publication, long partitionId, long physicalRows,
             List<ObjectRequirement> objects) {
-        private static final long PARTITION_ID_LIMIT = Integer.toUnsignedLong(-1);
-
         public Requirements {
             Objects.requireNonNull(publication);
             if (partitionId < 0 || partitionId >= PARTITION_ID_LIMIT || physicalRows < 0

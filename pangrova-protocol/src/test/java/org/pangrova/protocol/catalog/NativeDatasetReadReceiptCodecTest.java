@@ -69,12 +69,20 @@ class NativeDatasetReadReceiptCodecTest {
         assertThat(wire.getExactReadReceipts().getObjects(0).getRevision())
                 .isEqualTo(ObjectRevisionCodec.encode(first.revision()));
 
+        var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(wire);
+        assertThat(original.manifest()).isEqualTo(manifest);
+        assertThat(original.objects()).containsExactly(first);
+        assertThat(original.selectedMembershipSha256()).isEqualTo(selected);
+        assertThat(original.completeDataObjects()).isEqualTo(2);
+        assertThat(original.completeMembershipSha256()).isEqualTo(complete).isNotEqualTo(selected);
+
         var decoded = NativeDatasetReadReceiptCodec.decode(wire, requirements);
         assertThat(decoded.manifest()).isEqualTo(manifest);
         assertThat(decoded.objects()).containsExactly(first);
         assertThat(decoded.selectedMembershipSha256()).isEqualTo(selected);
         assertThat(decoded.completeDataObjects()).isEqualTo(2);
         assertThat(decoded.completeMembershipSha256()).isEqualTo(complete).isNotEqualTo(selected);
+        assertThat(decoded).isEqualTo(original);
     }
 
     private static ExactReceipt receipt(CatalogObjectMembership.Scope scope, String relative, String version,

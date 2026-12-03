@@ -6,6 +6,11 @@ import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.TrainingReadDetail;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
@@ -96,13 +101,22 @@ public final class WorkerNativeStorageTasks {
                         requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
                     });
                 });
+        requireSplitLocations(request, catalog, lease);
+    }
+
+    private static void requireSplitLocations(TaskRequest request, CatalogExecutionBinding catalog,
+            CatalogControlLease lease) {
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
-                if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()
-                        && split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) {
-                    WorkerStorageRevisionScope.requireSourceSnapshot(
-                            split.getFileDetail().getScanPartition().getAcceptedSnapshot(), lease.storageBinding());
+                if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()) {
+                    var partition = split.getFileDetail().getScanPartition();
+                    if (partition.hasExactReadReceipts()) {
+                        requireSelectedLanceRead(request, split, partition, lease);
+                    } else if (partition.hasAcceptedSnapshot()) {
+                        WorkerStorageRevisionScope.requireSourceSnapshot(
+                                partition.getAcceptedSnapshot(), lease.storageBinding());
+                    }
                 }
                 if (split.hasIcebergExactTableRoot() || split.hasPaimonExactTableRoot()) {
                     WorkerStorageRevisionScope.sourceFileLocation(split, lease.storageBinding());
@@ -110,6 +124,26 @@ public final class WorkerNativeStorageTasks {
                 requirePhysicalFiles(split, lease);
             }
         }
+    }
+
+    static void requireSelectedLanceRead(TaskRequest request, DataSplit split,
+            ScanPartitionDetail partition, CatalogControlLease lease) {
+        var selected = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+        var source = partition.getAcceptedSnapshot();
+        if (request.getTaskKind() != TaskKind.TASK_KIND_READ
+                || !"lance".equals(split.getConnectorId())
+                || split.getFileDetail().getFileFormat() != FileFormat.FILE_FORMAT_LANCE
+                || !source.getTenantId().equals(request.getSecurity().getTenantId())
+                || !source.getDatasetUri().equals(split.getOpaqueLocation())
+                || !Long.toString(source.getVersion()).equals(split.getSourceSnapshot())
+                || !split.getDataObjectId().equals(source.getTableId() + ":"
+                        + source.getVersion() + ":" + partition.getPartitionId())
+                || split.getStartOffset() != 0 || split.getLength() != 0) {
+            throw new SecurityException("Exact Lance read receipts differ from their original task");
+        }
+        WorkerStorageRevisionScope.requireSourceSnapshot(source, lease.storageBinding());
+        lease.requireDatasetLocation(selected.manifest().uri());
+        selected.objects().forEach(object -> lease.requireDatasetLocation(object.uri()));
     }
 
     /** Compare the frozen non-secret route with the actual admitted Worker-local deployment. */

@@ -4,6 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.Hydrated;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.Requirements;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -13,8 +14,10 @@ import org.pangrova.protocol.v2.LancePartitionReadReceipts;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Canonical private retained read transport. The existing exact closure
@@ -58,14 +61,35 @@ public final class NativeDatasetReadReceiptCodec {
         }
     }
 
-    /** Recheck the outer accepted source, exact requirements and bounded subset. */
+    /** Recheck the outer accepted source, exact format requirements and bounded subset. */
     public static SelectedReadReceipts decode(ScanPartitionDetail partition, Requirements requirements) {
+        var snapshot = decodeSnapshot(partition);
+        var required = requireFormatRequirements(partition, snapshot, requirements);
+        return decodeSelection(partition, snapshot, Optional.of(required));
+    }
+
+    /**
+     * The authenticated Worker rechecks the original wire evidence before
+     * passing it to Native. This proves consistency, never required physical
+     * coverage: the SDK must independently derive the selected partition's
+     * projection requirements before reading any data carrier.
+     */
+    public static SelectedReadReceipts decodeOriginalSelection(ScanPartitionDetail partition) {
+        return decodeSelection(partition, decodeSnapshot(partition), Optional.empty());
+    }
+
+    private static AcceptedSourceSnapshot decodeSnapshot(ScanPartitionDetail partition) {
         if (!partition.hasAcceptedSnapshot() || !partition.hasExactReadReceipts()) {
             throw new IllegalArgumentException("Partition lacks original exact read receipts");
         }
         var reference = partition.getAcceptedSnapshot();
         var snapshot = SourceSnapshotCodec.decode(reference, reference.getCatalog());
-        requirePartition(partition, snapshot, requirements);
+        requireSnapshotPartition(partition, snapshot);
+        return snapshot;
+    }
+
+    private static SelectedReadReceipts decodeSelection(ScanPartitionDetail partition,
+            AcceptedSourceSnapshot snapshot, Optional<List<Required>> required) {
         var wire = partition.getExactReadReceipts();
         if (!wire.getUnknownFields().asMap().isEmpty() || !wire.hasManifest()
                 || wire.getObjectsCount() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
@@ -74,40 +98,80 @@ public final class NativeDatasetReadReceiptCodec {
             throw new IllegalArgumentException("Invalid bounded selected receipt set");
         }
         var scope = new CatalogObjectMembership.Scope(snapshot.exactRevisionScopeSha256(), snapshot.datasetUri());
-        var manifest = decodeObject(snapshot.datasetUri(), wire.getManifest());
-        var member = manifest.toMembershipReceipt(scope);
-        if (!manifest.uri().equals(snapshot.datasetUri() + "/" + snapshot.manifestRelativePath())
-                || member.bytes() != snapshot.manifestSize()
-                || !Sha256Digests.equalSha256(member.sha256(), requirements.publication().manifestSha256())) {
-            throw new IllegalArgumentException("Read manifest differs from original accepted snapshot");
-        }
-        var objects = wire.getObjectsList().stream()
-                .map(receipt -> decodeObject(snapshot.datasetUri(), receipt)).toList();
-        var required = requirements.required(snapshot);
-        var selected = CatalogObjectMembership.verifyExact(scope, required.iterator(), objects.iterator());
+        var manifest = decodeManifest(snapshot, scope, wire.getManifest());
+        var objects = decodeObjects(snapshot, manifest, wire.getObjectsList());
+        var selected = required.isPresent()
+                ? CatalogObjectMembership.verifyExact(scope, required.orElseThrow().iterator(), objects.iterator())
+                : CatalogObjectMembership.retained(scope,
+                        objects.stream().map(object -> object.toMembershipReceipt(scope)).iterator());
         String selectedDigest = digest(wire.getSelectedMembershipSha256());
         String completeDigest = digest(wire.getCompleteMembershipSha256());
         if (!Sha256Digests.equalSha256(selectedDigest, selected.digest(scope))
                 || (wire.getCompleteDataObjects() == objects.size()
-                && !Sha256Digests.equalSha256(selectedDigest, completeDigest))) {
+                    && !Sha256Digests.equalSha256(selectedDigest, completeDigest))) {
             throw new IllegalArgumentException("Read subset digest differs from its original selected members");
         }
         return new SelectedReadReceipts(manifest, objects, selectedDigest, wire.getCompleteDataObjects(),
                 completeDigest);
     }
 
+    private static ExactReceipt decodeManifest(AcceptedSourceSnapshot snapshot,
+            CatalogObjectMembership.Scope scope, LanceReadObjectReceipt wire) {
+        var manifest = decodeObject(snapshot.datasetUri(), wire);
+        var member = manifest.toMembershipReceipt(scope);
+        if (!manifest.uri().equals(snapshot.datasetUri() + "/" + snapshot.manifestRelativePath())
+                || member.bytes() != snapshot.manifestSize()
+                || !Sha256Digests.equalSha256(member.sha256(), HEX.formatHex(snapshot.manifestSha256()))) {
+            throw new IllegalArgumentException("Read manifest differs from original accepted snapshot");
+        }
+        return manifest;
+    }
+
+    private static List<ExactReceipt> decodeObjects(AcceptedSourceSnapshot snapshot,
+            ExactReceipt manifest, List<LanceReadObjectReceipt> wire) {
+        var objects = new ArrayList<ExactReceipt>(wire.size());
+        int pathBytes = 0;
+        for (var receipt : wire) {
+            // The source-relative path has canonical ASCII identity.
+            var object = decodeObject(snapshot.datasetUri(), receipt);
+            pathBytes = Math.addExact(pathBytes, receipt.getRelativePath().length());
+            if (pathBytes > SourceExactClosureAuthority.MAX_SELECTED_PATH_BYTES
+                    || object.uri().equals(manifest.uri())) {
+                throw new IllegalArgumentException("Selected data receipts exceed their original bounds");
+            }
+            objects.add(object);
+        }
+        return objects;
+    }
+
     static void requirePartition(ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot,
             Requirements requirements) {
+        requireSnapshotPartition(partition, snapshot);
+        requireFormatRequirements(partition, snapshot, requirements);
+    }
+
+    private static List<Required> requireFormatRequirements(ScanPartitionDetail partition,
+            AcceptedSourceSnapshot snapshot, Requirements requirements) {
+        if (partition.getPartitionId() != requirements.partitionId()
+                || partition.getPhysicalRows() != requirements.physicalRows()) {
+            throw new IllegalArgumentException("Exact read receipts belong to another accepted partition");
+        }
+        return requirements.required(snapshot);
+    }
+
+    private static void requireSnapshotPartition(ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot) {
         var reference = partition.getAcceptedSnapshot();
         if (!partition.getUnknownFields().asMap().isEmpty() || !partition.hasAcceptedSnapshot()
+                || snapshot.exactRevisionScopeSha256().isEmpty()
                 || !SourceSnapshotCodec.encode(snapshot, reference.getCatalog()).equals(reference)
-                || partition.getPartitionId() != requirements.partitionId()
-                || partition.getPhysicalRows() != requirements.physicalRows()
+                || partition.getPartitionId() < 0
+                || partition.getPartitionId() >= NativeDatasetReadReceiptPort.PARTITION_ID_LIMIT
+                || partition.getPhysicalRows() < 0
+                || partition.getPhysicalRows() > NativeDatasetReadReceiptPort.MAX_PARTITION_ROWS
                 || !partition.getManifestSha256().equals(reference.getManifestSha256())
                 || !partition.getPhysicalSchemaSha256().equals(reference.getPhysicalSchemaSha256())) {
             throw new IllegalArgumentException("Exact read receipts belong to another accepted partition");
         }
-        requirements.required(snapshot);
     }
 
     private static LanceReadObjectReceipt encodeObject(String root, ExactReceipt receipt) {
