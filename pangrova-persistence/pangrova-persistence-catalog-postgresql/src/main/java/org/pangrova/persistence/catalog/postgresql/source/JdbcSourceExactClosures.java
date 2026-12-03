@@ -370,7 +370,8 @@ final class JdbcSourceExactClosures {
             // The canonical relative path domain is ASCII; characters equal UTF-8 bytes.
             pathBytes = Math.addExact(pathBytes, path.length());
             if (pathBytes > SourceExactClosureAuthority.MAX_SELECTED_PATH_BYTES || path.equals(previous)) {
-                throw new IllegalArgumentException("Accepted source selection exceeds its path bound or repeats a member");
+                throw new IllegalArgumentException(
+                        "Accepted source selection exceeds its path bound or repeats a member");
             }
             paths.add(path);
             previous = path;
