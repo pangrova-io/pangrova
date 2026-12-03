@@ -20,6 +20,7 @@ import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.iceberg.parquet.Parquet;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
@@ -36,6 +37,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -130,7 +132,59 @@ public class IcebergJdbcPublicationIntegrationTest {
 
     @Test
     void officialS3RetainedCompactionAdmission() throws Exception {
-        exerciseCompactionAdmission(MigratedPostgres.create(), directory);
+        var db = MigratedPostgres.create();
+        exerciseCompactionAdmission(db, directory);
+        assertObjectOwners(db);
+    }
+
+    @Test
+    void compactionObjectOwnerRegistryBackfillsActualPriorReceipts() throws Exception {
+        var db = SharedPostgres.isolatedDataSource();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("244").load().migrate();
+        // Create the original ordinary SDK publication and recorded maintenance admission before V245.
+        exerciseCompactionAdmission(db, directory);
+        var originalPointer = pointer(db);
+        var originalSlots = count(db, "write_commit_reserved_objects");
+        var originalReceipts = count(db, "write_commit_receipts");
+        var originalPublications = count(db, "iceberg_catalog_publications");
+        var originalMembers = count(db, "iceberg_catalog_publication_members");
+        var originalAdmissions = count(db, "iceberg_compaction_admissions");
+
+        var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("245").load();
+        assertThat(upgraded.migrate().migrationsExecuted).isOne();
+        upgraded.validate();
+        assertObjectOwners(db);
+        assertThat(pointer(db)).isEqualTo(originalPointer);
+        assertThat(count(db, "write_commit_reserved_objects")).isEqualTo(originalSlots);
+        assertThat(count(db, "write_commit_receipts")).isEqualTo(originalReceipts);
+        assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(originalPublications);
+        assertThat(count(db, "iceberg_catalog_publication_members")).isEqualTo(originalMembers);
+        assertThat(count(db, "iceberg_compaction_admissions")).isEqualTo(originalAdmissions);
+        assertThat(upgraded.migrate().migrationsExecuted).isZero();
+    }
+
+    private static void assertObjectOwners(DataSource db) throws SQLException {
+        assertThat(count(db, "iceberg_object_owners")).isEqualTo(2L);
+        try (var connection = db.getConnection();
+             var statement = connection.createStatement();
+             var rows = statement.executeQuery("""
+                     SELECT NOT EXISTS (
+                         SELECT 1 FROM write_commit_reserved_objects s
+                         LEFT JOIN iceberg_object_owners o ON o.fingerprint=s.fingerprint
+                         WHERE o.write_fingerprint IS DISTINCT FROM s.fingerprint
+                            OR o.compaction_fingerprint IS NOT NULL
+                     ), NOT EXISTS (
+                         SELECT 1 FROM iceberg_compaction_admissions a
+                         LEFT JOIN iceberg_object_owners o ON o.fingerprint=a.fingerprint
+                         WHERE o.compaction_fingerprint IS DISTINCT FROM a.fingerprint
+                            OR o.write_fingerprint IS NOT NULL
+                     )
+                     """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getBoolean(1)).isTrue();
+            assertThat(rows.getBoolean(2)).isTrue();
+            assertThat(rows.next()).isFalse();
+        }
     }
 
     /** Actual same-PostgreSQL catalog, original SDK publication and current maintenance lease. */

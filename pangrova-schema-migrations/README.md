@@ -439,3 +439,11 @@ transaction. This is not a normal write receipt, does not create physical
 object slots or publish a snapshot, and grants no cleanup authority. The
 physical maintenance owner, publication transition and durable outcome must
 be qualified independently before a public rewrite is admitted.
+
+V245 records one immutable physical owner identity for an existing ordinary
+write receipt or a recorded Iceberg compaction admission. Original V192 object
+reservations are unchanged; their owner foreign key now identifies the common
+registry, and old ordinary receipts remain retained by its foreign key.
+Existing ordinary write admission and V194 publication checks remain in force.
+A recorded maintenance owner cannot create physical slots or publish a
+snapshot until a separate maintenance lifecycle is qualified.
