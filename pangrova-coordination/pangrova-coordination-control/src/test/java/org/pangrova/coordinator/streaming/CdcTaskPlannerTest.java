@@ -24,6 +24,7 @@ import org.pangrova.streaming.api.source.SourceRecord;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -73,6 +74,103 @@ class CdcTaskPlannerTest {
                     assertThat(range.getStartOffset()).isEqualTo(4L);
                     assertThat(range.getEndOffset()).isEqualTo(7L);
                 }));
+    }
+
+    @Test
+    void boundedPublicationRotatesBusyPartitionsWithoutCroppingTheOriginalInventory() {
+        var partitions = java.util.stream.IntStream.range(0, 6)
+                .mapToObj(partition -> new CdcSourceInventory.PartitionExtent("orders", partition, 0, 30)).toList();
+        var physical = new CdcSourceInventory(stream().sourceProvider(), "local-source-fixture", partitions);
+        var observed = new CdcTaskPlanner.SourceOffsets(physical);
+        Map<TopicPartitionOffset, Long> checkpoint = new HashMap<>();
+        partitions.forEach(partition -> checkpoint.put(
+                new TopicPartitionOffset(partition.topic(), partition.partition()), 0L));
+        var policy = new CdcWatermarkPolicy(java.util.UUID.randomUUID(), Duration.ofSeconds(5), physical);
+        Optional<TopicPartitionOffset> cursor = Optional.empty();
+        for (int cycle = 0; cycle < 3; cycle++) {
+            var next = planWindow(observed, checkpoint, 3L, 3L, 2,
+                    new CdcTaskPlanner.BatchWindow(2, cursor));
+            assertThat(next.tasks()).hasSize(2);
+            assertThat(next.sourceIdentity(stream()).ranges()).hasSize(4);
+            int first = (cycle * 4) % 6;
+            var selected = java.util.stream.IntStream.range(0, 4)
+                    .mapToObj(i -> new TopicPartitionOffset("orders", (first + i) % 6)).toList();
+            assertThat(next.endOffsets().keySet()).containsExactlyInAnyOrderElementsOf(selected);
+            var ranges = next.sourceIdentity(stream()).ranges();
+            for (var range : ranges) {
+                var key = new TopicPartitionOffset(range.topic(), range.partition());
+                assertThat(range.startOffset()).isEqualTo(checkpoint.get(key));
+                assertThat(range.endOffset()).isEqualTo(checkpoint.get(key) + 3L);
+            }
+            var evidence = ranges.stream().map(range -> new RangeEvidence(range, 1, 0, 1, 0,
+                    Optional.of(Instant.EPOCH), Optional.of(Instant.EPOCH))).toList();
+            var committed = next.sourceWithEventTime(stream(), evidence, Optional.of(policy), physical);
+            assertThat(committed.watermarkPolicy()).contains(policy);
+            next.requireCommittedSource(committed);
+            checkpoint.putAll(next.endOffsets());
+            cursor = next.nextStartAfter();
+            assertThat(cursor).contains(selected.get(3));
+        }
+        assertThat(checkpoint.values()).containsOnly(6L);
+    }
+
+    @Test
+    void partialLastPartitionResumesFromItsDurableOffsetAfterOtherPartitionsGetATurn() {
+        var observed = new CdcTaskPlanner.SourceOffsets(inventory());
+        var first = new TopicPartitionOffset("orders", 0);
+        var second = new TopicPartitionOffset("orders", 1);
+        Map<TopicPartitionOffset, Long> checkpoint = new HashMap<>(Map.of(first, 0L, second, 0L));
+        var firstBatch = planWindow(observed, checkpoint, 3L, 12L, 2,
+                new CdcTaskPlanner.BatchWindow(1, Optional.empty()));
+        assertThat(firstBatch.endOffsets()).containsExactlyEntriesOf(Map.of(first, 6L));
+        assertThat(firstBatch.nextStartAfter()).contains(first);
+        checkpoint.putAll(firstBatch.endOffsets());
+        var secondBatch = planWindow(observed, checkpoint, 3L, 12L, 2,
+                new CdcTaskPlanner.BatchWindow(1, firstBatch.nextStartAfter()));
+        assertThat(secondBatch.endOffsets()).containsExactlyEntriesOf(Map.of(second, 6L));
+        checkpoint.putAll(secondBatch.endOffsets());
+        var thirdBatch = planWindow(observed, checkpoint, 3L, 12L, 2,
+                new CdcTaskPlanner.BatchWindow(1, secondBatch.nextStartAfter()));
+        assertThat(thirdBatch.sourceIdentity(stream()).ranges()).containsExactly(
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 6, 9),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 9, 10));
+        checkpoint.putAll(thirdBatch.endOffsets());
+        var last = planWindow(observed, checkpoint, 3L, 12L, 2,
+                new CdcTaskPlanner.BatchWindow(1, thirdBatch.nextStartAfter()));
+        assertThat(last.endOffsets()).containsExactlyEntriesOf(Map.of(second, 12L));
+        checkpoint.putAll(last.endOffsets());
+        assertThat(observed.isIdle(checkpoint)).isTrue();
+        var idle = planWindow(observed, checkpoint, 3L, 12L, 2,
+                new CdcTaskPlanner.BatchWindow(1, last.nextStartAfter()));
+        assertThat(idle.nextStartAfter()).isEmpty();
+        assertThat(idle.tasks()).isEmpty();
+    }
+
+    @Test
+    void standardWindowBoundsTheEntirePublicationAtExistingTaskRangeWidth() {
+        var partitions = java.util.stream.IntStream.range(0, 70)
+                .mapToObj(partition -> new CdcSourceInventory.PartitionExtent("orders", partition, 0, 2_000)).toList();
+        Map<TopicPartitionOffset, Long> checkpoint = new HashMap<>();
+        partitions.forEach(partition -> checkpoint.put(
+                new TopicPartitionOffset(partition.topic(), partition.partition()), 0L));
+        var observed = new CdcTaskPlanner.SourceOffsets(new CdcSourceInventory(
+                stream().sourceProvider(), "local-source-fixture", partitions));
+        var next = CdcTaskPlanner.plan(stream(), observed, plan(), checkpoint,
+                1_000L, 1_000L, 8, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
+        assertThat(next.tasks()).hasSize(8);
+        assertThat(next.endOffsets()).hasSize(64);
+        assertThat(next.tasks()).allSatisfy(task -> assertThat(task.getCdcIngest().getRangesCount()).isEqualTo(8));
+        assertThat(next.endOffsets().values()).containsOnly(1_000L);
+        assertThat(next.nextStartAfter()).contains(new TopicPartitionOffset("orders", 63));
+    }
+
+    private static CdcTaskPlanner.CdcTaskPlan planWindow(CdcTaskPlanner.SourceOffsets source,
+            Map<TopicPartitionOffset, Long> checkpoint, long rangeLimit, long partitionLimit,
+            int rangesPerTask, CdcTaskPlanner.BatchWindow window) {
+        return CdcTaskPlanner.plan(stream(), source, plan(), checkpoint, rangeLimit, partitionLimit,
+                rangesPerTask, window, attempt(), security(), grant(), 4_102_444_800_000L,
+                "00000000-0000-0000-0000-000000000001", 42L);
     }
 
     @Test
