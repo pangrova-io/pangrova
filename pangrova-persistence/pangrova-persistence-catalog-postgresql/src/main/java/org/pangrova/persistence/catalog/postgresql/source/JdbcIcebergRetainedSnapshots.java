@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
@@ -81,17 +82,39 @@ public final class JdbcIcebergRetainedSnapshots {
     static boolean lockForRewrite(Connection c, SourceCatalogDeployment deployment, SourceTableKey key)
             throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
+        return tableEnrollment(c, deployment, key.table(), true);
+    }
+
+    /** Denial-only classification for host-owned, already-authorized connector lifecycle operations. */
+    static boolean isEnrolled(Connection c, SourceCatalogDeployment deployment, SchemaTableName table,
+            boolean lockForMutation) throws SQLException {
+        try (var catalog = c.prepareStatement("""
+                SELECT 1 FROM catalog_definitions
+                WHERE name=? AND incarnation_id=? AND revision=? AND state='ACTIVE' AND provider='iceberg'
+                FOR SHARE
+                """)) {
+            catalog.setString(1, deployment.catalog());
+            catalog.setString(2, deployment.incarnation());
+            catalog.setLong(3, deployment.revision());
+            try (var rows = catalog.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Iceberg catalog deployment is no longer current");
+            }
+        }
+        return tableEnrollment(c, deployment, table, lockForMutation);
+    }
+
+    private static boolean tableEnrollment(Connection c, SourceCatalogDeployment deployment, SchemaTableName table,
+            boolean lockForMutation) throws SQLException {
         UUID controlTable;
         // Acceptance locks the same physical control row FOR SHARE until its publication commits.
         try (var lock = c.prepareStatement("""
                 SELECT t.table_id FROM table_control_name_reservation n
                 JOIN table_control_registry t ON t.table_id=n.table_id
                 WHERE n.catalog_name=? AND n.schema_name=? AND n.table_name=?
-                FOR UPDATE OF t
-                """)) {
+                """ + (lockForMutation ? " FOR UPDATE OF t" : ""))) {
             lock.setString(1, deployment.catalog());
-            lock.setString(2, key.table().schema());
-            lock.setString(3, key.table().table());
+            lock.setString(2, table.schema());
+            lock.setString(3, table.table());
             try (var rows = lock.executeQuery()) {
                 if (!rows.next()) return false;
                 controlTable = rows.getObject(1, UUID.class);

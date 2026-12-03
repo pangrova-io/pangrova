@@ -34,23 +34,35 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
     private final IcebergTableHandle handle;
     private final IcebergCommitNotifier notifier;
     private final String tenantId;
+    private final ConnectorSession session;
+    private final IcebergAcceptedReads acceptedReads;
 
     IcebergClusteringMaintenance(Catalog catalog, Table table, IcebergTableHandle handle,
-            IcebergCommitNotifier notifier, ConnectorSession session) {
+            IcebergCommitNotifier notifier, ConnectorSession session, IcebergAcceptedReads acceptedReads) {
         this.catalog = catalog;
         this.table = table;
         this.handle = handle;
         this.notifier = notifier;
+        this.session = session;
+        this.acceptedReads = acceptedReads;
         this.tenantId = session.getProperties().get("tenant_id");
         if (tenantId == null || tenantId.isBlank()) {
             throw new IllegalArgumentException("Clustering requires a tenant-bound connector session");
         }
     }
 
+    private void requireOrdinaryMutation() {
+        acceptedReads.requireOrdinaryMutation(session,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName(handle.schemaName(), handle.tableName()));
+    }
+
     @Override
     public void setOrder(List<String> columns, ClusteringMode mode, Runnable requireAuthority) {
-        IcebergClusteringOrder.set(IcebergDeclarationCommit.bindExact(catalog, table, requireAuthority),
-                columns, mode);
+        requireOrdinaryMutation();
+        IcebergClusteringOrder.set(IcebergDeclarationCommit.bindExact(catalog, table, () -> {
+            requireOrdinaryMutation();
+            requireAuthority.run();
+        }), columns, mode);
     }
 
     @Override
@@ -108,11 +120,16 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
     @Override
     public OptionalLong rewrite(UUID runId, String expectedRevision, StageDispatcher dispatcher,
             Runnable requireAuthority) {
-        Table bound = IcebergDeclarationCommit.bindExact(catalog, table, requireAuthority);
+        requireOrdinaryMutation();
+        Table bound = IcebergDeclarationCommit.bindExact(catalog, table, () -> {
+            requireOrdinaryMutation();
+            requireAuthority.run();
+        });
         var scope = IcebergReclusterScope.filter(bound, revision(bound), expectedRevision);
         var declaration = requireDeclaration(bound);
         try {
             var staged = dispatcher.stage(expectedRevision, requireAuthority);
+            requireOrdinaryMutation();
             requireAuthority.run();
             if (!IcebergCompactionExecutor.publishRecluster(bound, sortOrder(bound, declaration), runId,
                     declaration.generation(), staged.attemptId(), staged.files(), scope)) {
@@ -131,6 +148,7 @@ final class IcebergClusteringMaintenance implements ClusteringMaintenance {
 
     @Override
     public List<String> stage(String expectedRevision, UUID attemptId, Runnable requireActive) {
+        requireOrdinaryMutation();
         var scope = IcebergReclusterScope.filter(table, revision(), expectedRevision);
         var declaration = requireDeclaration(table);
         return IcebergCompactionExecutor.stageRecluster(table, sortOrder(table, declaration), attemptId,
