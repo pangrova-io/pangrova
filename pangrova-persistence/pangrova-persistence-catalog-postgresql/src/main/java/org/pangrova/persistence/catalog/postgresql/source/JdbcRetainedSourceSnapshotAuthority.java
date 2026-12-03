@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -16,12 +17,11 @@ import java.sql.SQLException;
 
 /** Exact immutable accepted-membership holds, isolated from catalog head and write publication logic. */
 final class JdbcRetainedSourceSnapshotAuthority {
-    enum Operation { PIN, VALIDATE, RELEASE }
 
     private JdbcRetainedSourceSnapshotAuthority() {}
 
-    record Hold(SourceTableKey key, SnapshotPinOwner owner, Operation operation) {
-        boolean releasing() { return operation == Operation.RELEASE; }
+    record Hold(SourceTableKey key, SnapshotPinOwner owner, RetainedSourceSnapshotOperation operation) {
+        boolean releasing() { return operation == RetainedSourceSnapshotOperation.RELEASE; }
     }
 
     @FunctionalInterface
@@ -129,12 +129,13 @@ final class JdbcRetainedSourceSnapshotAuthority {
         return accepted;
     }
 
-    static void apply(Connection connection, SourceSnapshot accepted, SnapshotPinOwner owner, Operation operation)
+    static void apply(Connection connection, SourceSnapshot accepted, SnapshotPinOwner owner,
+            RetainedSourceSnapshotOperation operation)
             throws SQLException {
         String predicate = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
                 + "AND published_version=? AND fingerprint=? AND owner_namespace=? "
                 + "AND owner_generation=? AND owner_attempt=?";
-        if (operation == Operation.PIN) {
+        if (operation == RetainedSourceSnapshotOperation.PIN) {
             try (var statement = connection.prepareStatement(
                     "INSERT INTO managed_source_retained_snapshot_pins "
                     + "(catalog_name,catalog_incarnation,tenant_id,table_id,published_version,fingerprint,"
@@ -144,7 +145,7 @@ final class JdbcRetainedSourceSnapshotAuthority {
                 statement.executeUpdate();
             }
         }
-        if (operation == Operation.RELEASE) {
+        if (operation == RetainedSourceSnapshotOperation.RELEASE) {
             // Record a tombstone even if a prior acquisition acknowledgement was lost.
             try (var statement = connection.prepareStatement(
                     "INSERT INTO managed_source_retained_snapshot_pins "

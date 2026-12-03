@@ -1,8 +1,8 @@
 package org.pangrova.client.cli;
 
 import org.pangrova.client.http.FileClient;
-import org.pangrova.client.http.FileLocation;
-import org.pangrova.client.http.MultipartReceipt;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.MultipartReceipt;
 
 import java.io.IOException;
 import java.nio.file.Path;

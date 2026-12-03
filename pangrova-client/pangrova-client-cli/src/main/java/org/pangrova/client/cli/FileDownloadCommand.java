@@ -2,8 +2,8 @@ package org.pangrova.client.cli;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.client.http.FileClient;
-import org.pangrova.client.http.FileLocation;
-import org.pangrova.client.http.FileRangeCheckpoint;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.FileRangeCheckpoint;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import java.io.IOException;

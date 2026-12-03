@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
@@ -49,9 +50,9 @@ final class ScheduleClaimFixture {
 
         var old = repo.claimDueSchedule("former-owner", Duration.ofMinutes(1)).orElseThrow();
         assertThat(old.commandId()).isEqualTo(expired.commandId());
-        repo.controlSchedule(AtomicPauseFixture.command(header, SchedulingPauseCommand.Action.SUSPEND));
+        repo.controlSchedule(AtomicPauseFixture.command(header, SchedulePauseAction.SUSPEND));
         var paused = repo.findObject(header.id()).orElseThrow();
-        repo.controlSchedule(AtomicPauseFixture.command(paused, SchedulingPauseCommand.Action.RESUME));
+        repo.controlSchedule(AtomicPauseFixture.command(paused, SchedulePauseAction.RESUME));
         var current = repo.findObject(header.id()).orElseThrow();
         var claim = new JdbcMaterializationRepository(previous.db())
                 .claimDueSchedule("current-owner", recover ? Duration.ofSeconds(12) : Duration.ofMinutes(10)).orElseThrow();

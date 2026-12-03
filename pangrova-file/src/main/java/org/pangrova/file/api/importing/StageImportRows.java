@@ -1,6 +1,6 @@
 package org.pangrova.file.api.importing;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.ExactManagedFileReference;

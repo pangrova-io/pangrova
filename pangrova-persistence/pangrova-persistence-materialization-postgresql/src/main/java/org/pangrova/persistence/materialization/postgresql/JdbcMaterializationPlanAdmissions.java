@@ -1,5 +1,6 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.persistence.materialization.api.enums.PlanAdmissionOutcome;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -33,17 +34,17 @@ public final class JdbcMaterializationPlanAdmissions implements MaterializationP
     }
 
     @Override
-    public Outcome admit(MaterializationPlanAdmission admission) {
+    public PlanAdmissionOutcome admit(MaterializationPlanAdmission admission) {
         Objects.requireNonNull(admission, "admission");
         return sql.inTransaction("admit materialization plan", connection -> {
             try (var insert = connection.prepareStatement(INSERT)) {
                 bind(insert, admission);
-                if (insert.executeUpdate() == 1) return Outcome.ADMITTED;
+                if (insert.executeUpdate() == 1) return PlanAdmissionOutcome.ADMITTED;
             }
             try (var exact = connection.prepareStatement(EXACT)) {
                 bind(exact, admission);
                 try (var rows = exact.executeQuery()) {
-                    if (rows.next()) return Outcome.REPLAYED;
+                    if (rows.next()) return PlanAdmissionOutcome.REPLAYED;
                 }
             }
             throw MaterializationException.requestRejected("Conflicting immutable materialization plan admission");

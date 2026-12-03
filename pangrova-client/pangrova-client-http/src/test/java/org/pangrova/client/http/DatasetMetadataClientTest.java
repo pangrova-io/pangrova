@@ -12,10 +12,10 @@ import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy;
+import org.pangrova.common.enums.DatasetReadCapability;
+import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.State;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -67,9 +67,9 @@ class DatasetMetadataClientTest {
                     .trustStorePassword("fixture-password").bearerToken(TOKEN).build()) {
                 var status = rest.trainingDatasets().versionStatus(ID);
                 assertThat(status.id()).isEqualTo(ID);
-                assertThat(status.state()).isEqualTo(State.PUBLISHED);
-                assertThat(status.readStrategy()).isEqualTo(ReadStrategy.SNAPSHOT);
-                assertThat(status.readCapability()).isEqualTo(ReadCapability.SNAPSHOT_SQL);
+                assertThat(status.state()).isEqualTo(DatasetVersionState.PUBLISHED);
+                assertThat(status.readStrategy()).isEqualTo(DatasetReadStrategy.SNAPSHOT);
+                assertThat(status.readCapability()).isEqualTo(DatasetReadCapability.SNAPSHOT_SQL);
                 assertThat(status.manifestSha256()).isEqualTo(DIGEST);
                 assertThat(status.rowCount()).isNull();
                 assertThat(status.retentionUntil()).isEqualTo(Instant.ofEpochMilli(1));
@@ -92,8 +92,8 @@ class DatasetMetadataClientTest {
         try (var rest = rest(server)) {
             var datasets = rest.trainingDatasets();
             var pending = datasets.versionStatus(ID);
-            assertThat(pending.state()).isEqualTo(State.PUBLISHING);
-            assertThat(pending.readStrategy()).isEqualTo(ReadStrategy.MATERIALIZED);
+            assertThat(pending.state()).isEqualTo(DatasetVersionState.PUBLISHING);
+            assertThat(pending.readStrategy()).isEqualTo(DatasetReadStrategy.MATERIALIZED);
             assertThat(pending.manifestSha256()).isNull();
             assertThat(pending.rowCount()).isNull();
             var published = materialized("PUBLISHED");
@@ -108,7 +108,7 @@ class DatasetMetadataClientTest {
             assertThat(datasets.versionStatus(ID).rowCount()).isEqualTo(9_007_199_254_740_993L);
             published.put("state", "RETIRED");
             reply.set(published);
-            assertThat(datasets.versionStatus(ID).state()).isEqualTo(State.RETIRED);
+            assertThat(datasets.versionStatus(ID).state()).isEqualTo(DatasetVersionState.RETIRED);
         } finally {
             server.stop(0);
         }

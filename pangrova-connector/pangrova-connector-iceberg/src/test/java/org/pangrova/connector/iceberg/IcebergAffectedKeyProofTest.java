@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.enums.AffectedKeyScalarType;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.PartitionSpec;
@@ -164,7 +165,7 @@ class IcebergAffectedKeyProofTest {
     }
 
     private static List<String> keys(IcebergAffectedKeyProof.Evidence proof) {
-        assertThat(proof.fields()).containsExactly(new AffectedKeyMembership.Field(2, "group_key", AffectedKeyMembership.ScalarType.STRING));
+        assertThat(proof.fields()).containsExactly(new AffectedKeyMembership.Field(2, "group_key", AffectedKeyScalarType.STRING));
         return proof.keys().stream().map(key -> key.values().get(0).canonical()).toList();
     }
 

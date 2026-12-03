@@ -1,5 +1,6 @@
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.streaming.enums.TriggerPriority;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
@@ -280,7 +281,7 @@ public class MaintenanceScheduler implements AutoCloseable {
                 CompletableFuture<CompactionResult> compaction =
                         maintenance.compactAsync(task.tableName());
                 issued = compaction;
-                awaited = compaction.thenApply(ScheduledMaintenanceOutcome::forCompaction);
+                awaited = compaction.thenApply(result -> ScheduledMaintenanceOutcome.forCompaction(result.outcome()));
             }
             ScheduledMaintenanceOutcome outcome = awaited
                 .orTimeout(config.taskTimeout().toMillis(), TimeUnit.MILLISECONDS)

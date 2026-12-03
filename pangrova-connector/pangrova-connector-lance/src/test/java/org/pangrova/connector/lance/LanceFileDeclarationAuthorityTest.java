@@ -25,7 +25,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
-import org.pangrova.connector.api.metadata.table.FileColumnDeclaration.StorageMode;
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -111,14 +111,14 @@ class LanceFileDeclarationAuthorityTest {
             assertThat(added.revision()).isEqualTo(2);
             assertThat(metadata.getTableMetadata(session, added)).isEqualTo(canonical);
             assertThat(metadata.getFileColumnDeclarations(session, added)).containsExactly(
-                    new FileColumnDeclaration("payload", StorageMode.MANAGED));
+                    new FileColumnDeclaration("payload", FileColumnStorageMode.MANAGED));
             var external = declaration(file.getSchema(), new SchemaTableName("db", "external"),
                     Map.of(FILE + "payload", "true", STORAGE + "payload", "EXTERNAL"));
             metadata.createTable(session, external);
             assertThat(metadata.getTableMetadata(session, metadata.getTableHandle(session, external.table())))
                     .isEqualTo(external);
             assertThat(metadata.getFileColumnDeclarations(session, metadata.getTableHandle(session, external.table())))
-                    .containsExactly(new FileColumnDeclaration("payload", StorageMode.EXTERNAL));
+                    .containsExactly(new FileColumnDeclaration("payload", FileColumnStorageMode.EXTERNAL));
             assertThatThrownBy(() -> metadata.getTableMetadata(session, original)).hasMessageContaining("exact durable evidence");
 
             file.alterColumns(List.of(new ColumnAlteration.Builder("payload").rename("attachment").build()));
@@ -129,7 +129,7 @@ class LanceFileDeclarationAuthorityTest {
                     .isEqualTo(declaration(file.getSchema(), TABLE, managed("attachment")));
             assertThat(renamed.properties()).doesNotContainKeys(FILE + "payload", STORAGE + "payload");
             assertThat(metadata.getFileColumnDeclarations(session, renamed)).containsExactly(
-                    new FileColumnDeclaration("attachment", StorageMode.MANAGED));
+                    new FileColumnDeclaration("attachment", FileColumnStorageMode.MANAGED));
             file.dropColumns(List.of("attachment"));
             oracle.expect(file.getSchema());
             metadata.dropColumn(session, renamed, "attachment");

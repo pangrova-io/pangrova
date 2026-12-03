@@ -240,7 +240,7 @@ final class JdbcStageCopyEvidence {
                 if (!rows.next()) return;
                 // A missing governed join is never success. Only an explicit exact task has a
                 // distinct durable witness; verify every unmatched admission, not just this row.
-                if (!org.pangrova.common.file.StagePublicationMode.EXACT_VERSIONED.name().equals(rows.getString(1))) {
+                if (!org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED.name().equals(rows.getString(1))) {
                     throw unresolved();
                 }
             }

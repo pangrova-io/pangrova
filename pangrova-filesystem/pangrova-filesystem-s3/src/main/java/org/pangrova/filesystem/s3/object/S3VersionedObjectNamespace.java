@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.s3.object;
 
+import org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.VersionedObjectNamespace;
@@ -77,7 +78,7 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
     }
 
     @Override
-    public CreateOutcome create(String key, Supplier<InputStream> data, long sizeBytes,
+    public ObjectNamespaceCreateOutcome create(String key, Supplier<InputStream> data, long sizeBytes,
             byte[] sha256, Map<String, String> tags) {
         if (sizeBytes < 0 || sha256 == null || sha256.length != SHA256_BYTES) {
             throw new IllegalArgumentException("Object creation requires size and SHA-256");
@@ -96,15 +97,15 @@ public final class S3VersionedObjectNamespace implements VersionedObjectNamespac
             String code = rejection.awsErrorDetails() == null ? null : rejection.awsErrorDetails().errorCode();
             int status = rejection.statusCode();
             if (status == HTTP_NOT_FOUND && "NoSuchBucket".equals(code)) {
-                return CreateOutcome.NAMESPACE_MISSING;
+                return ObjectNamespaceCreateOutcome.NAMESPACE_MISSING;
             }
             if ((status == HTTP_PRECONDITION_FAILED && "PreconditionFailed".equals(code))
                     || (status == HTTP_CONFLICT && "ConditionalRequestConflict".equals(code))) {
-                return CreateOutcome.CONFLICT;
+                return ObjectNamespaceCreateOutcome.CONFLICT;
             }
             throw rejection;
         }
-        return CreateOutcome.CREATED;
+        return ObjectNamespaceCreateOutcome.CREATED;
     }
 
     @Override

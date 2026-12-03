@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata.table;
 
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.types.TypeSignature;
 import org.pangrova.types.enums.PangrovaType;
@@ -12,13 +13,12 @@ import java.util.Objects;
 
 /** Semantic FILE declaration over the canonical named row type, independent of the storage provider and format. */
 @Experimental
-public record FileColumnDeclaration(String columnName, StorageMode storage) {
+public record FileColumnDeclaration(String columnName, FileColumnStorageMode storage) {
     public static final String COLUMN_PREFIX = "pangrova.file.column.";
     public static final String STORAGE_PREFIX = "pangrova.file.storage.";
     private static final TypeSignature FILE_SIGNATURE =
             PangrovaTypeConverter.fromSqlTypeName("FILE").getTypeSignature();
 
-    public enum StorageMode { EXTERNAL, MANAGED }
 
     public FileColumnDeclaration {
         if (columnName == null || columnName.isBlank()) throw new IllegalArgumentException("FILE column name required");
@@ -75,10 +75,10 @@ public record FileColumnDeclaration(String columnName, StorageMode storage) {
      * Indexes already proven declarations against the exact selected schema, not against another
      * property lookup. A connector cannot project FILE semantics onto a missing or incompatible column.
      */
-    public static Map<String, StorageMode> selectedStorage(List<ConnectorTableMetadata.Column> columns,
+    public static Map<String, FileColumnStorageMode> selectedStorage(List<ConnectorTableMetadata.Column> columns,
             List<FileColumnDeclaration> declarations) {
         var byName = indexedColumns(columns.stream().map(ColumnShape::from).toList());
-        var storage = new HashMap<String, StorageMode>();
+        var storage = new HashMap<String, FileColumnStorageMode>();
         for (var declaration : declarations) {
             requireFile(byName, declaration.columnName());
             if (storage.putIfAbsent(declaration.columnName(), declaration.storage()) != null) {
@@ -98,15 +98,15 @@ public record FileColumnDeclaration(String columnName, StorageMode storage) {
         return byName;
     }
 
-    private static StorageMode storage(String name, Map<String, String> properties) {
+    private static FileColumnStorageMode storage(String name, Map<String, String> properties) {
         // Original SQL FILE and FILE EXTERNAL store only the marker.
-        if (!properties.containsKey(STORAGE_PREFIX + name)) return StorageMode.EXTERNAL;
+        if (!properties.containsKey(STORAGE_PREFIX + name)) return FileColumnStorageMode.EXTERNAL;
         return explicitStorage(name, properties.get(STORAGE_PREFIX + name));
     }
 
-    private static StorageMode explicitStorage(String name, String value) {
-        if ("EXTERNAL".equalsIgnoreCase(value)) return StorageMode.EXTERNAL;
-        if ("MANAGED".equalsIgnoreCase(value)) return StorageMode.MANAGED;
+    private static FileColumnStorageMode explicitStorage(String name, String value) {
+        if ("EXTERNAL".equalsIgnoreCase(value)) return FileColumnStorageMode.EXTERNAL;
+        if ("MANAGED".equalsIgnoreCase(value)) return FileColumnStorageMode.MANAGED;
         throw invalid(name);
     }
 

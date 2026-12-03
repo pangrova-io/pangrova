@@ -1,5 +1,6 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.enums.QueryJobResultState;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -68,7 +69,7 @@ final class QueryJobReceipt {
             requireIntent(key, sqlSha256);
             var result = Consumption.read(root.get("result_consumption"));
             if (UNKNOWN.equals(root.path("phase").textValue()) && root.get("submission").isNull()) {
-                if (result.state() != ResultState.NOT_STARTED) throw invalid();
+                if (result.state() != QueryJobResultState.NOT_STARTED) throw invalid();
                 throw new IllegalStateException(
                         "Query submission outcome is unconfirmed; never resubmit automatically");
             }
@@ -114,13 +115,13 @@ final class QueryJobReceipt {
         }
 
         Evidence complete(long rows, long bytes, String sha256) {
-            if (consumption.state() != ResultState.CLAIM_UNCONFIRMED) throw invalid();
+            if (consumption.state() != QueryJobResultState.CLAIM_UNCONFIRMED) throw invalid();
             return new Evidence(key, sqlSha256, submission, Consumption.complete(
                     consumption.outputPath(), rows, bytes, sha256));
         }
 
         void requireUnclaimed() {
-            if (consumption.state() != ResultState.NOT_STARTED) {
+            if (consumption.state() != QueryJobResultState.NOT_STARTED) {
                 throw new IllegalStateException(
                         "Query result already claimed or completed; never replay automatically");
             }
@@ -132,9 +133,8 @@ final class QueryJobReceipt {
         }
     }
 
-    enum ResultState { NOT_STARTED, CLAIM_UNCONFIRMED, CONSUMED, NO_RESULT }
-
-    record Consumption(ResultState state, String outputPath, String draftPath, Long rows, Long bytes, String sha256) {
+    record Consumption(QueryJobResultState state, String outputPath, String draftPath, Long rows, Long bytes, String
+            sha256) {
         Consumption {
             Objects.requireNonNull(state, "Result consumption state");
             boolean valid = switch (state) {
@@ -165,20 +165,20 @@ final class QueryJobReceipt {
         }
 
         static Consumption notStarted() {
-            return new Consumption(ResultState.NOT_STARTED, null, null, null, null, null);
+            return new Consumption(QueryJobResultState.NOT_STARTED, null, null, null, null, null);
         }
 
         static Consumption noResult() {
-            return new Consumption(ResultState.NO_RESULT, null, null, null, null, null);
+            return new Consumption(QueryJobResultState.NO_RESULT, null, null, null, null, null);
         }
 
         static Consumption claim(Path output, Path draft) {
-            return new Consumption(ResultState.CLAIM_UNCONFIRMED, output.toString(), draft.toString(),
+            return new Consumption(QueryJobResultState.CLAIM_UNCONFIRMED, output.toString(), draft.toString(),
                     null, null, null);
         }
 
         static Consumption complete(String output, long rows, long bytes, String sha256) {
-            return new Consumption(ResultState.CONSUMED, output, null, rows, bytes, sha256);
+            return new Consumption(QueryJobResultState.CONSUMED, output, null, rows, bytes, sha256);
         }
 
         Map<String, Object> wire() {
@@ -195,7 +195,7 @@ final class QueryJobReceipt {
         static Consumption read(JsonNode node) {
             if (node == null || !node.isObject() || node.size() != 6
                     || !node.path("state").isTextual()) throw invalid();
-            var result = new Consumption(ResultState.valueOf(node.get("state").textValue()),
+            var result = new Consumption(QueryJobResultState.valueOf(node.get("state").textValue()),
                     nullableText(node.get("output_path")), nullableText(node.get("draft_path")),
                     nullableLong(node.get("rows")), nullableLong(node.get("bytes")), nullableText(node.get("sha256")));
             return result;

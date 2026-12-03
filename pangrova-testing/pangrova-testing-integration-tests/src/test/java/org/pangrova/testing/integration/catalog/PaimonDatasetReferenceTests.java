@@ -21,11 +21,11 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.enums.FeatureSplitKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
@@ -80,7 +80,7 @@ final class PaimonDatasetReferenceTests {
             var definition = new Definition(key, source, schema.getNamesList(),
                     Base64.getEncoder().encodeToString(schema.toByteArray()),
                     Sha256Digests.sha256Hex(schema.toByteArray()), now.plusSeconds(600), owner.id(),
-                    ReadStrategy.SNAPSHOT, deployment.fingerprint());
+                    TrainingDatasetReadStrategy.SNAPSHOT, deployment.fingerprint());
             var intent = intent(key, name);
             var store = store(db, intent, root.tenant());
             store.createWithSources(logical(key, hold, name, schema, now, definition.retentionUntil()),
@@ -91,9 +91,9 @@ final class PaimonDatasetReferenceTests {
             store.confirmSourceHold(key, intent, hold, member -> retained.pin(proof, owner), now);
             var restarted = store(db, intent, root.tenant());
             var version = restarted.find(key).orElseThrow();
-            assertThat(version.state()).isEqualTo(State.PUBLISHING);
+            assertThat(version.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
             var recovered = restarted.sourceHolds(key).get(0);
-            assertThat(recovered).isEqualTo(new SourceHoldStatus(hold, PinState.PINNED));
+            assertThat(recovered).isEqualTo(new SourceHoldStatus(hold, TrainingDatasetPinState.PINNED));
             var held = new Held(catalog, retained, restarted, version, recovered, proof, owner);
             assertThat(held.restore()).isEqualTo(proof);
             verifyReferenceFailures(held);
@@ -138,11 +138,11 @@ final class PaimonDatasetReferenceTests {
         var hold = held.status().hold();
         var oldIdentity = new DatasetSourceHold(hold.source(), hold.catalogSha256(), "unqualified-read", hold.owner());
         assertThatThrownBy(() -> PaimonDatasetRetainedSource.restore(held.version(),
-                new SourceHoldStatus(oldIdentity, PinState.PINNED), held.catalog(), held.retained()::restore))
+                new SourceHoldStatus(oldIdentity, TrainingDatasetPinState.PINNED), held.catalog(), held.retained()::restore))
                 .isInstanceOf(IllegalArgumentException.class);
         var deploymentToken = new DatasetSourceHold(hold.source(), "0".repeat(64), hold.readIdentity(), hold.owner());
         assertThatThrownBy(() -> PaimonDatasetRetainedSource.restore(held.version(),
-                new SourceHoldStatus(deploymentToken, PinState.PINNED), held.catalog(), held.retained()::restore))
+                new SourceHoldStatus(deploymentToken, TrainingDatasetPinState.PINNED), held.catalog(), held.retained()::restore))
                 .isInstanceOf(IllegalStateException.class);
         assertThat(reference.tableRoot()).isEqualTo(root.scope().tableRoot());
     }

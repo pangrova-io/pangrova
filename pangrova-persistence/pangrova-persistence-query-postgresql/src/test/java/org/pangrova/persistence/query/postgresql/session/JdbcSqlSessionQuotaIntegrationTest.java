@@ -1,8 +1,9 @@
 package org.pangrova.persistence.query.postgresql.session;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -64,7 +65,7 @@ class JdbcSqlSessionQuotaIntegrationTest extends ContainerTestBase {
         assertThatThrownBy(() -> b.openOrReplay(owner, new SqlSessionState.Open(originalRequest.keyDigest(),
                 Map.of("schema", "changed"), originalRequest.lifetimeMillis())))
                 .isInstanceOfSatisfying(SqlSessionException.class,
-                        failure -> assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.OPEN_CONFLICT));
+                        failure -> assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.OPEN_CONFLICT));
         requireQuota(() -> b.open(owner, Map.of(), LIFETIME));
         var mutated = a.set(owner, new SqlSessionState.Mutation("accepted", original.selection(), "schema", "updated"));
         a.close(owner, original.selection().sessionId());
@@ -76,7 +77,7 @@ class JdbcSqlSessionQuotaIntegrationTest extends ContainerTestBase {
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThatThrownBy(() -> a.activeHead(owner, expiring.selection().sessionId()))
                         .isInstanceOfSatisfying(SqlSessionException.class,
-                                failure -> assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE)));
+                                failure -> assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE)));
         assertThat(a.open(owner, Map.of(), LIFETIME)).isNotNull();
         requireQuota(() -> b.open(owner, Map.of(), LIFETIME));
     }
@@ -225,12 +226,12 @@ class JdbcSqlSessionQuotaIntegrationTest extends ContainerTestBase {
 
     private static void assertOneWinner(List<Object> results, int blocked) {
         assertThat(results).filteredOn(SqlSessionState.class::isInstance).hasSize(1);
-        assertThat(results).filteredOn(SqlSessionException.Reason.ACTIVE_QUOTA::equals).hasSize(blocked);
+        assertThat(results).filteredOn(SqlSessionFailureReason.ACTIVE_QUOTA::equals).hasSize(blocked);
     }
 
     private static void requireQuota(Callable<SqlSessionState> action) {
         assertThatThrownBy(action::call).isInstanceOfSatisfying(SqlSessionException.class,
-                error -> assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.ACTIVE_QUOTA));
+                error -> assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.ACTIVE_QUOTA));
     }
 
     private static SqlSessionState.Open request(String name, Duration lifetime) {

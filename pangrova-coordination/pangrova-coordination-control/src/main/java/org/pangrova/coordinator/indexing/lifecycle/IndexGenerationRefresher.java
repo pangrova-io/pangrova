@@ -1,5 +1,8 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.exception.ScalarPublicationMetadataInvalidException;
+import org.pangrova.coordinator.enums.NativeSourceObservation;
+import org.pangrova.coordinator.enums.ScalarSourceObservation;
 import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
 import org.pangrova.indexing.api.exception.ScalarIndexValueContractException;
@@ -88,10 +91,10 @@ final class IndexGenerationRefresher {
         var observation = ScalarPublicationSource.observe(descriptor, active, target);
         if (!store.findActiveIndexGeneration(descriptor.indexId()).equals(Optional.ofNullable(active))
                 || !store.findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent()) return false;
-        if (observation == ScalarPublicationSource.Observation.UNQUALIFIED) {
+        if (observation == ScalarSourceObservation.UNQUALIFIED) {
             isolate(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
         }
-        return observation == ScalarPublicationSource.Observation.QUALIFIED;
+        return observation == ScalarSourceObservation.QUALIFIED;
     }
 
     private boolean admitNativeBase(IndexMetadataStore store, IndexDescriptor descriptor,
@@ -124,10 +127,10 @@ final class IndexGenerationRefresher {
         }
         var observation = NativeSourceTransition.observe(store, deps.buildServices(),
                 descriptor, active, accessors, observedSnapshot);
-        if (observation == NativeSourceTransition.Observation.UNQUALIFIED) {
+        if (observation == NativeSourceObservation.UNQUALIFIED) {
             isolate(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
         }
-        return observation == NativeSourceTransition.Observation.QUALIFIED;
+        return observation == NativeSourceObservation.QUALIFIED;
     }
 
     private static Optional<IndexDescriptor> isolate(

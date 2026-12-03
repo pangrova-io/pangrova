@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.paimon.enums.PaimonFileIoState;
+import org.pangrova.connector.paimon.enums.PaimonFileIoMode;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 
 import org.apache.paimon.catalog.CatalogContext;
@@ -17,7 +19,7 @@ import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -56,37 +58,34 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private final transient ObjectStoreAccessor accessor;
     private final transient java.nio.file.Path stagingDirectory;
     private final long metadataLimit;
-    private final Mode mode;
+    private final PaimonFileIoMode mode;
     private final transient PaimonRetainedObjects retained;
     private final transient PaimonCatalogSnapshotFile historical;
     private final transient PaimonWriteStage stage;
 
-    private enum State { OPEN, DRAINING, CLOSED, FAILED }
-
-    private enum Mode { DISCOVERY, CONDITIONAL_CREATE, RETAINED, STAGED }
-
     private int active;
-    private State state = State.OPEN;
+    private PaimonFileIoState state = PaimonFileIoState.OPEN;
     private IOException closeFailure;
 
     /** Transfers the dedicated provider's ownership only after successful construction. */
     PaimonSharedObjectFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
             java.nio.file.Path stagingDirectory, long metadataLimit) {
-        this(warehouse, location, owner, stagingDirectory, metadataLimit, null, null, null, Mode.CONDITIONAL_CREATE);
+        this(warehouse, location, owner, stagingDirectory, metadataLimit, null, null, null,
+                PaimonFileIoMode.CONDITIONAL_CREATE);
     }
 
     /** Current-version metadata discovery only; no staging or mutable publication capability. */
     static PaimonSharedObjectFileIO discovery(String warehouse, ObjectLocation location,
             ObjectStoreAccessorProvider owner) {
         return new PaimonSharedObjectFileIO(warehouse, location, owner, null, MAX_METADATA_BYTES,
-                null, null, null, Mode.DISCOVERY);
+                null, null, null, PaimonFileIoMode.DISCOVERY);
     }
 
     /** A separate, read-only view of an authenticated immutable membership; owns a dedicated provider. */
     static PaimonSharedObjectFileIO retained(String warehouse, ObjectLocation location,
             ObjectStoreAccessorProvider owner, PaimonRetainedObjects selected) {
         return new PaimonSharedObjectFileIO(warehouse, location, owner, null, 0,
-                Objects.requireNonNull(selected), null, null, Mode.RETAINED);
+                Objects.requireNonNull(selected), null, null, PaimonFileIoMode.RETAINED);
     }
 
     /** A read-only accepted generation, including its catalog-owned snapshot, without any filesystem pointer. */
@@ -94,10 +93,11 @@ final class PaimonSharedObjectFileIO implements FileIO {
             ObjectStoreAccessorProvider owner, PaimonRetainedObjects inventory, PaimonOriginalAppendParent parent)
             throws IOException {
         // The constructor enforces the same warehouse and deployment constraints as all shared SDK reads.
-        var clean = CatalogObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse)
+        var clean = StorageObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse)
                 .toString().replaceAll("/+$", "");
         var file = parent.history(inventory, location, clean);
-        return new PaimonSharedObjectFileIO(clean, location, owner, null, 0, inventory, file, null, Mode.RETAINED);
+        return new PaimonSharedObjectFileIO(clean, location, owner, null, 0, inventory, file, null,
+                PaimonFileIoMode.RETAINED);
     }
 
     /** Exclusive private SDK append view: no provider listing, current-key lookup, mutable snapshot file or rename. */
@@ -114,7 +114,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
         var config = new StageConfiguration(plan, ledger, previous.map(PaimonRetainedObjects::members)
                 .orElseGet(Map::of), spoolLimit);
         return new PaimonSharedObjectFileIO(tableRoot, location, owner, drafts, fileLimit,
-                null, file, config, Mode.STAGED);
+                null, file, config, PaimonFileIoMode.STAGED);
     }
 
     void admitIssued(PaimonAppendAuthority.IssuedObject original) throws IOException {
@@ -133,7 +133,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
 
     private PaimonSharedObjectFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
             java.nio.file.Path stagingDirectory, long metadataLimit, PaimonRetainedObjects retained,
-            PaimonCatalogSnapshotFile historical, StageConfiguration config, Mode mode) {
+            PaimonCatalogSnapshotFile historical, StageConfiguration config, PaimonFileIoMode mode) {
         this.mode = mode;
         this.location = Objects.requireNonNull(location);
         this.owner = Objects.requireNonNull(owner);
@@ -141,12 +141,12 @@ final class PaimonSharedObjectFileIO implements FileIO {
         if (!location.profile().matchesScheme(scheme)) {
             throw new IllegalArgumentException("Paimon metadata warehouse differs from the shared storage provider");
         }
-        var root = CatalogObjectScope.canonical(scheme, warehouse);
+        var root = StorageObjectScope.canonical(scheme, warehouse);
         this.warehouse = root.toString().replaceAll("/+$", "");
         PaimonObjectRoute.require(location, owner.storageType(), root);
         this.retained = retained;
         this.historical = historical;
-        boolean needsDrafts = mode == Mode.CONDITIONAL_CREATE || mode == Mode.STAGED;
+        boolean needsDrafts = mode == PaimonFileIoMode.CONDITIONAL_CREATE || mode == PaimonFileIoMode.STAGED;
         if (needsDrafts && (metadataLimit <= 0 || metadataLimit > MAX_METADATA_BYTES
                 || stagingDirectory == null || !stagingDirectory.isAbsolute()
                 || !Files.isDirectory(stagingDirectory))) {
@@ -156,7 +156,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
         this.metadataLimit = metadataLimit;
         this.accessor = owner.accessor(location.profile());
         if (accessor.storageType() != owner.storageType()
-                || (mode == Mode.DISCOVERY && !accessor.supportsExactVersionReads())) {
+                || (mode == PaimonFileIoMode.DISCOVERY && !accessor.supportsExactVersionReads())) {
             throw new IllegalArgumentException("Paimon metadata accessor differs from its owned provider");
         }
         this.stage = config == null ? null : new PaimonWriteStage(config.plan(),
@@ -194,7 +194,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
             }
             var revision = retained == null && stage == null ? headRevision(relative)
                     : verified(path, relative).member().revision();
-            if (mode == Mode.DISCOVERY && revision.sizeBytes() > metadataLimit) {
+            if (mode == PaimonFileIoMode.DISCOVERY && revision.sizeBytes() > metadataLimit) {
                 throw new IOException("Paimon metadata discovery object exceeds its byte limit");
             }
             return new VersionedInput(revision, lease);
@@ -291,7 +291,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
 
     private void requireConditionalCreate() {
         requireCurrentView();
-        if (mode != Mode.CONDITIONAL_CREATE) {
+        if (mode != PaimonFileIoMode.CONDITIONAL_CREATE) {
             throw unsupported("Paimon metadata discovery is read-only");
         }
         if (!accessor.supportsExactConditionalCreate(location)) {
@@ -441,12 +441,12 @@ final class PaimonSharedObjectFileIO implements FileIO {
     }
 
     private String relative(Path path) {
-        String value = CatalogObjectScope.contained(scheme, warehouse, path.toString()).replaceAll("/+$", "");
+        String value = StorageObjectScope.contained(scheme, warehouse, path.toString()).replaceAll("/+$", "");
         return value.equals(warehouse) ? "" : value.substring(warehouse.length() + 1);
     }
 
     private String object(Path path) {
-        CatalogObjectScope.object(scheme, warehouse, path.toString());
+        StorageObjectScope.object(scheme, warehouse, path.toString());
         String value = relative(path);
         location.key(value);
         return value;
@@ -455,7 +455,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private FileStatus status(FileStat stat) {
         location.key(stat.path());
         String uri = warehouse + "/" + stat.path();
-        CatalogObjectScope.object(scheme, warehouse, uri);
+        StorageObjectScope.object(scheme, warehouse, uri);
         return new Status(new Path(uri), stat.size(), stat.lastModified().toEpochMilli(), false);
     }
 
@@ -753,18 +753,19 @@ final class PaimonSharedObjectFileIO implements FileIO {
 
     @Override
     public synchronized void close() throws IOException {
-        if (state == State.FAILED) throw new IOException("Paimon metadata provider retirement failed", closeFailure);
-        if (state == State.CLOSED) return;
+        if (state == PaimonFileIoState.FAILED) throw new IOException("Paimon metadata provider retirement failed",
+                closeFailure);
+        if (state == PaimonFileIoState.CLOSED) return;
         // Close admission before testing drain. An unsuccessful first close
         // cannot reopen the shared provider to new readers or operations.
-        state = State.DRAINING;
+        state = PaimonFileIoState.DRAINING;
         if (active != 0) throw new IOException("Paimon metadata provider has active streams or operations");
         try {
             owner.close();
-            state = State.CLOSED;
+            state = PaimonFileIoState.CLOSED;
         } catch (RuntimeException | Error failure) {
             closeFailure = new IOException("Paimon metadata provider retirement failed", failure);
-            state = State.FAILED;
+            state = PaimonFileIoState.FAILED;
             throw closeFailure;
         }
     }

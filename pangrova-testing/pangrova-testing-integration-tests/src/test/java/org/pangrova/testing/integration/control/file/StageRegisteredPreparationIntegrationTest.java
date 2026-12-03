@@ -14,7 +14,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StagePreparationCapability;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.config.file.FileStorageConfig;

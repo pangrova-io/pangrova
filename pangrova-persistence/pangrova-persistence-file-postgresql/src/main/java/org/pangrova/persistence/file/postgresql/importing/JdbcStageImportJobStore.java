@@ -1,10 +1,11 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -184,14 +185,14 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
             }
             if (job.terminal().isPresent()) {
                 var prior = JdbcStageDiscoveryRejections.require(connection, job.submission());
-                if (job.terminal().orElseThrow() != Terminal.ABORTED || !prior.equals(rejection)) {
+                if (job.terminal().orElseThrow() != StageImportTerminal.ABORTED || !prior.equals(rejection)) {
                     throw denied();
                 }
                 return job;
             }
             JdbcStageDiscoveryRejections.retain(connection, id, rejection);
             var rejected = required(connection, id, true);
-            if (rejected.terminal().filter(value -> value == Terminal.ABORTED).isEmpty()) throw denied();
+            if (rejected.terminal().filter(value -> value == StageImportTerminal.ABORTED).isEmpty()) throw denied();
             return rejected;
         });
     }
@@ -250,7 +251,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
     }
 
     @Override
-    public Job finish(UUID id, Terminal terminal, ExecutionAnchor anchor) {
+    public Job finish(UUID id, StageImportTerminal terminal, ExecutionAnchor anchor) {
         return transaction(anchor, connection -> {
             Job job = requireOwned(connection, id, anchor);
             if (job.terminal().isPresent()) {
@@ -269,7 +270,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
         });
     }
 
-    private static void requireTerminalEvidence(Connection connection, Job job, Terminal terminal)
+    private static void requireTerminalEvidence(Connection connection, Job job, StageImportTerminal terminal)
             throws SQLException {
         try (var query = connection.prepareStatement("""
                 SELECT manifest_sha256,snapshot_version,aborted
@@ -278,7 +279,8 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
             query.setObject(1, job.submission().importId());
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) {
-                    if (terminal != Terminal.ABORTED || !job.cancelRequested() || job.manifest().isPresent()) {
+                    if (terminal != StageImportTerminal.ABORTED || !job.cancelRequested()
+                        || job.manifest().isPresent()) {
                         throw denied();
                     }
                     return;
@@ -288,7 +290,7 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
                 }
                 boolean published = rows.getObject(2) != null && !rows.getBoolean(3);
                 boolean aborted = rows.getBoolean(3) && rows.getObject(2) == null;
-                if (terminal == Terminal.PUBLISHED ? !published : !aborted) throw denied();
+                if (terminal == StageImportTerminal.PUBLISHED ? !published : !aborted) throw denied();
             }
         }
     }
@@ -348,7 +350,8 @@ public final class JdbcStageImportJobStore implements StageImportJobStore {
                     failure = new DiscoveryFailure(rejection.observed().relativePath(), rejection.failureCode());
                 }
                 return Optional.of(new Job(submission, discovered, manifest, cancelled, rows.getBoolean(6),
-                        terminal == null ? Optional.empty() : Optional.of(Terminal.valueOf(terminal)), failure));
+                        terminal == null ? Optional.empty() : Optional.of(StageImportTerminal.valueOf(terminal)),
+                            failure));
             }
         }
     }

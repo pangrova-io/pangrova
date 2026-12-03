@@ -1,5 +1,7 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.materialization.api.domain.AttemptId;
@@ -10,7 +12,7 @@ import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Phys
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Receipt;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -56,14 +58,14 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
     }
 
     @Override
-    public Outcome reserve(MaterializationRetainedReadHolds reservation) {
+    public RetainedReadHoldOutcome reserve(MaterializationRetainedReadHolds reservation) {
         Objects.requireNonNull(reservation, "reservation");
         return sql.inTransaction("reserve retained read holds", connection -> {
             lockScope(connection, reservation.scope());
             var existing = read(connection, reservation.scope().attempt());
             if (existing.isPresent()) {
                 if (!existing.orElseThrow().reservation().equals(reservation)) throw conflict();
-                return Outcome.REPLAYED;
+                return RetainedReadHoldOutcome.REPLAYED;
             }
             try (var insert = connection.prepareStatement(INSERT)) {
                 for (var selection : reservation.selections()) {
@@ -71,7 +73,7 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
                     if (insert.executeUpdate() != 1) throw conflict();
                 }
             }
-            return Outcome.RESERVED;
+            return RetainedReadHoldOutcome.RESERVED;
         });
     }
 
@@ -82,14 +84,14 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
     }
 
     @Override
-    public State begin(Scope scope, Role role) {
+    public RetainedReadHoldState begin(Scope scope, RetainedReadRole role) {
         Objects.requireNonNull(role, "role");
         return sql.inTransaction("begin retained read acquisition", connection -> {
             lockScope(connection, scope);
             var recorded = requireRecorded(connection, scope);
             recorded.reservation().selection(role);
             var state = recorded.states().get(role);
-            if (state != State.RESERVED) return state;
+            if (state != RetainedReadHoldState.RESERVED) return state;
             try (var statement = connection.prepareStatement("""
                     UPDATE materialization.retained_read_holds SET state='ACQUIRING'
                     WHERE attempt_id=? AND role=? AND state='RESERVED'
@@ -98,20 +100,20 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
                 statement.setString(2, role.name());
                 if (statement.executeUpdate() != 1) throw conflict();
             }
-            return State.ACQUIRING;
+            return RetainedReadHoldState.ACQUIRING;
         });
     }
 
     @Override
-    public void confirm(Scope scope, Role role, Receipt receipt) {
+    public void confirm(Scope scope, RetainedReadRole role, Receipt receipt) {
         Objects.requireNonNull(receipt, "receipt");
         sql.inTransaction("confirm retained read acquisition", connection -> {
             lockScope(connection, scope);
             var recorded = requireRecorded(connection, scope);
             if (!receipt.matches(scope, recorded.reservation().selection(role))) throw conflict();
             var state = recorded.states().get(role);
-            if (state == State.HELD) return null;
-            if (state != State.ACQUIRING) throw conflict();
+            if (state == RetainedReadHoldState.HELD) return null;
+            if (state != RetainedReadHoldState.ACQUIRING) throw conflict();
             try (var statement = connection.prepareStatement("""
                     UPDATE materialization.retained_read_holds SET state='HELD', receipt_source_identity=?
                     WHERE attempt_id=? AND role=? AND state='ACQUIRING'
@@ -164,8 +166,8 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
     private static Optional<Recorded> assemble(List<Entry> entries) {
         if (entries.isEmpty()) return Optional.empty();
         Scope scope = entries.get(0).scope();
-        var selections = new EnumMap<Role, Selection>(Role.class);
-        var states = new EnumMap<Role, State>(Role.class);
+        var selections = new EnumMap<RetainedReadRole, Selection>(RetainedReadRole.class);
+        var states = new EnumMap<RetainedReadRole, RetainedReadHoldState>(RetainedReadRole.class);
         for (var entry : entries) {
             if (!scope.equals(entry.scope()) || selections.put(entry.selection().role(), entry.selection()) != null) {
                 throw conflict();
@@ -176,7 +178,7 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
         return Optional.of(new Recorded(reservation, states));
     }
 
-    private record Entry(Scope scope, Selection selection, State state) {}
+    private record Entry(Scope scope, Selection selection, RetainedReadHoldState state) {}
 
     private static Entry entry(ResultSet row) throws SQLException {
         UUID base = row.getObject("base_generation_id", UUID.class);
@@ -195,12 +197,12 @@ public final class JdbcMaterializationRetainedReadHolds implements Materializati
                 Instant.parse(row.getString("observed_at")), true);
         var identity = new PhysicalIdentity(row.getString("catalog_sha256"), row.getObject("table_uuid", UUID.class),
                 row.getString("table_location"), row.getString("physical_schema_sha256"));
-        var selection = new Selection(Role.valueOf(row.getString("role")), source, snapshot,
+        var selection = new Selection(RetainedReadRole.valueOf(row.getString("role")), source, snapshot,
                 row.getLong("selected_snapshot"), row.getString("source_identity"), identity,
                 Optional.ofNullable(row.getString("read_relation_key")));
-        var state = State.valueOf(row.getString("state"));
+        var state = RetainedReadHoldState.valueOf(row.getString("state"));
         if (!scope.pinOwner(selection.role()).equals(row.getString("pin_owner"))
-                || (state == State.HELD
+                || (state == RetainedReadHoldState.HELD
                     && !selection.sourceIdentity().equals(row.getString("receipt_source_identity")))) {
             throw conflict();
         }

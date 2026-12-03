@@ -1,5 +1,7 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.MultipartLimits;
+import org.pangrova.client.http.file.MultipartSourceManifest;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.io.IOException;

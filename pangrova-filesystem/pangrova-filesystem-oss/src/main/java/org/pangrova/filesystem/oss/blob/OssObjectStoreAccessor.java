@@ -35,13 +35,13 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
-import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier.DeleteFailure;
+import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -483,20 +483,23 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         var absent = verifyOrObserveAbsence(request, receipt, sha256, requireOwner);
         ExactObjectReclaimVerifier.checkpoint(requireOwner);
         if (absent.isPresent()) {
-            return new ExactObjectReclaimEvidence(receipt, sha256, Observation.ALREADY_ABSENT, absent.orElseThrow());
+            return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.ALREADY_ABSENT,
+                absent.orElseThrow());
         }
         var confirmed = ExactObjectReclaimVerifier.deleteAndConfirmAbsence(requireOwner,
                 () -> deleteExact(location, path, receipt.versionId()),
                 OssObjectStoreAccessor::classifyDeleteFailure, () -> confirmExactAbsence(request));
-        return new ExactObjectReclaimEvidence(receipt, sha256, Observation.AFTER_DELETE_REQUEST, confirmed);
+        return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
+                confirmed);
     }
 
-    private static DeleteFailure classifyDeleteFailure(RuntimeException failure) {
-        if (exactAbsenceReason(failure).isPresent()) return DeleteFailure.EXACT_ABSENCE;
-        return OssMutationOutcome.isAmbiguous(failure) ? DeleteFailure.AMBIGUOUS : DeleteFailure.TERMINAL;
+    private static ExactDeleteFailure classifyDeleteFailure(RuntimeException failure) {
+        if (exactAbsenceReason(failure).isPresent()) return ExactDeleteFailure.EXACT_ABSENCE;
+        return OssMutationOutcome.isAmbiguous(failure) ? ExactDeleteFailure.AMBIGUOUS : ExactDeleteFailure.TERMINAL;
     }
 
-    private Optional<AbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision receipt,
+    private Optional<ExactObjectAbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision
+            receipt,
             String sha256, Runnable requireOwner) throws IOException {
         // Only the initial exact GET can provide absence; an error consuming an already
         // returned body or checking the owner is not a provider absence observation.
@@ -517,7 +520,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         return Optional.empty();
     }
 
-    private AbsenceReason confirmExactAbsence(GetObjectRequest request) {
+    private ExactObjectAbsenceReason confirmExactAbsence(GetObjectRequest request) {
         GetObjectResult unexpected;
         try {
             unexpected = client.getObject(request, ONCE);
@@ -615,7 +618,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private static Optional<AbsenceReason> exactAbsenceReason(Throwable failure) {
+    private static Optional<ExactObjectAbsenceReason> exactAbsenceReason(Throwable failure) {
         var service = ServiceException.asCause(failure);
         if (service == null || service.statusCode() != NOT_FOUND
                 || service.headers() == null || service.headers().entrySet().stream().anyMatch(entry ->
@@ -624,7 +627,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             return Optional.empty();
         }
         // OSS documents NoSuchKey for an absent requested version as well.
-        return AbsenceReason.fromProviderCode(service.errorCode());
+        return ExactObjectAbsenceReason.fromProviderCode(service.errorCode());
     }
 
     private static PangrovaException translate(String message, RuntimeException failure) {

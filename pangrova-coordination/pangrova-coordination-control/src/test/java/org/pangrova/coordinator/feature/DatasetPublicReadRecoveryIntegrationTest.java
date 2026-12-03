@@ -11,12 +11,12 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -99,7 +99,7 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
             var live = recoverReads(db, anchors, cohort, now);
             provider.validateRetainedSnapshot("lake", "raw", "a", selected.source().snapshot(),
                     SnapshotPinOwner.fromId(cohort.definition().pinOwner()), selected.identity());
-            assertThat(cohort.store().find(cohort.key()).orElseThrow().state()).isEqualTo(State.PUBLISHED);
+            assertThat(cohort.store().find(cohort.key()).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHED);
             finishExactRetirement(anchors, cohort, live, now.plusSeconds(12), provider);
         }
     }
@@ -107,7 +107,7 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
     private record Cohort(JdbcTrainingDatasetLifecycleStore store, Key key, Definition definition, Intent intent,
                           String manifest, DatasetRetainedSourceAuthorityIntegrationTest.Selected selected) {}
 
-    private record Admitted(ReadRequest request, ExecutionAnchor owner, ReadState state) {}
+    private record Admitted(ReadRequest request, ExecutionAnchor owner, TrainingDatasetReadState state) {}
 
     private static Cohort publish(DataSource db, DatasetRetainedSourceAuthorityIntegrationTest.Selected selected,
             SnapshotPinProvider provider, Instant now) {
@@ -117,7 +117,7 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
         var definition = new Definition(key, selected.source(), relation.outputNames(),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema), now.plusSeconds(120),
                 SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("read_recovery")).id(),
-                ReadStrategy.SNAPSHOT, CATALOG_SHA);
+                TrainingDatasetReadStrategy.SNAPSHOT, CATALOG_SHA);
         var hold = new DatasetSourceHold(selected.source(), CATALOG_SHA,
                 selected.selection().sourceIdentity(), definition.pinOwner());
         var version = logical(key, Map.of(selected.source().id(), selected.source().snapshot()),
@@ -136,13 +136,13 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
                 DeferredAuthorizationScopeCodec.sha256(intent.authorizationScope()), hold.readIdentity());
         var published = store.markSnapshotPublished(key,
                 new SnapshotPublication(manifest, hold.readIdentity(), now), intent, now);
-        assertThat(published.state()).isEqualTo(State.PUBLISHED);
-        assertThat(published.pinState()).isEqualTo(PinState.PINNED);
+        assertThat(published.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(published.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
         return new Cohort(store, key, definition, intent, manifest, selected);
     }
 
     private static Admitted admit(JdbcExecutionAnchorStore anchors, Cohort cohort, Instant now,
-            ReadState state, boolean limited, Duration readLifetime) {
+            TrainingDatasetReadState state, boolean limited, Duration readLifetime) {
         String readId = UUID.randomUUID().toString();
         var owner = (limited
                 ? anchors.tryAcquireLimitedQuery(readId, "previous-coordinator", "old-process",
@@ -152,24 +152,24 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
         var request = ReadRequest.snapshot(cohort.key(), cohort.manifest(), cohort.intent().principal(), readId,
                 cohort.definition().columns(), owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(),
                 now.plus(readLifetime));
-        assertThat(cohort.store().prepareRead(request, cohort.intent(), now).state()).isEqualTo(ReadState.PREPARING);
-        if (state != ReadState.PREPARING) assertThat(cohort.store().activateRead(request, now)).isTrue();
-        if (state == ReadState.CLOSING) {
+        assertThat(cohort.store().prepareRead(request, cohort.intent(), now).state()).isEqualTo(TrainingDatasetReadState.PREPARING);
+        if (state != TrainingDatasetReadState.PREPARING) assertThat(cohort.store().activateRead(request, now)).isTrue();
+        if (state == TrainingDatasetReadState.CLOSING) {
             assertThat(cohort.store().requestClose(cohort.key().id().tenantId(), readId, cohort.intent().principal(),
-                    now).orElseThrow().state()).isEqualTo(ReadState.CLOSING);
+                    now).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.CLOSING);
         }
         return new Admitted(request, owner, state);
     }
 
     private static Admitted recoverReads(DataSource db, JdbcExecutionAnchorStore anchors, Cohort cohort,
             Instant now) throws Exception {
-        var first = admit(anchors, cohort, now, ReadState.ACTIVE, true, Duration.ofSeconds(30));
-        var second = admit(anchors, cohort, now.plusMillis(1), ReadState.PREPARING, true, Duration.ofSeconds(30));
-        var third = admit(anchors, cohort, now.plusMillis(2), ReadState.CLOSING, true, Duration.ofSeconds(30));
+        var first = admit(anchors, cohort, now, TrainingDatasetReadState.ACTIVE, true, Duration.ofSeconds(30));
+        var second = admit(anchors, cohort, now.plusMillis(1), TrainingDatasetReadState.PREPARING, true, Duration.ofSeconds(30));
+        var third = admit(anchors, cohort, now.plusMillis(2), TrainingDatasetReadState.CLOSING, true, Duration.ofSeconds(30));
         // Standalone/legacy query admission without a durable tenant bound slot is still legitimate.
-        var legacy = admit(anchors, cohort, now.plusMillis(3), ReadState.ACTIVE, false, Duration.ofSeconds(30));
-        var live = admit(anchors, cohort, now.plusMillis(4), ReadState.ACTIVE, true, Duration.ofSeconds(1));
-        var slotOnly = admit(anchors, cohort, now.plusMillis(5), ReadState.CLOSING, true, Duration.ofSeconds(30));
+        var legacy = admit(anchors, cohort, now.plusMillis(3), TrainingDatasetReadState.ACTIVE, false, Duration.ofSeconds(30));
+        var live = admit(anchors, cohort, now.plusMillis(4), TrainingDatasetReadState.ACTIVE, true, Duration.ofSeconds(1));
+        var slotOnly = admit(anchors, cohort, now.plusMillis(5), TrainingDatasetReadState.CLOSING, true, Duration.ofSeconds(30));
         for (var former : List.of(first, second, third, legacy)) {
             assertThat(anchors.releaseLocallyDrainedQuery(former.owner())).isTrue();
             assertThat(anchors.isQueryRetired(former.request().readId())).isTrue();
@@ -186,33 +186,33 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
         assertThatThrownBy(() -> restarted.reconcileRetiredSnapshotReads(257, sweep))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThat(restarted.reconcileRetiredSnapshotReads(1, sweep)).isOne();
-        assertState(restarted, first, ReadState.DRAINED);
-        assertState(restarted, second, ReadState.PREPARING);
+        assertState(restarted, first, TrainingDatasetReadState.DRAINED);
+        assertState(restarted, second, TrainingDatasetReadState.PREPARING);
         assertThat(restarted.reconcileRetiredSnapshotReads(2, sweep)).isEqualTo(2);
-        assertState(restarted, second, ReadState.DRAINED);
-        assertState(restarted, third, ReadState.DRAINED);
+        assertState(restarted, second, TrainingDatasetReadState.DRAINED);
+        assertState(restarted, third, TrainingDatasetReadState.DRAINED);
         assertThat(restarted.reconcileRetiredSnapshotReads(1, sweep)).isOne();
-        assertState(restarted, legacy, ReadState.DRAINED);
+        assertState(restarted, legacy, TrainingDatasetReadState.DRAINED);
         assertThat(restarted.reconcileRetiredSnapshotReads(32, sweep)).isZero();
-        assertState(restarted, live, ReadState.ACTIVE);
-        assertState(restarted, slotOnly, ReadState.CLOSING);
+        assertState(restarted, live, TrainingDatasetReadState.ACTIVE);
+        assertState(restarted, slotOnly, TrainingDatasetReadState.CLOSING);
         releaseResidualSlot(db, slotOnly.request().readId(), cohort.key().id().tenantId());
         assertThat(anchors.isQueryRetired(slotOnly.request().readId())).isTrue();
         assertThat(restarted.reconcileRetiredSnapshotReads(32, sweep)).isOne();
-        assertState(restarted, slotOnly, ReadState.DRAINED);
+        assertState(restarted, slotOnly, TrainingDatasetReadState.DRAINED);
         verifyConcurrentRecovery(anchors, cohort, restarted, now.plusSeconds(6));
         verifyIndependentRecoveryAfterTransientFailure(db, anchors, cohort, restarted, now.plusSeconds(8));
-        assertThat(restarted.find(cohort.key()).orElseThrow().pinState()).isEqualTo(PinState.PINNED);
+        assertThat(restarted.find(cohort.key()).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
         return live;
     }
 
     private static void verifyIndependentRecoveryAfterTransientFailure(DataSource db,
             JdbcExecutionAnchorStore anchors, Cohort cohort, JdbcTrainingDatasetLifecycleStore restarted,
             Instant now) {
-        var first = admit(anchors, cohort, now, ReadState.ACTIVE, true, Duration.ofSeconds(30));
-        var second = admit(anchors, cohort, now.plusMillis(1), ReadState.PREPARING, true, Duration.ofSeconds(30));
-        var third = admit(anchors, cohort, now.plusMillis(2), ReadState.CLOSING, true, Duration.ofSeconds(30));
-        var fourth = admit(anchors, cohort, now.plusMillis(3), ReadState.ACTIVE, true, Duration.ofSeconds(30));
+        var first = admit(anchors, cohort, now, TrainingDatasetReadState.ACTIVE, true, Duration.ofSeconds(30));
+        var second = admit(anchors, cohort, now.plusMillis(1), TrainingDatasetReadState.PREPARING, true, Duration.ofSeconds(30));
+        var third = admit(anchors, cohort, now.plusMillis(2), TrainingDatasetReadState.CLOSING, true, Duration.ofSeconds(30));
+        var fourth = admit(anchors, cohort, now.plusMillis(3), TrainingDatasetReadState.ACTIVE, true, Duration.ofSeconds(30));
         for (var retired : List.of(first, second, third, fourth)) {
             assertThat(anchors.releaseLocallyDrainedQuery(retired.owner())).isTrue();
             assertThat(anchors.isQueryRetired(retired.request().readId())).isTrue();
@@ -235,10 +235,10 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
         var failure = catchThrowable(() -> interrupted.reconcileRetiredSnapshotReads(4, sweep));
         assertThat(failure).hasCauseInstanceOf(SQLTransientConnectionException.class)
                 .hasStackTraceContaining("First recovery connection unavailable");
-        assertState(restarted, second, ReadState.DRAINED);
-        assertState(restarted, fourth, ReadState.DRAINED);
-        assertState(restarted, first, ReadState.ACTIVE);
-        assertState(restarted, third, ReadState.CLOSING);
+        assertState(restarted, second, TrainingDatasetReadState.DRAINED);
+        assertState(restarted, fourth, TrainingDatasetReadState.DRAINED);
+        assertState(restarted, first, TrainingDatasetReadState.ACTIVE);
+        assertState(restarted, third, TrainingDatasetReadState.CLOSING);
         assertThat(connections).hasValue(5);
         assertThat(failure.getSuppressed()).hasSize(1);
         assertThat(failure.getSuppressed()[0]).hasCauseInstanceOf(SQLTransientConnectionException.class)
@@ -246,15 +246,15 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
 
         assertThat(restarted.reconcileRetiredSnapshotReads(4, sweep)).isEqualTo(2);
         for (var retired : List.of(first, second, third, fourth)) {
-            assertState(restarted, retired, ReadState.DRAINED);
+            assertState(restarted, retired, TrainingDatasetReadState.DRAINED);
         }
         assertThat(restarted.reconcileRetiredSnapshotReads(4, sweep)).isZero();
     }
 
     private static void verifyConcurrentRecovery(JdbcExecutionAnchorStore anchors, Cohort cohort,
             JdbcTrainingDatasetLifecycleStore restarted, Instant now) throws Exception {
-        var first = admit(anchors, cohort, now.plusMillis(6), ReadState.ACTIVE, true, Duration.ofSeconds(30));
-        var second = admit(anchors, cohort, now.plusMillis(7), ReadState.ACTIVE, true, Duration.ofSeconds(30));
+        var first = admit(anchors, cohort, now.plusMillis(6), TrainingDatasetReadState.ACTIVE, true, Duration.ofSeconds(30));
+        var second = admit(anchors, cohort, now.plusMillis(7), TrainingDatasetReadState.ACTIVE, true, Duration.ofSeconds(30));
         for (var retired : List.of(first, second)) {
             assertThat(anchors.releaseLocallyDrainedQuery(retired.owner())).isTrue();
         }
@@ -273,8 +273,8 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
             assertThat(a.get(10, TimeUnit.SECONDS)).isOne();
             assertThat(b.get(10, TimeUnit.SECONDS)).isOne();
             restarted.reconcileRetiredSnapshotReads(32, now.plusSeconds(5));
-            assertState(restarted, first, ReadState.DRAINED);
-            assertState(restarted, second, ReadState.DRAINED);
+            assertState(restarted, first, TrainingDatasetReadState.DRAINED);
+            assertState(restarted, second, TrainingDatasetReadState.DRAINED);
             assertThat(restarted.reconcileRetiredSnapshotReads(32, now.plusSeconds(5))).isZero();
         } finally {
             start.countDown();
@@ -290,16 +290,16 @@ class DatasetPublicReadRecoveryIntegrationTest extends ContainerTestBase {
         assertThat(cohort.store().claimSourceReleases(cohort.key(), expiration)).isEmpty();
         assertThat(anchors.releaseLocallyDrainedQuery(live.owner())).isTrue();
         assertThat(cohort.store().reconcileRetiredSnapshotReads(32, expiration)).isOne();
-        assertState(cohort.store(), live, ReadState.DRAINED);
+        assertState(cohort.store(), live, TrainingDatasetReadState.DRAINED);
         var release = cohort.store().claimSourceReleases(cohort.key(), expiration).get(0);
         var source = cohort.selected();
         provider.unpinRetainedSnapshot("lake", "raw", "a", source.source().snapshot(),
                 SnapshotPinOwner.fromId(release.hold().owner()), source.identity());
         cohort.store().acknowledgeSourceRelease(release, expiration);
-        assertThat(cohort.store().finishRetirement(cohort.key(), expiration).state()).isEqualTo(State.RETIRED);
+        assertThat(cohort.store().finishRetirement(cohort.key(), expiration).state()).isEqualTo(TrainingDatasetState.RETIRED);
     }
 
-    private static void assertState(JdbcTrainingDatasetLifecycleStore store, Admitted read, ReadState state) {
+    private static void assertState(JdbcTrainingDatasetLifecycleStore store, Admitted read, TrainingDatasetReadState state) {
         var receipt = store.findRead(read.request().key().id().tenantId(), read.request().readId()).orElseThrow();
         assertThat(receipt.request()).isEqualTo(read.request());
         assertThat(receipt.state()).isEqualTo(state);

@@ -13,7 +13,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StagePreparationCapability;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;

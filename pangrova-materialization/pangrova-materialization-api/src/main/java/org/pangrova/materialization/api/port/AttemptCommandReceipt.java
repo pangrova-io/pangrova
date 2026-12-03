@@ -1,5 +1,7 @@
 package org.pangrova.materialization.api.port;
 
+import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import java.util.Optional;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
@@ -33,7 +35,7 @@ public record AttemptCommandReceipt(
         MaterializationId object,
         IncarnationId incarnation,
         Principal requesting,
-        Admission admission,
+        MaterializationAttemptAdmission admission,
         TriggerKind trigger,
         long baseObjectRevision,
         long definitionRevision,
@@ -50,9 +52,9 @@ public record AttemptCommandReceipt(
         requireNonNullField(intent, "intent");
         requireNonNullField(publication, "publication");
         if (baseObjectRevision < 0 || definitionRevision < 1
-                || (admission == Admission.CREATED && trigger != TriggerKind.CREATION)
-                || (admission == Admission.REDEFINED && trigger != TriggerKind.REPAIR)
-                || (admission == Admission.RESERVED && trigger == TriggerKind.CREATION)) {
+                || (admission == MaterializationAttemptAdmission.CREATED && trigger != TriggerKind.CREATION)
+                || (admission == MaterializationAttemptAdmission.REDEFINED && trigger != TriggerKind.REPAIR)
+                || (admission == MaterializationAttemptAdmission.RESERVED && trigger == TriggerKind.CREATION)) {
             throw new IllegalArgumentException("invalid attempt command admission");
         }
         intent.ifPresent(value -> requireAdmissionIntent(admission, trigger, value));
@@ -62,23 +64,22 @@ public record AttemptCommandReceipt(
         }
     }
 
-    private static void requireAdmissionIntent(Admission admission, TriggerKind trigger, AttemptCommandIntent intent) {
+    private static void requireAdmissionIntent(MaterializationAttemptAdmission admission, TriggerKind trigger,
+            AttemptCommandIntent intent) {
         boolean valid;
         if (intent instanceof AttemptCommandIntent.Definition definition) {
-            valid = admission == Admission.CREATED && trigger == TriggerKind.CREATION
-                    || admission == Admission.REDEFINED && trigger == TriggerKind.REPAIR
-                        && definition.operation() == AttemptCommandIntent.DefinitionOperation.CREATE_OR_REPLACE;
+            valid = admission == MaterializationAttemptAdmission.CREATED && trigger == TriggerKind.CREATION
+                    || admission == MaterializationAttemptAdmission.REDEFINED && trigger == TriggerKind.REPAIR
+                        && definition.operation() == MaterializationDefinitionOperation.CREATE_OR_REPLACE;
         } else if (intent instanceof AttemptCommandIntent.Refresh refresh) {
-            valid = admission == Admission.RESERVED && trigger == refresh.trigger();
+            valid = admission == MaterializationAttemptAdmission.RESERVED && trigger == refresh.trigger();
         } else {
-            valid = admission == Admission.RESERVED && trigger == TriggerKind.REPAIR;
+            valid = admission == MaterializationAttemptAdmission.RESERVED && trigger == TriggerKind.REPAIR;
         }
         if (!valid) {
             throw new IllegalArgumentException("requested intent differs from attempt admission");
         }
     }
-
-    public enum Admission { CREATED, REDEFINED, RESERVED }
 
     public record Publication(AttemptId attempt, GenerationId generation, boolean modeConfigurationApplied) {
         public Publication {
@@ -88,15 +89,18 @@ public record AttemptCommandReceipt(
     }
 
     public static AttemptCommandReceipt admitted(CommandId commandId, MaterializationObject header,
-            Principal requester, Admission admission, TriggerKind trigger, AttemptCommandIntent intent) {
+            Principal requester, MaterializationAttemptAdmission admission, TriggerKind trigger, AttemptCommandIntent
+                intent) {
         return new AttemptCommandReceipt(commandId, header.id(), header.incarnation(), requester,
                 admission, trigger, header.revision(), header.definitionRevision(),
                 Optional.of(intent), Optional.empty());
     }
 
+    /** Constructs the exact reserved receipt from its original durable attempt. */
     public static AttemptCommandReceipt reserved(RefreshAttempt attempt, AttemptCommandIntent intent) {
         return new AttemptCommandReceipt(attempt.commandId(), attempt.object(), attempt.incarnation(),
-                attempt.requesting(), Admission.RESERVED, attempt.trigger(), attempt.baseObjectRevision(),
+                attempt.requesting(), MaterializationAttemptAdmission.RESERVED, attempt.trigger(),
+                    attempt.baseObjectRevision(),
                 attempt.definitionRevision(), Optional.of(intent), Optional.empty());
     }
 
@@ -111,7 +115,7 @@ public record AttemptCommandReceipt(
     }
 
     /** Ensures this receipt owns the requested kind of attempt. */
-    public void requireIntent(Admission expected, TriggerKind origin) {
+    public void requireIntent(MaterializationAttemptAdmission expected, TriggerKind origin) {
         if (admission != expected || trigger != origin) {
             throw MaterializationException.requestRejected("command belongs to another materialization intent");
         }

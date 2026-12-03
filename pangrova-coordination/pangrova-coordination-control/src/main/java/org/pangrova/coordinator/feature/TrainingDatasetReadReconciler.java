@@ -2,8 +2,8 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 
 import java.time.Clock;
 import java.util.concurrent.ConcurrentMap;
@@ -60,13 +60,13 @@ final class TrainingDatasetReadReconciler {
     private static boolean reconcileLocal(ReadRequest request, TrainingDatasetLifecycleStore lifecycle,
             Predicate<String> queryRetired, Consumer<String> cancelRead, Clock clock) {
         var lease = lifecycle.findRead(request.key().id().tenantId(), request.readId());
-        if (request.strategy() == ReadStrategy.SNAPSHOT && queryRetired.test(request.readId())) {
+        if (request.strategy() == TrainingDatasetReadStrategy.SNAPSHOT && queryRetired.test(request.readId())) {
             return lease.isEmpty() || lifecycle.reconcileSnapshotRead(request, clock.instant());
         }
-        if (lease.isPresent() && lease.orElseThrow().state() == ReadState.DRAINED) {
+        if (lease.isPresent() && lease.orElseThrow().state() == TrainingDatasetReadState.DRAINED) {
             return true;
         }
-        if ((lease.isPresent() && lease.orElseThrow().state() == ReadState.CLOSING)
+        if ((lease.isPresent() && lease.orElseThrow().state() == TrainingDatasetReadState.CLOSING)
                 || !request.expiresAt().isAfter(clock.instant())) {
             cancelRead.accept(request.readId());
         }

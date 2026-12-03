@@ -1,6 +1,6 @@
 package org.pangrova.protocol.catalog;
 
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.util.Objects;
@@ -20,7 +20,7 @@ public final class IcebergWorkerWriteReceipt {
 
     /** Actual Worker SDK adapter; exact physical version comes from the provider response. */
     public static IcebergWorkerWriteReceipt issued(IcebergIssuedWrite allocation,
-            CatalogObjectMembership.ExactReceipt object, byte[] sdkFragment, Operation operation) {
+            CatalogObjectMembership.ExactReceipt object, byte[] sdkFragment, IcebergPublicationOperation operation) {
         var receipt = new IcebergWorkerWriteReceipt(new SdkWorkerWriteReceipt(MAGIC, allocation.seal(),
                 allocation.allocationSha256(), object, sdkFragment));
         receipt.requireAllocation(allocation);
@@ -34,7 +34,7 @@ public final class IcebergWorkerWriteReceipt {
     public byte[] sdkFragment() { return receipt.sdkFragment(); }
 
     /** Original journal mode must match the enclosed SDK fragment shape. */
-    public void requireOperation(Operation operation) {
+    public void requireOperation(IcebergPublicationOperation operation) {
         int expected = switch (Objects.requireNonNull(operation)) {
             case APPEND -> '[';
             case WHOLE_TABLE_OVERWRITE -> '{';

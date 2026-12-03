@@ -1,7 +1,8 @@
 package org.pangrova.persistence.query.postgresql.session;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.junit.jupiter.api.Test;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -61,15 +62,15 @@ class JdbcSqlSessionOpenIntegrationTest extends ContainerTestBase {
                 .isNotEqualTo(opened.selection().sessionId());
         assertThatThrownBy(() -> second.activeHead(BOB, opened.selection().sessionId()))
                 .isInstanceOfSatisfying(SqlSessionException.class, failure ->
-                        assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+                        assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE));
         assertThatThrownBy(() -> second.openOrReplay(ALICE,
                 new SqlSessionState.Open(request.keyDigest(), Map.of("schema", "changed"), request.lifetimeMillis())))
                 .isInstanceOfSatisfying(SqlSessionException.class, failure ->
-                        assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.OPEN_CONFLICT));
+                        assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.OPEN_CONFLICT));
         assertThatThrownBy(() -> second.openOrReplay(ALICE,
                 new SqlSessionState.Open(request.keyDigest(), request.properties(), request.lifetimeMillis() + 1)))
                 .isInstanceOfSatisfying(SqlSessionException.class, failure ->
-                        assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.OPEN_CONFLICT));
+                        assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.OPEN_CONFLICT));
 
         var mutation = new SqlSessionState.Mutation("q-1", opened.selection(), "schema", "new");
         var accepted = first.set(ALICE, mutation);
@@ -85,7 +86,7 @@ class JdbcSqlSessionOpenIntegrationTest extends ContainerTestBase {
         assertThat(second.openOrReplay(ALICE, request)).isEqualTo(opened);
         assertThatThrownBy(() -> second.current(ALICE, opened.selection()))
                 .isInstanceOfSatisfying(SqlSessionException.class, failure ->
-                        assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.REVISION_CONFLICT));
+                        assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.REVISION_CONFLICT));
         first.close(ALICE, opened.selection().sessionId());
         second.close(ALICE, opened.selection().sessionId());
         assertThat(second.openOrReplay(ALICE, request)).isEqualTo(opened);
@@ -93,7 +94,7 @@ class JdbcSqlSessionOpenIntegrationTest extends ContainerTestBase {
         assertThat(second.set(ALICE, mutation)).isEqualTo(accepted);
         assertThatThrownBy(() -> second.activeHead(ALICE, opened.selection().sessionId()))
                 .isInstanceOfSatisfying(SqlSessionException.class, failure ->
-                        assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+                        assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE));
     }
 
     static void verifyConcurrency(DataSource source) throws Exception {
@@ -117,7 +118,7 @@ class JdbcSqlSessionOpenIntegrationTest extends ContainerTestBase {
             var second = executor.submit(attempt(source, conflictGate, two));
             var competing = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
             assertThat(competing).filteredOn(SqlSessionState.class::isInstance).hasSize(1);
-            assertThat(competing).filteredOn(SqlSessionException.Reason.OPEN_CONFLICT::equals).hasSize(1);
+            assertThat(competing).filteredOn(SqlSessionFailureReason.OPEN_CONFLICT::equals).hasSize(1);
             var winner = (SqlSessionState) competing.stream().filter(SqlSessionState.class::isInstance)
                     .findFirst().orElseThrow();
             var acceptedRequest = winner.properties().equals(one.properties()) ? one : two;
@@ -164,7 +165,7 @@ class JdbcSqlSessionOpenIntegrationTest extends ContainerTestBase {
         await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
                 assertThatThrownBy(() -> store.activeHead(ALICE, initial.selection().sessionId()))
                         .isInstanceOfSatisfying(SqlSessionException.class, failure ->
-                                assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE)));
+                                assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE)));
         var replacement = new JdbcSqlSessionStore(source);
         assertThat(replacement.openOrReplay(ALICE, request)).isEqualTo(initial);
         assertThat(replacement.mutationReceipt(ALICE, receiptKey)).hasValue(accepted);

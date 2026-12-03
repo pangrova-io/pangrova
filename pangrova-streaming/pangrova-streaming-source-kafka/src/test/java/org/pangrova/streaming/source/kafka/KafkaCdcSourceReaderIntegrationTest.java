@@ -1,5 +1,6 @@
 package org.pangrova.streaming.source.kafka;
 
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.streaming.api.source.SourceRecord;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcTraversedPosition;
@@ -257,7 +258,7 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
         reader = new KafkaCdcSourceReader(KAFKA.getBootstrapServers(), topic, groupId,
                 Map.of("auto.offset.reset", "latest"));
         assertThat(reader.initialPositions(List.of(partition))).containsExactlyEntriesOf(Map.of(
-                partition, new CdcInitialPosition(CdcInitialPosition.Origin.GROUP_COMMITTED, 0, 5, 2)));
+                partition, new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 5, 2)));
         reader.seekToOffsets(Map.of(partition, 2L));
         assertThat(pollAtLeast(3, 10)).extracting(SourceRecord::offset).containsExactly(2L, 3L, 4L);
     }

@@ -1,5 +1,10 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileVersion;
+import org.pangrova.client.http.file.FileSpace;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.enums.ProviderUrlMode;
+import org.pangrova.client.http.enums.FileSpaceKind;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.client.http.FileClientTest.Fixture;
@@ -25,7 +30,7 @@ import static org.pangrova.client.http.FileClientTest.json;
 
 class FileUrlClientTest {
     private static final FileLocation STAGE = new FileLocation(
-            new FileSpace(FileSpace.Kind.STAGE, "media", "raw", "landing"), "音频/a+b & c.wav");
+            new FileSpace(FileSpaceKind.STAGE, "media", "raw", "landing"), "音频/a+b & c.wav");
     private static final String STABLE_ID = "00000000-0000-0000-0000-000000000001";
     private static final String BEARER_URL = "https://store.example.test/object?signature=opaque-fixture";
 
@@ -84,14 +89,14 @@ class FileUrlClientTest {
                 var files = rest.files(new FileTransportConfig(Set.of(URI.create("http://127.0.0.1:1")),
                         Duration.ofSeconds(3), 16, null, true))) {
             assertThatThrownBy(() -> files.stageUrl(LOCATION)).isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> files.presign(STAGE, ProviderUrl.Mode.READ, 0))
+            assertThatThrownBy(() -> files.presign(STAGE, ProviderUrlMode.READ, 0))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThat(calls).hasValue(0);
-            var read = files.presign(STAGE, ProviderUrl.Mode.READ, 30);
+            var read = files.presign(STAGE, ProviderUrlMode.READ, 30);
             assertThat(read.uri()).isEqualTo(URI.create(BEARER_URL));
-            assertThat(read.mode()).isEqualTo(ProviderUrl.Mode.READ);
+            assertThat(read.mode()).isEqualTo(ProviderUrlMode.READ);
             assertThat(read.toString()).doesNotContain("opaque-fixture");
-            assertThat(files.presign(STAGE, ProviderUrl.Mode.WRITE, 30).mode()).isEqualTo(ProviderUrl.Mode.WRITE);
+            assertThat(files.presign(STAGE, ProviderUrlMode.WRITE, 30).mode()).isEqualTo(ProviderUrlMode.WRITE);
             var stable = files.stageUrl(STAGE);
             assertThat(stable.getRawPath()).isEqualTo("/v1/stage-files/" + STABLE_ID);
             assertThat(stable.getRawQuery()).isEqualTo("path=" + UriComponents.encode(STAGE.path()));
@@ -118,11 +123,11 @@ class FileUrlClientTest {
                 .coordinatorPort(coordinator.getAddress().getPort()).build();
                 var files = rest.files(new FileTransportConfig(Set.of(URI.create("http://127.0.0.1:1")),
                         Duration.ofSeconds(3), 16, null, true))) {
-            assertThatThrownBy(() -> files.presign(STAGE, ProviderUrl.Mode.READ, 30))
+            assertThatThrownBy(() -> files.presign(STAGE, ProviderUrlMode.READ, 30))
                     .isInstanceOfSatisfying(PangrovaProtocolException.class,
                             failure -> assertThat(failure.httpStatusCode()).isEqualTo(503));
             assertThat(calls).hasValue(1);
-            assertThatThrownBy(() -> files.presign(STAGE, ProviderUrl.Mode.READ, 30))
+            assertThatThrownBy(() -> files.presign(STAGE, ProviderUrlMode.READ, 30))
                     .isInstanceOf(PangrovaProtocolException.class);
             assertThat(calls).hasValue(2);
         } finally {

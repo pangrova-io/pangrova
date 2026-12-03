@@ -3,7 +3,7 @@ package org.pangrova.protocol.source;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
@@ -26,6 +26,7 @@ public final class ExactSourceReadContract {
     /** Shared filesystem route name, rooted at the exact catalog warehouse, not a per-object latest route. */
     public static final String REVISION_PROFILE = "ordinary-source-file-v1";
     public static final String ICEBERG_REVISION_PROFILE = "iceberg-warehouse";
+    public static final String PAIMON_REVISION_PROFILE = "paimon-retained-source-v1";
     /** Reserved marker prevents a stripped additive receipt falling back to an ordinary reader. */
     public static final String ID_PREFIX = "exact-source-v1:";
 
@@ -123,7 +124,7 @@ public final class ExactSourceReadContract {
                     || root.endsWith("/")) {
                 throw new IllegalArgumentException("Exact publication requires its original table root");
             }
-            CatalogObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
+            StorageObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
                     split.getOpaqueLocation());
         }
         if ("paimon".equals(split.getConnectorId())) {
@@ -215,7 +216,7 @@ public final class ExactSourceReadContract {
         field(digest, revision.versionId());
         field(digest, Long.toString(revision.sizeBytes()));
         if (split.hasPaimonExactTableRoot()) {
-            field(digest, org.pangrova.protocol.catalog.PaimonRetainedPublication.REVISION_PROFILE);
+            field(digest, PAIMON_REVISION_PROFILE);
             field(digest, split.getPaimonExactTableRoot());
         }
         if (split.hasIcebergExactTableRoot()) {

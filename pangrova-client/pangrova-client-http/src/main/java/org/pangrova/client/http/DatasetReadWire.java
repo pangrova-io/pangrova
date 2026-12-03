@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
 import org.pangrova.common.client.exception.PangrovaClientException;

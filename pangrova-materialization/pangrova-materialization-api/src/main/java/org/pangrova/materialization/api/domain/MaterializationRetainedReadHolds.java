@@ -1,5 +1,6 @@
 package org.pangrova.materialization.api.domain;
 
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
@@ -21,7 +22,6 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
     private static final int MAX_IDENTITY_BYTES = 8192;
     private static final int MAX_RELATION_KEY_BYTES = 2048;
 
-    public enum Role { TARGET, BEFORE, BASE_PHYSICAL }
 
     public MaterializationRetainedReadHolds {
         Objects.requireNonNull(scope, "scope");
@@ -36,8 +36,8 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
             requireIncrementalShape(selections);
         }
         if (scope.kind() == RefreshKind.INCREMENTAL_APPEND_ONLY) {
-            var target = selection(Role.TARGET, selections);
-            var before = selection(Role.BEFORE, selections);
+            var target = selection(RetainedReadRole.TARGET, selections);
+            var before = selection(RetainedReadRole.BEFORE, selections);
             if (target.selectedSnapshot() == before.selectedSnapshot()
                     || target.sourceIdentity().equals(before.sourceIdentity())) {
                 throw new IllegalArgumentException("Append retained read requires distinct original endpoints");
@@ -50,16 +50,16 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
         }
         if ((scope.kind() == RefreshKind.INCREMENTAL_PARTITION_REPLACE
                 || scope.kind() == RefreshKind.INCREMENTAL_APPEND_ONLY)
-                && selection(Role.TARGET, selections).readRelationKey().equals(
-                        selection(Role.BASE_PHYSICAL, selections).readRelationKey())) {
+                && selection(RetainedReadRole.TARGET, selections).readRelationKey().equals(
+                        selection(RetainedReadRole.BASE_PHYSICAL, selections).readRelationKey())) {
             throw new IllegalArgumentException("Target and base retained read relation keys collide");
         }
     }
 
     private static void requireIncrementalShape(List<Selection> selections) {
-        var target = selection(Role.TARGET, selections);
-        var before = selection(Role.BEFORE, selections);
-        var base = selection(Role.BASE_PHYSICAL, selections);
+        var target = selection(RetainedReadRole.TARGET, selections);
+        var before = selection(RetainedReadRole.BEFORE, selections);
+        var base = selection(RetainedReadRole.BASE_PHYSICAL, selections);
         if (!target.source().equals(before.source()) || !target.snapshot().hasSameShape(before.snapshot())
                 || !target.identity().equals(before.identity())
                 || base.source().equals(target.source())
@@ -74,7 +74,7 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
 
     /** Membership describes the request, not a permit; the execution authority must verify the durable HELD receipt. */
     public void requireExecutionInput(RefreshAttempt attempt, List<PinnedSource> held) {
-        var target = selection(Role.TARGET);
+        var target = selection(RetainedReadRole.TARGET);
         if ((attempt.refreshKind() != RefreshKind.FULL
                     && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE
                     && attempt.refreshKind() != RefreshKind.INCREMENTAL_APPEND_ONLY)
@@ -93,11 +93,11 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
     }
 
     /** Returns the original selection for the exact typed role. */
-    public Selection selection(Role role) {
+    public Selection selection(RetainedReadRole role) {
         return selection(role, selections);
     }
 
-    private static Selection selection(Role role, List<Selection> selections) {
+    private static Selection selection(RetainedReadRole role, List<Selection> selections) {
         return selections.stream().filter(value -> value.role() == role).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Role is outside the retained read set: " + role));
     }
@@ -120,22 +120,23 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
             if (controlEpoch <= 0) throw new IllegalArgumentException("Invalid control epoch");
         }
 
-        public EnumSet<Role> roles() {
-            return base.isPresent() ? EnumSet.of(Role.TARGET, Role.BEFORE, Role.BASE_PHYSICAL)
-                    : EnumSet.of(Role.TARGET);
+        public EnumSet<RetainedReadRole> roles() {
+            return base.isPresent() ? EnumSet.of(RetainedReadRole.TARGET, RetainedReadRole.BEFORE,
+                RetainedReadRole.BASE_PHYSICAL)
+                    : EnumSet.of(RetainedReadRole.TARGET);
         }
 
         /** The canonical planner key is recorded only for the member shape that owns it. */
-        public boolean recordsRelationKey(Role role) {
+        public boolean recordsRelationKey(RetainedReadRole role) {
             if (!roles().contains(Objects.requireNonNull(role))) {
                 throw new IllegalArgumentException("Role is outside the retained read scope: " + role);
             }
             return kind == RefreshKind.FULL || ((kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE
-                    || kind == RefreshKind.INCREMENTAL_APPEND_ONLY) && role != Role.BEFORE);
+                    || kind == RefreshKind.INCREMENTAL_APPEND_ONLY) && role != RetainedReadRole.BEFORE);
         }
 
         /** Stable owner of the explicitly reserved member. */
-        public String pinOwner(Role role) {
+        public String pinOwner(RetainedReadRole role) {
             if (!roles().contains(Objects.requireNonNull(role))) {
                 throw new IllegalArgumentException("Role is outside the retained read scope: " + role);
             }
@@ -151,7 +152,7 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
     }
 
     /** Actual connector selected snapshot, including format-owned token and observed physical identity. */
-    public record Selection(Role role, SourceRef source, SourceSnapshotRef snapshot, long selectedSnapshot,
+    public record Selection(RetainedReadRole role, SourceRef source, SourceSnapshotRef snapshot, long selectedSnapshot,
             String sourceIdentity, PhysicalIdentity identity, Optional<String> readRelationKey) {
         public Selection {
             Objects.requireNonNull(role, "role");

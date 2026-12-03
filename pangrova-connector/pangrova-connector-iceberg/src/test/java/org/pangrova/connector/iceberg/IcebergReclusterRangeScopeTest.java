@@ -20,8 +20,8 @@ import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
 
 import java.math.BigDecimal;
@@ -66,13 +66,13 @@ class IcebergReclusterRangeScopeTest {
             append(table, "outside-text", 1, "2026-01-02", "10.00", "no");
             append(table, "outside-null", null, "2026-01-02", "10.00", "yes");
             var terms = List.of(
-                    term("p_int", LiteralKind.INTEGER, "0", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    term("p_int", LiteralKind.INTEGER, "3", PartitionOperator.LESS_THAN),
-                    term("p_date", LiteralKind.DATE, "2026-01-01", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    term("p_date", LiteralKind.DATE, "2026-01-03", PartitionOperator.LESS_THAN_OR_EQUAL),
-                    term("p_decimal", LiteralKind.DECIMAL, "10.0", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    term("p_decimal", LiteralKind.INTEGER, "20", PartitionOperator.LESS_THAN),
-                    new PartitionTerm("p_text", LiteralKind.STRING, "yes"));
+                    term("p_int", PartitionLiteralKind.INTEGER, "0", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    term("p_int", PartitionLiteralKind.INTEGER, "3", PartitionPredicateOperator.LESS_THAN),
+                    term("p_date", PartitionLiteralKind.DATE, "2026-01-01", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    term("p_date", PartitionLiteralKind.DATE, "2026-01-03", PartitionPredicateOperator.LESS_THAN_OR_EQUAL),
+                    term("p_decimal", PartitionLiteralKind.DECIMAL, "10.0", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    term("p_decimal", PartitionLiteralKind.INTEGER, "20", PartitionPredicateOperator.LESS_THAN),
+                    new PartitionTerm("p_text", PartitionLiteralKind.STRING, "yes"));
             var token = IcebergReclusterScope.bind(table, "revision", terms);
             assertThat(token).startsWith("p2:");
             var reversed = new ArrayList<>(terms);
@@ -116,7 +116,7 @@ class IcebergReclusterRangeScopeTest {
             assertThat(readRows(table, before)).containsExactlyInAnyOrderElementsOf(
                     readRows(table, table.currentSnapshot().snapshotId()));
             var equality = IcebergReclusterScope.bind(table, "revision",
-                    List.of(new PartitionTerm("p_text", LiteralKind.STRING, "yes")));
+                    List.of(new PartitionTerm("p_text", PartitionLiteralKind.STRING, "yes")));
             assertThat(equality).startsWith("p1:");
             assertThat(IcebergReclusterScope.current("revision", equality)).isTrue();
             assertThatThrownBy(() -> IcebergReclusterScope.filter(table, "revision", token + "="))
@@ -125,21 +125,21 @@ class IcebergReclusterRangeScopeTest {
             assertThatThrownBy(() -> IcebergReclusterScope.filter(table, "revision", "p3:" + token.substring(3)))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> IcebergReclusterScope.bind(table, "revision", List.of(
-                    term("p_text", LiteralKind.STRING, "a", PartitionOperator.GREATER_THAN))))
+                    term("p_text", PartitionLiteralKind.STRING, "a", PartitionPredicateOperator.GREATER_THAN))))
                     .hasMessageContaining("identity partition scope");
             assertThatThrownBy(() -> IcebergReclusterScope.bind(table, "revision", List.of(
-                    term("p_float", LiteralKind.DECIMAL, "0.1", PartitionOperator.GREATER_THAN))))
+                    term("p_float", PartitionLiteralKind.DECIMAL, "0.1", PartitionPredicateOperator.GREATER_THAN))))
                     .hasMessageContaining("identity partition scope");
             assertThatThrownBy(() -> IcebergReclusterScope.bind(table, "revision", List.of(
-                    term("p_int", LiteralKind.INTEGER, "2147483648", PartitionOperator.GREATER_THAN))))
+                    term("p_int", PartitionLiteralKind.INTEGER, "2147483648", PartitionPredicateOperator.GREATER_THAN))))
                     .isInstanceOf(ArithmeticException.class);
             assertThatThrownBy(() -> IcebergReclusterScope.bind(table, "revision", List.of(
-                    term("p_decimal", LiteralKind.DECIMAL, "10.001", PartitionOperator.GREATER_THAN))))
+                    term("p_decimal", PartitionLiteralKind.DECIMAL, "10.001", PartitionPredicateOperator.GREATER_THAN))))
                     .isInstanceOf(ArithmeticException.class);
             var transformed = catalog.createTable(TableIdentifier.of("db", "transformed"), SCHEMA,
                     PartitionSpec.builderFor(SCHEMA).bucket("p_int", 4).build());
             assertThatThrownBy(() -> IcebergReclusterScope.bind(transformed, "revision", List.of(
-                    term("p_int", LiteralKind.INTEGER, "0", PartitionOperator.GREATER_THAN))))
+                    term("p_int", PartitionLiteralKind.INTEGER, "0", PartitionPredicateOperator.GREATER_THAN))))
                     .hasMessageContaining("Transformed RECLUSTER");
         } finally {
             if (catalog instanceof AutoCloseable closeable) closeable.close();
@@ -169,7 +169,7 @@ class IcebergReclusterRangeScopeTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("identity partition scope");
     }
 
-    private static PartitionTerm term(String column, LiteralKind kind, String value, PartitionOperator operator) {
+    private static PartitionTerm term(String column, PartitionLiteralKind kind, String value, PartitionPredicateOperator operator) {
         return new PartitionTerm(column, kind, value, operator);
     }
 

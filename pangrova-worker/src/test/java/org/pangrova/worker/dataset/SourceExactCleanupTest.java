@@ -5,8 +5,8 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
@@ -56,8 +56,8 @@ class SourceExactCleanupTest {
             assertThat(result.getDeletedCount()).isOne();
             var proof = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(fixture.request), result);
             assertThat(proof.observations()).singleElement().satisfies(evidence -> {
-                assertThat(evidence.observation()).isEqualTo(Observation.ALREADY_ABSENT);
-                assertThat(evidence.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+                assertThat(evidence.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
+                assertThat(evidence.absenceReason()).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
             });
             assertThat(fixture.calls).containsExactly(
                     "GET versionId=winner-version",
@@ -75,7 +75,7 @@ class SourceExactCleanupTest {
             var batch = SourceCleanupCodec.decodeExact(fixture.request);
             var proof = SourceCleanupCodec.decodeAbsence(batch, result);
             assertThat(proof.observations()).singleElement().satisfies(evidence -> {
-                assertThat(evidence.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
+                assertThat(evidence.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
                 assertThat(evidence.revision()).isEqualTo(batch.exactRevisions().get(0));
                 assertThat(evidence.checksumSha256()).isEqualTo(fixture.checksum);
             });
@@ -88,7 +88,7 @@ class SourceExactCleanupTest {
             assertThatThrownBy(() -> SourceCleanupCodec.decodeAbsence(batch, changed))
                     .hasMessageContaining("receipt digest");
             var absent = SourceCleanupCodec.decodeAbsence(batch, fixture.execute());
-            assertThat(absent.observations().get(0).observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(absent.observations().get(0).observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
             assertThat(absent.sha256()).isNotEqualTo(proof.sha256());
         }
     }

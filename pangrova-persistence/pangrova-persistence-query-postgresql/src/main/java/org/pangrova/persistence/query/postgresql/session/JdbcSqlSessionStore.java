@@ -1,7 +1,8 @@
 package org.pangrova.persistence.query.postgresql.session;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.common.json.CanonicalJsonMapper;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionProperties;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.SqlSessionStore;
@@ -238,7 +239,7 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
             if (head.closed() || !activeUnderLock(connection, expected.sessionId(), owner)) throw unavailable();
             if (head.revision() != expected.revision()) throw revisionConflict();
             if (head.revision() == SqlSessionState.MAX_REVISION) {
-                throw new SqlSessionException(SqlSessionException.Reason.REVISION_LIMIT);
+                throw new SqlSessionException(SqlSessionFailureReason.REVISION_LIMIT);
             }
             var next = new SqlSessionState.Selection(expected.sessionId(), head.revision() + 1);
             Map<String, String> replacement = new HashMap<>(readRevision(connection, expected));
@@ -304,7 +305,7 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
                 if (revision - 1 != mutation.expected().revision()
                         || !mutation.property().equals(rows.getString("property_name"))
                         || !mutation.value().equals(rows.getString("property_value"))) {
-                    throw new SqlSessionException(SqlSessionException.Reason.MUTATION_CONFLICT);
+                    throw new SqlSessionException(SqlSessionFailureReason.MUTATION_CONFLICT);
                 }
                 // Observe database time after the row lock, not before a delayed lock acquisition.
                 requireReplayAllowed(rows.getBoolean("replay_allowed"));
@@ -383,24 +384,24 @@ public final class JdbcSqlSessionStore implements SqlSessionStore {
     }
 
     private static SqlSessionException unavailable() {
-        return new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
+        return new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
     }
 
     private static SqlSessionException openConflict() {
-        return new SqlSessionException(SqlSessionException.Reason.OPEN_CONFLICT);
+        return new SqlSessionException(SqlSessionFailureReason.OPEN_CONFLICT);
     }
 
     private static SqlSessionException revisionConflict() {
-        return new SqlSessionException(SqlSessionException.Reason.REVISION_CONFLICT);
+        return new SqlSessionException(SqlSessionFailureReason.REVISION_CONFLICT);
     }
 
     private static void requireReplayAllowed(boolean allowed) {
-        if (!allowed) throw new SqlSessionException(SqlSessionException.Reason.RECEIPT_EXPIRED);
+        if (!allowed) throw new SqlSessionException(SqlSessionFailureReason.RECEIPT_EXPIRED);
     }
 
     private static RuntimeException failed(SQLException failure) {
         if (ACTIVE_QUOTA_SQLSTATE.equals(failure.getSQLState())) {
-            return new SqlSessionException(SqlSessionException.Reason.ACTIVE_QUOTA);
+            return new SqlSessionException(SqlSessionFailureReason.ACTIVE_QUOTA);
         }
         return new IllegalStateException("Durable SQL session operation failed", failure);
     }

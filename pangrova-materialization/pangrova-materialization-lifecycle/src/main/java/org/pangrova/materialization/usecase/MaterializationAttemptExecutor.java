@@ -36,7 +36,7 @@ import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.api.refresh.StrategyCompatibility;
 import org.pangrova.materialization.api.port.ExecutionRequest;
 import org.pangrova.materialization.api.port.ExecutionResult;
-import org.pangrova.materialization.api.port.SourceSnapshotPinner.RetentionMode;
+import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.port.PlannedDefinition;
 import org.pangrova.materialization.api.port.PublicationResult;
@@ -104,8 +104,8 @@ final class MaterializationAttemptExecutor {
                 baseGeneration, candidate, kind, sourceVector, now);
         MaterializationWriteCapability capability =
                 ports.authorizer().issueWriteCapability(attempt, generationId);
-        RetentionMode retention = selectRetention(attempt);
-        List<SourcePin> pins = retention == RetentionMode.ORIGINAL_FULL_TARGET ? List.of()
+        SourceRetentionMode retention = selectRetention(attempt);
+        List<SourcePin> pins = retention == SourceRetentionMode.ORIGINAL_FULL_TARGET ? List.of()
                 : sourceVector.snapshots().entrySet().stream()
                     .map(entry -> SourcePin.acquired(attemptId, entry.getKey(), entry.getValue(),
                             now.plus(sourcePinTtl)))
@@ -119,7 +119,7 @@ final class MaterializationAttemptExecutor {
         Optional<MaterializationRetainedReadHolds> retained = Optional.empty();
         ReaderId baseReader = kind.isIncremental() ? ReaderId.refreshAttempt(attemptId) : null;
         try {
-            if (retention == RetentionMode.ORIGINAL_FULL_TARGET) {
+            if (retention == SourceRetentionMode.ORIGINAL_FULL_TARGET) {
                 // V203 owns the role reservation only after the exact attempt is BUILDING.
                 // The existing V230 statement/owner fence closes pre-dispatch allocation.
                 attempt = markBuilding(attempt);
@@ -147,7 +147,7 @@ final class MaterializationAttemptExecutor {
             throw failure;
         }
 
-        if (retention == RetentionMode.ATTEMPT_SOURCE_PINS) {
+        if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
             attempt = markBuilding(attempt);
         }
 
@@ -190,9 +190,9 @@ final class MaterializationAttemptExecutor {
         }
     }
 
-    private RetentionMode selectRetention(RefreshAttempt attempt) {
+    private SourceRetentionMode selectRetention(RefreshAttempt attempt) {
         var retention = Objects.requireNonNull(ports.sourcePinning().selectRetention(attempt), "retention");
-        if (retention == RetentionMode.ORIGINAL_FULL_TARGET && (attempt.refreshKind() != RefreshKind.FULL
+        if (retention == SourceRetentionMode.ORIGINAL_FULL_TARGET && (attempt.refreshKind() != RefreshKind.FULL
                 || attempt.baseGeneration().isPresent() || attempt.sourceVector().snapshots().size() != 1)) {
             throw MaterializationException.capabilityUnavailable(
                     "Original retained FULL requires one source without a base");
@@ -224,9 +224,9 @@ final class MaterializationAttemptExecutor {
         }
     }
 
-    private void releaseOrdinaryPins(RetentionMode retention, List<PinnedSource> held, AttemptId attempt,
+    private void releaseOrdinaryPins(SourceRetentionMode retention, List<PinnedSource> held, AttemptId attempt,
             ReaderId baseReader, RuntimeException failure) {
-        if (retention == RetentionMode.ATTEMPT_SOURCE_PINS) {
+        if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
             releasePins(held, attempt, baseReader, failure);
         }
         // Original V203 roles are deliberately not unpinned by the kernel; only

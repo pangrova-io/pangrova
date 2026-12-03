@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 
@@ -35,7 +36,7 @@ public final class CatalogObjectMembership {
         public Scope {
             bytes(namespaceId);
             bytes(tableRoot);
-            CatalogObjectScope.canonical(URI.create(tableRoot).getScheme(), tableRoot);
+            StorageObjectScope.canonical(URI.create(tableRoot).getScheme(), tableRoot);
             if (tableRoot.endsWith("/")) throw new IllegalArgumentException("Expected an exact table directory");
         }
     }
@@ -76,7 +77,7 @@ public final class CatalogObjectMembership {
         /** Convert to the existing canonical v1 membership row only within the exact original storage route. */
         public Receipt toMembershipReceipt(Scope scope) {
             String provider = revision.provider().name().toLowerCase(Locale.ROOT);
-            CatalogObjectScope.object(provider, scope.tableRoot(), uri);
+            StorageObjectScope.object(provider, scope.tableRoot(), uri);
             if (!Sha256Digests.equalSha256(scope.namespaceId(), revision.scopeSha256())
                     || !("/" + revision.objectKey()).equals(URI.create(uri).getRawPath())) {
                 throw new IllegalArgumentException("Exact object receipt differs from its original route or key");
@@ -145,7 +146,7 @@ public final class CatalogObjectMembership {
                     || (required.expectedBytes() >= 0 && required.expectedBytes() != member.bytes())) {
                 throw new IllegalArgumentException("Object receipt does not match closure or namespace");
             }
-            byte[] path = bytes(CatalogObjectScope.object(scheme, scope.tableRoot(), required.uri()));
+            byte[] path = bytes(StorageObjectScope.object(scheme, scope.tableRoot(), required.uri()));
             if (previous != null && Arrays.compareUnsigned(previous, path) >= 0) {
                 throw new IllegalArgumentException("Closure must contain unique ordered object identities");
             }

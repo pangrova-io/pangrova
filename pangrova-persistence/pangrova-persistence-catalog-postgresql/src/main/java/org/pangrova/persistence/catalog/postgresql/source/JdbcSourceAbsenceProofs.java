@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
@@ -115,8 +117,8 @@ final class JdbcSourceAbsenceProofs {
                     var revision = new ExactObjectRevision(StorageType.valueOf(rows.getString(3)),
                             rows.getString(4), rows.getString(5), rows.getString(6), rows.getLong(7));
                     observations.add(new ExactObjectReclaimEvidence(revision, rows.getString(8),
-                            ExactObjectReclaimEvidence.Observation.valueOf(rows.getString(9)),
-                            ExactObjectReclaimEvidence.AbsenceReason.valueOf(rows.getString(10))));
+                            ExactObjectReclaimObservation.valueOf(rows.getString(9)),
+                            ExactObjectAbsenceReason.valueOf(rows.getString(10))));
                 }
             }
         }

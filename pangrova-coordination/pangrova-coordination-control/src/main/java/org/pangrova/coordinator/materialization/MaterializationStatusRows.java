@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.coordinator.enums.MaterializationSourceFreshnessState;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -44,7 +45,7 @@ final class MaterializationStatusRows {
 
     static StatementResult result(String nameColumn, List<MaterializationStatus> statuses, StatementCategory category,
             MaterializationSourceFreshness freshness) {
-        if (freshness.state() != MaterializationSourceFreshness.State.NOT_OBSERVED && statuses.size() != 1) {
+        if (freshness.state() != MaterializationSourceFreshnessState.NOT_OBSERVED && statuses.size() != 1) {
             throw new IllegalArgumentException("Source observation belongs to one explicit materialization");
         }
         List<String> columns = new ArrayList<>(COLUMNS.size() + 1);

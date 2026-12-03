@@ -1,5 +1,6 @@
 package org.pangrova.materialization.api.port;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
@@ -20,7 +21,7 @@ import static org.pangrova.common.validation.Preconditions.requireNonNullField;
 public record SchedulingPauseCommand(
         MaterializationId object,
         IncarnationId incarnation,
-        Action action,
+        SchedulePauseAction action,
         Principal requester,
         CommandId commandId) implements SchedulingControlCommand {
 
@@ -32,7 +33,6 @@ public record SchedulingPauseCommand(
         requireNonNullField(commandId, "commandId");
     }
 
-    public enum Action { SUSPEND, RESUME }
 
     /** Uses the current locked header and schedule to decide both changes together. */
     @Override
@@ -47,13 +47,13 @@ public record SchedulingPauseCommand(
                     "scheduling control requires an active or suspended published materialization");
         }
         if (schedule.state() == ScheduleState.DISABLED) {
-            if (action == Action.RESUME) {
+            if (action == SchedulePauseAction.RESUME) {
                 throw MaterializationException.invalidStateTransition(
                         "materialization " + object.canonicalName() + " has no target lag to resume");
             }
             return new Transition(current, schedule);
         }
-        if (action == Action.SUSPEND) {
+        if (action == SchedulePauseAction.SUSPEND) {
             return new Transition(current.state() == ObjectState.ACTIVE
                     ? current.transitionTo(ObjectState.SUSPENDED, current.revision(), now) : current,
                     schedule.state() == ScheduleState.ACTIVE ? schedule.suspend() : schedule);
@@ -67,6 +67,6 @@ public record SchedulingPauseCommand(
     public MaterializationEvent event(Principal effective, Instant occurredAt) {
         return new MaterializationEvent(UUID.randomUUID().toString(), MaterializationEventType.OBJECT_ALTERED,
                 object, Optional.of(commandId), Optional.empty(), Optional.empty(), Optional.empty(),
-                requester, effective, action == Action.SUSPEND ? "suspended" : "resumed", occurredAt);
+                requester, effective, action == SchedulePauseAction.SUSPEND ? "suspended" : "resumed", occurredAt);
     }
 }

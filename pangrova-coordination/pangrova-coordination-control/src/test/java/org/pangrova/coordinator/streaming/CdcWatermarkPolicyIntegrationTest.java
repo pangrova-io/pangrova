@@ -15,9 +15,9 @@ import org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
-import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot.State;
+import org.pangrova.streaming.api.enums.CdcWatermarkState;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
-import org.pangrova.streaming.api.source.CdcInitialPosition.Origin;
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -60,12 +60,12 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
                 .hasMessageContaining("original physical source");
         assertThat(f.store.loadOffsets(f.stream.streamName())).isEmpty();
         assertThatThrownBy(() -> f.store.freezeObservedPositions(f.stream, positive, Map.of(
-                FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 5, 0))))
+                FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 5, 0))))
                 .hasMessageContaining("complete observed source inventory");
         assertThat(f.store.loadOffsets(f.stream.streamName())).isEmpty();
         assertThat(f.store.freezeObservedPositions(f.stream, positive, Map.of(
-                FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 5, 0),
-                SECOND, new CdcInitialPosition(Origin.EARLIEST, 0, 5, 0))))
+                FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 5, 0),
+                SECOND, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 5, 0))))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 0L, SECOND, 0L));
         var mismatched = new CdcWatermarkPolicy(UUID.randomUUID(), Duration.ofSeconds(5),
                 new CdcSourceInventory(PROVIDER, INCARNATION, List.of(positive.partitions().get(0))));
@@ -75,16 +75,16 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
 
         var nonzero = new Fixture(db, false);
         nonzero.store.freezeObservedPositions(nonzero.stream, positive, Map.of(
-                FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 5, 0),
-                SECOND, new CdcInitialPosition(Origin.LATEST, 0, 5, 5)));
+                FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 5, 0),
+                SECOND, new CdcInitialPosition(CdcInitialPositionOrigin.LATEST, 0, 5, 5)));
         assertThatThrownBy(() -> nonzero.store.enrollWatermarkPolicy(nonzero.stream, nonzero.policy))
                 .hasStackTraceContaining("complete verified original zero-position vector");
         assertThat(nonzero.store.watermarkEnrollment(nonzero.stream)).isEmpty();
-        assertStatus(f, State.INITIALIZING, Optional.empty());
+        assertStatus(f, CdcWatermarkState.INITIALIZING, Optional.empty());
         var receipt = f.commit(INCARNATION, 0, 1, 0, 1, known(0, 0, 1, 10, 10), known(1, 0, 1, 11, 11));
         assertThat(f.store.acknowledgeCommitted(f.stream, receipt.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 1L));
-        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(5)));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(5)));
     }
 
     static void verify(DataSource db) throws Exception {
@@ -92,21 +92,21 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var first = f.commit(INCARNATION, 0, 2, 0, 0, known(0, 0, 2, 10, 20));
         assertThat(f.store.acknowledgeCommitted(f.stream, first.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 2L, SECOND, 0L));
-        assertStatus(f, State.INITIALIZING, Optional.empty());
+        assertStatus(f, CdcWatermarkState.INITIALIZING, Optional.empty());
         var second = f.commit(INCARNATION, 0, 2, 0, 1, known(1, 0, 1, 12, 12));
         assertThat(f.store.acknowledgeCommitted(f.stream, second.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 2L, SECOND, 1L));
-        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
 
         var next = f.commit(INCARNATION, 0, 3, 0, 2,
                 known(0, 2, 3, 25, 25), known(1, 1, 2, 18, 18));
         // An actual accepted receipt is not a watermark until its same-transaction offset acknowledgement.
-        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
         concurrentAcknowledge(db, f, next, Map.of(FIRST, 3L, SECOND, 2L));
-        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
         assertThat(f.store.acknowledgeCommitted(f.stream, first.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 2L));
-        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
 
         f.journal.acknowledgeNoDeferredWork(next.commitFingerprint());
         f.journal.purge(next.queryId());
@@ -116,17 +116,17 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         f.stream = replacement;
         assertThat(new JdbcStreamOffsetStore(db).acknowledgeCommitted(replacement, next.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 2L));
-        assertStatus(f, State.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
+        assertStatus(f, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(13)));
 
         var late = f.commit(INCARNATION, 0, 3, 0, 3, known(1, 2, 3, 10, 10));
         assertThat(f.store.acknowledgeCommitted(f.stream, late.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 3L));
-        assertStatus(f, State.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(13)));
+        assertStatus(f, CdcWatermarkState.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(13)));
         assertThat(f.store.watermarkEnrollment(f.stream)).isEmpty();
         var valid = f.commit(INCARNATION, 0, 3, 0, 4, known(1, 3, 4, 100, 100));
         assertThat(f.store.acknowledgeCommitted(f.stream, valid.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 3L, SECOND, 4L));
-        assertStatus(f, State.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(13)));
+        assertStatus(f, CdcWatermarkState.BLOCKED_LATE, Optional.of(Instant.ofEpochSecond(13)));
     }
 
     @Test
@@ -141,7 +141,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var missingReceipt = unknown.commit(INCARNATION, 0, 1, 0, 0, missing);
         assertThat(unknown.store.acknowledgeCommitted(unknown.stream, missingReceipt.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 0L));
-        assertStatus(unknown, State.BLOCKED_UNKNOWN, Optional.empty());
+        assertStatus(unknown, CdcWatermarkState.BLOCKED_UNKNOWN, Optional.empty());
 
         var changed = new Fixture(db);
         assertThatThrownBy(() -> changed.commit("replaced-local-source", 0, 1, 0, 0,
@@ -149,14 +149,14 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
                 .hasStackTraceContaining("original checkpoint physical source");
         assertThat(changed.store.loadOffsets(changed.stream.streamName()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 0L, SECOND, 0L));
-        assertStatus(changed, State.INITIALIZING, Optional.empty());
+        assertStatus(changed, CdcWatermarkState.INITIALIZING, Optional.empty());
 
         var coverage = new Fixture(db);
         // The original idle partition's earliest available position moved beyond any verified progress.
         var gap = coverage.commit(INCARNATION, 0, 1, 1, 1, known(0, 0, 1, 20, 20));
         assertThat(coverage.store.acknowledgeCommitted(coverage.stream, gap.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 0L));
-        assertStatus(coverage, State.BLOCKED_COVERAGE, Optional.empty());
+        assertStatus(coverage, CdcWatermarkState.BLOCKED_COVERAGE, Optional.empty());
 
         var control = new Fixture(db);
         var controlOnly = new RangeEvidence(new OffsetRange("orders", 1, 0, 1), 1, 1, 0, 0,
@@ -164,10 +164,10 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var observedControl = control.commit(INCARNATION, 0, 1, 0, 1, known(0, 0, 1, 20, 20), controlOnly);
         assertThat(control.store.acknowledgeCommitted(control.stream, observedControl.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 1L));
-        assertStatus(control, State.INITIALIZING, Optional.empty());
+        assertStatus(control, CdcWatermarkState.INITIALIZING, Optional.empty());
         var nowKnown = control.commit(INCARNATION, 0, 1, 0, 2, known(1, 1, 2, 12, 12));
         control.store.acknowledgeCommitted(control.stream, nowKnown.commitFingerprint());
-        assertStatus(control, State.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
+        assertStatus(control, CdcWatermarkState.ACTIVE, Optional.of(Instant.ofEpochSecond(7)));
 
         var worker = new Fixture(db);
         var original = new CdcSourceCommitIdentity(worker.stream.streamName(), worker.stream.checkpointId(),
@@ -178,7 +178,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         worker.journal.markCommitted(receipt.queryId());
         assertThat(worker.store.acknowledgeCommitted(worker.stream, receipt.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 0L));
-        assertStatus(worker, State.BLOCKED_UNKNOWN, Optional.empty());
+        assertStatus(worker, CdcWatermarkState.BLOCKED_UNKNOWN, Optional.empty());
     }
 
     @Test
@@ -204,10 +204,10 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         }
         assertThat(f.store.loadOffsets(f.stream.streamName()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 0L, SECOND, 0L));
-        assertStatus(f, State.INITIALIZING, Optional.empty());
+        assertStatus(f, CdcWatermarkState.INITIALIZING, Optional.empty());
         assertThat(f.store.acknowledgeCommitted(f.stream, accepted.commitFingerprint()))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 1L, SECOND, 0L));
-        assertStatus(f, State.INITIALIZING, Optional.empty());
+        assertStatus(f, CdcWatermarkState.INITIALIZING, Optional.empty());
     }
 
     @Test
@@ -229,7 +229,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
                 new CdcSourceInventory(PROVIDER, INCARNATION, initial));
         var initialPositions = java.util.stream.IntStream.range(0, partitions).boxed()
                 .collect(java.util.stream.Collectors.toUnmodifiableMap(part -> new TopicPartitionOffset("orders", part),
-                        part -> new CdcInitialPosition(Origin.EARLIEST, 0, 0, 0)));
+                        part -> new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 0, 0)));
         store.freezeObservedPositions(stream, policy.inventory(), initialPositions);
         store.enrollWatermarkPolicy(stream, policy);
         var timestamp = Instant.ofEpochSecond(-1, 123456789);
@@ -278,11 +278,11 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         return new JdbcStreamOffsetStore(db).acknowledgeCommitted(stream, fingerprint);
     }
 
-    private static void assertStatus(Fixture f, State state, Optional<Instant> frontier) {
+    private static void assertStatus(Fixture f, CdcWatermarkState state, Optional<Instant> frontier) {
         var observed = f.store.watermarkSnapshot(f.stream).orElseThrow();
         assertThat(observed.state()).isEqualTo(state);
         assertThat(observed.historicalFrontier()).isEqualTo(frontier);
-        assertThat(observed.currentFrontier()).isEqualTo(state == State.ACTIVE ? frontier : Optional.empty());
+        assertThat(observed.currentFrontier()).isEqualTo(state == CdcWatermarkState.ACTIVE ? frontier : Optional.empty());
     }
 
     private static RangeEvidence known(int partition, long start, long end, long earliest, long latest) {
@@ -318,8 +318,8 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
                     inventory(INCARNATION, 0, 0, 0, 0));
             if (enroll) {
                 store.freezeObservedPositions(stream, policy.inventory(), Map.of(
-                        FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 0, 0),
-                        SECOND, new CdcInitialPosition(Origin.EARLIEST, 0, 0, 0)));
+                        FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 0, 0),
+                        SECOND, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 0, 0)));
                 store.enrollWatermarkPolicy(stream, policy);
                 store.enrollWatermarkPolicy(stream, policy);
                 assertThat(store.watermarkEnrollment(stream)).contains(policy);

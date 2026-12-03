@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataOperations;
@@ -479,7 +480,7 @@ public class IcebergJdbcPublicationIntegrationTest {
             var page = authority.recoverPage(after, 2);
             if (page.isEmpty()) return Map.copyOf(result);
             for (var record : page) {
-                assertThat(record.state()).isEqualTo(CatalogWriteObjectReservation.State.VERIFIED);
+                assertThat(record.state()).isEqualTo(CatalogWriteObjectState.VERIFIED);
                 var slot = record.slot();
                 assertThat(result.put(slot.uri(), slot.verified(record.original().orElseThrow(), slot.sha256())))
                         .isNull();

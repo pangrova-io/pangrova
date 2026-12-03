@@ -9,11 +9,11 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
@@ -57,22 +57,22 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         var definition = definition(key);
         var hold = hold(definition);
         var version = catalogVersion(id, key.version());
-        assertThat(store.createWithSources(version, definition, List.of(hold), false, NOW).state()).isEqualTo(State.DEFINED);
+        assertThat(store.createWithSources(version, definition, List.of(hold), false, NOW).state()).isEqualTo(TrainingDatasetState.DEFINED);
         assertThat(store.createWithSources(version, definition, List.of(hold), true, NOW).definition()).isEqualTo(definition);
         assertThat(catalog.findTrainingDataset(id, key.version())).isPresent();
         assertThatThrownBy(() -> store.createWithSources(version, definition, List.of(hold), false, NOW))
                 .isInstanceOf(IllegalStateException.class);
-        assertThat(store.reservePublication(key, intent, NOW).pinState()).isEqualTo(PinState.INTENDED);
+        assertThat(store.reservePublication(key, intent, NOW).pinState()).isEqualTo(TrainingDatasetPinState.INTENDED);
         assertThatThrownBy(() -> store.confirmSourceHold(key, intent, hold, ignored -> {
             throw new IllegalStateException("unknown connector result");
         }, NOW)).isInstanceOf(IllegalStateException.class);
-        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
+        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.INTENDED);
         var pinCalls = new AtomicInteger();
         assertThat(store.confirmSourceHold(key, intent, hold, ignored -> pinCalls.incrementAndGet(), NOW).pinState())
-                .isEqualTo(PinState.PINNED);
+                .isEqualTo(TrainingDatasetPinState.PINNED);
         store.confirmSourceHold(key, intent, hold, ignored -> pinCalls.incrementAndGet(), NOW);
         assertThat(pinCalls.get()).isEqualTo(1);
-        assertThat(store.retire(key, NOW).state()).isEqualTo(State.RETIRING);
+        assertThat(store.retire(key, NOW).state()).isEqualTo(TrainingDatasetState.RETIRING);
         assertThat(store.claimSourceReleases(key, NOW)).isEmpty();
         assertThatThrownBy(() -> store.reservePublication(key, intent, NOW))
                 .isInstanceOf(IllegalStateException.class);
@@ -80,8 +80,8 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         var claims = store.claimSourceReleases(key, NOW.plusSeconds(61));
         assertThat(claims).hasSize(1);
         var claim = claims.get(0);
-        assertThat(claim.action()).isEqualTo(ReleaseAction.UNPIN_CONFIRMED);
-        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
+        assertThat(claim.action()).isEqualTo(TrainingDatasetReleaseAction.UNPIN_CONFIRMED);
+        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.RELEASING);
         var wrong = new SourceReleaseClaim(key, claim.hold(), java.util.UUID.randomUUID(),
                 claim.action(), claim.claimedAt());
         assertThatThrownBy(() -> store.acknowledgeSourceRelease(wrong, NOW.plusSeconds(61)))
@@ -90,7 +90,7 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         var wrongOwner = new SourceReleaseClaim(key, alien, claim.claimId(), claim.action(), claim.claimedAt());
         assertThatThrownBy(() -> store.acknowledgeSourceRelease(wrongOwner, NOW.plusSeconds(61)))
                 .hasMessageContaining("exact durable claim");
-        assertThat(store.acknowledgeSourceRelease(claim, NOW.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
+        assertThat(store.acknowledgeSourceRelease(claim, NOW.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRED);
         assertThat(store.claimSourceReleases(key, NOW.plusSeconds(61))).isEmpty();
 
         var secondId = new TrainingDatasetId("tenant-a", "lake", "ml", "training_pending");
@@ -100,21 +100,21 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         store.reservePublication(second, intent(second), NOW);
         store.retire(second, NOW);
         assertThat(store.claimSourceReleases(second, NOW)).isEmpty();
-        assertThat(store.find(second).orElseThrow().pinState()).isEqualTo(PinState.INTENDED);
+        assertThat(store.find(second).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.INTENDED);
         var afterDeadline = NOW.plusSeconds(61);
         assertThat(store.retentionCandidates(10, afterDeadline)).contains(second);
         var uncertain = store.claimSourceReleases(second, afterDeadline).get(0);
-        assertThat(uncertain.action()).isEqualTo(ReleaseAction.REVOKE_UNCERTAIN);
+        assertThat(uncertain.action()).isEqualTo(TrainingDatasetReleaseAction.REVOKE_UNCERTAIN);
         // A failed/unknown external operation provides no ACK; recovery retains the exact uncertain action.
         var restarted = store(source);
         assertThat(restarted.claimSourceReleases(second, afterDeadline)).containsExactly(uncertain);
-        assertThat(restarted.find(second).orElseThrow().state()).isEqualTo(State.RETIRING);
+        assertThat(restarted.find(second).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRING);
         var wrongAction = new SourceReleaseClaim(second, uncertain.hold(), uncertain.claimId(),
-                ReleaseAction.UNPIN_CONFIRMED, uncertain.claimedAt());
+                TrainingDatasetReleaseAction.UNPIN_CONFIRMED, uncertain.claimedAt());
         assertThatThrownBy(() -> restarted.acknowledgeSourceRelease(wrongAction, afterDeadline))
                 .hasMessageContaining("exact durable claim");
-        assertThat(restarted.acknowledgeSourceRelease(uncertain, afterDeadline).state()).isEqualTo(State.RETIRED);
-        assertThat(store.find(second).orElseThrow().state()).isEqualTo(State.RETIRED);
+        assertThat(restarted.acknowledgeSourceRelease(uncertain, afterDeadline).state()).isEqualTo(TrainingDatasetState.RETIRED);
+        assertThat(store.find(second).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
         assertThat(store.find(new Key(new TrainingDatasetId("tenant-b", "lake", "ml", "training"), 3))).isEmpty();
         verifyFreshEnrollmentRequired(source);
     }
@@ -170,7 +170,7 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         assertThat(current.migrate().migrationsExecuted).isZero();
         assertThatThrownBy(() -> store.claimSourceReleases(previous, NOW.plusSeconds(61)))
                 .hasMessageContaining("durable exact member claim");
-        assertThat(store.find(previous).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
+        assertThat(store.find(previous).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.RELEASING);
         assertThat(store.artifactReclaimCandidates(previous, 10, NOW.plusSeconds(61), java.util.Optional.empty())).isEmpty();
         assertThatThrownBy(() -> store.find(key)).hasMessageContaining("no exact enrolled primary");
         assertThatThrownBy(() -> store.sourceHolds(key)).hasMessageContaining("no exact enrolled primary");
@@ -282,7 +282,7 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
                 "file:/fixture/source", "schema-fingerprint"), List.of("label"),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
                 NOW.plusSeconds(60), "pin-" + key.version(),
-                org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, SHA);
+                org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED, SHA);
     }
 
     static TrainingDatasetVersion catalogVersion(TrainingDatasetId id, long version) {

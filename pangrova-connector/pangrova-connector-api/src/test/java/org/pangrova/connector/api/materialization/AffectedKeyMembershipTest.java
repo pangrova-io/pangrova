@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.materialization;
 
+import org.pangrova.connector.api.enums.AffectedKeyScalarType;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 
@@ -12,9 +13,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class AffectedKeyMembershipTest {
     private static final AffectedKeyMembership.Field GROUP =
-            new AffectedKeyMembership.Field(2, "group_key", AffectedKeyMembership.ScalarType.STRING);
+            new AffectedKeyMembership.Field(2, "group_key", AffectedKeyScalarType.STRING);
     private static final AffectedKeyMembership.Field ID =
-            new AffectedKeyMembership.Field(1, "id", AffectedKeyMembership.ScalarType.LONG);
+            new AffectedKeyMembership.Field(1, "id", AffectedKeyScalarType.LONG);
     private static final SourceRef SOURCE = new SourceRef("iceberg", "lake", "db", "events");
     private static final Instant NOW = Instant.parse("2026-01-01T00:00:00Z");
 
@@ -26,7 +27,7 @@ class AffectedKeyMembershipTest {
         assertThatThrownBy(() -> new AffectedKeyMembership.Value(ID, "1.0"))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new AffectedKeyMembership.Value(
-                new AffectedKeyMembership.Field(4, "day", AffectedKeyMembership.ScalarType.DATE), "2024-02-30"))
+                new AffectedKeyMembership.Field(4, "day", AffectedKeyScalarType.DATE), "2024-02-30"))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new AffectedKeyMembership(List.of(GROUP, ID), List.of()))
                 .hasMessageContaining("increasing IDs");

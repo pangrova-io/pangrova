@@ -65,9 +65,12 @@ The Java SDK exposes the existing JSON profile through an explicitly selected
 diagnostic source:
 
 ```java
+import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.client.http.enums.QueryProfileSource;
+
 try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
     var profile = client.queryDiagnostics().profile(
-            queryId, QueryDiagnosticsClient.ProfileSource.DURABLE_HISTORY);
+            queryId, QueryProfileSource.DURABLE_HISTORY);
     System.out.println(profile.timing().totalWallMs());
     System.out.println(profile.taskAttempts().size());
 }
@@ -578,9 +581,19 @@ private deployment CA. The Worker client does not forward Coordinator
 credentials, use ambient proxies, follow redirects, or access provider keys.
 
 ```java
+import org.pangrova.client.http.FileTransportConfig;
+import org.pangrova.client.http.enums.FileSpaceKind;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.FileSpace;
+
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Set;
+
 var policy = FileTransportConfig.secure(Set.of(URI.create("https://worker.example:8443")));
 try (var files = client.files(policy)) {
-    var space = new FileSpace(FileSpace.Kind.STAGE, "lake", "raw", "media");
+    var space = new FileSpace(FileSpaceKind.STAGE, "lake", "raw", "media");
     var location = new FileLocation(space, "images/example.jpg");
     var version = files.stat(location); // fresh HEAD; requires a real current version
     var page = files.listPage(space, "images", null, 128);
@@ -608,6 +621,13 @@ size, optional ETag/content type, original range and confirmed next offset.
 It contains no provider URL, access grant, or fabricated metadata.
 
 ```java
+import org.pangrova.client.http.file.FileRangeCheckpoint;
+
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+
 // Inside the FILE facade scope, using its previously observed version.
 var checkpoint = FileRangeCheckpoint.begin(version);
 try (var channel = FileChannel.open(Path.of("example.part"),
@@ -694,7 +714,8 @@ not buffered as an entire part or file. The session has its own absolute
 expiry and every operation obtains a fresh signed write grant.
 
 ```java
-// persist implements MultipartReceiptWriter: atomically write and fsync
+// persist implements org.pangrova.client.http.MultipartReceiptWriter:
+// atomically write and fsync
 // the supplied receipt in application-owned private durable storage.
 var source = Path.of("media/sample.wav");
 var receipt = files.beginUpload(location, Files.size(source), "audio/wav");
@@ -713,8 +734,8 @@ streamed bytes before recording the accepted part. The path overload reopens
 at the confirmed offset; channel overloads transfer ownership and close their
 source on each call. Keep the local data unchanged across calls.
 
-`MultipartReceipt.toJson()` and `fromJson()` share the exact current Python
-SDK receipt encoding, including the explicit nullable `sourceManifest` at
+`org.pangrova.client.http.file.MultipartReceipt` provides `toJson()` and
+`fromJson()`, sharing the exact current Python SDK receipt encoding, including the explicit nullable `sourceManifest` at
 new-session state and mandatory per-part source digests after binding. The
 receipt contains a sensitive upload token; never log or expose it. One
 application owns the session and serializes its mutations; the receipt is
@@ -724,8 +745,8 @@ atomically persisted receipt before resuming, and preserve the completed
 
 The SDK records mutation intent before sending each part/completion and
 records a validated part acknowledgement before proceeding. A
-`MultipartOutcomeUncertain` carries the attempted receipt. Do not replay an
-uncertain part or completion. Explicit abort is available before completion
+`org.pangrova.client.http.exception.MultipartOutcomeUncertain` carries the
+attempted receipt. Do not replay an uncertain part or completion. Explicit abort is available before completion
 was attempted, including an uncertain part; an attempted completion must be
 reconciled from actual object/provider evidence. A local digest or current
 path and length alone does not prove that this multipart transaction committed.
@@ -748,7 +769,9 @@ When the storage provider supports presigning, explicitly request one
 bearer delivery receipt:
 
 ```java
-var signed = files.presign(location, ProviderUrl.Mode.READ, 30);
+import org.pangrova.client.http.enums.ProviderUrlMode;
+
+var signed = files.presign(location, ProviderUrlMode.READ, 30);
 // signed.uri() is sensitive bearer material; do not log or share it unintentionally.
 var expiry = signed.expiresAt();
 ```

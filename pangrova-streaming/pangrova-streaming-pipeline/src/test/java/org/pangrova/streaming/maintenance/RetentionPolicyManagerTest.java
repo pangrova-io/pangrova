@@ -13,6 +13,7 @@
  */
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.MaintenanceOutcome;
 import org.pangrova.streaming.enums.RetentionAction;
 
 import org.junit.jupiter.api.BeforeEach;

@@ -1,5 +1,11 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.MultipartPart;
+import org.pangrova.client.http.file.MultipartReceipt;
+import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.constants.FileTime;
+import org.pangrova.client.http.enums.ProviderUrlMode;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.file.RelativeObjectPath;
@@ -56,7 +62,7 @@ final class FileWire {
         }
     }
 
-    static ProviderUrl providerUrl(byte[] bytes, FileLocation location, ProviderUrl.Mode mode, long ttlSeconds) {
+    static ProviderUrl providerUrl(byte[] bytes, FileLocation location, ProviderUrlMode mode, long ttlSeconds) {
         try {
             JsonNode json = object(bytes);
             if (!location.path().equals(text(json, "path")) || !mode.wire().equals(text(json, "mode"))) {

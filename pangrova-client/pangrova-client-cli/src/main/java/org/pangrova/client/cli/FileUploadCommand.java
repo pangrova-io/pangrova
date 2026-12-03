@@ -1,10 +1,11 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.enums.FileUploadMode;
 import org.pangrova.client.http.FileClient;
-import org.pangrova.client.http.FileLocation;
-import org.pangrova.client.http.FileVersion;
-import org.pangrova.client.http.MultipartReceipt;
 import org.pangrova.client.http.MultipartReceiptWriter;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.FileVersion;
+import org.pangrova.client.http.file.MultipartReceipt;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -18,11 +19,10 @@ import java.util.ArrayList;
 import java.util.Objects;
 
 /** Explicit single or multipart upload using the same SDK and caller-owned durable local receipts. */
-record FileUploadCommand(FileLocation location, Path source, Mode mode, String contentType,
+record FileUploadCommand(FileLocation location, Path source, FileUploadMode mode, String contentType,
         Path uploadReceipt, Path resultReceipt, boolean resume) implements FileOperationCommand {
     static final String BINARY_MIME = "application/octet-stream";
 
-    enum Mode { SINGLE, MULTIPART }
 
     FileUploadCommand {
         Objects.requireNonNull(location, "FILE location");
@@ -30,10 +30,11 @@ record FileUploadCommand(FileLocation location, Path source, Mode mode, String c
         source = LocalReceiptStore.absoluteFile(source);
         uploadReceipt = uploadReceipt == null ? null : LocalReceiptStore.absoluteFile(uploadReceipt);
         resultReceipt = resultReceipt == null ? null : LocalReceiptStore.absoluteFile(resultReceipt);
-        if (mode == Mode.SINGLE && (!BINARY_MIME.equals(contentType) || uploadReceipt != null || resume)) {
+        if (mode == FileUploadMode.SINGLE && (!BINARY_MIME.equals(contentType) || uploadReceipt != null || resume)) {
             throw new IllegalArgumentException("Single FILE upload is binary only and does not resume");
         }
-        if (mode == Mode.MULTIPART && (uploadReceipt == null || contentType == null || contentType.isBlank())) {
+        if (mode == FileUploadMode.MULTIPART && (uploadReceipt == null || contentType == null
+                || contentType.isBlank())) {
             throw new IllegalArgumentException("Multipart requires a private receipt path and explicit content type");
         }
     }
@@ -48,7 +49,7 @@ record FileUploadCommand(FileLocation location, Path source, Mode mode, String c
                 throw new IOException("FILE result receipt already exists");
             }
             FileVersion version;
-            if (mode == Mode.SINGLE) {
+            if (mode == FileUploadMode.SINGLE) {
                 version = files.putFile(location, openAt(identity, 0), identity.size());
             } else {
                 // Preflight the real source and lock before a mutating begin request.

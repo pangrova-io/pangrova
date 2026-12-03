@@ -15,7 +15,7 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 
 import java.io.IOException;
@@ -36,7 +36,7 @@ final class IcebergWriteFiles {
     private IcebergWriteFiles() {}
 
     static List<DataFile> original(WriteCommitEntry intent, IcebergOutputTableHandle handle, Table base,
-            Operation operation) {
+            IcebergPublicationOperation operation) {
         var fragments = intent.fragments();
         verifyOriginal(intent, handle, fragments, operation);
         List<DataFile> files;
@@ -60,10 +60,10 @@ final class IcebergWriteFiles {
     }
 
     private static List<DataFile> collect(Table base, IcebergOutputTableHandle handle, List<byte[]> fragments,
-            Operation operation) {
+            IcebergPublicationOperation operation) {
         var collected = IcebergFragmentParser.collectOriginalOrdinary(base, handle, fragments, operation);
         var files = collected.dataFiles();
-        String expected = operation == Operation.APPEND ? "APPEND" : "OVERWRITE";
+        String expected = operation == IcebergPublicationOperation.APPEND ? "APPEND" : "OVERWRITE";
         if (!expected.equals(collected.operation()) || !collected.deleteFiles().isEmpty()
                 || files.isEmpty() || files.size() > IcebergCatalogPublication.MAX_MEMBERS) {
             throw new IllegalArgumentException("Private Iceberg write requires nonempty original Parquet winners");
@@ -72,8 +72,8 @@ final class IcebergWriteFiles {
     }
 
     private static void verifyOriginal(WriteCommitEntry intent, IcebergOutputTableHandle handle,
-            List<byte[]> fragments, Operation operation) {
-        if (Operation.require(intent.writeMode(), intent.baseSnapshotId()) != operation
+            List<byte[]> fragments, IcebergPublicationOperation operation) {
+        if (IcebergPublicationOperation.require(intent.writeMode(), intent.baseSnapshotId()) != operation
                 || !handle.writeMode().equals(intent.writeMode()) || intent.copyFile() != null
                 || intent.cdcSource() != null
                 || fragments.isEmpty() || fragments.size() > IcebergCatalogPublication.MAX_MEMBERS) {

@@ -9,8 +9,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
-import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier.DeleteFailure;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -54,11 +54,11 @@ class ExactObjectReclaimVerifierTest {
         var result = ExactObjectReclaimVerifier.deleteAndConfirmAbsence(checks::incrementAndGet, () -> {
             deletes.incrementAndGet();
             throw uncertain;
-        }, failure -> DeleteFailure.AMBIGUOUS, () -> {
+        }, failure -> ExactDeleteFailure.AMBIGUOUS, () -> {
             probes.incrementAndGet();
-            return AbsenceReason.NO_SUCH_VERSION;
+            return ExactObjectAbsenceReason.NO_SUCH_VERSION;
         });
-        assertThat(result).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+        assertThat(result).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
         assertThat(deletes).hasValue(1);
         assertThat(probes).hasValue(1);
         assertThat(checks).hasValue(3);
@@ -70,9 +70,9 @@ class ExactObjectReclaimVerifierTest {
         var probes = new AtomicInteger();
         assertThatThrownBy(() -> ExactObjectReclaimVerifier.deleteAndConfirmAbsence(() -> {}, () -> {
             throw denied;
-        }, failure -> DeleteFailure.TERMINAL, () -> {
+        }, failure -> ExactDeleteFailure.TERMINAL, () -> {
             probes.incrementAndGet();
-            return AbsenceReason.NO_SUCH_VERSION;
+            return ExactObjectAbsenceReason.NO_SUCH_VERSION;
         })).isSameAs(denied);
         assertThat(probes).hasValue(0);
 
@@ -80,7 +80,7 @@ class ExactObjectReclaimVerifierTest {
         var observation = new IllegalStateException("object remains present");
         assertThatThrownBy(() -> ExactObjectReclaimVerifier.deleteAndConfirmAbsence(() -> {}, () -> {
             throw uncertain;
-        }, failure -> DeleteFailure.AMBIGUOUS, () -> {
+        }, failure -> ExactDeleteFailure.AMBIGUOUS, () -> {
             throw observation;
         })).isSameAs(uncertain);
         assertThat(uncertain.getSuppressed()).containsExactly(observation);
@@ -97,9 +97,9 @@ class ExactObjectReclaimVerifierTest {
         }, () -> {
             deletes.incrementAndGet();
             throw uncertain;
-        }, failure -> DeleteFailure.AMBIGUOUS, () -> {
+        }, failure -> ExactDeleteFailure.AMBIGUOUS, () -> {
             probes.incrementAndGet();
-            return AbsenceReason.NO_SUCH_VERSION;
+            return ExactObjectAbsenceReason.NO_SUCH_VERSION;
         })).isSameAs(retired);
         assertThat(retired.getSuppressed()).containsExactly(uncertain);
         assertThat(probes).hasValue(0);
@@ -107,9 +107,9 @@ class ExactObjectReclaimVerifierTest {
         var afterProbe = new CancellationException("owner retired during observation");
         assertThatThrownBy(() -> ExactObjectReclaimVerifier.deleteAndConfirmAbsence(() -> {
             if (probes.get() > 0) throw afterProbe;
-        }, deletes::incrementAndGet, failure -> DeleteFailure.TERMINAL, () -> {
+        }, deletes::incrementAndGet, failure -> ExactDeleteFailure.TERMINAL, () -> {
             probes.incrementAndGet();
-            return AbsenceReason.NO_SUCH_VERSION;
+            return ExactObjectAbsenceReason.NO_SUCH_VERSION;
         })).isSameAs(afterProbe);
         assertThat(deletes).hasValue(2);
         assertThat(probes).hasValue(1);

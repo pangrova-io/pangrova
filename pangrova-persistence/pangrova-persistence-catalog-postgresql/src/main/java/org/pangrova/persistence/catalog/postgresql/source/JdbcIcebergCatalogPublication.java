@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
@@ -11,7 +12,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -80,7 +81,7 @@ final class JdbcIcebergCatalogPublication {
             }
             return new WriteInput(schema, null, null, Map.of(), accepted);
         }
-        Operation.require(intent.writeMode(), p.baseSnapshot());
+        IcebergPublicationOperation.require(intent.writeMode(), p.baseSnapshot());
         if (intent.state() != WriteCommitState.PENDING || intent.publication() != null
                 || intent.copyFile() != null || intent.cdcSource() != null) {
             throw new IllegalStateException("Iceberg exact publication requires its original pending ordinary write");
@@ -129,7 +130,7 @@ final class JdbcIcebergCatalogPublication {
             var page = JdbcWriteReservedObjectRows.recoverPage(c, p, after, PAGE);
             if (page.isEmpty()) return;
             for (var record : page) {
-                if (record.state() != CatalogWriteObjectReservation.State.VERIFIED) {
+                if (record.state() != CatalogWriteObjectState.VERIFIED) {
                     throw new IllegalStateException("Original physical slots have not all drained and verified");
                 }
                 var slot = record.slot();

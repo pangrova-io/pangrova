@@ -1,12 +1,14 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
@@ -72,7 +74,7 @@ class StageExpectedSourcePostgresTest {
             assertThat(changed.size()).isEqualTo(b.size());
             int requests = http.requestCount();
             var rejected = store.rejectDiscovery(id, changed, owner);
-            assertThat(rejected.terminal()).contains(StageImportJobStore.Terminal.ABORTED);
+            assertThat(rejected.terminal()).contains(StageImportTerminal.ABORTED);
             assertThat(rejected.failureCode()).isEqualTo("STAGE_SOURCE_VERSION_CHANGED");
             assertThat(rejected.cancelRequested()).isFalse();
             assertThat(rejected.discovered()).containsExactly(observed(a));
@@ -86,7 +88,7 @@ class StageExpectedSourcePostgresTest {
             assertThat(recovered.cancel(id, "tenant", USER)).isEqualTo(rejected);
             var page = recovered.sources(id, "tenant", "alice", 0, 2).orElseThrow();
             assertThat(page.sources()).extracting(StageImportJobStore.SourceObservation::phase).containsExactly(
-                    StageImportJobStore.SourcePhase.DISCOVERED, StageImportJobStore.SourcePhase.DISCOVERY_PENDING);
+                    StoredStageSourcePhase.DISCOVERED, StoredStageSourcePhase.DISCOVERY_PENDING);
             assertThat(page.sources().get(0).discoveryFailureCode()).isNull();
             assertThat(page.sources().get(1).discoveryFailureCode())
                     .isEqualTo(StageDiscoveryFailureCode.STAGE_SOURCE_VERSION_CHANGED);
@@ -144,7 +146,7 @@ class StageExpectedSourcePostgresTest {
             var third = anchors.tryAcquire(cancelled.executionId(), "owner", "three", Duration.ofMinutes(2))
                     .orElseThrow();
             store.cancel(cancelled.importId(), "tenant", USER);
-            var terminal = store.finish(cancelled.importId(), StageImportJobStore.Terminal.ABORTED, third);
+            var terminal = store.finish(cancelled.importId(), StageImportTerminal.ABORTED, third);
             assertThat(terminal.cancelRequested()).isTrue();
             assertThat(terminal.failureCode()).isNull();
             assertThat(store.sources(cancelled.importId(), "tenant", "alice", 0, 1).orElseThrow()
@@ -203,7 +205,7 @@ class StageExpectedSourcePostgresTest {
                 assertThat(page.job().failureCode()).isEqualTo("STAGE_SOURCE_VERSION_CHANGED");
                 assertThat(page.sources()).hasSize(StageImportJobStore.MAX_PAGE_SOURCES);
                 for (var source : page.sources()) {
-                    assertThat(source.phase()).isEqualTo(StageImportJobStore.SourcePhase.DISCOVERY_PENDING);
+                    assertThat(source.phase()).isEqualTo(StoredStageSourcePhase.DISCOVERY_PENDING);
                     assertThat(source.sourceSha256()).isNull();
                     assertThat(source.sizeBytes()).isNull();
                     if (source.relativePath().equals(rejectedPath)) {

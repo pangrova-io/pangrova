@@ -25,7 +25,7 @@ import org.pangrova.execution.api.stage.MaterializationReadScope.Member;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.RefreshPlan;
 import org.pangrova.materialization.api.enums.RefreshKind;
@@ -108,7 +108,7 @@ final class MaterializationAdmissionEvidence {
         String relationKey = PlanningSnapshotSelectors.tableKey(target.catalog(), target.schema(), target.table());
         var targetRead = new SnapshotMember(relationKey, selected.snapshotId().orElseThrow(),
                 selected.sourceIdentity(), deployment.fingerprint());
-        verifyRoleSelection(source, Role.TARGET, selected, deployment, Optional.of(relationKey));
+        verifyRoleSelection(source, RetainedReadRole.TARGET, selected, deployment, Optional.of(relationKey));
         deployment.verifyCurrent();
         var reads = new java.util.HashMap<String, Member>();
         reads.put(relationKey, targetRead);
@@ -139,7 +139,7 @@ final class MaterializationAdmissionEvidence {
                             value.generation().id(), value.generation().producingAttempt())))) {
                 throw new IllegalArgumentException("Admission requires the original durable read member set");
             }
-            requireRolePin(source, Role.TARGET, source.target());
+            requireRolePin(source, RetainedReadRole.TARGET, source.target());
         } else {
             requirePin(attempt, source.target());
         }
@@ -189,11 +189,11 @@ final class MaterializationAdmissionEvidence {
         source.roleHolds().orElseThrow(() -> new IllegalArgumentException(
                 "Connector interval admission requires the original durable role owners"));
         var change = requireChange(attempt, plan, source, target, previous, mode);
-        requireRolePin(source, Role.BEFORE, previous.before());
+        requireRolePin(source, RetainedReadRole.BEFORE, previous.before());
         var before = source.provider().resolveExactSnapshot(previous.before());
         var deployment = RetainedCatalogDeployment.open(
                 source.registry(), target.catalog(), previous.before().tenant());
-        verifyRoleSelection(source, Role.BEFORE, before, deployment, Optional.empty());
+        verifyRoleSelection(source, RetainedReadRole.BEFORE, before, deployment, Optional.empty());
         deployment.verifyCurrent();
         var proof = source.provider().verify(previous.before(), source.target(), change);
         if (!proof.complete() || proof.mode() != mode || !proof.source().equals(target)
@@ -235,14 +235,14 @@ final class MaterializationAdmissionEvidence {
         return change;
     }
 
-    private static void requireRolePin(RetainedInput input, Role role, PinnedSource pin) {
+    private static void requireRolePin(RetainedInput input, RetainedReadRole role, PinnedSource pin) {
         var holds = input.roleHolds().orElseThrow();
         if (!holds.selection(role).expectedPin(holds.scope()).equals(pin)) {
             throw new IllegalArgumentException("Admission requires the original role-owned hold");
         }
     }
 
-    private static void verifyRoleSelection(RetainedInput source, Role role, ConnectorReadSelection actual,
+    private static void verifyRoleSelection(RetainedInput source, RetainedReadRole role, ConnectorReadSelection actual,
             RetainedCatalogDeployment deployment, Optional<String> relationKey) {
         source.roleHolds().ifPresent(holds -> {
             var original = holds.selection(role);
@@ -267,7 +267,7 @@ final class MaterializationAdmissionEvidence {
     private static MaterializationPlanAdmission.BaseEvidence appendBase(RefreshAttempt attempt, RetainedInput source,
             BaseRead base, Map<String, Member> reads) {
         if (source.roleHolds().isPresent()) {
-            requireRolePin(source, Role.BASE_PHYSICAL, base.physical());
+            requireRolePin(source, RetainedReadRole.BASE_PHYSICAL, base.physical());
         } else {
             requirePin(attempt, base.physical());
         }
@@ -285,7 +285,7 @@ final class MaterializationAdmissionEvidence {
         long snapshot = retained.snapshotId().orElseThrow();
         deployment.verifyCurrent();
         var name = PlanningSnapshotSelectors.tableKey(table.catalog(), table.schema(), table.table());
-        verifyRoleSelection(source, Role.BASE_PHYSICAL, retained, deployment, Optional.of(name));
+        verifyRoleSelection(source, RetainedReadRole.BASE_PHYSICAL, retained, deployment, Optional.of(name));
         if (reads.putIfAbsent(name, new SnapshotMember(name, snapshot,
                 retained.sourceIdentity(), deployment.fingerprint())) != null) {
             throw new IllegalArgumentException("Base and target read identities collide");

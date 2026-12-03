@@ -1,11 +1,14 @@
 package org.pangrova.persistence.file.api.importing;
 
+import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.common.enums.StageSourceSelectionMode;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.RelativeObjectPath;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
 import org.pangrova.common.file.StageSourceSelection;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
@@ -42,7 +45,7 @@ public interface StageImportJobStore {
     /** Durably reserves exact bound child submission only while cancellation is absent. */
     boolean allowChildSubmission(UUID importId, ExecutionAnchor anchor);
     /** Records an authoritative terminal barrier, not a caller's success guess. */
-    Job finish(UUID importId, Terminal terminal, ExecutionAnchor anchor);
+    Job finish(UUID importId, StageImportTerminal terminal, ExecutionAnchor anchor);
     /** Defer a temporarily blocked job without losing its immutable progress. */
     void defer(UUID importId, ExecutionAnchor anchor);
 
@@ -54,11 +57,8 @@ public interface StageImportJobStore {
         }
     }
 
-    /** Highest positively observed checkpoint, independent of cancellation and final job status. */
-    enum SourcePhase { DISCOVERY_PENDING, DISCOVERED, PREPARED, VERIFIED, JOINED, PUBLISHED }
-
     /** Only logical source metadata; never a physical URI, provider version, grant or bearer. */
-    record SourceObservation(int ordinal, String relativePath, SourcePhase phase,
+    record SourceObservation(int ordinal, String relativePath, StoredStageSourcePhase phase,
             String sourceSha256, Long sizeBytes, String contentSha256, String mimeType,
             StageDiscoveryFailureCode discoveryFailureCode) {
         public SourceObservation {
@@ -71,9 +71,9 @@ public interface StageImportJobStore {
             requireContent(phase, contentSha256, mimeType);
         }
 
-        private static void requireDiscovery(SourcePhase phase, String digest, Long size,
+        private static void requireDiscovery(StoredStageSourcePhase phase, String digest, Long size,
                 StageDiscoveryFailureCode rejection) {
-            boolean discovered = phase != SourcePhase.DISCOVERY_PENDING;
+            boolean discovered = phase != StoredStageSourcePhase.DISCOVERY_PENDING;
             if (discovered && rejection != null) {
                 throw new IllegalArgumentException("A discovered source cannot have a discovery rejection");
             }
@@ -83,9 +83,9 @@ public interface StageImportJobStore {
             }
         }
 
-        private static void requireContent(SourcePhase phase, String digest, String type) {
-            boolean verified = phase == SourcePhase.VERIFIED || phase == SourcePhase.JOINED
-                    || phase == SourcePhase.PUBLISHED;
+        private static void requireContent(StoredStageSourcePhase phase, String digest, String type) {
+            boolean verified = phase == StoredStageSourcePhase.VERIFIED || phase == StoredStageSourcePhase.JOINED
+                    || phase == StoredStageSourcePhase.PUBLISHED;
             if (verified ? !Sha256Digests.isSha256Hex(digest) || type == null || type.isBlank()
                     : digest != null || type != null) {
                 throw new IllegalArgumentException("Stage content metadata requires verified bytes");
@@ -103,12 +103,12 @@ public interface StageImportJobStore {
                     || sources.size() > total - offset || sources.isEmpty() && offset != total) {
                 throw new IllegalArgumentException("Invalid Stage source page");
             }
-            boolean published = job.terminal().filter(value -> value == Terminal.PUBLISHED).isPresent();
+            boolean published = job.terminal().filter(value -> value == StageImportTerminal.PUBLISHED).isPresent();
             for (int index = 0; index < sources.size(); index++) {
                 var entry = sources.get(index);
                 int ordinal = offset + index;
                 if (entry.ordinal() != ordinal || !entry.relativePath().equals(paths.get(ordinal))
-                        || (entry.phase() == SourcePhase.PUBLISHED) != published
+                        || (entry.phase() == StoredStageSourcePhase.PUBLISHED) != published
                         || !Objects.equals(entry.discoveryFailureCode(), job.discoveryFailure(entry.relativePath()))) {
                     throw new IllegalArgumentException("Stage source page differs from its exact job observation");
                 }
@@ -123,8 +123,6 @@ public interface StageImportJobStore {
             return next == job.submission().relativePaths().size() ? null : next;
         }
     }
-
-    enum Terminal { PUBLISHED, ABORTED }
 
     record Destination(String tableId, StageImportRows.Target target, String physicalTableId,
                        String catalogIncarnation, long catalogRevision, long baseVersion) {
@@ -159,7 +157,7 @@ public interface StageImportJobStore {
 
         public Optional<StageSourceSelection.Source> expectation(String path) {
             var requested = selection.requireSource(path);
-            return selection.mode() == StageSourceSelection.Mode.EXPECTED_EXACT
+            return selection.mode() == StageSourceSelectionMode.EXPECTED_EXACT
                     ? Optional.of(requested) : Optional.empty();
         }
 
@@ -213,10 +211,10 @@ public interface StageImportJobStore {
 
     record Job(Submission submission, List<StageImportManifest.Source> discovered,
                Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
-               Optional<Terminal> terminal, Failure failure) {
+               Optional<StageImportTerminal> terminal, Failure failure) {
         public Job(Submission submission, List<StageImportManifest.Source> discovered,
                 Optional<StageImportManifest> manifest, boolean cancelRequested, boolean childSubmissionStarted,
-                Optional<Terminal> terminal) {
+                Optional<StageImportTerminal> terminal) {
             this(submission, discovered, manifest, cancelRequested, childSubmissionStarted, terminal, null);
         }
 
@@ -226,7 +224,7 @@ public interface StageImportJobStore {
             Objects.requireNonNull(manifest);
             Objects.requireNonNull(terminal);
             if (failure instanceof DiscoveryFailure rejection) {
-                if (terminal.orElse(null) != Terminal.ABORTED || cancelRequested || childSubmissionStarted
+                if (terminal.orElse(null) != StageImportTerminal.ABORTED || cancelRequested || childSubmissionStarted
                         || manifest.isPresent() || !submission.relativePaths().contains(rejection.relativePath())
                         || (rejection.failureCode()
                                 != StageDiscoveryFailureCode.STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE

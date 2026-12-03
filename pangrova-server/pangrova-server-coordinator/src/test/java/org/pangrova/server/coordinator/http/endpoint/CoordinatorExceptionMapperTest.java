@@ -130,8 +130,8 @@ class CoordinatorExceptionMapperTest {
 
     @Test
     void sqlSessionFailuresHaveStableLifecycleHttpCodesAndNoCache() {
-        for (var reason : org.pangrova.query.api.session.SqlSessionException.Reason.values()) {
-            var failure = new org.pangrova.query.api.session.SqlSessionException(reason);
+        for (var reason : org.pangrova.query.api.enums.SqlSessionFailureReason.values()) {
+            var failure = new org.pangrova.query.api.exception.SqlSessionException(reason);
             try (var response = mapper.toResponse(failure)) {
                 assertThat(response.getStatus()).isEqualTo(
                     switch (reason) {

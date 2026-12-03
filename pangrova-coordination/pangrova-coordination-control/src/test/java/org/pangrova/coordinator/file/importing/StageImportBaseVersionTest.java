@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -91,7 +92,7 @@ class StageImportBaseVersionTest {
             assertThat(binding.get().baseVersion()).isEqualTo(7);
             assertThat(baseCalls).hasValue(1);
             failedJob.set(new StageImportJobStore.Job(submission, List.of(source), Optional.of(manifest),
-                    false, true, Optional.of(StageImportJobStore.Terminal.ABORTED), new StageImportJobStore.ChildFailure("DML-0002")));
+                    false, true, Optional.of(StageImportTerminal.ABORTED), new StageImportJobStore.ChildFailure("DML-0002")));
             var failed = service.describe(submission.importId(), "tenant", user);
             assertThat(failed.state()).isEqualTo("FAILED");
             assertThat(failed.failureCode()).isEqualTo("DML-0002");

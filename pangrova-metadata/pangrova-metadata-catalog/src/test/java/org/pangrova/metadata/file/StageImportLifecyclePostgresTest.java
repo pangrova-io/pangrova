@@ -1,6 +1,8 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
@@ -176,9 +178,9 @@ class StageImportLifecyclePostgresTest {
         store.redeem(cleanup, USER, owner);
         assertThatThrownBy(() -> store.prepare(cleanup, receipt, USER, owner)).isInstanceOf(AccessDeniedException.class);
         assertThatThrownBy(() -> store.resolveMultipart(cleanup, new ManagedBlobStorage.MultipartResolution(
-                handle, ManagedBlobStorage.MultipartDisposition.OWN_COMPLETED, "fake-version"), USER, owner))
+                handle, ManagedMultipartDisposition.OWN_COMPLETED, "fake-version"), USER, owner))
                 .isInstanceOf(AccessDeniedException.class);
-        var closed = new ManagedBlobStorage.MultipartResolution(handle, ManagedBlobStorage.MultipartDisposition.ABORTED,
+        var closed = new ManagedBlobStorage.MultipartResolution(handle, ManagedMultipartDisposition.ABORTED,
                 null);
         store.resolveMultipart(cleanup, closed, USER, owner);
         store.resolveMultipart(cleanup, closed, USER, owner);
@@ -221,7 +223,7 @@ class StageImportLifecyclePostgresTest {
         store.redeem(cleanupRequest, USER, owner);
         // Storage-provider qualification is separate; this fixture exercises the actual durable receipt lifecycle.
         store.resolveMultipart(cleanupRequest, new ManagedBlobStorage.MultipartResolution(
-                handle, ManagedBlobStorage.MultipartDisposition.ABORTED, null), USER, owner);
+                handle, ManagedMultipartDisposition.ABORTED, null), USER, owner);
         assertThatThrownBy(() -> store.abort(manifest.importId(), manifest.sha256(), USER, owner))
                 .hasMessageContaining("attempt drain");
         store.join(cleanupRequest, new byte[]{2}, false, USER, owner);
@@ -229,7 +231,7 @@ class StageImportLifecyclePostgresTest {
         assertThat(store.abort(manifest.importId(), manifest.sha256(), USER, owner).aborted()).isTrue();
         assertStageRootRetirement(db, fixture, 2, 1);
         assertThat(fixture.jobs().allowChildSubmission(manifest.importId(), owner)).isFalse();
-        fixture.jobs().finish(manifest.importId(), StageImportJobStore.Terminal.ABORTED, owner);
+        fixture.jobs().finish(manifest.importId(), StageImportTerminal.ABORTED, owner);
         assertThat(new JdbcExecutionAnchorStore(db).yield(owner)).isTrue();
         assertStageRootRetirement(db, fixture, 2, 1);
     }
@@ -312,7 +314,7 @@ class StageImportLifecyclePostgresTest {
         fixture.jobs().cancel(manifest.importId(), manifest.tenantId(), USER);
         assertThat(fixture.store().abort(manifest.importId(), manifest.sha256(), USER, fixture.owner()).aborted())
                 .isTrue();
-        fixture.jobs().finish(manifest.importId(), StageImportJobStore.Terminal.ABORTED, fixture.owner());
+        fixture.jobs().finish(manifest.importId(), StageImportTerminal.ABORTED, fixture.owner());
     }
 
     private static void assertStageRootRetirement(DataSource db, UnboundCopy fixture, long attempts, long transfers)

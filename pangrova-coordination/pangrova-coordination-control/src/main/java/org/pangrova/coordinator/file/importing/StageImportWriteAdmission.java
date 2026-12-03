@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
@@ -88,7 +89,7 @@ public final class StageImportWriteAdmission {
         var properties = metadata.properties();
         try {
             if (!metadata.columns().contains(column) || !metadata.fileColumns().contains(
-                    new FileColumnDeclaration(column, FileColumnDeclaration.StorageMode.MANAGED))) {
+                    new FileColumnDeclaration(column, FileColumnStorageMode.MANAGED))) {
                 throw denied();
             }
         } catch (IllegalArgumentException malformedDeclaration) {

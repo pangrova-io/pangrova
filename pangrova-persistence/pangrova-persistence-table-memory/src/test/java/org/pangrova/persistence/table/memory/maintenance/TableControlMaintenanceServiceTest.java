@@ -1,5 +1,6 @@
 package org.pangrova.persistence.table.memory.maintenance;
 
+import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
 
 import org.pangrova.table.api.enums.OwnershipMode;
@@ -149,13 +150,13 @@ class TableControlMaintenanceServiceTest {
                 "MANUAL", "v1", "alice", Map.of("admission", "original"));
         var terminal = run.finished(MaintenanceRunState.SUCCEEDED, "v2", Map.of("rows", "1"), NOW.plusSeconds(1));
         var applied = store.applyTerminalTransition(new MaintenanceRunTransition(run, terminal));
-        assertThat(applied.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.APPLIED);
+        assertThat(applied.disposition()).isEqualTo(MaintenanceRunDisposition.APPLIED);
         assertThat(applied.run().details()).containsEntry("admission", "original");
         assertThatThrownBy(() -> store.createRun(run)).isInstanceOf(TableControlException.class);
 
         var replay = store.applyTerminalTransition(new MaintenanceRunTransition(run,
                 run.finished(MaintenanceRunState.SUCCEEDED, "v2", Map.of("rows", "1"), NOW.plusSeconds(2))));
-        assertThat(replay.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.REPLAYED);
+        assertThat(replay.disposition()).isEqualTo(MaintenanceRunDisposition.REPLAYED);
         assertThat(replay.run()).isEqualTo(terminal);
         assertThatThrownBy(() -> service.finishRun(run, MaintenanceRunState.FAILED, "", Map.of("reason", "later")))
                 .isInstanceOf(TableControlException.class);
@@ -214,13 +215,13 @@ class TableControlMaintenanceServiceTest {
                 "v2", Map.of("rows", "1"), NOW.plusSeconds(2)));
 
         assertThat(proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
-                MaintenanceRunTransition.Disposition.APPLIED, proposal.terminal())))
+                MaintenanceRunDisposition.APPLIED, proposal.terminal())))
                 .isEqualTo(proposal.terminal());
         assertThatThrownBy(() -> proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
-                MaintenanceRunTransition.Disposition.APPLIED, earlier)))
+                MaintenanceRunDisposition.APPLIED, earlier)))
                 .isInstanceOf(TableControlException.class).hasMessageContaining("does not match transition");
         assertThat(proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
-                MaintenanceRunTransition.Disposition.REPLAYED, earlier))).isEqualTo(earlier);
+                MaintenanceRunDisposition.REPLAYED, earlier))).isEqualTo(earlier);
     }
 
     @Test
@@ -232,7 +233,7 @@ class TableControlMaintenanceServiceTest {
         var differentEvidence = run.finished(MaintenanceRunState.SUCCEEDED,
                 "v2", Map.of("rows", "2"), NOW.plusSeconds(1));
         assertThatThrownBy(() -> proposal.requireConfirmedReceipt(new MaintenanceRunTransition.Settlement(
-                MaintenanceRunTransition.Disposition.REPLAYED, differentEvidence)))
+                MaintenanceRunDisposition.REPLAYED, differentEvidence)))
                 .isInstanceOf(TableControlException.class).hasMessageContaining("does not match transition");
         assertThatThrownBy(() -> proposal.requireConfirmedReceipt(null))
                 .isInstanceOf(TableControlException.class).hasMessageContaining("does not match transition");
@@ -241,7 +242,7 @@ class TableControlMaintenanceServiceTest {
     private boolean settleAfter(CountDownLatch start, MaintenanceRunTransition transition) throws Exception {
         if (!start.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Test start was not signalled");
         try {
-            return store.applyTerminalTransition(transition).disposition() == MaintenanceRunTransition.Disposition.APPLIED;
+            return store.applyTerminalTransition(transition).disposition() == MaintenanceRunDisposition.APPLIED;
         } catch (TableControlException rejected) {
             return false;
         }

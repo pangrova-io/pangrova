@@ -1,8 +1,8 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.ai.control.feature.DatasetSourceHold;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -85,12 +85,12 @@ final class PaimonDatasetEnrollmentTests {
                 ice.table(), null));
 
         var created = service.createQualificationCandidate(statement, actor);
-        assertThat(created.state()).isEqualTo(State.DEFINED);
-        assertThat(created.pinState()).isEqualTo(PinState.ABSENT);
+        assertThat(created.state()).isEqualTo(TrainingDatasetState.DEFINED);
+        assertThat(created.pinState()).isEqualTo(TrainingDatasetPinState.ABSENT);
         assertThat(observations).hasValue(2);
         assertThat(owners(fixture.db())).isEqualTo(owners);
         var members = lifecycle.sourceHolds(key);
-        assertThat(members).hasSize(2).allMatch(member -> member.state() == PinState.ABSENT);
+        assertThat(members).hasSize(2).allMatch(member -> member.state() == TrainingDatasetPinState.ABSENT);
         var iceHold = members.get(0).hold();
         var paimonHold = members.get(1).hold();
         assertThat(iceHold.source().id()).isEqualTo(ice.toString());
@@ -126,10 +126,10 @@ final class PaimonDatasetEnrollmentTests {
             assertThat(restarted.sourceHolds(key)).isEqualTo(members);
             assertThatThrownBy(() -> resumedService.publish(new PublishTrainingDatasetStatement(name, 1), resumed))
                     .hasMessageContaining("not yet qualified");
-            assertThat(restarted.find(key).orElseThrow().state()).isEqualTo(State.DEFINED);
+            assertThat(restarted.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.DEFINED);
             assertThat(resumedService.describeVersion(key, resumed).sourceVersions()).hasSize(2);
             var retired = resumedService.retire(key, resumed);
-            assertThat(retired.state()).isEqualTo(State.RETIRED);
+            assertThat(retired.state()).isEqualTo(TrainingDatasetState.RETIRED);
             assertThat(restarted.claimSourceReleases(key, until.plusSeconds(1))).isEmpty();
             assertThat(owners(fixture.db())).isEqualTo(owners);
         } finally {

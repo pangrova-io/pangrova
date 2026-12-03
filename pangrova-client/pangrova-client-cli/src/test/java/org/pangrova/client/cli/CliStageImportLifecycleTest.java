@@ -1,5 +1,6 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.common.enums.StageImportState;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
@@ -50,7 +51,7 @@ class CliStageImportLifecycleTest {
         try (var fixture = new Fixture()) {
             var submitted = status(run(fixture, ACTION, "submit", REQUEST, file.toString()));
             assertThat(submitted.importId()).isEqualTo(IMPORT);
-            assertThat(submitted.state()).isEqualTo(StageImportStatus.State.DISCOVERING);
+            assertThat(submitted.state()).isEqualTo(StageImportState.DISCOVERING);
             assertThat(status(run(fixture, ACTION, "submit", REQUEST, file.toString()))).isEqualTo(submitted);
             assertThat(status(run(fixture, ACTION, "status", ID, IMPORT.toString()))).isEqualTo(submitted);
 
@@ -65,7 +66,7 @@ class CliStageImportLifecycleTest {
             assertThat(last.sources().get(0).relativePath()).isEqualTo("z.pdf");
 
             var cancel = status(run(fixture, ACTION, "cancel", ID, IMPORT.toString()));
-            assertThat(cancel.state()).isEqualTo(StageImportStatus.State.CANCEL_REQUESTED);
+            assertThat(cancel.state()).isEqualTo(StageImportState.CANCEL_REQUESTED);
             assertThat(cancel.terminal()).isFalse();
             fixture.state.set("ABORTED");
             var output = new ByteArrayOutputStream();
@@ -74,7 +75,7 @@ class CliStageImportLifecycleTest {
                         IMPORT.toString(), "--stage-import-timeout", "2s"), reader(), out))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("ABORTED");
             }
-            assertThat(status(output.toString(StandardCharsets.UTF_8)).state()).isEqualTo(StageImportStatus.State.ABORTED);
+            assertThat(status(output.toString(StandardCharsets.UTF_8)).state()).isEqualTo(StageImportState.ABORTED);
             assertThat(fixture.requests).hasSize(7);
             assertThat(fixture.requests).allSatisfy(received ->
                     assertThat(received.authorization()).isEqualTo("Bearer stage-fixture"));
@@ -125,13 +126,13 @@ class CliStageImportLifecycleTest {
             var published = process(fixture, directory, ACTION, "await", ID, IMPORT.toString(),
                     "--stage-import-timeout", "2s");
             assertThat(published.exit()).isZero();
-            assertThat(status(published.stdout()).state()).isEqualTo(StageImportStatus.State.PUBLISHED);
+            assertThat(status(published.stdout()).state()).isEqualTo(StageImportState.PUBLISHED);
 
             fixture.state.set("FAILED");
             var failure = process(fixture, directory, ACTION, "await", ID, IMPORT.toString(),
                     "--stage-import-timeout", "2s");
             assertThat(failure.exit()).isNotZero();
-            assertThat(status(failure.stdout()).state()).isEqualTo(StageImportStatus.State.FAILED);
+            assertThat(status(failure.stdout()).state()).isEqualTo(StageImportState.FAILED);
             assertThat(failure.stderr()).contains("Stage import ended in FAILED");
 
             var observation = process(fixture, directory, ACTION, "status", ID, IMPORT.toString());

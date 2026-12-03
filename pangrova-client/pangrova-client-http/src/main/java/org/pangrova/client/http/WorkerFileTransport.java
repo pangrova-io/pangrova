@@ -1,5 +1,11 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileVersion;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.MultipartLimits;
+import org.pangrova.client.http.file.MultipartPart;
+import org.pangrova.client.http.file.MultipartReceipt;
+import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.filesystem.api.object.FileListing;

@@ -1,5 +1,6 @@
 package org.pangrova.common.file;
 
+import org.pangrova.common.enums.StageSourceSelectionMode;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
@@ -15,13 +16,12 @@ import java.util.Set;
 
 /** One exact logical Stage selection contract shared by the server, persistence and clients. */
 public record StageSourceSelection(
-        @JsonProperty("mode") Mode mode,
+        @JsonProperty("mode") StageSourceSelectionMode mode,
         @JsonProperty("sources") List<Source> sources) {
     public static final int MAX_SOURCES = 4096;
     private static final Set<String> SELECTION_FIELDS = Set.of("mode", "sources");
     private static final Set<String> SOURCE_FIELDS = Set.of("relativePath", "immutableVersionId", "sizeBytes");
 
-    public enum Mode { DISCOVER_CURRENT, EXPECTED_EXACT }
 
     /** Current discovery has neither expectation; exact selection has both immutable version and byte size. */
     @JsonInclude(JsonInclude.Include.ALWAYS)
@@ -46,7 +46,7 @@ public record StageSourceSelection(
         sources = List.copyOf(sources);
         requireBounds(sources);
         var names = new HashSet<String>();
-        boolean exact = mode == Mode.EXPECTED_EXACT;
+        boolean exact = mode == StageSourceSelectionMode.EXPECTED_EXACT;
         for (Source source : sources) {
             if (!names.add(source.relativePath()) || exact != (source.immutableVersionId() != null)) {
                 throw invalid();
@@ -64,13 +64,13 @@ public record StageSourceSelection(
     /** Selects explicit logical names for current-version discovery, with no caller version assertion. */
     public static StageSourceSelection discoverCurrent(List<String> paths) {
         requireBounds(paths);
-        return new StageSourceSelection(Mode.DISCOVER_CURRENT,
+        return new StageSourceSelection(StageSourceSelectionMode.DISCOVER_CURRENT,
                 paths.stream().map(path -> new Source(path, null, null)).toList());
     }
 
     /** Requires every source to match its caller-observed immutable version and byte size. */
     public static StageSourceSelection expectedExact(List<Source> sources) {
-        return new StageSourceSelection(Mode.EXPECTED_EXACT, sources);
+        return new StageSourceSelection(StageSourceSelectionMode.EXPECTED_EXACT, sources);
     }
 
     /** Canonical logical names, derived from the same typed source authority. */
@@ -109,7 +109,7 @@ public record StageSourceSelection(
         requireBounds(raw);
         var sources = new ArrayList<Source>(raw.size());
         for (Object value : raw) sources.add(source(value));
-        return new StageSourceSelection(Mode.valueOf(mode), sources);
+        return new StageSourceSelection(StageSourceSelectionMode.valueOf(mode), sources);
     }
 
     private static Source source(Object value) {

@@ -17,7 +17,7 @@ import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
-import org.pangrova.connector.api.metadata.table.FileColumnDeclaration.StorageMode;
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.enums.PangrovaType;
@@ -61,8 +61,8 @@ class IcebergFileColumnDeclarationIntegrationTest {
             var io = (IcebergReadSelectionIntegrationTest.CountingFileIO) table.io();
             var original = metadata.getTableHandle(SESSION, NAME);
             assertThat(metadata.getFileColumnDeclarations(SESSION, original)).containsExactly(
-                    new FileColumnDeclaration("managed", StorageMode.MANAGED),
-                    new FileColumnDeclaration("external", StorageMode.EXTERNAL));
+                    new FileColumnDeclaration("managed", FileColumnStorageMode.MANAGED),
+                    new FileColumnDeclaration("external", FileColumnStorageMode.EXTERNAL));
             String dataPath = appendWithExistingSummary(table);
             long version = table.currentSnapshot().snapshotId();
             assertThat(table.currentSnapshot().summary()).doesNotContainKeys(FILE + "managed", STORAGE + "managed");
@@ -81,10 +81,10 @@ class IcebergFileColumnDeclarationIntegrationTest {
                     .isEqualTo(TableDeclarationEvidence.EXACT);
             assertThat(io.reads(predecessors)).isEqualTo(beforeMetadata);
             assertThat(metadata.getFileColumnDeclarations(SESSION, live)).containsExactly(
-                    new FileColumnDeclaration("external", StorageMode.MANAGED));
+                    new FileColumnDeclaration("external", FileColumnStorageMode.MANAGED));
             assertThat(metadata.getFileColumnDeclarations(SESSION, historical)).containsExactly(
-                    new FileColumnDeclaration("managed", StorageMode.MANAGED),
-                    new FileColumnDeclaration("external", StorageMode.EXTERNAL));
+                    new FileColumnDeclaration("managed", FileColumnStorageMode.MANAGED),
+                    new FileColumnDeclaration("external", FileColumnStorageMode.EXTERNAL));
             assertThat(io.reads(predecessors)).isGreaterThan(beforeMetadata);
             assertThat(io.reads(Set.of(dataPath))).isEqualTo(beforeData);
         }
@@ -105,7 +105,7 @@ class IcebergFileColumnDeclarationIntegrationTest {
             var live = metadata.getTableHandle(SESSION, NAME);
             var historical = live.withTimeTravelSnapshot(Long.toString(version));
             assertThat(metadata.getFileColumnDeclarations(SESSION, live)).containsExactly(
-                    new FileColumnDeclaration("external", StorageMode.EXTERNAL));
+                    new FileColumnDeclaration("external", FileColumnStorageMode.EXTERNAL));
             assertThat(metadata.getTableReadMetadata(SESSION, historical).declarationEvidence())
                     .isEqualTo(TableDeclarationEvidence.EXACT);
             assertThatThrownBy(() -> metadata.getFileColumnDeclarations(SESSION, historical))

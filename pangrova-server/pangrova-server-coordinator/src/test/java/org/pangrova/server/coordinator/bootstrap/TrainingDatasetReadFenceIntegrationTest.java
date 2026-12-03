@@ -9,7 +9,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -90,7 +90,7 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "file:/fixture", "schema-fingerprint"), List.of("label"), Base64.getEncoder().encodeToString(schema),
                 Sha256Digests.sha256Hex(schema), now.plusSeconds(120), "training-fixture-pin",
-                org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, SHA);
+                org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED, SHA);
         var intent = new Intent("owner", protectedScope("label", "fenced_training"));
         var hold = new DatasetSourceHold(definition.source(), SHA, "exact-source-selection", definition.pinOwner());
         lifecycle.createWithSources(new TrainingDatasetVersion(id, 1, "owner", Map.of("lake.raw.source", "42"),
@@ -120,33 +120,33 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
                     """);
         }
         var stale = read(key, "training-read-1", "old-incarnation", 10, now);
-        assertThat(lifecycle.prepareRead(stale, intent, now).state()).isEqualTo(ReadState.PREPARING);
+        assertThat(lifecycle.prepareRead(stale, intent, now).state()).isEqualTo(TrainingDatasetReadState.PREPARING);
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
             statement.executeUpdate("UPDATE execution_anchor SET owner_incarnation='new-incarnation',fencing_token=11 "
                     + "WHERE execution_id='training-read-1'");
         }
         assertThatThrownBy(() -> lifecycle.activateRead(stale, now)).isInstanceOf(ExecutionOwnerLostException.class);
-        assertThat(lifecycle.findReadByExecution(stale.readId()).orElseThrow().state()).isEqualTo(ReadState.PREPARING);
+        assertThat(lifecycle.findReadByExecution(stale.readId()).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.PREPARING);
         // Whole-query absence must not become a materialized task drain.
         try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
             statement.executeUpdate("DELETE FROM execution_anchor WHERE execution_id='training-read-1'");
         }
         assertThat(lifecycle.reconcileRetiredSnapshotReads(32, now)).isZero();
-        assertThat(lifecycle.findReadByExecution(stale.readId()).orElseThrow().state()).isEqualTo(ReadState.PREPARING);
+        assertThat(lifecycle.findReadByExecution(stale.readId()).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.PREPARING);
         assertThat(lifecycle.recordDrained(stale, now)).isTrue();
 
         var active = read(key, "training-read-2", "current-incarnation", 12, now);
         lifecycle.prepareRead(active, intent, now);
         assertThat(lifecycle.activateRead(active, now)).isTrue();
         assertThat(lifecycle.requestClose(id.tenantId(), active.readId(), "owner", now).orElseThrow().state())
-                .isEqualTo(ReadState.CLOSING);
+                .isEqualTo(TrainingDatasetReadState.CLOSING);
         assertThat(lifecycle.activateRead(active, now)).isFalse();
         lifecycle.retire(key, now);
         assertThatThrownBy(() -> lifecycle.prepareRead(active, intent, now))
                 .hasMessageContaining("live published range");
         assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(121))).isEmpty();
         assertThat(lifecycle.recordDrained(active, now)).isTrue();
-        assertThat(lifecycle.findRead(id.tenantId(), active.readId()).orElseThrow().state()).isEqualTo(ReadState.DRAINED);
+        assertThat(lifecycle.findRead(id.tenantId(), active.readId()).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.DRAINED);
     }
 
     @Test
@@ -175,7 +175,7 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         var id = new TrainingDatasetId("tenant-snapshot", "lake", "ml", "reference");
         var key = new Key(id, 1);
-        var mode = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT;
+        var mode = org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.SNAPSHOT;
         byte[] schema = {1, 2, 3};
         var definition = new Definition(key, new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
                 "file:/fixture", "schema-fingerprint"), List.of("id"), Base64.getEncoder().encodeToString(schema),
@@ -241,7 +241,7 @@ class TrainingDatasetReadFenceIntegrationTest extends ContainerTestBase {
             statement.execute("SELECT release_tenant_query_slot('snapshot-read-1','tenant-snapshot',true)");
         }
         assertThat(lifecycle.reconcileSnapshotRead(request, now.plusSeconds(61))).isTrue();
-        assertThat(lifecycle.findReadByExecution(execution).orElseThrow().state()).isEqualTo(ReadState.DRAINED);
+        assertThat(lifecycle.findReadByExecution(execution).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.DRAINED);
         var release = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
         assertThat(lifecycle.acknowledgeSourceRelease(release, now.plusSeconds(61)).state().name())
                 .isEqualTo("RETIRED");

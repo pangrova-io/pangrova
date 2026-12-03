@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -8,7 +9,7 @@ import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Generation;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore.PendingMember;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
@@ -79,31 +80,31 @@ final class RetainedIncrementalReadFixture {
         var store = new JdbcMaterializationRetainedReadReleases(db);
         var original = new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow();
         assertThat(store.pendingAfter(Optional.empty(), 3)).containsExactly(
-                new PendingMember(id, Role.TARGET), new PendingMember(id, Role.BEFORE),
-                new PendingMember(id, Role.BASE_PHYSICAL));
+                new PendingMember(id, RetainedReadRole.TARGET), new PendingMember(id, RetainedReadRole.BEFORE),
+                new PendingMember(id, RetainedReadRole.BASE_PHYSICAL));
         assertThatThrownBy(() -> store.pendingAfter(Optional.empty(), 0)).hasMessageContaining("page size");
         assertThatThrownBy(() -> store.pendingAfter(Optional.empty(), 257)).hasMessageContaining("page size");
         assertBaseReader(db, id, true);
 
         // Real tag removal succeeded, but the original durable acknowledgement was lost.
-        var intent = store.begin(id, Role.TARGET);
+        var intent = store.begin(id, RetainedReadRole.TARGET);
         assertThat(provider.releaseRetainedRead(intent.request()).matches(intent.request())).isTrue();
         var maintenance = new CoordinatorRetainedReadRelease(fixture.registry(), store);
         assertThat(maintenance.sweep(1)).isEqualTo(new CoordinatorRetainedReadRelease.SweepReport(1, 1, 0));
-        assertThat(store.begin(id, Role.TARGET).id()).isEqualTo(intent.id());
+        assertThat(store.begin(id, RetainedReadRole.TARGET).id()).isEqualTo(intent.id());
         assertBaseReader(db, id, true);
 
         // A temporary reversible rename of our own isolated source makes BEFORE unavailable.
         // The healthy BASE must still be examined on the next page; it cannot release the reader alone.
-        var name = TableIdentifier.of(original.reservation().selection(Role.BEFORE).source().schema(),
-                original.reservation().selection(Role.BEFORE).source().table());
+        var name = TableIdentifier.of(original.reservation().selection(RetainedReadRole.BEFORE).source().schema(),
+                original.reservation().selection(RetainedReadRole.BEFORE).source().table());
         var temporary = TableIdentifier.of(name.namespace(), "release_retry_" + UUID.randomUUID().toString().replace("-", ""));
         fixture.sdk().renameTable(name, temporary);
         try {
             assertThat(maintenance.sweep(1)).isEqualTo(new CoordinatorRetainedReadRelease.SweepReport(1, 0, 1));
             assertThat(maintenance.sweep(1)).isEqualTo(new CoordinatorRetainedReadRelease.SweepReport(1, 1, 0));
-            assertThat(store.begin(id, Role.BEFORE).confirmed()).isFalse();
-            assertThat(store.begin(id, Role.BASE_PHYSICAL).confirmed()).isTrue();
+            assertThat(store.begin(id, RetainedReadRole.BEFORE).confirmed()).isFalse();
+            assertThat(store.begin(id, RetainedReadRole.BASE_PHYSICAL).confirmed()).isTrue();
             assertBaseReader(db, id, true);
         } finally {
             fixture.sdk().renameTable(temporary, name);
@@ -147,18 +148,18 @@ final class RetainedIncrementalReadFixture {
         var db = fixture.db();
         var store = new JdbcMaterializationRetainedReadReleases(db);
         var original = new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow();
-        assertThat(original.states().values()).containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
+        assertThat(original.states().values()).containsOnly(RetainedReadHoldState.HELD);
         assertThat(count(db, id, "SELECT count(*) FROM materialization.source_pins WHERE attempt_id=?")).isZero();
         assertBaseReader(db, id, true);
-        var first = store.begin(id, Role.BEFORE);
+        var first = store.begin(id, RetainedReadRole.BEFORE);
         assertThat(provider.releaseRetainedRead(first.request()).matches(first.request())).isTrue();
         var recovered = new CoordinatorRetainedReadRelease(fixture.registry(),
                 new JdbcMaterializationRetainedReadReleases(db));
-        assertThat(recovered.release(id, Role.BEFORE).id()).isEqualTo(first.id());
+        assertThat(recovered.release(id, RetainedReadRole.BEFORE).id()).isEqualTo(first.id());
         assertBaseReader(db, id, true);
-        assertThat(recovered.release(id, Role.TARGET).confirmed()).isTrue();
+        assertThat(recovered.release(id, RetainedReadRole.TARGET).confirmed()).isTrue();
         assertBaseReader(db, id, true);
-        assertThat(recovered.release(id, Role.BASE_PHYSICAL).confirmed()).isTrue();
+        assertThat(recovered.release(id, RetainedReadRole.BASE_PHYSICAL).confirmed()).isTrue();
         verifyReleased(fixture, source, base, id, original);
     }
 
@@ -171,7 +172,7 @@ final class RetainedIncrementalReadFixture {
         assertThat(new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow()).isEqualTo(original);
         for (var role : original.reservation().scope().roles()) {
             var selection = original.reservation().selection(role);
-            var table = role == Role.BASE_PHYSICAL ? base : source;
+            var table = role == RetainedReadRole.BASE_PHYSICAL ? base : source;
             table.refresh();
             String tag = "pangrova_materialization_" + Sha256Digests.sha256Hex(
                     selection.expectedPin(original.reservation().scope()).pinOwner()).substring(0, 32)

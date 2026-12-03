@@ -1,5 +1,6 @@
 package org.pangrova.materialization.api.port;
 
+import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.common.api.annotation.Experimental;
 
 import org.pangrova.connector.api.materialization.ChangeProof;
@@ -25,14 +26,12 @@ import org.pangrova.materialization.api.exception.MaterializationException;
 @Experimental
 public interface SourceSnapshotPinner {
 
-    /** The selected original retention authority for one attempt, before it is reserved. */
-    enum RetentionMode { ATTEMPT_SOURCE_PINS, ORIGINAL_FULL_TARGET }
 
     /**
      * Selects the qualified original retention shape. An exact retained input must not
      * silently become an ordinary attempt-owned source pin.
      */
-    RetentionMode selectRetention(RefreshAttempt attempt);
+    SourceRetentionMode selectRetention(RefreshAttempt attempt);
 
     /**
      * Acquires the one original durable FULL role after the attempt enters BUILDING.
@@ -41,7 +40,6 @@ public interface SourceSnapshotPinner {
     default MaterializationRetainedReadHolds.Acquired acquireOriginalFull(RefreshAttempt attempt) {
         throw MaterializationException.capabilityUnavailable("Original retained FULL acquisition is not qualified");
     }
-
 
     /**
      * Acquires an exact snapshot hold.

@@ -17,7 +17,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.paimon.PaimonCatalogAppendSession;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables;
 import org.pangrova.connector.paimon.PaimonRetainedFileScan;
-import org.pangrova.connector.paimon.PaimonCatalogSystemTables.View;
+import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -97,7 +97,7 @@ final class PaimonSdkSessionTests {
             PaimonSdkStorageProbe objects, String endpoint, String region) throws Exception {
         String warehouse = provider + "://session-test/wh";
         String uri = warehouse + "/db/docs";
-        var location = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE,
+        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE,
                 objects.storageType(), uri, endpoint, region,
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));
@@ -622,65 +622,65 @@ final class PaimonSdkSessionTests {
             List<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             PaimonSdkStorageProbe storage, long expected) throws Exception {
         var incomplete = members.subList(1, members.size());
-        assertThatThrownBy(() -> PaimonCatalogSystemTables.read(View.FILES, accepted, incomplete.iterator(),
+        assertThatThrownBy(() -> PaimonCatalogSystemTables.read(PaimonSystemTableView.FILES, accepted, incomplete.iterator(),
                 location, storage::provider, row -> { throw new AssertionError("Unqualified partial row"); }))
                 .hasMessageContaining("inventory count");
         var snapshots = new ArrayList<Long>();
-        system(View.SNAPSHOTS, accepted, members, location, storage, row -> {
-            snapshots.add(row.getLong(field(View.SNAPSHOTS, "snapshot_id")));
-            assertThat(row.getLong(field(View.SNAPSHOTS, "total_record_count"))).isEqualTo(expected);
-            assertThat(row.getString(field(View.SNAPSHOTS, "commit_kind")).toString()).isEqualTo("APPEND");
+        system(PaimonSystemTableView.SNAPSHOTS, accepted, members, location, storage, row -> {
+            snapshots.add(row.getLong(field(PaimonSystemTableView.SNAPSHOTS, "snapshot_id")));
+            assertThat(row.getLong(field(PaimonSystemTableView.SNAPSHOTS, "total_record_count"))).isEqualTo(expected);
+            assertThat(row.getString(field(PaimonSystemTableView.SNAPSHOTS, "commit_kind")).toString()).isEqualTo("APPEND");
         });
         assertThat(snapshots).containsExactly(accepted.accepted().snapshot());
         var schemas = new ArrayList<Long>();
-        system(View.SCHEMAS, accepted, members, location, storage, row -> {
-            schemas.add(row.getLong(field(View.SCHEMAS, "schema_id")));
-            assertThat(row.getString(field(View.SCHEMAS, "fields")).toString()).contains("id");
+        system(PaimonSystemTableView.SCHEMAS, accepted, members, location, storage, row -> {
+            schemas.add(row.getLong(field(PaimonSystemTableView.SCHEMAS, "schema_id")));
+            assertThat(row.getString(field(PaimonSystemTableView.SCHEMAS, "fields")).toString()).contains("id");
         });
         assertThat(schemas).containsExactly(accepted.accepted().root().schemaId());
         var options = new java.util.HashMap<String, String>();
-        system(View.OPTIONS, accepted, members, location, storage, row -> options.put(
-                row.getString(field(View.OPTIONS, "key")).toString(),
-                row.getString(field(View.OPTIONS, "value")).toString()));
+        system(PaimonSystemTableView.OPTIONS, accepted, members, location, storage, row -> options.put(
+                row.getString(field(PaimonSystemTableView.OPTIONS, "key")).toString(),
+                row.getString(field(PaimonSystemTableView.OPTIONS, "value")).toString()));
         assertThat(options).containsEntry("file.format", "parquet").doesNotContainKey("access-key-id");
         var files = new java.util.HashSet<String>();
         var records = new java.util.concurrent.atomic.AtomicLong();
-        system(View.FILES, accepted, members, location, storage, row -> {
-            files.add(row.getString(field(View.FILES, "file_path")).toString());
-            records.addAndGet(row.getLong(field(View.FILES, "record_count")));
+        system(PaimonSystemTableView.FILES, accepted, members, location, storage, row -> {
+            files.add(row.getString(field(PaimonSystemTableView.FILES, "file_path")).toString());
+            records.addAndGet(row.getLong(field(PaimonSystemTableView.FILES, "record_count")));
         });
         assertThat(files).containsExactlyInAnyOrderElementsOf(members.stream().map(
                 CatalogObjectMembership.Receipt::uri).filter(uri -> uri.endsWith(".parquet")).toList());
         assertThat(records).hasValue(expected);
         var manifests = new java.util.HashSet<String>();
         var adds = new java.util.concurrent.atomic.AtomicLong();
-        system(View.MANIFESTS, accepted, members, location, storage, row -> {
-            manifests.add(row.getString(field(View.MANIFESTS, "file_name")).toString());
-            adds.addAndGet(row.getLong(field(View.MANIFESTS, "num_added_files")));
-            assertThat(row.getLong(field(View.MANIFESTS, "num_deleted_files"))).isZero();
+        system(PaimonSystemTableView.MANIFESTS, accepted, members, location, storage, row -> {
+            manifests.add(row.getString(field(PaimonSystemTableView.MANIFESTS, "file_name")).toString());
+            adds.addAndGet(row.getLong(field(PaimonSystemTableView.MANIFESTS, "num_added_files")));
+            assertThat(row.getLong(field(PaimonSystemTableView.MANIFESTS, "num_deleted_files"))).isZero();
         });
         assertThat(manifests).isNotEmpty();
         assertThat(adds).hasValue(expected);
         var total = new java.util.concurrent.atomic.AtomicLong();
         var fileCount = new java.util.concurrent.atomic.AtomicLong();
         var regions = new java.util.HashSet<String>();
-        system(View.PARTITIONS, accepted, members, location, storage, row -> {
-            String partition = row.getString(field(View.PARTITIONS, "partition")).toString();
+        system(PaimonSystemTableView.PARTITIONS, accepted, members, location, storage, row -> {
+            String partition = row.getString(field(PaimonSystemTableView.PARTITIONS, "partition")).toString();
             assertThat(partition).matches(".*(west|east).*");
             regions.add(partition);
-            total.addAndGet(row.getLong(field(View.PARTITIONS, "record_count")));
-            fileCount.addAndGet(row.getLong(field(View.PARTITIONS, "file_count")));
+            total.addAndGet(row.getLong(field(PaimonSystemTableView.PARTITIONS, "record_count")));
+            fileCount.addAndGet(row.getLong(field(PaimonSystemTableView.PARTITIONS, "file_count")));
         });
         assertThat(total).hasValue(expected);
         assertThat(fileCount).hasValue(expected);
         assertThat(regions).hasSize((int) Math.min(expected, 2));
     }
 
-    private static int field(View view, String name) {
+    private static int field(PaimonSystemTableView view, String name) {
         return PaimonCatalogSystemTables.rowType(view).getFieldIndex(name);
     }
 
-    private static void system(View view, PaimonAcceptedRequest accepted,
+    private static void system(PaimonSystemTableView view, PaimonAcceptedRequest accepted,
             List<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             PaimonSdkStorageProbe storage, java.util.function.Consumer<InternalRow> row) throws Exception {
         PaimonCatalogSystemTables.read(view, accepted, members.iterator(), location, storage::provider, row);

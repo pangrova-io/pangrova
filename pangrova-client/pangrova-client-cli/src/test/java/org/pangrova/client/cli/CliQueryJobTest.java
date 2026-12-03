@@ -1,5 +1,6 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.enums.QueryJobResultState;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -215,7 +216,7 @@ class CliQueryJobTest {
             assertThat(Files.getPosixFilePermissions(output)).isEqualTo(PosixFilePermissions.fromString("rw-------"));
             var evidence = QueryJobReceipt.readEvidence(Files.readString(receipt));
             assertThat(evidence.submission()).isEqualTo(fixture.submission());
-            assertThat(evidence.consumption().state()).isEqualTo(QueryJobReceipt.ResultState.CONSUMED);
+            assertThat(evidence.consumption().state()).isEqualTo(QueryJobResultState.CONSUMED);
             assertThat(evidence.consumption().sha256()).isEqualTo(digest);
             assertActualIpc(output, false);
             assertThat(fixture.resultCalls).hasValue(1);
@@ -260,7 +261,7 @@ class CliQueryJobTest {
             assertThat(Files.exists(none)).isFalse();
             assertThat(fixture.resultCalls).hasValue(0);
             assertThat(QueryJobReceipt.readEvidence(Files.readString(noneReceipt)).consumption().state())
-                    .isEqualTo(QueryJobReceipt.ResultState.NO_RESULT);
+                    .isEqualTo(QueryJobResultState.NO_RESULT);
         }
     }
 
@@ -281,7 +282,7 @@ class CliQueryJobTest {
                 assertThat(failed.stdout()).isEmpty();
                 assertThat(Files.exists(output)).isFalse();
                 var evidence = QueryJobReceipt.readEvidence(Files.readString(receipt));
-                assertThat(evidence.consumption().state()).isEqualTo(QueryJobReceipt.ResultState.CLAIM_UNCONFIRMED);
+                assertThat(evidence.consumption().state()).isEqualTo(QueryJobResultState.CLAIM_UNCONFIRMED);
                 assertThat(fixture.resultCalls).hasValue(1);
                 assertThat(fixture.claimObserved).isTrue();
                 assertThat(fixture.cancelCalls).hasValue(0);
@@ -316,7 +317,7 @@ class CliQueryJobTest {
             assertThat(timeout.stdout()).isEmpty();
             assertThat(Files.exists(output)).isFalse();
             assertThat(QueryJobReceipt.readEvidence(Files.readString(receipt)).consumption().state())
-                    .isEqualTo(QueryJobReceipt.ResultState.NOT_STARTED);
+                    .isEqualTo(QueryJobResultState.NOT_STARTED);
             assertThat(fixture.resultCalls).hasValue(0);
             assertThat(fixture.cancelCalls).hasValue(0);
         }
@@ -514,7 +515,7 @@ class CliQueryJobTest {
                 try {
                     assertThat(new String(ticket.getBytes(), StandardCharsets.UTF_8)).isEqualTo(RESULT_TICKET);
                     var evidence = QueryJobReceipt.readEvidence(Files.readString(receipt));
-                    assertThat(evidence.consumption().state()).isEqualTo(QueryJobReceipt.ResultState.CLAIM_UNCONFIRMED);
+                    assertThat(evidence.consumption().state()).isEqualTo(QueryJobResultState.CLAIM_UNCONFIRMED);
                     assertThat(Files.exists(Path.of(evidence.consumption().outputPath()))).isFalse();
                     assertThat(Files.getPosixFilePermissions(Path.of(evidence.consumption().draftPath())))
                             .isEqualTo(PosixFilePermissions.fromString("rw-------"));

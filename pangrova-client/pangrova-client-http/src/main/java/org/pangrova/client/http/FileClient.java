@@ -1,5 +1,14 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.exception.MultipartOutcomeUncertain;
+import org.pangrova.client.http.file.FileRangeCheckpoint;
+import org.pangrova.client.http.file.FileVersion;
+import org.pangrova.client.http.file.FileSpace;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.MultipartLimits;
+import org.pangrova.client.http.file.MultipartReceipt;
+import org.pangrova.client.http.enums.ProviderUrlMode;
+import org.pangrova.client.http.enums.FileSpaceKind;
 import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.filesystem.api.object.FileListing;
@@ -70,7 +79,7 @@ public final class FileClient implements AutoCloseable {
     }
 
     /** Obtains a provider bearer URL without accessing it or forwarding client credentials to it. */
-    public ProviderUrl presign(FileLocation location, ProviderUrl.Mode mode, long ttlSeconds) {
+    public ProviderUrl presign(FileLocation location, ProviderUrlMode mode, long ttlSeconds) {
         Objects.requireNonNull(location, "FILE location");
         Objects.requireNonNull(mode, "FILE URL mode");
         if (ttlSeconds < 1 || ttlSeconds > ProviderUrl.MAX_TTL_SECONDS) {
@@ -83,14 +92,14 @@ public final class FileClient implements AutoCloseable {
     }
 
     /** Obtains a provider bearer URL with the SDK's default requested lifetime. */
-    public ProviderUrl presign(FileLocation location, ProviderUrl.Mode mode) {
+    public ProviderUrl presign(FileLocation location, ProviderUrlMode mode) {
         return presign(location, mode, ProviderUrl.DEFAULT_TTL_SECONDS);
     }
 
     /** Returns a stable authenticated Stage link; no historical version or provider ticket is implied. */
     public URI stageUrl(FileLocation location) {
         Objects.requireNonNull(location, "FILE location");
-        if (location.space().kind() != FileSpace.Kind.STAGE) {
+        if (location.space().kind() != FileSpaceKind.STAGE) {
             throw new IllegalArgumentException("Stable FILE link requires a Stage object");
         }
         requireOpen();

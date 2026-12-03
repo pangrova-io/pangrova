@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -8,10 +9,10 @@ import org.pangrova.common.client.metadata.DatasetPage;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy;
+import org.pangrova.common.enums.DatasetReadCapability;
+import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.State;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 
@@ -50,9 +51,9 @@ final class DatasetMetadataWire {
             if (!actual.equals(expected)) {
                 throw malformed();
             }
-            return new DatasetVersionStatus(actual, State.valueOf(text(node.get("state"))),
-                    ReadStrategy.valueOf(text(node.get("readStrategy"))),
-                    ReadCapability.valueOf(text(node.get("readCapability"))),
+            return new DatasetVersionStatus(actual, DatasetVersionState.valueOf(text(node.get("state"))),
+                    DatasetReadStrategy.valueOf(text(node.get("readStrategy"))),
+                    DatasetReadCapability.valueOf(text(node.get("readCapability"))),
                     optionalText(node.get("manifestSha256")), text(node.get("schemaSha256")),
                     columns(node.get("columns")), rowCount(node.get("splitRowCounts")),
                     optionalText(node.get("orderVersion")), optionalEpoch(node.get("epoch")),

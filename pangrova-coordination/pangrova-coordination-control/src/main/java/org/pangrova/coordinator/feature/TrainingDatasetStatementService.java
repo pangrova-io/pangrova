@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.coordinator.enums.DatasetCreationMode;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import java.util.function.Consumer;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
@@ -15,8 +17,8 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
@@ -133,11 +135,10 @@ public final class TrainingDatasetStatementService {
         return lifecycle;
     }
 
-    private enum CreationMode { PUBLIC, QUALIFICATION }
 
     /** Public creation admits only a qualified source/strategy. */
     public Version create(CreateTrainingDatasetStatement statement, QuerySession session) {
-        return create(statement, session, CreationMode.PUBLIC);
+        return create(statement, session, DatasetCreationMode.PUBLIC);
     }
 
     /** Uses the same authenticated create path without opening multi-source publication or read admission. */
@@ -146,16 +147,17 @@ public final class TrainingDatasetStatementService {
         var owner = session.queryAuthority().orElseThrow(() ->
                 new IllegalStateException("Private Dataset enrollment requires its live query owner"));
         try (var operation = owner.enterOperation()) {
-            return create(statement, session, CreationMode.QUALIFICATION);
+            return create(statement, session, DatasetCreationMode.QUALIFICATION);
         }
     }
 
-    private Version create(CreateTrainingDatasetStatement statement, QuerySession session, CreationMode mode) {
+    private Version create(CreateTrainingDatasetStatement statement, QuerySession session, DatasetCreationMode mode) {
         Key key = key(statement.datasetName(), statement.version(), session);
         var id = key.id();
         access.checkCanCreateTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
         var definition = validator.validate(statement.definitionJson());
-        if (mode == CreationMode.QUALIFICATION && definition.strategy() != ReadStrategy.SNAPSHOT) {
+        if (mode == DatasetCreationMode.QUALIFICATION
+                && definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
             throw invalid("Dataset qualification requires a snapshot definition");
         }
         if (!definition.retentionUntil().isAfter(clock.instant())) {
@@ -164,8 +166,8 @@ public final class TrainingDatasetStatementService {
         QuerySession sourceSession = sourceSession(session, definition);
         var contexts = definition.sources().stream()
                 .map(selector -> retention.sourceContext(sourceSession, selector,
-                        mode == CreationMode.QUALIFICATION)).toList();
-        boolean privateSingleton = mode == CreationMode.QUALIFICATION && contexts.size() == 1;
+                        mode == DatasetCreationMode.QUALIFICATION)).toList();
+        boolean privateSingleton = mode == DatasetCreationMode.QUALIFICATION && contexts.size() == 1;
         if (privateSingleton) requirePrivateSingleton(contexts);
         var compiled = compileSelected(definition.query(), sourceSession, contexts, mode);
         var output = validator.verifyCompiled(definition, compiled);
@@ -180,8 +182,8 @@ public final class TrainingDatasetStatementService {
         contexts.forEach(retention::verifySourceContext);
         var durable = new Definition(key, primary.source(), compiled.outputNames(), output.base64(), output.sha256(),
                 definition.retentionUntil(), versionOwner, definition.strategy(), primary.catalogSha256(),
-                privateSingleton, mode == CreationMode.PUBLIC && members.size() > 1);
-        if (mode == CreationMode.QUALIFICATION && session.queryAuthority().orElseThrow().isClosed()) {
+                privateSingleton, mode == DatasetCreationMode.PUBLIC && members.size() > 1);
+        if (mode == DatasetCreationMode.QUALIFICATION && session.queryAuthority().orElseThrow().isClosed()) {
             throw invalid("Private Dataset enrollment lost its query owner");
         }
         return lifecycle.createWithSources(candidate, durable, members, statement.ifNotExists(),
@@ -197,14 +199,14 @@ public final class TrainingDatasetStatementService {
     }
 
     private AuthorizedRelation compileSelected(String query, QuerySession session,
-            List<SourceContext> contexts, CreationMode mode) {
-        return mode == CreationMode.PUBLIC ? compiler.compile(query, session)
+            List<SourceContext> contexts, DatasetCreationMode mode) {
+        return mode == DatasetCreationMode.PUBLIC ? compiler.compile(query, session)
                 : compiler.compile(query, session, retention.selectContexts(contexts),
                         retention.metadataOnlyDeployments(contexts));
     }
 
     /** Every member is observed and schema-verified before the one durable enrollment transaction. */
-    private List<DatasetSourceHold> enrollMembers(ReadStrategy strategy, AuthorizedRelation compiled,
+    private List<DatasetSourceHold> enrollMembers(TrainingDatasetReadStrategy strategy, AuthorizedRelation compiled,
             List<SourceContext> contexts, String versionOwner) {
         var members = new ArrayList<DatasetSourceHold>();
         for (var context : contexts) {
@@ -230,17 +232,19 @@ public final class TrainingDatasetStatementService {
         Version version = requireVersion(key);
         var stored = authorizePublicSources(version, candidate, session);
         requireSourceDeployment(version);
-        if (version.definition().strategy() == ReadStrategy.SNAPSHOT && version.state() == State.PUBLISHED) {
+        if (version.definition().strategy() == TrainingDatasetReadStrategy.SNAPSHOT
+                && version.state() == TrainingDatasetState.PUBLISHED) {
             // A logical publication has no physical export to refresh.
             validateRetainedSource(version);
             return version;
         }
         if (version.export().isPresent()
-                && (version.state() == State.PUBLISHING || version.state() == State.PUBLISHED)) {
+                && (version.state() == TrainingDatasetState.PUBLISHING
+                    || version.state() == TrainingDatasetState.PUBLISHED)) {
             jobs.loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
             return refresh(version);
         }
-        if (version.state() != State.DEFINED && version.state() != State.PUBLISHING) {
+        if (version.state() != TrainingDatasetState.DEFINED && version.state() != TrainingDatasetState.PUBLISHING) {
             throw invalid("Training Dataset version cannot enter publication from " + version.state());
         }
         var publication = compileVersion(candidate, version, stored, session);
@@ -268,7 +272,7 @@ public final class TrainingDatasetStatementService {
         ProtectedSourceSchemaVerifier.verifySelected(definition.primary().name(), selectedAtPublication, compiled);
         requireSourceDeployment(version);
         validateRetainedSource(version);
-        if (definition.strategy() == ReadStrategy.SNAPSHOT) {
+        if (definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT) {
             String sourceReadIdentity = selectedAtPublication.sourceIdentity();
             return lifecycle.markSnapshotPublished(key,
                     new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
@@ -309,7 +313,7 @@ public final class TrainingDatasetStatementService {
         var candidate = requireOwner(key, session);
         var version = requireVersion(key);
         var members = authorizeQualification(version, candidate, session);
-        if (version.state() != State.PUBLISHING) {
+        if (version.state() != TrainingDatasetState.PUBLISHING) {
             throw invalid("Dataset qualification read requires a pending qualified publication");
         }
         try (var operation = session.queryAuthority().orElseThrow().enterOperation()) {
@@ -328,8 +332,9 @@ public final class TrainingDatasetStatementService {
         var members = authorizeSource(version, candidate, session);
         authorizeTarget(version.definition().key(), session);
         if (!version.definition().qualifiesMemberCount(members.size())
-                || version.definition().strategy() != ReadStrategy.SNAPSHOT
-                || (version.state() != State.DEFINED && version.state() != State.PUBLISHING)
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || (version.state() != TrainingDatasetState.DEFINED
+                    && version.state() != TrainingDatasetState.PUBLISHING)
                 || !version.definition().retentionUntil().isAfter(clock.instant())) {
             throw invalid("Dataset qualification requires an unexpired qualified snapshot candidate");
         }
@@ -349,12 +354,12 @@ public final class TrainingDatasetStatementService {
         var selectedSession = sourceSession(session, definition);
         var mode = (definition.sources().size() > 1 && !version.definition().publicSnapshotVector())
                 || version.definition().privateSingletonQualification()
-                ? CreationMode.QUALIFICATION : CreationMode.PUBLIC;
+                ? DatasetCreationMode.QUALIFICATION : DatasetCreationMode.PUBLIC;
         var contexts = definition.sources().stream()
                 .map(selector -> retention.sourceContext(selectedSession, selector,
-                        mode == CreationMode.QUALIFICATION)).toList();
+                        mode == DatasetCreationMode.QUALIFICATION)).toList();
         if (version.definition().privateSingletonQualification()) requirePrivateSingleton(contexts);
-        if (definition.strategy() == ReadStrategy.MATERIALIZED) {
+        if (definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
             planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector());
         }
         var compiled = compileSelected(definition.query(), selectedSession, contexts, mode);
@@ -436,7 +441,8 @@ public final class TrainingDatasetStatementService {
         var members = authorizeSource(version, candidate, session);
         authorizeTarget(key, session);
         if (version.export().isPresent()
-                && (version.state() == State.PUBLISHING || version.state() == State.PUBLISHED)) {
+                && (version.state() == TrainingDatasetState.PUBLISHING
+                    || version.state() == TrainingDatasetState.PUBLISHED)) {
             jobs.loadAuthorizedDispatchSpec(key.id().tenantId(), version.export().orElseThrow().jobId());
         }
         var sourceVersions = members.stream().map(member -> SourceVersion.from(member.hold().source())).toList();
@@ -457,12 +463,13 @@ public final class TrainingDatasetStatementService {
     public void validateExportSnapshot(GenerationJob job) {
         var version = lifecycle.findExport(job.tenantId(), job.jobId()).orElseThrow(
                 () -> new IllegalStateException("Training Dataset export has no durable lifecycle"));
-        if (version.state() != State.PUBLISHING || !version.definition().retentionUntil().isAfter(clock.instant())) {
+        if (version.state() != TrainingDatasetState.PUBLISHING
+                || !version.definition().retentionUntil().isAfter(clock.instant())) {
             throw new SnapshotExpiredException(job.sourceSnapshot(), "Training Dataset publication is no longer open");
         }
         var source = version.definition().source();
         var export = version.export().orElseThrow();
-        if (version.pinState() != TrainingDatasetLifecycleStore.PinState.PINNED
+        if (version.pinState() != TrainingDatasetPinState.PINNED
                 || !source.id().equals(job.sourceId()) || !source.snapshot().equals(job.sourceSnapshot())
                 || !export.artifactId().equals(job.artifactId())
                 || !export.generation().equals(job.stagingGeneration())) {
@@ -551,8 +558,9 @@ public final class TrainingDatasetStatementService {
     public PublishedPage publishedPage(Key key, QuerySession session, String manifestSha256,
             long start, long stop, long maxBytes, int maxObjects) {
         Version version = describe(key, session);
-        if (version.definition().strategy() != ReadStrategy.MATERIALIZED
-                || version.state() != State.PUBLISHED || !version.definition().retentionUntil().isAfter(clock.instant())
+        if (version.definition().strategy() != TrainingDatasetReadStrategy.MATERIALIZED
+                || version.state() != TrainingDatasetState.PUBLISHED
+                    || !version.definition().retentionUntil().isAfter(clock.instant())
                 || !Sha256Digests.equalSha256(version.published().orElseThrow().manifestSha256(), manifestSha256)) {
             throw invalid("Training Dataset requested manifest is not readable");
         }
@@ -575,7 +583,7 @@ public final class TrainingDatasetStatementService {
                                 TrainingDatasetLifecycleStore.IndexedPage page) {}
 
     private Version refresh(Version version) {
-        if (version.state() != State.PUBLISHING || version.export().isEmpty()) {
+        if (version.state() != TrainingDatasetState.PUBLISHING || version.export().isEmpty()) {
             return version;
         }
         var key = version.definition().key();
@@ -622,7 +630,8 @@ public final class TrainingDatasetStatementService {
         var candidate = requireOwner(key, caller);
         var version = requireVersion(key);
         var members = authorizePublicSources(version, candidate, caller);
-        if (version.definition().strategy() != ReadStrategy.SNAPSHOT || version.state() != State.PUBLISHED
+        if (version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || version.state() != TrainingDatasetState.PUBLISHED
                 || !version.definition().retentionUntil().isAfter(clock.instant())
                 || version.readManifestSha256()
                         .filter(value -> Sha256Digests.equalSha256(value, manifestSha256)).isEmpty()) {

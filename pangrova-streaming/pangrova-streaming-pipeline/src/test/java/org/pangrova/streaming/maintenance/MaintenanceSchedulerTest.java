@@ -1,5 +1,6 @@
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.streaming.enums.TriggerPriority;
 
 import org.pangrova.common.concurrency.ThreadSafe;

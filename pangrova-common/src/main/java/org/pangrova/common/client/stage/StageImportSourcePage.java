@@ -1,8 +1,10 @@
 package org.pangrova.common.client.stage;
 
+import org.pangrova.common.enums.StageImportState;
+import org.pangrova.common.enums.StageImportSourcePhase;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -50,17 +52,17 @@ public record StageImportSourcePage(
     }
 
     private static void requireEvidence(StageImportStatus status, int offset, List<StageImportSource> sources) {
-        boolean published = status.state() == StageImportStatus.State.PUBLISHED;
+        boolean published = status.state() == StageImportState.PUBLISHED;
         String previous = null;
         int discovered = 0;
         for (int i = 0; i < sources.size(); i++) {
             var source = sources.get(i);
-            if (source.ordinal() != offset + i || (source.phase() == StageImportSource.Phase.PUBLISHED) != published
+            if (source.ordinal() != offset + i || (source.phase() == StageImportSourcePhase.PUBLISHED) != published
                     || (previous != null && previous.compareTo(source.relativePath()) >= 0)) {
                 throw StageImportWire.invalid();
             }
             previous = source.relativePath();
-            if (source.phase() != StageImportSource.Phase.DISCOVERY_PENDING) discovered++;
+            if (source.phase() != StageImportSourcePhase.DISCOVERY_PENDING) discovered++;
         }
         if (discovered > status.discoveredSources()
                 || status.discoveredSources() > discovered + status.requestedSources() - sources.size()) {
@@ -70,7 +72,7 @@ public record StageImportSourcePage(
 
     private static void requireRejection(StageImportStatus status, int offset, List<StageImportSource> sources) {
         boolean rejected = StageDiscoveryFailureCode.matches(status.failureCode());
-        if (rejected && (status.state() != StageImportStatus.State.FAILED || status.manifestSha256() != null)) {
+        if (rejected && (status.state() != StageImportState.FAILED || status.manifestSha256() != null)) {
             throw StageImportWire.invalid();
         }
         int observed = 0;

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
@@ -14,7 +16,7 @@ import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Receipt;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -36,7 +38,7 @@ final class CoordinatorRetainedReadHolds {
     }
 
     /** Captures the actual accepted selector without replacing its original observed source-vector value. */
-    Selection capture(Scope scope, Role role, SourceRef source, SourceSnapshotRef expected,
+    Selection capture(Scope scope, RetainedReadRole role, SourceRef source, SourceSnapshotRef expected,
             ConnectorReadSelection selected) {
         var deployment = RetainedCatalogDeployment.open(catalogs, source.catalog(), scope.tenant());
         var provider = provider(deployment, source);
@@ -60,12 +62,14 @@ final class CoordinatorRetainedReadHolds {
         var provider = provider(deployment, member.getKey());
         var selected = provider.observeExactSnapshot(member.getKey(), scope.tenant(), member.getValue());
         var original = new MaterializationRetainedReadHolds(scope, List.of(
-                capture(scope, Role.TARGET, member.getKey(), member.getValue(), selected, deployment, provider)));
+                capture(scope, RetainedReadRole.TARGET, member.getKey(), member.getValue(), selected, deployment,
+                    provider)));
         reserve(original);
-        return new MaterializationRetainedReadHolds.Acquired(original, List.of(acquire(scope, Role.TARGET)));
+        return new MaterializationRetainedReadHolds.Acquired(original, List.of(acquire(scope,
+                RetainedReadRole.TARGET)));
     }
 
-    private static Selection capture(Scope scope, Role role, SourceRef source, SourceSnapshotRef expected,
+    private static Selection capture(Scope scope, RetainedReadRole role, SourceRef source, SourceSnapshotRef expected,
             ConnectorReadSelection selected, RetainedCatalogDeployment deployment, SourceProvider provider) {
         if (!provider.recognizesExactReadToken(expected)) {
             throw new IllegalArgumentException("Retained reads cannot reinterpret legacy snapshot tokens");
@@ -85,7 +89,7 @@ final class CoordinatorRetainedReadHolds {
                         : Optional.empty());
     }
 
-    MaterializationRetainedReadHoldStore.Outcome reserve(MaterializationRetainedReadHolds reservation) {
+    RetainedReadHoldOutcome reserve(MaterializationRetainedReadHolds reservation) {
         return store.reserve(reservation);
     }
 
@@ -95,7 +99,7 @@ final class CoordinatorRetainedReadHolds {
      * receipt is only re-observed: missing evidence is never recreated from a
      * later observation.
      */
-    Receipt acquire(Scope scope, Role role) {
+    Receipt acquire(Scope scope, RetainedReadRole role) {
         var original = store.find(scope.attempt()).orElseThrow().reservation();
         if (!original.scope().equals(scope)) throw new IllegalArgumentException("Retained read scope changed");
         var selected = original.selection(role);
@@ -107,9 +111,9 @@ final class CoordinatorRetainedReadHolds {
             throw new IllegalStateException("Durable retained read cannot be resolved by its original connector");
         }
         PinnedSource pin = selected.expectedPin(scope);
-        if (state == MaterializationRetainedReadHoldStore.State.ACQUIRING) {
+        if (state == RetainedReadHoldState.ACQUIRING) {
             pin = provider.pin(selected.source(), scope.tenant(), selected.snapshot(), scope.pinOwner(role));
-        } else if (state != MaterializationRetainedReadHoldStore.State.HELD) {
+        } else if (state != RetainedReadHoldState.HELD) {
             throw new IllegalStateException("Retained read acquisition did not enter ACQUIRING");
         }
         if (!pin.equals(selected.expectedPin(scope))) {

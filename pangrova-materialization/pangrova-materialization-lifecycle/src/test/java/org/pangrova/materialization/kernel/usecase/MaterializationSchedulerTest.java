@@ -39,7 +39,7 @@ import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.Clock;
 import org.pangrova.materialization.usecase.MaterializationScheduler;
-import org.pangrova.materialization.usecase.MaterializationScheduler.SettlementStatus;
+import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import org.pangrova.materialization.usecase.ScheduledRefresh;
 
 class MaterializationSchedulerTest {
@@ -77,7 +77,7 @@ class MaterializationSchedulerTest {
         MaterializationScheduler.Run run = scheduler.runOnce().orElseThrow();
 
         assertThat(run.succeeded()).isTrue();
-        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
+        assertThat(run.settlementStatus()).isEqualTo(ScheduleSettlementStatus.SETTLED);
         assertThat(run.failure()).isNull();
         assertThat(refresher.calls).hasSize(1);
         assertThat(refresher.calls.get(0).object()).isEqualTo(OBJECT);
@@ -119,7 +119,7 @@ class MaterializationSchedulerTest {
         MaterializationScheduler.Run run = scheduler.runOnce().orElseThrow();
 
         assertThat(run.succeeded()).isFalse();
-        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
+        assertThat(run.settlementStatus()).isEqualTo(ScheduleSettlementStatus.SETTLED);
         assertThat(run.failure()).isSameAs(failure);
         Schedule stored = repository.findSchedule(OBJECT).orElseThrow();
         assertThat(stored.consecutiveFailures()).isEqualTo(1);
@@ -141,7 +141,7 @@ class MaterializationSchedulerTest {
 
         assertThat(run.succeeded()).isFalse();
         assertThat(run.deferred()).isTrue();
-        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
+        assertThat(run.settlementStatus()).isEqualTo(ScheduleSettlementStatus.SETTLED);
         assertThat(run.failure()).isSameAs(refresher.failure);
         Schedule stored = repository.findSchedule(OBJECT).orElseThrow();
         assertThat(stored.consecutiveFailures()).isZero();
@@ -164,14 +164,14 @@ class MaterializationSchedulerTest {
         assertThat(lost.succeeded()).isTrue();
         assertThat(lost.deferred()).isFalse();
         assertThat(lost.failure()).isNull();
-        assertThat(lost.settlementStatus()).isEqualTo(SettlementStatus.CLAIM_LOST);
+        assertThat(lost.settlementStatus()).isEqualTo(ScheduleSettlementStatus.CLAIM_LOST);
         assertThat(repository.findSchedule(OBJECT)).contains(lost.claimed().schedule());
         var published = repository.findObject(OBJECT).orElseThrow().publishedGeneration();
 
         var replay = scheduler.runOnce().orElseThrow();
 
         assertThat(replay.succeeded()).isTrue();
-        assertThat(replay.settlementStatus()).isEqualTo(SettlementStatus.SETTLED);
+        assertThat(replay.settlementStatus()).isEqualTo(ScheduleSettlementStatus.SETTLED);
         assertThat(replay.claimed().commandId()).isEqualTo(lost.claimed().commandId());
         assertThat(repository.findObject(OBJECT).orElseThrow().publishedGeneration()).isEqualTo(published);
         var schedule = repository.findSchedule(OBJECT).orElseThrow();
@@ -198,7 +198,7 @@ class MaterializationSchedulerTest {
         assertThat(run.succeeded()).isFalse();
         assertThat(run.deferred()).isEqualTo(deferred);
         assertThat(run.failure()).isSameAs(failure);
-        assertThat(run.settlementStatus()).isEqualTo(SettlementStatus.CLAIM_LOST);
+        assertThat(run.settlementStatus()).isEqualTo(ScheduleSettlementStatus.CLAIM_LOST);
         assertThat(repository.findSchedule(OBJECT)).contains(run.claimed().schedule());
     }
 

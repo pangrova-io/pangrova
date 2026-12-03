@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.enums.ScalarSourceObservation;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.SnapshotRelation;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -19,7 +20,6 @@ import java.util.Optional;
 
 /** Exact selected-source provenance for scalar maintenance, independent of numeric snapshot IDs. */
 final class ScalarPublicationSource {
-    enum Observation { QUALIFIED, UNQUALIFIED, UNAVAILABLE }
 
     private ScalarPublicationSource() {}
 
@@ -28,18 +28,19 @@ final class ScalarPublicationSource {
      * header, independently of reusable artifact mappings or snapshot expiry.
      * An unknown historical writer never grants rebinding.
      */
-    static Observation observe(IndexDescriptor descriptor, IndexGenerationManifest active,
+    static ScalarSourceObservation observe(IndexDescriptor descriptor, IndexGenerationManifest active,
             ScalarSelectedSource target) {
         if (active == null) {
-            return descriptor.lastIndexedSnapshotId() == null ? Observation.QUALIFIED : Observation.UNAVAILABLE;
+            return descriptor.lastIndexedSnapshotId() == null ? ScalarSourceObservation.QUALIFIED
+                : ScalarSourceObservation.UNAVAILABLE;
         }
         if (!active.indexId().equals(descriptor.indexId()) || active.generation() != descriptor.generation()
                 || !active.sourceSnapshot().equals(descriptor.lastIndexedSnapshotId())) {
-            return Observation.UNAVAILABLE;
+            return ScalarSourceObservation.UNAVAILABLE;
         }
         if (!active.format().isExactScalar(descriptor.indexType(), active.artifactType())
                 || active.scalarSourceAuthority().filter(authority -> authority.verifies(active)).isEmpty()) {
-            return Observation.UNQUALIFIED;
+            return ScalarSourceObservation.UNQUALIFIED;
         }
         String snapshot = target.selection().snapshotId().isPresent()
                 ? Long.toString(target.selection().snapshotId().orElseThrow()) : "";
@@ -47,24 +48,24 @@ final class ScalarPublicationSource {
         if (active.sourceSnapshot().equals(snapshot)) {
             return active.sourceId().equals(target.selection().sourceIdentity())
                     && originalOwner.equals(target.physicalOwner().identity())
-                    ? Observation.QUALIFIED : Observation.UNQUALIFIED;
+                    ? ScalarSourceObservation.QUALIFIED : ScalarSourceObservation.UNQUALIFIED;
         }
         return originalOwner.equals(target.physicalOwner().identity())
-                ? Observation.QUALIFIED : Observation.UNQUALIFIED;
+                ? ScalarSourceObservation.QUALIFIED : ScalarSourceObservation.UNQUALIFIED;
     }
 
-    static Observation observeCurrent(IndexMetadataStore store, IndexDescriptor descriptor,
+    static ScalarSourceObservation observeCurrent(IndexMetadataStore store, IndexDescriptor descriptor,
             IndexGenerationManifest active, ConnectorAccessorResolver accessors) {
         var selected = current(descriptor, accessors).orElse(null);
-        if (selected == null || selected.schemaIdentity().isEmpty()) return Observation.UNAVAILABLE;
+        if (selected == null || selected.schemaIdentity().isEmpty()) return ScalarSourceObservation.UNAVAILABLE;
         var observation = IndexSourceSelection.matchesDeclaration(descriptor, selected)
                 ? observe(descriptor, active, capture(descriptor, accessors, selected))
-                : Observation.UNQUALIFIED;
+                : ScalarSourceObservation.UNQUALIFIED;
         if (!current(descriptor, accessors).filter(value -> IndexSourceSelection.sameSelection(selected, value))
                 .isPresent()
                 || !store.findActiveIndexGeneration(descriptor.indexId()).equals(Optional.ofNullable(active))
                 || !store.findIndex(descriptor.indexId()).filter(descriptor::equals).isPresent()) {
-            return Observation.UNAVAILABLE;
+            return ScalarSourceObservation.UNAVAILABLE;
         }
         return observation;
     }

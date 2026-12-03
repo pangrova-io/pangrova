@@ -4,9 +4,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 
-import static org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability.MATERIALIZED_RANGE;
-import static org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy.MATERIALIZED;
-import static org.pangrova.common.client.metadata.DatasetVersionStatus.State.PUBLISHED;
+import static org.pangrova.common.enums.DatasetReadCapability.MATERIALIZED_RANGE;
+import static org.pangrova.common.enums.DatasetReadStrategy.MATERIALIZED;
+import static org.pangrova.common.enums.DatasetVersionState.PUBLISHED;
 
 /** An exact half-open ordinal range in a published materialized Dataset, not read authority. */
 public record DatasetRangeRequest(DatasetVersionStatus versionStatus, long start, long stop, List<String> columns) {

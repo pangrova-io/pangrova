@@ -5,9 +5,9 @@ import org.pangrova.common.client.metadata.DatasetPage;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.State;
+import org.pangrova.common.enums.DatasetReadCapability;
+import org.pangrova.common.enums.DatasetReadStrategy;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.net.UriComponents;
@@ -59,8 +59,8 @@ public final class DatasetClient {
     /** Opens the full published logical projection without any ordinal, count or resume guarantee. */
     public DatasetReadCursor openSnapshot(DatasetVersionStatus status, Duration timeout) {
         Objects.requireNonNull(status, "Dataset version status");
-        if (status.state() != State.PUBLISHED || status.readStrategy() != ReadStrategy.SNAPSHOT
-                || status.readCapability() != ReadCapability.SNAPSHOT_SQL) {
+        if (status.state() != DatasetVersionState.PUBLISHED || status.readStrategy() != DatasetReadStrategy.SNAPSHOT
+                || status.readCapability() != DatasetReadCapability.SNAPSHOT_SQL) {
             throw new IllegalArgumentException("Published logical snapshot Dataset metadata is required");
         }
         return open(status, null, status.columns(), versionPath(status.id()) + "/open-snapshot",

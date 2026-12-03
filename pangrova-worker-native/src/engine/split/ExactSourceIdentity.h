@@ -9,7 +9,7 @@
 namespace pangrova::split {
 
 // Original split and authenticated Worker-local context retained together for DWIO.
-struct ExactSourceBinding {
+struct ExactSourceReadContext {
   protocol::v2::DataSplit split;
   std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage;
   uint64_t deadline_epoch_ms;

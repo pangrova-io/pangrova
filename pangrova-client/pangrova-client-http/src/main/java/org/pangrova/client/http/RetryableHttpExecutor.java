@@ -1,5 +1,7 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -101,11 +103,11 @@ final class RetryableHttpExecutor {
 
     /** One bounded control response, reusing the existing owner without replay or raw body diagnostics. */
     HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes) {
-        return executeBounded(selectedRequest, maxBytes, BoundedHttpExchange.Purpose.FILE);
+        return executeBounded(selectedRequest, maxBytes, HttpExchangePurpose.FILE);
     }
 
     HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes,
-            BoundedHttpExchange.Purpose purpose) {
+            HttpExchangePurpose purpose) {
         routing.validate(selectedRequest);
         HttpRequest request = selectedRequest.request();
         try (var operation = httpOwner.enter()) {

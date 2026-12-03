@@ -11,7 +11,7 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Table;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -44,12 +44,12 @@ final class IcebergFragmentParser {
 
     /** Private exact publication uses the same SDK descriptor parser and verifies the original fragment mode. */
     static IcebergCollectedFragments collectOriginalOrdinary(Table table, IcebergOutputTableHandle handle,
-            List<byte[]> fragments, Operation operation) {
+            List<byte[]> fragments, IcebergPublicationOperation operation) {
         return collect(table, handle, fragments, java.util.Objects.requireNonNull(operation));
     }
 
     private static IcebergCollectedFragments collect(Table icebergTable, IcebergOutputTableHandle handle,
-            List<byte[]> fragments, Operation exact) {
+            List<byte[]> fragments, IcebergPublicationOperation exact) {
         List<DataFile> allDataFiles = new ArrayList<>();
         List<DeleteFile> allDeleteFiles = new ArrayList<>();
         String resolvedOperation = null;
@@ -69,7 +69,8 @@ final class IcebergFragmentParser {
                 resolvedOperation, List.copyOf(allDataFiles), List.copyOf(allDeleteFiles));
     }
 
-    private static void requireOriginalOrdinary(JsonNode root, IcebergOutputTableHandle handle, Operation operation) {
+    private static void requireOriginalOrdinary(JsonNode root, IcebergOutputTableHandle handle,
+            IcebergPublicationOperation operation) {
         boolean matches = switch (operation) {
             case APPEND -> root.isArray();
             case WHOLE_TABLE_OVERWRITE -> {
@@ -83,7 +84,8 @@ final class IcebergFragmentParser {
             }
         };
         if (!matches) {
-            String message = operation == Operation.APPEND ? "Original Iceberg append fragment differs"
+            String message = operation == IcebergPublicationOperation.APPEND
+                ? "Original Iceberg append fragment differs"
                     : "Original Iceberg overwrite fragment differs from its base or scope";
             throw new IllegalArgumentException(message);
         }

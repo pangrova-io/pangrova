@@ -1,7 +1,7 @@
 package org.pangrova.connector.api.metadata.table;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.connector.api.metadata.table.FileColumnDeclaration.StorageMode;
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 
@@ -22,9 +22,9 @@ class FileColumnDeclarationTest {
                 Map.of(FILE + "external", "true", FILE + "managed", "TRUE", STORAGE + "managed", "managed",
                         FILE + "third", "true", STORAGE + "third", "EXTERNAL"));
         assertThat(metadata.fileColumns()).containsExactly(
-                new FileColumnDeclaration("external", StorageMode.EXTERNAL),
-                new FileColumnDeclaration("managed", StorageMode.MANAGED),
-                new FileColumnDeclaration("third", StorageMode.EXTERNAL));
+                new FileColumnDeclaration("external", FileColumnStorageMode.EXTERNAL),
+                new FileColumnDeclaration("managed", FileColumnStorageMode.MANAGED),
+                new FileColumnDeclaration("third", FileColumnStorageMode.EXTERNAL));
         assertThat(declaration(List.of(file("plain")), Map.of()).fileColumns()).isEmpty();
     }
 
@@ -47,12 +47,12 @@ class FileColumnDeclarationTest {
     void selectedStorageRequiresExactCorrespondenceWithTheSelectedColumnShape() {
         var columns = List.of(file("payload"), file("ordinary"),
                 new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT));
-        var managed = new FileColumnDeclaration("payload", StorageMode.MANAGED);
+        var managed = new FileColumnDeclaration("payload", FileColumnStorageMode.MANAGED);
         assertThat(FileColumnDeclaration.selectedStorage(columns, List.of(managed)))
-                .containsExactlyEntriesOf(Map.of("payload", StorageMode.MANAGED));
+                .containsExactlyEntriesOf(Map.of("payload", FileColumnStorageMode.MANAGED));
         for (String invalid : List.of("missing", "Payload", "id")) {
             assertThatThrownBy(() -> FileColumnDeclaration.selectedStorage(columns,
-                    List.of(new FileColumnDeclaration(invalid, StorageMode.EXTERNAL))))
+                    List.of(new FileColumnDeclaration(invalid, FileColumnStorageMode.EXTERNAL))))
                     .hasMessageContaining("canonical FILE");
         }
         assertThatThrownBy(() -> FileColumnDeclaration.selectedStorage(columns, List.of(managed, managed)))

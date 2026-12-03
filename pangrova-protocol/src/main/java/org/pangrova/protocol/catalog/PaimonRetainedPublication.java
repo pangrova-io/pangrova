@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import java.util.Objects;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -37,7 +38,6 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
     }
 
     /** Canonical table-root route for retained SDK and private Native file preparation. */
-    public static final String REVISION_PROFILE = "paimon-retained-source-v1";
 
     private static final long MAX_MEMBERS = 1_048_576;
     public static final int MAX_SDK_INVENTORY_OBJECTS = 32768;
@@ -110,7 +110,7 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
                     || schemaFingerprint.isBlank() || snapshot <= 0 || !Sha256Digests.isSha256Hex(fingerprint)) {
                 throw new IllegalArgumentException("Invalid Paimon retained publication reference");
             }
-            CatalogObjectScope.canonical(URI.create(tableRoot).getScheme(), tableRoot);
+            StorageObjectScope.canonical(URI.create(tableRoot).getScheme(), tableRoot);
             if (tableRoot.endsWith("/")) throw new IllegalArgumentException("Expected an exact table directory");
         }
 

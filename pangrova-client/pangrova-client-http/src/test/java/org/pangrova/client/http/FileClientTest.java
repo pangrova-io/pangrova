@@ -1,5 +1,9 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileRangeCheckpoint;
+import org.pangrova.client.http.file.FileSpace;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.enums.FileSpaceKind;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -44,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class FileClientTest {
-    private static final FileSpace SPACE = new FileSpace(FileSpace.Kind.VOLUME, "media", "raw", "landing");
+    private static final FileSpace SPACE = new FileSpace(FileSpaceKind.VOLUME, "media", "raw", "landing");
     static final FileLocation LOCATION = new FileLocation(SPACE, "images/a.bin");
     static final String VERSION = "opaque-current";
     static final byte[] DATA = "hello-world".getBytes(StandardCharsets.US_ASCII);

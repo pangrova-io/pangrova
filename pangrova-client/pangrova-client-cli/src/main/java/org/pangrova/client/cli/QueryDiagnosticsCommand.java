@@ -1,7 +1,7 @@
 package org.pangrova.client.cli;
 
 import org.pangrova.client.http.QueryDiagnosticsClient;
-import org.pangrova.client.http.QueryDiagnosticsClient.ProfileSource;
+import org.pangrova.client.http.enums.QueryProfileSource;
 import org.pangrova.common.client.query.QueryHistoryStatus;
 
 import java.util.Collections;
@@ -46,9 +46,9 @@ sealed interface QueryDiagnosticsCommand {
         }
     }
 
-    private static ProfileSource profileSource(String source) {
-        if ("current".equals(source)) return ProfileSource.CURRENT_COORDINATOR;
-        if ("history".equals(source)) return ProfileSource.DURABLE_HISTORY;
+    private static QueryProfileSource profileSource(String source) {
+        if ("current".equals(source)) return QueryProfileSource.CURRENT_COORDINATOR;
+        if ("history".equals(source)) return QueryProfileSource.DURABLE_HISTORY;
         throw new IllegalArgumentException("Query profile requires --query-profile-source current or history");
     }
 
@@ -58,7 +58,7 @@ sealed interface QueryDiagnosticsCommand {
         }
     }
 
-    record Profile(String queryId, ProfileSource source) implements QueryDiagnosticsCommand {
+    record Profile(String queryId, QueryProfileSource source) implements QueryDiagnosticsCommand {
         @Override public Map<String, Object> execute(QueryDiagnosticsClient diagnostics) {
             var fields = new LinkedHashMap<>(diagnostics.profile(queryId, source).document());
             // Stdout is frequently captured by operational logging; metrics do not require the original SQL text.

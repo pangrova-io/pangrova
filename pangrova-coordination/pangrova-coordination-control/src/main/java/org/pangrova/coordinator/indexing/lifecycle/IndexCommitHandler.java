@@ -1,12 +1,14 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.enums.NativeSourceObservation;
+import org.pangrova.coordinator.enums.ScalarSourceObservation;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
-import org.pangrova.persistence.indexing.api.metadata.NativeIndexCoverageInvalidException;
+import org.pangrova.persistence.indexing.api.exception.NativeIndexCoverageInvalidException;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
@@ -565,10 +567,10 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
         var accessors = IndexSourceAuthority.forDescriptor(
                 store, deps.buildServices(), deps.connectorAccessorResolver(), descriptor);
         var observed = ScalarPublicationSource.observeCurrent(store, descriptor, active, accessors);
-        if (observed == ScalarPublicationSource.Observation.UNAVAILABLE) {
+        if (observed == ScalarSourceObservation.UNAVAILABLE) {
             throw new IllegalStateException("Scalar source owner evidence is unavailable");
         }
-        if (observed == ScalarPublicationSource.Observation.UNQUALIFIED) {
+        if (observed == ScalarSourceObservation.UNQUALIFIED) {
             markIndexStale(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
             return false;
         }
@@ -581,10 +583,10 @@ public final class IndexCommitHandler implements CommitListener, AutoCloseable {
                 store, deps.buildServices(), deps.connectorAccessorResolver(), descriptor);
         var observation = NativeSourceTransition.observe(store, deps.buildServices(),
                 descriptor, active, accessors, snapshot);
-        if (observation == NativeSourceTransition.Observation.UNAVAILABLE) {
+        if (observation == NativeSourceObservation.UNAVAILABLE) {
             throw new IllegalStateException("Native source owner evidence is unavailable");
         }
-        if (observation == NativeSourceTransition.Observation.UNQUALIFIED) {
+        if (observation == NativeSourceObservation.UNQUALIFIED) {
             markIndexStale(store, descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
             return false;
         }

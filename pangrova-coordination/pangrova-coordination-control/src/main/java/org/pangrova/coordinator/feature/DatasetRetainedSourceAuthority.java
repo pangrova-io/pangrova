@@ -4,16 +4,16 @@ import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -71,7 +71,7 @@ public final class DatasetRetainedSourceAuthority {
         }
         version.intent().ifPresent(intent -> DatasetSourceHold.requireAuthority(members, definition, intent));
         var ordered = members.stream().map(member -> bySource.get(member.source().id())).toList();
-        if (version.state() == State.PUBLISHED) {
+        if (version.state() == TrainingDatasetState.PUBLISHED) {
             requirePinned(version, ordered);
             if (definition.publicSnapshotVector()) {
                 var intent = version.intent().orElseThrow();
@@ -82,7 +82,7 @@ public final class DatasetRetainedSourceAuthority {
                     throw new IllegalStateException("Dataset publication differs from its retained source vector");
                 }
             }
-            if (definition.strategy() == ReadStrategy.SNAPSHOT && !version.snapshot().orElseThrow()
+            if (definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT && !version.snapshot().orElseThrow()
                     .sourceReadIdentity().equals(ordered.get(0).hold().readIdentity())) {
                 throw new IllegalStateException("Dataset publication differs from its retained primary identity");
             }
@@ -137,8 +137,9 @@ public final class DatasetRetainedSourceAuthority {
             List<SourceHoldStatus> stored, AuthorizedRelation relation, Consumer<DatasetSourceHold> validateOwner) {
         Objects.requireNonNull(validateOwner, "retained owner validator");
         var members = validate(version, logical, stored);
-        if (version.definition().strategy() != ReadStrategy.SNAPSHOT
-                || (version.state() != State.PUBLISHING && version.state() != State.PUBLISHED)
+        if (version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || (version.state() != TrainingDatasetState.PUBLISHING
+                    && version.state() != TrainingDatasetState.PUBLISHED)
                 || !Sha256Digests.matchesSha256(logical.normalizedPlan(), logical.normalizedPlanSha256())
                 || !Sha256Digests.matchesSha256(relation.planBytes(), logical.normalizedPlanSha256())) {
             throw new IllegalStateException("Dataset retained fence requires the immutable protected compilation");
@@ -267,7 +268,8 @@ public final class DatasetRetainedSourceAuthority {
             this.plan = Objects.requireNonNull(plan);
             leaseSha256 = qualificationLeaseIdentity(lease.request());
             coverageSha256 = plan.coverageSha256();
-            if (lease.state() != ReadState.PREPARING || !leaseSha256.equals(qualificationLeaseIdentity(requested))
+            if (lease.state() != TrainingDatasetReadState.PREPARING
+                || !leaseSha256.equals(qualificationLeaseIdentity(requested))
                     || !lease.request().manifestSha256().equals(plan.manifestSha256())) {
                 throw new IllegalStateException("Dataset metadata handoff differs from its prepared qualification");
             }
@@ -312,7 +314,7 @@ public final class DatasetRetainedSourceAuthority {
         // Read identity is bound to the actual authenticated owner, definition, manifest and projection.
         // The durable PREPARING lease independently checks its exact expiration on every reopen;
         // expiration is not a split identity or a client authorization.
-        if (request.strategy() != ReadStrategy.SNAPSHOT) {
+        if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
             throw new IllegalArgumentException("Qualification checkpoint requires a snapshot lease");
         }
         var digest = Sha256Digests.sha256();
@@ -423,7 +425,8 @@ public final class DatasetRetainedSourceAuthority {
             TrainingDatasetSourceRetention retention) {
         receipt.members().forEach(member -> {
             if (!"PAIMON".equals(member.hold().source().format())) {
-                TrainingDatasetSourceRetention.requireSupported(ReadStrategy.SNAPSHOT, member.hold().source().format());
+                TrainingDatasetSourceRetention.requireSupported(TrainingDatasetReadStrategy.SNAPSHOT,
+                    member.hold().source().format());
             }
         });
         var validateOwner = retention.ownerValidator(receipt.version(), receipt.members());
@@ -572,8 +575,8 @@ public final class DatasetRetainedSourceAuthority {
     }
 
     static void requirePinned(Version version, List<SourceHoldStatus> members) {
-        if (version.pinState() != PinState.PINNED || version.intent().isEmpty()
-                || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
+        if (version.pinState() != TrainingDatasetPinState.PINNED || version.intent().isEmpty()
+                || members.stream().anyMatch(member -> member.state() != TrainingDatasetPinState.PINNED)) {
             throw new IllegalStateException("Dataset retained authority requires every source hold");
         }
     }

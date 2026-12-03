@@ -243,7 +243,7 @@ class DebeziumJsonConverterTest {
     @Test
     void keyedTombstoneIsAnExplicitZeroRowControlNotADeleteOrMalformedRecord() {
         var control = converter.decode(source(null));
-        assertThat(control.kind()).isEqualTo(org.pangrova.streaming.api.cdc.CdcDecodedRecord.Kind.TOMBSTONE);
+        assertThat(control.kind()).isEqualTo(org.pangrova.streaming.api.enums.CdcDecodedRecordKind.TOMBSTONE);
         assertThat(control.envelopes()).isEmpty();
         assertThatThrownBy(() -> converter.decode(new org.pangrova.streaming.api.source.SourceRecord(
                 "fixture", 0, 2, null, null, 0))).isInstanceOf(CdcRecordConversionException.class);

@@ -5,7 +5,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
@@ -49,27 +49,27 @@ class IcebergIssuedWriteTest {
         var object = new CatalogObjectMembership.ExactReceipt(allocation.uri(), revision, "c".repeat(64));
         byte[] append = "[{}]".getBytes(StandardCharsets.UTF_8);
         byte[] overwrite = "{\"operation\":\"OVERWRITE\"}".getBytes(StandardCharsets.UTF_8);
-        var receipt = IcebergWorkerWriteReceipt.issued(allocation, object, append, Operation.APPEND);
+        var receipt = IcebergWorkerWriteReceipt.issued(allocation, object, append, IcebergPublicationOperation.APPEND);
         var original = IcebergWorkerWriteReceipt.decode(receipt.encode());
-        original.requireOperation(Operation.APPEND);
+        original.requireOperation(IcebergPublicationOperation.APPEND);
         original.requireAllocation(allocation);
         assertThat(original.encode()).containsExactly(receipt.encode());
 
         byte[] expectedAppend = expectedReceipt(seal, append);
         assertThat(original.encode()).containsExactly(expectedAppend);
         assertThat(Sha256Digests.sha256Hex(original.encode())).isEqualTo(Sha256Digests.sha256Hex(expectedAppend));
-        assertThatThrownBy(() -> original.requireOperation(Operation.WHOLE_TABLE_OVERWRITE))
+        assertThatThrownBy(() -> original.requireOperation(IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE))
                 .hasMessageContaining("original write operation");
-        var replacement = IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, Operation.WHOLE_TABLE_OVERWRITE);
+        var replacement = IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE);
         var restored = IcebergWorkerWriteReceipt.decode(replacement.encode());
-        restored.requireOperation(Operation.WHOLE_TABLE_OVERWRITE);
+        restored.requireOperation(IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE);
         restored.requireAllocation(allocation);
         assertThat(restored.encode()).containsExactly(replacement.encode());
         byte[] expectedOverwrite = expectedReceipt(seal, overwrite);
         assertThat(restored.encode()).containsExactly(expectedOverwrite);
         assertThat(Sha256Digests.sha256Hex(restored.encode())).isEqualTo(Sha256Digests.sha256Hex(expectedOverwrite));
-        assertThatThrownBy(() -> restored.requireOperation(Operation.APPEND)).hasMessageContaining("original write operation");
-        assertThatThrownBy(() -> IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, Operation.APPEND))
+        assertThatThrownBy(() -> restored.requireOperation(IcebergPublicationOperation.APPEND)).hasMessageContaining("original write operation");
+        assertThatThrownBy(() -> IcebergWorkerWriteReceipt.issued(allocation, object, overwrite, IcebergPublicationOperation.APPEND))
                 .hasMessageContaining("original write operation");
     }
 

@@ -14,10 +14,10 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-import static org.pangrova.client.http.StageImportTransport.Operation.CANCEL;
-import static org.pangrova.client.http.StageImportTransport.Operation.STATUS;
-import static org.pangrova.client.http.StageImportTransport.Operation.SOURCES;
-import static org.pangrova.client.http.StageImportTransport.Operation.SUBMIT;
+import static org.pangrova.client.http.enums.StageImportHttpOperation.CANCEL;
+import static org.pangrova.client.http.enums.StageImportHttpOperation.STATUS;
+import static org.pangrova.client.http.enums.StageImportHttpOperation.SOURCES;
+import static org.pangrova.client.http.enums.StageImportHttpOperation.SUBMIT;
 
 /** Explicit owner-authorized Stage import lifecycle borrowed from a PangrovaRestClient. */
 public final class StageImportClient {

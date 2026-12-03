@@ -7,7 +7,6 @@ import org.pangrova.common.api.annotation.Experimental;
 public record LogicalRowIdRange(String logicalWriterId, int rangeSequence, long firstId, long endExclusive) {
     public static final long MAX_RANGE_SIZE = 1_000_000_000L;
 
-    public enum Operation { APPEND, OVERWRITE, MERGE_INSERT }
 
     public LogicalRowIdRange {
         requireWriter(logicalWriterId, rangeSequence);

@@ -41,8 +41,8 @@ import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.streaming.maintenance.CompactionResult;
 import org.pangrova.streaming.maintenance.MaintenanceConfig;
-import org.pangrova.streaming.maintenance.MaintenanceOutcome;
-import org.pangrova.streaming.maintenance.ScheduledMaintenanceOutcome;
+import org.pangrova.streaming.maintenance.enums.MaintenanceOutcome;
+import org.pangrova.streaming.maintenance.enums.ScheduledMaintenanceOutcome;
 
 import java.time.Clock;
 import java.time.Duration;

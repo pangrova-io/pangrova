@@ -1,5 +1,9 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.exception.MultipartOutcomeUncertain;
+import org.pangrova.client.http.file.MultipartLimits;
+import org.pangrova.client.http.file.MultipartPart;
+import org.pangrova.client.http.file.MultipartReceipt;
 import com.sun.net.httpserver.HttpExchange;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;

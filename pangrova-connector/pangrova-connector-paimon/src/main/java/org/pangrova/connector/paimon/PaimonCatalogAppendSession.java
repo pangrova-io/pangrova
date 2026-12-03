@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 
 import org.apache.paimon.Snapshot;
@@ -20,7 +21,7 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
@@ -345,7 +346,7 @@ public final class PaimonCatalogAppendSession {
 
     /** One canonical retained table-root route, checked before borrowed authority or provider I/O. */
     static void requireRetainedRoute(CatalogObjectMembership.Scope scope, ObjectLocation location) {
-        if (!PaimonRetainedPublication.REVISION_PROFILE.equals(location.profile().name())) {
+        if (!ExactSourceReadContract.PAIMON_REVISION_PROFILE.equals(location.profile().name())) {
             throw new IllegalArgumentException("Expected the canonical Paimon retained publication profile");
         }
         PaimonObjectRoute.require(location, location.profile().type(), URI.create(scope.tableRoot()));
@@ -360,7 +361,7 @@ public final class PaimonCatalogAppendSession {
         long used = 0;
         while (rows.hasNext()) {
             var row = rows.next();
-            CatalogObjectScope.object(URI.create(scope.tableRoot()).getScheme(), scope.tableRoot(), row.uri());
+            StorageObjectScope.object(URI.create(scope.tableRoot()).getScheme(), scope.tableRoot(), row.uri());
             var version = location.exactRevision(row.uri().substring(scope.tableRoot().length() + 1),
                     row.version(), row.bytes());
             var member = new PaimonRetainedObjects.Member(row.namespaceId(), version, row.sha256());

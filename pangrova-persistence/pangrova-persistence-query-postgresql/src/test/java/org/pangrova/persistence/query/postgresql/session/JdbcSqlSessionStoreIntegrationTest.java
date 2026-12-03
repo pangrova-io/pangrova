@@ -1,7 +1,8 @@
 package org.pangrova.persistence.query.postgresql.session;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.junit.jupiter.api.Test;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -48,10 +49,10 @@ class JdbcSqlSessionStoreIntegrationTest extends ContainerTestBase {
         assertThat(another.selection().sessionId()).isNotEqualTo(opened.selection().sessionId());
         assertThatThrownBy(() -> second.current(BOB, opened.selection()))
                 .isInstanceOfSatisfying(SqlSessionException.class,
-                        error -> assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+                        error -> assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE));
         assertThatThrownBy(() -> second.current(OTHER_TENANT, opened.selection()))
                 .isInstanceOfSatisfying(SqlSessionException.class,
-                        error -> assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+                        error -> assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE));
         assertThatThrownBy(() -> first.open(ALICE, Map.of("tenant_id", "tenant-2"), LIFETIME))
                 .isInstanceOf(IllegalArgumentException.class);
 
@@ -63,7 +64,7 @@ class JdbcSqlSessionStoreIntegrationTest extends ContainerTestBase {
         assertThat(second.current(ALICE, another.selection())).isEqualTo(another);
         assertThatThrownBy(() -> second.current(ALICE, opened.selection()))
                 .isInstanceOfSatisfying(SqlSessionException.class,
-                        error -> assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.REVISION_CONFLICT));
+                        error -> assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.REVISION_CONFLICT));
         var next = second.set(ALICE, new SqlSessionState.Mutation(
                 "accepted-q2", accepted.selection(), "timezone", "UTC"));
         assertThat(next.selection().revision()).isEqualTo(2);
@@ -71,17 +72,17 @@ class JdbcSqlSessionStoreIntegrationTest extends ContainerTestBase {
         assertThatThrownBy(() -> second.set(ALICE,
                 new SqlSessionState.Mutation("accepted-q1", opened.selection(), "schema", "wrong")))
                 .isInstanceOfSatisfying(SqlSessionException.class,
-                        error -> assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.MUTATION_CONFLICT));
+                        error -> assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.MUTATION_CONFLICT));
         first.close(ALICE, opened.selection().sessionId());
         second.close(ALICE, opened.selection().sessionId());
         assertThat(second.set(ALICE, change)).isEqualTo(accepted);
         assertThatThrownBy(() -> second.current(ALICE, next.selection()))
                 .isInstanceOfSatisfying(SqlSessionException.class,
-                        error -> assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+                        error -> assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE));
         assertThatThrownBy(() -> second.set(ALICE,
                 new SqlSessionState.Mutation("post-close", next.selection(), "schema", "closed")))
                 .isInstanceOfSatisfying(SqlSessionException.class,
-                        error -> assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+                        error -> assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE));
         assertThat(opened.properties()).containsEntry("schema", "sales");
     }
 
@@ -97,7 +98,7 @@ class JdbcSqlSessionStoreIntegrationTest extends ContainerTestBase {
             var b = executor.submit(attempt(source, gate, right));
             var results = java.util.List.of(a.get(10, TimeUnit.SECONDS), b.get(10, TimeUnit.SECONDS));
             assertThat(results).filteredOn(SqlSessionState.class::isInstance).hasSize(1);
-            assertThat(results).filteredOn(SqlSessionException.Reason.REVISION_CONFLICT::equals).hasSize(1);
+            assertThat(results).filteredOn(SqlSessionFailureReason.REVISION_CONFLICT::equals).hasSize(1);
             var committed = (SqlSessionState) results.stream().filter(SqlSessionState.class::isInstance)
                     .findFirst().orElseThrow();
             assertThat(committed.selection().revision()).isEqualTo(1);
@@ -143,13 +144,13 @@ class JdbcSqlSessionStoreIntegrationTest extends ContainerTestBase {
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                 assertThatThrownBy(() -> store.current(ALICE, accepted.selection()))
                         .isInstanceOfSatisfying(SqlSessionException.class, error ->
-                                assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE)));
+                                assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE)));
         var replacement = new JdbcSqlSessionStore(source);
         var expiredMutation = new SqlSessionState.Mutation(
                 "after-expiry", accepted.selection(), "locale", "en-US");
         assertThatThrownBy(() -> replacement.set(ALICE, expiredMutation))
                 .isInstanceOfSatisfying(SqlSessionException.class, error ->
-                        assertThat(error.reason()).isEqualTo(SqlSessionException.Reason.UNAVAILABLE));
+                        assertThat(error.reason()).isEqualTo(SqlSessionFailureReason.UNAVAILABLE));
         assertThat(replacement.mutationReceipt(ALICE, new SqlSessionState.ReceiptKey(
                 opened.selection().sessionId(), expiredMutation.operationId()))).isEmpty();
         assertThat(replacement.set(ALICE, mutation)).isEqualTo(accepted);

@@ -1,5 +1,6 @@
 package org.pangrova.ai.control.feature;
 
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 
@@ -22,11 +23,11 @@ class TrainingDatasetLifecycleDefinitionTest {
         String hash = Sha256Digests.sha256Hex(schema);
         var definition = new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id"),
                 encoded, hash, Instant.EPOCH.plusSeconds(60), "pin",
-                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, hash);
+                TrainingDatasetReadStrategy.MATERIALIZED, hash);
         assertThat(definition.outputSchemaSha256()).isEqualTo(hash);
         assertThatThrownBy(() -> new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id"),
                 encoded, "0".repeat(64), Instant.EPOCH.plusSeconds(60), "pin",
-                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, hash))
+                TrainingDatasetReadStrategy.MATERIALIZED, hash))
                 .hasMessageContaining("checksum differs");
     }
 
@@ -40,10 +41,10 @@ class TrainingDatasetLifecycleDefinitionTest {
         String hash = Sha256Digests.sha256Hex(new byte[]{1, 2, 3});
         var ordinary = new TrainingDatasetLifecycleStore.Definition(key, paimon, List.of("id"),
                 bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
-                TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT, hash);
+                TrainingDatasetReadStrategy.SNAPSHOT, hash);
         var singleton = new TrainingDatasetLifecycleStore.Definition(key, paimon, List.of("id"),
                 bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
-                TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT, hash, true);
+                TrainingDatasetReadStrategy.SNAPSHOT, hash, true);
         assertThat(ordinary.privateSingletonQualification()).isFalse();
         assertThat(ordinary.qualifiesMemberCount(1)).isFalse();
         assertThat(ordinary.qualifiesMemberCount(2)).isTrue();
@@ -54,13 +55,13 @@ class TrainingDatasetLifecycleDefinitionTest {
         assertThat(singleton).isNotEqualTo(ordinary);
         assertThatThrownBy(() -> new TrainingDatasetLifecycleStore.Definition(key, paimon, List.of("id"),
                 bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
-                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, hash, true))
+                TrainingDatasetReadStrategy.MATERIALIZED, hash, true))
                 .hasMessageContaining("requires retained Paimon snapshot metadata");
         var iceberg = new TrainingDatasetLifecycleStore.Source("lake.raw.table", "1", "ICEBERG",
                 "table-uuid", "file:/data/table", "schema-identity");
         assertThatThrownBy(() -> new TrainingDatasetLifecycleStore.Definition(key, iceberg, List.of("id"),
                 bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
-                TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT, hash, true))
+                TrainingDatasetReadStrategy.SNAPSHOT, hash, true))
                 .hasMessageContaining("requires retained Paimon snapshot metadata");
     }
 }

@@ -16,7 +16,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
-import org.pangrova.streaming.api.source.CdcInitialPosition.Origin;
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
@@ -67,8 +67,8 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
         var state = insertParentStream("stream-u");
 
         TopicPartitionOffset tp = new TopicPartitionOffset("orders", 0);
-        var first = new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 200, 50);
-        var later = new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 200, 150);
+        var first = new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 200, 50);
+        var later = new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 200, 150);
         freeze(offsetStore, state, Map.of(tp, first));
         freeze(offsetStore, state, Map.of(tp, later));
 
@@ -210,7 +210,7 @@ class JdbcStreamOffsetStoreTest extends ContainerTestBase {
     }
 
     private static CdcInitialPosition earliest(long observedStart) {
-        return new CdcInitialPosition(Origin.EARLIEST, observedStart, observedStart, observedStart);
+        return new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, observedStart, observedStart, observedStart);
     }
 
     // ── Helpers ──────────────────────────────────────────────────────

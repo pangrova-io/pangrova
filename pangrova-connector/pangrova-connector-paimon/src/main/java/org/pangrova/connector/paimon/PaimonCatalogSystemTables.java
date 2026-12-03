@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -45,13 +46,9 @@ import java.util.function.Supplier;
 public final class PaimonCatalogSystemTables {
     private PaimonCatalogSystemTables() {}
 
-    /** Only metadata derived from the exact accepted append/schema/manifest subset is qualified. */
-    public enum View {
-        SNAPSHOTS, SCHEMAS, OPTIONS, MANIFESTS, FILES, PARTITIONS
-    }
 
     /** Return the official Paimon 2.1.1 system-table schema for these exact views. */
-    public static RowType rowType(View view) {
+    public static RowType rowType(PaimonSystemTableView view) {
         return switch (view) {
             case SNAPSHOTS -> SnapshotsTable.TABLE_TYPE;
             case SCHEMAS -> SchemasTable.TABLE_TYPE;
@@ -63,7 +60,7 @@ public final class PaimonCatalogSystemTables {
     }
 
     /** Stream an already authorized accepted metadata view. The host must retain its read owner through completion. */
-    public static void read(View view, PaimonAcceptedRequest accepted,
+    public static void read(PaimonSystemTableView view, PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, Consumer<InternalRow> consumer) throws Exception {
         Objects.requireNonNull(view);
@@ -82,7 +79,7 @@ public final class PaimonCatalogSystemTables {
         }
     }
 
-    private static void streamMetadata(View view, PaimonAcceptedRequest accepted,
+    private static void streamMetadata(PaimonSystemTableView view, PaimonAcceptedRequest accepted,
             PaimonCatalogAppendSession.AcceptedInput selected, Snapshot snapshot,
             PaimonRetainedSchema.Bound bound, Consumer<InternalRow> consumer, int maxRows) throws Exception {
         var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, selected, snapshot, bound);
@@ -102,7 +99,7 @@ public final class PaimonCatalogSystemTables {
         coverage.complete();
     }
 
-    private static Table sdkTable(View view, FileStoreTable table) {
+    private static Table sdkTable(PaimonSystemTableView view, FileStoreTable table) {
         return switch (view) {
             case MANIFESTS -> new ManifestsTable(table);
             case FILES -> new FilesTable(table);
@@ -187,7 +184,7 @@ public final class PaimonCatalogSystemTables {
 
     /** A swallowed SDK metadata error or duplicate row must not yield a successful partial answer. */
     private static final class Coverage {
-        private final View view;
+        private final PaimonSystemTableView view;
         private final String manifestRoot;
         private final Map<String, Long> pending = new HashMap<>();
         private final long expectedRecords;
@@ -199,7 +196,7 @@ public final class PaimonCatalogSystemTables {
         private long bytes;
         private long records;
 
-        private Coverage(View view, PaimonSnapshotCommitPolicy.Head head, Snapshot snapshot,
+        private Coverage(PaimonSystemTableView view, PaimonSnapshotCommitPolicy.Head head, Snapshot snapshot,
                 PaimonSnapshotCommitPolicy.AppendSelection verified, FileStoreTable table) {
             this.view = view;
             manifestRoot = head.tableRoot() + "/manifest/";
@@ -208,9 +205,9 @@ public final class PaimonCatalogSystemTables {
             expectedFiles = primary.size();
             for (var file : primary.values()) {
                 expectedBytes = Math.addExact(expectedBytes, file.bytes());
-                if (view == View.FILES) pending.put(file.uri(), file.bytes());
+                if (view == PaimonSystemTableView.FILES) pending.put(file.uri(), file.bytes());
             }
-            if (view == View.MANIFESTS) {
+            if (view == PaimonSystemTableView.MANIFESTS) {
                 for (var receipt : verified.receipts()) {
                     String uri = receipt.uri();
                     if (uri.startsWith(manifestRoot) && !uri.equals(manifestRoot + snapshot.baseManifestList())
@@ -218,7 +215,7 @@ public final class PaimonCatalogSystemTables {
                         pending.put(uri, receipt.bytes());
                     }
                 }
-            } else if (view == View.PARTITIONS) {
+            } else if (view == PaimonSystemTableView.PARTITIONS) {
                 partitions.putAll(partitionCoverage(table, primary.values()));
             }
         }
@@ -274,7 +271,8 @@ public final class PaimonCatalogSystemTables {
 
         private void complete() throws IOException {
             if (!pending.isEmpty() || !partitions.isEmpty() || files != expectedFiles
-                    || (view != View.MANIFESTS && (bytes != expectedBytes || records != expectedRecords))) {
+                    || (view != PaimonSystemTableView.MANIFESTS && (bytes != expectedBytes
+                        || records != expectedRecords))) {
                 throw new IOException("Paimon system view does not cover the entire accepted snapshot");
             }
         }

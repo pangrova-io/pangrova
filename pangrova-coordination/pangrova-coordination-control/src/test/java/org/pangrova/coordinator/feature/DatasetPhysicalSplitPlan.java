@@ -1,5 +1,8 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -33,7 +36,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.v2.DataSplit;
@@ -183,9 +186,9 @@ public final class DatasetPhysicalSplitPlan {
     private static Context context(TrainingDatasetLifecycleStore.Version version,
             QuerySession.SnapshotReadFence fence, ObjectLocation route, Instant now) {
         var definition = version.definition();
-        if (version.state() != TrainingDatasetLifecycleStore.State.PUBLISHED
-                || version.pinState() != TrainingDatasetLifecycleStore.PinState.PINNED
-                || definition.strategy() != TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT
+        if (version.state() != TrainingDatasetState.PUBLISHED
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                || definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
                 || !definition.retentionUntil().isAfter(now) || !"ICEBERG".equals(definition.source().format())) {
             throw new IllegalStateException("Dataset source is not qualified for physical locator pages");
         }
@@ -393,7 +396,7 @@ public final class DatasetPhysicalSplitPlan {
         // Shape, snapshot mode and immutable object length are already enforced
         // by the shared protocol contract in QualifiedFile.
         String provider = revision.provider().name().toLowerCase(java.util.Locale.ROOT);
-        var uri = CatalogObjectScope.canonical(provider, split.getOpaqueLocation());
+        var uri = StorageObjectScope.canonical(provider, split.getOpaqueLocation());
         route.requireRevisionPath(revision.provider(), revision);
         if (!route.profile().bucket().equals(uri.getHost())
                 || !uri.getPath().substring(1).equals(revision.objectKey())) {

@@ -24,8 +24,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 
@@ -129,7 +129,7 @@ class IcebergTimestampPartitionRangeTest {
                     range("2024-02-01T00:00:00.000000001", "2024-03-01T00:00:00"),
                     range("1969-12-01T00:00:00", "1970-01-01T00:00:00"),
                     range("1970-02-01T00:00:00", "1970-03-01T00:00:00"),
-                    List.of(term("2024-02-01T00:00:00", PartitionOperator.GREATER_THAN_OR_EQUAL)))) {
+                    List.of(term("2024-02-01T00:00:00", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL)))) {
                 assertThatThrownBy(() -> IcebergReclusterScope.bind(month, "revision", bounds))
                         .isInstanceOf(IllegalArgumentException.class);
             }
@@ -139,7 +139,7 @@ class IcebergTimestampPartitionRangeTest {
             var identity = catalog.createTable(TableIdentifier.of("db", "identity"), SCHEMA,
                     PartitionSpec.builderFor(SCHEMA).identity("event_time").build());
             assertThat(IcebergReclusterScope.bind(identity, "revision",
-                    List.of(new PartitionTerm("event_time", LiteralKind.NULL, "")))).startsWith("p1:");
+                    List.of(new PartitionTerm("event_time", PartitionLiteralKind.NULL, "")))).startsWith("p1:");
             assertThat(IcebergReclusterScope.bind(identity, "revision",
                     range("2024-02-01T00:00:00", "2024-03-01T00:00:00"))).startsWith("p5:");
             var hour = catalog.createTable(TableIdentifier.of("db", "hour"), SCHEMA,
@@ -169,12 +169,12 @@ class IcebergTimestampPartitionRangeTest {
                         String lower, String upper) {}
 
     private static List<PartitionTerm> range(String lower, String upper) {
-        return List.of(term(lower, PartitionOperator.GREATER_THAN_OR_EQUAL),
-                term(upper, PartitionOperator.LESS_THAN));
+        return List.of(term(lower, PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                term(upper, PartitionPredicateOperator.LESS_THAN));
     }
 
-    private static PartitionTerm term(String value, PartitionOperator operator) {
-        return new PartitionTerm("event_time", LiteralKind.TIMESTAMP, value, operator);
+    private static PartitionTerm term(String value, PartitionPredicateOperator operator) {
+        return new PartitionTerm("event_time", PartitionLiteralKind.TIMESTAMP, value, operator);
     }
 
     private static void write(Table table, Transform<Long, Integer> transform, LocalDateTime value, String payload)

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -107,7 +108,7 @@ final class JdbcStageExactMultipartRows {
                     throw JdbcStageImportStore.denied();
                 }
                 var reservation = new StageExactPublication.Reservation(id, content, path, target,
-                        StageExactPublication.TransferKind.MULTIPART);
+                        StageTransferKind.MULTIPART);
                 var plan = new StageExactMultipartPublication.Plan(target.sizeBytes(), rows.getLong(6), rows.getInt(7));
                 var upload = new ReservedMultipartUpload(target, rows.getString(8));
                 String predecessor = rows.getString(9);

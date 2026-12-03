@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -36,7 +37,7 @@ public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Cand
         var split = candidate.descriptor();
         var exact = ExactSourceReadContract.require(split);
         requirePublication(publication, candidate);
-        CatalogObjectScope.object(URI.create(root.scope().tableRoot()).getScheme(),
+        StorageObjectScope.object(URI.create(root.scope().tableRoot()).getScheme(),
                 root.scope().tableRoot(), split.getOpaqueLocation());
         if (!member.uri().equals(split.getOpaqueLocation())
                 || !root.scope().namespaceId().equals(member.namespaceId())

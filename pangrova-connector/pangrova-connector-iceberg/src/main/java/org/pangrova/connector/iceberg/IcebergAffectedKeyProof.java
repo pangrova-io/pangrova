@@ -15,7 +15,7 @@ import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership.Field;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership.Key;
-import org.pangrova.connector.api.materialization.AffectedKeyMembership.ScalarType;
+import org.pangrova.connector.api.enums.AffectedKeyScalarType;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership.Value;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
@@ -180,7 +180,7 @@ final class IcebergAffectedKeyProof {
     }
 
     private static Field field(Types.NestedField field) {
-        return new Field(field.fieldId(), field.name(), ScalarType.valueOf(field.type().typeId().name()));
+        return new Field(field.fieldId(), field.name(), AffectedKeyScalarType.valueOf(field.type().typeId().name()));
     }
 
     private static boolean supported(Types.NestedField field) {

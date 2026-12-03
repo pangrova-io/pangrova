@@ -1,5 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Objects;
@@ -125,7 +126,7 @@ final class JdbcStageExactPublication implements StageExactPublication.Authority
     private void requireOwner(Connection connection, StageImportStore.State state, String nonceHash,
             StageExactPublication.Reservation reservation) throws SQLException {
         var manifest = requireScope(reservation.content(), state);
-        if (reservation.transferKind() != StageExactPublication.TransferKind.SINGLE
+        if (reservation.transferKind() != StageTransferKind.SINGLE
                 || !JdbcStageCopyEvidence.prepared(state, request.sourceSha256())
                     .filter(reservation.content()::equals).isPresent()
                 || !destination.exactTarget(reservation.relativePath(), reservation.content().object().size())

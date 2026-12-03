@@ -1,5 +1,6 @@
 package org.pangrova.streaming.maintenance;
 
+import org.pangrova.streaming.maintenance.enums.MaintenanceOutcome;
 import java.util.Objects;
 import java.util.OptionalLong;
 

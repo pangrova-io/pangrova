@@ -23,8 +23,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceAccessMode;
 import org.junit.jupiter.api.parallel.ResourceLock;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 
@@ -72,20 +72,20 @@ class IcebergTimestampIdentityScopeTest {
             append(table, AFTER, "outside-after");
             append(table, null, "outside-null");
             long initial = table.currentSnapshot().snapshotId();
-            var range = List.of(term(LOWER, PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    term(UPPER, PartitionOperator.LESS_THAN_OR_EQUAL));
+            var range = List.of(term(LOWER, PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    term(UPPER, PartitionPredicateOperator.LESS_THAN_OR_EQUAL));
             var rangeToken = scope(table, range);
             assertThat(rangeToken).startsWith("p5:");
             assertThat(scope(table, List.of(range.get(1), range.get(0)))).isEqualTo(rangeToken);
             assertThat(paths(table, filter(table, rangeToken))).containsExactlyInAnyOrder(
                     "inside-low-a", "inside-low-b", "inside-high-a", "inside-high-b");
-            assertThat(paths(table, filter(table, scope(table, List.of(term(LOWER, PartitionOperator.GREATER_THAN))))))
+            assertThat(paths(table, filter(table, scope(table, List.of(term(LOWER, PartitionPredicateOperator.GREATER_THAN))))))
                     .containsExactlyInAnyOrder("inside-high-a", "inside-high-b", "outside-after");
-            assertThat(paths(table, filter(table, scope(table, List.of(term(UPPER, PartitionOperator.LESS_THAN))))))
+            assertThat(paths(table, filter(table, scope(table, List.of(term(UPPER, PartitionPredicateOperator.LESS_THAN))))))
                     .containsExactlyInAnyOrder("outside-before", "inside-low-a", "inside-low-b");
-            assertThat(paths(table, filter(table, scope(table, List.of(term(AFTER, PartitionOperator.GREATER_THAN))))))
+            assertThat(paths(table, filter(table, scope(table, List.of(term(AFTER, PartitionPredicateOperator.GREATER_THAN))))))
                     .isEmpty();
-            var nullToken = scope(table, List.of(new PartitionTerm(TIME, LiteralKind.NULL, "")));
+            var nullToken = scope(table, List.of(new PartitionTerm(TIME, PartitionLiteralKind.NULL, "")));
             assertThat(nullToken).startsWith("p1:");
             assertThat(paths(table, filter(table, nullToken))).containsExactly("outside-null");
             assertThat(IcebergReclusterScope.current(REVISION, rangeToken)).isTrue();
@@ -99,7 +99,7 @@ class IcebergTimestampIdentityScopeTest {
                         .isInstanceOf(IllegalArgumentException.class);
             }
 
-            var equality = scope(table, List.of(term(LOWER, PartitionOperator.EQUAL)));
+            var equality = scope(table, List.of(term(LOWER, PartitionPredicateOperator.EQUAL)));
             assertThat(equality).startsWith("p5:");
             assertThat(paths(table, filter(table, equality))).containsExactlyInAnyOrder("inside-low-a", "inside-low-b");
             var outside = physicalPaths(table, org.apache.iceberg.expressions.Expressions.alwaysTrue()).stream()
@@ -120,7 +120,7 @@ class IcebergTimestampIdentityScopeTest {
             long published = table.currentSnapshot().snapshotId();
             assertThat(readRows(table, published)).containsExactlyInAnyOrderElementsOf(readRows(table, initial));
             assertThat(readRows(table, published)).contains(List.of(LocalDateTime.parse(LOWER), "inside-low-a"));
-            var empty = filter(table, scope(table, List.of(term(AFTER, PartitionOperator.GREATER_THAN))));
+            var empty = filter(table, scope(table, List.of(term(AFTER, PartitionPredicateOperator.GREATER_THAN))));
             var emptyAttempt = UUID.randomUUID();
             var noFiles = IcebergCompactionExecutor.stageRecluster(table, table.sortOrder(), emptyAttempt,
                     rows -> { }, () -> { }, empty);
@@ -141,9 +141,9 @@ class IcebergTimestampIdentityScopeTest {
         var catalog = open();
         try {
             var table = create(catalog, "identity", SCHEMA, PartitionSpec.builderFor(SCHEMA).identity(TIME).build());
-            assertThatThrownBy(() -> scope(table, List.of(term("2024-01-01T00:00:00.000000001", PartitionOperator.EQUAL))))
+            assertThatThrownBy(() -> scope(table, List.of(term("2024-01-01T00:00:00.000000001", PartitionPredicateOperator.EQUAL))))
                     .isInstanceOf(IllegalArgumentException.class);
-            assertThatThrownBy(() -> scope(table, List.of(term("2024-01-01T00:00:00+00:00", PartitionOperator.EQUAL))))
+            assertThatThrownBy(() -> scope(table, List.of(term("2024-01-01T00:00:00+00:00", PartitionPredicateOperator.EQUAL))))
                     .isInstanceOf(java.time.format.DateTimeParseException.class);
             for (var unsupported : List.<org.apache.iceberg.types.Type>of(Types.TimestampType.withZone(),
                     Types.TimestampNanoType.withoutZone())) {
@@ -151,14 +151,14 @@ class IcebergTimestampIdentityScopeTest {
                 var unqualified = catalog.createTable(TableIdentifier.of("db",
                         unsupported.typeId().name().toLowerCase(java.util.Locale.ROOT)), schema,
                         PartitionSpec.builderFor(schema).identity(TIME).build(), Map.of("format-version", "3"));
-                assertThatThrownBy(() -> scope(unqualified, List.of(term(LOWER, PartitionOperator.EQUAL))))
+                assertThatThrownBy(() -> scope(unqualified, List.of(term(LOWER, PartitionPredicateOperator.EQUAL))))
                         .isInstanceOf(IllegalArgumentException.class);
             }
             var evolved = create(catalog, "evolved", SCHEMA, PartitionSpec.builderFor(SCHEMA).month(TIME).build());
             append(evolved, "2024-02-01T00:00:00", "historical");
             evolved.updateSpec().removeField(evolved.spec().fields().get(0).name()).addField(TIME).commit();
             evolved.refresh();
-            var bound = scope(evolved, List.of(term("2024-02-01T00:00:00", PartitionOperator.EQUAL)));
+            var bound = scope(evolved, List.of(term("2024-02-01T00:00:00", PartitionPredicateOperator.EQUAL)));
             assertThat(bound).startsWith("p5:");
             assertThatThrownBy(() -> IcebergCompactionExecutor.stageRecluster(evolved, evolved.sortOrder(),
                     UUID.randomUUID(), rows -> { }, () -> { }, filter(evolved, bound)))
@@ -178,8 +178,8 @@ class IcebergTimestampIdentityScopeTest {
             append(composite, LOWER, "selected");
             append(composite, UPPER, "outside-other");
             append(composite, LOWER, "outside-payload");
-            var exact = scope(composite, List.of(term(LOWER, PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    new PartitionTerm("payload", LiteralKind.STRING, "selected", PartitionOperator.EQUAL)));
+            var exact = scope(composite, List.of(term(LOWER, PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    new PartitionTerm("payload", PartitionLiteralKind.STRING, "selected", PartitionPredicateOperator.EQUAL)));
             assertThat(exact).startsWith("p5:");
             assertThat(paths(composite, filter(composite, exact))).containsExactly("selected");
 
@@ -187,9 +187,9 @@ class IcebergTimestampIdentityScopeTest {
                     Types.NestedField.optional(2, "day", Types.DateType.get()));
             var mixed = create(catalog, "mixed", mixedSchema,
                     PartitionSpec.builderFor(mixedSchema).identity(TIME).month("day").build());
-            assertThatThrownBy(() -> scope(mixed, List.of(term(LOWER, PartitionOperator.EQUAL),
-                    new PartitionTerm("day", LiteralKind.DATE, "2024-02-01", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    new PartitionTerm("day", LiteralKind.DATE, "2024-03-01", PartitionOperator.LESS_THAN))))
+            assertThatThrownBy(() -> scope(mixed, List.of(term(LOWER, PartitionPredicateOperator.EQUAL),
+                    new PartitionTerm("day", PartitionLiteralKind.DATE, "2024-02-01", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    new PartitionTerm("day", PartitionLiteralKind.DATE, "2024-03-01", PartitionPredicateOperator.LESS_THAN))))
                     .isInstanceOf(IllegalArgumentException.class);
         } finally {
             if (catalog instanceof AutoCloseable closeable) closeable.close();
@@ -202,28 +202,28 @@ class IcebergTimestampIdentityScopeTest {
         var catalog = open();
         try {
             var identity = create(catalog, "identity", SCHEMA, PartitionSpec.builderFor(SCHEMA).identity(TIME).build());
-            assertRevision(identity, List.of(new PartitionTerm(TIME, LiteralKind.NULL, "")),
+            assertRevision(identity, List.of(new PartitionTerm(TIME, PartitionLiteralKind.NULL, "")),
                     "p1:AAhyZXZpc2lvbgAAAAEAAAABAARudWxs");
-            assertRevision(identity, List.of(term(LOWER, PartitionOperator.EQUAL)),
+            assertRevision(identity, List.of(term(LOWER, PartitionPredicateOperator.EQUAL)),
                     "p5:AAhyZXZpc2lvbgAAAAEAAAABAAVFUVVBTAAcIjE5NjktMTItMzFUMjM6NTk6NTkuOTk5OTk5Ig");
             var longSchema = new Schema(Types.NestedField.optional(1, "p", Types.LongType.get()));
             var integer = create(catalog, "integer", longSchema, PartitionSpec.builderFor(longSchema).identity("p").build());
-            assertRevision(integer, List.of(new PartitionTerm("p", LiteralKind.INTEGER, "5", PartitionOperator.EQUAL)),
+            assertRevision(integer, List.of(new PartitionTerm("p", PartitionLiteralKind.INTEGER, "5", PartitionPredicateOperator.EQUAL)),
                     "p1:AAhyZXZpc2lvbgAAAAEAAAABAAE1");
             assertRevision(integer, List.of(
-                    new PartitionTerm("p", LiteralKind.INTEGER, "0", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    new PartitionTerm("p", LiteralKind.INTEGER, "10", PartitionOperator.LESS_THAN)),
+                    new PartitionTerm("p", PartitionLiteralKind.INTEGER, "0", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    new PartitionTerm("p", PartitionLiteralKind.INTEGER, "10", PartitionPredicateOperator.LESS_THAN)),
                     "p2:AAhyZXZpc2lvbgAAAAIAAAABABVHUkVBVEVSX1RIQU5fT1JfRVFVQUwAATAAAAABAAlMRVNTX1RIQU4AAjEw");
             var dateSchema = new Schema(Types.NestedField.optional(1, "p", Types.DateType.get()));
             var date = create(catalog, "date", dateSchema, PartitionSpec.builderFor(dateSchema).month("p").build());
             assertRevision(date, List.of(
-                    new PartitionTerm("p", LiteralKind.DATE, "2024-02-01", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    new PartitionTerm("p", LiteralKind.DATE, "2024-03-01", PartitionOperator.LESS_THAN)),
+                    new PartitionTerm("p", PartitionLiteralKind.DATE, "2024-02-01", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    new PartitionTerm("p", PartitionLiteralKind.DATE, "2024-03-01", PartitionPredicateOperator.LESS_THAN)),
                     "p3:AAhyZXZpc2lvbgAAAAIAAAABABVHUkVBVEVSX1RIQU5fT1JfRVFVQUwADCIyMDI0LTAyLTAxIgAAAAEACUxF"
                             + "U1NfVEhBTgAMIjIwMjQtMDMtMDEi");
             var timestamp = create(catalog, "timestamp", SCHEMA, PartitionSpec.builderFor(SCHEMA).month(TIME).build());
-            assertRevision(timestamp, List.of(term("2024-02-01T00:00:00", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                    term("2024-03-01T00:00:00", PartitionOperator.LESS_THAN)),
+            assertRevision(timestamp, List.of(term("2024-02-01T00:00:00", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                    term("2024-03-01T00:00:00", PartitionPredicateOperator.LESS_THAN)),
                     "p4:AAhyZXZpc2lvbgAAAAIAAAABABVHUkVBVEVSX1RIQU5fT1JfRVFVQUwAFSIyMDI0LTAyLTAxVDAwOjAwOjAwIgAAAAEACUxF"
                             + "U1NfVEhBTgAVIjIwMjQtMDMtMDFUMDA6MDA6MDAi");
         } finally {
@@ -256,8 +256,8 @@ class IcebergTimestampIdentityScopeTest {
         return IcebergReclusterScope.filter(table, REVISION, token);
     }
 
-    private static PartitionTerm term(String text, PartitionOperator operator) {
-        return new PartitionTerm(TIME, LiteralKind.TIMESTAMP, text, operator);
+    private static PartitionTerm term(String text, PartitionPredicateOperator operator) {
+        return new PartitionTerm(TIME, PartitionLiteralKind.TIMESTAMP, text, operator);
     }
 
     private static void append(Table table, String text, String payload) throws IOException {

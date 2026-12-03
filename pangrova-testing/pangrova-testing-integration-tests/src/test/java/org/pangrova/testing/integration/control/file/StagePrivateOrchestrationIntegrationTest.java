@@ -1,9 +1,10 @@
 package org.pangrova.testing.integration.control.file;
 
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -182,7 +183,7 @@ class StagePrivateOrchestrationIntegrationTest {
                     assertThat(service.pollOnce()).isOne();
                     assertThat(drains).hasValue(2);
                     assertThat(opened.jobs().find(id, "tenant", "alice").orElseThrow().terminal())
-                            .contains(StageImportJobStore.Terminal.ABORTED);
+                            .contains(StageImportTerminal.ABORTED);
                     assertThat(anchors.current(opened.manifest().executionId())).isEmpty();
                     assertThat(http.requestCount()).isEqualTo(requests);
                     assertThat(service.pollOnce()).isZero();

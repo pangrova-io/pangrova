@@ -1,5 +1,6 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.common.enums.StageImportState;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import org.pangrova.client.http.StageImportClient;
@@ -151,7 +152,7 @@ sealed interface StageImportCommand {
 
         @Override public void requireSuccess(Object receipt) {
             var status = (StageImportStatus) receipt;
-            if (status.state() != StageImportStatus.State.PUBLISHED) {
+            if (status.state() != StageImportState.PUBLISHED) {
                 throw new IllegalStateException("Stage import ended in " + status.state());
             }
         }

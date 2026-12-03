@@ -1,11 +1,14 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.http.enums.ProviderUrlMode;
+import org.pangrova.client.http.enums.FileSpaceKind;
+import org.pangrova.client.cli.enums.FileUploadMode;
 import org.pangrova.client.http.FileClient;
-import org.pangrova.client.http.FileLocation;
-import org.pangrova.client.http.FileRangeCheckpoint;
-import org.pangrova.client.http.FileSpace;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.FileRangeCheckpoint;
+import org.pangrova.client.http.file.FileSpace;
 import org.pangrova.client.http.FileTransportConfig;
-import org.pangrova.client.http.FileVersion;
+import org.pangrova.client.http.file.FileVersion;
 import org.pangrova.client.http.ProviderUrl;
 import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.filesystem.api.object.FileListing;
@@ -109,8 +112,8 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
             case "presign" -> {
                 requireOnly(params, PATH, URL_MODE, URL_TTL);
                 var mode = switch (required(params, URL_MODE)) {
-                    case "read" -> ProviderUrl.Mode.READ;
-                    case "write" -> ProviderUrl.Mode.WRITE;
+                    case "read" -> ProviderUrlMode.READ;
+                    case "write" -> ProviderUrlMode.WRITE;
                     default -> throw new IllegalArgumentException("FILE URL mode must be read or write");
                 };
                 yield new Presign(new FileLocation(space, required(params, PATH)), mode,
@@ -118,7 +121,7 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
             }
             case "stage-url" -> {
                 requireOnly(params, PATH);
-                if (space.kind() != FileSpace.Kind.STAGE) {
+                if (space.kind() != FileSpaceKind.STAGE) {
                     throw new IllegalArgumentException("Stable FILE link requires a Stage object");
                 }
                 yield new StageUrl(new FileLocation(space, required(params, PATH)));
@@ -130,18 +133,18 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
 
     private static FileUploadCommand upload(Map<String, String> params, FileSpace space) {
         var mode = switch (required(params, UPLOAD_MODE)) {
-            case "single" -> FileUploadCommand.Mode.SINGLE;
-            case "multipart" -> FileUploadCommand.Mode.MULTIPART;
+            case "single" -> FileUploadMode.SINGLE;
+            case "multipart" -> FileUploadMode.MULTIPART;
             default -> throw new IllegalArgumentException("FILE upload mode must be single or multipart");
         };
-        if (mode == FileUploadCommand.Mode.SINGLE) {
+        if (mode == FileUploadMode.SINGLE) {
             requireOnly(params, PATH, SOURCE, UPLOAD_MODE, CONTENT_TYPE, RESULT_RECEIPT);
         } else {
             requireOnly(params, PATH, SOURCE, UPLOAD_MODE, CONTENT_TYPE, UPLOAD_RECEIPT, RESULT_RECEIPT, RESUME);
         }
-        String mime = mode == FileUploadCommand.Mode.SINGLE
+        String mime = mode == FileUploadMode.SINGLE
                 ? params.getOrDefault(CONTENT_TYPE, FileUploadCommand.BINARY_MIME) : required(params, CONTENT_TYPE);
-        Path receipt = mode == FileUploadCommand.Mode.MULTIPART ? Path.of(required(params, UPLOAD_RECEIPT)) : null;
+        Path receipt = mode == FileUploadMode.MULTIPART ? Path.of(required(params, UPLOAD_RECEIPT)) : null;
         Path result = params.containsKey(RESULT_RECEIPT) ? Path.of(required(params, RESULT_RECEIPT)) : null;
         return new FileUploadCommand(new FileLocation(space, required(params, PATH)),
                 Path.of(required(params, SOURCE)), mode, mime, receipt, result, bool(params, RESUME));
@@ -149,8 +152,8 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
 
     private static FileSpace space(Map<String, String> params) {
         var kind = switch (required(params, KIND)) {
-            case "stages" -> FileSpace.Kind.STAGE;
-            case "volumes" -> FileSpace.Kind.VOLUME;
+            case "stages" -> FileSpaceKind.STAGE;
+            case "volumes" -> FileSpaceKind.VOLUME;
             default -> throw new IllegalArgumentException("FILE kind must be stages or volumes");
         };
         return new FileSpace(kind, required(params, CATALOG), required(params, SCHEMA), required(params, SPACE));
@@ -235,7 +238,7 @@ sealed interface FileOperationCommand permits FileOperationCommand.Metadata, Fil
         }
     }
 
-    record Presign(FileLocation location, ProviderUrl.Mode mode, int ttlSeconds) implements FileOperationCommand {
+    record Presign(FileLocation location, ProviderUrlMode mode, int ttlSeconds) implements FileOperationCommand {
         @Override public ProviderUrl execute(FileClient files) { return files.presign(location, mode, ttlSeconds); }
     }
 

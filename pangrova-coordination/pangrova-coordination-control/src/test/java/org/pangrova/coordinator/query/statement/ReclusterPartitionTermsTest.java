@@ -1,8 +1,8 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
 import org.pangrova.parser.api.ast.statement.ReclusterTableStatement;
 import org.pangrova.parser.syntax.AntlrSqlParser;
@@ -18,16 +18,16 @@ class ReclusterPartitionTermsTest {
         assertThat(terms("10 > id AND -2 <= id AND event_date BETWEEN DATE '2026-01-01' AND DATE '2026-01-31' "
                 + "AND amount >= 10.25 AND name = 'blue' AND flag IS NULL"))
                 .containsExactly(
-                        new PartitionTerm("id", LiteralKind.INTEGER, "10", PartitionOperator.LESS_THAN),
-                        new PartitionTerm("id", LiteralKind.INTEGER, "-2", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                        new PartitionTerm("event_date", LiteralKind.DATE, "2026-01-01",
-                                PartitionOperator.GREATER_THAN_OR_EQUAL),
-                        new PartitionTerm("event_date", LiteralKind.DATE, "2026-01-31",
-                                PartitionOperator.LESS_THAN_OR_EQUAL),
-                        new PartitionTerm("amount", LiteralKind.DECIMAL, "10.25",
-                                PartitionOperator.GREATER_THAN_OR_EQUAL),
-                        new PartitionTerm("name", LiteralKind.STRING, "blue"),
-                        new PartitionTerm("flag", LiteralKind.NULL, ""));
+                        new PartitionTerm("id", PartitionLiteralKind.INTEGER, "10", PartitionPredicateOperator.LESS_THAN),
+                        new PartitionTerm("id", PartitionLiteralKind.INTEGER, "-2", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                        new PartitionTerm("event_date", PartitionLiteralKind.DATE, "2026-01-01",
+                                PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                        new PartitionTerm("event_date", PartitionLiteralKind.DATE, "2026-01-31",
+                                PartitionPredicateOperator.LESS_THAN_OR_EQUAL),
+                        new PartitionTerm("amount", PartitionLiteralKind.DECIMAL, "10.25",
+                                PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                        new PartitionTerm("name", PartitionLiteralKind.STRING, "blue"),
+                        new PartitionTerm("flag", PartitionLiteralKind.NULL, ""));
     }
 
     @Test
@@ -35,10 +35,10 @@ class ReclusterPartitionTermsTest {
         assertThat(terms("event_time >= TIMESTAMP '2024-02-01 00:00:00' "
                 + "AND TIMESTAMP '2024-03-01 00:00:00' > event_time"))
                 .containsExactly(
-                        new PartitionTerm("event_time", LiteralKind.TIMESTAMP, "2024-02-01 00:00:00",
-                                PartitionOperator.GREATER_THAN_OR_EQUAL),
-                        new PartitionTerm("event_time", LiteralKind.TIMESTAMP, "2024-03-01 00:00:00",
-                                PartitionOperator.LESS_THAN));
+                        new PartitionTerm("event_time", PartitionLiteralKind.TIMESTAMP, "2024-02-01 00:00:00",
+                                PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                        new PartitionTerm("event_time", PartitionLiteralKind.TIMESTAMP, "2024-03-01 00:00:00",
+                                PartitionPredicateOperator.LESS_THAN));
         assertThatThrownBy(() -> terms("event_time >= TIMESTAMP WITH TIME ZONE '2024-02-01T00:00:00+00:00'"))
                 .isInstanceOf(IllegalArgumentException.class);
     }

@@ -2010,7 +2010,7 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
       (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
       auto [binding, inserted] = exact_storage.try_emplace(&storage);
       if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);
-      parsed.exact_source = std::make_shared<const pangrova::split::ExactSourceBinding>(
+      parsed.exact_source = std::make_shared<const pangrova::split::ExactSourceReadContext>(
           split, binding->second, request.deadline_epoch_ms());
     } else if (split.has_catalog() && parsed.file_format != split::FileFormatType::LANCE
         && split::normalizeToS3Uri(parsed.file_path).starts_with("s3://")) {

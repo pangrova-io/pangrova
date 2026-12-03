@@ -1,28 +1,17 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.enums.ProviderUrlMode;
 import java.net.URI;
 import java.time.Instant;
 import java.util.Objects;
 
 /** Explicit bearer delivery receipt; the URL is sensitive and is never followed by the SDK. */
-public record ProviderUrl(URI uri, FileLocation location, Mode mode, Instant expiresAt) {
+public record ProviderUrl(URI uri, FileLocation location, ProviderUrlMode mode, Instant expiresAt) {
     public static final int DEFAULT_TTL_SECONDS = 120;
     public static final int MAX_TTL_SECONDS = 7 * 24 * 60 * 60;
     private static final int MAX_PORT = 65_535;
 
-    public enum Mode {
-        READ("presigned-read"), WRITE("presigned-write");
-
-        private final String wire;
-
-        Mode(String wire) {
-            this.wire = wire;
-        }
-
-        String wire() {
-            return wire;
-        }
-    }
 
     public ProviderUrl {
         Objects.requireNonNull(uri, "Provider URL");

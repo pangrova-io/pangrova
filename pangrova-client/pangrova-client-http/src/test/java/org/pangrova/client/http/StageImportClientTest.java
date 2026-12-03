@@ -26,7 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.pangrova.common.client.stage.StageImportStatus.State;
+import org.pangrova.common.enums.StageImportState;
 
 class StageImportClientTest {
     private static final String PATH = "/v1/stage-imports";
@@ -62,13 +62,13 @@ class StageImportClientTest {
             mutable.clear();
             assertThatThrownBy(() -> request.selection().sources().clear())
                     .isInstanceOf(UnsupportedOperationException.class);
-            assertThat(stage.submitImport(request).state()).isEqualTo(State.DISCOVERING);
-            assertThat(stage.status(IMPORT).state()).isEqualTo(State.PREPARING);
+            assertThat(stage.submitImport(request).state()).isEqualTo(StageImportState.DISCOVERING);
+            assertThat(stage.status(IMPORT).state()).isEqualTo(StageImportState.PREPARING);
             var cancel = stage.cancel(IMPORT);
-            assertThat(cancel.state()).isEqualTo(State.CANCEL_REQUESTED);
+            assertThat(cancel.state()).isEqualTo(StageImportState.CANCEL_REQUESTED);
             assertThat(cancel.terminal()).isFalse();
             var terminal = stage.await(IMPORT, Duration.ofSeconds(3));
-            assertThat(terminal.state()).isEqualTo(State.ABORTED);
+            assertThat(terminal.state()).isEqualTo(StageImportState.ABORTED);
             assertThat(terminal.terminal()).isTrue();
             assertThat(requests).hasSize(5);
             assertThat(requests.get(0).method()).isEqualTo("POST");

@@ -3,13 +3,13 @@ package org.pangrova.persistence.ai.postgresql.feature;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPlanningReceipt;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import java.sql.Connection;
@@ -38,9 +38,9 @@ final class JdbcDatasetSnapshotPlanning {
         requireUnexpired(version, now);
         var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
         var members = JdbcDatasetSourceHolds.find(connection, key);
-        if (version.state() != State.PUBLISHING || version.pinState() != PinState.PINNED
+        if (version.state() != TrainingDatasetState.PUBLISHING || version.pinState() != TrainingDatasetPinState.PINNED
                 || !version.definition().qualifiesMemberCount(members.size())
-                || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
+                || members.stream().anyMatch(member -> member.state() != TrainingDatasetPinState.PINNED)) {
             throw new IllegalStateException("Dataset planning requires every confirmed source hold");
         }
         var manifest = TrainingDatasetLifecycleStore.snapshotCandidateManifestSha256(version.definition(), logical,

@@ -1,11 +1,11 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.ai.control.feature.DatasetSourceHold;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -124,7 +124,7 @@ final class PaimonDatasetQualificationTests {
         var service = PaimonDatasetEnrollmentTests.service(fixture, store, authority, clock);
         var created = service.createQualificationCandidate(statement, actor);
         var original = store.sourceHolds(key);
-        assertThat(original).hasSize(2).allMatch(member -> member.state() == PinState.ABSENT);
+        assertThat(original).hasSize(2).allMatch(member -> member.state() == TrainingDatasetPinState.ABSENT);
         var paimon = original.get(1).hold();
         var ice = original.get(0).hold();
         assertThat(paimon.source().format()).isEqualTo("PAIMON");
@@ -142,17 +142,17 @@ final class PaimonDatasetQualificationTests {
         authority.losePin.set(true);
         assertThatThrownBy(() -> service.qualifyPublication(key, actor))
                 .hasStackTraceContaining("Injected lost retained pin acknowledgement");
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.PUBLISHING);
+        assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHING);
         assertThat(store.sourceHolds(key)).extracting(member -> member.state())
-                .containsExactly(PinState.PINNED, PinState.INTENDED);
+                .containsExactly(TrainingDatasetPinState.PINNED, TrainingDatasetPinState.INTENDED);
         assertThat(PaimonDatasetEnrollmentTests.owners(fixture.db())).isEqualTo(beforePins + 1);
 
         var restartedStore = qualifiedStore(fixture.db());
         var restarted = PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority, clock);
         var receipt = restarted.qualifyPublication(key, actor);
         var pinned = restartedStore.find(key).orElseThrow();
-        assertThat(pinned.state()).isEqualTo(State.PUBLISHING);
-        assertThat(pinned.pinState()).isEqualTo(PinState.PINNED);
+        assertThat(pinned.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+        assertThat(pinned.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
         assertThat(pinned.readManifestSha256()).isEmpty();
         assertThat(receipt.memberCount()).isEqualTo(2);
         assertThat(restarted.qualifyPublication(key, actor)).isEqualTo(receipt);
@@ -170,15 +170,15 @@ final class PaimonDatasetQualificationTests {
         authority.loseRevoke.set(true);
         PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority).reconcileRetention();
         assertThat(restartedStore.sourceHolds(key)).extracting(member -> member.state())
-                .containsExactly(PinState.RELEASED, PinState.RELEASING);
-        assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(State.RETIRING);
+                .containsExactly(TrainingDatasetPinState.RELEASED, TrainingDatasetPinState.RELEASING);
+        assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRING);
         assertThat(revoked(fixture.db(), paimon.owner())).isTrue();
         // The real persistent maintenance scheduler may retry later; make the same exact claim due now.
         restartedStore.deferRetention(key, Instant.now());
         PaimonDatasetEnrollmentTests.service(fixture, qualifiedStore(fixture.db()), authority).reconcileRetention();
         assertThat(restartedStore.sourceHolds(key)).extracting(member -> member.state())
-                .containsExactly(PinState.RELEASED, PinState.RELEASED);
-        assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+                .containsExactly(TrainingDatasetPinState.RELEASED, TrainingDatasetPinState.RELEASED);
+        assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
         assertThat(revoked(fixture.db(), paimon.owner())).isTrue();
     }
 
@@ -202,10 +202,10 @@ final class PaimonDatasetQualificationTests {
         assertThat(store.find(key)).isEmpty();
         var defined = service.createQualificationCandidate(statement, actor);
         assertThat(defined.definition().privateSingletonQualification()).isTrue();
-        assertThat(defined.state()).isEqualTo(State.DEFINED);
-        assertThat(defined.pinState()).isEqualTo(PinState.ABSENT);
+        assertThat(defined.state()).isEqualTo(TrainingDatasetState.DEFINED);
+        assertThat(defined.pinState()).isEqualTo(TrainingDatasetPinState.ABSENT);
         var original = store.sourceHolds(key);
-        assertThat(original).hasSize(1).allMatch(member -> member.state() == PinState.ABSENT);
+        assertThat(original).hasSize(1).allMatch(member -> member.state() == TrainingDatasetPinState.ABSENT);
         var paimon = original.get(0).hold();
         assertThat(paimon.owner()).isEqualTo(defined.definition().pinOwner());
         assertThat(paimon.readIdentity()).isEqualTo(sources.paimonSelection().sourceIdentity());
@@ -219,8 +219,8 @@ final class PaimonDatasetQualificationTests {
         var receipt = restarted.qualifyPublication(key, actor);
         var pinned = restartedStore.find(key).orElseThrow();
         assertThat(pinned.definition().privateSingletonQualification()).isTrue();
-        assertThat(pinned.state()).isEqualTo(State.PUBLISHING);
-        assertThat(pinned.pinState()).isEqualTo(PinState.PINNED);
+        assertThat(pinned.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+        assertThat(pinned.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
         assertThat(pinned.readManifestSha256()).isEmpty();
         assertThat(receipt.memberCount()).isOne();
         assertThat(restarted.qualifyPublication(key, actor)).isEqualTo(receipt);
@@ -234,8 +234,8 @@ final class PaimonDatasetQualificationTests {
                 .until(() -> Instant.now().isAfter(until));
         PaimonDatasetEnrollmentTests.service(fixture, restartedStore, authority).reconcileRetention();
         assertThat(restartedStore.sourceHolds(key)).extracting(member -> member.state())
-                .containsExactly(PinState.RELEASED);
-        assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+                .containsExactly(TrainingDatasetPinState.RELEASED);
+        assertThat(restartedStore.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
         assertThat(restartedStore.find(key).orElseThrow().definition().privateSingletonQualification()).isTrue();
         assertThat(revoked(fixture.db(), paimon.owner())).isTrue();
     }
@@ -427,7 +427,7 @@ final class PaimonDatasetQualificationTests {
         var expired = pinned.definition().retentionUntil().plusSeconds(1);
         try {
             var plan = service.prepareQualificationRead(request, caller);
-            assertThat(plan.lease().state()).isEqualTo(ReadState.PREPARING);
+            assertThat(plan.lease().state()).isEqualTo(TrainingDatasetReadState.PREPARING);
             assertThat(plan.coverageSha256()).isEqualTo(receipt.coverageSha256());
             var paimonPage = plan.page(paimon.source().id(), plan.start(paimon.source().id()), 1);
             assertThat(paimonPage.members()).hasSize(1).allMatch(member -> member.sourceId().equals(paimon.source().id()));
@@ -472,7 +472,7 @@ final class PaimonDatasetQualificationTests {
         assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
         assertThat(store.snapshotQualifications().reconcileQualification(request, expired)).isTrue();
         assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId).orElseThrow().state())
-                .isEqualTo(ReadState.DRAINED);
+                .isEqualTo(TrainingDatasetReadState.DRAINED);
     }
 
     private static void verifyCancelledQualification(PaimonDatasetEnrollmentTests.Fixture fixture, QuerySession actor,

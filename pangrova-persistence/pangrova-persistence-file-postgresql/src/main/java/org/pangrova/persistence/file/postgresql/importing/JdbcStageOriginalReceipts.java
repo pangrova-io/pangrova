@@ -1,5 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.persistence.file.postgresql.enums.StageOriginalReceiptKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Optional;
@@ -74,29 +75,29 @@ final class JdbcStageOriginalReceipts {
         }
     }
 
-    private enum Kind { SINGLE_PUT, MULTIPART_INIT, PART, COMPLETE }
-
     /** Only package-private factories consume the actual producer's typed original response. */
-    record Observation(StageExactPublication.Reservation reservation, Kind kind, int partNumber,
+    record Observation(StageExactPublication.Reservation reservation, StageOriginalReceiptKind kind, int partNumber,
                        Long partOffset, Long partSize, String uploadId, String etag, String version) {
         static Observation single(StageExactPublication.OriginalAcknowledgement original) {
-            return new Observation(original.reservation(), Kind.SINGLE_PUT, 0, null, null, null, null,
+            return new Observation(original.reservation(), StageOriginalReceiptKind.SINGLE_PUT, 0, null, null, null,
+                null,
                     original.revision().versionId());
         }
 
         static Observation upload(StageExactMultipartPublication.OriginalUpload original) {
-            return new Observation(original.reservation(), Kind.MULTIPART_INIT, 0, null, null,
+            return new Observation(original.reservation(), StageOriginalReceiptKind.MULTIPART_INIT, 0, null, null,
                     original.upload().uploadId(), null, null);
         }
 
         static Observation part(StageExactMultipartPublication.OriginalPart original) {
-            return new Observation(original.reservation(), Kind.PART, original.part().number(),
+            return new Observation(original.reservation(), StageOriginalReceiptKind.PART, original.part().number(),
                     original.part().offset(), original.part().length(), original.upload().uploadId(),
                     original.receipt().etag(), null);
         }
 
         static Observation complete(StageExactMultipartPublication.OriginalCompletion original) {
-            return new Observation(original.acknowledgement().reservation(), Kind.COMPLETE, 0, null, null,
+            return new Observation(original.acknowledgement().reservation(), StageOriginalReceiptKind.COMPLETE, 0,
+                null, null,
                     original.upload().uploadId(), null, original.acknowledgement().revision().versionId());
         }
     }
@@ -184,7 +185,7 @@ final class JdbcStageOriginalReceipts {
         };
         try (var query = connection.prepareStatement(sql)) {
             query.setObject(1, observation.reservation().publicationId());
-            if (observation.kind() == Kind.PART) query.setInt(2, observation.partNumber());
+            if (observation.kind() == StageOriginalReceiptKind.PART) query.setInt(2, observation.partNumber());
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) return false;
                 if (!value.equals(rows.getString(1))) throw JdbcStageImportStore.denied();

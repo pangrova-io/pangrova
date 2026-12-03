@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import org.pangrova.query.runtime.QueryManager;
 
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
@@ -219,7 +220,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
                         failure.getMessage(), failure);
                 return;
             }
-            if (run.settlementStatus() == MaterializationScheduler.SettlementStatus.CLAIM_LOST) {
+            if (run.settlementStatus() == ScheduleSettlementStatus.CLAIM_LOST) {
                 LOG.warn("event=materialization_schedule_claim_lost object={} refreshSucceeded={} "
                         + "refreshDeferred={} error={}",
                         run.claimed().object().canonicalName(), run.succeeded(), run.deferred(),

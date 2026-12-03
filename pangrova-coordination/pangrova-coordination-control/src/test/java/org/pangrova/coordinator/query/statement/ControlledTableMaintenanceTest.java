@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
+import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
 import org.pangrova.metadata.testinfra.TestCatalogRegistry;
@@ -495,7 +497,7 @@ class ControlledTableMaintenanceTest {
                             TableMaintenanceRun mismatch = transition.expected().finished(terminal.state(),
                                     terminal.versionAfter(), terminal.details(), terminal.finishedAt().plusSeconds(1));
                             return new MaintenanceRunTransition.Settlement(
-                                    MaintenanceRunTransition.Disposition.APPLIED, mismatch);
+                                    MaintenanceRunDisposition.APPLIED, mismatch);
                         }
                     }
                     return result;

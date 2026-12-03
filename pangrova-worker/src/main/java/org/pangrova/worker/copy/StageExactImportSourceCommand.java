@@ -1,7 +1,7 @@
 package org.pangrova.worker.copy;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;

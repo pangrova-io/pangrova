@@ -1,6 +1,6 @@
 package org.pangrova.testing.integration.control.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;

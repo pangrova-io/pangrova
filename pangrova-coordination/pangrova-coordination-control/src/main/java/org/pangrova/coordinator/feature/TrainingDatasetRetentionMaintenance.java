@@ -3,9 +3,9 @@ package org.pangrova.coordinator.feature;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.publication.GenerationManifest;
@@ -62,7 +62,7 @@ public final class TrainingDatasetRetentionMaintenance {
                 release.accept(version, lifecycle.claimSourceReleases(key, now));
                 var current = lifecycle.find(key).orElseThrow();
                 var publishedManifest = current.export()
-                        .filter(export -> current.pinState() == PinState.RELEASED)
+                        .filter(export -> current.pinState() == TrainingDatasetPinState.RELEASED)
                         .map(export -> jobs.findJob(key.id().tenantId(), export.jobId()).orElseThrow())
                         .filter(job -> job.state() == GenerationJobState.PUBLISHED)
                         .map(job -> manifest.apply(current));
@@ -73,7 +73,7 @@ public final class TrainingDatasetRetentionMaintenance {
                     }
                 });
                 var completed = lifecycle.finishRetirement(key, clock.instant());
-                if (completed.state() != State.RETIRED) {
+                if (completed.state() != TrainingDatasetState.RETIRED) {
                     boolean fullPage = receipts.size() == PAGE_SIZE;
                     more |= fullPage;
                     lifecycle.deferRetention(key, clock.instant().plusSeconds(

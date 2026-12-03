@@ -1,5 +1,7 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.DefinitionChange;
 import org.pangrova.materialization.api.enums.GcState;
@@ -158,7 +160,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         var original = repository.claimDueSchedule("scheduler-1", Duration.ofMinutes(1)).orElseThrow();
 
         peer.controlSchedule(new SchedulingPauseCommand(object, header.incarnation(),
-                SchedulingPauseCommand.Action.SUSPEND, principal, CommandId.random()));
+                SchedulePauseAction.SUSPEND, principal, CommandId.random()));
 
         var paused = peer.findSchedule(object).orElseThrow();
         assertThat(paused.state()).isEqualTo(ScheduleState.SUSPENDED);
@@ -171,7 +173,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         assertThat(peer.findSchedule(object)).contains(paused);
 
         peer.controlSchedule(new SchedulingPauseCommand(object, header.incarnation(),
-                SchedulingPauseCommand.Action.RESUME, principal, CommandId.random()));
+                SchedulePauseAction.RESUME, principal, CommandId.random()));
         var current = peer.claimDueSchedule("scheduler-2", Duration.ofMinutes(1)).orElseThrow();
         assertThat(repository.settleScheduleClaim(current,
                 new ScheduleSettlement.Deferred(Duration.ofSeconds(10)))).isTrue();
@@ -1002,7 +1004,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
 
     private static AttemptCommandIntent.Definition definitionIntent(MaterializationObject header,
             DefinitionRevision definition, Schedule schedule) {
-        return new AttemptCommandIntent.Definition(AttemptCommandIntent.DefinitionOperation.CREATE,
+        return new AttemptCommandIntent.Definition(MaterializationDefinitionOperation.CREATE,
                 header.kind(), definition.binding().canonicalSql(), definition.definer(), definition.definerGroups(),
                 definition.securityMode(), header.refreshMode(), header.incrementalStrategy(), schedule.targetLag(),
                 definition.sessionProperties(), false);

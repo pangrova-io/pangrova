@@ -13,7 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
-import org.pangrova.connector.api.metadata.table.FileColumnDeclaration.StorageMode;
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.enums.PangrovaType;
@@ -58,8 +58,8 @@ class PaimonFileColumnDeclarationIntegrationTest {
             metadata.createTable(SESSION, declaration(properties()));
             var table = (FileStoreTable) catalog.getTable(ID);
             assertThat(metadata.getFileColumnDeclarations(SESSION, metadata.getTableHandle(SESSION, NAME)))
-                    .containsExactly(new FileColumnDeclaration("managed", StorageMode.MANAGED),
-                            new FileColumnDeclaration("external", StorageMode.EXTERNAL));
+                    .containsExactly(new FileColumnDeclaration("managed", FileColumnStorageMode.MANAGED),
+                            new FileColumnDeclaration("external", FileColumnStorageMode.EXTERNAL));
             var builder = table.newBatchWriteBuilder();
             try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
                 // Only an ordinary null-FILE SDK row establishes the historical schema snapshot.
@@ -73,10 +73,10 @@ class PaimonFileColumnDeclarationIntegrationTest {
             var live = metadata.getTableHandle(SESSION, NAME);
             int before = io.dataReads.get();
             assertThat(metadata.getFileColumnDeclarations(SESSION, live))
-                    .containsExactly(new FileColumnDeclaration("external", StorageMode.MANAGED));
+                    .containsExactly(new FileColumnDeclaration("external", FileColumnStorageMode.MANAGED));
             assertThat(metadata.getFileColumnDeclarations(SESSION, live.withTimeTravelSnapshot(Long.toString(version))))
-                    .containsExactly(new FileColumnDeclaration("managed", StorageMode.MANAGED),
-                            new FileColumnDeclaration("external", StorageMode.EXTERNAL));
+                    .containsExactly(new FileColumnDeclaration("managed", FileColumnStorageMode.MANAGED),
+                            new FileColumnDeclaration("external", FileColumnStorageMode.EXTERNAL));
             assertThat(io.dataReads.get()).isEqualTo(before);
         }
     }

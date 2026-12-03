@@ -1,5 +1,7 @@
 package org.pangrova.streaming.source.kafka;
 
+import org.pangrova.streaming.source.kafka.enums.InitialOffsetPolicy;
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -176,7 +178,6 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
         };
     }
 
-    enum InitialOffsetPolicy { EARLIEST, LATEST, NONE }
 
     private void initializeSubscription(Collection<TopicPartition> partitions) {
         if (partitions.isEmpty() || explicitAssignment) {
@@ -222,23 +223,23 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
             throw unavailable("Kafka committed positions are unavailable for topic=" + topic);
         }
         var offsets = new HashMap<TopicPartition, Long>();
-        var origins = new HashMap<TopicPartition, CdcInitialPosition.Origin>();
+        var origins = new HashMap<TopicPartition, CdcInitialPositionOrigin>();
         for (var partition : partitions) {
             var prior = committed.get(partition);
             long start;
-            CdcInitialPosition.Origin origin;
+            CdcInitialPositionOrigin origin;
             if (prior != null) {
                 start = prior.offset();
-                origin = CdcInitialPosition.Origin.GROUP_COMMITTED;
+                origin = CdcInitialPositionOrigin.GROUP_COMMITTED;
             } else {
                 switch (initialPolicy) {
                     case EARLIEST -> {
                         start = bounds.beginning().get(partition);
-                        origin = CdcInitialPosition.Origin.EARLIEST;
+                        origin = CdcInitialPositionOrigin.EARLIEST;
                     }
                     case LATEST -> {
                         start = bounds.end().get(partition);
-                        origin = CdcInitialPosition.Origin.LATEST;
+                        origin = CdcInitialPositionOrigin.LATEST;
                     }
                     case NONE -> throw unavailable("No initial Kafka offset for " + partition);
                     default -> throw new IllegalStateException("Unknown Kafka initial policy");

@@ -1,7 +1,7 @@
 package org.pangrova.protocol.rest.copy.preparation;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;

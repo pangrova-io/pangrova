@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
@@ -8,7 +10,7 @@ import org.pangrova.materialization.api.domain.GcLedgerEntry;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.materialization.api.domain.Principal;
@@ -52,45 +54,45 @@ final class MaterializationRetainedReadHoldFixture {
         var store = new JdbcMaterializationRetainedReadHolds(fixture.db());
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
         var reservation = new MaterializationRetainedReadHolds(scope, List.of(
-                edge.capture(scope, Role.TARGET, target.source(), target.snapshot(),
+                edge.capture(scope, RetainedReadRole.TARGET, target.source(), target.snapshot(),
                         provider.resolveExactSnapshot(target)),
-                edge.capture(scope, Role.BEFORE, before.source(), before.snapshot(),
+                edge.capture(scope, RetainedReadRole.BEFORE, before.source(), before.snapshot(),
                         provider.resolveExactSnapshot(before)),
-                edge.capture(scope, Role.BASE_PHYSICAL, base.source(), base.snapshot(),
+                edge.capture(scope, RetainedReadRole.BASE_PHYSICAL, base.source(), base.snapshot(),
                         provider.resolveExactSnapshot(base))));
         verifyNewerBaseCannotReplacePublication(fixture, published, provider, edge, store, reservation);
         reserveConcurrently(fixture, store, reservation);
         assertThat(store.find(scope.attempt()).orElseThrow().reservation()).isEqualTo(reservation);
         assertThat(store.find(scope.attempt()).orElseThrow().states().values())
-                .containsOnly(MaterializationRetainedReadHoldStore.State.RESERVED);
-        assertThat(reservation.selection(Role.TARGET).selectedSnapshot()).isNotEqualTo(reservation.selection(Role.BEFORE).selectedSnapshot());
+                .containsOnly(RetainedReadHoldState.RESERVED);
+        assertThat(reservation.selection(RetainedReadRole.TARGET).selectedSnapshot()).isNotEqualTo(reservation.selection(RetainedReadRole.BEFORE).selectedSnapshot());
 
         // The original owner lost its response after the real SDK persisted the tag.
         // A new store instance still sees uncertainty, not HELD, and retries the same owner.
-        assertThat(store.begin(scope, Role.TARGET)).isEqualTo(MaterializationRetainedReadHoldStore.State.ACQUIRING);
-        var prior = provider.pin(target.source(), scope.tenant(), target.snapshot(), scope.pinOwner(Role.TARGET));
+        assertThat(store.begin(scope, RetainedReadRole.TARGET)).isEqualTo(RetainedReadHoldState.ACQUIRING);
+        var prior = provider.pin(target.source(), scope.tenant(), target.snapshot(), scope.pinOwner(RetainedReadRole.TARGET));
         var recoveredStore = new JdbcMaterializationRetainedReadHolds(fixture.db());
-        assertThat(recoveredStore.find(scope.attempt()).orElseThrow().states().get(Role.TARGET))
-                .isEqualTo(MaterializationRetainedReadHoldStore.State.ACQUIRING);
+        assertThat(recoveredStore.find(scope.attempt()).orElseThrow().states().get(RetainedReadRole.TARGET))
+                .isEqualTo(RetainedReadHoldState.ACQUIRING);
         var recovered = new CoordinatorRetainedReadHolds(fixture.registry(), recoveredStore);
-        assertThat(recovered.acquire(scope, Role.TARGET).pin()).isEqualTo(prior);
-        assertThat(recovered.acquire(scope, Role.TARGET).pin()).isEqualTo(prior);
-        var retainedBefore = recovered.acquire(scope, Role.BEFORE);
-        var retainedBase = recovered.acquire(scope, Role.BASE_PHYSICAL);
-        assertThat(retainedBase.selectedSnapshot()).isEqualTo(reservation.selection(Role.BASE_PHYSICAL).selectedSnapshot());
+        assertThat(recovered.acquire(scope, RetainedReadRole.TARGET).pin()).isEqualTo(prior);
+        assertThat(recovered.acquire(scope, RetainedReadRole.TARGET).pin()).isEqualTo(prior);
+        var retainedBefore = recovered.acquire(scope, RetainedReadRole.BEFORE);
+        var retainedBase = recovered.acquire(scope, RetainedReadRole.BASE_PHYSICAL);
+        assertThat(retainedBase.selectedSnapshot()).isEqualTo(reservation.selection(RetainedReadRole.BASE_PHYSICAL).selectedSnapshot());
         assertThat(fixture.sdk().loadTable(TableIdentifier.of(base.source().schema(), base.source().table()))
                 .currentSnapshot().snapshotId()).isNotEqualTo(retainedBase.selectedSnapshot());
         assertThat(recoveredStore.find(scope.attempt()).orElseThrow().states().values())
-                .containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
+                .containsOnly(RetainedReadHoldState.HELD);
         assertThat(retainedBefore.pin().pinOwner()).isNotEqualTo(prior.pinOwner());
 
         // A timeout does not authorize ordinary source release. The original role
         // owners and the original physical base must also survive expiry.
         var repository = new JdbcMaterializationRepository(fixture.db());
         assertThat(new JdbcExecutionAnchorStore(fixture.db()).yield(anchor)).isTrue();
-        assertThatThrownBy(() -> recovered.acquire(scope, Role.TARGET)).hasMessageContaining("begin retained read");
+        assertThatThrownBy(() -> recovered.acquire(scope, RetainedReadRole.TARGET)).hasMessageContaining("begin retained read");
         assertThat(recoveredStore.find(scope.attempt()).orElseThrow().states().values())
-                .containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
+                .containsOnly(RetainedReadHoldState.HELD);
         dropLogicalObject(repository, published);
         Instant now = Instant.now().plus(Duration.ofDays(1));
         var sweeper = new SourcePinSweeper(repository, new CoordinatorSourceSnapshotPinner(fixture.registry()), () -> now);
@@ -104,29 +106,29 @@ final class MaterializationRetainedReadHoldFixture {
         provider.unpin(base);
         verifyLegacyReaderAndGc(fixture, repository, published, next, now);
 
-        for (var role : Role.values()) {
+        for (var role : RetainedReadRole.values()) {
             var selected = reservation.selection(role);
             var actual = provider.resolveExactSnapshot(selected.expectedPin(scope));
             assertThat(actual.snapshotId().orElseThrow()).isEqualTo(selected.selectedSnapshot());
             assertThat(actual.sourceIdentity()).isEqualTo(selected.sourceIdentity());
         }
         assertThat(recoveredStore.find(scope.attempt()).orElseThrow().states().values())
-                .containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
+                .containsOnly(RetainedReadHoldState.HELD);
     }
 
     private static void verifyNewerBaseCannotReplacePublication(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
             Generation published, IcebergMaterializationSourceProvider provider, CoordinatorRetainedReadHolds edge,
             JdbcMaterializationRetainedReadHolds store, MaterializationRetainedReadHolds original) throws Exception {
-        var source = original.selection(Role.BASE_PHYSICAL).source();
+        var source = original.selection(RetainedReadRole.BASE_PHYSICAL).source();
         var table = fixture.sdk().loadTable(TableIdentifier.of(source.schema(), source.table()));
         table.newAppend().appendFile(AffectedKeyInsertReadFenceIntegrationTest.aggregateFile(table, "later", 1, 99)).commit();
         var latest = fixture.selected(source.schema(), source.table());
         var latestToken = provider.describeExactSelected(source, original.scope().tenant(), latest,
-                original.selection(Role.BASE_PHYSICAL).snapshot().policyFingerprint());
-        var latestBase = edge.capture(original.scope(), Role.BASE_PHYSICAL, source, latestToken, latest);
-        assertThat(latestBase.selectedSnapshot()).isNotEqualTo(original.selection(Role.BASE_PHYSICAL).selectedSnapshot());
+                original.selection(RetainedReadRole.BASE_PHYSICAL).snapshot().policyFingerprint());
+        var latestBase = edge.capture(original.scope(), RetainedReadRole.BASE_PHYSICAL, source, latestToken, latest);
+        assertThat(latestBase.selectedSnapshot()).isNotEqualTo(original.selection(RetainedReadRole.BASE_PHYSICAL).selectedSnapshot());
         var newer = new MaterializationRetainedReadHolds(original.scope(), List.of(
-                original.selection(Role.TARGET), original.selection(Role.BEFORE), latestBase));
+                original.selection(RetainedReadRole.TARGET), original.selection(RetainedReadRole.BEFORE), latestBase));
         assertThatThrownBy(() -> edge.reserve(newer)).hasMessageContaining("reserve retained read holds");
         assertThat(store.find(original.scope().attempt())).isEmpty();
         var reader = new JdbcMaterializationRepository(fixture.db()).findReaderPins(published.id());
@@ -141,8 +143,8 @@ final class MaterializationRetainedReadHoldFixture {
             var first = concurrent.submit(() -> store.reserve(reservation));
             var second = concurrent.submit(() -> new JdbcMaterializationRetainedReadHolds(fixture.db()).reserve(reservation));
             assertThat(java.util.List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS)))
-                    .containsExactlyInAnyOrder(MaterializationRetainedReadHoldStore.Outcome.RESERVED,
-                            MaterializationRetainedReadHoldStore.Outcome.REPLAYED);
+                    .containsExactlyInAnyOrder(RetainedReadHoldOutcome.RESERVED,
+                            RetainedReadHoldOutcome.REPLAYED);
         } finally {
             concurrent.shutdownNow();
         }

@@ -11,9 +11,9 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
@@ -36,7 +36,7 @@ public final class IcebergReservedWritePlan {
             throw new IllegalArgumentException("Reserved Iceberg objects require the private SDK JDBC catalog cohort");
         }
         String provider = URI.create(tableRoot).getScheme();
-        CatalogObjectScope.object(provider, properties.get("warehouse"), tableRoot);
+        StorageObjectScope.object(provider, properties.get("warehouse"), tableRoot);
         var storage = switch (provider) {
             case "s3" -> StorageType.S3;
             case "oss" -> StorageType.OSS;
@@ -94,9 +94,9 @@ public final class IcebergReservedWritePlan {
         if (!"DELETE".equals(handle.writeMode())) requireExactOperation(handle);
     }
 
-    static Operation requireExactOperation(IcebergOutputTableHandle handle) {
-        var operation = Operation.require(handle.writeMode(), handle.baseSnapshotId());
-        if (operation == Operation.WHOLE_TABLE_OVERWRITE
+    static IcebergPublicationOperation requireExactOperation(IcebergOutputTableHandle handle) {
+        var operation = IcebergPublicationOperation.require(handle.writeMode(), handle.baseSnapshotId());
+        if (operation == IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE
                 && (handle.overwriteScope() != IcebergOverwriteScope.WHOLE_TABLE
                     || org.apache.iceberg.PartitionSpecParser.fromJson(IcebergTableHandleFactory.parseSchema(handle),
                             handle.partitionSpecJson()).isPartitioned())) {
@@ -107,7 +107,7 @@ public final class IcebergReservedWritePlan {
     }
 
     private static void requireOutput(ObjectLocation location, String root, String objectUri) {
-        String relative = CatalogObjectScope.object(location.profile().type().name().toLowerCase(Locale.ROOT),
+        String relative = StorageObjectScope.object(location.profile().type().name().toLowerCase(Locale.ROOT),
                 root, objectUri).substring(root.length() + 1);
         if (!(relative.startsWith("data/") && relative.endsWith(".parquet"))
                 && !(relative.startsWith("metadata/") && (relative.endsWith(".avro")

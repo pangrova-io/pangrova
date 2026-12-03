@@ -18,7 +18,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 
 /** Original externally owned version receipts for one registration. The list makes no claim of SDK closure. */
 @Internal
@@ -50,7 +50,7 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
         var scope = objects.get(0).namespaceId();
         if (!Sha256Digests.isSha256Hex(scope)) throw new IllegalArgumentException("Invalid external storage scope");
         for (var object : objects) {
-            String uri = CatalogObjectScope.object("s3", root, object.uri());
+            String uri = StorageObjectScope.object("s3", root, object.uri());
             if (Utf8Order.compareUnsigned(prior, uri) >= 0 || !scope.equals(object.namespaceId())) {
                 throw new IllegalArgumentException("External Lance objects require one scope and unique sorted paths");
             }
@@ -61,6 +61,12 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
             }
         }
         if (!selected) throw new IllegalArgumentException("External Lance manifest lacks its original digest");
+    }
+
+    /** Returns the immutable original object inventory. */
+    @Override
+    public List<Receipt> objects() {
+        return List.copyOf(objects);
     }
 
     static ExactObjectRevision revision(Receipt object) {

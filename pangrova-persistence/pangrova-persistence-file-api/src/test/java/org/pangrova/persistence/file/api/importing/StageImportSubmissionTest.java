@@ -1,6 +1,6 @@
 package org.pangrova.persistence.file.api.importing;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.file.StageSourceSelection;

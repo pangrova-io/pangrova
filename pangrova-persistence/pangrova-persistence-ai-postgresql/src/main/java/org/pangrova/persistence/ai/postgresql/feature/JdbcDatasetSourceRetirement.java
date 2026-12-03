@@ -1,11 +1,11 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 
 import java.sql.Connection;
@@ -31,12 +31,13 @@ final class JdbcDatasetSourceRetirement {
 
     private JdbcDatasetSourceRetirement() {}
 
-    private record Receipt(SourceReleaseClaim claim, PinState state) {}
+    private record Receipt(SourceReleaseClaim claim, TrainingDatasetPinState state) {}
 
     static List<SourceReleaseClaim> claim(Connection connection, Key key, Instant now) throws SQLException {
         Version version = require(connection, key, true);
-        if (version.state() != State.RETIRING || version.definition().retentionUntil().isAfter(now)
-                || version.pinState() == PinState.ABSENT || version.pinState() == PinState.RELEASED) {
+        if (version.state() != TrainingDatasetState.RETIRING || version.definition().retentionUntil().isAfter(now)
+                || version.pinState() == TrainingDatasetPinState.ABSENT
+                    || version.pinState() == TrainingDatasetPinState.RELEASED) {
             return List.of();
         }
         var members = JdbcDatasetSourceHolds.find(connection, key);
@@ -62,7 +63,7 @@ final class JdbcDatasetSourceRetirement {
         if (claims.isEmpty()) {
             throw new IllegalStateException("Dataset releasing aggregate has no pending source member");
         }
-        if (version.pinState() != PinState.RELEASING) {
+        if (version.pinState() != TrainingDatasetPinState.RELEASING) {
             try (var statement = connection.prepareStatement(
                     "UPDATE training_dataset_lifecycle SET pin_state='RELEASING',updated_at=?" + WHERE_KEY)) {
                 setInstant(statement, 1, now);
@@ -96,7 +97,8 @@ final class JdbcDatasetSourceRetirement {
 
     private static SourceReleaseClaim openClaim(Connection connection, Key key, SourceHoldStatus member, Instant now)
             throws SQLException {
-        var action = member.state() == PinState.PINNED ? ReleaseAction.UNPIN_CONFIRMED : ReleaseAction.REVOKE_UNCERTAIN;
+        var action = member.state() == TrainingDatasetPinState.PINNED ? TrainingDatasetReleaseAction.UNPIN_CONFIRMED
+                : TrainingDatasetReleaseAction.REVOKE_UNCERTAIN;
         var claim = new SourceReleaseClaim(key, member.hold(), UUID.randomUUID(), action, now);
         try (var statement = connection.prepareStatement("UPDATE " + MEMBERS + " SET pin_state='RELEASING',"
                 + "release_action=?,release_claim_id=?,release_claimed_at=?" + WHERE_KEY
@@ -125,22 +127,24 @@ final class JdbcDatasetSourceRetirement {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
                     var member = bySource.get(rows.getString("source_id"));
-                    var state = PinState.valueOf(rows.getString("pin_state"));
+                    var state = TrainingDatasetPinState.valueOf(rows.getString("pin_state"));
                     if (member == null || state != member.state()
                             || !member.hold().owner().equals(rows.getString("pin_owner"))) {
                         throw new IllegalStateException("Dataset source member changed during release");
                     }
-                    if (state != PinState.RELEASING && state != PinState.RELEASED) {
+                    if (state != TrainingDatasetPinState.RELEASING && state != TrainingDatasetPinState.RELEASED) {
                         continue;
                     }
                     var action = rows.getString("release_action");
                     var id = rows.getObject("release_claim_id", UUID.class);
                     var claimed = getInstant(rows, "release_claimed_at");
                     if (action == null || id == null || claimed == null
-                            || (state == PinState.RELEASED) != (getInstant(rows, "release_ack_at") != null)) {
+                            || (state == TrainingDatasetPinState.RELEASED) != (getInstant(rows, "release_ack_at")
+                                != null)) {
                         throw new IllegalStateException("Dataset release lacks its durable exact member claim");
                     }
-                    var claim = new SourceReleaseClaim(key, member.hold(), id, ReleaseAction.valueOf(action), claimed);
+                    var claim = new SourceReleaseClaim(key, member.hold(), id,
+                        TrainingDatasetReleaseAction.valueOf(action), claimed);
                     receipts.put(member.hold().source().id(), new Receipt(claim, state));
                 }
             }
@@ -163,10 +167,10 @@ final class JdbcDatasetSourceRetirement {
         if (receipt == null || !receipt.claim().equals(claim)) {
             throw new IllegalStateException("Dataset release differs from its exact durable claim");
         }
-        if (receipt.state() == PinState.RELEASED) {
+        if (receipt.state() == TrainingDatasetPinState.RELEASED) {
             return version;
         }
-        if (version.state() != State.RETIRING || version.pinState() != PinState.RELEASING
+        if (version.state() != TrainingDatasetState.RETIRING || version.pinState() != TrainingDatasetPinState.RELEASING
                 || canonicalInstant(now).isBefore(claim.claimedAt())) {
             throw new IllegalStateException("Dataset member has no current release claim");
         }
@@ -212,7 +216,7 @@ final class JdbcDatasetSourceRetirement {
 
     static Version begin(Connection connection, Key key, Instant now) throws SQLException {
         Version version = require(connection, key, true);
-        if (version.state() == State.RETIRING || version.state() == State.RETIRED) {
+        if (version.state() == TrainingDatasetState.RETIRING || version.state() == TrainingDatasetState.RETIRED) {
             return version;
         }
         try (var statement = connection.prepareStatement(

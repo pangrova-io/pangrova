@@ -41,8 +41,10 @@ record CatalogMetadataPlan<T>(String sql, Schema schema, BiFunction<ResultCursor
     }
 
     /** Connector native relations declare their own actual schema, not a fabricated cross-format one. */
-    enum ConnectorSchema implements Schema {
-        INSTANCE;
+    static final class ConnectorSchema implements Schema {
+        static final ConnectorSchema INSTANCE = new ConnectorSchema();
+
+        private ConnectorSchema() {}
 
         @Override
         public void validate(List<ColumnDescriptor> columns) {

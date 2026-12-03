@@ -1,11 +1,11 @@
 package org.pangrova.connector.api.materialization;
 
+import org.pangrova.connector.api.enums.AffectedKeyScalarType;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.time.LocalDate;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -22,39 +22,8 @@ public record AffectedKeyMembership(List<Field> fields, List<Key> keys) {
     private static final int MAX_KEYS = 16_384;
     private static final long MAX_CANONICAL_BYTES = 8L * 1024 * 1024;
 
-    /** Canonical scalar text is deliberately not executable SQL. */
-    public enum ScalarType {
-        BOOLEAN, INTEGER, LONG, STRING, DATE;
-
-        void requireCanonical(String text) {
-            if (text == null) return;
-            try {
-                String canonical = switch (this) {
-                    case BOOLEAN -> {
-                        if (!text.equals("true") && !text.equals("false")) {
-                            throw new IllegalArgumentException("Invalid boolean key");
-                        }
-                        yield text;
-                    }
-                    case INTEGER -> Integer.toString(Integer.parseInt(text));
-                    case LONG -> Long.toString(Long.parseLong(text));
-                    case STRING -> {
-                        if (!StandardCharsets.UTF_8.newEncoder().canEncode(text) || text.indexOf(0) >= 0) {
-                            throw new IllegalArgumentException("Invalid UTF-8 scalar key");
-                        }
-                        yield text;
-                    }
-                    case DATE -> LocalDate.parse(text).toString();
-                };
-                if (!canonical.equals(text)) throw new IllegalArgumentException("Non-canonical key value");
-            } catch (RuntimeException invalid) {
-                throw new IllegalArgumentException("Invalid canonical affected-key scalar", invalid);
-            }
-        }
-    }
-
     /** Stable format field identity and source column. */
-    public record Field(int id, String name, ScalarType type) {
+    public record Field(int id, String name, AffectedKeyScalarType type) {
         public Field {
             if (id <= 0 || name == null || name.isBlank() || name.indexOf(0) >= 0
                     || !StandardCharsets.UTF_8.newEncoder().canEncode(name)) {

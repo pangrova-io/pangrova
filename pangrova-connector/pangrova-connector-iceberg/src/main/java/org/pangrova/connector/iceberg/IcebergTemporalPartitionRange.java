@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergTemporalPartitionKind;
 import java.util.List;
 import java.util.Map;
 
@@ -13,30 +14,30 @@ import org.apache.iceberg.transforms.Transform;
 import org.apache.iceberg.transforms.Transforms;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 
 /** Proves a typed temporal half-open interval is exactly a union of known transform partitions. */
 final class IcebergTemporalPartitionRange {
-    enum Kind { DATE, TIMESTAMP }
 
     private IcebergTemporalPartitionRange() { }
 
-    static Kind requireAligned(Table table, Types.NestedField source, Map<PartitionOperator, Object> bounds) {
+    static IcebergTemporalPartitionKind requireAligned(Table table, Types.NestedField source,
+            Map<PartitionPredicateOperator, Object> bounds) {
         var partitions = table.spec().fields().stream()
                 .filter(field -> field.sourceId() == source.fieldId()).toList();
         if (partitions.size() != 1 || bounds.size() != 2) throw invalid();
         var partition = partitions.get(0);
-        var lower = bounds.get(PartitionOperator.GREATER_THAN_OR_EQUAL);
-        var upper = bounds.get(PartitionOperator.LESS_THAN);
+        var lower = bounds.get(PartitionPredicateOperator.GREATER_THAN_OR_EQUAL);
+        var upper = bounds.get(PartitionPredicateOperator.LESS_THAN);
         if (source.type().typeId() == Type.TypeID.DATE && lower instanceof Integer first
                 && upper instanceof Integer last) {
             requireDate(table, source, partition, first, last);
-            return Kind.DATE;
+            return IcebergTemporalPartitionKind.DATE;
         }
         if (source.type() instanceof Types.TimestampType timestamp && !timestamp.shouldAdjustToUTC()
                 && lower instanceof Long first && upper instanceof Long last) {
             requireTimestamp(table, source, partition, first, last);
-            return Kind.TIMESTAMP;
+            return IcebergTemporalPartitionKind.TIMESTAMP;
         }
         throw invalid();
     }

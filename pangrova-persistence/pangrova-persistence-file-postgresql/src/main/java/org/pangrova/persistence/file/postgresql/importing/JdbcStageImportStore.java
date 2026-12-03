@@ -1,9 +1,10 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.exception.FileStorageException;
@@ -406,7 +407,7 @@ public final class JdbcStageImportStore implements StageImportStore {
             if (!row.originNonce().equals(admission.nonceHash())) {
                 // A replacement Worker cannot continue a predecessor's multipart upload or claim its version.
                 // It may only establish exact abort after the predecessor's physical owner actually drained.
-                if (resolution.disposition() != ManagedBlobStorage.MultipartDisposition.ABORTED) throw denied();
+                if (resolution.disposition() != ManagedMultipartDisposition.ABORTED) throw denied();
                 try (var query = connection.prepareStatement("""
                         SELECT 1 FROM stage_import_copy_admissions WHERE nonce_sha256=? AND import_id=?
                             AND source_sha256=? AND closed_result_sha256 IS NOT NULL

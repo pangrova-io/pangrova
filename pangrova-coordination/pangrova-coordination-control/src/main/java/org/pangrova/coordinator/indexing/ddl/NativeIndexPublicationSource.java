@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.ddl;
 
+import org.pangrova.coordinator.enums.NativeIndexReplacementKind;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.enums.GenerationJobState;
@@ -67,8 +68,8 @@ final class NativeIndexPublicationSource {
 
     private static NativeIndexReplacementSource requireReplacementProof(
             Optional<NativeSourceIdentity> proof, boolean sameSnapshot) {
-        var kind = sameSnapshot ? NativeIndexReplacementSource.Kind.SELECTED_SNAPSHOT
-                : NativeIndexReplacementSource.Kind.PHYSICAL_OWNER;
+        var kind = sameSnapshot ? NativeIndexReplacementKind.SELECTED_SNAPSHOT
+                : NativeIndexReplacementKind.PHYSICAL_OWNER;
         return new NativeIndexReplacementSource(kind, proof.orElseThrow(() -> new IllegalStateException(
                 "Original Native publication has no physical owner proof; explicit rebuild required")));
     }

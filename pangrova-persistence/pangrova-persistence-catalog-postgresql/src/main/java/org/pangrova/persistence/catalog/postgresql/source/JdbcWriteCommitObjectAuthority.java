@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
@@ -188,7 +189,7 @@ public final class JdbcWriteCommitObjectAuthority {
                         uri -> security.sdk().verify(intent, declaration, plan, uri)));
         var authority = bind(owner, plan);
         for (var record : adopted) {
-            if (record.state() == CatalogWriteObjectReservation.State.ACKNOWLEDGED) {
+            if (record.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
                 recover.verify(authority, record.slot());
             }
         }

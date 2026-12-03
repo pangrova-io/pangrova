@@ -1,6 +1,7 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -12,7 +13,7 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePhase;
+import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
@@ -63,7 +64,7 @@ class StageImportSourceProgressPostgresTest {
         jobs.discover(id, source, owner);
         jobs.discover(id, other, owner);
         var manifest = jobs.sealDiscovery(id, owner).manifest().orElseThrow();
-        assertThat(observe(jobs, id).phase()).isEqualTo(SourcePhase.DISCOVERED);
+        assertThat(observe(jobs, id).phase()).isEqualTo(StoredStageSourcePhase.DISCOVERED);
         store.seal(manifest, USER, owner);
         var request = verificationRequest(store, manifest, owner, "source-outcome");
         var receipt = new StageImportManifest.CopyReceipt(source.sha256(),
@@ -71,20 +72,20 @@ class StageImportSourceProgressPostgresTest {
                 BACKEND, "image/png");
         store.prepare(request, receipt, USER, owner);
         assertThat(observe(jobs, id)).isEqualTo(new StageImportJobStore.SourceObservation(
-                0, source.relativePath(), SourcePhase.PREPARED, source.sha256(), 5L, null, null, null));
+                0, source.relativePath(), StoredStageSourcePhase.PREPARED, source.sha256(), 5L, null, null, null));
 
         current.verified = true;
         store.verify(request, new StageImportManifest.VerifiedCopy(receipt, "pangrova-blob://v2/"
                 + receipt.object().tenantScope() + "/" + "a".repeat(64) + "/" + receipt.object().checksum()),
                 USER, owner);
         assertThat(observe(jobs, id)).isEqualTo(new StageImportJobStore.SourceObservation(0, source.relativePath(),
-                SourcePhase.VERIFIED, source.sha256(), 5L, receipt.object().checksum(), receipt.mimeType(), null));
+                StoredStageSourcePhase.VERIFIED, source.sha256(), 5L, receipt.object().checksum(), receipt.mimeType(), null));
         current.joined = true;
         store.join(request, new byte[]{1}, true, USER, owner);
-        assertThat(observe(jobs, id).phase()).isEqualTo(SourcePhase.JOINED);
+        assertThat(observe(jobs, id).phase()).isEqualTo(StoredStageSourcePhase.JOINED);
         var second = jobs.sources(id, "tenant", "alice", 1, 1).orElseThrow();
         assertThat(second.sources()).containsExactly(new StageImportJobStore.SourceObservation(
-                1, other.relativePath(), SourcePhase.DISCOVERED, other.sha256(), 6L, null, null, null));
+                1, other.relativePath(), StoredStageSourcePhase.DISCOVERED, other.sha256(), 6L, null, null, null));
         var otherRequest = verificationRequest(store, manifest, owner, "other-outcome", other.sha256());
         var otherReceipt = new StageImportManifest.CopyReceipt(other.sha256(),
                 new BlobObjectId(Sha256Digests.sha256Hex("tenant"), "d".repeat(64), other.sizeBytes()),
@@ -95,7 +96,7 @@ class StageImportSourceProgressPostgresTest {
                 USER, owner);
         store.join(otherRequest, new byte[]{2}, true, USER, owner);
         assertThat(jobs.sources(id, "tenant", "alice", 1, 1).orElseThrow().sources().get(0).phase())
-                .isEqualTo(SourcePhase.JOINED);
+                .isEqualTo(StoredStageSourcePhase.JOINED);
         assertThat(store.read(id, manifest.sha256(), USER, owner).joinedSources())
                 .containsExactlyInAnyOrder(source.sha256(), other.sha256());
         var binding = new StageImportStore.StageWriteIntent("child-observed", destination.tableId(), "catalog",
@@ -108,16 +109,16 @@ class StageImportSourceProgressPostgresTest {
         current.committed = true;
         store.publish(id, manifest.sha256(), publication, USER, owner);
         // Accepted storage may be ahead of public terminal reconciliation; report conservatively.
-        assertThat(observe(jobs, id).phase()).isEqualTo(SourcePhase.JOINED);
-        jobs.finish(id, StageImportJobStore.Terminal.PUBLISHED, owner);
+        assertThat(observe(jobs, id).phase()).isEqualTo(StoredStageSourcePhase.JOINED);
+        jobs.finish(id, StageImportTerminal.PUBLISHED, owner);
         assertThat(anchors.yield(owner)).isTrue();
         var finished = jobs.sources(id, "tenant", "alice", 0, 1).orElseThrow();
-        assertThat(finished.job().terminal()).contains(StageImportJobStore.Terminal.PUBLISHED);
+        assertThat(finished.job().terminal()).contains(StageImportTerminal.PUBLISHED);
         assertThat(finished.sources().get(0)).isEqualTo(new StageImportJobStore.SourceObservation(0,
-                source.relativePath(), SourcePhase.PUBLISHED, source.sha256(), 5L,
+                source.relativePath(), StoredStageSourcePhase.PUBLISHED, source.sha256(), 5L,
                 receipt.object().checksum(), receipt.mimeType(), null));
         assertThat(jobs.sources(id, "tenant", "alice", 1, 1).orElseThrow().sources()).containsExactly(
-                new StageImportJobStore.SourceObservation(1, other.relativePath(), SourcePhase.PUBLISHED,
+                new StageImportJobStore.SourceObservation(1, other.relativePath(), StoredStageSourcePhase.PUBLISHED,
                         other.sha256(), 6L, otherReceipt.object().checksum(), otherReceipt.mimeType(), null));
     }
 
@@ -149,7 +150,7 @@ class StageImportSourceProgressPostgresTest {
         var observed = jobs.sources(id, "tenant", "alice", 0, 1).orElseThrow();
         assertThat(observed.job().manifest()).contains(manifest);
         assertThat(observed.sources()).containsExactly(new StageImportJobStore.SourceObservation(
-                0, source.relativePath(), SourcePhase.DISCOVERED, source.sha256(), source.sizeBytes(), null, null, null));
+                0, source.relativePath(), StoredStageSourcePhase.DISCOVERED, source.sha256(), source.sizeBytes(), null, null, null));
         // The rejected transaction did not prevent the exact legitimate original seal.
         assertThat(store.seal(manifest, USER, owner).manifest()).isEqualTo(manifest);
         assertThat(jobs.sources(id, "tenant", "alice", 0, 1).orElseThrow().sources())

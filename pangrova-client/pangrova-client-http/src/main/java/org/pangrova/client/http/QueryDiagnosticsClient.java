@@ -1,5 +1,8 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.enums.QueryProfileSource;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -31,11 +34,6 @@ public final class QueryDiagnosticsClient {
             .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private static final ObjectReader PROFILE_READER = profileReader();
 
-    /** Explicit source of a diagnostic profile, not a proof of a live owner or result grant. */
-    public enum ProfileSource {
-        CURRENT_COORDINATOR, DURABLE_HISTORY
-    }
-
     private final EndpointSelector routing;
     private final RetryableHttpExecutor executor;
     private final RestResponseHandler responses;
@@ -59,11 +57,11 @@ public final class QueryDiagnosticsClient {
     }
 
     /** Reads the selected query's retained profile from the explicitly requested diagnostic source. */
-    public QueryProfileSnapshot profile(String queryId, ProfileSource source) {
+    public QueryProfileSnapshot profile(String queryId, QueryProfileSource source) {
         String id = QueryHistoryStatus.requireQueryId(queryId);
         Objects.requireNonNull(source, "Profile source");
         String path = "/v1/query/profile/" + UriComponents.encode(id) + "/json";
-        if (source == ProfileSource.DURABLE_HISTORY) path += "?history=true";
+        if (source == QueryProfileSource.DURABLE_HISTORY) path += "?history=true";
         byte[] body = read(path, MAX_PROFILE_BYTES, "Query profile", JSON).body();
         try {
             return new QueryProfileSnapshot(PROFILE_READER.readTree(body), id, source);
@@ -94,7 +92,7 @@ public final class QueryDiagnosticsClient {
                 .timeout(timeout).GET().header("Accept", accept);
         headers.accept(builder);
         var response = executor.executeBounded(routing.bind(selected, builder.build()),
-                maxBytes, BoundedHttpExchange.Purpose.QUERY_DIAGNOSTICS);
+                maxBytes, HttpExchangePurpose.QUERY_DIAGNOSTICS);
         responses.checkBounded(response);
         if (response.statusCode() != HttpStatusCodes.OK) {
             throw invalid(response.statusCode(), operation);

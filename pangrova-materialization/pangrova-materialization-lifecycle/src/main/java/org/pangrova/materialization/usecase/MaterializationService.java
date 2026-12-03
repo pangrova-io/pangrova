@@ -1,5 +1,8 @@
 package org.pangrova.materialization.usecase;
 
+import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -76,7 +79,7 @@ public final class MaterializationService {
 
     /** Creates an object and publishes its first generation. */
     public MaterializationOutcome create(CreateMaterialization command) {
-        return create(command, definitionIntent(command, AttemptCommandIntent.DefinitionOperation.CREATE));
+        return create(command, definitionIntent(command, MaterializationDefinitionOperation.CREATE));
     }
 
     private MaterializationOutcome create(CreateMaterialization command, AttemptCommandIntent.Definition intent) {
@@ -91,7 +94,7 @@ public final class MaterializationService {
                 return replay(unchanged, header);
             }
             var attempt = (AttemptCommandReceipt) original;
-            attempt.requireIntent(AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION);
+            attempt.requireIntent(MaterializationAttemptAdmission.CREATED, TriggerKind.CREATION);
             if (attempt.publication().isPresent()) {
                 ports.authorizer().requireRead(command.object(), command.requester());
                 return replay(attempt, header);
@@ -174,22 +177,22 @@ public final class MaterializationService {
             throw MaterializationException.requestRejected(
                     "OR REPLACE and IF NOT EXISTS are mutually exclusive");
         }
-        var intent = definitionIntent(command, AttemptCommandIntent.DefinitionOperation.CREATE_OR_REPLACE);
+        var intent = definitionIntent(command, MaterializationDefinitionOperation.CREATE_OR_REPLACE);
         Optional<AttemptCommandReceipt> receipt = ports.repository().findAttemptCommand(
                 command.object().tenant(), command.commandId());
         if (receipt.isPresent()) {
             var original = receipt.orElseThrow();
             var header = commandHeader(original, command.object(), command.requester());
             original.requireInvocation(intent);
-            if (original.admission() == AttemptCommandReceipt.Admission.CREATED) {
-                original.requireIntent(AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION);
+            if (original.admission() == MaterializationAttemptAdmission.CREATED) {
+                original.requireIntent(MaterializationAttemptAdmission.CREATED, TriggerKind.CREATION);
                 if (original.publication().isPresent()) {
                     ports.authorizer().requireRead(command.object(), command.requester());
                     return replay(original, header);
                 }
                 return resumeCreate(command, intent);
             }
-            original.requireIntent(AttemptCommandReceipt.Admission.REDEFINED, TriggerKind.REPAIR);
+            original.requireIntent(MaterializationAttemptAdmission.REDEFINED, TriggerKind.REPAIR);
             if (original.publication().isPresent()) {
                 ports.authorizer().requireManage(command.object(), command.requester(), MaterializationAction.ALTER);
                 return replay(original, header);
@@ -276,7 +279,7 @@ public final class MaterializationService {
                 return replay(unchanged, header);
             }
             var attempt = (AttemptCommandReceipt) original;
-            attempt.requireIntent(AttemptCommandReceipt.Admission.RESERVED, TriggerKind.REPAIR);
+            attempt.requireIntent(MaterializationAttemptAdmission.RESERVED, TriggerKind.REPAIR);
             if (attempt.publication().isPresent()) {
                 if (!attempt.publication().orElseThrow().modeConfigurationApplied()) {
                     throw MaterializationException.evidenceMismatch(
@@ -399,7 +402,7 @@ public final class MaterializationService {
         }
         if (receipt.isPresent()) {
             var original = receipt.orElseThrow();
-            original.requireIntent(AttemptCommandReceipt.Admission.RESERVED, command.trigger());
+            original.requireIntent(MaterializationAttemptAdmission.RESERVED, command.trigger());
             original.requireScope(header, command.requester());
             original.requireInvocation(intent);
             if (original.publication().isPresent()) {
@@ -476,17 +479,17 @@ public final class MaterializationService {
     /** Suspends automatic refresh and preserves the published generation. */
     public void suspend(SuspendMaterialization command) {
         controlSchedule(command.object(), command.requester(), command.commandId(),
-                SchedulingPauseCommand.Action.SUSPEND);
+                SchedulePauseAction.SUSPEND);
     }
 
     /** Resumes automatic refresh without changing the published generation. */
     public void resume(ResumeMaterialization command) {
         controlSchedule(command.object(), command.requester(), command.commandId(),
-                SchedulingPauseCommand.Action.RESUME);
+                SchedulePauseAction.RESUME);
     }
 
     private void controlSchedule(MaterializationId object, Principal requester, CommandId commandId,
-            SchedulingPauseCommand.Action action) {
+            SchedulePauseAction action) {
         var header = requireAlterable(object, requester);
         ports.repository().controlSchedule(new SchedulingPauseCommand(object, header.incarnation(), action,
                 requester, commandId));
@@ -533,7 +536,7 @@ public final class MaterializationService {
     }
 
     private AttemptCommandIntent.Definition definitionIntent(CreateMaterialization command,
-            AttemptCommandIntent.DefinitionOperation operation) {
+            MaterializationDefinitionOperation operation) {
         return new AttemptCommandIntent.Definition(operation, command.kind(),
                 definitions.canonicalDefinitionSql(command.definitionSql()), command.definer(), command.definerGroups(),
                 command.securityMode(), command.refreshMode(), command.incrementalStrategy(), command.targetLag(),

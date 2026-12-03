@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -33,13 +34,13 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
             WHERE h.catalog_name=? AND h.catalog_incarnation=? AND h.catalog_revision=? AND h.tenant_id=?
               AND h.branch='main' AND h.snapshot_id>0
             """;
-    private final DataSource db;
+    private final Connections connections;
     private final SourceCatalogDeployment deployment;
     private final JdbcPaimonRetainedPublications retained;
 
     public JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment) {
-        this.db = db;
-        this.deployment = deployment;
+        this.connections = Objects.requireNonNull(db, "db")::getConnection;
+        this.deployment = Objects.requireNonNull(deployment, "deployment");
         this.retained = new JdbcPaimonRetainedPublications(db);
     }
 
@@ -90,12 +91,16 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
         sql.setString(4, tenant);
     }
 
+    @FunctionalInterface private interface Connections {
+        Connection open() throws SQLException;
+    }
+
     @FunctionalInterface private interface Observation<T> {
         T read(Connection c, SourceCatalogDeclaration catalog) throws SQLException;
     }
 
     private <T> T read(String tenant, Observation<T> operation) {
-        try (var c = db.getConnection()) {
+        try (var c = connections.open()) {
             c.setAutoCommit(false);
             try {
                 JdbcCatalogWriteGuard.requireCatalog(c, tenant, deployment);

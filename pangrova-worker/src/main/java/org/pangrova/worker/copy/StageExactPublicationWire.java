@@ -1,5 +1,6 @@
 package org.pangrova.worker.copy;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -47,7 +48,7 @@ final class StageExactPublicationWire {
                 value.backendSha256(), value.mimeType());
         var reservation = new StageExactPublication.Reservation(candidate.publicationId(), content,
                 StageExactPublication.publicationPath(candidate.publicationId(), content), candidate.target(),
-                StageExactPublication.TransferKind.MULTIPART);
+                StageTransferKind.MULTIPART);
         var plan = new StageExactMultipartPublication.Plan(reservation.target().sizeBytes(), state.partBytes(),
                 state.partCount());
         return new StageExactMultipartPublication.State(reservation, plan, Optional.ofNullable(state.uploadId())

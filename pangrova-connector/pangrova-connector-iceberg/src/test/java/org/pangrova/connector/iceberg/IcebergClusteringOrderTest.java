@@ -6,7 +6,7 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
 import org.pangrova.connector.api.enums.ClusteringMode;
 
 import java.util.ArrayList;
@@ -47,9 +47,9 @@ class IcebergClusteringOrderTest {
             var ns = org.apache.iceberg.catalog.Namespace.of("db");
             catalog.createNamespace(ns);
             var table = catalog.createTable(org.apache.iceberg.catalog.TableIdentifier.of(ns, "typed"), schema, spec);
-            var terms = List.of(new PartitionTerm("key", LiteralKind.NULL, ""),
-                    new PartitionTerm("day", LiteralKind.DATE, "2025-01-02"),
-                    new PartitionTerm("quantity", LiteralKind.DECIMAL, "-4.00"));
+            var terms = List.of(new PartitionTerm("key", PartitionLiteralKind.NULL, ""),
+                    new PartitionTerm("day", PartitionLiteralKind.DATE, "2025-01-02"),
+                    new PartitionTerm("quantity", PartitionLiteralKind.DECIMAL, "-4.00"));
             String token = IcebergReclusterScope.bind(table, "rev1", terms);
             assertThat(IcebergReclusterScope.current("rev1", token)).isTrue();
             assertThat(IcebergReclusterScope.current("rev2", token)).isFalse();
@@ -59,9 +59,9 @@ class IcebergClusteringOrderTest {
             assertThatThrownBy(() -> IcebergReclusterScope.bind(table, "rev1", List.of(terms.get(0), terms.get(0))))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> IcebergReclusterScope.bind(table, "rev1",
-                    List.of(new PartitionTerm("other", LiteralKind.INTEGER, "2")))).isInstanceOf(IllegalArgumentException.class);
+                    List.of(new PartitionTerm("other", PartitionLiteralKind.INTEGER, "2")))).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> IcebergReclusterScope.bind(table, "rev1",
-                    List.of(new PartitionTerm("day", LiteralKind.STRING, "2025-01-02")))).isInstanceOf(IllegalArgumentException.class);
+                    List.of(new PartitionTerm("day", PartitionLiteralKind.STRING, "2025-01-02")))).isInstanceOf(IllegalArgumentException.class);
         }
     }
 

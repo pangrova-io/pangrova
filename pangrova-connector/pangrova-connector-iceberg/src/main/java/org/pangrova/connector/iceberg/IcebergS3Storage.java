@@ -6,7 +6,7 @@ import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.s3.object.S3SdkClients;
 
@@ -115,15 +115,15 @@ final class IcebergS3Storage implements DelegateFileIO {
     }
 
     static String requireObject(String warehouse, String path) {
-        return CatalogObjectScope.object("s3", warehouse, path);
+        return StorageObjectScope.object("s3", warehouse, path);
     }
 
     static String requireDirectory(String warehouse, String path) {
-        return CatalogObjectScope.directory("s3", warehouse, path);
+        return StorageObjectScope.directory("s3", warehouse, path);
     }
 
     private static URI canonical(String location) {
-        return CatalogObjectScope.canonical("s3", location);
+        return StorageObjectScope.canonical("s3", location);
     }
 
     private static String required(Map<String, String> properties, String key) {

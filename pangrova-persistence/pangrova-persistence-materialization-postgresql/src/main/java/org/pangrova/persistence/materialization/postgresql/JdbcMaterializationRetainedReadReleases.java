@@ -4,7 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.materialization.RetainedReadRelease;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore;
 
@@ -54,11 +54,11 @@ public final class JdbcMaterializationRetainedReadReleases implements Materializ
                     statement.setString(4, after.map(value -> value.role().name()).orElse(null));
                     statement.setInt(5, limit);
                 }, row -> new PendingMember(new AttemptId(row.getObject(1, UUID.class)),
-                        Role.valueOf(row.getString(2)))));
+                        RetainedReadRole.valueOf(row.getString(2)))));
     }
 
     @Override
-    public Intent begin(AttemptId attempt, Role role) {
+    public Intent begin(AttemptId attempt, RetainedReadRole role) {
         Objects.requireNonNull(attempt, "attempt");
         Objects.requireNonNull(role, "role");
         return sql.inTransaction("begin retained read release", connection -> {
@@ -148,7 +148,8 @@ public final class JdbcMaterializationRetainedReadReleases implements Materializ
                 .orElseThrow(JdbcMaterializationRetainedReadReleases::conflict).reservation();
     }
 
-    private static Optional<Intent> read(Connection connection, MaterializationRetainedReadHolds original, Role role)
+    private static Optional<Intent> read(Connection connection, MaterializationRetainedReadHolds original,
+            RetainedReadRole role)
             throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT intent_id,terminal_event_id,state,observed_metadata_location

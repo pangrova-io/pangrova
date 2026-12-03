@@ -25,12 +25,12 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
@@ -179,7 +179,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         var definition = new Definition(key, first.source(), relation.outputNames(),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema), NOW.plusSeconds(60),
                 SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("candidate")).id(),
-                ReadStrategy.SNAPSHOT, catalogSha);
+                TrainingDatasetReadStrategy.SNAPSHOT, catalogSha);
         var a = new DatasetSourceHold(first.source(), catalogSha, first.selection().sourceIdentity(), definition.pinOwner());
         var b = new DatasetSourceHold(second.source(), catalogSha, second.selection().sourceIdentity(),
                 SnapshotPinOwner.forTrainingDataset(DatasetSourceHold.ownerDigest(
@@ -224,7 +224,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         assertThat(fence.sourceCount()).isEqualTo(2);
         assertThat(fence.requireSource(a.source().id()).sourceIdentity()).isEqualTo(a.readIdentity());
         assertThat(fence.requireSource(b.source().id()).sourceIdentity()).isEqualTo(b.readIdentity());
-        assertThat(pinned.state()).isEqualTo(State.PUBLISHING);
+        assertThat(pinned.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
         var planning = inspectLockedCandidate(db, store, key, intent, context, relation, registry, provider);
         requireCoverage(planning, a, b);
         requireManifestVector(definition, persisted, intent, a, b, planning.manifestSha256());
@@ -274,7 +274,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         assertThatThrownBy(() -> store.markSnapshotPublished(key,
                 new SnapshotPublication(planning.manifestSha256(), a.readIdentity(), NOW), intent, NOW))
                 .hasStackTraceContaining("multi-source reads not qualified");
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.PUBLISHING);
+        assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHING);
         retireMembers(store, key, provider, first, second, a, b);
     }
 
@@ -291,12 +291,12 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         provider.unpinRetainedSnapshot("lake", "raw", "a", a.source().snapshot(),
                 SnapshotPinOwner.fromId(a.owner()), first.identity());
         store.acknowledgeSourceRelease(claims.get(0), expired);
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.RETIRING);
+        assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRING);
         assertThat(store.claimSourceReleases(key, expired)).containsExactly(claims.get(1));
         provider.unpinRetainedSnapshot("lake", "raw", "b", b.source().snapshot(),
                 SnapshotPinOwner.fromId(b.owner()), second.identity());
         store.acknowledgeSourceRelease(claims.get(1), expired);
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+        assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
     }
 
     private static DatasetRetainedSourceAuthority.CandidatePlan inspectLockedCandidate(DataSource db,
@@ -415,7 +415,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
                         source.location(), source.schemaFingerprint()));
         assertThat(restarted.sourceHolds(key)).isEqualTo(durable);
         var reloaded = restarted.find(key).orElseThrow();
-        assertThat(reloaded.pinState()).isEqualTo(PinState.PINNED);
+        assertThat(reloaded.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
         var rejectedOwners = new ArrayList<DatasetSourceHold>();
         assertThatThrownBy(() -> DatasetRetainedSourceAuthority.pinnedFence(reloaded, logical,
                 restarted.sourceHolds(key), relation, hold -> {
@@ -459,7 +459,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
                 List.of(enrolled.get(0)))).isInstanceOf(IllegalArgumentException.class);
         var wrongOwner = new DatasetSourceHold(b.source(), b.catalogSha256(), b.readIdentity(), "wrong-owner");
         assertThatThrownBy(() -> DatasetRetainedSourceAuthority.validate(candidate, persisted,
-                List.of(enrolled.get(0), new SourceHoldStatus(wrongOwner, PinState.ABSENT))))
+                List.of(enrolled.get(0), new SourceHoldStatus(wrongOwner, TrainingDatasetPinState.ABSENT))))
                 .hasMessageContaining("canonical owner");
     }
 
@@ -482,7 +482,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         var definition = new Definition(key, first.source(), relation.outputNames(),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema), NOW.plusSeconds(60),
                 SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(name)).id(),
-                ReadStrategy.SNAPSHOT, SHA);
+                TrainingDatasetReadStrategy.SNAPSHOT, SHA);
         var hold = new DatasetSourceHold(first.source(), SHA,
                 first.selection().sourceIdentity(), definition.pinOwner());
         var logical = logical(key, Map.of(first.source().id(), first.source().snapshot()), relation, SINGLE_SQL);
@@ -507,7 +507,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         var published = store.markSnapshotPublished(key,
                 new SnapshotPublication(fingerprint, hold.readIdentity(), NOW), intent, NOW);
         DatasetVersionDescriptionFixture.verify(db, store, registry, context, key,
-                State.PUBLISHED, List.of(first.source()));
+                TrainingDatasetState.PUBLISHED, List.of(first.source()));
         var members = store.sourceHolds(key);
         assertThat(members).hasSize(1);
         assertThatThrownBy(() -> DatasetRetainedSourceAuthority.pinnedFence(published, persisted,
@@ -526,7 +526,7 @@ class DatasetRetainedSourceAuthorityIntegrationTest extends ContainerTestBase {
         provider.unpinRetainedSnapshot("lake", "raw", "a", hold.source().snapshot(),
                 SnapshotPinOwner.fromId(release.hold().owner()), first.identity());
         store.acknowledgeSourceRelease(release, expired);
-        assertThat(store.finishRetirement(key, expired).state()).isEqualTo(State.RETIRED);
+        assertThat(store.finishRetirement(key, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
     }
 
     record Selected(Source source, TableIdentity identity, ConnectorReadSelection selection, String table) {}

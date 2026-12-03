@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
@@ -320,11 +321,11 @@ public final class StageImportJobService implements AutoCloseable {
         var state = imports.seal(manifest, identity, owner);
         if (state.published().isPresent()) {
             if (!publicImportEnabled()) throw new IllegalStateException("Private Stage has no qualified publication");
-            finish(job, StageImportJobStore.Terminal.PUBLISHED, owner);
+            finish(job, StageImportTerminal.PUBLISHED, owner);
             return true;
         }
         if (state.aborted()) {
-            finish(job, StageImportJobStore.Terminal.ABORTED, owner);
+            finish(job, StageImportTerminal.ABORTED, owner);
             return true;
         }
         preparation.recoverPredecessors(manifest, identity, owner);
@@ -335,7 +336,7 @@ public final class StageImportJobService implements AutoCloseable {
             } else {
                 // Existing exact reservations remain retained; no governed upload cleanup or physical release.
                 imports.abort(id, manifest.sha256(), identity, owner);
-                finish(job, StageImportJobStore.Terminal.ABORTED, owner);
+                finish(job, StageImportTerminal.ABORTED, owner);
             }
             return true;
         }
@@ -379,7 +380,7 @@ public final class StageImportJobService implements AutoCloseable {
     private void advanceDiscovery(StageImportJobStore.Job job, UserIdentity identity, ExecutionAnchor owner) {
         UUID id = job.submission().importId();
         if (job.cancelRequested()) {
-            finish(job, StageImportJobStore.Terminal.ABORTED, owner);
+            finish(job, StageImportTerminal.ABORTED, owner);
             return;
         }
         var seen = new HashSet<String>();
@@ -422,11 +423,11 @@ public final class StageImportJobService implements AutoCloseable {
         if (published.isPresent()) {
             imports.publish(state.manifest().importId(), state.manifest().sha256(), published.orElseThrow(),
                     current(job.submission()), owner);
-            finish(job, StageImportJobStore.Terminal.PUBLISHED, owner);
+            finish(job, StageImportTerminal.PUBLISHED, owner);
         } else if (child.terminalFailure(binding)) {
             // V160 independently requires actual unpublished terminal and physical drain.
             imports.abort(state.manifest().importId(), state.manifest().sha256(), current(job.submission()), owner);
-            finish(job, StageImportJobStore.Terminal.ABORTED, owner);
+            finish(job, StageImportTerminal.ABORTED, owner);
         }
     }
 
@@ -441,15 +442,15 @@ public final class StageImportJobService implements AutoCloseable {
             if (publication.isPresent()) {
                 imports.publish(state.manifest().importId(), state.manifest().sha256(),
                         publication.orElseThrow(), current(job.submission()), owner);
-                finish(job, StageImportJobStore.Terminal.PUBLISHED, owner);
+                finish(job, StageImportTerminal.PUBLISHED, owner);
                 return;
             }
         }
         imports.abort(state.manifest().importId(), state.manifest().sha256(), identity, owner);
-        finish(job, StageImportJobStore.Terminal.ABORTED, owner);
+        finish(job, StageImportTerminal.ABORTED, owner);
     }
 
-    private void finish(StageImportJobStore.Job job, StageImportJobStore.Terminal terminal, ExecutionAnchor owner) {
+    private void finish(StageImportJobStore.Job job, StageImportTerminal terminal, ExecutionAnchor owner) {
         jobs.finish(job.submission().importId(), terminal, owner);
         ownership.release(owner);
     }
@@ -481,7 +482,7 @@ public final class StageImportJobService implements AutoCloseable {
     }
 
     private void requireQualifiedTerminal(StageImportJobStore.Job job) {
-        if (!publicImportEnabled() && job.terminal().filter(value -> value == StageImportJobStore.Terminal.PUBLISHED)
+        if (!publicImportEnabled() && job.terminal().filter(value -> value == StageImportTerminal.PUBLISHED)
                 .isPresent()) {
             throw new IllegalStateException("Private Stage has no qualified publication");
         }
@@ -501,7 +502,7 @@ public final class StageImportJobService implements AutoCloseable {
                 ? "CANCEL_REQUESTED" : job.childSubmissionStarted() ? "WRITING"
                 : job.manifest().isPresent() ? "PREPARING" : "DISCOVERING");
         String failure = job.terminal().isPresent() ? job.failureCode() : null;
-        if (job.terminal().filter(value -> value == StageImportJobStore.Terminal.ABORTED).isPresent()
+        if (job.terminal().filter(value -> value == StageImportTerminal.ABORTED).isPresent()
                 && !job.cancelRequested()) {
             state = "FAILED";
             if (failure == null) failure = "STAGE_CHILD_WRITE_FAILED";

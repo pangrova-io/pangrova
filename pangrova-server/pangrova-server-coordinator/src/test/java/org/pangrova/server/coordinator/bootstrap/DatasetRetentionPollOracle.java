@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.coordinator.feature.TrainingDatasetRetentionMaintenance;
@@ -73,7 +74,7 @@ final class DatasetRetentionPollOracle {
             if (before == 244) requireIndexedPagePlan(db, manifest);
             due = due.plusSeconds(1);
         }
-        assertThat(restarted.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetLifecycleStore.State.RETIRED);
+        assertThat(restarted.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
         assertThat(poll(restarted, jobs, manifest, due, storage)).isFalse();
         assertThat(digests(db)).isEqualTo(518);
     }

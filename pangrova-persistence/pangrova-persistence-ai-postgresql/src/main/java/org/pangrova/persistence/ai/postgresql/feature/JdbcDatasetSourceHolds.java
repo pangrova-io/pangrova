@@ -10,10 +10,10 @@ import java.util.function.Consumer;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.WHERE_KEY;
@@ -69,7 +69,8 @@ final class JdbcDatasetSourceHolds {
                             rows.getString("source_location"), rows.getString("source_schema_fingerprint"));
                     var hold = new DatasetSourceHold(source, rows.getString("source_catalog_sha256"),
                             rows.getString("source_identity"), rows.getString("pin_owner"));
-                    members.add(new SourceHoldStatus(hold, PinState.valueOf(rows.getString("pin_state"))));
+                    members.add(new SourceHoldStatus(hold,
+                        TrainingDatasetPinState.valueOf(rows.getString("pin_state"))));
                 }
                 if (members.isEmpty()) throw new IllegalStateException("Dataset has no enrolled source holds");
                 return List.copyOf(members);
@@ -116,14 +117,16 @@ final class JdbcDatasetSourceHolds {
         var version = require(connection, key, true);
         requireIntent(version, intent);
         requireUnexpired(version, now);
-        if (version.state() != State.PUBLISHING) throw new IllegalStateException("Dataset is not publishing");
+        if (version.state() != TrainingDatasetState.PUBLISHING) throw new
+                IllegalStateException("Dataset is not publishing");
         var members = find(connection, key);
         var member = exact(members, hold);
-        if (member.state() == PinState.PINNED) return version;
-        if (member.state() != PinState.INTENDED) throw new IllegalStateException("Dataset member has no pin intent");
+        if (member.state() == TrainingDatasetPinState.PINNED) return version;
+        if (member.state() != TrainingDatasetPinState.INTENDED) throw new
+                IllegalStateException("Dataset member has no pin intent");
         effect.accept(member.hold());
-        transition(connection, key, member, PinState.PINNED);
-        if (find(connection, key).stream().allMatch(row -> row.state() == PinState.PINNED)) {
+        transition(connection, key, member, TrainingDatasetPinState.PINNED);
+        if (find(connection, key).stream().allMatch(row -> row.state() == TrainingDatasetPinState.PINNED)) {
             confirmParent(connection, key, now);
         }
         return require(connection, key, false);
@@ -134,7 +137,7 @@ final class JdbcDatasetSourceHolds {
                 .orElseThrow(() -> new IllegalStateException("Dataset retained member identity differs"));
     }
 
-    private static void transition(Connection connection, Key key, SourceHoldStatus from, PinState to)
+    private static void transition(Connection connection, Key key, SourceHoldStatus from, TrainingDatasetPinState to)
             throws SQLException {
         try (var query = connection.prepareStatement("UPDATE " + TABLE + " SET pin_state=? " + WHERE_KEY
                 + " AND pin_owner=? AND source_id=? AND pin_state=?")) {

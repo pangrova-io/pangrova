@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -51,7 +52,7 @@ public record IcebergIssuedWrite(byte[] canonicalSeal, SourceCatalogDeployment d
         text(tenant);
         text(schema);
         text(table);
-        CatalogObjectScope.object(provider == StorageType.S3 ? "s3" : "oss", scope.tableRoot(),
+        StorageObjectScope.object(provider == StorageType.S3 ? "s3" : "oss", scope.tableRoot(),
                 scope.tableRoot() + "/data/attempt-" + generation(seal) + ".parquet");
     }
 

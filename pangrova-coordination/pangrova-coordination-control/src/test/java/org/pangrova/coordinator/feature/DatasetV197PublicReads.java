@@ -2,7 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.flywaydb.core.Flyway;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
@@ -76,8 +76,8 @@ final class DatasetV197PublicReads {
         }
         assertThat(reads.reconcileRetiredSnapshotReads(32, now)).isEqualTo(2);
         assertThat(ids.stream().map(id -> reads.findRead("tenant-a", id).orElseThrow().state()).toList())
-                .containsExactly(ReadState.DRAINED, ReadState.PREPARING, ReadState.CLOSING,
-                        ReadState.DRAINED, ReadState.ACTIVE, ReadState.CLOSING);
+                .containsExactly(TrainingDatasetReadState.DRAINED, TrainingDatasetReadState.PREPARING, TrainingDatasetReadState.CLOSING,
+                        TrainingDatasetReadState.DRAINED, TrainingDatasetReadState.ACTIVE, TrainingDatasetReadState.CLOSING);
         assertThat(reads.reconcileRetiredSnapshotReads(32, now)).isZero();
     }
 

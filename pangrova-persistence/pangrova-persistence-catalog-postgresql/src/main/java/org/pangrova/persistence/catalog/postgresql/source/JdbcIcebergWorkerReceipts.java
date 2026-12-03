@@ -5,7 +5,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 
@@ -49,7 +49,7 @@ final class JdbcIcebergWorkerReceipts {
     private static List<Worker> originalWorkers(Connection c, WriteCommitEntry intent,
             CatalogWriteObjectReservation.Plan plan, Consumer<String> requireUri) throws SQLException {
         var fragments = recognizedOriginal(intent);
-        var operation = Operation.require(intent.writeMode(), intent.baseSnapshotId());
+        var operation = IcebergPublicationOperation.require(intent.writeMode(), intent.baseSnapshotId());
         String handle = IcebergIssuedWrite.originalOutputHandleSha256(intent.writeOutputBinding());
         var result = new ArrayList<Worker>(fragments.size());
         var tasks = new HashSet<String>();

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Objects;
@@ -93,7 +94,7 @@ final class JdbcStageExactMultipartPublication implements StageExactMultipartPub
         var plan = StageExactMultipartPublication.Plan.of(content.object().size());
         String path = StageExactPublication.publicationPath(freshId, content);
         var reservation = new StageExactPublication.Reservation(freshId, content, path,
-                destination.exactTarget(path, plan.sizeBytes()), StageExactPublication.TransferKind.MULTIPART);
+                destination.exactTarget(path, plan.sizeBytes()), StageTransferKind.MULTIPART);
         return new Proposed(new StageExactMultipartPublication.State(reservation, plan, Optional.empty(), 0,
                 Optional.empty()), null);
     }
@@ -246,7 +247,7 @@ final class JdbcStageExactMultipartPublication implements StageExactMultipartPub
     private void requireOwner(Connection connection, StageImportStore.State state, String nonce,
             StageExactPublication.Reservation reservation) throws SQLException {
         var manifest = requireScope(reservation.content(), state);
-        if (reservation.transferKind() != StageExactPublication.TransferKind.MULTIPART
+        if (reservation.transferKind() != StageTransferKind.MULTIPART
                 || !reservation.relativePath().equals(StageExactPublication.publicationPath(
                         reservation.publicationId(), reservation.content()))
                 || !JdbcStageCopyEvidence.prepared(state, request.sourceSha256())

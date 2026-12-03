@@ -1,5 +1,10 @@
 package org.pangrova.ai.control.feature;
 
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 
@@ -27,18 +32,9 @@ public interface TrainingDatasetLifecycleStore {
     String ORDER_VERSION = "artifact-manifest-order-v1";
     int MAX_INDEX_PAGE_OBJECTS = 256;
 
-    enum ReadStrategy { SNAPSHOT, MATERIALIZED }
-
-    enum State { DEFINED, PUBLISHING, PUBLISHED, FAILED, RETIRING, RETIRED }
-
-    enum PinState { ABSENT, INTENDED, PINNED, RELEASING, RELEASED }
-
-    /** Retrying a revocation of an uncertain acquisition must never become a confirmed unpin. */
-    enum ReleaseAction { UNPIN_CONFIRMED, REVOKE_UNCERTAIN }
-
     /** Immutable per-source release admission; returned only after all durable read/export fences drain. */
     record SourceReleaseClaim(Key key, DatasetSourceHold hold, java.util.UUID claimId,
-                              ReleaseAction action, Instant claimedAt) {
+                              TrainingDatasetReleaseAction action, Instant claimedAt) {
         public SourceReleaseClaim {
             Objects.requireNonNull(key);
             Objects.requireNonNull(hold);
@@ -47,8 +43,6 @@ public interface TrainingDatasetLifecycleStore {
             Objects.requireNonNull(claimedAt);
         }
     }
-
-    enum ReadState { PREPARING, ACTIVE, CLOSING, DRAINED }
 
     record Key(TrainingDatasetId id, long version) {
         public Key {
@@ -73,11 +67,13 @@ public interface TrainingDatasetLifecycleStore {
 
     record Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                       String outputSchemaSha256, Instant retentionUntil, String pinOwner,
-                      ReadStrategy strategy, String sourceCatalogSha256, boolean privateSingletonQualification,
+                      TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
+                          privateSingletonQualification,
                       boolean publicSnapshotVector) {
         public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                 String outputSchemaSha256, Instant retentionUntil, String pinOwner,
-                ReadStrategy strategy, String sourceCatalogSha256, boolean privateSingletonQualification) {
+                TrainingDatasetReadStrategy strategy, String sourceCatalogSha256, boolean
+                    privateSingletonQualification) {
             this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
                     strategy, sourceCatalogSha256, privateSingletonQualification, false);
         }
@@ -85,7 +81,7 @@ public interface TrainingDatasetLifecycleStore {
         /** Preserves existing ordinary and multi-member definitions without inferring a private singleton. */
         public Definition(Key key, Source source, List<String> columns, String outputSchemaBase64,
                 String outputSchemaSha256, Instant retentionUntil, String pinOwner,
-                ReadStrategy strategy, String sourceCatalogSha256) {
+                TrainingDatasetReadStrategy strategy, String sourceCatalogSha256) {
             this(key, source, columns, outputSchemaBase64, outputSchemaSha256, retentionUntil, pinOwner,
                     strategy, sourceCatalogSha256, false);
         }
@@ -105,10 +101,11 @@ public interface TrainingDatasetLifecycleStore {
             requireText(pinOwner, "pin owner");
             Objects.requireNonNull(strategy);
             requireDigest(sourceCatalogSha256);
-            if (publicSnapshotVector && (privateSingletonQualification || strategy != ReadStrategy.SNAPSHOT)) {
+            if (publicSnapshotVector && (privateSingletonQualification
+                || strategy != TrainingDatasetReadStrategy.SNAPSHOT)) {
                 throw new IllegalArgumentException("Public source vectors require ordinary SNAPSHOT definitions");
             }
-            if (privateSingletonQualification && (strategy != ReadStrategy.SNAPSHOT
+            if (privateSingletonQualification && (strategy != TrainingDatasetReadStrategy.SNAPSHOT
                     || !"PAIMON".equals(source.format()))) {
                 throw new IllegalArgumentException(
                         "Private singleton qualification requires retained Paimon snapshot metadata");
@@ -170,7 +167,7 @@ public interface TrainingDatasetLifecycleStore {
     /** Canonical logical reference identity; format-specific physical manifests stay separate. */
     static String snapshotManifestSha256(Definition definition, TrainingDatasetVersion version,
             String principal, String authorizationSha256, String sourceReadIdentity) {
-        if (definition.strategy() != ReadStrategy.SNAPSHOT || definition.privateSingletonQualification()
+        if (definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || definition.privateSingletonQualification()
                 || !definition.key().equals(new Key(version.id(), version.version()))
                 || !version.sourceSnapshots().equals(
                         java.util.Map.of(definition.source().id(), definition.source().snapshot()))) {
@@ -219,7 +216,7 @@ public interface TrainingDatasetLifecycleStore {
 
     private static String memberManifest(Definition definition, TrainingDatasetVersion version,
             Intent intent, String authorizationSha256, List<DatasetSourceHold> holds) {
-        if (definition.strategy() != ReadStrategy.SNAPSHOT
+        if (definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
                 || !definition.key().equals(new Key(version.id(), version.version()))
                 || !version.ownerPrincipal().equals(intent.principal())
                 || !Sha256Digests.matchesSha256(version.normalizedPlan(), version.normalizedPlanSha256())) {
@@ -252,9 +249,11 @@ public interface TrainingDatasetLifecycleStore {
         return java.util.HexFormat.of().formatHex(digest.digest());
     }
 
-    record Version(Definition definition, State state, PinState pinState, Optional<Intent> intent,
+    record Version(Definition definition, TrainingDatasetState state, TrainingDatasetPinState pinState,
+            Optional<Intent> intent,
                    Optional<Export> export, Optional<Published> published, Optional<SnapshotPublication> snapshot) {
-        public Version(Definition definition, State state, PinState pinState, Optional<Intent> intent,
+        public Version(Definition definition, TrainingDatasetState state, TrainingDatasetPinState pinState,
+                Optional<Intent> intent,
                 Optional<Export> export, Optional<Published> published) {
             this(definition, state, pinState, intent, export, published, Optional.empty());
         }
@@ -266,22 +265,23 @@ public interface TrainingDatasetLifecycleStore {
             Objects.requireNonNull(export);
             Objects.requireNonNull(published);
             Objects.requireNonNull(snapshot);
-            boolean reference = definition.strategy() == ReadStrategy.SNAPSHOT;
-            if (definition.privateSingletonQualification() && (state == State.PUBLISHED
+            boolean reference = definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT;
+            if (definition.privateSingletonQualification() && (state == TrainingDatasetState.PUBLISHED
                     || export.isPresent() || published.isPresent() || snapshot.isPresent())) {
                 throw new IllegalArgumentException("Private singleton qualification has no public publication");
             }
             if ((reference && (export.isPresent() || published.isPresent())) || (!reference && snapshot.isPresent())) {
                 throw new IllegalArgumentException("Dataset publication differs from its read strategy");
             }
-            if (state == State.PUBLISHED && (pinState != PinState.PINNED || intent.isEmpty()
+            if (state == TrainingDatasetState.PUBLISHED && (pinState != TrainingDatasetPinState.PINNED
+                || intent.isEmpty()
                     || (reference ? snapshot.isEmpty() : export.isEmpty() || published.isEmpty()))) {
                 throw new IllegalArgumentException("Published Training Dataset authority is incomplete");
             }
         }
 
         public Optional<String> readManifestSha256() {
-            return definition.strategy() == ReadStrategy.SNAPSHOT
+            return definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT
                     ? snapshot.map(SnapshotPublication::manifestSha256) : published.map(Published::manifestSha256);
         }
     }
@@ -289,18 +289,18 @@ public interface TrainingDatasetLifecycleStore {
     record ReadRequest(Key key, String manifestSha256, String principal, String readId,
                        Long start, Long stop, List<String> columns, String workerId,
                        String workerIncarnation, String ownerId, String ownerIncarnation,
-                       long ownerFence, Instant expiresAt, ReadStrategy strategy) {
+                       long ownerFence, Instant expiresAt, TrainingDatasetReadStrategy strategy) {
         public ReadRequest(Key key, String manifestSha256, String principal, String readId, long start, long stop,
                 List<String> columns, String workerId, String workerIncarnation, String ownerId,
                 String ownerIncarnation, long ownerFence, Instant expiresAt) {
             this(key, manifestSha256, principal, readId, start, stop, columns, workerId, workerIncarnation,
-                    ownerId, ownerIncarnation, ownerFence, expiresAt, ReadStrategy.MATERIALIZED);
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, TrainingDatasetReadStrategy.MATERIALIZED);
         }
 
         public static ReadRequest snapshot(Key key, String manifestSha256, String principal, String readId,
                 List<String> columns, String ownerId, String ownerIncarnation, long ownerFence, Instant expiresAt) {
             return new ReadRequest(key, manifestSha256, principal, readId, null, null, columns, null, null,
-                    ownerId, ownerIncarnation, ownerFence, expiresAt, ReadStrategy.SNAPSHOT);
+                    ownerId, ownerIncarnation, ownerFence, expiresAt, TrainingDatasetReadStrategy.SNAPSHOT);
         }
         public ReadRequest {
             Objects.requireNonNull(key);
@@ -308,7 +308,7 @@ public interface TrainingDatasetLifecycleStore {
             requireText(principal, "read principal");
             requireText(readId, "read id");
             Objects.requireNonNull(strategy);
-            if (strategy == ReadStrategy.MATERIALIZED) {
+            if (strategy == TrainingDatasetReadStrategy.MATERIALIZED) {
                 requireText(workerId, "worker id");
                 requireText(workerIncarnation, "worker incarnation");
                 if (start == null || stop == null || start < 0 || stop < start) {
@@ -328,10 +328,10 @@ public interface TrainingDatasetLifecycleStore {
         }
     }
 
-    record ReadLease(ReadRequest request, String generation, ReadState state) {
+    record ReadLease(ReadRequest request, String generation, TrainingDatasetReadState state) {
         public ReadLease {
             Objects.requireNonNull(request);
-            if (request.strategy() == ReadStrategy.MATERIALIZED) {
+            if (request.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
                 requireText(generation, "generation");
             } else if (generation != null) {
                 throw new IllegalArgumentException("Snapshot read has no artifact generation");
@@ -344,7 +344,7 @@ public interface TrainingDatasetLifecycleStore {
     Version createWithSources(TrainingDatasetVersion version, Definition definition,
             List<DatasetSourceHold> holds, boolean ifNotExists, Instant now);
 
-    record SourceHoldStatus(DatasetSourceHold hold, PinState state) {
+    record SourceHoldStatus(DatasetSourceHold hold, TrainingDatasetPinState state) {
         public SourceHoldStatus {
             Objects.requireNonNull(hold);
             Objects.requireNonNull(state);
@@ -362,10 +362,11 @@ public interface TrainingDatasetLifecycleStore {
             Objects.requireNonNull(logical);
             members = List.copyOf(members);
             requireDigest(manifestSha256);
-            if (version.state() != State.PUBLISHING || version.definition().strategy() != ReadStrategy.SNAPSHOT
-                    || version.pinState() != PinState.PINNED || version.intent().isEmpty()
+            if (version.state() != TrainingDatasetState.PUBLISHING
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                    || version.pinState() != TrainingDatasetPinState.PINNED || version.intent().isEmpty()
                     || version.snapshot().isPresent() || !version.definition().qualifiesMemberCount(members.size())
-                    || members.stream().anyMatch(member -> member.state() != PinState.PINNED)) {
+                    || members.stream().anyMatch(member -> member.state() != TrainingDatasetPinState.PINNED)) {
                 throw new IllegalStateException("Dataset planning requires every confirmed source hold");
             }
             var holds = members.stream().map(SourceHoldStatus::hold).toList();

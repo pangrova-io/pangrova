@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.dynamictable.DurableDynamicTableResolver;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
@@ -80,7 +81,7 @@ final class SuspendedPublicationFixture {
             assertThat(old.rewriteCandidates()).hasSize(kind(mode) == MaterializationKind.MATERIALIZED_VIEW ? 1 : 0);
             old.assertPinned(generation);
 
-            repo.controlSchedule(AtomicPauseFixture.command(header, SchedulingPauseCommand.Action.SUSPEND));
+            repo.controlSchedule(AtomicPauseFixture.command(header, SchedulePauseAction.SUSPEND));
             var suspended = repo.findObject(object).orElseThrow();
 
             long suspendedEpoch = writer.registryEpoch(object.tenant());
@@ -102,7 +103,7 @@ final class SuspendedPublicationFixture {
             }
             old.assertPinned(generation);
             MaterializationStatusFixture.suspendedView(fixture, generation, access, true);
-            repo.controlSchedule(AtomicPauseFixture.command(suspended, SchedulingPauseCommand.Action.RESUME));
+            repo.controlSchedule(AtomicPauseFixture.command(suspended, SchedulePauseAction.RESUME));
             assertThat(writer.registryEpoch(object.tenant())).isGreaterThan(suspendedEpoch);
             assertThat(reader.findPublished(object)).contains(active);
             MaterializationStatusFixture.suspendedView(fixture, generation, access, false);

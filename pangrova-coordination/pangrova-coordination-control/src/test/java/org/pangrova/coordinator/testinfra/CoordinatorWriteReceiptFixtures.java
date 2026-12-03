@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.testinfra;
 
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.persistence.streaming.postgresql.JdbcStreamOffsetStore;
@@ -72,7 +73,7 @@ public final class CoordinatorWriteReceiptFixtures {
         var positions = new java.util.LinkedHashMap<TopicPartitionOffset, CdcInitialPosition>();
         for (var extent : extents) {
             positions.put(new TopicPartitionOffset(extent.topic(), extent.partition()),
-                    new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST,
+                    new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST,
                             extent.beginOffset(), extent.endOffset(), extent.beginOffset()));
         }
         return new JdbcStreamOffsetStore(db).freezeObservedPositions(stream,

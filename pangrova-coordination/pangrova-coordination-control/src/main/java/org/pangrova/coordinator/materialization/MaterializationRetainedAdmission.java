@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.PlanAdmissionOutcome;
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
@@ -16,7 +18,7 @@ import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.refresh.RefreshContext;
 import org.pangrova.materialization.extension.MaterializationExtensionRegistry;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -124,11 +126,11 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             return Optional.empty();
         }
         var original = recorded.orElseThrow();
-        var selection = original.reservation().selection(Role.TARGET);
+        var selection = original.reservation().selection(RetainedReadRole.TARGET);
         if (request.retainedRead().filter(original.reservation()::equals).isEmpty()
                 || original.reservation().scope().kind() != RefreshKind.FULL
-                || original.states().get(Role.TARGET)
-                        != MaterializationRetainedReadHoldStore.State.HELD
+                || original.states().get(RetainedReadRole.TARGET)
+                        != RetainedReadHoldState.HELD
                 || !selection.expectedPin(original.reservation().scope()).equals(held)) {
             throw MaterializationException.capabilityUnavailable("FULL source differs from its original held target");
         }
@@ -179,12 +181,12 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         if (request.retainedRead().filter(original.reservation()::equals).isEmpty()
                 || original.reservation().scope().kind() != kind
                 || original.states().values().stream().anyMatch(state ->
-                        state != MaterializationRetainedReadHoldStore.State.HELD)) {
+                        state != RetainedReadHoldState.HELD)) {
             throw MaterializationException.capabilityUnavailable(
                     "Connector interval retained read set is not fully held");
         }
         var reservation = original.reservation();
-        var target = reservation.selection(Role.TARGET).expectedPin(reservation.scope());
+        var target = reservation.selection(RetainedReadRole.TARGET).expectedPin(reservation.scope());
         var provider = catalogs.getCatalog(target.source().catalog())
                 .getMaterializationSourceProvider().orElseThrow();
         if (!"iceberg".equals(provider.connectorId())
@@ -266,7 +268,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                     MaterializationAdmissionEvidence.QualifiedInterval::evidence))) {
                 throw MaterializationException.fenceRejected("Original verified connector interval changed");
             }
-            if (runtime.store().admit(value) != MaterializationPlanAdmissionStore.Outcome.ADMITTED) {
+            if (runtime.store().admit(value) != PlanAdmissionOutcome.ADMITTED) {
                 throw MaterializationException.fenceRejected(
                         "Original materialization admission is history, not a new dispatch");
             }
@@ -292,7 +294,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         var plan = request.plan().orElseThrow();
         var proof = qualified.interval().orElseThrow().proof();
         var previous = base.orElseThrow();
-        var member = roleHolds.orElseThrow().selection(Role.TARGET);
+        var member = roleHolds.orElseThrow().selection(RetainedReadRole.TARGET);
         var key = member.readRelationKey().orElseThrow();
         var targetSession = session.withSourceIncrementalRanges(Map.of())
                 .withSourceSnapshots(Map.of(key, member.selectedSnapshot()));

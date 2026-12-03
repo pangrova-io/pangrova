@@ -1,5 +1,7 @@
 package org.pangrova.filesystem.s3.blob;
 
+import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
+import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import org.pangrova.filesystem.s3.transfer.S3MultipartAbort;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -54,7 +56,7 @@ final class S3ManagedMultipart {
 
     @FunctionalInterface
     interface Probe {
-        ManagedBlobStorage.PublicationPresence read() throws IOException;
+        ManagedPublicationPresence read() throws IOException;
     }
 
     void publish(BlobObjectId object, String backend, String key, Path draft, LongConsumer admission,
@@ -63,7 +65,7 @@ final class S3ManagedMultipart {
         if (object.size() <= 0 || object.size() > MAX_OBJECT_BYTES || Files.size(draft) != object.size()) {
             throw new IOException("Managed multipart object is outside the qualified size domain");
         }
-        if (probe.read() == ManagedBlobStorage.PublicationPresence.PRESENT) return;
+        if (probe.read() == ManagedPublicationPresence.PRESENT) return;
         admission.accept(0);
         // If initiation itself is ambiguous, no part was dispatched; backend incomplete-upload lifecycle owns
         // unacknowledged empty sessions. Acknowledged upload IDs must be retained before entering any part.
@@ -113,9 +115,9 @@ final class S3ManagedMultipart {
             completionKnown = true;
             String version = response.versionId();
             observer.resolved(new ManagedBlobStorage.MultipartResolution(handle,
-                    ManagedBlobStorage.MultipartDisposition.OWN_COMPLETED,
+                    ManagedMultipartDisposition.OWN_COMPLETED,
                     version == null || version.isBlank() || "null".equals(version) ? null : version));
-            if (probe.read() != ManagedBlobStorage.PublicationPresence.PRESENT) {
+            if (probe.read() != ManagedPublicationPresence.PRESENT) {
                 throw new IOException("Managed multipart completed without exact visible publication");
             }
         } catch (IOException | RuntimeException failure) {
@@ -127,13 +129,13 @@ final class S3ManagedMultipart {
                 boolean ambiguousCompletion = completionEntered
                         && (!(failure instanceof S3Exception s3) || s3.statusCode() >= HTTP_SERVER_ERROR);
                 if ((conditionalExisting || ambiguousCompletion)
-                        && probe.read() == ManagedBlobStorage.PublicationPresence.PRESENT) {
+                        && probe.read() == ManagedPublicationPresence.PRESENT) {
                     observer.resolved(new ManagedBlobStorage.MultipartResolution(handle,
-                            ManagedBlobStorage.MultipartDisposition.EXISTING, null));
+                            ManagedMultipartDisposition.EXISTING, null));
                     return;
                 }
                 observer.resolved(new ManagedBlobStorage.MultipartResolution(handle,
-                        ManagedBlobStorage.MultipartDisposition.ABORTED, null));
+                        ManagedMultipartDisposition.ABORTED, null));
             } catch (IOException | RuntimeException cleanupFailure) {
                 failure.addSuppressed(cleanupFailure);
             }

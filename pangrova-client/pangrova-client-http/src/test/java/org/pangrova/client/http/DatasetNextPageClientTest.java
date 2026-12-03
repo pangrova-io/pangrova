@@ -17,10 +17,10 @@ import org.pangrova.common.client.metadata.DatasetPage;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy;
+import org.pangrova.common.enums.DatasetReadCapability;
+import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.State;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -108,7 +108,7 @@ class DatasetNextPageClientTest {
     @Test
     void validatesProjectionAndExactPublishedMaterializationBeforeAnyExchange() throws Exception {
         var columns = new ArrayList<>(PROJECTION);
-        var status = status(State.PUBLISHED, ReadStrategy.MATERIALIZED, Instant.now().plusSeconds(60));
+        var status = status(DatasetVersionState.PUBLISHED, DatasetReadStrategy.MATERIALIZED, Instant.now().plusSeconds(60));
         var request = new DatasetRangeRequest(status, START, STOP, columns);
         columns.clear();
         assertThat(request.columns()).containsExactlyElementsOf(PROJECTION);
@@ -130,12 +130,12 @@ class DatasetNextPageClientTest {
         assertThatThrownBy(() -> new DatasetRangeRequest(status, START, STOP,
                 IntStream.range(0, 4097).mapToObj(Integer::toString).toList()))
                 .isInstanceOf(IllegalArgumentException.class);
-        for (var state : List.of(State.DEFINED, State.PUBLISHING, State.FAILED, State.RETIRING, State.RETIRED)) {
-            assertThatThrownBy(() -> new DatasetRangeRequest(status(state, ReadStrategy.MATERIALIZED,
+        for (var state : List.of(DatasetVersionState.DEFINED, DatasetVersionState.PUBLISHING, DatasetVersionState.FAILED, DatasetVersionState.RETIRING, DatasetVersionState.RETIRED)) {
+            assertThatThrownBy(() -> new DatasetRangeRequest(status(state, DatasetReadStrategy.MATERIALIZED,
                     Instant.now().plusSeconds(60)), START, STOP, PROJECTION))
                     .isInstanceOf(IllegalArgumentException.class);
         }
-        assertThatThrownBy(() -> new DatasetRangeRequest(status(State.PUBLISHED, ReadStrategy.SNAPSHOT,
+        assertThatThrownBy(() -> new DatasetRangeRequest(status(DatasetVersionState.PUBLISHED, DatasetReadStrategy.SNAPSHOT,
                 Instant.now().plusSeconds(60)), START, STOP, PROJECTION))
                 .isInstanceOf(IllegalArgumentException.class);
         var calls = new AtomicInteger();
@@ -146,7 +146,7 @@ class DatasetNextPageClientTest {
         try {
             var rest = rest(server, Duration.ofSeconds(5));
             var datasets = rest.trainingDatasets();
-            var expired = new DatasetRangeRequest(status(State.PUBLISHED, ReadStrategy.MATERIALIZED,
+            var expired = new DatasetRangeRequest(status(DatasetVersionState.PUBLISHED, DatasetReadStrategy.MATERIALIZED,
                     Instant.ofEpochMilli(1)), START, STOP, PROJECTION);
             try (rest) {
                 assertThatThrownBy(() -> datasets.nextPage(expired))
@@ -265,7 +265,7 @@ class DatasetNextPageClientTest {
             }
         });
         try (var rest = rest(server, Duration.ofSeconds(5))) {
-            var request = new DatasetRangeRequest(status(State.PUBLISHED, ReadStrategy.MATERIALIZED,
+            var request = new DatasetRangeRequest(status(DatasetVersionState.PUBLISHED, DatasetReadStrategy.MATERIALIZED,
                     expiry), START, STOP, PROJECTION);
             assertThatThrownBy(() -> rest.trainingDatasets().nextPage(request))
                     .isInstanceOf(PangrovaClientException.class)
@@ -308,14 +308,14 @@ class DatasetNextPageClientTest {
     }
 
     private static DatasetRangeRequest request() {
-        return new DatasetRangeRequest(status(State.PUBLISHED, ReadStrategy.MATERIALIZED,
+        return new DatasetRangeRequest(status(DatasetVersionState.PUBLISHED, DatasetReadStrategy.MATERIALIZED,
                 Instant.now().plusSeconds(60)), START, STOP, PROJECTION);
     }
 
-    private static DatasetVersionStatus status(State state, ReadStrategy strategy, Instant expiry) {
-        boolean materialized = strategy == ReadStrategy.MATERIALIZED;
+    private static DatasetVersionStatus status(DatasetVersionState state, DatasetReadStrategy strategy, Instant expiry) {
+        boolean materialized = strategy == DatasetReadStrategy.MATERIALIZED;
         return new DatasetVersionStatus(ID, state, strategy,
-                materialized ? ReadCapability.MATERIALIZED_RANGE : ReadCapability.SNAPSHOT_SQL,
+                materialized ? DatasetReadCapability.MATERIALIZED_RANGE : DatasetReadCapability.SNAPSHOT_SQL,
                 DIGEST, DIGEST, List.of("id", "媒体"), materialized ? STOP : null,
                 materialized ? DatasetVersionStatus.MATERIALIZED_ORDER_VERSION : null,
                 materialized ? 0 : null, expiry.toEpochMilli(),

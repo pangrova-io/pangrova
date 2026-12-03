@@ -4,7 +4,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 
 import java.util.HashMap;
 import java.util.Locale;
@@ -33,8 +33,8 @@ final class IcebergStorageProfile {
     private static StorageProfile profile(String warehouse, StorageType type, Map<String, String> config,
             Map<String, String> credentials) {
         String scheme = type.name().toLowerCase(Locale.ROOT);
-        String directory = CatalogObjectScope.directory(scheme, warehouse, warehouse);
-        var uri = CatalogObjectScope.canonical(scheme, directory);
+        String directory = StorageObjectScope.directory(scheme, warehouse, warehouse);
+        var uri = StorageObjectScope.canonical(scheme, directory);
         String root = uri.getPath().substring(1).replaceAll("/+$", "");
         String prefix = "native.storage." + scheme + ".";
         var options = new HashMap<String, String>();

@@ -1,6 +1,7 @@
 package org.pangrova.worker.copy;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -67,7 +68,7 @@ public final class StageImportSourceCommand implements CopyStageLeases.ManagedSt
             }
             storage.abortMultipart(handle);
             multipartResolved(request, new ManagedBlobStorage.MultipartResolution(handle,
-                    ManagedBlobStorage.MultipartDisposition.ABORTED, null));
+                    ManagedMultipartDisposition.ABORTED, null));
         }
         if (request.source().scope().cleanupOnly()) {
             throw new org.pangrova.worker.exception.CopyPreparationHaltedException(
