@@ -1956,8 +1956,10 @@ int64_t PangrovaVeloxDataSource::estimatedRowSize() {
 
 PangrovaVeloxConnector::PangrovaVeloxConnector(
     const std::string& id,
-    std::shared_ptr<const facebook::velox::config::ConfigBase> config)
-    : Connector(id, std::move(config)) {}
+    std::shared_ptr<const facebook::velox::config::ConfigBase> config,
+    resource::ScopedSourceReaderFactory scopedSourceReaderFactory)
+    : Connector(id, std::move(config)),
+      scoped_source_reader_factory_(std::move(scopedSourceReaderFactory)) {}
 
 std::unique_ptr<facebook::velox::connector::DataSource>
 PangrovaVeloxConnector::createDataSource(
@@ -2019,7 +2021,7 @@ PangrovaVeloxConnector::createDataSource(
       assignedSourceFilter(remainingFilter, outputType, sourceType),
       preferredBatchBytes,
       eagerFirstStripeThreshold,
-      connectorQueryCtx->expressionEvaluator(), connectorConfig());
+      connectorQueryCtx->expressionEvaluator(), connectorConfig(), scoped_source_reader_factory_);
   source->setCancellationToken(connectorQueryCtx->cancellationToken());
   source->setReadBudget(std::move(readBudget));
   return std::make_unique<ColumnAssignmentDataSource>(

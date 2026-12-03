@@ -400,9 +400,12 @@ class PangrovaVeloxConnector : public facebook::velox::connector::Connector {
  public:
   static constexpr const char* kConnectorId = "pangrova-velox";
 
+  // The trusted host may provide its exact scoped reader factory. Ordinary
+  // Worker construction keeps the established default provider selection.
   explicit PangrovaVeloxConnector(
       const std::string& id,
-      std::shared_ptr<const facebook::velox::config::ConfigBase> config);
+      std::shared_ptr<const facebook::velox::config::ConfigBase> config,
+      resource::ScopedSourceReaderFactory scopedSourceReaderFactory = {});
 
   bool canAddDynamicFilter() const override {
     return true;
@@ -421,6 +424,9 @@ class PangrovaVeloxConnector : public facebook::velox::connector::Connector {
           connectorInsertTableHandle,
       facebook::velox::connector::ConnectorQueryCtx* connectorQueryCtx,
       facebook::velox::connector::CommitStrategy commitStrategy) override;
+
+ private:
+  const resource::ScopedSourceReaderFactory scoped_source_reader_factory_;
 };
 
 }  // namespace pangrova::velox

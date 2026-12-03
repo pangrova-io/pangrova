@@ -2,6 +2,7 @@
 #include "TestMemoryHelper.h"
 #include "engine/resource/oss/OssScopedVersionReader.h"
 #include "engine/split/ExactSourceIdentity.h"
+#include "engine/velox/connector/PangrovaTableHandle.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 
 #include <folly/futures/Future.h>
@@ -81,10 +82,21 @@ void scanGeneration(const std::string& endpoint, const std::string& ca, uint64_t
       };
   std::vector<int64_t> rows;
   {
-    const auto rowType = type();
-    pg::velox::PangrovaVeloxDataSource source(pool.get(), rowType, rowType, "", "", nullptr,
-        pg::velox::kDefaultBatchTargetBytes, 1L * 1024 * 1024, nullptr, nullptr, provider);
-    source.setReadBudget(budget);
+    const auto scanType = type();
+    const auto outputType = sdk::ROW({"selected_id"}, {sdk::BIGINT()});
+    auto config = std::make_shared<const sdk::config::ConfigBase>(
+        std::unordered_map<std::string, std::string>{});
+    pg::velox::PangrovaVeloxConnector connector(
+        pg::velox::PangrovaVeloxConnector::kConnectorId, config, provider);
+    auto table = std::make_shared<const pg::velox::PangrovaTableHandle>(
+        connector.connectorId(), original.source_id(), "oss-read", scanType, nullptr, budget);
+    sdk::connector::ColumnHandleMap columns{
+        {"selected_id", std::make_shared<const pg::velox::PangrovaColumnHandle>("id")}};
+    // The pinned Velox context supplies the actual task budget/cancellation and
+    // source assignment path used by ordinary connector-created readers.
+    sdk::connector::ConnectorQueryCtx query(pool.get(), root.get(), config.get(), nullptr,
+        sdk::common::PrefixSortConfig{}, nullptr, nullptr, "oss-query", "oss-task", "oss-read", 0, "UTC");
+    auto source = connector.createDataSource(outputType, table, columns, &query);
     pg::split::SplitConfig selected;
     selected.connector_id = original.connector_id();
     selected.split_id = original.split_id();
@@ -103,10 +115,13 @@ void scanGeneration(const std::string& endpoint, const std::string& ca, uint64_t
       selected.iceberg.emplace().snapshot_id = 1;
       selected.iceberg->data_file_size_bytes = selected.length;
     }
-    source.addSplit(std::make_shared<pg::velox::PangrovaConnectorSplit>(
+    source->addSplit(std::make_shared<pg::velox::PangrovaConnectorSplit>(
         pg::velox::PangrovaVeloxConnector::kConnectorId, selected));
     sdk::ContinueFuture future = folly::makeSemiFuture();
-    for (auto batch = source.next(2, future); batch && *batch; batch = source.next(2, future)) {
+    for (auto batch = source->next(2, future); batch && *batch; batch = source->next(2, future)) {
+      if ((*batch)->type()->toString() != outputType->toString()) {
+        throw std::runtime_error("Retained OSS scan lost its connector column assignment");
+      }
       sdk::DecodedVector decoded(*(*batch)->childAt(0));
       for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
         rows.push_back(decoded.valueAt<int64_t>(row));
