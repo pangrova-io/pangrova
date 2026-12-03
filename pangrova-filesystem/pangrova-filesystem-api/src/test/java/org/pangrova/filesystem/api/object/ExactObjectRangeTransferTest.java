@@ -166,6 +166,26 @@ class ExactObjectRangeTransferTest {
     }
 
     @Test
+    void verifiesBoundedMetadataBeforeReturningItsOriginalBytes() throws IOException {
+        byte[] payload = new byte[ExactObjectRangeTransfer.MAX_RANGE_BYTES];
+        for (int i = 0; i < payload.length; i++) payload[i] = (byte) i;
+        var fixture = new Readback(payload);
+        var observed = ExactObjectRangeTransfer.readVerified(fixture, fixture.location, fixture.receipt,
+                Sha256Digests.sha256Hex(payload), payload.length, () -> {});
+        assertThat(observed).isEqualTo(payload).isNotSameAs(payload);
+        assertThat(fixture.stats).isOne();
+        assertThat(fixture.offsets).containsExactly(0L);
+        assertThat(fixture.closes).isOne();
+        assertThat(fixture.largestRead).isLessThanOrEqualTo(64 * 1024);
+        var empty = new Readback(new byte[0]);
+        assertThat(ExactObjectRangeTransfer.readVerified(empty, empty.location, empty.receipt,
+                Sha256Digests.sha256Hex(empty.bytes), 0, () -> {})).isEmpty();
+        assertThat(empty.stats).isOne();
+        assertThat(empty.offsets).isEmpty();
+        assertThat(empty.closes).isZero();
+    }
+
+    @Test
     void reservedReadbackHashesOnlyTheAcknowledgedVersionWithBoundedJoinedWindows() throws IOException {
         int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
         byte[] bytes = new byte[window + 3];
@@ -246,6 +266,10 @@ class ExactObjectRangeTransferTest {
         }
 
         @Override public StorageType storageType() { return StorageType.S3; }
+        @Override public boolean supportsExactVersionReads() { return true; }
+        @Override public FileStat statRevision(ObjectLocation selected, ExactObjectRevision original) {
+            return statReservedRevision(selected, original);
+        }
         @Override public FileStat statReservedRevision(ObjectLocation selected, ExactObjectRevision original) {
             assertThat(selected).isEqualTo(location);
             assertThat(original).isEqualTo(receipt);

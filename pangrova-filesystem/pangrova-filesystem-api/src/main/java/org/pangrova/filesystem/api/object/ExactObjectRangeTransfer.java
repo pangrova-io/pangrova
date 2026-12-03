@@ -63,6 +63,43 @@ public final class ExactObjectRangeTransfer {
     }
 
     /**
+     * Loads a small immutable metadata object, never an unbounded data file. The calling domain
+     * owns the already admitted exact revision, expected complete content digest and live budget.
+     * Returns a private byte array only after positive exact-version stat, complete joined read
+     * and digest verification. Uses the existing bounded range copy, independently of latest.
+     */
+    public static byte[] readVerified(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedSha256, long maximumBytes, Runnable checkpoint)
+            throws IOException {
+        Objects.requireNonNull(accessor);
+        Objects.requireNonNull(location);
+        Objects.requireNonNull(revision);
+        Objects.requireNonNull(checkpoint);
+        if (maximumBytes < 0 || maximumBytes > MAX_RANGE_BYTES || revision.sizeBytes() > maximumBytes
+                || !Sha256Digests.isSha256Hex(expectedSha256) || !accessor.supportsExactVersionReads()) {
+            throw new IllegalArgumentException("Verified metadata exceeds the admitted exact read contract");
+        }
+        String path = location.requireRevisionPath(accessor.storageType(), revision);
+        checkpoint.run();
+        var stat = accessor.statRevision(location, revision);
+        checkpoint.run();
+        if (!matchesObservation(stat, path, revision)) {
+            throw new IOException("Provider did not verify the exact metadata revision");
+        }
+        byte[] bytes = new byte[Math.toIntExact(revision.sizeBytes())];
+        if (bytes.length > 0 && copy(accessor, location, revision, 0, bytes.length,
+                ByteBuffer.wrap(bytes), checkpoint) != bytes.length) {
+            throw new IOException("Verified metadata range did not complete its bounded object");
+        }
+        checkpoint.run();
+        if (!Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(bytes))) {
+            throw new IOException("Verified metadata content differs from its original digest");
+        }
+        checkpoint.run();
+        return bytes;
+    }
+
+    /**
      * Reads back an already acknowledged reserved object, independently of latest. The caller owns
      * the durable original acknowledgement, verification lease and expected checksum comparison.
      * Verifies positive exact metadata even for an empty object, streams every bounded historical
@@ -86,8 +123,7 @@ public final class ExactObjectRangeTransfer {
         checkpoint.run();
         var stat = accessor.statReservedRevision(location, revision);
         checkpoint.run();
-        if (!expectedPath.equals(stat.path()) || stat.size() != expectedSize
-                || !revision.versionId().equals(stat.immutableVersionId())) {
+        if (!matchesObservation(stat, expectedPath, revision)) {
             throw new IOException("Provider did not verify exact submission identity");
         }
         var digest = Sha256Digests.sha256();
@@ -113,6 +149,11 @@ public final class ExactObjectRangeTransfer {
         }
         checkpoint.run();
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static boolean matchesObservation(FileStat stat, String path, ExactObjectRevision revision) {
+        return path.equals(stat.path()) && stat.size() == revision.sizeBytes()
+                && revision.versionId().equals(stat.immutableVersionId());
     }
 
     /** Pure validation before a caller may reserve bytes or enter the provider. */

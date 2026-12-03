@@ -15,6 +15,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 
@@ -91,6 +92,31 @@ class OssReservedPutCapabilityHttpTest {
             assertThat(http.heads).hasValue(0);
             assertThat(http.exactGetRequests).hasValue(0);
             assertThat(http.deletes).hasValue(0);
+        }
+    }
+
+    @Test
+    void boundedVerifiedMetadataReadsTheOriginalOssOwnerReceipt() throws Exception {
+        try (var http = new OssHttpFixture(directory);
+                var provider = new OssObjectStoreAccessorProvider(
+                        new StaticCredentialsProvider("test-id", "test-secret"), http.trustContext())) {
+            http.versionedMode = true;
+            http.filePlaneMode = true;
+            http.versioning = "Enabled";
+            http.putVersion = "metadata-original";
+            var profile = profile(http, "files");
+            var location = new ObjectLocation(profile, "files");
+            var accessor = provider.accessor(profile);
+            byte[] payload = {1, 2, 3, 4};
+            var original = accessor.putReservedRevision(location, "metadata", new ByteArrayInputStream(payload),
+                    payload.length, "application/octet-stream");
+            assertThat(original).isEqualTo(location.exactRevision("metadata", "metadata-original", payload.length));
+            assertThat(ExactObjectRangeTransfer.readVerified(accessor, location, original,
+                    Sha256Digests.sha256Hex(payload), payload.length, () -> {})).isEqualTo(payload);
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.heads).hasValue(1);
+            assertThat(http.lastHeadVersion).isEqualTo("metadata-original");
+            assertThat(http.exactGetRequests).hasValue(1);
         }
     }
 

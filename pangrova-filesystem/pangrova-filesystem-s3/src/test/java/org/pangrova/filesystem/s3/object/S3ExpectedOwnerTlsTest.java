@@ -10,6 +10,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -90,6 +91,22 @@ class S3ExpectedOwnerTlsTest {
             }
             assertThat(transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
             assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "HEAD", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        }
+    }
+
+    @Test
+    void boundedVerifiedMetadataReadsTheOriginalS3OwnerReceipt() throws Exception {
+        try (var fixture = new Fixture(directory); var client = fixture.client()) {
+            var location = fixture.location;
+            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+            var original = storage.putReservedRevision(location, "object", input(), DATA.length,
+                    "application/octet-stream");
+            assertThat(original).isEqualTo(location.exactRevision("object", VERSION, DATA.length));
+            assertThat(ExactObjectRangeTransfer.readVerified(storage, location, original,
+                    Sha256Digests.sha256Hex(DATA), DATA.length, () -> {})).isEqualTo(DATA);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE");
             assertThat(fixture.uploads).hasSize(1);
             fixture.verifyOwner();
         }
