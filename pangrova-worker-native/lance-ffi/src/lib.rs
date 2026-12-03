@@ -1064,6 +1064,10 @@ pub extern "C" fn lance_ffi_reader_open(
                 }
             }
             Some(ReadUnit::ScanPartition(partition)) => {
+                if partition.exact_read_receipts.is_some() {
+                    set_last_error("Modern exact read receipts require the qualified modern reader");
+                    return ptr::null_mut();
+                }
                 if physical_file_size != 0 {
                     set_last_error("Dataset manifest partition is not a physical file byte range");
                     return ptr::null_mut();

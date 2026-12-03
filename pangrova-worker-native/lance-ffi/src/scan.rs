@@ -92,6 +92,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
                 manifest_sha256: Some(checksum(&manifest)),
                 physical_schema_sha256: Some(checksum(&schema)),
                 accepted_snapshot: Some(reference.clone()),
+                exact_read_receipts: None,
             })
         })
         .collect();
@@ -140,6 +141,9 @@ pub(crate) async fn select(
     dataset: &Dataset,
     partition: &Partition,
 ) -> Result<Fragment, String> {
+    if partition.exact_read_receipts.is_some() {
+        return Err("Modern exact read receipts require the qualified modern reader".into());
+    }
     let reference = partition.accepted_snapshot.as_ref().ok_or("Scan partition lacks accepted membership")?;
     managed::validate(reference, uri, version)?;
     storage.require_binding(reference.catalog.as_ref().unwrap(), &reference.tenant_id)?;

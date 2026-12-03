@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -100,6 +101,13 @@ public interface NativeDatasetReadReceiptPort {
                 throw new IllegalArgumentException("Hydrated subset differs from the selected receipt digest");
             }
         }
+    }
+
+    /** Resolve the exact canonical partition through the same original authority. */
+    default ScanPartitionDetail hydratePartitionReadReceipts(ConnectorSession session,
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, Requirements requirements) {
+        NativeDatasetReadReceiptCodec.requirePartition(partition, snapshot, requirements);
+        return NativeDatasetReadReceiptCodec.bind(partition, hydrateReadReceipts(session, snapshot, requirements));
     }
 
     Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,

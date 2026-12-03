@@ -2314,6 +2314,21 @@ file {
     field { name: "physical_rows" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalRows" }
     field { name: "manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
     field { name: "physical_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalSchemaSha256" }
+    field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
+  }
+  message_type {
+    name: "LanceReadObjectReceipt"
+    field { name: "relative_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "revision" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "revision" }
+    field { name: "content_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "contentSha256" }
+  }
+  message_type {
+    name: "LancePartitionReadReceipts"
+    field { name: "manifest" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "objects" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "objects" }
+    field { name: "selected_membership_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "selectedMembershipSha256" }
+    field { name: "complete_data_objects" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "completeDataObjects" }
+    field { name: "complete_membership_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
   }
   message_type {
     name: "PhysicalFileScanDetail"
