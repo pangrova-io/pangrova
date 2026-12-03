@@ -624,4 +624,5 @@ fn lineage_projection(file: &DataFile, kinds: &[LineageKind]) -> Result<ReaderPr
 }
 
 #[cfg(all(test, feature = "lineage-fixtures"))]
+#[path = "../../sdk-tests/modern-catalog/src/row_lineage/fixtures.rs"]
 mod fixtures;

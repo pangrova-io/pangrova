@@ -694,6 +694,7 @@ pub(crate) async fn read_visible_projection(
 }
 
 #[cfg(all(test, feature = "schema-fixtures"))]
+#[path = "../../sdk-tests/modern-catalog/src/schema_projection/fixtures.rs"]
 mod fixtures;
 
 #[test]

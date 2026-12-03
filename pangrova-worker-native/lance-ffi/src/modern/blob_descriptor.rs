@@ -282,4 +282,5 @@ fn sidecar(file: &DataFileLocation, blob_id: u32) -> Result<Path> {
 }
 
 #[cfg(all(test, feature = "physical-fixtures"))]
+#[path = "../../sdk-tests/modern-catalog/src/blob_descriptor/fixtures.rs"]
 mod fixtures;

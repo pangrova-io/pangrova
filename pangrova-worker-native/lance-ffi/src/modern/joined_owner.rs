@@ -103,6 +103,7 @@ impl JoinedReadTask {
 }
 
 #[cfg(all(test, feature = "native-owner-fixtures"))]
+#[path = "../../sdk-tests/modern-catalog/src/joined_owner/native_callback.rs"]
 mod native_callback;
 
 /// One original selected object under the shared task latch, not a producer
@@ -244,4 +245,5 @@ impl JoinedReadSource {
 }
 
 #[cfg(test)]
+#[path = "../../sdk-tests/modern-catalog/src/joined_owner/tests.rs"]
 mod tests;

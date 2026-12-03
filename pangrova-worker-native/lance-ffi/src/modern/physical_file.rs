@@ -367,4 +367,5 @@ async fn write_legacy(
 }
 
 #[cfg(test)]
+#[path = "../../sdk-tests/modern-catalog/src/physical_file/tests.rs"]
 mod tests;

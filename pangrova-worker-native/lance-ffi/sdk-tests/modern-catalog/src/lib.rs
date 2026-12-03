@@ -10,6 +10,7 @@
 #[path = "../../../src/control_metadata.rs"]
 mod control_metadata;
 #[cfg(feature = "transport")]
+#[path = "../../../src/modern/storage_sdk.rs"]
 mod storage_sdk;
 
 #[cfg(feature = "catalog")]
@@ -19,10 +20,13 @@ mod blob_contract;
 mod catalog;
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+#[path = "../../../src/modern/blob_descriptor.rs"]
 mod blob_descriptor;
 #[cfg(feature = "catalog")]
+#[path = "../../../src/modern/exact_object.rs"]
 mod exact_object;
 #[cfg(feature = "catalog")]
+#[path = "../../../src/modern/joined_owner.rs"]
 mod joined_owner;
 #[cfg(feature = "staged-writer")]
 #[path = "../../../src/modern_staged_writer.rs"]
@@ -31,22 +35,27 @@ mod modern_staged_writer;
 #[path = "../../../src/modern_schema_project.rs"]
 mod modern_schema_project;
 #[cfg(feature = "catalog")]
+#[path = "../../../src/modern/physical_file.rs"]
 mod physical_file;
 #[cfg(any(all(test, feature = "catalog"), feature = "staged-writer"))]
 #[path = "../../../src/physical_stage.rs"]
 mod physical_stage;
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+#[path = "../../../src/modern/accepted_objects.rs"]
 mod accepted_objects;
 #[cfg(all(test, feature = "physical-fixtures"))]
 mod fixture_scope;
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+#[path = "../../../src/modern/row_lineage.rs"]
 mod row_lineage;
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+#[path = "../../../src/modern/row_visibility.rs"]
 mod row_visibility;
 
 #[cfg(feature = "snapshot-reader")]
+#[path = "../../../src/modern/schema_projection.rs"]
 mod schema_projection;
 
 #[cfg(all(test, feature = "arrow-fence"))]
