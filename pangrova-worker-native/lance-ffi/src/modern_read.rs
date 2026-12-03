@@ -3,7 +3,7 @@
 //! production SDK cannot link this graph in-process. This module exports no
 //! C symbols and creates no provider, catalog membership, write or GC route.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     pin::Pin,
     sync::Arc,
@@ -32,7 +32,9 @@ use crate::{
     row_lineage::{
         require_readable_fragments, PartitionVisibility, StableRowScope, MAX_PARTITION_ROWS,
     },
-    schema_projection::{select_schema, OpenedFragmentProjection, ProjectionSchemaContract},
+    schema_projection::{
+        projected_file_indices, select_schema, OpenedFragmentProjection, ProjectionSchemaContract,
+    },
     semantic_schema_v3::SemanticSchemaIdentityV3,
 };
 
@@ -40,6 +42,10 @@ const PAGE_ROWS: usize = 4096;
 const MAX_FIELDS: usize = 256;
 const MAX_BASES: usize = 4096;
 const MAX_RECEIPTS: usize = 65_536;
+// Same bounded selection size as the existing private catalog receipt query.
+// A format requirement does not confer an original provider object revision.
+const MAX_PARTITION_REQUIREMENTS: usize = 256;
+const MAX_PARTITION_REQUIREMENT_BYTES: usize = 512 * 1024;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::invalid_input(message.into())
@@ -517,6 +523,16 @@ struct PartitionProjection {
     ordinary: Option<OpenedFragmentProjection>,
 }
 
+/// One exact SDK-derived storage requirement for the selected fragment.
+/// The original accepted catalog receipt must supply the immutable revision;
+/// a missing expected size is not permission to observe a current object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartitionObjectRequirement {
+    pub(crate) base: Option<u32>,
+    pub(crate) path: Path,
+    pub(crate) expected_bytes: Option<u64>,
+}
+
 pub(crate) struct PartitionReader {
     // An eventual opaque Native handle can own this cursor without a
     // self-referential borrow. The immutable manifest owns the fragment.
@@ -595,8 +611,8 @@ impl PartitionReader {
         )))
     }
 
-    async fn open_projection(&self) -> Result<PartitionProjection> {
-        let columns = self.columns.clone().unwrap_or_else(|| {
+    fn projection_columns(&self) -> Vec<String> {
+        self.columns.clone().unwrap_or_else(|| {
             self.session
                 .manifest
                 .schema
@@ -604,7 +620,82 @@ impl PartitionReader {
                 .iter()
                 .map(|field| field.name.clone())
                 .collect()
-        });
+        })
+    }
+
+    /// Determine the selected physical-carrier and deletion requirements
+    /// before data IO. Only this immutable fragment's metadata is traversed;
+    /// the result can be resolved against the existing accepted receipt SPI.
+    /// The explicit base/path identities are not provider versions or URIs.
+    pub(crate) fn required_objects(&self) -> Result<Vec<PartitionObjectRequirement>> {
+        if !self.progress.projection_mutable() {
+            return Err(invalid("Accepted reader already started"));
+        }
+        let columns = self.projection_columns();
+        let names = columns.iter().map(String::as_str).collect::<Vec<_>>();
+        self.projected_schema(&names)?;
+        let ordinary = names
+            .into_iter()
+            .filter(|name| *name != ROW_POSITION)
+            .collect::<Vec<_>>();
+        let manifest = &self.session.manifest;
+        let fragment = self.fragment();
+        if fragment.files.len() > MAX_PARTITION_REQUIREMENTS {
+            return Err(invalid(
+                "Partition carrier metadata exceeds its selection bound",
+            ));
+        }
+        let objects = &self.session.objects;
+        let mut selected = BTreeMap::<(Option<u32>, Path), Option<u64>>::new();
+        if !ordinary.is_empty() {
+            let schema = select_schema(manifest, &ordinary)?;
+            for index in projected_file_indices(manifest, fragment, &schema)? {
+                let file = &fragment.files[index];
+                let path = objects.file_path(manifest, file)?;
+                let size = file.file_size_bytes.get().map(|size| size.get());
+                let key = (file.base_id, path);
+                if let Some(previous) = selected.insert(key, size) {
+                    if previous != size {
+                        return Err(invalid("Selected carriers disagree on object size"));
+                    }
+                }
+            }
+        }
+        if let Some(deletion) = &fragment.deletion_file {
+            if deletion.inline.is_some() {
+                return Err(invalid(
+                    "Inline deletion encoding is not qualified for this reader",
+                ));
+            }
+            let path = objects.deletion_path(manifest, fragment.id, deletion)?;
+            if selected.insert((deletion.base_id, path), None).is_some() {
+                return Err(invalid("Deletion object overlaps a selected carrier"));
+            }
+        }
+        let path_bytes = selected.keys().try_fold(0usize, |bytes, (_, path)| {
+            bytes
+                .checked_add(path.as_ref().len())
+                .ok_or_else(|| invalid("Partition requirement byte count overflow"))
+        })?;
+        if selected.len() > MAX_PARTITION_REQUIREMENTS
+            || path_bytes > MAX_PARTITION_REQUIREMENT_BYTES
+        {
+            return Err(invalid("Partition requirement selection exceeds its bound"));
+        }
+        Ok(selected
+            .into_iter()
+            .map(
+                |((base, path), expected_bytes)| PartitionObjectRequirement {
+                    base,
+                    path,
+                    expected_bytes,
+                },
+            )
+            .collect())
+    }
+
+    async fn open_projection(&self) -> Result<PartitionProjection> {
+        let columns = self.projection_columns();
         let names = columns.iter().map(String::as_str).collect::<Vec<_>>();
         let schema = self.projected_schema(&names)?;
         let ordinary = names

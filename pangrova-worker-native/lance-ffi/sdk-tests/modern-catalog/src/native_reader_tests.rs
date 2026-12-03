@@ -700,6 +700,91 @@ fn partition_fixtures() -> (PathBuf, Value) {
 }
 
 #[test]
+fn selected_partition_requirements_follow_projection_and_original_deletion_receipt() {
+    runtime().block_on(async {
+        let (root, fixtures) = partition_fixtures();
+        let fixture = &fixtures.as_array().unwrap()[0];
+        assert!(number(&fixture["total_physical_rows"]) > 1_000_000);
+        let fragment = &fixture["fragments"][0];
+        let id = number(&fragment["id"]);
+        let physical_rows = number(&fragment["rows"]);
+        let manifest_sha = hash(&fixture["manifest"]["sha256"]);
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let candidate = input(&root, fixture, &store).await;
+        let dataset_root = candidate.dataset_root.clone();
+        let selected_file = &fragment["files"][0];
+        assert_eq!(selected_file["fields"], json!([0]));
+        let carrier = dataset_root
+            .clone()
+            .join("data")
+            .join(selected_file["path"].as_str().unwrap());
+        let deletion = Path::from_iter(
+            dataset_root.parts().chain(
+                Path::parse(fragment["deletion"]["path"].as_str().unwrap())
+                    .unwrap()
+                    .parts(),
+            ),
+        );
+        let session = open(candidate).await.unwrap();
+        let schema_sha = legacy_digest(&session.schema()).unwrap();
+        let mut reader = session
+            .partition(id, physical_rows, manifest_sha, schema_sha)
+            .unwrap();
+        let expected_bytes = reader.fragment().files[0]
+            .file_size_bytes
+            .get()
+            .map(|size| size.get());
+        if let Some(size) = expected_bytes {
+            assert_eq!(size, number(&selected_file["size"]));
+        }
+
+        reader.set_projection(&[ROW_POSITION]).unwrap();
+        let position = reader.required_objects().unwrap();
+        assert_eq!(
+            position,
+            vec![PartitionObjectRequirement {
+                base: None,
+                path: deletion.clone(),
+                expected_bytes: None,
+            }]
+        );
+        reader.set_projection(&["key", ROW_POSITION]).unwrap();
+        let required = reader.required_objects().unwrap();
+        assert_eq!(required.len(), 2);
+        assert!(required.iter().any(|object| object.base.is_none()
+            && object.path == carrier
+            && object.expected_bytes == expected_bytes));
+        assert!(required.contains(&position[0]));
+
+        // Keep only the actual selected keys from the genuine historical
+        // receipt fixture. No other carrier or partition is required to read
+        // this exact logical projection and its visible physical positions.
+        let mut scoped = input(&root, fixture, &store).await;
+        scoped.objects.retain(|key, _| {
+            required
+                .iter()
+                .any(|item| key.0 == item.base && key.1 == item.path)
+        });
+        assert_eq!(scoped.objects.len(), 2);
+        let session = open(scoped).await.unwrap();
+        let mut reader = session
+            .partition(id, physical_rows, manifest_sha, schema_sha)
+            .unwrap();
+        reader.set_projection(&["key", ROW_POSITION]).unwrap();
+        assert_eq!(reader.required_objects().unwrap(), required);
+        let batch = import(reader.next(2).await.unwrap().unwrap());
+        let expected = fixture["rows"].as_array().unwrap();
+        for (row, expected) in expected.iter().take(batch.num_rows()).enumerate() {
+            assert_eq!(scalar(batch.column(0).as_ref(), row), expected["key"]);
+            assert_eq!(
+                scalar(batch.column(1).as_ref(), row),
+                json!(number(&expected["_rowaddr"]) & u64::from(u32::MAX))
+            );
+        }
+    });
+}
+
+#[test]
 fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carriers() {
     runtime().block_on(async {
         let (root, fixtures) = partition_fixtures();

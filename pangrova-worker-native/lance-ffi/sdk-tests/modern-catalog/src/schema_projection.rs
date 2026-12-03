@@ -192,6 +192,21 @@ fn plan_fragment(
     Ok(FragmentProjection { carriers, absent })
 }
 
+/// Use the exact same logical field-ID planner as the data reader to select
+/// carrier requirements before opening any object. This is a format requirement
+/// only, not an accepted provider receipt or authority to read.
+pub(crate) fn projected_file_indices(
+    manifest: &Manifest,
+    fragment: &Fragment,
+    schema: &Schema,
+) -> Result<Vec<usize>> {
+    Ok(plan_fragment(manifest, fragment, schema)?
+        .carriers
+        .into_iter()
+        .map(|carrier| carrier.file)
+        .collect())
+}
+
 /// Separate the existing ordinary raw grammar from the narrow typed V3
 /// contract. Semantic identity is not a request to decode Blob as SQL data.
 #[derive(Clone, Copy)]
