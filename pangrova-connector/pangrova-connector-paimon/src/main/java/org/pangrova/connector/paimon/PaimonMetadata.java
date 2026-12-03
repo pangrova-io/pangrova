@@ -15,6 +15,7 @@ import org.pangrova.connector.paimon.handle.PaimonBranchTableHandle;
 import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.MetadataTableListing;
@@ -553,6 +554,12 @@ public class PaimonMetadata implements ConnectorMetadata,
             ConnectorSession session, String procedureName,
             java.util.Map<String, String> arguments) {
         return procedures.execute(procedureName, arguments);
+    }
+
+    @Override
+    public java.util.List<org.pangrova.types.value.TypedRow> executeCompaction(
+            ConnectorSession session, Map<String, String> arguments, ConnectorMaintenanceRun run) {
+        return procedures.executeCompact(arguments.getOrDefault("arg0", ""), Optional.of(run));
     }
 
     private List<SchemaTableName> listTablesInSchema(String schema) {

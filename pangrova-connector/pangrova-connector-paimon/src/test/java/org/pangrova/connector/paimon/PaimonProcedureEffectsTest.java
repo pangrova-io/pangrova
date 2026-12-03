@@ -18,6 +18,8 @@ import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotDataFile;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.paimon.index.PaimonSnapshotAwareMetadata;
 import org.pangrova.common.connector.SnapshotPinTags;
 
 import java.nio.file.Files;
@@ -26,6 +28,9 @@ import java.nio.file.attribute.FileTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -78,6 +83,63 @@ class PaimonProcedureEffectsTest {
         assertThat(rows()).isEqualTo(expected);
         assertThat(freshTable().latestSnapshot().orElseThrow().commitKind().name())
                 .isEqualTo("COMPACT");
+    }
+
+    @Test
+    void controlledCompactionReportsItsOwnSdkSnapshotAndPhysicalFileDelta() throws Exception {
+        write(1, "before");
+        write(2, "retained");
+        write(1, "after");
+        var before = freshTable();
+        var parent = before.latestSnapshot().orElseThrow();
+        var version = PaimonReadBinder.version(before, parent).token();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1, version);
+        var inputFiles = new PaimonSnapshotAwareMetadata(before).listFilesAtSnapshot(Long.toString(parent.id()));
+
+        var summary = metadata.executeCompaction(null, Map.of("arg0", TABLE_NAME), run).get(0);
+
+        var after = freshTable();
+        var committed = after.latestSnapshot().orElseThrow();
+        assertThat(committed.commitKind().name()).isEqualTo("COMPACT");
+        assertThat(summary.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("committed_snapshot_id")).isEqualTo(committed.id());
+        assertThat(summary.getString("committed_snapshot_uuid")).isEqualTo(committed.uuid());
+        assertThat(summary.getString("commit_user")).isEqualTo(committed.commitUser())
+                .endsWith("_compact_" + run.runId());
+        assertThat(summary.getLong("planned_buckets")).isEqualTo(1L);
+        assertThat(rows()).isEqualTo(Map.of(1L, "after", 2L, "retained"));
+
+        var outputFiles = new PaimonSnapshotAwareMetadata(after).listFilesAtSnapshot(Long.toString(committed.id()));
+        Set<String> inputPaths = inputFiles.stream().map(SnapshotDataFile::path).collect(Collectors.toSet());
+        Set<String> outputPaths = outputFiles.stream().map(SnapshotDataFile::path).collect(Collectors.toSet());
+        var removed = inputFiles.stream().filter(file -> !outputPaths.contains(file.path())).toList();
+        var added = outputFiles.stream().filter(file -> !inputPaths.contains(file.path())).toList();
+        long inputBytes = removed.stream().mapToLong(SnapshotDataFile::sizeBytes).sum();
+        long outputBytes = added.stream().mapToLong(SnapshotDataFile::sizeBytes).sum();
+        assertThat(removed).isNotEmpty();
+        assertThat(added).isNotEmpty();
+        assertThat(summary.getLong("files_compacted")).isEqualTo((long) removed.size());
+        assertThat(summary.getLong("files_produced")).isEqualTo((long) added.size());
+        assertThat(summary.getLong("bytes_rewritten")).isEqualTo(inputBytes);
+        assertThat(summary.getLong("bytes_saved")).isEqualTo(inputBytes - outputBytes);
+    }
+
+    @Test
+    void emptyControlledCompactionReportsNoWorkAndNoCommit() throws Exception {
+        var table = freshTable();
+        var version = PaimonReadBinder.version(table, null).token();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1, version);
+
+        var summary = metadata.executeCompaction(null, Map.of("arg0", TABLE_NAME), run).get(0);
+
+        assertThat(summary.getString("compaction_observation")).isEqualTo("NO_WORK");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("planned_buckets")).isZero();
+        assertThat(summary.getLong("files_compacted")).isZero();
+        assertThat(summary.getLong("files_produced")).isZero();
+        assertThat(summary.getLong("bytes_rewritten")).isZero();
+        assertThat(freshTable().latestSnapshot()).isEmpty();
     }
 
     @Test

@@ -3,29 +3,21 @@ package org.pangrova.connector.paimon;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.types.value.TypedRow;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
-import org.apache.paimon.table.sink.BatchTableCommit;
-import org.apache.paimon.table.sink.BatchTableWrite;
-import org.apache.paimon.table.sink.BatchWriteBuilder;
-import org.apache.paimon.table.sink.CommitMessage;
-import org.apache.paimon.table.source.DataSplit;
-import org.apache.paimon.table.source.Split;
 import org.apache.paimon.utils.TimeUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.Locale;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.Optional;
 
 /**
  * Executes Paimon maintenance procedures (compact, expire_snapshots, tags,
@@ -55,7 +47,7 @@ final class PaimonProcedureExecutor {
     List<TypedRow> execute(String procedureName, Map<String, String> arguments) {
         String tableName = arguments.getOrDefault("arg0", "");
         return switch (procedureName.toLowerCase(Locale.ROOT)) {
-            case "compact" -> executeCompactProcedure(tableName);
+            case "compact" -> executeCompact(tableName, Optional.empty());
             case "expire_snapshots" -> executeExpireSnapshotsProcedure(tableName, arguments);
             case "create_tag" -> executeCreateTagProcedure(tableName, arguments);
             case "delete_tag" -> executeDeleteTagProcedure(tableName, arguments);
@@ -74,65 +66,24 @@ final class PaimonProcedureExecutor {
         };
     }
 
-    private List<TypedRow> executeCompactProcedure(String tableName) {
+    /** Uses the original SDK compaction with a concrete maintenance-run identity, when available. */
+    List<TypedRow> executeCompact(String tableName, Optional<ConnectorMaintenanceRun> run) {
         Table table = loadFreshTableByName(tableName);
-        FileStoreTable fileStoreTable = (FileStoreTable) table;
-        long startMs = System.currentTimeMillis();
+        if (!(table instanceof FileStoreTable fileStoreTable)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Compact requires a Paimon file store table: " + tableName);
+        }
+        long startMs = System.nanoTime();
         try {
-            Table compactTable = resolveTableForCompact(fileStoreTable);
-            List<Split> splits = compactTable.newReadBuilder().newScan().plan().splits();
-            if (splits.isEmpty()) {
-                LOG.info("event=procedure_compact_skipped table={} reason=no_data", tableName);
-                return List.of(TypedRow.builder()
-                        .putString("result", "compact succeeded")
-                        .putString("table", tableName)
-                        .build());
-            }
-            int compactedBuckets = compactSplits(compactTable, splits);
-            long durationMs = System.currentTimeMillis() - startMs;
-            LOG.info("event=procedure_compact_executed table={} compacted_buckets={} duration_ms={}",
-                    tableName, compactedBuckets, durationMs);
+            var result = PaimonCompaction.execute(fileStoreTable, tempDir, run);
+            long durationMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startMs);
+            LOG.info("event=procedure_compact_executed table={} planned_buckets={} observation={} duration_ms={}",
+                    tableName, result.plannedBuckets(), result.observation(), durationMs);
+            return List.of(result.summary(tableName, durationMs, run));
         } catch (Exception e) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "Compact failed for table: " + tableName + " — " + e.getMessage(), e);
         }
-        long durationMs = System.currentTimeMillis() - startMs;
-        return List.of(TypedRow.builder()
-                .putString("result", "compact succeeded")
-                .putString("table", tableName)
-                .putLong("duration_ms", durationMs)
-                .build());
-    }
-
-    private record PartitionBucket(BinaryRow partition, int bucket) {}
-
-    private int compactSplits(Table compactTable, List<Split> splits) throws Exception {
-        BatchWriteBuilder writeBuilder = compactTable.newBatchWriteBuilder();
-        try (var io = new IOManagerImpl(tempDir);
-             BatchTableWrite tableWrite = writeBuilder.newWrite();
-             BatchTableCommit tableCommit = writeBuilder.newCommit()) {
-            tableWrite.withIOManager(io);
-            Set<PartitionBucket> compacted = new HashSet<>();
-            for (Split split : splits) {
-                if (!(split instanceof DataSplit data)) {
-                    throw new IllegalArgumentException(
-                            "Cannot compact unknown Paimon split " + split.getClass().getName());
-                }
-                var key = new PartitionBucket(data.partition().copy(), data.bucket());
-                if (compacted.add(key)) tableWrite.compact(key.partition(), key.bucket(), true);
-            }
-            List<CommitMessage> messages = tableWrite.prepareCommit();
-            tableCommit.commit(messages);
-            return compacted.size();
-        }
-    }
-
-    private static Table resolveTableForCompact(FileStoreTable table) {
-        String bucket = table.options().getOrDefault("bucket", "1");
-        if ("-2".equals(bucket)) {
-            return table.copy(Map.of("bucket", "1"));
-        }
-        return table;
     }
 
     private List<TypedRow> executeExpireSnapshotsProcedure(
