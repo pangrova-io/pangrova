@@ -1,9 +1,10 @@
 //! Independent modern SDK qualification; this is not a second production path.
 //! Include the exact current owned control metadata policy and isolate only the
 //! Object Store representation/API differences at its adapter seam.
-//! The private snapshot-reader feature compiles this same reader core without
-//! test authority or fixture writers. It is not linked into ABI17 yet.
-#![cfg(any(test, feature = "snapshot-reader"))]
+//! The private snapshot-reader and staged-writer features compile the same
+//! reader and ordinary local writer core without test authority or fixture
+//! publication. Neither is linked into ABI17 yet.
+#![cfg(any(test, feature = "snapshot-reader", feature = "staged-writer"))]
 
 #[cfg(feature = "transport")]
 #[path = "../../../src/control_metadata.rs"]
@@ -23,9 +24,12 @@ mod blob_descriptor;
 mod exact_object;
 #[cfg(feature = "catalog")]
 mod joined_owner;
+#[cfg(feature = "staged-writer")]
+#[path = "../../../src/modern_staged_writer.rs"]
+mod modern_staged_writer;
 #[cfg(feature = "catalog")]
 mod physical_file;
-#[cfg(all(test, feature = "catalog"))]
+#[cfg(any(all(test, feature = "catalog"), feature = "staged-writer"))]
 #[path = "../../../src/physical_stage.rs"]
 mod physical_stage;
 

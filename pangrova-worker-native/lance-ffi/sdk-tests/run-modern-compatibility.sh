@@ -61,11 +61,11 @@ if command -v free >/dev/null 2>&1; then
   free -h
 fi
 df -h "$work"
-# Build the same private reader core as a normal library, without test-only
-# catalog fixture authority or writers, before executing the unchanged corpus.
+# Build the private reader and ordinary staged-writer adapters as a normal
+# library without test-only catalog authority, before the real SDK corpus.
 cargo build --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
-  --no-default-features --features snapshot-reader --lib
+  --no-default-features --features snapshot-reader,staged-writer --lib
 cargo test --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
   --features schema-fixtures,transaction-compatibility -- --test-threads=1

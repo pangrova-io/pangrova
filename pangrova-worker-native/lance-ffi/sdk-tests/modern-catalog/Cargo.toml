@@ -13,9 +13,11 @@ arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:pang
 # The modern read core must also build without cfg(test), fixture authority,
 # the fixture writer, or the native callback fixture.
 snapshot-reader = ["catalog", "arrow-fence", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
+# Ordinary staged write adapter against the official Writer SPI; no provider publish.
+staged-writer = ["catalog"]
 physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
 lineage-fixtures = ["physical-fixtures"]
-schema-fixtures = ["lineage-fixtures", "snapshot-reader"]
+schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer"]
 native-owner-fixtures = ["catalog"]
 transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
 catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
@@ -24,7 +26,7 @@ catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "de
 object_store = { version = "=0.14.2", features = ["aws"], optional = true }
 bytes = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 lance-table = { version = "=15.0.0", optional = true }
 lance-io = { version = "=15.0.0", default-features = false, optional = true }

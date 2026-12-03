@@ -1,7 +1,7 @@
 //! Private, bounded file staging. Only the final storage PUT creates the allocated object.
 use std::fmt::{Display, Formatter};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -78,6 +78,25 @@ impl FileStage {
         &self.object
     }
 
+    /// Open the same private stage through one explicitly owned local sink.
+    /// It shares the existing write-before ledger and single-open ownership
+    /// with both SDK ObjectStore representations.
+    pub(crate) fn open_local_output(&self) -> io::Result<LocalStageOutput> {
+        if self.opened.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::other("Physical stage may only be written once"));
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.file)?;
+        Ok(LocalStageOutput {
+            file: Some(file),
+            quota: self.quota.clone(),
+            position: 0,
+            failed: false,
+        })
+    }
+
     /// Read directly into the caller's real accounted payload allocation, without a file-sized Vec.
     pub(crate) fn load(&self, output: &mut [u8]) -> std::result::Result<[u8; 32], String> {
         let size = self.size()?;
@@ -140,6 +159,71 @@ impl Drop for FileStage {
                 eprintln!("Physical file staging cleanup failed: {error}");
             }
         }
+    }
+}
+
+/// Local spill output whose writes complete on the calling staging thread.
+/// No multipart upload, detached operation or second allocation is created.
+pub(crate) struct LocalStageOutput {
+    file: Option<File>,
+    quota: Arc<Quota>,
+    position: u64,
+    failed: bool,
+}
+
+impl LocalStageOutput {
+    pub(crate) fn position(&self) -> u64 {
+        self.position
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::other("Physical local stage is closed or failed"));
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Physical local stage is closed"))?;
+        self.failed = true;
+        let next = self
+            .position
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("Physical stage position overflow"))?;
+        // Reserve before any bytes are written. A partial I/O failure retains
+        // its conservative allocation, and this terminal sink cannot resume.
+        self.quota.reserve(bytes.len()).map_err(io::Error::other)?;
+        file.write_all(bytes)?;
+        self.position = next;
+        self.failed = false;
+        Ok(bytes.len())
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("Physical local stage has failed"));
+        }
+        if let Some(file) = self.file.as_mut() {
+            self.failed = true;
+            file.flush()?;
+            self.failed = false;
+        }
+        Ok(())
+    }
+
+    /// Idempotent successful local closure, not a remote publication receipt.
+    pub(crate) fn finish(&mut self) -> io::Result<u64> {
+        self.flush()?;
+        if let Some(file) = self.file.as_ref() {
+            self.failed = true;
+            if file.metadata()?.len() != self.position {
+                return Err(io::Error::other(
+                    "Physical local stage size differs from closed output",
+                ));
+            }
+            self.file.take();
+            self.failed = false;
+        }
+        Ok(self.position)
     }
 }
 
@@ -221,7 +305,11 @@ impl BoundedStore {
             quota: self.quota.clone(),
         }))
     }
-    pub(crate) async fn get_bounded(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+    pub(crate) async fn get_bounded(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> Result<GetResult> {
         self.require(location)?;
         self.inner.get_opts(location, options).await
     }
