@@ -166,6 +166,42 @@ class JdbcSourceExactClosuresIntegrationTest {
     }
 
     @Test
+    void selectedFragmentReceiptsPreserveAcceptedAppendAndInheritedIdentity() throws Exception {
+        try (var connection = MigratedPostgres.create().getConnection()) {
+            connection.setAutoCommit(false);
+            assertSelectedFragmentReceipts(connection);
+            connection.commit();
+        }
+    }
+
+    static void assertSelectedFragmentReceipts(Connection connection) throws Exception {
+        var chain = createAppend(connection);
+
+        var inherited = JdbcSourceExactClosures.selectAcceptedMembers(
+                connection, chain.appended(), required(List.of(chain.firstData())));
+        assertThat(inherited.closure()).isEqualTo(chain.appendSeal());
+        assertThat(inherited.receipts()).containsExactly(chain.firstData());
+        assertThat(inherited.selectedMembershipSha256()).isEqualTo(membership(List.of(chain.firstData())));
+
+        var ordered = JdbcSourceExactClosures.selectAcceptedMembers(connection, chain.appended(),
+                required(List.of(chain.addedData(), chain.firstData())));
+        assertThat(ordered.closure()).isEqualTo(chain.appendSeal());
+        assertThat(ordered.receipts()).containsExactly(chain.firstData(), chain.addedData());
+        assertThat(ordered.selectedMembershipSha256()).isEqualTo(chain.appendSeal().dataMembershipSha256());
+
+        var empty = JdbcSourceExactClosures.selectAcceptedMembers(connection, chain.appended(), List.of());
+        assertThat(empty.closure()).isEqualTo(chain.appendSeal());
+        assertThat(empty.receipts()).isEmpty();
+        assertThat(empty.selectedMembershipSha256()).isEqualTo(membership(List.of()));
+
+        var original = JdbcSourceExactClosures.selectAcceptedMembers(
+                connection, chain.initial(), required(List.of(chain.firstData())));
+        assertThat(original.closure()).isEqualTo(chain.firstSeal());
+        assertThat(original.receipts()).containsExactly(chain.firstData());
+        assertThat(original.selectedMembershipSha256()).isEqualTo(inherited.selectedMembershipSha256());
+    }
+
+    @Test
     void upgradeRetainsOriginalAcceptedCreateAndAppendWhileAdmittingOverwrite() throws Exception {
         var source = SharedPostgres.isolatedDataSource();
         Flyway.configure().dataSource(source).locations("classpath:db/migration").target("232").load().migrate();

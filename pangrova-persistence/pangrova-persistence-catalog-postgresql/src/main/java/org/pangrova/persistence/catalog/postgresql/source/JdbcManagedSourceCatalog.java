@@ -543,6 +543,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public SelectedMembers selectAcceptedExactMembers(AcceptedSourceSnapshot reference, List<Required> selected) {
+        return transaction(connection -> {
+            requireExactClosureRead(connection, reference);
+            return JdbcSourceExactClosures.selectAcceptedMembers(connection, reference, selected);
+        });
+    }
+
     @Override public void visitAcceptedExactMembers(AcceptedSourceSnapshot reference, Consumer<ExactReceipt> visitor) {
         transaction(connection -> {
             requireExactClosureRead(connection, reference);

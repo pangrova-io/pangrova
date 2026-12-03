@@ -15,12 +15,16 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
 
@@ -339,6 +343,61 @@ final class JdbcSourceExactClosures {
                         receipt, row.getLong("data_count"), row.getString("data_sha256")));
             }
         }
+    }
+
+    /**
+     * Resolve one bounded format-selected subset at the original seal's transaction. The
+     * membership primary key (fingerprint, relative_path) supports this access independently
+     * of total table object count. The manifest receipt is returned from the original seal.
+     */
+    static SourceExactClosureAuthority.SelectedMembers selectAcceptedMembers(Connection connection,
+            AcceptedSourceSnapshot reference, List<Required> selected) throws SQLException {
+        requireTransaction(connection);
+        if (selected.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+            throw new IllegalArgumentException("Accepted source selection exceeds its member bound");
+        }
+        var ordered = List.copyOf(selected).stream().sorted(Comparator.comparing(Required::uri)).toList();
+        var paths = new ArrayList<String>(ordered.size());
+        int pathBytes = 0;
+        String previous = null;
+        String prefix = reference.datasetUri() + "/";
+        for (var member : ordered) {
+            if (!member.uri().startsWith(prefix)) {
+                throw new IllegalArgumentException("Selected object differs from the accepted source root");
+            }
+            String path = member.uri().substring(prefix.length());
+            AcceptedSourceSnapshot.requireRelativePath(path);
+            // The canonical relative path domain is ASCII; characters equal UTF-8 bytes.
+            pathBytes = Math.addExact(pathBytes, path.length());
+            if (pathBytes > SourceExactClosureAuthority.MAX_SELECTED_PATH_BYTES || path.equals(previous)) {
+                throw new IllegalArgumentException("Accepted source selection exceeds its path bound or repeats a member");
+            }
+            paths.add(path);
+            previous = path;
+        }
+        var closure = accepted(connection, reference).orElseThrow(() ->
+                new IllegalStateException("Original accepted exact source closure is absent"));
+        var receipts = new ArrayList<ExactReceipt>(paths.size());
+        if (!paths.isEmpty()) {
+            var array = connection.createArrayOf("text", paths.toArray(String[]::new));
+            try (var query = connection.prepareStatement("SELECT r.* FROM managed_source_exact_closure_members m "
+                    + "JOIN managed_source_exact_closure_receipts r "
+                    + "ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path "
+                    + "WHERE m.fingerprint=? AND m.relative_path=ANY(?) ORDER BY m.relative_path COLLATE \"C\"")) {
+                query.setString(1, reference.membershipId());
+                query.setArray(2, array);
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) {
+                        receipts.add(readReceipt(rows, reference.datasetUri()));
+                    }
+                }
+            } finally {
+                array.free();
+            }
+        }
+        var scope = new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(), reference.datasetUri());
+        var membership = CatalogObjectMembership.verifyExact(scope, ordered.iterator(), receipts.iterator());
+        return new SourceExactClosureAuthority.SelectedMembers(closure, receipts, membership.digest(scope));
     }
 
     /** Streams retained normalized exact receipts in canonical key order, without loading a complete object list. */
