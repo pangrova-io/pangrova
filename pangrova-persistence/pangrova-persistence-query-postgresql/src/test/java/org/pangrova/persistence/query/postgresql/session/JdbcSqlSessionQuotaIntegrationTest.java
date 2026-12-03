@@ -2,6 +2,7 @@ package org.pangrova.persistence.query.postgresql.session;
 
 import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.junit.jupiter.api.Test;
+import org.postgresql.ds.PGSimpleDataSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
@@ -44,6 +45,59 @@ class JdbcSqlSessionQuotaIntegrationTest extends ContainerTestBase {
     @Test
     void replayHorizonIsImmutableAndAdmissionWaitDoesNotConsumeLifetime() throws Exception {
         verifyHorizon(MigratedPostgres.create());
+    }
+
+    @Test
+    void expiredAcceptedIdentityDoesNotCompareOrReplayTheRequest() throws Exception {
+        verifyExpiredIdentity(MigratedPostgres.create().unwrap(PGSimpleDataSource.class));
+    }
+
+    static void verifyExpiredIdentity(PGSimpleDataSource source) throws SQLException {
+        var store = new JdbcSqlSessionStore(source);
+        var owner = new SqlSessionState.Owner("replay-horizon", "alice");
+        var request = request("retained-key", LIFETIME);
+        var opened = store.openOrReplay(owner, request);
+        var set = new SqlSessionState.Mutation("accepted", opened.selection(), "schema", "updated");
+        var changedSet = new SqlSessionState.Mutation("accepted", opened.selection(), "schema", "other");
+        var accepted = store.set(owner, set);
+        var key = new SqlSessionState.ReceiptKey(opened.selection().sessionId(), "accepted");
+        store.close(owner, key.sessionId());
+        assertThat(store.openOrReplay(owner, request)).isEqualTo(opened);
+        assertThat(store.mutationReceipt(owner, key)).contains(accepted);
+        assertThatThrownBy(() -> store.set(owner, changedSet)).isInstanceOfSatisfying(SqlSessionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.MUTATION_CONFLICT));
+
+        // Each test owns its database. Advance only this datasource's SQL observation clock;
+        // leave the production replay predicate, immutable receipts and triggers in place.
+        String schema = source.getCurrentSchema();
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE FUNCTION clock_timestamp() RETURNS timestamptz LANGUAGE sql VOLATILE
+                    AS $$ SELECT pg_catalog.clock_timestamp() + interval '8 days' $$
+                    """);
+        }
+        source.setCurrentSchema(schema + ",pg_catalog");
+        try {
+            requireExpired(() -> store.openOrReplay(owner, request));
+            requireExpired(() -> store.openOrReplay(owner, new SqlSessionState.Open(request.keyDigest(),
+                    Map.of("schema", "other"), request.lifetimeMillis() + 1)));
+            requireExpired(() -> store.set(owner, set));
+            requireExpired(() -> store.set(owner, changedSet));
+            requireExpired(() -> store.mutationReceipt(owner, key));
+            assertThat(store.mutationReceipt(owner, new SqlSessionState.ReceiptKey(key.sessionId(), "missing")))
+                    .isEmpty();
+            assertThat(store.mutationReceipt(new SqlSessionState.Owner("other-tenant", "alice"), key)).isEmpty();
+        } finally {
+            source.setCurrentSchema(schema);
+        }
+        // Advancing the observation clock did not rewrite or reissue the historical identity.
+        assertThat(store.openOrReplay(owner, request)).isEqualTo(opened);
+        assertThat(store.mutationReceipt(owner, key)).contains(accepted);
+    }
+
+    private static void requireExpired(Runnable operation) {
+        assertThatThrownBy(operation::run).isInstanceOfSatisfying(SqlSessionException.class,
+                failure -> assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.RECEIPT_EXPIRED));
     }
 
     static void verifyOwnerQuota(DataSource source) throws Exception {
