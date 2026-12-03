@@ -357,6 +357,10 @@ public final class IcebergCompactionExecutor {
                                      Set<DataFile> oldDataFiles,
                                      Set<DeleteFile> oldDeleteFiles,
                                      Set<DataFile> newDataFiles) {
+        if (isPlainStreamingGroup(table, group)) {
+            rewritePlainStreamingGroup(table, group, targetFileSizeBytes, oldDataFiles, newDataFiles);
+            return;
+        }
         Schema schema = table.schema();
         List<Record> rows = new ArrayList<>();
         for (FileScanTask task : group.fileScanTasks()) {
@@ -373,6 +377,98 @@ public final class IcebergCompactionExecutor {
         FileScanTask sample = group.fileScanTasks().get(0);
         newDataFiles.addAll(writeDataFiles(table, schema, sample.spec(),
                 sample.file().partition(), rows, targetFileSizeBytes));
+    }
+
+    /** Only full-file, unsorted Parquet groups without attached deletes use the row-streamed path. */
+    private static boolean isPlainStreamingGroup(Table table, RewriteFileGroup group) {
+        return (table.sortOrder() == null || table.sortOrder().isUnsorted())
+                && group.fileScanTasks().stream().allMatch(task -> task.deletes().isEmpty()
+                        && task.file().format() == FileFormat.PARQUET && task.start() == 0
+                        && task.length() == task.file().fileSizeInBytes());
+    }
+
+    /** Keeps one rolling SDK writer and no whole-group row list. The existing REPLACE decision is unchanged. */
+    private static void rewritePlainStreamingGroup(Table table, RewriteFileGroup group, long targetFileSizeBytes,
+            Set<DataFile> oldDataFiles, Set<DataFile> newDataFiles) {
+        var sample = group.fileScanTasks().get(0);
+        var schema = table.schema();
+        try (var output = new RollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
+                targetFileSizeBytes, SortOrder.unsorted(), "")) {
+            for (var task : group.fileScanTasks()) {
+                long rows = scanSurvivingRows(table, schema, task, Set.of(),
+                        (row, position) -> output.write(row), true);
+                if (rows != task.file().recordCount()) {
+                    throw new IllegalStateException("Plain compaction scan differs from its original file row count");
+                }
+                oldDataFiles.add(task.file());
+            }
+            newDataFiles.addAll(output.finish());
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Failed to finish streamed compacted data files", failure);
+        }
+    }
+
+    /** Local rolling SDK output; only successful close yields a file descriptor. */
+    private static final class RollingDataFiles implements AutoCloseable {
+        private final Table table;
+        private final Schema schema;
+        private final PartitionSpec spec;
+        private final org.apache.iceberg.StructLike partition;
+        private final long targetBytes;
+        private final SortOrder order;
+        private final String filePrefix;
+        private final List<DataFile> files = new ArrayList<>();
+        private DataWriter<Record> current;
+
+        private RollingDataFiles(Table table, Schema schema, PartitionSpec spec,
+                org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String filePrefix) {
+            this.table = table;
+            this.schema = schema;
+            this.spec = spec;
+            this.partition = partition;
+            this.targetBytes = targetBytes;
+            this.order = order;
+            this.filePrefix = filePrefix;
+        }
+
+        private void write(Record row) {
+            try {
+                if (current == null) {
+                    current = newWriter(table, schema, spec, partition, order, filePrefix);
+                }
+                current.write(row);
+                if (current.length() >= targetBytes) {
+                    finishCurrent();
+                }
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Failed to write streamed compacted row", failure);
+            }
+        }
+
+        private List<DataFile> finish() throws IOException {
+            finishCurrent();
+            return List.copyOf(files);
+        }
+
+        private void finishCurrent() throws IOException {
+            if (current != null) {
+                var writer = current;
+                writer.close();
+                current = null;
+                files.add(writer.toDataFile());
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            // A failure does not publish a partial descriptor. Leave the owner
+            // available until close finishes; the reserved FileIO separately
+            // accounts for all original physical I/O and uncertain receipts.
+            if (current != null) {
+                current.close();
+                current = null;
+            }
+        }
     }
 
     private static void rejectEqualityDeletes(FileScanTask task) {
@@ -605,34 +701,14 @@ public final class IcebergCompactionExecutor {
             Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, List<Record> rows,
             long targetFileSizeBytes, SortOrder order, String filePrefix) {
-        List<DataFile> files = new ArrayList<>();
-        DataWriter<Record> writer = null;
-        try {
+        try (var output = new RollingDataFiles(table, schema, spec, partition, targetFileSizeBytes, order,
+                filePrefix)) {
             for (Record row : rows) {
-                if (writer == null) {
-                    writer = newWriter(table, schema, spec, partition, order, filePrefix);
-                }
-                writer.write(row);
-                if (writer.length() >= targetFileSizeBytes) {
-                    writer.close();
-                    files.add(writer.toDataFile());
-                    writer = null;
-                }
+                output.write(row);
             }
-            if (writer != null) {
-                writer.close();
-                files.add(writer.toDataFile());
-            }
-            return files;
-        } catch (IOException e) {
-            if (writer != null) {
-                try {
-                    writer.close();
-                } catch (IOException suppressed) {
-                    e.addSuppressed(suppressed);
-                }
-            }
-            throw new UncheckedIOException("Failed to write compacted data file", e);
+            return output.finish();
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Failed to write compacted data files", failure);
         }
     }
 

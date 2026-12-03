@@ -300,6 +300,39 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
+    void compactPlainPartitionedFilesPreservesRowsAndStartingSequence() throws IOException {
+        var table = catalog.createTable(TableIdentifier.of(NAMESPACE, "plain_streamed_partitions"), TEST_SCHEMA,
+                PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(), Map.of("format-version", "2"));
+        for (String region : List.of("east", "west")) {
+            for (long id = 0; id < 6; id++) {
+                writePartitionFile(table, region, id);
+            }
+        }
+        table.refresh();
+        var parent = table.currentSnapshot();
+        UUID runId = UUID.randomUUID();
+        var summary = IcebergCompactionExecutor.compact(table,
+                IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES, runId);
+        assertThat(summary.filesCompacted()).isEqualTo(12);
+        assertThat(summary.filesProduced()).isEqualTo(2);
+        assertThat(summary.deleteFilesRemoved()).isZero();
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(parent.snapshotId());
+        assertThat(table.currentSnapshot().summary().get(IcebergCompactionExecutor.COMPACTION_RUN))
+                .isEqualTo(runId.toString());
+        try (var files = table.newScan().planFiles()) {
+            assertThat(files).hasSize(2).allSatisfy(task -> {
+                assertThat(task.file().recordCount()).isEqualTo(6);
+                assertThat(task.file().dataSequenceNumber()).isEqualTo(parent.sequenceNumber());
+                assertThat(task.file().fileSequenceNumber()).isEqualTo(table.currentSnapshot().sequenceNumber());
+            });
+        }
+        var actual = readAllRows(table).stream().map(row -> row.getField("name") + ":" + row.getField("id")).toList();
+        assertThat(actual).containsExactlyInAnyOrder("east:0", "east:1", "east:2", "east:3", "east:4", "east:5",
+                "west:0", "west:1", "west:2", "west:3", "west:4", "west:5");
+    }
+
+    @Test
     void physicalCompactionAndExpirationPreserveEachExactIndexHold() throws IOException {
         String name = "pinned_physical_compaction";
         Table table = createV3Table(name);
