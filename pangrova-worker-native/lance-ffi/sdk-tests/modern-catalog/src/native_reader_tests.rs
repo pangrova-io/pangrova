@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     control_metadata::observe,
-    fixture_scope::{load_fixture_scope, number},
+    fixture_scope::{load_fixture_scope, number, snapshot_input as input},
 };
 use arrow_array::{ffi, Array, Int32Array, StringArray};
 use object_store::{local::LocalFileSystem, ObjectStore};
@@ -22,36 +22,6 @@ fn hash(value: &Value) -> [u8; 32] {
     let value = value.as_str().unwrap();
     assert_eq!(value.len(), 64);
     std::array::from_fn(|i| u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).unwrap())
-}
-async fn input(root: &FsPath, fixture: &Value, store: &Arc<dyn ObjectStore>) -> SnapshotReadInput {
-    let (manifest, objects, directories) = load_fixture_scope(root, fixture, store).await;
-    let entry = &fixture["manifest"];
-    let location =
-        Path::from_absolute_path(directories[&None].join(entry["path"].as_str().unwrap())).unwrap();
-    let receipt = observe(store.as_ref(), &location, None).await.unwrap();
-    assert_eq!(receipt.size, number(&entry["size"]));
-    SnapshotReadInput {
-        membership: ReadMembership::SdkFixture(fixture["label"].as_str().unwrap().to_owned()),
-        version: number(&fixture["version"]),
-        manifest_sha256: hash(&entry["sha256"]),
-        manifest: ExactObject::new(store.clone(), receipt, METADATA_BUDGET as usize).unwrap(),
-        dataset_root: objects.base_roots[&None].clone(),
-        bases: manifest
-            .base_paths
-            .iter()
-            .map(|(&id, base)| {
-                (
-                    id,
-                    AuthorizedBase {
-                        recorded_uri: base.path.clone(),
-                        path: objects.base_roots[&Some(id)].clone(),
-                        is_dataset_root: base.is_dataset_root,
-                    },
-                )
-            })
-            .collect(),
-        objects: objects.receipts,
-    }
 }
 async fn open(input: SnapshotReadInput) -> Result<Arc<SnapshotReadSession>> {
     SnapshotReadSession::open(input, 1_048_576, METADATA_BUDGET, METADATA_BUDGET as usize).await

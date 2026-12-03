@@ -27,6 +27,9 @@ mod joined_owner;
 #[cfg(feature = "staged-writer")]
 #[path = "../../../src/modern_staged_writer.rs"]
 mod modern_staged_writer;
+#[cfg(feature = "schema-project")]
+#[path = "../../../src/modern_schema_project.rs"]
+mod modern_schema_project;
 #[cfg(feature = "catalog")]
 mod physical_file;
 #[cfg(any(all(test, feature = "catalog"), feature = "staged-writer"))]

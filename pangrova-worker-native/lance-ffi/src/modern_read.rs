@@ -377,6 +377,28 @@ impl SnapshotReadSession {
         (&self.manifest.schema).into()
     }
 
+    /// Build an ordinary metadata-only candidate from this exact accepted
+    /// parent; neither these bytes nor a successful SDK build publish it.
+    #[cfg(feature = "schema-project")]
+    pub(crate) async fn prepare_schema_reorder(
+        &self,
+        order: &[i32],
+        intent_id: &str,
+        transaction_id: uuid::Uuid,
+        timestamp_nanos: u128,
+    ) -> Result<crate::modern_schema_project::PreparedSchemaProject> {
+        self.manifest_object.verify().await?;
+        crate::modern_schema_project::prepare_reorder(
+            &self.manifest,
+            self.manifest_sha256,
+            order,
+            intent_id,
+            transaction_id,
+            timestamp_nanos,
+            self.metadata_budget,
+        )
+    }
+
     /// Resolve one qualified Blob through exact stable visibility and the
     /// accepted field's actual single carrier. Need no Arrow binary payload,
     /// provider-specific URI opening, listing or whole-object collection.

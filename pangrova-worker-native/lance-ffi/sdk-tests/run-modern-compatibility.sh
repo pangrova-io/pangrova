@@ -61,11 +61,11 @@ if command -v free >/dev/null 2>&1; then
   free -h
 fi
 df -h "$work"
-# Build the private reader and ordinary staged-writer adapters as a normal
-# library without test-only catalog authority, before the real SDK corpus.
+# Build the private reader, ordinary staged writer and schema project as a
+# normal library without test-only authority, before the real SDK corpus.
 cargo build --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
-  --no-default-features --features snapshot-reader,staged-writer --lib
+  --no-default-features --features snapshot-reader,staged-writer,schema-project --lib
 cargo test --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
   --features schema-fixtures,transaction-compatibility -- --test-threads=1
