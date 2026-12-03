@@ -14,6 +14,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -37,6 +38,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     private final List<DataFileMeta> inputs;
     private final String commitUser;
     private final Path spillDirectory;
+    private final PaimonCompactionGroupBudget budget;
 
     private volatile boolean cancellationRequested;
     private boolean started;
@@ -46,9 +48,14 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     private IOManagerImpl spill;
 
     PaimonAppendCompactionStage(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
-            BinaryRow partition, List<DataFileMeta> inputs, String commitUser, Path spillDirectory) {
+            BinaryRow partition, List<DataFileMeta> inputs, String commitUser, Path spillDirectory,
+            PaimonCompactionGroupBudget budget) {
         this.table = Objects.requireNonNull(table);
         this.parent = Objects.requireNonNull(parent);
+        this.budget = Objects.requireNonNull(budget);
+        if (expected.isEmpty() || expected.size() > budget.maxInputObjects() || inputs.size() != expected.size()) {
+            throw new IllegalArgumentException("Paimon SDK group exceeds its admitted input objects");
+        }
         this.expected = List.copyOf(expected);
         this.partition = Objects.requireNonNull(partition).copy();
         this.inputs = List.copyOf(inputs);
@@ -56,13 +63,20 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         this.spillDirectory = Objects.requireNonNull(spillDirectory);
     }
 
+    /** Actual SDK effect and observed object counts, not durable output or exit evidence. */
+    record Result(PaimonCompactionStageMessage.Encoded message, PaimonCompactionGroupBudget.Inventory input,
+            PaimonCompactionGroupBudget.Inventory output) {}
+
     /** Performs the actual admitted SDK task once; no I/O is opened by construction. */
-    synchronized PaimonCompactionStageMessage.Encoded execute(Runnable requireActive) throws IOException {
+    synchronized Result execute(Runnable requireActive) throws IOException {
+        Objects.requireNonNull(requireActive);
         if (started || closing) throw new IllegalStateException("Paimon SDK stage has already started or closed");
         started = true;
-        checkpoint(requireActive);
+        Runnable active = () -> requireRunning(requireActive);
+        active.run();
         PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, 0, -1, inputs);
-        checkpoint(requireActive);
+        var original = budget.measureInput(table.fileIO(), expected, active);
+        active.run();
         try {
             // Own the SDK executor explicitly. The default SDK close calls
             // shutdownNow but does not itself await termination.
@@ -74,10 +88,13 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
                 throw new IOException("Paimon SDK writer differs from the plain append stage");
             }
-            checkpoint(requireActive);
+            active.run();
             var message = new AppendCompactTask(partition, inputs).doCompact(table, append);
-            checkpoint(requireActive);
-            return PaimonCompactionStageMessage.encode(table, parent, expected, message);
+            active.run();
+            var encoded = PaimonCompactionStageMessage.encode(table, parent, expected, message);
+            var produced = budget.measureOutput(table.fileIO(), encoded.produced(), active);
+            active.run();
+            return new Result(encoded, original, produced);
         } catch (RuntimeException | Error failure) {
             throw failure;
         } catch (IOException failure) {
@@ -92,9 +109,11 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         cancellationRequested = true;
     }
 
-    private void checkpoint(Runnable requireActive) throws IOException {
+    private void requireRunning(Runnable requireActive) {
         requireActive.run();
-        if (cancellationRequested) throw new IOException("Paimon SDK compaction cancellation requested");
+        if (cancellationRequested) {
+            throw new CancellationException("Paimon SDK compaction cancellation requested");
+        }
     }
 
     /** Retry the same resources after an incomplete close; never discard an unresolved owner. */

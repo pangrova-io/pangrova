@@ -59,17 +59,23 @@ class PaimonCompactionManifestClosureTest {
                     .map(split -> (DataSplit) split).flatMap(split -> split.dataFiles().stream()).toList();
             var originalGroup = List.copyOf(original.dataFiles().values());
             String owner = table.coreOptions().createCommitUser();
+            var physicalBudget = new PaimonCompactionGroupBudget(16, 8L * 1024 * 1024, 8, 8L * 1024 * 1024);
             var stage = new PaimonAppendCompactionStage(table, parent, originalGroup, BinaryRow.EMPTY_ROW,
-                    files, owner, directory.resolve("spill"));
+                    files, owner, directory.resolve("spill"), physicalBudget);
             assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
             var checkpoints = new java.util.concurrent.atomic.AtomicInteger();
-            PaimonCompactionStageMessage.Encoded staged;
+            PaimonAppendCompactionStage.Result result;
             try (stage) {
-                staged = stage.execute(checkpoints::incrementAndGet);
+                result = stage.execute(checkpoints::incrementAndGet);
                 assertThat(checkpoints.get()).isGreaterThanOrEqualTo(4);
             }
             stage.close(); // The already joined SDK owner is idempotently closed.
             assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
+            var staged = result.message();
+            assertThat(result.input().physicalObjects()).isGreaterThan(staged.removed().size());
+            assertThat(result.output().physicalObjects()).isGreaterThan(staged.produced().size());
+            assertThat(result.input()).isEqualTo(observeLocalObjects(staged.removed()));
+            assertThat(result.output()).isEqualTo(observeLocalObjects(staged.produced()));
             var restored = PaimonCompactionStageMessage.decode(table, parent, originalGroup, staged.wire());
             assertThat(restored.wire()).isEqualTo(staged.wire());
             assertThat(restored.digest()).isEqualTo(staged.digest());
@@ -202,6 +208,19 @@ class PaimonCompactionManifestClosureTest {
                     .anyMatch(path -> path.endsWith(".index"));
             assertThat(selected.objects()).containsAll(untouched.alignedObjects());
         }
+    }
+
+    private static PaimonCompactionGroupBudget.Inventory observeLocalObjects(
+            List<PaimonManifestClosure.DataFile> files) throws Exception {
+        int count = 0;
+        long bytes = 0;
+        for (var file : files) {
+            for (var object : file.alignedObjects()) {
+                count++;
+                bytes = Math.addExact(bytes, Files.size(java.nio.file.Path.of(object.uri())));
+            }
+        }
+        return new PaimonCompactionGroupBudget.Inventory(count, bytes);
     }
 
     private static void append(FileStoreTable table, long value) throws Exception {
