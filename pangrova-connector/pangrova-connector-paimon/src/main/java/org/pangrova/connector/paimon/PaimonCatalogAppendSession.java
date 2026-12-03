@@ -200,12 +200,12 @@ public final class PaimonCatalogAppendSession {
     }
 
     /** Reuse the same admitted closure for ordinary rows and manifest-derived metadata. */
-    static PaimonSnapshotCommitPolicy.AppendSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
+    static PaimonSnapshotCommitPolicy.VerifiedSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
             AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound) throws IOException {
         return requireAcceptedClosure(accepted, selected, snapshot, bound, () -> {});
     }
 
-    static PaimonSnapshotCommitPolicy.AppendSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
+    static PaimonSnapshotCommitPolicy.VerifiedSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
             AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound, Runnable checkpoint)
             throws IOException {
         var verified = PaimonSnapshotCommitPolicy.appendSelection(

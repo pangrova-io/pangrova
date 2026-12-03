@@ -17,12 +17,14 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -102,6 +104,20 @@ class PaimonCompactionManifestClosureTest {
                 }
             }
             assertThat(PaimonManifestClosure.inspectAppendSelection(table, parent, io, budget)).isEqualTo(original);
+            var head = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", "s3://bucket/root/events",
+                    "compaction-fixture", UUID.randomUUID(), parent.id());
+            try (var retained = PaimonSharedObjectFileIOTest.compactionInput(table, current, io, head, budget)) {
+                var sealed = PaimonSnapshotCommitPolicy.compactionMembership(head,
+                        PaimonTableIdentity.schemaFingerprint(table.schema()), current, retained, budget, () -> {});
+                assertThat(sealed.dataFiles()).hasSize(1);
+                assertThat(sealed.receipts()).hasSize(selected.objects().size())
+                        .allMatch(receipt -> receipt.uri().startsWith(head.tableRoot() + "/"));
+                assertThat(sealed.dataFiles().values().iterator().next().alignedObjects())
+                        .extracting(CatalogObjectMembership.Required::uri).anyMatch(path -> path.endsWith(".index"));
+                var digest = CatalogObjectMembership.retained(head.scope(), sealed.receipts().iterator())
+                        .digest(head.scope());
+                assertThat(PaimonSnapshotCommitPolicy.properties(head, sealed.membership())).containsValue(digest);
+            }
             var read = table.newReadBuilder();
             var values = new ArrayList<Long>();
             try (var input = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {

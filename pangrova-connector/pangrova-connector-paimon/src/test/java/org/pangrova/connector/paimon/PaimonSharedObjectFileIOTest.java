@@ -586,6 +586,28 @@ class PaimonSharedObjectFileIOTest {
                 new PaimonRetainedObjects(head.scope(), objects));
     }
 
+    /** Normal exact-version fixture for a locally SDK-authored COMPACT closure, not a real cloud provider. */
+    static PaimonSharedObjectFileIO compactionInput(org.apache.paimon.table.FileStoreTable table,
+            org.apache.paimon.Snapshot snapshot, org.apache.paimon.fs.local.LocalFileIO local,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws IOException {
+        var owner = new Owner(StorageType.S3, false);
+        var route = location(owner);
+        var selected = PaimonManifestClosure.inspectCompactionSelection(table, snapshot, local, budget, () -> {});
+        var objects = new HashMap<String, PaimonRetainedObjects.Member>();
+        for (var file : selected.objects()) {
+            var localFile = java.nio.file.Path.of(file.uri());
+            String key = "events/" + java.nio.file.Path.of(table.location().toString()).relativize(localFile);
+            byte[] bytes = java.nio.file.Files.readAllBytes(localFile);
+            String version = "compacted-" + objects.size();
+            owner.store.replace(key, version, bytes);
+            objects.put(path(owner, key).toString(), new PaimonRetainedObjects.Member(head.namespaceId(),
+                    route.exactRevision(key, version, bytes.length),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)));
+        }
+        return PaimonSharedObjectFileIO.retained(path(owner, "").toString(), route, owner,
+                new PaimonRetainedObjects(head.scope(), objects));
+    }
+
     private static Map<String, PaimonRetainedObjects.Member> stagedObjects(org.apache.paimon.table.FileStoreTable table,
             org.apache.paimon.Snapshot snapshot, org.apache.paimon.fs.local.LocalFileIO local, Owner owner,
             PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws IOException {

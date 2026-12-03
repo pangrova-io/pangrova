@@ -197,7 +197,7 @@ public final class PaimonCatalogSystemTables {
         private long records;
 
         private Coverage(PaimonSystemTableView view, PaimonSnapshotCommitPolicy.Head head, Snapshot snapshot,
-                PaimonSnapshotCommitPolicy.AppendSelection verified, FileStoreTable table) {
+                PaimonSnapshotCommitPolicy.VerifiedSelection verified, FileStoreTable table) {
             this.view = view;
             manifestRoot = head.tableRoot() + "/manifest/";
             expectedRecords = snapshot.totalRecordCount();

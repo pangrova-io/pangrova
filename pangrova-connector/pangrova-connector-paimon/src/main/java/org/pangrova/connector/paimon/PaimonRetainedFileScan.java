@@ -269,7 +269,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     }
 
     private static List<File> reconcile(PaimonRetainedPublication accepted, Snapshot snapshot,
-            PaimonSnapshotCommitPolicy.AppendSelection verified, List<org.apache.paimon.table.source.Split> sdk,
+            PaimonSnapshotCommitPolicy.VerifiedSelection verified, List<org.apache.paimon.table.source.Split> sdk,
             ObjectLocation location, Runnable checkpoint) throws IOException {
         checkpoint.run();
         var primary = new HashMap<>(verified.dataFiles());
