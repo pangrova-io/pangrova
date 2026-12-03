@@ -48,6 +48,10 @@ public record CompactionPlan(ConnectorMaintenanceRun run, TableIdentity table, T
         }
     }
 
+    /**
+     * Computes the deterministic identity of the exact admitted plan.
+     * @return the canonical run and admission digest
+     */
     public Identity identity() {
         var digest = Sha256Digests.sha256();
         for (String part : new String[] {
@@ -58,7 +62,9 @@ public record CompactionPlan(ConnectorMaintenanceRun run, TableIdentity table, T
             Integer.toString(budget.maxInputFilesPerGroup()), Long.toString(budget.maxInputBytesPerGroup()),
             Long.toString(budget.maxWorkingSetBytesPerGroup()), Integer.toString(budget.maxOutputFilesPerGroup()),
             Long.toString(budget.maxOutputBytesPerGroup())
-        }) Sha256Digests.updateUtf8Frame(digest, part);
+        }) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
         return new Identity(run.tableId(), run.runId(), HexFormat.of().formatHex(digest.digest()));
     }
 
