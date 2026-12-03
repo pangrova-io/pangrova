@@ -42,6 +42,7 @@ mod cleanup;
 mod physical;
 mod physical_schema;
 mod scan;
+mod fragment_page;
 mod scan_identity;
 mod reader_output;
 mod storage;

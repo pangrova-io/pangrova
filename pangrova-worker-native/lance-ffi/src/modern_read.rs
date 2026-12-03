@@ -183,6 +183,21 @@ pub(crate) struct SnapshotReadSession {
     decoded_budget: usize,
 }
 
+/// Actual physical partition metadata from the immutable accepted manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManifestPartition {
+    pub(crate) partition_id: u64,
+    pub(crate) physical_rows: u64,
+}
+
+pub(crate) struct ManifestPartitionPage {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) total_partitions: usize,
+    pub(crate) partitions: Vec<ManifestPartition>,
+    pub(crate) next_partition_id: Option<u64>,
+}
+
 /// A local write stage tied to the exact accepted source manifest. The
 /// surrounding catalog still owns allocation, provider receipts and CAS.
 #[cfg(feature = "staged-writer")]
@@ -376,12 +391,11 @@ impl SnapshotReadSession {
         if manifest_sha256 != self.manifest_sha256 {
             return Err(invalid("Read unit differs from the accepted manifest"));
         }
-        let fragment_index = self
-            .manifest
-            .fragments
-            .iter()
-            .position(|fragment| fragment.id == partition_id)
-            .ok_or_else(|| invalid("Read unit partition is absent from its accepted manifest"))?;
+        let fragment_index = crate::fragment_page::find_fragment(
+            &self.manifest.fragments,
+            partition_id,
+        )
+        .ok_or_else(|| invalid("Read unit partition is absent from its accepted manifest"))?;
         let fragment = &self.manifest.fragments[fragment_index];
         if fragment.physical_rows.map(|rows| rows as u64) != Some(physical_rows)
             || physical_rows > self.row_budget
@@ -399,6 +413,50 @@ impl SnapshotReadSession {
             projection: None,
             metadata: MetadataReadBudget::new(self.metadata_budget),
             progress: ReadProgress::default(),
+        })
+    }
+
+    /// Page the same immutable SDK manifest already verified at admission.
+    /// No new listing, metadata clone or row read is performed.
+    pub(crate) fn partition_page(
+        &self,
+        after: Option<u64>,
+        page_size: usize,
+    ) -> Result<ManifestPartitionPage> {
+        let (page, has_more) = crate::fragment_page::ordered_fragment_page(
+            &self.manifest.fragments,
+            after,
+            page_size,
+        )
+        .map_err(invalid)?;
+        let partitions = page
+            .iter()
+            .map(|fragment| {
+                Ok(ManifestPartition {
+                    partition_id: fragment.id,
+                    physical_rows: fragment
+                        .physical_rows
+                        .ok_or_else(|| invalid("Accepted partition lacks physical rows"))?
+                        as u64,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let next_partition_id = if has_more {
+            Some(
+                partitions
+                    .last()
+                    .ok_or_else(|| invalid("Accepted partition page cannot be empty"))?
+                    .partition_id,
+            )
+        } else {
+            None
+        };
+        Ok(ManifestPartitionPage {
+            version: self.manifest.version,
+            manifest_sha256: self.manifest_sha256,
+            total_partitions: self.manifest.fragments.len(),
+            partitions,
+            next_partition_id,
         })
     }
 

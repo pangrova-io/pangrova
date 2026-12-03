@@ -49,6 +49,9 @@ mod fixture_scope;
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
 #[path = "../../../src/modern/row_lineage.rs"]
 mod row_lineage;
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+#[path = "../../../src/fragment_page.rs"]
+mod fragment_page;
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
 #[path = "../../../src/modern/row_visibility.rs"]

@@ -125,24 +125,12 @@ fn fragment_page(
     after: Option<u64>,
     page_size: usize,
 ) -> Result<(&[Fragment], bool), String> {
+    // Preserve the original legacy request-validation order.
     if page_size == 0 || page_size > 256 {
         return Err("Dataset partition page size violates its bound".into());
     }
-    if fragments.windows(2).any(|pair| pair[0].id >= pair[1].id) {
-        return Err("Pinned manifest partition IDs are duplicated or not strictly ordered".into());
-    }
-    let start = match after {
-        Some(id) => fragments
-            .binary_search_by_key(&id, |fragment| fragment.id)
-            .map(|index| index + 1)
-            .map_err(|_| "Dataset partition cursor is absent from the exact manifest")?,
-        None => 0,
-    };
-    let end = start
-        .checked_add(page_size)
-        .ok_or("Dataset partition page offset overflow")?
-        .min(fragments.len());
-    Ok((&fragments[start..end], end < fragments.len()))
+    crate::fragment_page::require_ordered_fragments(fragments)?;
+    crate::fragment_page::ordered_fragment_page(fragments, after, page_size)
 }
 
 pub(crate) async fn select(

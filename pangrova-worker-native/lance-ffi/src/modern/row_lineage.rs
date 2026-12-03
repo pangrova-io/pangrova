@@ -125,13 +125,11 @@ pub(crate) fn require_readable_fragments(manifest: &Manifest) -> Result<()> {
             "Unsupported or unbounded accepted fragment metadata",
         ));
     }
-    let mut ids = HashSet::new();
-    ids.try_reserve(manifest.fragments.len())
-        .map_err(|_| invalid("Accepted fragment metadata exceeds its count bound"))?;
+    crate::fragment_page::require_ordered_fragments(&manifest.fragments)
+        .map_err(Error::invalid_input)?;
     for fragment in manifest.fragments.iter() {
         let id = u32::try_from(fragment.id).map_err(|_| invalid("Invalid accepted fragment ID"))?;
         if id == RowAddress::TOMBSTONE_FRAG
-            || !ids.insert(id)
             || !fragment.overlays.is_empty()
             || fragment.physical_rows.is_none()
         {

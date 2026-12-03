@@ -958,6 +958,41 @@ fn selected_partition_requirements_follow_projection_and_original_deletion_recei
 }
 
 #[test]
+fn accepted_manifest_pages_follow_official_partition_order_without_reading_rows() {
+    runtime().block_on(async {
+        let (root, fixtures) = partition_fixtures();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        for fixture in fixtures.as_array().unwrap() {
+            let session = open(input(&root, fixture, &store).await).await.unwrap();
+            let expected = fixture["all_partitions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|fragment| ManifestPartition {
+                    partition_id: number(&fragment["id"]),
+                    physical_rows: number(&fragment["rows"]),
+                })
+                .collect::<Vec<_>>();
+            let mut seen = Vec::new();
+            let mut after = None;
+            for page_size in [1, 2].into_iter().cycle() {
+                let page = session.partition_page(after, page_size).unwrap();
+                assert_eq!(page.version, number(&fixture["version"]));
+                assert_eq!(page.manifest_sha256, hash(&fixture["manifest"]["sha256"]));
+                assert_eq!(page.total_partitions, expected.len());
+                assert!(page.partitions.len() <= page_size);
+                seen.extend(page.partitions);
+                let Some(next) = page.next_partition_id else { break };
+                assert_eq!(seen.last().unwrap().partition_id, next);
+                after = Some(next);
+            }
+            assert_eq!(seen, expected);
+            assert!(session.stable_rows.get().is_none());
+        }
+    });
+}
+
+#[test]
 fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carriers() {
     runtime().block_on(async {
         let (root, fixtures) = partition_fixtures();
