@@ -67,6 +67,48 @@ public class IcebergJdbcPublicationIntegrationTest {
     }
 
     @Test
+    void retainedReadOnlyCapabilitiesFollowOriginalS3Publication() throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire ->
+                verifyRetainedReadOnlyCapabilities(MigratedPostgres.create(),
+                        Files.createDirectory(directory.resolve("spool")), wire));
+    }
+
+    static void verifyRetainedReadOnlyCapabilities(DataSource db, Path spool, S3SdkWireFixture.Session wire)
+            throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        String root = "s3://fixture-bucket/warehouse/db/docs";
+        var winner = draft(root, spool, 7L);
+        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareInitial(db, StorageType.S3,
+                wire.wire().endpoint(), wire::provider, "none").record(db, List.of(winner.fragment()));
+        var base = initialize(db, first, wire::provider, spool);
+        upload(first, winner, base.inventory(), wire::provider, spool);
+        var published = write(first, base.metadata().metadataFileLocation(), wire::provider, spool);
+        var plan = first.plan();
+        IcebergCatalogPublication.Retained retained;
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            retained = JdbcIcebergRetainedSnapshots.load(connection, first.declaration(), plan.tenant(),
+                    plan.controlTableId(), plan.tableUuid(), published.publishedVersion());
+            connection.commit();
+        }
+        var expected = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
+        assertThat(expected).hasSize(1);
+        var pointer = pointer(db);
+        wire.wire().allowOrdinaryCurrentReads("warehouse/db/ordinary/");
+        int mixedStart = wire.wire().requests().size();
+        assertThat(IcebergServingReadFixture.splits(db, first, retained.snapshot(), false)).isEqualTo(expected);
+        assertThat(pointer(db)).isEqualTo(pointer);
+        var requests = wire.wire().requests();
+        var enrolledReads = requests.subList(mixedStart, requests.size()).stream()
+                .filter(r -> r.path().startsWith("/fixture-bucket/warehouse/db/docs/"))
+                .filter(r -> "GET".equals(r.method()) || "HEAD".equals(r.method())).toList();
+        assertThat(enrolledReads).isNotEmpty().allSatisfy(r ->
+                assertThat(r.query()).startsWith("versionId=original-version"));
+        assertThat(enrolledReads.stream().filter(r -> "GET".equals(r.method()))).isNotEmpty()
+                .allSatisfy(r -> assertThat(r.rangeBytes()).isBetween(1L, 8L * 1024 * 1024));
+    }
+
+    @Test
     void exactJdbcPointerOss() throws Exception {
         fixture(StorageType.OSS);
     }

@@ -9,7 +9,7 @@ description: "Diagnose and recover from coordinator or metadata clock skew"
 
 **Risk and recovery contract:** Host clock drift can affect authentication, observability and REMOTE shuffle. JDBC lease expiry uses the metadata database clock; it cannot be inferred solely from a host's time.
 
-[Repository qualification scenario](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/operations/game-day/scenarios/gd-006-clock-skew.md). It is a staging exercise, not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
+A staging exercise is not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
 
 ## Step 1: Measure clock discipline
 

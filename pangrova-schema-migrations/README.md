@@ -432,6 +432,15 @@ V241 records verified external Lance registration evidence and independent Datas
 evidence owners. Existing V161 registrations retain their original metadata.
 Capturing exact provider versions requires an explicit verification after upgrading.
 
+V242 admits accepted versioned-S3 Paimon members into the existing public snapshot
+vector only with original serving-catalog publication evidence and an independent
+active retained owner for each confirmed member. Historical qualification and
+retirement semantics are unchanged.
+
+V243 records independent Dataset owners of exact accepted versioned-S3 Iceberg
+write publications. Acquired and terminally retired owners remain distinct;
+retirement is not physical reclamation or qualification of a new read cohort.
+
 V244 records the immutable original retained Iceberg parent and admitted
 table-maintenance run identity before private compaction staging. The current
 lease and exact same-PostgreSQL catalog pointer are checked in the admission

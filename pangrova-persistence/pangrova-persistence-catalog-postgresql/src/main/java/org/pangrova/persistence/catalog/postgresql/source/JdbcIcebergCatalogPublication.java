@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.persistence.catalog.postgresql.enums.IcebergPublicationOwnerKind;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
@@ -39,13 +40,11 @@ final class JdbcIcebergCatalogPublication {
 
     record Member(UUID reservation, String fingerprint, Receipt receipt) {}
 
-    enum OwnerKind { WRITE, COMPACTION }
-
     /** Common immutable publication proof. Only an ordinary write has a native DML finalization. */
     record Accepted(String fingerprint, String baseUri, String uri, UUID metadataSlot, long snapshot,
-            long sequence, long count, String membershipDigest, OwnerKind ownerKind) {
+            long sequence, long count, String membershipDigest, IcebergPublicationOwnerKind ownerKind) {
         NativeWriteFinalization writeOutcome() {
-            if (ownerKind != OwnerKind.WRITE) {
+            if (ownerKind != IcebergPublicationOwnerKind.WRITE) {
                 throw new IllegalStateException("Iceberg maintenance publication is not an ordinary write receipt");
             }
             return new NativeWriteFinalization(NativeWriteCommitOutcome.COMMITTED, snapshot,
@@ -327,7 +326,8 @@ final class JdbcIcebergCatalogPublication {
                         row.getObject("metadata_slot", UUID.class), row.getLong("snapshot_id"),
                         row.getLong("sequence_number"), row.getLong("member_count"),
                         hex(row.getBytes("membership_sha256")),
-                        row.getBoolean("ordinary_write") ? OwnerKind.WRITE : OwnerKind.COMPACTION);
+                        row.getBoolean("ordinary_write") ? IcebergPublicationOwnerKind.WRITE
+                                : IcebergPublicationOwnerKind.COMPACTION);
             }
         }
     }
