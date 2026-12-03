@@ -169,6 +169,19 @@ pub(crate) struct SnapshotReadInput {
     pub(crate) objects: HashMap<(Option<u32>, Path), ExactObject>,
 }
 
+fn require_joined_read_sources<'a>(
+    task: &Arc<JoinedReadTask>,
+    manifest: &ExactObject,
+    mut objects: impl Iterator<Item = &'a ExactObject>,
+) -> Result<()> {
+    if !manifest.belongs_to_joined_task(task)
+        || objects.any(|object| !object.belongs_to_joined_task(task))
+    {
+        return Err(invalid("Selected partition sources belong to another read owner"));
+    }
+    Ok(())
+}
+
 /// Single immutable accepted manifest and private visible-row scope. No API
 /// accepts another caller-supplied Manifest or a naked physical row address
 /// after admission, including a different manifest with the same version.
@@ -229,6 +242,23 @@ impl AcceptedAppendStage {
 }
 
 impl SnapshotReadSession {
+    /// A joined Native-side session receives an already selected object
+    /// inventory from the original authority. Check the caller-owned task
+    /// scope before any SDK manifest IO; do not discover more objects.
+    pub(crate) async fn open_joined(
+        input: SnapshotReadInput,
+        task: &Arc<JoinedReadTask>,
+        row_budget: u64,
+        metadata_budget: u64,
+        decoded_budget: usize,
+    ) -> Result<Arc<Self>> {
+        if input.objects.len() > MAX_PARTITION_REQUIREMENTS {
+            return Err(invalid("Joined partition receipt inventory exceeds its bound"));
+        }
+        require_joined_read_sources(task, &input.manifest, input.objects.values())?;
+        Self::open(input, row_budget, metadata_budget, decoded_budget).await
+    }
+
     pub(crate) async fn open(
         input: SnapshotReadInput,
         row_budget: u64,
@@ -758,12 +788,11 @@ impl JoinedPartitionReader {
 impl SelectedPartitionReader {
     pub(crate) fn with_joined_task(self, task: &Arc<JoinedReadTask>) -> Result<JoinedPartitionReader> {
         let session = &self.reader.session;
-        if !session.manifest_object.belongs_to_joined_task(task)
-            || session.objects.receipts.values()
-                .any(|object| !object.belongs_to_joined_task(task))
-        {
-            return Err(invalid("Selected partition sources belong to another read owner"));
-        }
+        require_joined_read_sources(
+            task,
+            &session.manifest_object,
+            session.objects.receipts.values(),
+        )?;
         Ok(JoinedPartitionReader { reader: self })
     }
 

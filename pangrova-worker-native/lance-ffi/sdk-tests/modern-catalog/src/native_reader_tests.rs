@@ -1074,7 +1074,9 @@ fn owned_joined_selected_cursors_read_historical_files_until_task_closes() {
         for object in scoped.objects.values_mut() {
             *object = joined_fixture_object(&task, object.clone()).await;
         }
-        let session = open(scoped).await.unwrap();
+        let session = SnapshotReadSession::open_joined(
+            scoped, &task, 1_048_576, METADATA_BUDGET, METADATA_BUDGET as usize,
+        ).await.unwrap();
         let weak = Arc::downgrade(&session);
         let expected_schema = session.schema();
         let schema_sha = legacy_digest(&expected_schema).unwrap();
