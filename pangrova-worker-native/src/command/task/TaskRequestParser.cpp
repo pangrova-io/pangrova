@@ -32,7 +32,8 @@
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
+#include "capabilities/capability/EmbeddingVectorContract.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"
 #include "engine/shuffle/ShuffleTransferLimits.h"

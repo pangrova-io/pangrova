@@ -5,7 +5,6 @@ import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.cdc.CdcWriteSink;
 import org.pangrova.streaming.commit.CdcCommitCoordinator;
-import org.pangrova.streaming.maintenance.MaintenanceScheduler;
 import org.pangrova.streaming.watermark.WatermarkTracker;
 
 import java.util.Objects;
@@ -18,7 +17,7 @@ import java.util.Objects;
  * @param writeSink             writes CDC envelopes to the target table
  * @param quotaEnforcer         backpressure control for write throughput
  * @param watermarkTracker      per-table watermark state machine
- * @param maintenanceScheduler  compaction scheduling on write completion
+ * @param writeCompletionListener borrowed post-write notification, before source acknowledgement
  * @param runtimeHooks          metrics provider, failure listener, retry backoff, and optional 2PC
  *                               coordinator; a null coordinator inside the hooks
  *                               falls back to at-least-once semantics
@@ -29,7 +28,7 @@ public record CdcPipelineLoopContext(
     CdcWriteSink writeSink,
     CdcQuotaEnforcer quotaEnforcer,
     WatermarkTracker watermarkTracker,
-    MaintenanceScheduler maintenanceScheduler,
+    CdcWriteCompletionListener writeCompletionListener,
     CdcPipelineRuntimeHooks runtimeHooks
 ) {
 
@@ -39,7 +38,7 @@ public record CdcPipelineLoopContext(
         Objects.requireNonNull(writeSink, "writeSink must not be null");
         Objects.requireNonNull(quotaEnforcer, "quotaEnforcer must not be null");
         Objects.requireNonNull(watermarkTracker, "watermarkTracker must not be null");
-        Objects.requireNonNull(maintenanceScheduler, "maintenanceScheduler must not be null");
+        Objects.requireNonNull(writeCompletionListener, "writeCompletionListener must not be null");
         Objects.requireNonNull(runtimeHooks, "runtimeHooks must not be null");
     }
 

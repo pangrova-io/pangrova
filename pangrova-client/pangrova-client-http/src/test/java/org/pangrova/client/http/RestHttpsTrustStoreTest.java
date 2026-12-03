@@ -7,7 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 
 import java.net.http.HttpClient;
 import java.nio.file.Path;

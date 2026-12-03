@@ -4,7 +4,7 @@ import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.planner.api.enums.RetrievalScoreDirection;
 import org.pangrova.execution.api.enums.RetrievalMergeStrategy;
 import org.pangrova.execution.stage.enums.RetrievalSourceKind;
-import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
+import org.pangrova.execution.stage.intent.RetrievalMergeIntent;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalPlanBinder;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalPlanBinder.DistributedRetrieval;
 

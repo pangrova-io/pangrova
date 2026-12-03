@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.shuffle.api.descriptor.ShuffleProviderDescriptor;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
+import org.pangrova.generation.api.execution.CurrentGenerationAuthority;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -122,7 +123,7 @@ class GenerationStorageContractIsolationTest {
 
     private static void requireStorageContractsWithoutJdbc(ClassLoader loader) throws Exception {
         List<Class<?>> records = new ArrayList<>();
-        for (String name : List.of("execution.CurrentGenerationAuthority", "execution.GenerationStageExecutionStore",
+        for (String name : List.of("execution.GenerationStageExecutionStore",
                 "exchange.GenerationStageExchangeStore", "job.GenerationJobStore",
                 "publication.GenerationPublicationStore")) {
             var port = loader.loadClass("org.pangrova.persistence.generation.api." + name);
@@ -170,11 +171,49 @@ class GenerationStorageContractIsolationTest {
                 requireStorageSignatureWithoutJdbc(component.getGenericType());
             }
         }
-        var authority = loader.loadClass("org.pangrova.persistence.generation.api.execution.CurrentGenerationAuthority");
+        requireDomainAuthority(loader);
+        assertThatThrownBy(() -> loader.loadClass(
+                "org.pangrova.persistence.generation.api.execution.CurrentGenerationAuthority"))
+                .isInstanceOf(ClassNotFoundException.class);
+    }
+
+    @Test
+    void currentGenerationReadViewLinksWithoutPersistencePorts() throws Exception {
+        URL[] locations = {
+                GenerationDispatchSpec.class.getProtectionDomain().getCodeSource().getLocation(),
+                Sha256Digests.class.getProtectionDomain().getCodeSource().getLocation(),
+                ShuffleProviderDescriptor.class.getProtectionDomain().getCodeSource().getLocation(),
+                ExecutionAnchor.class.getProtectionDomain().getCodeSource().getLocation(),
+                org.pangrova.security.api.identity.UserIdentity.class.getProtectionDomain().getCodeSource().getLocation(),
+                QualifiedTableName.class.getProtectionDomain().getCodeSource().getLocation(),
+                org.pangrova.types.Type.class.getProtectionDomain().getCodeSource().getLocation(),
+                org.pangrova.batch.api.page.Page.class.getProtectionDomain().getCodeSource().getLocation()
+        };
+        // The evidence type is a domain read view. Consumers of it need
+        // neither the generation transaction ports nor query persistence.
+        try (var loader = new URLClassLoader(locations, ClassLoader.getPlatformClassLoader())) {
+            requireDomainAuthority(loader);
+            for (String absent : List.of(
+                    "org.pangrova.persistence.generation.api.execution.CurrentGenerationAuthority",
+                    "org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore",
+                    "org.pangrova.persistence.query.api.commit.WriteCommitEntry")) {
+                assertThatThrownBy(() -> loader.loadClass(absent)).isInstanceOf(ClassNotFoundException.class);
+            }
+        }
+    }
+
+    private static void requireDomainAuthority(ClassLoader loader) throws Exception {
+        var authority = loader.loadClass(CurrentGenerationAuthority.class.getName());
+        assertThat(authority.isInterface()).isTrue();
+        assertThat(authority.getClassLoader()).isSameAs(loader);
+        assertThat(authority.getProtectionDomain().getCodeSource().getLocation())
+                .isEqualTo(GenerationDispatchSpec.class.getProtectionDomain().getCodeSource().getLocation());
         assertThat(authority.getDeclaredMethods()).extracting(method -> method.getName())
                 .containsExactlyInAnyOrder("dispatchSpec", "executionAnchor", "currentDirectRoles");
         for (var method : authority.getDeclaredMethods()) {
             assertThat(method.getParameterCount()).isZero();
+            requireStorageSignatureWithoutJdbc(method.getGenericReturnType());
+            assertThat(method.getGenericReturnType().getTypeName()).doesNotContain("org.pangrova.persistence.");
         }
     }
 

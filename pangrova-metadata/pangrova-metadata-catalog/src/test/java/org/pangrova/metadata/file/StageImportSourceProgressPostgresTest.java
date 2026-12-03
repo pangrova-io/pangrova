@@ -1,5 +1,6 @@
 package org.pangrova.metadata.file;
 
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 import org.pangrova.persistence.file.api.enums.StageImportTerminal;
 import org.pangrova.common.enums.StagePublicationMode;
 
@@ -178,7 +179,7 @@ class StageImportSourceProgressPostgresTest {
     }
 
     /** Fixture evidence port; verifies repository observations, not a real Native child publication. */
-    private static final class CurrentAuthority implements JdbcStageImportStore.CurrentAuthority {
+    private static final class CurrentAuthority implements StageImportTransactionAuthority {
         private boolean verified;
         private boolean joined;
         private boolean committed;

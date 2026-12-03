@@ -465,6 +465,25 @@
             <classifier>tests</classifier>
             <scope>test</scope>
         </dependency>
+        <!-- The fixture test-jar does not propagate its test-only official SDK or Arrow Dataset. -->
+        <dependency>
+            <groupId>com.lancedb</groupId>
+            <artifactId>lance-core</artifactId>
+            <version>0.39.0</version>
+            <scope>test</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.apache.arrow</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.arrow</groupId>
+            <artifactId>arrow-dataset</artifactId>
+            <version>${arrow.version}</version>
+            <scope>test</scope>
+        </dependency>
         <!-- Actual JNI lifecycle fixtures have a separate, non-production package owner. -->
         <dependency>
             <groupId>org.pangrova</groupId>

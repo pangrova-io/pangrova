@@ -9,7 +9,7 @@
 
 #include <google/protobuf/message.h>
 
-#include "capabilities/capability/FunctionPlanBindings.h"
+#include "capabilities/capability/PlanFunctionDeclarations.h"
 #include "CanonicalTestRewrite.h"
 #include "substrait/plan.pb.h"
 

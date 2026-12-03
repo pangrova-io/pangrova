@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
-import org.pangrova.execution.binding.TaskRequestFactory;
+import org.pangrova.execution.context.TaskRequestFactory;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

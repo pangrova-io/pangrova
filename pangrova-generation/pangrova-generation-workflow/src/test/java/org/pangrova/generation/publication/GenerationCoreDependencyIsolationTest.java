@@ -19,7 +19,7 @@ class GenerationCoreDependencyIsolationTest {
                 "org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationTransactionAuthority",
                 "org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap", "org.postgresql.Driver",
                 "org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine",
-                "org.pangrova.execution.stage.binding.RetrievalGenerationIntent",
+                "org.pangrova.execution.stage.intent.RetrievalGenerationIntent",
                 "org.pangrova.planner.analysis.SqlCompiler",
                 "org.pangrova.worker.function.NativeFunctionCallbacks")) {
             assertThatThrownBy(() -> Class.forName(name, false, loader)).isInstanceOf(ClassNotFoundException.class);

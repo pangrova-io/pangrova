@@ -17,6 +17,6 @@
 
     <modules>
         <module>pangrova-execution-api</module>
-        <module>pangrova-execution-binding</module>
+        <module>pangrova-execution-context</module>
     </modules>
 </project>

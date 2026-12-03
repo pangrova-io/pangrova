@@ -1,15 +1,15 @@
 package org.pangrova.client.http;
 
 import com.sun.net.httpserver.HttpServer;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.client.session.RetryPolicy;
+import org.pangrova.common.concurrency.ExecutorDrain;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
@@ -37,6 +37,9 @@ class EndpointFailoverThreadSafetyTest {
     private static final RetryPolicy FAST_RETRY =
             new RetryPolicy(2, Duration.ofMillis(5), Duration.ofMillis(20), 1.5);
 
+    private LoopbackHttpServer ownerA;
+    private LoopbackHttpServer ownerB;
+    private LoopbackHttpServer ownerC;
     private HttpServer serverA;
     private HttpServer serverB;
     private HttpServer serverC;
@@ -46,25 +49,29 @@ class EndpointFailoverThreadSafetyTest {
 
     @BeforeEach
     void startServers() throws IOException {
-        serverA = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        serverB = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        serverC = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        serverA.setExecutor(Executors.newFixedThreadPool(4));
-        serverB.setExecutor(Executors.newFixedThreadPool(4));
-        serverC.setExecutor(Executors.newFixedThreadPool(4));
-        serverA.start();
-        serverB.start();
-        serverC.start();
-        portA = serverA.getAddress().getPort();
-        portB = serverB.getAddress().getPort();
-        portC = serverC.getAddress().getPort();
+        try {
+            ownerA = LoopbackHttpServer.start();
+            ownerB = LoopbackHttpServer.start();
+            ownerC = LoopbackHttpServer.start();
+            serverA = ownerA.server();
+            serverB = ownerB.server();
+            serverC = ownerC.server();
+            portA = ownerA.port();
+            portB = ownerB.port();
+            portC = ownerC.port();
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                stopServers();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
     }
 
     @AfterEach
     void stopServers() {
-        if (serverA != null) serverA.stop(0);
-        if (serverB != null) serverB.stop(0);
-        if (serverC != null) serverC.stop(0);
+        LoopbackHttpServer.closeAll(ownerA, ownerB, ownerC);
     }
 
     /**
@@ -128,25 +135,29 @@ class EndpointFailoverThreadSafetyTest {
             AtomicInteger successCount = new AtomicInteger();
 
             ExecutorService executor = Executors.newFixedThreadPool(threadCount);
-            for (int i = 0; i < threadCount; i++) {
-                executor.submit(() -> {
-                    try {
-                        startLatch.await();
-                        // All threads try to get query status simultaneously
-                        client.getQueryStatus("q-1");
-                        successCount.incrementAndGet();
-                    } catch (Exception ignored) {
-                        // Some may still fail if retries exhausted
-                    } finally {
-                        doneLatch.countDown();
-                    }
-                });
-            }
+            try {
+                for (int i = 0; i < threadCount; i++) {
+                    executor.submit(() -> {
+                        try {
+                            startLatch.await();
+                            // All threads try to get query status simultaneously
+                            client.getQueryStatus("q-1");
+                            successCount.incrementAndGet();
+                        } catch (Exception ignored) {
+                            // Some may still fail if retries exhausted
+                        } finally {
+                            doneLatch.countDown();
+                        }
+                    });
+                }
 
-            // Release all threads at once
-            startLatch.countDown();
-            doneLatch.await(30, TimeUnit.SECONDS);
-            executor.shutdown();
+                // Release all threads at once
+                startLatch.countDown();
+                assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+            } finally {
+                startLatch.countDown();
+                ExecutorDrain.shutdownAndAwait(executor, 5_000);
+            }
 
             // At least some threads should have succeeded by failing over to B or C
             assertThat(successCount.get())
@@ -213,22 +224,26 @@ class EndpointFailoverThreadSafetyTest {
             CountDownLatch doneLatch = new CountDownLatch(threadCount);
 
             ExecutorService executor = Executors.newFixedThreadPool(threadCount);
-            for (int i = 0; i < threadCount; i++) {
-                executor.submit(() -> {
-                    try {
-                        startLatch.await();
-                        client.getQueryStatus("q-fail");
-                    } catch (Exception ignored) {
-                        // Expected: all endpoints return 503, retries exhaust
-                    } finally {
-                        doneLatch.countDown();
-                    }
-                });
-            }
+            try {
+                for (int i = 0; i < threadCount; i++) {
+                    executor.submit(() -> {
+                        try {
+                            startLatch.await();
+                            client.getQueryStatus("q-fail");
+                        } catch (Exception ignored) {
+                            // Expected: all endpoints return 503, retries exhaust
+                        } finally {
+                            doneLatch.countDown();
+                        }
+                    });
+                }
 
-            startLatch.countDown();
-            doneLatch.await(30, TimeUnit.SECONDS);
-            executor.shutdown();
+                startLatch.countDown();
+                assertThat(doneLatch.await(30, TimeUnit.SECONDS)).isTrue();
+            } finally {
+                startLatch.countDown();
+                ExecutorDrain.shutdownAndAwait(executor, 5_000);
+            }
 
             // Each thread should have tried multiple endpoints in its retry loop.
             // With 2 retries (3 attempts) and 3 endpoints, traffic should spread across all three.

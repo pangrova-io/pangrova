@@ -1,6 +1,6 @@
 // Typed literal decoding shared by expressions, ARRAYs, and VirtualTable.
 #include "engine/velox/plan/VeloxPlanConverter.h"
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 
 #include <limits>
 #include <cstdlib>
