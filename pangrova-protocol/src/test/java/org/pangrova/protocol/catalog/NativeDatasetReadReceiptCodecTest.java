@@ -18,6 +18,11 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
+import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
+import org.pangrova.protocol.v2.LancePartitionObjectRequirement;
+import org.pangrova.protocol.v2.RuntimeCommandResponse;
+import org.pangrova.protocol.v2.SecurityContext;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
@@ -83,6 +88,34 @@ class NativeDatasetReadReceiptCodecTest {
         assertThat(decoded.completeDataObjects()).isEqualTo(2);
         assertThat(decoded.completeMembershipSha256()).isEqualTo(complete).isNotEqualTo(selected);
         assertThat(decoded).isEqualTo(original);
+        var manifestOnly = manifestPlan(snapshot, partition, closure, scope, requirements);
+        NativeDatasetReadPlanCodec.requireSameCompleteSeal(manifestOnly, wire);
+    }
+
+    private static ScanPartitionDetail manifestPlan(AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition,
+            AcceptedSourceClosure closure, CatalogObjectMembership.Scope scope, Requirements requirements) throws Exception {
+        var empty = new Requirements(requirements.publication(), requirements.partitionId(),
+                requirements.physicalRows(), List.of());
+        String emptyDigest = CatalogObjectMembership.verifyExact(scope,
+                List.<Required>of().iterator(), List.<ExactReceipt>of().iterator()).digest(scope);
+        var original = NativeDatasetReadReceiptCodec.bind(partition,
+                new Hydrated(snapshot, empty, new SelectedMembers(closure, List.of(), emptyDigest)));
+        var request = DatasetPlanPartitionReadRequest.newBuilder()
+                .setCatalog(partition.getAcceptedSnapshot().getCatalog())
+                .setSecurity(SecurityContext.newBuilder().setTenantId(snapshot.tenant()))
+                .setManifestPartition(original).addPhysicalProjection("key")
+                .setDeadlineEpochMs(1000).setMetadataBudgetBytes(64).build();
+        var plan = DatasetPlanPartitionReadResult.newBuilder().setManifestPartition(original)
+                .setSdkJoined(true).addPhysicalProjection("key")
+                .addObjects(LancePartitionObjectRequirement.newBuilder().setRelativePath("data/part-a.lance")
+                        .setExpectedSizeBytes(4)).build();
+        var response = RuntimeCommandResponse.newBuilder().setSuccess(true)
+                .setPayload(com.google.protobuf.Any.pack(plan)).build();
+        assertThat(NativeDatasetReadReceiptCodec.decodeOriginalSelection(original).objects()).isEmpty();
+        assertThat(NativeDatasetReadPlanCodec.decode(
+                DatasetPlanPartitionReadRequest.parseFrom(request.toByteArray()),
+                RuntimeCommandResponse.parseFrom(response.toByteArray()))).isEqualTo(requirements);
+        return original;
     }
 
     private static ExactReceipt receipt(CatalogObjectMembership.Scope scope, String relative, String version,

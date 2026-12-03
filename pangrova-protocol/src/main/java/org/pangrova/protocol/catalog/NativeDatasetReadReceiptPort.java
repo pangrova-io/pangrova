@@ -109,6 +109,11 @@ public interface NativeDatasetReadReceiptPort {
         return NativeDatasetReadReceiptCodec.bind(partition, hydrateReadReceipts(session, snapshot, requirements));
     }
 
+    /** The existing authenticated metadata control plans exact SDK requirements, then the same
+     * original catalog authority hydrates those selected members. Not a public scan admission. */
+    ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection);
+
     Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             Requirements requirements);
 }

@@ -4263,6 +4263,28 @@ file {
     field { name: "accepted_snapshot" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
   }
   message_type {
+    name: "DatasetPlanPartitionReadRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "manifest_partition" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ScanPartitionDetail" json_name: "manifestPartition" }
+    field { name: "physical_projection" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+  }
+  message_type {
+    name: "LancePartitionObjectRequirement"
+    field { name: "relative_path" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "expected_size_bytes" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "expectedSizeBytes" proto3_optional: true }
+    oneof_decl { name: "_expected_size_bytes" }
+  }
+  message_type {
+    name: "DatasetPlanPartitionReadResult"
+    field { name: "manifest_partition" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ScanPartitionDetail" json_name: "manifestPartition" }
+    field { name: "physical_projection" number: 2 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    field { name: "objects" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionObjectRequirement" json_name: "objects" }
+    field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
     name: "DatasetSchemaFingerprintRequest"
     field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
     field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
@@ -4579,6 +4601,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_RECOVER_EXECUTOR_CREATION" number: 21 }
     value { name: "RUNTIME_COMMAND_TYPE_FINALIZE_FUNCTION_CATALOG" number: 22 }
     value { name: "RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS" number: 23 }
+    value { name: "RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ" number: 24 }
   }
   enum_type {
     name: "ExecutorCreationState"
