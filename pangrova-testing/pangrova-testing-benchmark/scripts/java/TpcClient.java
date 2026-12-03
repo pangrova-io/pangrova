@@ -11,6 +11,7 @@ import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.exception.TransportException;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
 import java.io.BufferedReader;
@@ -121,8 +122,12 @@ public final class TpcClient {
                     ? switch (connection.errorCode()) {
                         case "QUERY_STATUS_DEADLINE_EXCEEDED" -> "query-timeout";
                         case "CONNECTION_INTERRUPTED" -> "interrupted";
-                        default -> error.getClass().getSimpleName();
-                    } : error.getClass().getSimpleName();
+                        default -> connection.errorCode();
+                    } : error instanceof TransportException transport
+                        ? switch (transport.transportErrorCode()) {
+                            case "TRANSPORT_QUERY_DEADLINE_EXCEEDED" -> "query-timeout";
+                            default -> transport.transportErrorCode();
+                        } : error.getClass().getSimpleName();
             ObjectNode response = failure(query, reason);
             if (error.getStackTrace().length > 0) response.put("errorLocation", error.getStackTrace()[0].toString());
             return response;

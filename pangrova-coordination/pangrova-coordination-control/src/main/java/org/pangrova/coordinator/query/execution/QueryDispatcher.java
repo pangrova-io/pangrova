@@ -406,7 +406,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.workerManager(), deps.taskScheduler(), deps.cacheAffinityAssigner(),
                 deps.spillBudget() != null
                         ? deps.spillBudget() : new SpillBudget(0),
-                deps.embeddingModelRegistry(), deps.taskTracker()::placementLoad);
+                deps.embeddingModelRegistry(), deps.taskTracker()::placementLoad,
+                deps.taskTracker()::preparedWorkerGrants, deps.taskTracker()::retainsWorkerGrant);
     }
 
     private static DAGDispatchEngine createDagEngine(

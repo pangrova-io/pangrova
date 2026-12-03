@@ -42,9 +42,17 @@ def stop_process_group(process, timeout):
         return False
 
 
-def receive_exact(connection, size):
+def readiness_io_timeout(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Lance fixture authority readiness handshake timed out")
+    return min(1, remaining)
+
+
+def receive_exact(connection, size, deadline):
     chunks = bytearray()
     while len(chunks) < size:
+        connection.settimeout(readiness_io_timeout(deadline))
         chunk = connection.recv(size - len(chunks))
         if not chunk:
             raise OSError("Fixture closed its readiness response")
@@ -52,17 +60,18 @@ def receive_exact(connection, size):
     return bytes(chunks)
 
 
-def check_ready(endpoint, nonce):
+def check_ready(endpoint, nonce, deadline):
     """Verify the live authority, without printing its credentials or nonce."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-        connection.settimeout(1)
+        connection.settimeout(readiness_io_timeout(deadline))
         connection.connect(str(endpoint))
         request = json.dumps({"operation": "catalog", "nonce": nonce}).encode()
+        connection.settimeout(readiness_io_timeout(deadline))
         connection.sendall(struct.pack("!I", len(request)) + request)
-        size = struct.unpack("!I", receive_exact(connection, 4))[0]
+        size = struct.unpack("!I", receive_exact(connection, 4, deadline))[0]
         if not 0 < size <= 32 * 1024 * 1024:
             raise RuntimeError("Invalid fixture readiness frame")
-        response = json.loads(receive_exact(connection, size))
+        response = json.loads(receive_exact(connection, size, deadline))
         if response.get("success") is not True or not response.get("catalog"):
             raise RuntimeError("Real PostgreSQL/Lance authority rejected readiness")
 
@@ -79,32 +88,58 @@ def prepare_fixture_image(command, workdir, log_file, timeout=300):
         raise RuntimeError(f"Lance fixture image preparation exited {result.returncode}; see {log_file}")
 
 
+def wait_for_fixture(process, endpoint, ready, database_ready, nonce, log_file,
+                     database_timeout, authority_timeout):
+    # A real container may be healthy before its schema and catalog authority
+    # have been initialized. These independent phases must not share a budget.
+    if database_timeout <= 0 or authority_timeout <= 0:
+        raise ValueError("Lance fixture phase timeouts must be positive")
+    database_started = False
+    phase = "PostgreSQL startup"
+    started = time.monotonic()
+    deadline = started + database_timeout
+    while True:
+        now = time.monotonic()
+        if now >= deadline:
+            raise RuntimeError(f"Lance fixture {phase} timed out; see {log_file}")
+        if not database_started and database_ready.is_file():
+            print(f"Lance fixture PostgreSQL ready in {now - started:.1f}s", flush=True)
+            database_started = True
+            phase = "schema/authority initialization"
+            started = now
+            deadline = now + authority_timeout
+        code = process.poll()
+        if code is not None:
+            raise RuntimeError(f"Lance fixture exited {code} during {phase}; see {log_file}")
+        if database_started and endpoint.is_socket() and ready.is_file():
+            check_ready(endpoint, nonce, deadline)
+            now = time.monotonic()
+            if now >= deadline:
+                raise RuntimeError(f"Lance fixture {phase} timed out; see {log_file}")
+            print(f"Lance fixture schema/authority ready in {now - started:.1f}s", flush=True)
+            return
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+
+
 @contextmanager
-def fixture(command, workdir, log_file, timeout=180, stop_timeout=30):
+def fixture(command, workdir, log_file, database_timeout=180, authority_timeout=300, stop_timeout=30):
     # A short Unix socket path also fits macOS's sockaddr_un limit.
     with tempfile.TemporaryDirectory(prefix="pgf-", dir="/tmp") as temporary:
         directory = Path(temporary)
         directory.chmod(0o700)
         endpoint, ready = directory / "s", directory / "ready.json"
+        database_ready = directory / "database-ready"
         nonce = secrets.token_hex(32)
         environment = dict(os.environ, PANGROVA_LANCE_FIXTURE_SOCKET=str(endpoint),
                            PANGROVA_LANCE_FIXTURE_NONCE=nonce)
         with log_file.open("wb") as output:
             process = subprocess.Popen(
-                [*command, str(endpoint), str(ready)], cwd=workdir,
+                [*command, str(endpoint), str(ready), str(database_ready)], cwd=workdir,
                 env=environment, stdin=subprocess.DEVNULL,
                 stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
             try:
-                deadline = time.monotonic() + timeout
-                while True:
-                    if process.poll() is not None:
-                        raise RuntimeError(f"Lance fixture exited {process.returncode}; see {log_file}")
-                    if endpoint.is_socket() and ready.is_file():
-                        check_ready(endpoint, nonce)
-                        break
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"Lance fixture readiness timed out; see {log_file}")
-                    time.sleep(0.1)
+                wait_for_fixture(process, endpoint, ready, database_ready, nonce, log_file,
+                                 database_timeout, authority_timeout)
                 yield environment
                 if process.poll() is not None:
                     raise RuntimeError(f"Lance fixture exited during CTest; see {log_file}")
@@ -210,8 +245,8 @@ def main():
         # Use the same Docker API level as the Maven Testcontainers JVMs.
         command = [str(java), "-Dapi.version=1.44", "--add-opens=java.base/java.nio=ALL-UNNAMED",
                    "-cp", classpath, BROKER]
-        # Software-emulated Docker can spend most of the broker readiness
-        # budget pulling and unpacking a cold image. Keep that work separate.
+        # A cold macOS Docker image can consume the preparation budget.
+        # Keep that work separate from database and authority readiness.
         if sys.platform == "darwin":
             prepare_fixture_image(command, native.parent, logs / "container-image.log")
         # Honor the caller's Docker/Testcontainers endpoint and ASAN_OPTIONS.

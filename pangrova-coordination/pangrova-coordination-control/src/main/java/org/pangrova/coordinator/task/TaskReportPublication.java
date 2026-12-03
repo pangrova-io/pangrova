@@ -6,6 +6,10 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.protocol.v2.TaskAttemptId;
 
 /** An actual report-operation lease; its publication obligation survives failed journal/side effects. */
@@ -51,6 +55,10 @@ public final class TaskReportPublication implements AutoCloseable {
         final long sequence;
         final long timestamp;
         final ByteString canonicalDigest;
+        // The complete immutable report digest remains the replay identity.
+        // Physical exit may arrive first as a compact seal response, without
+        // the publication payload; retain its separate bounded association.
+        final TaskReport terminalDrain;
         final org.pangrova.protocol.v2.NativeTaskStats supplementalStats;
         final org.pangrova.common.client.error.ErrorDetail error;
         final org.pangrova.protocol.rest.data.WriteResultDescriptor writeResult;
@@ -93,6 +101,10 @@ public final class TaskReportPublication implements AutoCloseable {
             errorMetadata = report.errorMetadata();
             var canonical = report.canonicalEvidence();
             canonicalDigest = canonical == null ? null : ProtocolChecksums.sha256(canonical).getDigest();
+            var status = report.canonicalStatus();
+            terminalDrain = !resourceOnly && status != null && status.getState() == TaskState.TASK_STATE_FINISHED
+                    && status.getExecutionDrainState() != ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED
+                    ? CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(status) : null;
         }
 
         boolean matches(org.pangrova.protocol.rest.task.TaskStatusReport retry) {
