@@ -44,20 +44,20 @@ thread_local! {
 // production cutover uses the one existing Native runtime, never both graphs.
 static RUNTIME: OnceLock<Result<Runtime>> = OnceLock::new();
 
-fn runtime() -> Result<&'static Runtime> {
+pub(crate) fn runtime() -> Result<&'static Runtime> {
     RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
         .enable_all().build().map_err(|error| error.to_string()))
         .as_ref().map_err(Clone::clone)
 }
 
-fn set_error(error: String) {
+pub(crate) fn set_error(error: String) {
     LAST_ERROR.with(|slot| {
         *slot.borrow_mut() = CString::new(error.replace('\0', " ")).unwrap_or_default();
     });
 }
 
 // No panic crosses a C boundary, and no failed call reports successful IO.
-fn ffi<T>(fallback: T, operation: impl FnOnce() -> Result<T>) -> T {
+pub(crate) fn ffi<T>(fallback: T, operation: impl FnOnce() -> Result<T>) -> T {
     match catch_unwind(AssertUnwindSafe(operation)) {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => { set_error(error); fallback }
@@ -68,12 +68,12 @@ fn ffi<T>(fallback: T, operation: impl FnOnce() -> Result<T>) -> T {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LanceCModernText {
-    data: *const u8,
-    len: usize,
+    pub(crate) data: *const u8,
+    pub(crate) len: usize,
 }
 
 impl LanceCModernText {
-    unsafe fn copy(self, bound: usize) -> Result<String> {
+    pub(crate) unsafe fn copy(self, bound: usize) -> Result<String> {
         if self.data.is_null() || self.len == 0 || self.len > bound {
             return Err("Invalid bounded modern Lance text view".into());
         }
@@ -81,7 +81,7 @@ impl LanceCModernText {
         std::str::from_utf8(bytes).map(str::to_owned).map_err(|error| error.to_string())
     }
 
-    fn view(value: &str) -> Self {
+    pub(crate) fn view(value: &str) -> Self {
         Self { data: value.as_ptr(), len: value.len() }
     }
 }

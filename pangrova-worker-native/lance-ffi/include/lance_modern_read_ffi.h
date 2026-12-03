@@ -50,6 +50,34 @@ typedef struct LanceCModernReadUnit {
   uint64_t decoded_bytes;
 } LanceCModernReadUnit;
 
+/* Format-neutral original S3 object owner for the same modern SDK process.
+ * This is the first managed-source-v2 typed route only. The existing C++
+ * filesystem SPI/StorageReadLease validates the canonical original receipt,
+ * catalog, tenant, task and route before constructing this view. This ABI
+ * independently compares the original scope using the same legacy codec.
+ * Credentials are explicit from that admitted task, never ambient.
+ * All views are borrowed only during open. No provider mutation or new
+ * catalog authority. The returned handle uses the existing stat/read/close
+ * contract; do not link the legacy Rust archive into this process. */
+typedef struct LanceCModernS3ReadRoute {
+  LanceCModernText root_uri;
+  LanceCModernText bucket;
+  LanceCModernText object_key;
+  LanceCModernText endpoint;
+  LanceCModernText region;
+  LanceCModernText access_key_id;
+  LanceCModernText secret_access_key;
+  LanceCModernText session_token;
+  LanceCModernText version;
+  uint8_t scope_sha256[32];
+  uint64_t object_size;
+  uint32_t path_style;
+  uint32_t tls;
+} LanceCModernS3ReadRoute;
+
+LanceCVersionReader* lance_modern_s3_managed_version_reader_open(
+    const LanceCModernS3ReadRoute* route);
+
 typedef struct LanceCModernObjectRequirement {
   LanceCModernText path;
   uint32_t has_expected_size;

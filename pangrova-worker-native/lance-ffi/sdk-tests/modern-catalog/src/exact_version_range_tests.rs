@@ -10,9 +10,9 @@ use std::{
     time::Instant,
 };
 
-const SIZE: u64 = 100 * 1024 * 1024 * 1024;
-const OFFSET: u64 = 8 * 1024 * 1024 * 1024 + 13;
-const VERSION: &str = "ordinary-historical-7";
+pub(crate) const SIZE: u64 = 100 * 1024 * 1024 * 1024;
+pub(crate) const OFFSET: u64 = 8 * 1024 * 1024 * 1024 + 13;
+pub(crate) const VERSION: &str = "ordinary-historical-7";
 
 fn accept(listener: &TcpListener) -> TcpStream {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -48,21 +48,10 @@ fn request(reader: &mut BufReader<TcpStream>) -> String {
     headers
 }
 
-#[test]
-fn released_modern_sdk_reads_actual_original_stat_and_large_bounded_range() {
+pub(crate) fn historical_fixture(exercise: impl FnOnce(&str)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    let store = AmazonS3Builder::new()
-        .with_bucket_name("bucket")
-        .with_region("us-east-1")
-        .with_endpoint(format!("http://{}", listener.local_addr().unwrap()))
-        .with_allow_http(true)
-        .with_virtual_hosted_style_request(false)
-        .with_access_key_id("fixture-access")
-        .with_secret_access_key("fixture-secret")
-        .with_token("fixture-session")
-        .with_retry(RetryConfig { max_retries: 0, ..Default::default() })
-        .build().unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let mut head = BufReader::new(accept(&listener));
         let headers = request(&mut head);
@@ -76,19 +65,34 @@ fn released_modern_sdk_reads_actual_original_stat_and_large_bounded_range() {
         assert!(headers.to_ascii_lowercase().contains(&format!("range: bytes={OFFSET}-{}\r\n", OFFSET+3)));
         write!(get.get_mut(), "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes {OFFSET}-{}/{SIZE}\r\nx-amz-version-id: {VERSION}\r\nConnection: close\r\n\r\nold!", OFFSET+3).unwrap();
     });
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2).enable_all().build().unwrap();
-    runtime.block_on(async {
-        let reader = ExactVersionReader::s3(&store, &Path::parse("warehouse/file.lance").unwrap(),
-            "us-east-1", VERSION, SIZE).await.unwrap();
-        let actual = reader.stat(Duration::from_secs(3)).await.unwrap();
-        assert_eq!(actual.version, VERSION);
-        assert_eq!(actual.size, SIZE);
-        assert_eq!(actual.last_modified_seconds, 1445412480);
-        assert_eq!(actual.etag.as_deref(), Some("\"original-etag\""));
-        let mut output = [0u8; 4];
-        reader.read(OFFSET, &mut output).await.unwrap();
-        assert_eq!(output, *b"old!");
-    });
+    exercise(&endpoint);
     server.join().unwrap();
+}
+
+#[test]
+fn released_modern_sdk_reads_actual_original_stat_and_large_bounded_range() {
+    historical_fixture(|endpoint| {
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("bucket").with_region("us-east-1")
+            .with_endpoint(endpoint).with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
+            .with_access_key_id("fixture-access").with_secret_access_key("fixture-secret")
+            .with_token("fixture-session")
+            .with_retry(RetryConfig { max_retries: 0, ..Default::default() })
+            .build().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let reader = ExactVersionReader::s3(&store, &Path::parse("warehouse/file.lance").unwrap(),
+                "us-east-1", VERSION, SIZE).await.unwrap();
+            let actual = reader.stat(Duration::from_secs(3)).await.unwrap();
+            assert_eq!(actual.version, VERSION);
+            assert_eq!(actual.size, SIZE);
+            assert_eq!(actual.last_modified_seconds, 1445412480);
+            assert_eq!(actual.etag.as_deref(), Some("\"original-etag\""));
+            let mut output = [0u8; 4];
+            reader.read(OFFSET, &mut output).await.unwrap();
+            assert_eq!(output, *b"old!");
+        });
+    });
 }

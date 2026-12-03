@@ -78,6 +78,9 @@ mod exact_s3_transport;
 #[cfg(feature = "native-read-abi")]
 #[path = "../../../src/modern/exact_version_range.rs"]
 mod exact_version_range;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/modern_s3_read_ffi.rs"]
+mod modern_s3_read_ffi;
 #[cfg(feature = "arrow-fence")]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;

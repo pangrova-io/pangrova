@@ -101,4 +101,4 @@ impl ExactVersionReader {
 
 #[cfg(test)]
 #[path = "../../sdk-tests/modern-catalog/src/exact_version_range_tests.rs"]
-mod tests;
+pub(crate) mod tests;
