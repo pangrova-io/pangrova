@@ -72,8 +72,19 @@ original S3 version and table root. A later same-key replacement can change
 the bytes returned by an ordinary S3 GET while this query still returns the
 selected snapshot’s rows. Missing receipts or a changed managed table identity
 fail the query. This read path covers whole Parquet data files without delete
-files. Incremental scans, index-assisted reads and system tables require
-separate support.
+files. This enrolled exact-version cohort exposes read-only capabilities.
+Ordinary SDK data and metadata mutations are not supported on it; incremental
+scans, index-assisted reads and system tables require separate support. A
+logical Dataset definition does not establish a retained dataset version.
+Publishing a reference-backed Dataset from this cohort requires a
+receipt-backed hold, which is not yet available. Legacy SDK-tag retention for
+Dataset publication, scalar-index construction and materialization is not
+admitted for these tables. Ordinary Iceberg tables retain their existing
+support.
+
+This capability boundary does not qualify a concurrent first enrollment,
+migration of previously acquired holds, already-issued asynchronous writes,
+or physical reclamation.
 
 
 ### Catalog Types

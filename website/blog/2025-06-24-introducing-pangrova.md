@@ -360,7 +360,7 @@ Known open items include:
 - **Table and file plane:** Native DIRECTORY execution, billion-entry directory
   publication, 100 GiB transfer, PB-scale data, and Linux production qualification.
 - **Modularization:** P0–P12 boundaries are enforced by the module manifest and the
-  domain-modularization ADR; remaining work is tracked as issues.
+  architecture rules and owning subsystem docs; remaining work is tracked as issues.
 
 ### 4.3 The direction in one sentence
 

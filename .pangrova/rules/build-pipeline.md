@@ -112,8 +112,12 @@ python3 pangrova-worker-native/bin/run-native-tests.py --build-dir pangrova-work
 
 UBSan uses `dev-ubsan` and `--build-dir pangrova-worker-native/build-ubsan`. On macOS,
 pass `CMAKE_PROJECT_folly_INCLUDE=<repo>/pangrova-worker-native/cmake/AsanFollyCompat.cmake`
-to Folly's configure; on arm64 with Folly v2026.01.05.00 and LLVM 17.0.6 build the
-[qualified Darwin dependency](../../engineering-records/development/execution-backlog.md#darwin-function).
+to Folly's configure. On arm64 with Folly v2026.01.05.00 and LLVM 17.0.6, use
+[the Darwin LLVM preparation script](../../pangrova-worker-native/bin/build-darwin-llvm-function-prefix.py)
+and [the matching ASan Folly build script](../../pangrova-worker-native/bin/build-darwin-asan-folly.py).
+Keep their output and qualification evidence in a separate build location; verify the
+actual compiler and instrumented dependency cohort before using it. Qualification
+applies to the measured artifact only.
 The macOS gate runs `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` and does not qualify
 LeakSanitizer; Linux ASan/LSan is a separate release gate. The runner rejects a
 recoverable sanitizer diagnostic even when CTest succeeds.
