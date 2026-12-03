@@ -1,50 +1,28 @@
-package org.pangrova.server.coordinator.http.endpoint.file;
+package org.pangrova.persistence.workflow.postgresql.file;
 
-import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StagePublicationMode;
-import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
-import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
-import org.pangrova.coordinator.file.importing.StageImportJobService;
-import org.pangrova.file.api.authority.FileSpaceAuthority;
-import org.pangrova.file.api.copy.CopySourceEndpointPolicy;
-import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
-import org.pangrova.file.api.profile.StorageProfileRevision;
-import org.pangrova.file.api.space.FileSpace;
-import org.pangrova.file.api.space.FileSpaceLayout;
-import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
-import org.pangrova.file.api.space.FileSpaceLookup;
-import org.pangrova.metadata.api.catalog.CatalogReadAccess;
-import org.pangrova.metadata.api.session.MetadataSessionContext;
-import org.pangrova.metadata.connector.DefaultConnectorSession;
+import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof;
-import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
-import org.pangrova.persistence.file.api.profile.StorageProfileRegistry;
-import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportStore;
-import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.file.api.importing.StageImportCurrentSelection;
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
+import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.SourcePreparationResult;
-import org.pangrova.protocol.storage.ExactManagedPublicationCodec;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
-import org.pangrova.security.api.authorization.FileSpaceAccessControl;
-import org.pangrova.security.api.authorization.StorageProfileAccessControl;
-import org.pangrova.security.api.authorization.TableAccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.table.api.ownership.TableControlRecord;
@@ -55,212 +33,36 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.function.Function;
-import javax.sql.DataSource;
 
-/** Current durable subject, Stage/profile, exact Worker issuance and accepted connector publication authority. */
-public final class StageImportCurrentAuthority
-        implements JdbcStageImportStore.CurrentAuthority, StageImportJobService.Authority {
-    public record Dependencies(FileSpaceLookup spaces, StorageProfileRegistry profiles, FileSpaceAuthority subjects,
-            FileSpaceAccessControl fileAccess, StorageProfileAccessControl profileAccess,
-            Function<UUID, Optional<TableControlRecord>> tables, TableAccessControl tableAccess) {}
-
-    public record Source(FileSpace stage, StorageProfileRevision profile, UserIdentity identity) {}
-
-    private final Dependencies deps;
-    private final JdbcConnectionSource connections;
-    private final CatalogReadAccess catalogs;
-    private final String managedBackendSha256;
+/** Verifies original issuance, receipt, join, child publication and abort evidence on the caller's connection. */
+public final class JdbcStageImportAuthority implements StageImportTransactionAuthority {
+    private final StageImportCurrentSelection current;
     private final StagePublicationMode publicationMode;
     private final ManagedFileCapabilityKeyring exactKeys;
 
-    /** Uses current file, table, catalog and backend authorities; no caller-supplied provider credentials. */
-    public StageImportCurrentAuthority(Dependencies deps, DataSource dataSource, CatalogReadAccess catalogs,
-            String managedBackendSha256, StagePublicationMode publicationMode) {
-        this(deps, dataSource, catalogs, managedBackendSha256, publicationMode, null);
+    public JdbcStageImportAuthority(StageImportCurrentSelection current) {
+        this(current, null);
     }
 
-    /** Explicit private qualification owner; the scope is derived from the actual installed storage location. */
-    public static StageImportCurrentAuthority privateExact(Dependencies deps, DataSource dataSource,
-            CatalogReadAccess catalogs, ObjectLocation destination, ManagedFileCapabilityKeyring keys) {
-        return new StageImportCurrentAuthority(deps, dataSource, catalogs, destination.revisionScopeSha256(),
-                StagePublicationMode.EXACT_VERSIONED, Objects.requireNonNull(keys));
+    /** Only an explicitly assembled private exact owner receives the retained key registry. */
+    public static JdbcStageImportAuthority privateExact(StageImportCurrentSelection current,
+            ManagedFileCapabilityKeyring keys) {
+        if (current.publicationMode() != StagePublicationMode.EXACT_VERSIONED) {
+            throw new IllegalArgumentException("Stage publication mode does not match its current selection");
+        }
+        return new JdbcStageImportAuthority(current, Objects.requireNonNull(keys));
     }
 
-    private StageImportCurrentAuthority(Dependencies deps, DataSource dataSource, CatalogReadAccess catalogs,
-            String managedBackendSha256, StagePublicationMode publicationMode, ManagedFileCapabilityKeyring exactKeys) {
-        this.deps = Objects.requireNonNull(deps);
-        this.connections = Objects.requireNonNull(dataSource)::getConnection;
-        this.catalogs = Objects.requireNonNull(catalogs);
-        if (!Sha256Digests.isSha256Hex(managedBackendSha256)) throw denied();
-        this.managedBackendSha256 = managedBackendSha256;
-        this.publicationMode = Objects.requireNonNull(publicationMode);
+    private JdbcStageImportAuthority(StageImportCurrentSelection current, ManagedFileCapabilityKeyring exactKeys) {
+        this.current = Objects.requireNonNull(current);
+        this.publicationMode = Objects.requireNonNull(current.publicationMode());
         this.exactKeys = exactKeys;
     }
 
     @Override
-    public StageImportJobStore.Submission resolve(String tenantId, UserIdentity authenticated,
-            StageImportRequest request) {
-        if (publicationMode == StagePublicationMode.EXACT_VERSIONED && exactKeys == null) throw denied();
-        return deps.subjects().read(() -> {
-            var source = resolveSource(request.stageId(), tenantId, authenticated);
-            var target = resolveDestination(request.destinationTableId().toString(), source.identity());
-            var destination = destination(target, source.identity(), true, -1);
-            request.selection().relativePaths().forEach(StageImportManifest::mimeType);
-            return new StageImportJobStore.Submission(request.importId(), tenantId,
-                    source.identity().principal(), source.stage().id(), source.stage().updatedAt(),
-                    source.profile().profile().name(), UUID.fromString(source.profile().incarnationId()),
-                    source.profile().revision(), destination, managedBackendSha256, publicationMode,
-                    request.selection());
-        });
-    }
-
-    @Override
-    public UserIdentity current(StageImportJobStore.Submission submission) {
-        return deps.subjects().read(() -> {
-            var source = resolveSource(submission.stageId(), submission.tenantId(),
-                    new UserIdentity(submission.principal(), java.util.Set.of(),
-                            java.util.Map.of("tenant_id", submission.tenantId()), java.time.Instant.EPOCH));
-            if (!source.stage().updatedAt().equals(submission.stageRevision())
-                    || !source.profile().profile().name().equals(submission.profileName())
-                    || !source.profile().incarnationId().equals(submission.profileIncarnation().toString())
-                    || source.profile().revision() != submission.profileRevision()
-                    || !managedBackendSha256.equals(submission.backendSha256())
-                    || publicationMode != submission.publicationMode()) {
-                throw denied();
-            }
-            var target = resolveDestination(submission.destination().tableId(), source.identity());
-            if (!destination(target, source.identity(), false, submission.destination().baseVersion())
-                    .equals(submission.destination())) {
-                throw denied();
-            }
-            return source.identity();
-        });
-    }
-
-    @Override
-    public long currentBaseVersion(StageImportJobStore.Submission submission) {
-        var actor = current(submission);
-        var target = resolveDestination(submission.destination().tableId(), actor);
-        return destination(target, actor, true, -1).baseVersion();
-    }
-
-    private StageImportJobStore.Destination destination(TableControlRecord target, UserIdentity actor,
-            boolean captureBase, long baseVersion) {
-        String tenantId = actor.attributes().get("tenant_id");
-        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext(actor.principal(),
-                target.catalog(), target.schema(), null, null, java.util.Map.of(), tenantId, null, null));
-        var metadata = catalogs.getCatalog(target.catalog()).getMetadata(session);
-        var key = new SchemaTableName(target.schema(), target.table());
-        var handle = metadata.getTableHandle(session, key);
-        if (handle == null) throw denied();
-        var actual = metadata.getTableMetadata(session, handle);
-        var fileColumns = managedFileColumns(actual);
-        // The public operation addresses one unambiguous managed FILE column.
-        if (fileColumns.size() != 1) throw denied();
-        long version = baseVersion;
-        if (captureBase) {
-            try (var connection = connections.open()) {
-                connection.setAutoCommit(false);
-                version = JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
-                        key(target, tenantId), target.formatTableUuid()).version();
-                connection.commit();
-            } catch (SQLException failure) {
-                throw new IllegalStateException("Cannot capture exact Stage destination base", failure);
-            }
-        }
-        return new StageImportJobStore.Destination(target.tableId().toString(),
-                new StageImportRows.Target(target.catalog(), target.schema(), target.table(), fileColumns.get(0)),
-                target.formatTableUuid(), target.catalogIncarnationId(), target.catalogRevision(), version);
-    }
-
-    private static java.util.List<String> managedFileColumns(ConnectorTableMetadata metadata) {
-        try {
-            return metadata.fileColumns().stream()
-                    .filter(column -> column.storage() == FileColumnStorageMode.MANAGED)
-                    .map(FileColumnDeclaration::columnName).toList();
-        } catch (IllegalArgumentException malformedDeclaration) {
-            throw denied();
-        }
-    }
-
-    /** Rechecks the exact Stage incarnation and current profile under the caller's authority transaction. */
-    public Source resolveStage(StageImportManifest manifest, UserIdentity identity) {
-        if (identity == null || !manifest.principal().equals(identity.principal())) throw denied();
-        var source = resolveSource(manifest.stageId(), manifest.tenantId(), identity);
-        if (!source.stage().updatedAt().equals(manifest.stageRevision())
-                || !source.profile().profile().name().equals(manifest.profileName())
-                || !source.profile().incarnationId().equals(manifest.profileIncarnation().toString())
-                || source.profile().revision() != manifest.profileRevision()
-                || !managedBackendSha256.equals(manifest.backendSha256())
-                || publicationMode != manifest.publicationMode()) {
-            throw denied();
-        }
-        return source;
-    }
-
-    private Source resolveSource(UUID stageId, String tenantId, UserIdentity identity) {
-        var stage = deps.spaces().find(stageId).filter(value -> value.type() == FileSpaceType.STAGE
-                && value.external()).orElseThrow(StageImportCurrentAuthority::denied);
-        if (identity == null) throw denied();
-        var durable = new UserIdentity(identity.principal(), java.util.Set.of(),
-                java.util.Map.of("tenant_id", tenantId), identity.authenticatedAt());
-        var subject = deps.subjects().resolve(durable, stage);
-        if (!tenantId.equals(subject.attributes().get("tenant_id"))
-                || !identity.principal().equals(subject.principal())) {
-            throw denied();
-        }
-        deps.fileAccess().checkCanUseStage(subject, stage.catalog(), stage.schema(), stage.name());
-        deps.fileAccess().checkCanReadStage(subject, stage.catalog(), stage.schema(), stage.name());
-        var revision = deps.profiles().getCurrentRevision(stage.storageProfile())
-                .orElseThrow(StageImportCurrentAuthority::denied);
-        if (revision.profile().type() != org.pangrova.common.enums.StorageType.S3
-                || !revision.profile().credentials().isEmpty()) {
-            throw denied();
-        }
-        deps.profileAccess().checkCanReadStorageProfile(subject, revision.profile().name());
-        CopySourceEndpointPolicy.require(revision.profile().endpoint(), false);
-        return new Source(stage, revision, subject);
-    }
-
-    /** External sources remain read-only; the managed destination is the admitted stable table identity. */
-    public TableControlRecord resolveDestination(StageImportManifest manifest, UserIdentity subject) {
-        return resolveDestination(manifest.destinationTableId(), subject);
-    }
-
-    private TableControlRecord resolveDestination(String destinationTableId, UserIdentity subject) {
-        UUID id;
-        try {
-            id = UUID.fromString(destinationTableId);
-        } catch (IllegalArgumentException malformed) {
-            throw denied();
-        }
-        var target = deps.tables().apply(id).filter(table -> table.isUsable()
-                && "lance".equalsIgnoreCase(table.format()) && table.formatTableUuid() != null
-                && table.catalogIncarnationId() != null && table.catalogRevision() != null)
-                .orElseThrow(StageImportCurrentAuthority::denied);
-        deps.tableAccess().checkCanInsertIntoTable(subject, target.catalog(), target.schema(), target.table());
-        return target;
-    }
-
-    @Override
     public void requireCurrent(Connection connection, StageImportManifest manifest, UserIdentity identity) {
-        var source = resolveStage(manifest, identity);
-        resolveDestination(manifest, source.identity());
+        current.resolveCurrent(manifest, identity);
     }
-
-    /** Resolve the current authorized Stage root once through the shared FILE layout and object-location SPI. */
-    public ObjectLocation sourceLocation(Source source, StageImportManifest.Source entry) {
-        var profile = source.profile().profile();
-        try {
-            var location = new ObjectLocation(profile, FileSpaceLayout.externalBaseKey(source.stage(), profile));
-            location.key(entry.relativePath());
-            return location;
-        } catch (PangrovaException invalidLocation) {
-            throw denied();
-        }
-    }
-
 
     @Override
     public void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt)
@@ -446,11 +248,11 @@ public final class StageImportCurrentAuthority
             UserIdentity identity, boolean initial) throws SQLException {
         if (publicationMode != StagePublicationMode.EXACT_VERSIONED || exactKeys == null
                 || initial && !exactKeys.activeGeneration().equals(intent.rows().keyGeneration())) throw denied();
-        var source = resolveStage(state.manifest(), identity);
-        var target = resolveDestination(state.manifest(), source.identity());
+        var selected = current.resolveCurrent(state.manifest(), identity);
+        var target = selected.table();
         var write = intent.write();
         requireTarget(target, write);
-        var resolved = destination(target, source.identity(), false, write.baseVersion());
+        var resolved = current.describe(selected, write.baseVersion());
         if (!resolved.target().fileColumn().equals(write.fileColumn())) throw denied();
         if (initial && JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
                 key(target, state.manifest().tenantId()), target.formatTableUuid()).version() != write.baseVersion()) {
@@ -465,8 +267,7 @@ public final class StageImportCurrentAuthority
     public void requireBinding(Connection connection, StageImportStore.State state,
             StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException {
         if (state.manifest().publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
-        var source = resolveStage(state.manifest(), identity);
-        var target = resolveDestination(state.manifest(), source.identity());
+        var target = current.resolveCurrent(state.manifest(), identity).table();
         requireTarget(target, binding);
         var base = JdbcAcceptedSourceWriteProof.captureCurrentBase(connection, deployment(target),
                 key(target, state.manifest().tenantId()), target.formatTableUuid());
@@ -479,8 +280,7 @@ public final class StageImportCurrentAuthority
             StageImportStore.SnapshotPublication publication, UserIdentity identity) throws SQLException {
         if (state.manifest().publicationMode() != StagePublicationMode.GOVERNED_CONTENT) throw denied();
         var binding = state.writeBinding().orElseThrow();
-        var source = resolveStage(state.manifest(), identity);
-        var target = resolveDestination(state.manifest(), source.identity());
+        var target = current.resolveCurrent(state.manifest(), identity).table();
         requireTarget(target, binding);
         requireAcceptedSql(connection, state, binding);
         var accepted = JdbcAcceptedSourceWriteProof.requireCommitted(connection,

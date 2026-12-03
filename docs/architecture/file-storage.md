@@ -282,6 +282,20 @@ does not by itself supply this durable Native publication authority.
 
 ## Stage import retention foundation
 
+The application resolver `StageImportCurrentAuthority` belongs to
+Coordinator control's file-import domain. It selects the current subject,
+Stage/profile revision, destination table identity and managed FILE column
+through the existing application contracts; it does not own a JDBC connection.
+The file-persistence API exposes the Stage-specific transaction authority and
+current-selection ports. `JdbcStageImportStore` supplies its own existing
+transaction connection to `JdbcStageImportAuthority` in Workflow PostgreSQL,
+which verifies original issuance, prepared and joined receipts, accepted child
+publication and abort evidence on that same connection. The independent
+`JdbcStageImportBaseReader` captures the initial destination version when the
+application resolves a new submission. Server only composes these owners; the
+file store does not depend on the concrete workflow provider, and the general
+workflow API does not gain Stage-specific dependencies.
+
 A copy-to-managed import freezes explicit source paths with their exact provider
 version IDs, independently of ETags and checksums. The durable manifest owns
 its tenant, Stage incarnation/revision, storage-profile incarnation/revision,

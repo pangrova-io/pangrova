@@ -101,6 +101,25 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void stageImportTransactionEvidenceUsesFileApiWithoutConcreteProviderCoupling() {
+        assertThat(MODEL.pomDependencies("pangrova-persistence-file-api"))
+                .containsEntry("pangrova-table", "compile");
+        assertThat(MODEL.pomDependencies("pangrova-persistence-file-postgresql"))
+                .containsEntry("pangrova-persistence-file-api", "compile")
+                .doesNotContainKeys("pangrova-persistence-workflow-api", "pangrova-persistence-workflow-postgresql");
+        assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-api"))
+                .doesNotContainKeys("pangrova-file", "pangrova-persistence-file-api");
+        assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-postgresql"))
+                .containsEntry("pangrova-persistence-file-api", "compile")
+                .doesNotContainKeys("pangrova-persistence-file-postgresql", "pangrova-coordination-control",
+                        "pangrova-server-coordinator");
+        assertThat(MODEL.pomDependencies("pangrova-coordination-control"))
+                .containsEntry("pangrova-persistence-workflow-postgresql", "test");
+        assertThat(MODEL.imports("pangrova-coordination-control").get("main"))
+                .doesNotContain("pangrova-persistence-workflow-postgresql");
+    }
+
+    @Test
     void metadataCatalogProductionClosureExcludesGenerationAndIndexingFixtureDependencies() {
         String catalog = "pangrova-metadata-catalog";
         Set<String> fixtureDependencies = Set.of("pangrova-security-codec", "pangrova-generation-api",
