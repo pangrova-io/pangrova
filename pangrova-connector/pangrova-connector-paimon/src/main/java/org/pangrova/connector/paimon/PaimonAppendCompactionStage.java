@@ -1,0 +1,150 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.AppendCompactTask;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.operation.BaseAppendFileStoreWrite;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.TableWriteImpl;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * One private plain-append SDK stage. It owns its synchronous compaction writer,
+ * explicitly supplied SDK executor and local spill. The already admitted table
+ * and exact FileIO remain borrowed: the format's future physical stage owner
+ * must also independently join that provider before reporting Worker exit.
+ * Neither this SDK message nor SDK close authorizes a catalog publication.
+ * The outer Worker must supply its own charged spill directory and provider owner;
+ * this sub-owner does not allocate a durable grant or claim a physical drain.
+ */
+final class PaimonAppendCompactionStage implements AutoCloseable {
+    private static final long JOIN_TIMEOUT_SECONDS = 30;
+
+    private final FileStoreTable table;
+    private final Snapshot parent;
+    private final List<PaimonManifestClosure.DataFile> expected;
+    private final BinaryRow partition;
+    private final List<DataFileMeta> inputs;
+    private final String commitUser;
+    private final Path spillDirectory;
+
+    private volatile boolean cancellationRequested;
+    private boolean started;
+    private boolean closing;
+    private TableWriteImpl<?> writer;
+    private ExecutorService compactExecutor;
+    private IOManagerImpl spill;
+
+    PaimonAppendCompactionStage(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            BinaryRow partition, List<DataFileMeta> inputs, String commitUser, Path spillDirectory) {
+        this.table = Objects.requireNonNull(table);
+        this.parent = Objects.requireNonNull(parent);
+        this.expected = List.copyOf(expected);
+        this.partition = Objects.requireNonNull(partition).copy();
+        this.inputs = List.copyOf(inputs);
+        this.commitUser = Objects.requireNonNull(commitUser);
+        this.spillDirectory = Objects.requireNonNull(spillDirectory);
+    }
+
+    /** Performs the actual admitted SDK task once; no I/O is opened by construction. */
+    synchronized PaimonCompactionStageMessage.Encoded execute(Runnable requireActive) throws IOException {
+        if (started || closing) throw new IllegalStateException("Paimon SDK stage has already started or closed");
+        started = true;
+        checkpoint(requireActive);
+        PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, 0, -1, inputs);
+        checkpoint(requireActive);
+        try {
+            // Own the SDK executor explicitly. The default SDK close calls
+            // shutdownNow but does not itself await termination.
+            compactExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<>(1));
+            spill = new IOManagerImpl(spillDirectory.toString());
+            writer = table.newWrite(commitUser);
+            writer.withCompactExecutor(compactExecutor).withIOManager(spill);
+            if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
+                throw new IOException("Paimon SDK writer differs from the plain append stage");
+            }
+            checkpoint(requireActive);
+            var message = new AppendCompactTask(partition, inputs).doCompact(table, append);
+            checkpoint(requireActive);
+            return PaimonCompactionStageMessage.encode(table, parent, expected, message);
+        } catch (RuntimeException | Error failure) {
+            throw failure;
+        } catch (IOException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw sdkFailure("Paimon SDK append compaction failed", failure);
+        }
+    }
+
+    /** Cancellation is cooperative; the SDK may still be running until execute actually exits. */
+    void requestCancellation() {
+        cancellationRequested = true;
+    }
+
+    private void checkpoint(Runnable requireActive) throws IOException {
+        requireActive.run();
+        if (cancellationRequested) throw new IOException("Paimon SDK compaction cancellation requested");
+    }
+
+    /** Retry the same resources after an incomplete close; never discard an unresolved owner. */
+    @Override
+    public synchronized void close() throws IOException {
+        closing = true;
+        closeWriter();
+        joinExecutor();
+        closeSpill();
+    }
+
+    private void closeWriter() throws IOException {
+        if (writer == null) return;
+        try {
+            writer.close();
+            writer = null;
+        } catch (Exception failure) {
+            throw sdkFailure("Paimon SDK writer has not closed", failure);
+        }
+    }
+
+    private void joinExecutor() throws IOException {
+        if (compactExecutor == null) return;
+        if (cancellationRequested) {
+            compactExecutor.shutdownNow();
+        } else {
+            compactExecutor.shutdown();
+        }
+        try {
+            if (!compactExecutor.awaitTermination(JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                throw new IOException("Paimon SDK compact executor has not exited");
+            }
+            compactExecutor = null;
+        } catch (InterruptedException failure) {
+            throw sdkFailure("Interrupted while joining the Paimon SDK compact executor", failure);
+        }
+    }
+
+    private void closeSpill() throws IOException {
+        if (spill == null) return;
+        try {
+            spill.close();
+            spill = null;
+        } catch (Exception failure) {
+            throw sdkFailure("Paimon SDK spill owner has not closed", failure);
+        }
+    }
+
+    private static IOException sdkFailure(String message, Exception failure) {
+        if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
+        return new IOException(message, failure);
+    }
+}

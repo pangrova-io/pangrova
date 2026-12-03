@@ -57,26 +57,30 @@ class PaimonCompactionManifestClosureTest {
             // Snapshot or a primary-key bucket compaction.
             var files = table.newReadBuilder().newScan().plan().splits().stream()
                     .map(split -> (DataSplit) split).flatMap(split -> split.dataFiles().stream()).toList();
-            var task = new AppendCompactTask(BinaryRow.EMPTY_ROW, files);
             var originalGroup = List.copyOf(original.dataFiles().values());
-            PaimonCompactionStageMessage.requireOriginalInputs(
-                    table, parent, originalGroup, BinaryRow.EMPTY_ROW, 0, -1, files);
-            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
             String owner = table.coreOptions().createCommitUser();
-            try (var spill = new IOManagerImpl(directory.resolve("spill").toString());
-                 var writer = table.newWrite(owner);
-                 var commit = table.newCommit(owner)) {
-                writer.withIOManager(spill);
-                var message = task.doCompact(table, (BaseAppendFileStoreWrite) writer.getWrite());
-                var staged = PaimonCompactionStageMessage.encode(table, parent, originalGroup, message);
-                var restored = PaimonCompactionStageMessage.decode(table, parent, originalGroup, staged.wire());
-                assertThat(restored.wire()).isEqualTo(staged.wire());
-                assertThat(restored.digest()).isEqualTo(staged.digest());
-                assertThat(restored.removed()).hasSize(3);
-                assertThat(restored.produced()).hasSize(1);
-                assertThat(restored.produced().get(0).alignedObjects())
-                        .extracting(CatalogObjectMembership.Required::uri).anyMatch(path -> path.endsWith(".index"));
-                commit.commit(List.of(message));
+            var stage = new PaimonAppendCompactionStage(table, parent, originalGroup, BinaryRow.EMPTY_ROW,
+                    files, owner, directory.resolve("spill"));
+            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
+            var checkpoints = new java.util.concurrent.atomic.AtomicInteger();
+            PaimonCompactionStageMessage.Encoded staged;
+            try (stage) {
+                staged = stage.execute(checkpoints::incrementAndGet);
+                assertThat(checkpoints.get()).isGreaterThanOrEqualTo(4);
+            }
+            stage.close(); // The already joined SDK owner is idempotently closed.
+            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
+            var restored = PaimonCompactionStageMessage.decode(table, parent, originalGroup, staged.wire());
+            assertThat(restored.wire()).isEqualTo(staged.wire());
+            assertThat(restored.digest()).isEqualTo(staged.digest());
+            assertThat(restored.removed()).hasSize(3);
+            assertThat(restored.produced()).hasSize(1);
+            assertThat(restored.produced().get(0).alignedObjects())
+                    .extracting(CatalogObjectMembership.Required::uri).anyMatch(path -> path.endsWith(".index"));
+            // The official message must remain sufficient after the independent
+            // staging writer, executor and spill owner are all closed.
+            try (var commit = table.newCommit(owner)) {
+                commit.commit(List.of(PaimonCommitMessageCodec.decode(restored.wire())));
             }
             table.snapshotManager().invalidateCache();
             var current = table.snapshotManager().latestSnapshot();
