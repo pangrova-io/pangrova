@@ -48,7 +48,7 @@ public record PaimonTableHandle(
     public static final org.pangrova.connector.api.metadata.table.TableCapabilities CAPABILITIES =
             new org.pangrova.connector.api.metadata.table.TableCapabilities(
                     true, true, true, true, true, true,
-                    java.util.Set.of("files", "branches", "snapshots", "tags", "options",
+                    java.util.Set.of("files", "partitions", "branches", "snapshots", "tags", "options",
                             "schemas"),
                     java.util.Set.of("COMPACT", "OPTIMIZE", "VACUUM", "EXPIRE_SNAPSHOTS",
                             "REMOVE_ORPHAN_FILES"),

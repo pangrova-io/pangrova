@@ -489,7 +489,7 @@ TEST(ArtifactRetrievalPlannerTest, DiskAnnPreparationRequiresItsOwnLiveMemoryAnd
       [&]() -> resource::OwnerMemoryResource& { return owner; }, [] {});
   ASSERT_TRUE(normal->split_overrides.contains("diskann-1"));
   EXPECT_EQ(pool->usedBytes(), 0);
-  EXPECT_FALSE(split.row_position_filter_enabled);
+  EXPECT_FALSE(split.retrieval_candidates);
 }
 
 TEST(ArtifactRetrievalPlannerTest, MaterializesSearchesAndReusesImmutableCache) {
@@ -509,14 +509,14 @@ TEST(ArtifactRetrievalPlannerTest, MaterializesSearchesAndReusesImmutableCache) 
   const std::vector<split::SplitConfig> splits{split};
   auto prepared = prepareWithScratch(
       buildPlan(), {{"diskann-1", binding}}, splits, 16 * 1024 * 1024);
-  EXPECT_FALSE(splits[0].row_position_filter_enabled);
+  EXPECT_FALSE(splits[0].retrieval_candidates);
   ASSERT_TRUE(prepared->split_overrides.contains("diskann-1"));
   const auto& prepared_split = prepared->split_overrides.at("diskann-1")[0];
-  EXPECT_TRUE(prepared_split.row_position_filter_enabled);
-  ASSERT_EQ(prepared_split.row_position_allowlist.size(), 2);
+  EXPECT_TRUE(prepared_split.retrieval_candidates);
+  ASSERT_EQ(prepared_split.retrieval_candidates->positions.size(), 2);
   EXPECT_TRUE(std::binary_search(
-      prepared_split.row_position_allowlist.begin(),
-      prepared_split.row_position_allowlist.end(),
+      prepared_split.retrieval_candidates->positions.begin(),
+      prepared_split.retrieval_candidates->positions.end(),
       10));
   EXPECT_GT(prepared->downloaded_bytes, 0);
   EXPECT_EQ(prepared->leases.size(), 3);
@@ -524,8 +524,8 @@ TEST(ArtifactRetrievalPlannerTest, MaterializesSearchesAndReusesImmutableCache) 
   auto cached = prepareWithScratch(
       buildPlan(), {{"diskann-1", binding}}, {split}, 0);
   EXPECT_EQ(cached->downloaded_bytes, 0);
-  EXPECT_EQ(cached->split_overrides.at("diskann-1")[0].row_position_allowlist,
-            prepared_split.row_position_allowlist);
+  EXPECT_EQ(cached->split_overrides.at("diskann-1")[0].retrieval_candidates->positions,
+            prepared_split.retrieval_candidates->positions);
 }
 
 TEST(ArtifactRetrievalPlannerTest, ExactTopKRequiresZeroDetailRescoreAndNoArtifact) {
@@ -583,7 +583,7 @@ TEST(ArtifactRetrievalPlannerTest, HnswAndIvfPqExecuteInNativeWithExactRescore) 
         plan, {{plan_node, binding}}, splits,
         16 * 1024 * 1024);
     const auto& positions = prepared->split_overrides.at(plan_node)[0]
-        .row_position_allowlist;
+        .retrieval_candidates->positions;
     ASSERT_EQ(positions.size(), 2);
     EXPECT_TRUE(std::binary_search(positions.begin(), positions.end(), 10));
     EXPECT_EQ(prepared->leases.size(), 3);
@@ -628,7 +628,7 @@ TEST(ArtifactRetrievalPlannerTest, EveryAnnMetricUsesMatchingExactRescore) {
           16 * 1024 * 1024);
       // All four candidates are scored from RAW_VECTORS; only two survive.
       // Hard-coded L2 rescore would return {10,20} for every metric.
-      EXPECT_EQ(prepared->split_overrides.at(plan_node)[0].row_position_allowlist,
+      EXPECT_EQ(prepared->split_overrides.at(plan_node)[0].retrieval_candidates->positions,
           metric_name == "L2" ? (std::vector<uint64_t>{10, 20})
                               : (std::vector<uint64_t>{20, 30}));
       EXPECT_EQ(prepared->leases.size(), 3);
@@ -663,7 +663,7 @@ TEST(ArtifactRetrievalPlannerTest, AnnExactTieUsesPhysicalPositionBeforeLocalTru
     auto prepared = prepareWithScratch(
         buildPlan(algorithm, "L2", 4), {{plan_node, binding}}, {split},
         16 * 1024 * 1024);
-    EXPECT_EQ(prepared->split_overrides.at(plan_node)[0].row_position_allowlist,
+    EXPECT_EQ(prepared->split_overrides.at(plan_node)[0].retrieval_candidates->positions,
         (std::vector<uint64_t>{10, 20}));
     EXPECT_EQ(prepared->leases.size(), 3);
   }
@@ -713,31 +713,59 @@ TEST(ArtifactRetrievalPlannerTest, RejectsNonfiniteRecallBeforeReadingActualArti
   }
 }
 
-TEST(ArtifactRetrievalPlannerTest, SharedSourceRangesRetainOneActualMaterializationAndLocatorDomain) {
-  TestDirectory directory;
-  buildArtifacts(directory.path());
-  ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
-  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
-  split::SplitConfig first;
-  first.split_id = "range-a";
-  first.table_name = "catalog.schema.items";
-  first.source_snapshot = "snapshot-1";
-  first.data_object_id = "object-1";
-  first.start_offset = 0;
-  first.length = 100;
-  auto second = first;
-  second.split_id = "range-b";
-  second.start_offset = 100;
-  auto prepared = prepareWithScratch(buildPlan(),
-      {{"diskann-1", buildBinding(directory.path())}}, {first, second}, 16 * 1024 * 1024);
-  // Split byte ranges are protocol input here. Actual Parquet range reading is
-  // covered separately, not inferred from this graph preparation component.
-  const auto& selected = prepared->split_overrides.at("diskann-1");
-  ASSERT_EQ(selected.size(), 2);
-  EXPECT_EQ(selected[0].row_position_allowlist, selected[1].row_position_allowlist);
-  EXPECT_EQ(selected[0].row_position_allowlist.size(), 2);
-  EXPECT_EQ(prepared->leases.size(), 3);
-  EXPECT_GT(prepared->downloaded_bytes, 0);
+TEST(ArtifactRetrievalPlannerTest, DisjointSourceRangesUseTheSameCandidatesAndScoresAsOneScan) {
+  for (int kind = 0; kind < 4; ++kind) {
+    TestDirectory directory;
+    bool bm25 = kind == 3;
+    auto ann = kind == 0 ? AnnAlgorithm::DISKANN : kind == 1 ? AnnAlgorithm::HNSW : AnnAlgorithm::IVF_PQ;
+    if (bm25) buildBm25Artifacts(directory.path());
+    else buildArtifacts(directory.path(), ann);
+    ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
+    vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+    const auto plan = bm25 ? buildBm25Plan() : buildPlan(ann);
+    const auto binding = bm25 ? buildBm25Binding(directory.path()) : buildBinding(directory.path(), ann);
+    const auto node = bm25 ? "bm25-1" : annName(ann) + "-1";
+    auto prepare = [&](const std::vector<split::SplitConfig>& ranges) {
+      return prepareWithScratch(plan, {{node, binding}}, ranges, 16 * 1024 * 1024);
+    };
+
+    split::SplitConfig first;
+    first.split_id = "range-a";
+    first.connector_id = "iceberg";
+    first.table_name = "catalog.schema.items";
+    first.source_snapshot = "snapshot-1";
+    first.data_object_id = "object-1";
+    first.file_path = (directory.path() / "data.parquet").string();
+    auto whole = prepare({first});
+    const auto expected = whole->split_overrides.at(node).front().retrieval_candidates;
+    ASSERT_EQ(expected->positions.size(), 2);
+    ASSERT_EQ(expected->scores.has_value(), bm25);
+
+    first.length = 100;
+    auto second = first;
+    second.split_id = "range-b";
+    second.start_offset = 100;
+    auto foreign = first;
+    foreign.source_snapshot = "snapshot-2";
+    auto prepared = prepare({second, foreign, first});
+    const auto& selected = prepared->split_overrides.at(node);
+    ASSERT_EQ(selected.size(), 2U);
+    EXPECT_EQ(selected[0].split_id, second.split_id);
+    EXPECT_EQ(selected[0].retrieval_candidates, selected[1].retrieval_candidates);
+    EXPECT_EQ(selected[0].retrieval_candidates->positions, expected->positions);
+    EXPECT_EQ(selected[0].retrieval_candidates->scores, expected->scores);
+    EXPECT_EQ(prepared->leases.size(), whole->leases.size());
+
+    second.start_offset = 99;
+    EXPECT_THROW(prepare({first, second}), std::runtime_error);
+    second.start_offset = INT64_MAX;
+    EXPECT_THROW(prepare({first, second}), std::runtime_error);
+    second.start_offset = 100;
+    second.file_path += ".other";
+    EXPECT_THROW(prepare({first, second}), std::runtime_error);
+    first.length = 0;
+    EXPECT_THROW(prepare({first, second}), std::runtime_error);
+  }
 }
 
 TEST(ArtifactRetrievalPlannerTest, FailsClosedOnDimensionDrift) {
@@ -779,19 +807,19 @@ TEST(ArtifactRetrievalPlannerTest, MaterializesBm25CandidatesAndExactScores) {
   auto prepared = prepareWithScratch(
       buildBm25Plan(), {{"bm25-1", binding}}, splits, 16 * 1024 * 1024);
 
-  EXPECT_FALSE(splits[0].row_position_filter_enabled);
+  EXPECT_FALSE(splits[0].retrieval_candidates);
   ASSERT_TRUE(prepared->split_overrides.contains("bm25-1"));
   const auto& prepared_split = prepared->split_overrides.at("bm25-1")[0];
-  EXPECT_TRUE(prepared_split.row_position_filter_enabled);
-  EXPECT_TRUE(prepared_split.materialized_retrieval_score_enabled);
-  ASSERT_EQ(prepared_split.row_position_allowlist.size(), 2);
-  EXPECT_EQ(prepared_split.materialized_retrieval_scores.size(), 2);
+  EXPECT_TRUE(prepared_split.retrieval_candidates);
+  EXPECT_TRUE(prepared_split.retrieval_candidates->scores.has_value());
+  ASSERT_EQ(prepared_split.retrieval_candidates->positions.size(), 2);
+  EXPECT_EQ(prepared_split.retrieval_candidates->scores->size(), 2);
   EXPECT_TRUE(std::binary_search(
-      prepared_split.row_position_allowlist.begin(),
-      prepared_split.row_position_allowlist.end(), 30));
-  for (uint64_t position : prepared_split.row_position_allowlist) {
-    auto score = prepared_split.materialized_retrieval_scores.find(position);
-    ASSERT_NE(score, prepared_split.materialized_retrieval_scores.end());
+      prepared_split.retrieval_candidates->positions.begin(),
+      prepared_split.retrieval_candidates->positions.end(), 30));
+  for (uint64_t position : prepared_split.retrieval_candidates->positions) {
+    auto score = prepared_split.retrieval_candidates->scores->find(position);
+    ASSERT_NE(score, prepared_split.retrieval_candidates->scores->end());
     EXPECT_GT(score->second, 0.0);
   }
   EXPECT_EQ(prepared->leases.size(), 3);
@@ -817,9 +845,9 @@ TEST(ArtifactRetrievalPlannerTest, Bm25TruncatesEqualScoresByPhysicalPositionNot
   auto prepared = prepareWithScratch(buildBm25Plan(), {{"bm25-1", binding}}, {split}, 16 * 1024 * 1024);
   ASSERT_TRUE(prepared->split_overrides.contains("bm25-1"));
   const auto& selected = prepared->split_overrides.at("bm25-1").front();
-  EXPECT_EQ(selected.row_position_allowlist, (std::vector<uint64_t>{10, 20}));
-  ASSERT_EQ(selected.materialized_retrieval_scores.size(), 2);
-  EXPECT_EQ(selected.materialized_retrieval_scores.at(10), selected.materialized_retrieval_scores.at(20));
+  EXPECT_EQ(selected.retrieval_candidates->positions, (std::vector<uint64_t>{10, 20}));
+  ASSERT_EQ(selected.retrieval_candidates->scores->size(), 2);
+  EXPECT_EQ(selected.retrieval_candidates->scores->at(10), selected.retrieval_candidates->scores->at(20));
 }
 
 TEST(ArtifactRetrievalPlannerTest, Bm25AnalyzerDriftFailsClosed) {

@@ -3,6 +3,7 @@
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/split/PathUtils.h"
 #include "engine/split/ExactSourceReadGate.h"
+#include "engine/split/ExactSourceIdentity.h"
 #include "velox/common/config/Config.h"
 #include "command/task/PhysicalWriteAdmission.h"
 #include "command/task/WorkerLocalCopyInput.h"
@@ -27,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include <folly/json.h>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
@@ -676,7 +678,9 @@ void parseSchemaEvolution(
 SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& request) {
   // The ordinary DWIO path opens current keys and caches by path. It cannot
   // honor an exact provider revision, even if the file length still matches.
-  if (pangrova::split::requiresExactSourceReader(split)) {
+  if (pangrova::split::requiresExactSourceReader(split) &&
+      (request.task_kind() != proto::TASK_KIND_READ || !(split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) ||
+       split.exact_source_revision().provider() != proto::ExactObjectRevisionRef::PROVIDER_S3)) {
     throw std::runtime_error("Exact source-file revision requires a qualified version-aware Native reader");
   }
   if (split.split_id().empty() || split.connector_id().empty() ||
@@ -744,7 +748,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         detail.system_table().iceberg_manifest_list_length() != 0 ||
         !detail.system_table().iceberg_manifest_list_sha256().empty() ||
         detail.system_table().iceberg_child_spec_id() != 0 ||
-        detail.system_table().iceberg_child_content() != 0)) {
+        detail.system_table().iceberg_child_content() != 0 ||
+        detail.system_table().iceberg_readable_metric_fields_size() != 0)) {
       throw std::runtime_error("Non-Iceberg files split has child manifest identity");
     }
     if (!paimonFiles && detail.system_table().has_paimon_files()) {
@@ -849,6 +854,16 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         config.system_table_iceberg_manifest_list_sha256 =
             system.iceberg_manifest_list_sha256();
         config.system_table_iceberg_child_spec_id = system.iceberg_child_spec_id();
+        std::unordered_set<int32_t> metricIds;
+        std::unordered_set<std::string> metricNames;
+        for (const auto& field : system.iceberg_readable_metric_fields()) {
+          if (field.source_field_id() <= 0 || field.name().empty() || field.iceberg_type().empty() ||
+              !metricIds.insert(field.source_field_id()).second || !metricNames.insert(field.name()).second) {
+            throw std::runtime_error("Invalid Iceberg readable metric source field");
+          }
+          config.system_table_iceberg_metric_fields.push_back(
+              {field.source_field_id(), field.name(), field.iceberg_type()});
+        }
         config.system_table_iceberg_child_content = system.iceberg_child_content();
         config.system_table_iceberg_partition_specs = parseManifestPartitionSpecs(system);
         if (std::none_of(config.system_table_iceberg_partition_specs.begin(),
@@ -863,7 +878,8 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
       {
         const auto& system = detail.system_table();
         const auto& context = system.paimon_files();
-        if (split.connector_id() != "paimon" || !split.source_id().ends_with("$files") ||
+        const bool partitions = split.source_id().ends_with("$partitions");
+        if (split.connector_id() != "paimon" || (!partitions && !split.source_id().ends_with("$files")) ||
             split.data_object_id() != split.opaque_location() ||
             split.partition_values_size() != 0 || system.snapshot_id() == 0 ||
             system.snapshot_id() > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
@@ -874,6 +890,13 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
             split.source_snapshot() != context.snapshot().uri() ||
             split.source_snapshot() == split.opaque_location() || context.ByteSizeLong() > 64 * 1024 * 1024) {
           throw std::runtime_error("Paimon files split identity or kind mismatch");
+        }
+        for (const auto& schema : context.schemas()) {
+          const auto declaration = folly::parseJson(schema.schema_json());
+          const auto* naming = declaration.isObject() ? declaration.get_ptr("partitionDefaultName") : nullptr;
+          if (!declaration.isObject() || (naming != nullptr) != partitions || (naming && !naming->isString())) {
+            throw std::runtime_error("Paimon manifest projection differs from its selected metadata relation");
+          }
         }
         config.system_table = split::SystemTableKind::PAIMON_FILES;
         config.system_table_snapshot_id = system.snapshot_id();
@@ -1971,13 +1994,25 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
   std::unordered_set<std::string> manifest_partitions;
   std::unordered_map<const proto::ObjectStoreExecutionBinding*,
       std::shared_ptr<const facebook::velox::config::ConfigBase>> s3_read_configs;
+  std::unordered_map<const proto::ObjectStoreExecutionBinding*,
+      std::shared_ptr<const proto::ObjectStoreExecutionBinding>> exact_storage;
   for (const auto& split : request.splits()) {
     if (!split_ids.emplace(split.split_id()).second) {
       throw std::runtime_error("TaskRequest contains duplicate DataSplit split_id");
     }
     auto parsed = parseSplit(split, request);
     const auto& detail = split.file_detail();
-    if (split.has_catalog() && parsed.file_format != split::FileFormatType::LANCE
+    if (split.has_iceberg_exact_table_root() || split.has_paimon_exact_table_root()) {
+      const auto source = pangrova::split::requireExactSourceIdentity(split);
+      const auto& tenant = request.security().tenant_id();
+      const auto& storage = resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), tenant, source.table_root);
+      (void)pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
+      auto [binding, inserted] = exact_storage.try_emplace(&storage);
+      if (inserted) binding->second = std::make_shared<const proto::ObjectStoreExecutionBinding>(storage);
+      parsed.exact_source = std::make_shared<const pangrova::split::ExactSourceReadContext>(
+          split, binding->second, request.deadline_epoch_ms());
+    } else if (split.has_catalog() && parsed.file_format != split::FileFormatType::LANCE
         && split::normalizeToS3Uri(parsed.file_path).starts_with("s3://")) {
       const auto& storage = pangrova::resource::requireWorkerLocalStorage(
           request.worker_local_storage_bindings(), split.catalog(), request.security().tenant_id(), parsed.file_path);

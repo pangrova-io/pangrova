@@ -85,7 +85,7 @@ public final class IcebergWriteCandidate {
         }
     }
 
-    private static String candidateUri(CatalogWriteObjectReservation.Plan plan, TableMetadata base) {
+    static String candidateUri(CatalogWriteObjectReservation.Plan plan, TableMetadata base) {
         long version = base.nextSequenceNumber();
         if (version <= 0 || version > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Iceberg SDK candidate metadata sequence is outside its bound");
@@ -106,7 +106,7 @@ public final class IcebergWriteCandidate {
     }
 
     /** The SDK's commit callback authors exactly one immutable candidate, not a catalog pointer. */
-    private static final class CandidateOperations implements TableOperations {
+    static final class CandidateOperations implements TableOperations {
         private final IcebergReservedFileIO io;
         private final String uri;
         private TableMetadata current;

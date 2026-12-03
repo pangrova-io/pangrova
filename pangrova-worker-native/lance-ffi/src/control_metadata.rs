@@ -348,6 +348,9 @@ pub(crate) mod tests {
     }
 
     fn request(stream: &mut TcpStream) -> String {
+        // On macOS accept can inherit the listener's nonblocking flag.
+        // Apply the per-request timeout to a blocking stream on every host.
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {

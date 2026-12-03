@@ -71,6 +71,7 @@ public final class IcebergCompactionExecutor {
     private static final long MAX_RECLUSTER_BYTES = 64L * 1024 * 1024;
     private static final long MAX_RECLUSTER_ROWS = 100_000L;
     private static final int MAX_RECLUSTER_FILES = 1_024;
+    public static final String COMPACTION_RUN = "pangrova.compaction.run-id";
     public static final String RECLUSTER_RUN = "pangrova.recluster.run-id";
     public static final String RECLUSTER_GENERATION = "pangrova.recluster.generation";
 
@@ -240,6 +241,11 @@ public final class IcebergCompactionExecutor {
      * @return summary with file counts and bytes rewritten
      */
     public static CompactionSummary compact(Table table, long targetFileSizeBytes) {
+        return compact(table, targetFileSizeBytes, null);
+    }
+
+    /** Records the original admitted maintenance run in the SDK's REPLACE snapshot when supplied. */
+    public static CompactionSummary compact(Table table, long targetFileSizeBytes, UUID runId) {
         if (targetFileSizeBytes <= 0) {
             throw new IllegalArgumentException("targetFileSizeBytes must be positive");
         }
@@ -249,11 +255,8 @@ public final class IcebergCompactionExecutor {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
 
-        var planner = new BinPackRewriteFilePlanner(table);
-        planner.init(Map.of(
-                BinPackRewriteFilePlanner.DELETE_FILE_THRESHOLD, "1"));
         List<RewriteFileGroup> groups = new ArrayList<>();
-        try (CloseableIterable<RewriteFileGroup> planned = planner.plan().groups()) {
+        try (CloseableIterable<RewriteFileGroup> planned = rewriteGroups(table, baseSnapshot.snapshotId())) {
             for (RewriteFileGroup group : planned) {
                 groups.add(group);
             }
@@ -295,7 +298,7 @@ public final class IcebergCompactionExecutor {
             }
         }
 
-        commitRewrite(table, baseSnapshot.snapshotId(), oldDataFiles, oldDeleteFiles, newDataFiles);
+        commitRewrite(table, baseSnapshot, oldDataFiles, oldDeleteFiles, newDataFiles, runId);
 
         long totalBytesProduced = newDataFiles.stream()
                 .mapToLong(DataFile::fileSizeInBytes)
@@ -310,6 +313,25 @@ public final class IcebergCompactionExecutor {
         return new CompactionSummary(
                 oldDataFiles.size(), newDataFiles.size(),
                 totalBytesRewritten, bytesSaved, oldDeleteFiles.size());
+    }
+
+    /** Plans against the supplied immutable snapshot without reading data files or creating output. */
+    public static boolean requiresRewrite(Table table) {
+        var snapshot = table.currentSnapshot();
+        if (snapshot == null) return false;
+        try (var groups = rewriteGroups(table, snapshot.snapshotId())) {
+            return groups.iterator().hasNext();
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to plan compaction groups", e);
+        }
+    }
+
+    private static CloseableIterable<RewriteFileGroup> rewriteGroups(Table table, long snapshot) {
+        var planner = new BinPackRewriteFilePlanner(table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
+                snapshot, false);
+        planner.init(Map.of(
+                BinPackRewriteFilePlanner.DELETE_FILE_THRESHOLD, "1"));
+        return planner.plan().groups();
     }
 
     private static boolean isMergeableGroup(Table table, RewriteFileGroup group) {
@@ -631,12 +653,14 @@ public final class IcebergCompactionExecutor {
 
     private static void commitRewrite(
             Table table,
-            long baseSnapshotId,
+            Snapshot base,
             Set<DataFile> oldDataFiles,
             Set<DeleteFile> oldDeleteFiles,
-            Set<DataFile> newDataFiles) {
+            Set<DataFile> newDataFiles, UUID runId) {
         RewriteFiles rewrite = table.newRewrite();
-        rewrite.validateFromSnapshot(baseSnapshotId);
+        if (runId != null) rewrite.set(COMPACTION_RUN, runId.toString());
+        // Keep deletes committed after planning applicable to rewritten rows.
+        rewrite.validateFromSnapshot(base.snapshotId()).dataSequenceNumber(base.sequenceNumber());
         rewrite.rewriteFiles(oldDataFiles, oldDeleteFiles, newDataFiles, Set.of());
         rewrite.commit();
     }

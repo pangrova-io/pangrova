@@ -127,8 +127,7 @@ class WorkerCatalogRuntimeTest extends NativeWriteLifecycleTestBase {
     }
 
     @Test
-    void failedPostCodecStorageInitializationReleasesCreatedConnector() {
-        // All actual installed writable plugins have a codec. Missing Native S3 settings fail after it.
+    void failedStorageInitializationReleasesCreatedConnector() {
         var descriptor = metadataBootstrap.catalogRegistry().getCatalog(INVALID_STORAGE).getDescriptor();
         try (var fixture = runtimeFixture(coordinatorUrl())) {
             assertThatThrownBy(() -> fixture.runtime().leaseControl(CatalogExecutionBindingFactory.from(descriptor),

@@ -444,6 +444,14 @@ rebuild.
    Existing artifacts require no rewrite; mixed-version retrieval producers
    and reducers are not qualified for identical boundary ties during rollout.
 
+When one indexed Parquet file is scheduled in several byte ranges, Native
+searches its artifact once per retrieval node. DiskANN, HNSW, IVF-PQ and BM25
+share the selected file-global row positions across that file's ranges. BM25
+also shares exact scores by row position. Each reader emits only the selected
+rows in its own row groups. Ranges must identify the same physical file at the
+bound snapshot and must be disjoint. Overlapping ranges fail before artifact
+reads.
+
 An unindexed SQL distance query, including one with no eligible index at its
 selected snapshot, remains an ordinary Native Substrait scan/sort. Explicit
 MATCH/BM25_SCORE still requires a qualified Native BM25 publication; an index at

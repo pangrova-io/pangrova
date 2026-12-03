@@ -23,8 +23,12 @@ namespace pangrova::velox {
  * fixed-width position in big-endian order. This key is not a wire or
  * persistent artifact representation.
  */
+template <typename String = std::string>
 class PhysicalRowKeyEncoder final {
  public:
+  PhysicalRowKeyEncoder() = default;
+  explicit PhysicalRowKeyEncoder(const typename String::allocator_type& allocator) : encoded_(allocator) {}
+
   void appendText(std::string_view value) {
     if (fields_ >= 3 || value.empty()) {
       throw std::invalid_argument("Physical row key requires three nonempty text fields");
@@ -41,7 +45,7 @@ class PhysicalRowKeyEncoder final {
     ++fields_;
   }
 
-  std::string finish(uint64_t position) && {
+  String finish(uint64_t position) && {
     if (fields_ != 3 || position > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
       throw std::invalid_argument("Physical row key requires a complete signed row position");
     }
@@ -53,7 +57,7 @@ class PhysicalRowKeyEncoder final {
   }
 
  private:
-  std::string encoded_;
+  String encoded_;
   size_t fields_{0};
 };
 

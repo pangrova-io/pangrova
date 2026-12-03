@@ -26,7 +26,7 @@ class ScopedArtifactStorage final {
       uint64_t object_size, uint64_t offset, uint64_t count, char* destination);
 
   // Provider selection is a private exact-read capability, not artifact write admission.
-  // The default build has no OSS provider; a qualified local owner may supply one.
+  // A linked OSS signer or a Worker-local provider serves an admitted OSS revision.
   static std::unique_ptr<ScopedObjectVersionReader> openSourceReader(
       const protocol::v2::DataSplit& selected, const protocol::v2::ObjectStoreExecutionBinding& storage,
       const std::string& tenant, const ScopedSourceReaderFactory& ossProvider = {});

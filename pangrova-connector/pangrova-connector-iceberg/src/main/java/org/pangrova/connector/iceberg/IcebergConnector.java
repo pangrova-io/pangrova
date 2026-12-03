@@ -68,12 +68,18 @@ public class IcebergConnector implements Connector {
 
     IcebergConnector(String catalogName, Catalog catalog, FileIO fileIO,
                      java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup) {
+        this(catalogName, catalog, fileIO, accessibleEncryptionKeys, exactTableNameLookup, IcebergAcceptedReads.NONE);
+    }
+
+    IcebergConnector(String catalogName, Catalog catalog, FileIO fileIO,
+                     java.util.Set<String> accessibleEncryptionKeys, boolean exactTableNameLookup,
+                     IcebergAcceptedReads reads) {
         this.catalogName = catalogName;
         this.catalog = catalog;
         this.ownedFileIO = fileIO;
         this.metadata = new IcebergMetadata(catalog, catalogName,
                 IcebergMetadata.DEFAULT_PIN_TTL_MS, IcebergMetadata.DEFAULT_COMMIT_TIMEOUT_MS,
-                accessibleEncryptionKeys, fileIO, exactTableNameLookup);
+                accessibleEncryptionKeys, fileIO, exactTableNameLookup, reads);
         this.splitManager = new IcebergSplitManager(catalogName, catalog, new IcebergExpressionToSubstrait(), metadata);
         this.pageSourceProvider = new IcebergPageSourceProvider(catalog);
         this.materializationSourceProvider = new IcebergMaterializationSourceProvider(catalogName, catalog);

@@ -11,16 +11,26 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
     size_t splitIndex, std::shared_ptr<TaskObjectReadBudget> budget,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
     const ScopedSourceReaderFactory& ossProvider) {
-  if (!budget || !pool || cancellation.isCancellationRequested() || task.security().tenant_id().empty()
-      || splitIndex >= static_cast<size_t>(task.splits_size())) {
+  if (splitIndex >= static_cast<size_t>(task.splits_size())) {
     throw std::invalid_argument("Exact source requires an admitted, live task owner");
   }
   const auto& selected = task.splits(static_cast<int>(splitIndex));
-  auto source = split::requireExactSourceIdentity(selected);
   const auto& tenant = task.security().tenant_id();
   const auto& storage = selectWorkerLocalStorageAuthority(task.worker_local_storage_bindings(),
       selected.catalog(), tenant);
-  auto deadline = budget->exactReadDeadline(task.deadline_epoch_ms());
+  return open(selected, storage, tenant, task.deadline_epoch_ms(), std::move(budget),
+      std::move(pool), std::move(cancellation), ossProvider);
+}
+
+std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v2::DataSplit& selected,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant, uint64_t deadlineEpochMs,
+    std::shared_ptr<TaskObjectReadBudget> budget, std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    folly::CancellationToken cancellation, const ScopedSourceReaderFactory& ossProvider) {
+  if (!budget || !pool || tenant.empty() || cancellation.isCancellationRequested()) {
+    throw std::invalid_argument("Exact source requires an admitted, live task owner");
+  }
+  auto source = split::requireExactSourceIdentity(selected);
+  auto deadline = budget->exactReadDeadline(deadlineEpochMs);
   if (!deadline || !deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
   // No network call at opening; keep the same task's drain fence through
   // provider construction and the final authority/deadline checkpoint.

@@ -274,7 +274,7 @@ void PaimonSnapshotJsonReader::validateOutputSchema() const {
         name == "watermark" || name == "next_row_id";
     const bool textual = name == "commit_user" || name == "commit_kind" ||
         name == "base_manifest_list" || name == "delta_manifest_list" ||
-        name == "changelog_manifest_list";
+        name == "changelog_manifest_list" || name == "operation" || name == "writer_version";
     if (!((numeric && type == facebook::velox::TypeKind::BIGINT) ||
           (textual && type == facebook::velox::TypeKind::VARCHAR) ||
           (name == "commit_time" &&
@@ -386,6 +386,15 @@ facebook::velox::RowVectorPtr PaimonSnapshotJsonReader::next(uint64_t maxRows) {
     if (name == "commit_time") {
       child->asFlatVector<facebook::velox::Timestamp>()->set(0,
           facebook::velox::Timestamp::fromMillis(requiredLong(object, "timeMillis")));
+      continue;
+    }
+    if (name == "operation" || name == "writer_version") {
+      auto value = optionalString(object, name == "operation" ? "operation" : "writerVersion");
+      if (value) {
+        child->asFlatVector<facebook::velox::StringView>()->set(0, facebook::velox::StringView(*value));
+      } else {
+        child->setNull(0, true);
+      }
       continue;
     }
     if (name == "commit_user" || name == "commit_kind" ||

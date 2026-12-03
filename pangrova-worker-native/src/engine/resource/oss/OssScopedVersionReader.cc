@@ -87,24 +87,47 @@ class LocalSigningOnly final : public sdk::HttpClient {
     throw std::logic_error("Private OSS signer cannot perform transport I/O");
   }
 };
-void initializeQualificationSdk() {
-  // This process-scoped lifecycle is isolated from Velox's libcurl lifecycle.
-  // Integrating the SDK into a common Worker process requires a separate
-  // hermetic dependency and shutdown-order qualification.
-  struct Runtime {
-    Runtime() {
+// InitializeSdk/ShutdownSdk mutate an unprotected SDK-global flag and each
+// acquire/release one libcurl global reference. Serialize both transitions.
+class OssSdkLease final {
+ public:
+  OssSdkLease() {
+    auto& state = shared();
+    std::lock_guard lock(state.mutex);
+    if (state.readers == 0) {
+      if (sdk::IsSdkInitialized()) throw std::logic_error("OSS SDK already has an external owner");
       sdk::InitializeSdk();
+      const auto* curl = curl_version_info(CURLVERSION_NOW);
+      constexpr int required = CURL_VERSION_SSL | CURL_VERSION_ASYNCHDNS | CURL_VERSION_THREADSAFE;
+      if (!curl || (curl->features & required) != required) {
+        sdk::ShutdownSdk();
+        throw std::runtime_error("Native OSS requires TLS, asynchronous DNS and thread-safe libcurl initialization");
+      }
       sdk::SetLogLevel(sdk::LogLevel::LogOff);
       sdk::SetLogCallback(nullptr);
     }
-    ~Runtime() { sdk::ShutdownSdk(); }
-  };
-  static Runtime runtime;
-  const auto* curl = curl_version_info(CURLVERSION_NOW);
-  if (!curl || !(curl->features & CURL_VERSION_SSL) || !(curl->features & CURL_VERSION_ASYNCHDNS)) {
-    throw std::runtime_error("Native OSS requires TLS and deadline-aware DNS");
+    ++state.readers;
   }
-}
+
+  OssSdkLease(const OssSdkLease&) = delete;
+  OssSdkLease& operator=(const OssSdkLease&) = delete;
+
+  ~OssSdkLease() {
+    auto& state = shared();
+    std::lock_guard lock(state.mutex);
+    if (--state.readers == 0) sdk::ShutdownSdk();
+  }
+
+ private:
+  struct State {
+    std::mutex mutex;
+    size_t readers{0};
+  };
+  static State& shared() {
+    static State state;
+    return state;
+  }
+};
 
 bool equalHeader(std::string_view value, std::string_view lower) {
   if (value.size() != lower.size()) return false;
@@ -392,6 +415,8 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     throw ScopedRangeReadError(result == CURLE_OPERATION_TIMEDOUT ? RangeStatus::DEADLINE : transfer.failure);
   }
 
+  // Release the SDK after the signer and all reader-owned transport state.
+  OssSdkLease sdkLease_;
   const std::string bucket_, objectKey_, version_;
   const uint64_t size_;
   const std::string origin_, workerCaBundle_;
@@ -415,7 +440,6 @@ std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
       || (!workerCaBundle.empty() && (!clean(workerCaBundle, 4096) || workerCaBundle.front() != '/'))) {
     invalidScope();
   }
-  initializeQualificationSdk();
   return std::make_unique<OssScopedVersionReader>(source, std::move(route), settings, workerCaBundle);
 }
 

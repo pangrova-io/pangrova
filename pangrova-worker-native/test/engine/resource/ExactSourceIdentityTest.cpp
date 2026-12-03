@@ -151,6 +151,18 @@ TEST(ExactSourceIdentityTest, InspectsActualPaimonRetainedSdkDescriptorsWithoutA
     EXPECT_EQ(split::inspectPaimonExactSourceIdentity(source), fields[2]);
     EXPECT_THROW(split::requireExactSourceIdentity(source), std::invalid_argument);
 
+    if (fields[0] == "s3-1-1.pb") {
+      // Calculated by ExactSourceReadContract.attachPaimon over the unchanged SDK-generated file.
+      auto submitted = source;
+      submitted.set_paimon_exact_table_root("s3://session-test/wh/db/docs");
+      submitted.set_split_id("exact-source-v1:47f607ea1019a4efaeacc43d2eac54e6acbc4abe038b895a4e0e942664441ce1");
+      const auto admitted = split::requireExactSourceIdentity(submitted);
+      EXPECT_EQ(admitted.table_root, submitted.paimon_exact_table_root());
+      EXPECT_EQ(admitted.provider_version, receipt.version_id());
+      submitted.set_paimon_exact_table_root("s3://session-test/wh/db");
+      EXPECT_THROW(split::requireExactSourceIdentity(submitted), std::invalid_argument);
+    }
+
     auto changed = source;
     changed.mutable_file_detail()->mutable_paimon()->set_needs_merge(true);
     EXPECT_THROW(split::inspectPaimonExactSourceIdentity(changed), std::invalid_argument);

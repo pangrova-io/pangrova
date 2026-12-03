@@ -74,7 +74,7 @@ public final class IcebergPublicationProof {
         }
     }
 
-    private static Map<String, ExactObjectRevision> revisions(CatalogWriteObjectReservation.Plan plan,
+    static Map<String, ExactObjectRevision> revisions(CatalogWriteObjectReservation.Plan plan,
             Map<String, Receipt> admitted) {
         if (admitted.size() > IcebergCatalogPublication.MAX_MEMBERS) {
             throw new IllegalArgumentException("Iceberg publication exceeds retained inventory bounds");
@@ -120,6 +120,11 @@ public final class IcebergPublicationProof {
         verifyClosure(next, io, member -> add(selected, member), file -> addDescriptor(next, live, file));
         requireExactWinners(base, expected, inherited, live, operation);
 
+        return evidence(plan, next, selected, admitted);
+    }
+
+    static IcebergCatalogPublication.Evidence evidence(CatalogWriteObjectReservation.Plan plan, TableMetadata next,
+            Map<String, Required> selected, Map<String, CatalogObjectMembership.Receipt> admitted) {
         var required = java.util.List.copyOf(selected.values());
         var membership = CatalogObjectMembership.verify(plan.scope(), required.iterator(),
                 required.stream().map(row -> Objects.requireNonNull(admitted.get(row.uri()))).iterator());
@@ -162,7 +167,7 @@ public final class IcebergPublicationProof {
         }
     }
 
-    private static void verifyClosure(TableMetadata m, IcebergRetainedFileIO io,
+    static void verifyClosure(TableMetadata m, IcebergOriginalFileIO io,
             java.util.function.Consumer<Required> selected, java.util.function.Consumer<ContentFile<?>> content)
             throws IOException {
         var snapshot = m.currentSnapshot();
@@ -178,7 +183,7 @@ public final class IcebergPublicationProof {
         }
     }
 
-    private static void add(Map<String, Required> map, Required row) {
+    static void add(Map<String, Required> map, Required row) {
         var old = map.putIfAbsent(row.uri(), row);
         if (old != null && !old.equals(row)) throw new IllegalArgumentException("Conflicting live object size");
     }
@@ -188,6 +193,10 @@ public final class IcebergPublicationProof {
         requireDeclaration(handle, base);
         requireDeclaration(handle, next);
         requireSnapshotParent(plan, r, base, next, operation);
+        requireUnchangedHistory(base, next);
+    }
+
+    static void requireUnchangedHistory(TableMetadata base, TableMetadata next) {
         if (!sameHistoricalMetadata(base, next) || !sameMainBranch(base, next)) {
             throw new IllegalArgumentException("Iceberg write changed its original metadata history");
         }

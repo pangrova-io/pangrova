@@ -1,11 +1,19 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include "pangrova/protocol/v2/task.pb.h"
 
 namespace pangrova::split {
+
+// Original split and authenticated Worker-local context retained together for DWIO.
+struct ExactSourceReadContext {
+  protocol::v2::DataSplit split;
+  std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage;
+  uint64_t deadline_epoch_ms;
+};
 
 // The exact file identity is admitted independently of its table snapshot.
 // The scoped storage lease separately verifies the original tenant, catalog
@@ -19,6 +27,8 @@ struct ExactSourceIdentity {
   std::string catalog;
   std::string read_name;
   uint64_t size;
+  std::string table_root;
+  bool paimon{false};
 };
 
 // Private Native qualification: only the exact whole Iceberg Parquet shape
@@ -28,7 +38,7 @@ ExactSourceIdentity requireExactSourceIdentity(const protocol::v2::DataSplit& sp
 
 // Pure identity/shape inspection of the retained Paimon whole append file.
 // Returns only its canonical split identifier, never a provider read grant.
-// The existing requireExactSourceIdentity reader admission remains Iceberg-only.
+// Submission additionally requires the original publication root.
 std::string inspectPaimonExactSourceIdentity(const protocol::v2::DataSplit& split);
 
 // Non-secret literal route derived from the original receipt. This is not a

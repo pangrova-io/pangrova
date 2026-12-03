@@ -14,7 +14,7 @@ import java.util.Objects;
 
 /** Exact shared-filesystem historical range adapter; both private SDK views use the same stream contract. */
 final class IcebergExactInputFile implements InputFile {
-    private static final int MAX_WINDOW_BYTES = 8 * 1024 * 1024;
+    static final int MAX_WINDOW_BYTES = 8 * 1024 * 1024;
     private static final int MAX_STREAMS = 256;
     private static final long MAX_TOTAL_WINDOW_BYTES = 64L * 1024 * 1024;
 

@@ -136,23 +136,33 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         try (var connection = db.getConnection()) {
             connection.setAutoCommit(false);
             JdbcFeatureCatalogStore.insertTrainingDataset(connection, logical);
-            JdbcDatasetDefinitions.insertDefinition(connection, definition, NOW);
+            insertV207Definition(connection, definition);
             connection.commit();
         }
         var previous = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "old_releasing"), 6);
         var previousDefinition = definition(previous);
         var previousHold = hold(previousDefinition);
         var previousIntent = intent(previous);
-        store.createWithSources(catalogVersion(previous.id(), previous.version()), previousDefinition,
-                List.of(previousHold), false, NOW);
-        store.reservePublication(previous, previousIntent, NOW);
-        store.confirmSourceHold(previous, previousIntent, previousHold, ignored -> {}, NOW);
-        store.retire(previous, NOW);
-        try (var c = db.getConnection(); var update = c.prepareStatement(
-                "UPDATE training_dataset_lifecycle SET pin_state='RELEASING'"
-                        + JdbcTrainingDatasetLifecycleStore.WHERE_KEY)) {
-            JdbcTrainingDatasetLifecycleStore.bindKey(update, previous, 1);
-            assertThat(update.executeUpdate()).isOne();
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            JdbcFeatureCatalogStore.insertTrainingDataset(c, catalogVersion(previous.id(), previous.version()));
+            insertV207Definition(c, previousDefinition);
+            JdbcDatasetSourceHolds.insert(c, previous, List.of(previousHold));
+            try (var update = c.prepareStatement("UPDATE training_dataset_lifecycle SET state='RETIRING',"
+                    + "pin_state='RELEASING',publication_principal=?,authorization_scope_bytes=?"
+                    + JdbcTrainingDatasetLifecycleStore.WHERE_KEY)) {
+                update.setString(1, previousIntent.principal());
+                update.setBytes(2, org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                        .encode(previousIntent.authorizationScope()));
+                JdbcTrainingDatasetLifecycleStore.bindKey(update, previous, 3);
+                assertThat(update.executeUpdate()).isOne();
+            }
+            try (var update = c.prepareStatement("UPDATE dataset_source_retention_members SET pin_state='RELEASING'"
+                    + JdbcTrainingDatasetLifecycleStore.WHERE_KEY)) {
+                JdbcTrainingDatasetLifecycleStore.bindKey(update, previous, 1);
+                assertThat(update.executeUpdate()).isOne();
+            }
+            c.commit();
         }
         var current = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
         current.migrate();
@@ -161,7 +171,7 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
         assertThatThrownBy(() -> store.claimSourceReleases(previous, NOW.plusSeconds(61)))
                 .hasMessageContaining("durable exact member claim");
         assertThat(store.find(previous).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
-        assertThat(store.artifactReclaimCandidates(previous, 10, NOW.plusSeconds(61))).isEmpty();
+        assertThat(store.artifactReclaimCandidates(previous, 10, NOW.plusSeconds(61), java.util.Optional.empty())).isEmpty();
         assertThatThrownBy(() -> store.find(key)).hasMessageContaining("no exact enrolled primary");
         assertThatThrownBy(() -> store.sourceHolds(key)).hasMessageContaining("no exact enrolled primary");
         assertThatThrownBy(() -> store.createWithSources(logical, definition, List.of(hold(definition)), true, NOW))
@@ -179,6 +189,36 @@ class JdbcTrainingDatasetLifecycleStoreTest extends ContainerTestBase {
                 assertThat(rows.getString("state")).isEqualTo("DEFINED");
                 assertThat(rows.getString("pin_state")).isEqualTo("ABSENT");
             }
+        }
+    }
+
+    private static void insertV207Definition(java.sql.Connection connection, Definition definition)
+            throws java.sql.SQLException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO training_dataset_lifecycle (
+                    tenant_id,catalog_name,schema_name,dataset_name,version,source_id,source_snapshot,
+                    source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
+                    read_strategy,columns_json,
+                    output_schema_bytes,output_schema_sha256,retention_until,pin_owner,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """)) {
+            int i = JdbcTrainingDatasetLifecycleStore.bindKey(statement, definition.key(), 1);
+            var source = definition.source();
+            statement.setString(i++, source.id());
+            statement.setString(i++, source.snapshot());
+            statement.setString(i++, source.format());
+            statement.setString(i++, source.uuid());
+            statement.setString(i++, source.location());
+            statement.setString(i++, source.schemaFingerprint());
+            statement.setString(i++, definition.sourceCatalogSha256());
+            statement.setString(i++, definition.strategy().name());
+            JdbcTrainingDatasetLifecycleStore.setColumns(statement, i++, definition.columns());
+            statement.setBytes(i++, java.util.Base64.getDecoder().decode(definition.outputSchemaBase64()));
+            statement.setString(i++, definition.outputSchemaSha256());
+            statement.setTimestamp(i++, java.sql.Timestamp.from(definition.retentionUntil()));
+            statement.setString(i++, definition.pinOwner());
+            statement.setTimestamp(i, java.sql.Timestamp.from(NOW));
+            assertThat(statement.executeUpdate()).isOne();
         }
     }
 

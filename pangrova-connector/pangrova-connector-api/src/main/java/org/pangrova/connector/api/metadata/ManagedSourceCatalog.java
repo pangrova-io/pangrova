@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import java.util.OptionalLong;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 
 import org.pangrova.common.api.annotation.Experimental;
@@ -13,6 +14,37 @@ import java.util.Optional;
 public interface ManagedSourceCatalog {
 
     SourceCatalogDeployment deployment();
+
+    /**
+     * Resolves the active managed table and original JDBC metadata pointer, optionally selecting an
+     * earlier committed snapshot of that same physical table. Empty denotes a table without an
+     * enrolled Iceberg publication. A missing snapshot of an enrolled table is an error.
+     */
+    default Optional<RetainedIcebergSnapshot> retainedIcebergSnapshot(SourceTableKey key,
+            OptionalLong snapshot) {
+        return Optional.empty();
+    }
+
+    /** Serializes an SDK rewrite with the first receipt-backed publication of this physical table. */
+    default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
+        return runIcebergRewrite(key, rewrite, snapshot -> {
+            throw new UnsupportedOperationException(
+                    "Iceberg rewrite requires receipt-backed publication for an accepted table");
+        });
+    }
+
+    /** Runs the enrolled branch with its original snapshot while the catalog pointer remains locked. */
+    default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite,
+            java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
+        throw new UnsupportedOperationException("Catalog cannot authorize an Iceberg SDK rewrite");
+    }
+
+    /** Verifies an admitted maintenance run at the selected enrolled Iceberg pointer. */
+    default <T> T runControlledIcebergCompaction(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
+            java.util.function.Supplier<T> rewrite, java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
+        throw new UnsupportedOperationException("Catalog cannot validate an Iceberg compaction lease");
+    }
+
     void createSchema(String tenant, String schema);
     List<String> listSchemas(String tenant);
     List<SchemaTableName> listTables(String tenant);

@@ -16,8 +16,8 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Reference;
 
 /**
- * Exact Paimon owner reattachment from an enrolled Dataset member. This internal
- * qualification operation grants neither a Dataset read lease nor a connector dispatch.
+ * Restores an enrolled Paimon Dataset member by its original publication and durable owner.
+ * Dataset read leases and query dispatch have independent admission checks.
  */
 @Internal
 public final class PaimonDatasetRetainedSource {

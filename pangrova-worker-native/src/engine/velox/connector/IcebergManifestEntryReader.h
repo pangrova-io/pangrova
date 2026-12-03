@@ -31,6 +31,7 @@ struct IcebergManifestEntryReadUnit {
   int32_t manifestContent;
   bool entries = false;
   std::vector<split::IcebergManifestPartitionSpec> partitionSpecs{};
+  std::vector<split::IcebergMetricField> metricFields{};
 };
 
 class IcebergManifestEntryReader final {
@@ -57,6 +58,7 @@ class IcebergManifestEntryReader final {
   int64_t inherited_sequence_number_ = 0;
   std::optional<int64_t> inherited_first_row_id_;
   int64_t inherited_row_offset_ = 0;
+  const std::vector<split::IcebergMetricField> metric_fields_;
   facebook::velox::RowTypePtr output_type_;
   facebook::velox::memory::MemoryPool* pool_;
 };

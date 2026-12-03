@@ -56,8 +56,25 @@ literals. Only credential values may use secret references. The SDK uses
 catalog-scoped sync and async S3 clients, not ambient credentials. All metadata
 and objects must remain under the configured warehouse directory. REST-vended
 S3, Hadoop S3A, OSS aliases and implicit credentials are not part of this cohort.
+For logical batch deletion the Iceberg client sends the required Content-MD5
+header to S3-compatible endpoints. In a versioned bucket this creates delete
+markers and retains prior object versions.
 Training Dataset artifact reclamation additionally requires an actual versioned
 S3 bucket and exact creation receipt.
+
+For a managed Iceberg v2 table whose publications have original object receipts
+in the Coordinator’s PostgreSQL JDBC catalog, a data query such as
+`SELECT id FROM lake.db.docs FOR VERSION AS OF 12345` uses the chosen
+snapshot’s committed metadata, manifests and Parquet file versions. The catalog
+must use the same database and schema as its publication ledger. Discovery
+checks the live JDBC metadata pointer, and each file split carries its
+original S3 version and table root. A later same-key replacement can change
+the bytes returned by an ordinary S3 GET while this query still returns the
+selected snapshot’s rows. Missing receipts or a changed managed table identity
+fail the query. This read path covers whole Parquet data files without delete
+files. Incremental scans, index-assisted reads and system tables require
+separate support.
+
 
 ### Catalog Types
 
@@ -146,6 +163,11 @@ commit must be an append without delete manifests; an overwrite is not append-on
 even if it creates no delete manifest. These checks follow the
 [Iceberg snapshot specification](https://iceberg.apache.org/spec/#snapshots).
 
+The `$history` SQL table returns one row per snapshot-log entry. Its
+`made_current_at` column is a timestamp with time zone. A retained snapshot
+keeps its recorded `parent_id` after its parent expires. If a log entry's own
+snapshot is missing, its parent is NULL and `is_current_ancestor` is false.
+
 `SELECT * FROM catalog.schema.table$snapshots` and
 `SHOW SNAPSHOTS FROM catalog.schema.table` expose retained Iceberg snapshots.
 Expired snapshots are absent; an empty table returns no rows.
@@ -171,6 +193,29 @@ without floating-point conversion or invented sub-millisecond precision. See the
 [metadata query support matrix](../../sql-reference/versioning.md#metadata-queries)
 for the other public selectors and remaining SDK-schema parity limits.
 
+
+### File and manifest-entry metadata
+
+For Iceberg v2/v3 tables, `$files` exposes live data and delete files.
+`$entries` also includes deleted entries and reports the same physical fields
+inside `data_file`, alongside entry status and snapshot and sequence numbers.
+Both expose the original field-ID maps for `column_sizes`, `value_counts`,
+`null_value_counts`, and `nan_value_counts` as `MAP<INTEGER, BIGINT>`.
+`lower_bounds` and `upper_bounds` carry the SDK's binary encodings as
+`MAP<INTEGER, VARBINARY>`. A missing metric map yields SQL NULL and an empty
+map remains empty. The two selectors also expose encryption key metadata,
+split offsets, equality and sort-order IDs, first row IDs, and any referenced
+data file, content offset, and size for delete vectors. The
+`readable_metrics` struct groups counts and typed bounds under the source
+column names from the selected table schema. A renamed column keeps its
+original metrics through its Iceberg field ID. An added column has NULL metrics
+in files written before that column existed. On tables containing GEOMETRY or GEOGRAPHY,
+the SDK declares `readable_metrics` and the connector rejects projections
+that request it, including `SELECT *` and aliased metric projections. For
+example, `SELECT file_path AS location, record_count AS n FROM orders$files`
+reads the physical fields without materializing the geospatial metrics. Iceberg UNKNOWN or a
+nanosecond timestamp-with-zone source column currently limits the available
+schema to physical columns because Pangrova cannot express the nested bounds.
 
 ### Partition statistics
 

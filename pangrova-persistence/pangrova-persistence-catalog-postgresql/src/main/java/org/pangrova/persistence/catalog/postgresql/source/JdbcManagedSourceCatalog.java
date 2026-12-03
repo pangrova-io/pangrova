@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import java.util.OptionalLong;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
@@ -30,6 +32,7 @@ import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTra
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -59,7 +62,8 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
-public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority {
+public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
+        org.pangrova.protocol.catalog.PaimonServingCatalog.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -94,9 +98,49 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         this.guard = new JdbcCatalogWriteGuard(deployment, modelAuthority, writeAuthority);
     }
 
+    @Override
+    public org.pangrova.protocol.catalog.PaimonServingCatalog paimonServingCatalog() {
+        return new JdbcPaimonServingCatalog(dataSource, deployment);
+    }
+
     private void requireExecutionOwner(Connection connection, ExecutionAnchor expected) throws SQLException {
         executionFence.requireCurrent(connection, expected.executionId(), expected.ownerId(),
                 expected.ownerIncarnation(), expected.fencingToken());
+    }
+
+    @Override
+    public Optional<RetainedIcebergSnapshot> retainedIcebergSnapshot(
+            SourceTableKey key, OptionalLong snapshot) {
+        return transaction(c -> JdbcIcebergRetainedSnapshots.select(c, deployment, key, snapshot));
+    }
+
+    @Override
+    public <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite,
+            Function<RetainedIcebergSnapshot, T> enrolled) {
+        return runIcebergRewrite(key, null, null, rewrite, enrolled);
+    }
+
+    @Override
+    public <T> T runControlledIcebergCompaction(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
+            java.util.function.Supplier<T> rewrite, Function<RetainedIcebergSnapshot, T> enrolled) {
+        return runIcebergRewrite(key, Objects.requireNonNull(principal), Objects.requireNonNull(run),
+                rewrite, enrolled);
+    }
+
+    private <T> T runIcebergRewrite(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
+            java.util.function.Supplier<T> rewrite, Function<RetainedIcebergSnapshot, T> enrolled) {
+        return transaction(c -> {
+            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            if (JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) {
+                var current = JdbcIcebergRetainedSnapshots.select(c, deployment, key, OptionalLong.empty())
+                        .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
+                if (run != null) JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, false);
+                T result = enrolled.apply(current);
+                if (run != null) JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+                return result;
+            }
+            return rewrite.get();
+        });
     }
 
     @Override public SourceCatalogDeployment deployment() { return deployment; }
@@ -239,6 +283,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireExecutionOwner(connection, expected);
             return null;
         });
+    }
+
+    /** Private read-only evidence authority bound to this catalog deployment's external registrations. */
+    public JdbcExternalLanceEvidence externalLanceEvidence() {
+        return new JdbcExternalLanceEvidence(dataSource, deployment);
     }
 
     @Override public void registerExternal(ExternalSourceRegistration registration) {

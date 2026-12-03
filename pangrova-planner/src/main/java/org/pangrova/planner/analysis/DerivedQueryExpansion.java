@@ -63,13 +63,13 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         }
         active.push(identity);
         try {
-            return expand(scan, derived).accept(this);
+            return expand(scan, derived, physical).accept(this);
         } finally {
             active.pop();
         }
     }
 
-    private RelNode expand(TableScan scan, ConnectorDerivedTableHandle derived) {
+    private RelNode expand(TableScan scan, ConnectorDerivedTableHandle derived, MetadataResolvedTable owner) {
         var query = derived.derivedQuery();
         var parsed = parser.parseToSqlNode(query.sql());
         if (!parsed.isA(SqlKind.QUERY)) throw invalid("Connector derived definition must be a read-only query");
@@ -78,7 +78,7 @@ final class DerivedQueryExpansion extends RelShuttleImpl {
         var name = PlanTable.require(scan).getQualifiedName();
         var catalogPath = name.subList(0, Math.max(0, name.size() - 2));
         for (var input : query.inputs()) {
-            root.add(input.alias(), new DerivedQueryInputTable(input.binding(), catalogPath));
+            root.add(input.alias(), new DerivedQueryInputTable(input, catalogPath, owner));
         }
         // This catalog contains only the explicitly supplied immutable inputs.
         // Names in a definition cannot resolve to an ambient/live catalog relation.

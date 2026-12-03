@@ -534,6 +534,12 @@ public interface ConnectorMetadata
                 "Procedure '" + procedureName + "' is not supported by this connector");
     }
 
+    /** Runs compaction using the admitted maintenance run when supported by the catalog. */
+    default java.util.List<org.pangrova.types.value.TypedRow> executeCompaction(
+            ConnectorSession session, java.util.Map<String, String> arguments, ConnectorMaintenanceRun run) {
+        return executeProcedure(session, "compact", arguments);
+    }
+
     // --- View support ---
 
     /**

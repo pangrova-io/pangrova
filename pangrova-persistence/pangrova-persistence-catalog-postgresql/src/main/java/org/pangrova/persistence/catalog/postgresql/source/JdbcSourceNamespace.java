@@ -43,6 +43,17 @@ final class JdbcSourceNamespace {
             throws SQLException {
         if (!datasetUri.startsWith("s3://")) return "";
         requireCurrent(connection, deployment, datasetUri);
+        return revisionScope(connection, deployment, datasetUri, AcceptedSourceSnapshot.REVISION_PROFILE);
+    }
+
+    static String externalRevisionScope(Connection connection, SourceCatalogDeployment deployment, String datasetUri)
+            throws SQLException {
+        requireCurrentExternal(connection, deployment, datasetUri);
+        return revisionScope(connection, deployment, datasetUri, ExternalLanceObservation.PROFILE);
+    }
+
+    private static String revisionScope(Connection connection, SourceCatalogDeployment deployment,
+            String datasetUri, String profile) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT properties->>'native.storage.s3.endpoint',
                        properties->>'native.storage.s3.region',
@@ -69,7 +80,7 @@ final class JdbcSourceNamespace {
                         || (origin.getPath() != null && !java.util.Set.of("", "/").contains(origin.getPath()))) {
                     throw new SecurityException("Managed source requires explicit immutable S3 routing");
                 }
-                return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3,
+                return ObjectLocation.forRoot(profile, StorageType.S3,
                         datasetUri, endpoint, region, Map.of(), Map.of("path-style-access", pathStyle))
                         .revisionScopeSha256();
             }

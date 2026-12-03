@@ -10,6 +10,7 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.LegacyMd5Plugin;
 import software.amazon.awssdk.services.s3.S3AsyncClient;
 import software.amazon.awssdk.services.s3.S3AsyncClientBuilder;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -180,6 +181,9 @@ public final class S3SdkClients {
         public S3Client sync() {
             var builder = syncBuilder(region, URI.create(endpoint), pathStyle,
                     credentials(accessKey, secretKey, token));
+            // Iceberg uses multi-object deletes. Compatible endpoints can require
+            // Content-MD5 on that request even when the SDK supplies a CRC.
+            builder.addPlugin(LegacyMd5Plugin.create());
             return openSync(builder, bucket, region, URI.create(endpoint), pathStyle);
         }
 

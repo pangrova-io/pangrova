@@ -6,7 +6,9 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
+import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
@@ -52,6 +54,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     private final Catalog catalog;
     private final String catalogName;
     private final IcebergMaintenanceProcedures maintenanceProcedures;
+    private final IcebergAcceptedReads acceptedPublications;
     private final IcebergCommitNotifier notifier;
     private final IcebergWriteCommitter writeCommitter;
     private final IcebergIndexAccessors indexAccessors;
@@ -87,10 +90,18 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     IcebergMetadata(Catalog catalog, String catalogName, long pinTtlMs,
                     long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
                     org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup) {
-        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup);
+        this(catalog, catalogName, pinTtlMs, commitTimeoutMs, accessibleEncryptionKeys, fileIO,
+                exactTableNameLookup, IcebergAcceptedReads.NONE);
+    }
+
+    IcebergMetadata(Catalog catalog, String catalogName, long pinTtlMs,
+                    long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
+                    org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup, IcebergAcceptedReads reads) {
+        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup, reads);
         this.catalog = catalog;
         this.catalogName = catalogName;
         this.maintenanceProcedures = new IcebergMaintenanceProcedures(catalog);
+        this.acceptedPublications = reads;
         this.notifier = new IcebergCommitNotifier(catalogName);
         this.writeCommitter = new IcebergWriteCommitter(catalog, catalogName, commitTimeoutMs, notifier);
         this.indexAccessors = new IcebergIndexAccessors(
@@ -533,6 +544,43 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public List<org.pangrova.types.value.TypedRow> executeProcedure(
             ConnectorSession session, String procedureName,
             Map<String, String> arguments) {
+        return executeMaintenance(session, procedureName, arguments, null);
+    }
+
+    @Override
+    public List<org.pangrova.types.value.TypedRow> executeCompaction(ConnectorSession session,
+            Map<String, String> arguments, ConnectorMaintenanceRun run) {
+        return executeMaintenance(session, "compact", arguments, java.util.Objects.requireNonNull(run));
+    }
+
+    private List<org.pangrova.types.value.TypedRow> executeMaintenance(ConnectorSession session, String procedureName,
+            Map<String, String> arguments, ConnectorMaintenanceRun run) {
+        if ("compact".equalsIgnoreCase(procedureName) || "rewrite_manifests".equalsIgnoreCase(procedureName)) {
+            var target = IcebergMaintenanceProcedures.requireTableName(arguments);
+            var id = IcebergMaintenanceProcedures.tableIdentifier(target);
+            var name = new SchemaTableName(id.namespace().toString(), id.name());
+            long start = System.nanoTime();
+            return acceptedPublications.runRewrite(session, name, run,
+                    () -> maintenanceProcedures.execute(procedureName, arguments), snapshot -> {
+                        if ("compact".equalsIgnoreCase(procedureName) && !acceptedPublications.withTable(snapshot,
+                                table -> requiresCompact(table, run))) {
+                            var empty = new IcebergCompactionExecutor.CompactionSummary(0, 0, 0L, 0L, 0);
+                            return IcebergMaintenanceProcedures.compactResult(target, empty,
+                                    java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+                        }
+                        throw new UnsupportedOperationException(
+                                "Iceberg rewrite requires receipt-backed publication for an accepted table");
+                    });
+        }
         return maintenanceProcedures.execute(procedureName, arguments);
     }
+
+    private static boolean requiresCompact(org.apache.iceberg.BaseTable table, ConnectorMaintenanceRun run) {
+        if (run != null && !run.versionBefore().equals(
+                IcebergReadBinder.currentVersion(table.operations().current()).token())) {
+            throw new IllegalStateException("Iceberg compaction parent differs from its admitted maintenance run");
+        }
+        return IcebergCompactionExecutor.requiresRewrite(table);
+    }
+
 }

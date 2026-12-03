@@ -8,8 +8,7 @@
 
 namespace pangrova::resource {
 
-// Opt-in native provider component only. The default Worker build and
-// dispatch intentionally do not link or select this factory. Trust material
+// The opt-in Worker link and qualification probe share this signer. Trust material
 // is Worker-local, never supplied by the split or an external signed URL.
 std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
     const protocol::v2::DataSplit& split,

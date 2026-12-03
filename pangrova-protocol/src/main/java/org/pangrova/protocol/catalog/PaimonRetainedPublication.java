@@ -49,6 +49,34 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
                 + utf8(object.version()) + utf8(object.namespaceId()) + object.sha256().length() + 64;
     }
 
+    /** Load exactly the accepted number of SDK members within the shared path and count budgets. */
+    public java.util.List<CatalogObjectMembership.Receipt> sdkMembers(
+            java.util.function.IntFunction<java.util.List<CatalogObjectMembership.Receipt>> pageAt,
+            Runnable checkpoint) {
+        if (memberCount > MAX_SDK_INVENTORY_OBJECTS) {
+            throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
+        }
+        var members = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
+        long bytes = 0;
+        while (members.size() < memberCount) {
+            checkpoint.run();
+            var page = pageAt.apply(members.size());
+            if (page.isEmpty() || page.size() > memberCount - members.size()) {
+                throw new IllegalStateException("Paimon retained membership differs from its accepted count");
+            }
+            for (var receipt : page) {
+                checkpoint.run();
+                bytes += sdkIdentityBytes(receipt);
+                if (bytes > MAX_SDK_IDENTITY_BYTES) {
+                    throw new IllegalStateException("Paimon retained membership exceeds its identity budget");
+                }
+                members.add(receipt);
+            }
+        }
+        checkpoint.run();
+        return java.util.List.copyOf(members);
+    }
+
     private static int utf8(String value) { return value.getBytes(StandardCharsets.UTF_8).length; }
 
     public PaimonRetainedPublication {

@@ -876,8 +876,9 @@ retrying it. Close through the common read DELETE route. The source remains
 held until normal execution retirement proves all participants are drained.
 Snapshot mode exposes no count, stable row order, or resumable position.
 Reopening is a new authorized query beginning at the start of the same logical
-version. Current snapshot eligibility is one retained Iceberg source and a
-deterministic scan/filter/projection.
+version. With a published multi-source SNAPSHOT, the same manifest selects
+every enrolled table at its respective original snapshot. Opening the read
+requires current SELECT on each source and a valid retention owner for each.
 
 ### Materialized range reads
 

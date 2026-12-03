@@ -32,17 +32,26 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
     private static final String DATASET = "spec_catalog.default.reference_dataset";
     private static final String API = "/v1/training-datasets/spec_catalog/default/reference_dataset/versions/1";
 
+    private enum Sources { ICEBERG, LANCE, ICEBERG_JOIN }
+
     @Test
     void snapshotDatasetPublishesAndReadsOldSourceWithoutMaterializationOrOrdinalClaim() throws Exception {
-        verifySnapshot(false);
+        verifySnapshot(Sources.ICEBERG);
     }
 
     @Test
     void managedLanceReadsRetainedManifestAndReleasesOnlyTheOriginalIncarnation() throws Exception {
-        verifySnapshot(true);
+        verifySnapshot(Sources.LANCE);
     }
 
-    private static void verifySnapshot(boolean lance) throws Exception {
+    @Test
+    void twoRetainedIcebergSourcesStreamThePublishedJoinAfterIndependentCommits() throws Exception {
+        verifySnapshot(Sources.ICEBERG_JOIN);
+    }
+
+    private static void verifySnapshot(Sources sources) throws Exception {
+        boolean lance = sources == Sources.LANCE;
+        boolean joined = sources == Sources.ICEBERG_JOIN;
         String source = (lance ? "dataset_lance" : "spec_catalog") + ".default.reference_source";
         try (var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             try {
@@ -65,16 +74,32 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                         + "WHERE table_id=?", incarnation)
                         : scalar(processes, "SELECT snapshot_id FROM " + source + "$refs WHERE name='main'");
                 assertThat(snapshot).isPositive();
+                var snapshots = new java.util.TreeMap<String, String>();
+                snapshots.put(source, Long.toString(snapshot));
+                String query = "SELECT id, score FROM " + source + " WHERE score >= 28";
+                String secondary = "spec_catalog.default.reference_labels";
+                long secondarySnapshot = 0;
+                if (joined) {
+                    processes.command("CREATE TABLE " + secondary + " (id BIGINT, score BIGINT)", FLIGHT);
+                    processes.command("INSERT INTO " + secondary + " VALUES (7, 28), (9, 35), (11, 56)", FLIGHT);
+                    secondarySnapshot = scalar(processes, "SELECT snapshot_id FROM " + secondary + "$refs WHERE name='main'");
+                    snapshots.put(secondary, Long.toString(secondarySnapshot));
+                    query = "SELECT a.id AS id, b.score AS score FROM " + source + " a JOIN " + secondary
+                            + " b ON a.id=b.id";
+                }
                 processes.command("INSERT INTO " + source + " VALUES (11, 56)", FLIGHT);
                 Instant retention = Instant.now().plus(Duration.ofMinutes(3));
                 String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
-                        "source_snapshots", Map.of(source, Long.toString(snapshot)),
-                        "source_query", "SELECT id, score FROM " + source + " WHERE score >= 28",
-                        "schema", Map.of("id", "BIGINT", "score", "BIGINT"), "lineage", List.of(source),
+                        "source_snapshots", snapshots, "source_query", query,
+                        "schema", Map.of("id", "BIGINT", "score", "BIGINT"), "lineage", List.copyOf(snapshots.keySet()),
                         "retention_until_epoch_ms", retention.toEpochMilli(), "read_strategy", "SNAPSHOT"));
                 processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
                         + definition.replace("'", "''") + "'", FLIGHT);
                 processes.query("ALTER TRAINING DATASET " + DATASET + " PUBLISH VERSION 1", FLIGHT);
+                if (joined) {
+                    processes.command("INSERT INTO " + secondary + " VALUES (1, 14)", FLIGHT);
+                    assertThat(activeHolds(processes, secondary, secondarySnapshot, "")).isPositive();
+                }
                 var api = new Api(processes);
                 var metadata = api.get(API);
                 assertThat(metadata.path("state").asText()).isEqualTo("PUBLISHED");
@@ -126,6 +151,9 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
                                 assertThat(api.get(API).path("state").asText()).isEqualTo("RETIRED"));
                 assertThat(Instant.now()).isAfterOrEqualTo(retention);
                 assertThat(activeHolds(processes, source, snapshot, incarnation)).isZero();
+                if (joined) {
+                    assertThat(activeHolds(processes, secondary, secondarySnapshot, "")).isZero();
+                }
                 if (lance) {
                     assertThat(metadataScalar(processes, "SELECT COUNT(*) FROM managed_source_retained_snapshot_pins "
                             + "WHERE table_id=? AND released_at IS NOT NULL", incarnation)).isEqualTo(1);
@@ -194,11 +222,11 @@ class IndependentDatasetSnapshotE2ETest extends ContainerTestBase {
         }
     }
 
-    private static final class Api {
+    static final class Api {
         private final IndependentLocalProcesses processes;
         private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
-        private Api(IndependentLocalProcesses processes) { this.processes = processes; }
+        Api(IndependentLocalProcesses processes) { this.processes = processes; }
 
         HttpResponse<String> request(String method, String path, JsonNode body) throws Exception {
             var auth = ClientAuthentication.basic(ProcessSecurityAuthority.USER, ProcessSecurityAuthority.PASSWORD);

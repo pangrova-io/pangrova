@@ -61,10 +61,10 @@ std::pair<std::string_view, std::string_view> objectLocation(
   }
   const auto bucket = path.substr(0, separator);
   auto key = path.substr(separator + 1);
-  if (root && key.ends_with('/')) key.remove_suffix(1);
+  if (root && key.size() > 1 && key.ends_with('/')) key.remove_suffix(1);
   if (!std::all_of(bucket.begin(), bucket.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
-      }) || !canonicalKey(key)) {
+      }) || (!(root && key.empty()) && !canonicalKey(key))) {
     throw std::invalid_argument("Invalid canonical exact source bucket or key");
   }
   return {bucket, key};
@@ -109,9 +109,29 @@ std::string identity(const DataSplit& split, const ExactObjectRevisionRef& recei
   frame(input, std::to_string(receipt.size_bytes()));
   // Iceberg v1 bytes are unchanged. The retained Paimon cohort additionally
   // commits its exact physical schema/row/partition declaration.
+  if (split.has_paimon_exact_table_root()) {
+    if (split.connector_id() != "paimon" || split.has_iceberg_exact_table_root() ||
+        split.paimon_exact_table_root().empty() || split.paimon_exact_table_root().ends_with('/')) {
+      throw std::invalid_argument("Exact Paimon publication requires its original table root");
+    }
+    frame(input, "paimon-retained-source-v1");
+    frame(input, split.paimon_exact_table_root());
+  }
   if (split.connector_id() == "paimon") {
     frame(input, "paimon-append-whole-file-v1");
     frame(input, split.file_detail().SerializeAsString());
+    frame(input, std::to_string(split.partition_values_size()));
+    for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
+  }
+  if (split.has_iceberg_exact_table_root()) {
+    if (split.connector_id() != "iceberg" || split.iceberg_exact_table_root().empty() ||
+        split.iceberg_exact_table_root().ends_with('/')) {
+      throw std::invalid_argument("Exact table root requires an Iceberg source");
+    }
+    frame(input, "iceberg-warehouse");
+    frame(input, split.iceberg_exact_table_root());
+    frame(input, split.file_detail().iceberg().SerializeAsString());
+    frame(input, split.file_detail().schema_evolution().SerializeAsString());
     frame(input, std::to_string(split.partition_values_size()));
     for (const auto& value : split.partition_values()) frame(input, value.SerializeAsString());
   }
@@ -270,6 +290,13 @@ void requirePaimonShape(const DataSplit& split, const ExactObjectRevisionRef& re
 }  // namespace
 
 ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
+  if (split.has_paimon_exact_table_root()) {
+    const auto expected = inspectPaimonExactSourceIdentity(split);
+    const auto& receipt = split.exact_source_revision();
+    return {receipt.provider(), split.opaque_location(), receipt.object_key(), receipt.version_id(),
+        receipt.scope_sha256(), split.catalog().SerializeAsString(), expected, receipt.size_bytes(),
+        split.paimon_exact_table_root(), true};
+  }
   const auto& receipt = requireSourceReceipt(split, "iceberg",
       "Exact source receipt requires its Iceberg storage deployment");
   const auto& catalog = split.catalog();
@@ -290,7 +317,7 @@ ExactSourceIdentity requireExactSourceIdentity(const DataSplit& split) {
   }
   const auto expected = requireReceiptIdentity(split, receipt);
   return {receipt.provider(), split.opaque_location(), receipt.object_key(), receipt.version_id(),
-      receipt.scope_sha256(), catalog.SerializeAsString(), expected, receipt.size_bytes()};
+      receipt.scope_sha256(), catalog.SerializeAsString(), expected, receipt.size_bytes(), split.iceberg_exact_table_root()};
 }
 
 std::string inspectPaimonExactSourceIdentity(const DataSplit& split) {
@@ -312,10 +339,22 @@ ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity
       || !bounded(tenant, 4096) || storage.tenant_id() != tenant || storage.has_s3() == storage.has_oss()) {
     throw std::invalid_argument("Exact source differs from the local catalog or tenant authority");
   }
-  const auto [bucket, prefix] = objectLocation(source.provider, storage.warehouse_uri(), true);
+  const auto [bucket, warehousePrefix] = objectLocation(source.provider, storage.warehouse_uri(), true);
   const auto [objectBucket, key] = objectLocation(source.provider, source.uri, false);
+  if (warehousePrefix.empty() && source.table_root.empty()) {
+    throw std::invalid_argument("Exact source requires a nonempty version scope");
+  }
+  std::string_view prefix = warehousePrefix;
+  if (!source.table_root.empty()) {
+    const auto [tableBucket, tablePrefix] = objectLocation(source.provider, source.table_root, true);
+    if (tableBucket != bucket || tablePrefix.empty() ||
+        (!warehousePrefix.empty() && !tablePrefix.starts_with(std::string(warehousePrefix) + "/"))) {
+      throw std::invalid_argument("Exact Iceberg table root escapes its catalog warehouse");
+    }
+    prefix = tablePrefix;
+  }
   if (objectBucket != bucket || key != source.object_key
-      || !key.starts_with(std::string(prefix) + "/")) {
+      || (!prefix.empty() && !key.starts_with(std::string(prefix) + "/"))) {
     throw std::invalid_argument("Exact source object escapes its original warehouse");
   }
   ExactSourceStorageRoute route{std::string(bucket), {}, {}, ObjectAddressingMode::VirtualHosted, false};
@@ -352,7 +391,8 @@ ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity
   std::string framed;
   for (const auto field : std::array<std::string_view, 11>{
       route.cname() ? "pangrova-object-route-v2" : "pangrova-object-route-v1",
-      "ordinary-source-file-v1", providerName(source.provider), bucket, prefix,
+      source.table_root.empty() ? "ordinary-source-file-v1" : (source.paimon ? "paimon-retained-source-v1" : "iceberg-warehouse"),
+      providerName(source.provider), bucket, prefix,
       route.endpoint, route.region, prefix, route.cname() ? "cname" : (route.pathStyle() ? "true" : "false"),
       "", ""}) {
     frame(framed, field);

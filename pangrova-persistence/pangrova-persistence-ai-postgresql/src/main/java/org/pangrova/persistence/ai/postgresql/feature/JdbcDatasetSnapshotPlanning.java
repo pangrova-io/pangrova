@@ -14,6 +14,7 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.List;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.function.Function;
@@ -86,10 +87,14 @@ final class JdbcDatasetSnapshotPlanning {
         }
     }
 
-    static void requireScalarManifest(Connection connection, Version version,
-            SnapshotPublication publication, Intent intent) throws SQLException {
+    static void requirePublishedManifest(Connection connection, Version version,
+            SnapshotPublication publication, Intent intent, List<SourceHoldStatus> members) throws SQLException {
         var logical = JdbcDatasetDefinitions.requireLogical(connection, version.definition().key());
-        String expected = TrainingDatasetLifecycleStore.snapshotManifestSha256(version.definition(), logical,
+        String expected = version.definition().publicSnapshotVector()
+                ? TrainingDatasetLifecycleStore.publishedVectorManifest(version.definition(), logical, intent,
+                        DeferredAuthorizationScopeCodec.sha256(intent.authorizationScope()),
+                        members.stream().map(SourceHoldStatus::hold).toList())
+                : TrainingDatasetLifecycleStore.snapshotManifestSha256(version.definition(), logical,
                 intent.principal(), DeferredAuthorizationScopeCodec.sha256(intent.authorizationScope()),
                 publication.sourceReadIdentity());
         if (!expected.equals(publication.manifestSha256())) {

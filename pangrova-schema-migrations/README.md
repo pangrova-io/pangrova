@@ -417,3 +417,17 @@ the existing refresh UUID. A complete full-scope refresh establishes the
 first generation; later scoped publications rotate it. Unknown historical
 observations remain diagnostic, and reader binding requires the exact current
 definition and generation.
+
+V239 records the public SNAPSHOT definition mode and the original physical receipts
+for every retained source at publication. Existing scalar publications and private
+qualification candidates preserve their original mode and historical evidence.
+
+V240 records immutable membership of every verified materialized Dataset output.
+Published jobs that predate V240 build this index on their first reclaim after
+validating the original manifest, including already acknowledged outputs. Partial
+indexes cover the next outstanding page, all unacknowledged objects, uncertain
+attempts, and the ordered queue of due versions.
+
+V241 records verified external Lance registration evidence and independent Dataset
+evidence owners. Existing V161 registrations retain their original metadata.
+Capturing exact provider versions requires an explicit verification after upgrading.

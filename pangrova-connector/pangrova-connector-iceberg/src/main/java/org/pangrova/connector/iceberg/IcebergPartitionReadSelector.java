@@ -16,6 +16,7 @@ import org.pangrova.connector.iceberg.handle.IcebergPartitionTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergSystemTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
+import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
 
 /** Declares SDK partition statistics as Native relational work over frozen metadata scans. */
@@ -30,8 +31,10 @@ final class IcebergPartitionReadSelector {
         var snapshots = new IcebergSystemTableHandle(base, IcebergSystemTableKind.SNAPSHOTS,
                 metadata.uuid(), location, frozen.io().newInputFile(location).getLength());
         var inputs = List.of(
-                new ConnectorDerivedQuery.Input("pg_entries", IcebergReadBinder.bind(tables, entries)),
-                new ConnectorDerivedQuery.Input("pg_snapshots", IcebergReadBinder.bind(tables, snapshots)));
+                ConnectorDerivedQuery.Input.metadata("pg_entries", IcebergReadBinder.bind(tables, entries),
+                        MetadataTableKind.ENTRIES),
+                ConnectorDerivedQuery.Input.metadata("pg_snapshots", IcebergReadBinder.bind(tables, snapshots),
+                        MetadataTableKind.SNAPSHOTS));
         var partition = Partitioning.partitionType(frozen);
         var schema = MetadataTableUtils.createMetadataTableInstance(frozen, MetadataTableType.PARTITIONS).schema();
         return new IcebergPartitionTableHandle(base, IcebergTypeMapper.toPangrovaColumns(schema),

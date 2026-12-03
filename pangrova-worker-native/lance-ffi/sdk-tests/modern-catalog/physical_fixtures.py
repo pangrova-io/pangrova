@@ -54,8 +54,9 @@ def modern(root: Path) -> None:
     with sparse.open("wb") as output:
         output.seek(offset)
         output.write(b"sparse-tail")
-    values = [None, Blob.empty(), Blob.from_bytes(b"abc"), Blob.from_bytes(b"p" * 128),
-              Blob.from_bytes(b"d" * 4096), Blob.from_uri(sparse.as_uri(), offset, 11)]
+    values = [None, Blob.empty(), Blob.from_bytes(b"abc"), Blob.from_bytes(bytes(range(128))),
+              Blob.from_bytes(bytes(range(256)) * 16), Blob.from_uri(sparse.as_uri(), offset, 11),
+              Blob.from_bytes(bytes(reversed(range(128))))]
     common = dict(data_storage_version="2.2", enable_stable_row_ids=True,
                   allow_external_blob_outside_bases=True)
     snapshots: list[dict] = []
@@ -70,7 +71,9 @@ def modern(root: Path) -> None:
         result = selected_payloads(dataset, list(range(len(data))))
         rows = []
         for row, actual in zip(data, result):
-            rows.append({"key": row["key"], "row_id": row["_rowid"], "address": row["_rowaddr"],
+            start = 0 if actual is None else min(7, len(actual) // 2)
+            sample = b"" if actual is None else actual[start:start + 29]
+            rows.append({"sample_start": start, "sample": list(sample), "key": row["key"], "row_id": row["_rowid"], "address": row["_rowaddr"],
                          "descriptor": row["payload"], "size": None if actual is None else len(actual),
                          "sha256": None if actual is None else hashlib.sha256(actual).hexdigest()})
         # Positive object references from the actual accepted fixture fragment

@@ -3,6 +3,8 @@ package org.pangrova.planner.metadata.catalog;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorDerivedQuery;
+import org.pangrova.connector.api.metadata.table.ConnectorDerivedTableHandle;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
@@ -58,6 +60,29 @@ public final class MetadataResolvedTable extends AbstractTable {
                 () -> bindings.resolve(table, discovery)
                         .orElseThrow(() -> new IllegalStateException("Selected table disappeared")),
                 () -> bindings.statistics(table));
+    }
+
+    /** A frozen definition can select a typed metadata sibling on the same authenticated base. */
+    public java.util.Optional<MetadataResolvedTable> derivedMetadataInput(ConnectorDerivedQuery.Input input) {
+        if (relationAuthority == null) return java.util.Optional.empty();
+        var binding = input.binding();
+        var authority = relationAuthority.derivedMetadata(
+                binding.declaration().metadata().table(), input.metadataKind());
+        if (authority.isEmpty()) return java.util.Optional.empty();
+        requireDerivedMember(selectedBinding.get(), input);
+        Supplier<ConnectorReadSelection> verify = () -> {
+            requireDerivedMember(verifiedBinding.get(), input);
+            return binding;
+        };
+        return java.util.Optional.of(new MetadataResolvedTable(authority.orElseThrow(), () -> binding, verify,
+                binding::statistics));
+    }
+
+    private static void requireDerivedMember(ConnectorReadSelection owner, ConnectorDerivedQuery.Input input) {
+        if (!(owner.handle() instanceof ConnectorDerivedTableHandle derived)
+                || !derived.derivedQuery().inputs().contains(input)) {
+            throw new IllegalStateException("Derived metadata input differs from its authenticated owner");
+        }
     }
 
     /** Query-local typed provenance; observing it performs no connector I/O. */

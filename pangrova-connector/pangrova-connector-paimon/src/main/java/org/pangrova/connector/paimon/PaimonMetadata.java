@@ -116,7 +116,10 @@ public class PaimonMetadata implements ConnectorMetadata,
         }
         PaimonTableHandle base;
         boolean unbound;
-        if (table instanceof PaimonSystemTableHandle system) {
+        if (table instanceof PaimonPartitionReadBinder.Handle partitions) {
+            base = partitions.base();
+            unbound = partitions.input().isEmpty();
+        } else if (table instanceof PaimonSystemTableHandle system) {
             base = system.baseTable();
             unbound = !system.bound();
         } else if (table instanceof PaimonFilesTableHandle files) {
@@ -204,7 +207,7 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     private static boolean supportsNativeMetadata(MetadataTableKind kind) {
         return switch (kind) {
-            case FILES, BRANCHES, SNAPSHOTS, TAGS, OPTIONS, SCHEMAS -> true;
+            case FILES, PARTITIONS, BRANCHES, SNAPSHOTS, TAGS, OPTIONS, SCHEMAS -> true;
             default -> false;
         };
     }
@@ -219,6 +222,7 @@ public class PaimonMetadata implements ConnectorMetadata,
         var handle = PaimonTableHandleFactory.fromTable(schema, name, base);
         return switch (suffix) {
             case "files" -> PaimonFilesTableHandle.selector(handle);
+            case "partitions" -> PaimonPartitionReadBinder.Handle.selector(handle);
             case "branches" -> PaimonBranchTableHandle.selector(handle);
             default -> PaimonSystemTableHandle.selector(handle,
                     PaimonSystemTableKind.valueOf(suffix.toUpperCase(java.util.Locale.ROOT)));
@@ -252,6 +256,7 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof PaimonPartitionReadBinder.Handle partitions) return partitions.metadata();
         if (table instanceof PaimonBranchTableHandle branches) {
             var columns = branches.typedColumns();
             return new ConnectorTableMetadata(
@@ -295,29 +300,11 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle table) {
-        if (table instanceof PaimonBranchTableHandle branches) {
+        if (!(table instanceof PaimonTableHandle)) {
             Map<String, ColumnHandle> columns = new java.util.LinkedHashMap<>();
             int fieldId = 1;
-            for (var column : branches.typedColumns()) {
-                columns.put(column.name(), new PaimonColumnHandle(
-                        fieldId++, column.name(), column.type()));
-            }
-            return Map.copyOf(columns);
-        }
-        if (table instanceof PaimonFilesTableHandle files) {
-            Map<String, ColumnHandle> columns = new java.util.LinkedHashMap<>();
-            int fieldId = 1;
-            for (var column : files.typedColumns()) {
+            for (var column : getTableMetadata(session, table).typedColumns()) {
                 columns.put(column.name(), new PaimonColumnHandle(fieldId++, column.name(), column.type()));
-            }
-            return Map.copyOf(columns);
-        }
-        if (table instanceof PaimonSystemTableHandle system) {
-            Map<String, ColumnHandle> columns = new java.util.LinkedHashMap<>();
-            int fieldId = 1;
-            for (var column : system.typedColumns()) {
-                columns.put(column.name(), new PaimonColumnHandle(
-                        fieldId++, column.name(), column.type()));
             }
             return Map.copyOf(columns);
         }
@@ -332,6 +319,9 @@ public class PaimonMetadata implements ConnectorMetadata,
 
     @Override
     public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof PaimonPartitionReadBinder.Handle partitions) {
+            return PaimonPartitionReadBinder.bind(catalog, partitions);
+        }
         if (table instanceof PaimonFilesTableHandle files) return PaimonFilesReadBinder.bind(catalog, files);
         if (table instanceof PaimonBranchTableHandle branches) {
             return PaimonBranchReadBinder.bind(catalog, branches);
@@ -348,6 +338,10 @@ public class PaimonMetadata implements ConnectorMetadata,
     @Override
     public void validateReadBinding(ConnectorSession session,
             ConnectorReadSelection binding) {
+        if (binding.handle() instanceof PaimonPartitionReadBinder.Handle partitions) {
+            PaimonPartitionReadBinder.validate(catalog, partitions, binding);
+            return;
+        }
         if (binding.handle() instanceof PaimonBranchTableHandle) {
             PaimonBranchReadBinder.validate(catalog, binding);
             return;
@@ -486,7 +480,8 @@ public class PaimonMetadata implements ConnectorMetadata,
     @Override
     public Optional<MetadataTableListing> getMetadataListing(ConnectorSession session, MetadataTableKind requested) {
         return switch (requested) {
-            case SNAPSHOTS, TAGS, BRANCHES, OPTIONS, SCHEMAS, FILES -> Optional.of(new MetadataTableListing(requested));
+            case SNAPSHOTS, TAGS, BRANCHES, OPTIONS, SCHEMAS, FILES, PARTITIONS ->
+                Optional.of(new MetadataTableListing(requested));
             default -> Optional.empty();
         };
     }
@@ -707,7 +702,7 @@ public class PaimonMetadata implements ConnectorMetadata,
     public Optional<ConnectorTableHandle> applyLimit(
             ConnectorSession session, ConnectorTableHandle table, long limit) {
         if (table instanceof PaimonSystemTableHandle || table instanceof PaimonBranchTableHandle
-                || table instanceof PaimonFilesTableHandle) {
+                || table instanceof PaimonFilesTableHandle || table instanceof PaimonPartitionReadBinder.Handle) {
             return Optional.empty();
         }
         PaimonTableHandle handle = (PaimonTableHandle) table;

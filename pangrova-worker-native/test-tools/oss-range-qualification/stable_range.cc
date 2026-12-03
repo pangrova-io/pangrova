@@ -5,6 +5,8 @@
 #include "engine/resource/ExactRangePlan.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
+#include <alibabacloud/oss/OssClient.h>
+#include <curl/curl.h>
 #include <sys/resource.h>
 #include <algorithm>
 #include <array>
@@ -29,6 +31,42 @@ using pangrova::resource::test::oss::hex;
 template <typename Call> bool rejected(Call&& call) {
   try { call(); return false; }
   catch (const std::invalid_argument&) { return true; }
+}
+
+void checkSdkLifetime(const protocolV2::TaskRequest& task, const std::string& endpoint, const char* ca) {
+  namespace sdk = AlibabaCloud::OSS;
+  if (sdk::IsSdkInitialized() || curl_global_init(CURL_GLOBAL_ALL) != CURLE_OK) {
+    throw std::runtime_error("Expected fresh SDK and independent libcurl owner");
+  }
+  struct CurlOwner { ~CurlOwner() { curl_global_cleanup(); } } global;
+  std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> peer(curl_easy_init(), curl_easy_cleanup);
+  auto open = [&] {
+    return openPrivateOssSourceReader(task.splits(0), task.worker_local_storage_bindings(0), "tenant", ca);
+  };
+  // An unrelated OSS owner keeps its global initialization and logger.
+  sdk::InitializeSdk();
+  bool refused = false;
+  try { (void)open(); } catch (const std::logic_error&) { refused = true; }
+  if (!refused || !sdk::IsSdkInitialized()) throw std::runtime_error("Unowned OSS SDK was adopted");
+  sdk::ShutdownSdk();
+
+  // Retire overlapping clients out of construction order across two generations.
+  for (int generation = 0; generation < 2; ++generation) {
+    auto first = std::async(std::launch::async, open);
+    auto second = open();
+    auto other = first.get();
+    second.reset();
+    if (!sdk::IsSdkInitialized()) throw std::runtime_error("Live OSS signer lost its SDK");
+    other.reset();
+    if (sdk::IsSdkInitialized()) throw std::runtime_error("Last OSS signer retained the SDK");
+  }
+  // The independently owned libcurl handle still completes verified TLS after SDK teardown.
+  if (!peer || curl_easy_setopt(peer.get(), CURLOPT_URL, endpoint.c_str()) != CURLE_OK ||
+      curl_easy_setopt(peer.get(), CURLOPT_PROXY, "") != CURLE_OK ||
+      curl_easy_setopt(peer.get(), CURLOPT_CAINFO, ca) != CURLE_OK ||
+      curl_easy_setopt(peer.get(), CURLOPT_CONNECT_ONLY, 1L) != CURLE_OK ||
+      curl_easy_setopt(peer.get(), CURLOPT_TIMEOUT_MS, 5000L) != CURLE_OK ||
+      curl_easy_perform(peer.get()) != CURLE_OK) throw std::runtime_error("Independent TLS owner failed");
 }
 
 class DeadlineContextProbe final : public ScopedObjectVersionReader {
@@ -237,6 +275,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   std::array<uint8_t, 4> dst{};
+  checkSdkLifetime(original("valid"), endpoint, argv[2]);
   auto read = [&](std::string name) {
     return make(original(std::move(name)), lease).readAt(kSize - 4, dst, deadline());
   };

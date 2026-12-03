@@ -270,12 +270,16 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
             Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression) throws SQLException {
         String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
         String warehouse = scheme + "://fixture-bucket/warehouse";
-        String root = warehouse + "/db/docs";
         String prefix = "native.storage." + scheme + ".";
         var properties = new java.util.HashMap<>(Map.of("type", "jdbc", "warehouse", warehouse,
                 prefix + "endpoint", endpoint,
                 prefix + "region", provider == StorageType.OSS ? "cn-hangzhou" : "us-west-1",
                 prefix + "path-style-access", "true"));
+        if (provider == StorageType.S3) {
+            properties.put(prefix + "tls-enabled", Boolean.toString("https".equals(java.net.URI.create(endpoint).getScheme())));
+            properties.put(prefix + "access-key", "${ENV:ICEBERG_TEST_ACCESS_KEY}");
+            properties.put(prefix + "secret-key", "${ENV:ICEBERG_TEST_SECRET_KEY}");
+        }
         if (stores != null) {
             try (var c = db.getConnection()) {
                 properties.put("uri", c.getMetaData().getURL().split("\\?", 2)[0]);
@@ -292,6 +296,12 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(desc);
         var deployment = new SourceCatalogDeployment("lake", desc.incarnationId(), 1);
         var declaration = new SourceCatalogDeclaration(deployment, "iceberg", properties, Set.of("tenant"));
+        return prepareRegistered(db, declaration, stores, metadataCompression);
+    }
+
+    static Planned prepareRegistered(DataSource db, SourceCatalogDeclaration declaration,
+            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression) throws SQLException {
+        String root = declaration.properties().get("warehouse") + "/db/docs";
         var location = IcebergReservedWritePlan.location(declaration, root);
         var tableProperties = new java.util.HashMap<>(Map.of(TableProperties.FORMAT_VERSION, "2",
                 TableProperties.MANIFEST_MERGE_ENABLED, "false"));
@@ -308,7 +318,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
     static Fixture nextWrite(DataSource db, Fixture previous, TableMetadata metadata,
             Supplier<ObjectStoreAccessorProvider> stores, List<byte[]> winners) throws SQLException {
         return prepare(db, previous.declaration(), previous.plan().controlTableId(), metadata, previous.location(),
-                stores).record(db, winners);
+                stores).record(db, winners, previous.plan().tenant(), previous.intent().principal());
     }
 
     static Fixture nextOverwrite(DataSource db, Fixture previous, TableMetadata metadata,
@@ -359,17 +369,21 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt auth,
             JdbcWriteCommitObjectAuthority authority) {
         Fixture record(DataSource db, List<byte[]> winners) {
+            return record(db, winners, "tenant", "alice");
+        }
+
+        Fixture record(DataSource db, List<byte[]> winners, String tenant, String principal) {
             String execution = owner.executionId();
             long base = metadata.currentSnapshot() == null ? -1 : metadata.currentSnapshot().snapshotId();
-            var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(execution, "tenant",
-                    "lake", "db.docs", writeMode, base, binding, "alice", auth, null), winners);
+            var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(execution, tenant,
+                    "lake", "db.docs", writeMode, base, binding, principal, auth, null), winners);
             var entry = new WriteCommitEntry(execution, "lake", "db.docs", WriteCommitState.PENDING,
-                    System.currentTimeMillis(), winners, writeMode, fingerprint, "tenant", "alice", auth, base,
+                    System.currentTimeMillis(), winners, writeMode, fingerprint, tenant, principal, auth, base,
                     binding, fingerprint, owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(),
                     null, null, null);
             new JdbcWriteCommitJournal(db).recordIntent(entry);
             var plan = new CatalogWriteObjectReservation.Plan(execution, fingerprint, declaration.deployment(),
-                    "tenant", "db", "docs", tableId, UUID.fromString(metadata.uuid()), base,
+                    tenant, "db", "docs", tableId, UUID.fromString(metadata.uuid()), base,
                     location.profile().type(), new CatalogObjectMembership.Scope(location.revisionScopeSha256(),
                             metadata.location()));
             return new Fixture(owner, entry, metadata, location, plan, authority, declaration);

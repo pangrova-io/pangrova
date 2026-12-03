@@ -53,6 +53,7 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
     public static List<DatasetSourceHold> validate(List<DatasetSourceHold> input, Definition definition,
             Map<String, String> snapshots) {
         if (input.isEmpty() || input.size() > MAX_SOURCES
+                || (definition.publicSnapshotVector() && input.size() < 2)
                 || (definition.privateSingletonQualification() && input.size() != 1)) {
             throw new IllegalArgumentException("Invalid source count");
         }
@@ -60,6 +61,9 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
         var owners = new HashSet<String>();
         var selectors = new java.util.HashMap<String, String>();
         for (var member : ordered) {
+            if (definition.publicSnapshotVector() && !Set.of("ICEBERG", "LANCE").contains(member.source.format())) {
+                throw new IllegalArgumentException("Public vector requires a qualified retained source format");
+            }
             if (!owners.add(member.owner()) || selectors.put(member.source.id(), member.source.snapshot()) != null) {
                 throw new IllegalArgumentException("Dataset member source and owner must be unique");
             }

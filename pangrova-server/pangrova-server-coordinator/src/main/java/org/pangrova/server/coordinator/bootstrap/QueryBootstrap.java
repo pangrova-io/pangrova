@@ -133,8 +133,9 @@ final class QueryBootstrap {
             writeCommitRecoveryService;
     private SelfIntelligenceBootstrap selfIntelligence;
     private volatile java.util.concurrent.ScheduledFuture<?> artifactPoll;
-    private static final long TRAINING_RETENTION_POLL_SECONDS = 60;
-    private volatile java.util.concurrent.ScheduledFuture<?> trainingRetentionPoll;
+    private static final long TRAINING_PUBLICATION_POLL_SECONDS = 60;
+    private volatile java.util.concurrent.ScheduledFuture<?> trainingPublicationPoll;
+    private volatile TrainingDatasetRetentionPoll trainingRetentionPoll;
     private final org.pangrova.server.coordinator.bootstrap.lifecycle.QueryShutdownOwnership shutdownOwnership =
             new org.pangrova.server.coordinator.bootstrap.lifecycle.QueryShutdownOwnership(
                     () -> queryManager, () -> stateJournal, this::drainSubmissions,
@@ -372,7 +373,8 @@ final class QueryBootstrap {
         if (stageImports != null) stageImports.close();
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);
         if (artifactPoll != null) artifactPoll.cancel(false);
-        if (trainingRetentionPoll != null) trainingRetentionPoll.cancel(false);
+        if (trainingPublicationPoll != null) trainingPublicationPoll.cancel(false);
+        if (trainingRetentionPoll != null) trainingRetentionPoll.close();
         if (selfIntelligence != null) selfIntelligence.stopScheduling();
         if (asyncSubmitExecutor != null) {
             org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(
@@ -480,14 +482,16 @@ final class QueryBootstrap {
         }, 0, 1, java.util.concurrent.TimeUnit.SECONDS);
         var training = queryExecutionBootstrap.trainingDatasetService();
         if (training != null) {
-            trainingRetentionPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
+            trainingPublicationPoll = schedulerExecutor().scheduleWithFixedDelay(() -> {
                 try {
                     training.reconcilePublications();
-                    training.reconcileRetention();
                 } catch (RuntimeException failure) {
-                    LOG.warn("event=training_dataset_retention_poll_failed", failure);
+                    LOG.warn("event=training_dataset_publication_poll_failed", failure);
                 }
-            }, 1, TRAINING_RETENTION_POLL_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
+            }, 1, TRAINING_PUBLICATION_POLL_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
+            trainingRetentionPoll = new TrainingDatasetRetentionPoll(
+                    schedulerExecutor(), training.retentionMaintenance()::poll);
+            trainingRetentionPoll.start();
         }
         LOG.info("event=artifact_dispatcher_started coordinatorId={} maxInFlight={}",
                 config.coordinatorId(), config.artifactDispatchMaxInFlight());

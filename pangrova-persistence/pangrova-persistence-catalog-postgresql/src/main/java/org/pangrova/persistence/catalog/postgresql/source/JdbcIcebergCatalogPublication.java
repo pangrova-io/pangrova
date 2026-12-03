@@ -158,13 +158,19 @@ final class JdbcIcebergCatalogPublication {
             }
         }
         var accepted = Objects.requireNonNull(accepted(c, fingerprint));
+        loadRetained(c, p, accepted, inventory);
+        return fingerprint;
+    }
+
+    static void loadRetained(Connection c, CatalogWriteObjectReservation.Plan p, Accepted accepted,
+            Inventory inventory) throws SQLException {
         var inherited = new ArrayList<Receipt>();
         try (var read = c.prepareStatement("""
                 SELECT s.* FROM iceberg_catalog_publication_members m
                 JOIN write_commit_reserved_objects s ON s.reservation=m.reservation
                 WHERE m.fingerprint=? ORDER BY s.uri COLLATE "C" LIMIT ?
                 """)) {
-            read.setString(1, fingerprint);
+            read.setString(1, accepted.fingerprint());
             read.setInt(2, MAX_OBJECTS + 1);
             try (var rows = read.executeQuery()) {
                 while (rows.next()) {
@@ -182,7 +188,6 @@ final class JdbcIcebergCatalogPublication {
                 || !inventory.rows.containsKey(accepted.uri())) {
             throw new IllegalStateException("Retained Iceberg parent membership differs");
         }
-        return fingerprint;
     }
 
     private static Member retainedMember(ResultSet row, CatalogWriteObjectReservation.Plan p) throws SQLException {
@@ -203,12 +208,14 @@ final class JdbcIcebergCatalogPublication {
                         row.getString("object_version"), row.getLong("bytes"), hex(row.getBytes("sha256"))));
     }
 
-    private static final class Inventory {
+    static final class Inventory {
         private final Map<String, Member> rows = new HashMap<>();
         private long bytes;
         private final CatalogWriteObjectReservation.Plan plan;
 
         Inventory(CatalogWriteObjectReservation.Plan plan) { this.plan = plan; }
+
+        Map<String, Receipt> receipts() { return retainedReceipts(rows); }
 
         void add(Member m) {
             var r = m.receipt();
@@ -282,7 +289,7 @@ final class JdbcIcebergCatalogPublication {
         }
     }
 
-    private static Accepted accepted(Connection c, String fingerprint) throws SQLException {
+    static Accepted accepted(Connection c, String fingerprint) throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT a.*,b.uri AS base_uri,n.uri,r.state,r.published_version,r.manifest_sha256
                 FROM iceberg_catalog_publications a
@@ -322,7 +329,7 @@ final class JdbcIcebergCatalogPublication {
     }
 
     /** SDK V1 same-database catalog only; arbitrary external JDBC or search-path overrides are not atomic. */
-    private static String sameCatalog(Connection c, SourceCatalogDeclaration declaration) throws SQLException {
+    static String sameCatalog(Connection c, SourceCatalogDeclaration declaration) throws SQLException {
         var properties = declaration.properties();
         String declared = properties.get("uri");
         String live = c.getMetaData().getURL();

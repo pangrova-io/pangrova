@@ -1,0 +1,240 @@
+package org.pangrova.persistence.catalog.postgresql.source;
+
+import java.io.IOException;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.Objects;
+import javax.sql.DataSource;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+
+/** Retains original observations for an external registration. These receipts confer no external object ownership. */
+@Internal
+public final class JdbcExternalLanceEvidence {
+    private static final int MAX_ENCODED = 8 * 1024 * 1024;
+    private final DataSource data;
+    private final SourceCatalogDeployment deployment;
+    private final JdbcExternalSourceRegistrationAuthority external;
+
+    JdbcExternalLanceEvidence(DataSource data, SourceCatalogDeployment deployment) {
+        this.data = Objects.requireNonNull(data);
+        this.deployment = Objects.requireNonNull(deployment);
+        this.external = new JdbcExternalSourceRegistrationAuthority(deployment);
+    }
+
+    /** Exact registration and immutable encoded observation, independent of a name being reused. */
+    public record Reference(SourceCatalogDeployment deployment, String tenant, String registrationId, String sha256) {
+        public Reference {
+            Objects.requireNonNull(deployment);
+            if (tenant.isBlank() || registrationId.isBlank() || !Sha256Digests.isSha256Hex(sha256)) {
+                throw new IllegalArgumentException("Invalid external Lance observation identity");
+            }
+        }
+    }
+
+    /** Validate original S3 receipts and reconfirm the active registration before recording them. */
+    public Reference record(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
+            throws IOException {
+        var registration = observation.registration();
+        var bytes = JsonMapperFactory.shared().writeValueAsBytes(observation);
+        if (bytes.length > MAX_ENCODED) {
+            throw new IllegalArgumentException("External observation metadata exceeds bound");
+        }
+        var ref = new Reference(observation.deployment(), registration.key().tenant(), registration.registrationId(),
+                Sha256Digests.sha256Hex(bytes));
+        requireReference(ref);
+        transaction(c -> {
+            requireActive(c, observation);
+            return null;
+        });
+        verifyObjects(observation, location, byteBudget);
+        return transaction(c -> {
+            requireActive(c, observation);
+            try (var sql = c.prepareStatement("""
+                    INSERT INTO external_lance_registration_evidence
+                        (catalog_name,catalog_incarnation,tenant_id,registration_id,evidence_sha256,evidence)
+                    VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                    """)) {
+                bind(sql, ref);
+                sql.setBytes(6, bytes);
+                sql.executeUpdate();
+            }
+            requireStored(c, ref);
+            return ref;
+        });
+    }
+
+    /** A fresh evidence owner requires an active registration containing the original observation. */
+    public void pin(Reference ref, SnapshotPinOwner owner) {
+        requireReference(ref);
+        String id = owner.requireTrainingDataset().id();
+        transaction(c -> {
+            requireActive(c, requireStored(c, ref));
+            insertOwner(c, ref, id, false);
+            requireOwner(c, ref, id, false);
+            return null;
+        });
+    }
+
+    /** Reattach the original external observation after unregister or same-name replacement under current scope. */
+    public ExternalLanceObservation restore(Reference ref, SnapshotPinOwner owner) {
+        requireReference(ref);
+        String id = owner.requireTrainingDataset().id();
+        return transaction(c -> {
+            var observation = requireStored(c, ref);
+            requireCatalog(c, observation);
+            requireOwner(c, ref, id, false);
+            return observation;
+        });
+    }
+
+    /** Checks current availability of the recorded versions without granting a read lease on external storage. */
+    public ExternalLanceObservation verifyAvailable(Reference ref, SnapshotPinOwner owner, ObjectLocation location,
+            long byteBudget) throws IOException {
+        var observation = restore(ref, owner);
+        verifyObjects(observation, location, byteBudget);
+        return restore(ref, owner);
+    }
+
+    private static void verifyObjects(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
+            throws IOException {
+        if (!observation.objects().get(0).namespaceId().equals(location.revisionScopeSha256())) {
+            throw new SecurityException("External Lance verification location differs from its catalog");
+        }
+        var loader = JdbcExternalLanceEvidence.class.getClassLoader();
+        try (var provider = ObjectStoreProviders.open(StorageType.S3, loader)) {
+            observation.verify(location, provider.accessor(location.profile()), byteBudget);
+        }
+    }
+
+    /** Terminal evidence-owner release, including an uncertain pin. No external storage is touched. */
+    public void revoke(Reference ref, SnapshotPinOwner owner) {
+        requireReference(ref);
+        String id = owner.requireTrainingDataset().id();
+        transaction(c -> {
+            requireStored(c, ref);
+            insertOwner(c, ref, id, true);
+            if (!requireOwner(c, ref, id, true)) {
+                try (var sql = c.prepareStatement("UPDATE external_lance_evidence_owners SET revoked_at=now() "
+                        + "WHERE tenant_id=? AND owner_id=? AND evidence_sha256=? AND revoked_at IS NULL")) {
+                    sql.setString(1, ref.tenant());
+                    sql.setString(2, id);
+                    sql.setString(3, ref.sha256());
+                    if (sql.executeUpdate() != 1) throw new IllegalStateException("External evidence owner changed");
+                }
+            }
+            return null;
+        });
+    }
+
+    private void requireReference(Reference ref) {
+        if (!deployment.equals(ref.deployment())) throw new SecurityException("External Lance deployment changed");
+    }
+
+    private void requireActive(Connection c, ExternalLanceObservation observation) throws SQLException {
+        requireCatalog(c, observation);
+        external.requireActiveRegistration(c, observation.registration());
+    }
+
+    private void requireCatalog(Connection c, ExternalLanceObservation observation) throws SQLException {
+        var registration = observation.registration();
+        JdbcCatalogWriteGuard.requireCatalog(c, registration.key().tenant(), deployment);
+        if (!"lance".equals(JdbcCatalogWriteGuard.currentDeclaration(c, deployment).provider())
+                || !JdbcSourceNamespace.externalRevisionScope(c, deployment, registration.datasetUri())
+                        .equals(observation.objects().get(0).namespaceId())) {
+            throw new SecurityException("External Lance observation is outside the current storage authority");
+        }
+    }
+
+    private static ExternalLanceObservation requireStored(Connection c, Reference ref) throws SQLException {
+        try (var sql = c.prepareStatement("SELECT evidence FROM external_lance_registration_evidence "
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND registration_id=? "
+                + "AND evidence_sha256=? FOR SHARE")) {
+            bind(sql, ref);
+            try (var rows = sql.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original external Lance observation is unavailable");
+                byte[] bytes = rows.getBytes(1);
+                if (!Sha256Digests.matchesSha256(bytes, ref.sha256())) {
+                    throw new IllegalStateException("External Lance evidence bytes differ from the reference");
+                }
+                try {
+                    var observed = JsonMapperFactory.shared().readValue(bytes, ExternalLanceObservation.class);
+                    if (!java.util.Arrays.equals(bytes, JsonMapperFactory.shared().writeValueAsBytes(observed))
+                            || !ref.deployment().equals(observed.deployment())
+                            || !ref.tenant().equals(observed.registration().key().tenant())
+                            || !ref.registrationId().equals(observed.registration().registrationId())) {
+                        throw new IllegalStateException("External Lance evidence belongs to another registration");
+                    }
+                    return observed;
+                } catch (IOException invalid) {
+                    throw new IllegalStateException("Invalid stored external Lance observation", invalid);
+                }
+            }
+        }
+    }
+
+    private static void bind(java.sql.PreparedStatement sql, Reference ref) throws SQLException {
+        sql.setString(1, ref.deployment().catalog());
+        sql.setString(2, ref.deployment().incarnation());
+        sql.setString(3, ref.tenant());
+        sql.setString(4, ref.registrationId());
+        sql.setString(5, ref.sha256());
+    }
+
+    private static void insertOwner(Connection c, Reference ref, String owner, boolean revoke) throws SQLException {
+        try (var sql = c.prepareStatement("INSERT INTO external_lance_evidence_owners "
+                + "(tenant_id,owner_id,evidence_sha256,revoked_at) VALUES (?,?,?,CASE WHEN ? THEN now() END) "
+                + "ON CONFLICT DO NOTHING")) {
+            sql.setString(1, ref.tenant());
+            sql.setString(2, owner);
+            sql.setString(3, ref.sha256());
+            sql.setBoolean(4, revoke);
+            sql.executeUpdate();
+        }
+    }
+
+    private static boolean requireOwner(Connection c, Reference ref, String id, boolean allowRevoked)
+            throws SQLException {
+        try (var sql = c.prepareStatement("""
+                SELECT evidence_sha256,revoked_at IS NOT NULL FROM external_lance_evidence_owners
+                WHERE tenant_id=? AND owner_id=? FOR UPDATE
+                """)) {
+            sql.setString(1, ref.tenant());
+            sql.setString(2, id);
+            try (var rows = sql.executeQuery()) {
+                if (!rows.next() || !ref.sha256().equals(rows.getString(1)) || (!allowRevoked && rows.getBoolean(2))) {
+                    throw new IllegalStateException("External Lance evidence owner is unavailable");
+                }
+                return rows.getBoolean(2);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface Work<T> {
+        T run(Connection c) throws SQLException;
+    }
+
+    private <T> T transaction(Work<T> work) {
+        try (var c = data.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                var result = work.run(c);
+                c.commit();
+                return result;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(c, failure);
+                throw failure;
+            }
+        } catch (SQLException failed) {
+            throw new IllegalStateException("External Lance evidence transaction failed", failed);
+        }
+    }
+}

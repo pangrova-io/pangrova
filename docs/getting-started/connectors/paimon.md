@@ -45,12 +45,35 @@ WITH (
 );
 ```
 
-The scoped S3 filesystem catalog candidate uses the separate native storage settings in
-[connector configuration](../../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
-Public S3/OSS object-storage admission remains gated. Do not use an OSS endpoint
-as an S3 substitution. OSS metadata and Native
-execution are independently qualified; object-storage REST-vended credentials
-are a separate capability.
+For read-only SQL over a versioned S3 warehouse enrolled in Pangrova’s
+authoritative Paimon catalog, use `metastore=pangrova`, the literal
+`s3://` warehouse, and the deployment’s `native.storage.s3.*` settings.
+Each table appears after its first accepted main-branch append. An ordinary
+`SELECT` reads the selected committed snapshot. `FOR VERSION AS OF` reads the
+original accepted snapshot for that physical table. Both routes require
+ordinary append-only Parquet files and the catalog’s original object version
+receipts. The query holds its publication until Worker tasks drain. See the
+[object storage configuration](../../configuration/connectors.md#object-storage-and-table-format-qualification-matrix).
+
+PostgreSQL and versioned MinIO tests compare the SQL rows with an independent
+Paimon 2.1.1 SDK scan after replacing every current metadata and data object.
+Both the historical snapshot and the current snapshot reopen their original
+file versions. If a selected file version has been deleted, the query fails
+even when a newer object exists at the same key. Native partitioned reads
+require non-null text partition keys. Primary keys, deletion vectors and file sidecars are outside
+this read path.
+
+A Training Dataset using the `SNAPSHOT` strategy can reference one accepted
+snapshot from this serving catalog. Set the fully qualified table and snapshot
+ID in `source_snapshots`. Publishing acquires a durable hold on that publication.
+Opening the Dataset checks current source access and streams the selected rows
+over Flight. Later appends do not change the Dataset. Retirement releases its
+hold after retention expires and admitted readers drain. See the
+[Dataset read strategy](../../architecture/training-dataset-read-adr.md).
+
+This serving catalog has no SQL write methods. Provisioning and append CAS
+use the exclusive catalog authority. External filesystem warehouses, OSS and
+REST-vended object credentials remain outside this serving route.
 
 For a Paimon REST catalog, set `metastore=rest`, `uri`, `warehouse`, and the
 pinned Paimon 2.1.1 SDK's supported authentication options (`token.provider` and its credentials) in the
@@ -91,11 +114,26 @@ new opens. The Coordinator's query operation stays active until previously
 admitted backend calls and streams close. Paimon planning uses the existing
 SDK scan and its worker pool.
 
-The public Native metadata routes include `$files`, `$branches`, `$snapshots`,
+The public Native metadata routes include `$files`, `$partitions`, `$branches`, `$snapshots`,
 `$tags`, `$schemas`, and `$options`; `$branches` requires the official local
-filesystem branch manager and local file URIs. The `$snapshots` output still
-uses the earlier 1.4-era layout, not the complete 2.1.1 SDK schema. See the
+filesystem branch manager and local file URIs. The `$snapshots` schema follows Paimon 2.1.1. Its nullable `operation` and
+`writer_version` columns come from the selected snapshot JSON. Older snapshots
+that omit either field return NULL for that column. See the
 [metadata query support matrix](../../sql-reference/versioning.md#metadata-queries).
+
+For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and
+`SELECT * FROM table_name$partitions` return the twelve Paimon 2.1.1
+partition fields. `FOR VERSION AS OF` selects an earlier snapshot.
+Native groups the selected manifest files by their binary partition identity
+and renders labels with the table’s partition keys and default partition name.
+Distinct partitions can have the same display label, for example when one key
+is NULL and another is the literal default name. Both partitions appear in the result.
+The filesystem catalog provides no creator, updater, creation timestamp or
+partition options. Its partitions have `done = false`. Historical reads
+also use the filesystem snapshot view. A snapshot with a deletion-vector index,
+a partition spanning different bucket counts, or an unsupported partition key
+encoding fails during planning. Current external-catalog partition properties
+require a separate catalog read path.
 
 The `$snapshots`, `$tags`, `$schemas`, and `$options` selectors
 retain exact raw document identities before dispatch. History selection bounds
@@ -206,7 +244,7 @@ write seals the whole typed SDK request, including statistics, against its
 journal fingerprint. Snapshot properties can carry the parent and membership
 commitments; properties are not conditions unless the authoritative server
 enforces them. Reject unsealed writes and alternate writers that bypass this
-condition. No public API or storage route is installed.
+condition. The coordinator uses an internal publication API.
 
 Exact object membership is shared with other formats at the level where the
 semantics really match: ordered object identity, acknowledged immutable backend
@@ -301,14 +339,13 @@ replay without further storage I/O. The test replaces current objects
 with equal-length unrelated bytes; both accepted generations retain their
 original rows, and a revoked read owner cannot admit a subsequent scan.
 This proves the private bounded path and the catalog transaction, **not**
-production cloud availability. The session is not installed on any public
-catalog route. Exclusive table provisioning and pre-prepare recovery of
-staged schema/files, multipart writes, and real S3/OSS qualification remain
-required before public activation.
+production cloud availability. The append session remains internal. Exclusive
+table provisioning, recovery of staged files before prepare, multipart writes,
+and real S3/OSS qualification remain open for public writes.
 
 This backend is not a public REST service. Do not attach it to an independently
 writable filesystem or external catalog, or treat it as a mirror. Production
-activation still needs exclusive catalog provisioning, complete independently
+write activation still needs exclusive catalog provisioning, complete independently
 derived SDK closure and retained reads on real S3 and OSS, external-client
 compatibility, and crash/upgrade testing. Branch
 writes, physical/CDC writes and retention/GC are not enabled by this increment.
@@ -327,8 +364,11 @@ views on the append-only subset:
   schema or current catalog options are not suitable substitutes.
 - `$manifests`, `$files`, and `$partitions` use the official SDK read
   models against that retained generation. A bounded manifest walk first
-  proves the complete sealed closure. Returned object names, sizes, and
-  aggregate file/record counts must cover it exactly. A swallowed or partial
+  proves the complete sealed closure. Manifest names and sizes must match their retained objects. Each file
+  row must match the primary data file’s path, size and row count.
+  Each partition must also match its manifest-derived row, byte and file
+  totals. Aligned sidecars remain in the retained inventory and do not
+  contribute to primary file statistics. A swallowed or partial
   SDK result cannot complete successfully. Rows are streamed, but the
   official SDK may materialize the already bounded metadata plan.
 

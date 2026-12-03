@@ -14,7 +14,7 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 0.20.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` and the owned SDK tree |
-| Lance C ABI | 15 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 17 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 53 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.10.2 | owned `object_store-0.10.2` tree |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -709,6 +709,37 @@ The managed SQL/JNI path remains covered by
 `LanceSqlPublicationE2ETest`, `LanceBatchReaderTest`, and
 `PaimonLanceNativeReadE2ETest`. A compatibility fixture pass does not replace those tests.
 
+## External registration evidence
+
+An internal PostgreSQL registration can preserve an observation of a specific external
+Lance version on versioned S3. It requires an active registration under the catalog's
+`external_read_root`, a separate managed warehouse, and an exact catalog deployment.
+For each supplied manifest or data file, the observer verifies the original provider
+version, size and SHA-256 against the S3 body within a caller-supplied byte budget.
+The selected manifest must match the registered version and digest.
+Admission checks the registration again after storage I/O.
+
+A Dataset evidence owner can reopen the recorded observation after the SQL name is
+unregistered or reused. Releasing one owner preserves other owners and leaves the
+external objects untouched. An availability check reads the recorded object versions.
+Deleting an original version makes that check fail even when a newer object occupies
+the same key. The external storage administrator controls object retention. The
+registration does not certify an exhaustive manifest traversal or expose a public
+Dataset SQL or Flight route.
+
+`ExternalLanceEvidenceIntegrationTest` replaces every current MinIO object and uses
+the PostgreSQL evidence to reconstruct the original files for two snapshots. The
+fixture comes from PyLance 14.0.3 and PyArrow 20.0.0. From the repository root,
+verify the SDK's historical rows (7 for version 1 and 7, 9 for version 2) with:
+
+```sh
+python pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog/external_observation_fixtures.py verify \
+  pangrova-testing/pangrova-testing-integration-tests/src/test/resources/lance/external-observations-14.json
+```
+
+The verifier accepts `--restored DIRECTORY` to check the two restored snapshot
+directories from a JUnit run with temporary-directory cleanup disabled.
+
 ## Production boundaries
 
 The internal materialization source-retention contract records the accepted
@@ -737,8 +768,9 @@ release qualification.
 
 ### Private Native read contract qualification
 
-The existing Native connector remains the single production entry point and
-ABI 14 remains unchanged. The Arrow C Data batch output and forward-only
+The production Native connector uses C ABI 17. Its exact S3 readers validate Iceberg and Paimon
+files against their respective publication profiles and retained table roots. Existing
+reader and writer function signatures are preserved. The Arrow C Data batch output and forward-only
 progress state are shared across both SDK cohorts. A source or export failure
 is terminal for a reader handle; a later call cannot accidentally skip
 consumed rows. Output allocations remain owned by their C Data release
@@ -751,9 +783,12 @@ read, bounded batch requests and EOF. Actual SDK historical fixtures are
 admitted only in the test graph. Their deletion holes remain original
 partition-local physical positions, and ordinary projection uses accepted
 field IDs rather than historical names. Managed Blob fixture reads resolve
-one exact stable visible row and descriptor to a bounded byte stream; null
-and empty values are distinct, and external references are not implicitly
-authorized. No raw object capability or provider selector is returned.
+one exact stable visible row and descriptor. Consumers can stream any half-open
+byte range within that Blob, including an empty range at EOF. Offsets are
+relative to the selected value, including for sidecars shared by multiple
+rows. The adapter validates the bounds before reading payload bytes and
+fetches only the selected interval in bounded chunks. Null and empty values
+are distinct, and external references require separate authorization. No raw object capability or provider selector is returned.
 
 Ordinary reads admit exact manifest metadata once, then resolve only the
 selected fragment's deletion receipt and physical visibility. A partition

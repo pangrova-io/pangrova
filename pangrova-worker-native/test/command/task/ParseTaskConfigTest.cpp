@@ -19,6 +19,8 @@
 #include "capabilities/capability/LogicalTypeContract.h"
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
+#include "engine/resource/ExactSourceIdentityFixture.h"
+#include "engine/split/ExactSourceIdentity.h"
 #include "command/task/WorkerLocalCopyInput.h"
 #include "lance/LanceDatasetTestFixture.h"
 
@@ -838,6 +840,42 @@ TEST(ParseTaskConfigTest, ExactSourceReceiptAndStrippedMarkerCannotEnterOrdinary
   reject();
 }
 
+TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBindingForDwio) {
+  auto request = validRequest();
+  auto* input = request.add_splits();
+  *input = resource::test::fixture::qualified();
+  // Java ObjectLocation.forRoot and ExactSourceReadContract.attachIceberg golden.
+  input->set_iceberg_exact_table_root("s3://bucket/warehouse");
+  input->set_split_id("exact-source-v1:6b85cd292e83ab10ead2758f0d1daad24c30c7c4fd2a1e4f0a8d085fccea4bbf");
+  input->mutable_exact_source_revision()->set_scope_sha256(resource::test::fixture::unhex(
+      "c4fccf4bff3a6ff46b85dd5f3c38b288b35ac1eba3174b44a6ed4eb50338f069"));
+  auto* binding = request.add_worker_local_storage_bindings();
+  binding->set_tenant_id(request.security().tenant_id());
+  binding->set_warehouse_uri("s3://bucket/");
+  *binding->mutable_catalog() = input->catalog();
+  auto* settings = binding->mutable_s3();
+  settings->set_endpoint("http://127.0.0.1:9000");
+  settings->set_region("test-region");
+  settings->set_path_style_access(true);
+  settings->set_access_key("fixture");
+  settings->set_secret_key("fixture-secret");
+
+  const auto config = parseTaskConfig(serializeRaw(request));
+  ASSERT_EQ(config.splits.size(), 1U);
+  const auto& parsed = config.splits.front();
+  ASSERT_TRUE(parsed.exact_source);
+  ASSERT_TRUE(parsed.exact_source->storage);
+  EXPECT_EQ(parsed.exact_source->split.SerializeAsString(), input->SerializeAsString());
+  EXPECT_EQ(parsed.exact_source->storage->SerializeAsString(), binding->SerializeAsString());
+  EXPECT_EQ(parsed.exact_source->deadline_epoch_ms, request.deadline_epoch_ms());
+  EXPECT_FALSE(parsed.file_system_config);
+  settings->set_region("different-region");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+  settings->set_region("test-region");
+  input->mutable_file_detail()->mutable_iceberg()->set_spec_id(2);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
+}
+
 TEST(ParseTaskConfigTest, RejectsDataSplitWithoutTypedFileDetail) {
   auto request = validRequest();
   addFileSplit(request)->clear_file_detail();
@@ -969,6 +1007,10 @@ TEST(ParseTaskConfigTest, PinsIcebergPartitionFieldIdsAndRejectsUnboundOrDuplica
   field->set_result_type("long");
   field->set_field_id(1000);
   field->set_name("renamed_id");
+  auto* metric = system->add_iceberg_readable_metric_fields();
+  metric->set_source_field_id(11);
+  metric->set_name("renamed_id");
+  metric->set_iceberg_type("long");
   *data->mutable_file_detail() = detail;
   const auto parsed = parseTaskConfig(serializeRaw(request));
   const auto& fields = parsed.splits.at(0).system_table_iceberg_partition_specs.at(0).fields;
@@ -976,6 +1018,16 @@ TEST(ParseTaskConfigTest, PinsIcebergPartitionFieldIdsAndRejectsUnboundOrDuplica
   EXPECT_EQ(fields[0].field_id, 1000);
   EXPECT_EQ(fields[0].name, "renamed_id");
 
+  const auto& metrics = parsed.splits.front().system_table_iceberg_metric_fields;
+  ASSERT_EQ(metrics.size(), 1);
+  EXPECT_EQ(metrics.front().id, 11);
+  EXPECT_EQ(metrics.front().name, "renamed_id");
+  auto* duplicate = system->add_iceberg_readable_metric_fields();
+  *duplicate = *metric;
+  duplicate->set_source_field_id(12);
+  *data->mutable_file_detail() = detail;
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  system->mutable_iceberg_readable_metric_fields()->RemoveLast();
   field->set_field_id(0);
   *data->mutable_file_detail() = detail;
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
@@ -1017,6 +1069,15 @@ TEST(ParseTaskConfigTest, ParsesPinnedPaimonFileManifestAndRejectsMixedSourceKin
   selected->set_file_uri("s3://warehouse/db/orders/bucket-0/a.parquet");
   *data->mutable_file_detail() = detail;
   auto parsed = parseTaskConfig(serializeRaw(request));
+  data->set_source_id("db.orders$partitions");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  context->mutable_schemas(0)->set_schema_json(R"({"partitionDefaultName":"missing"})");
+  *data->mutable_file_detail() = detail;
+  EXPECT_EQ(parseTaskConfig(serializeRaw(request)).splits[0].system_table, split::SystemTableKind::PAIMON_FILES);
+  data->set_source_id("db.orders$files");
+  EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::runtime_error);
+  context->mutable_schemas(0)->set_schema_json("{}");
+  *data->mutable_file_detail() = detail;
   ASSERT_EQ(parsed.splits.size(), 1);
   EXPECT_EQ(parsed.splits[0].system_table, split::SystemTableKind::PAIMON_FILES);
   EXPECT_EQ(parsed.splits[0].system_table_paimon_files_context, context->SerializeAsString());

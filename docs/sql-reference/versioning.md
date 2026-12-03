@@ -150,8 +150,8 @@ storage providers are supported.
 
 | Connector | Public metadata read routes | Current limits |
 |---|---|---|
-| [Iceberg](../getting-started/connectors/iceberg.md) | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, `$files`, `$entries` | Files/entries support selected projections; `SHOW BRANCHES` and `SHOW TAGS` are filtered `$refs` listings. Public `$history.made_current_at` currently exposes epoch milliseconds as `BIGINT`; full Iceberg 1.12.0 schema parity remains open. |
-| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; snapshot output retains the earlier 1.4-era layout despite the 2.1.1 SDK pin. Private accepted-catalog manifests/partitions and other upstream tables are not public Native metadata routes. |
+| [Iceberg](../getting-started/connectors/iceberg.md) | `$snapshots`, `$history`, `$refs`, `$manifests`, `$partitions`, `$files`, `$entries` | Files/entries support selected projections; `SHOW BRANCHES` and `SHOW TAGS` are filtered `$refs` listings. The `$history.made_current_at` and `$snapshots.committed_at` columns expose timestamps with time zone. The six `$refs` columns retain their Iceberg 1.12.0 field IDs. |
+| [Paimon](../getting-started/connectors/paimon.md) | `$files`, `$partitions`, `$branches`, `$snapshots`, `$tags`, `$options`, `$schemas` | Local branches only; the 2.1.1 snapshot schema includes nullable `operation` and `writer_version`. Partition statistics use a selected filesystem snapshot; external catalog attributes and deletion-vector index statistics remain open. |
 | [Lance](../getting-started/connectors/lance.md) | Use its documented managed-dataset and version access routes | The shared Iceberg/Paimon metadata-table listings are not advertised for Lance. |
 
 The routes still require a configured and authorized connector and supported
@@ -167,6 +167,23 @@ SHOW SNAPSHOTS FROM table_name;
 Returns retained snapshot metadata in the connector's schema. Iceberg exposes
 `snapshot_id`, `committed_at`, `operation` and `summary`; Paimon exposes
 `snapshot_id`, `commit_time`, `commit_kind`, manifest locations and record counts.
+
+Iceberg v2/v3 manifest-backed metadata tables accept a retained numeric snapshot
+ID with `FOR VERSION AS OF`. This selects the manifest list, live files, manifest
+entries or partition aggregates from that snapshot. An unavailable snapshot
+raises an error. Receipt-backed S3 Iceberg tables currently support historical
+data queries only. Their historical manifest metadata queries require original
+manifest versions and are rejected.
+
+```sql
+SELECT path, length
+FROM prod.analytics.orders$manifests FOR VERSION AS OF 123456789;
+```
+
+For Iceberg `$partitions`, the planner binds the `$entries` and `$snapshots`
+inputs declared by the connector to the same physical table as the selected
+metadata relation. Each scan retains its selected connector handle and metadata
+kind through authorization and split planning.
 
 ### SHOW FILES
 
@@ -194,8 +211,7 @@ manifest inspection is private and does not establish a public
 SHOW PARTITIONS FROM table_name;
 ```
 
-Returns supported Iceberg partition statistics for the selected table version.
-Paimon accepted-catalog partition inspection is a private qualification path.
+Returns supported Iceberg or Paimon partition statistics for the selected table version.
 
 `SHOW PARTITIONS` is rewritten to the authorized `$partitions` system-table scan.
 `SHOW SNAPSHOTS`, `SHOW FILES`, and `SHOW MANIFESTS` use the authorized
@@ -251,9 +267,8 @@ WHERE event_type = 'purchase';
 
 A Dataset version defines a retained, reproducible SQL selection. It is not a
 training job. The legacy SQL name `TRAINING DATASET` is preserved for
-compatibility. The initial retained source is one Iceberg snapshot; use its
-actual snapshot ID from `SHOW SNAPSHOTS`. The example uses an illustrative
-ID and retention deadline.
+compatibility. Select each source snapshot explicitly using its actual ID from
+`SHOW SNAPSHOTS`. The example uses an illustrative ID and retention deadline.
 
 ```sql
 CREATE TRAINING DATASET prod.analytics.event_dataset VERSION 1 AS
@@ -269,7 +284,7 @@ ALTER TRAINING DATASET prod.analytics.event_dataset RETIRE VERSION 1;
 ```
 
 Every definition requires an explicit `read_strategy`: `SNAPSHOT` or
-`MATERIALIZED`, together with source query, exact source snapshot, declared
+`MATERIALIZED`, together with source query, exact source snapshots, declared
 output schema, lineage and retention deadline. Training labels, split
 configuration and feature overlays belong to external consumers rather than
 this immutable storage definition. Missing strategy and unsupported fields
@@ -278,12 +293,18 @@ projected schema. Client-supplied execution plans or physical object locations
 are not admitted.
 
 - `SNAPSHOT`: publishes the logical retained reference and uses ordinary SQL/
-  Native/Flight execution. The initial scope admits one deterministic
-  scan/filter/projection; no global row count, order or resume cursor is
-  advertised.
+  Native/Flight execution. One retained source supports deterministic scan,
+  filter and projection. A multi-source definition may declare two to sixteen
+  supported retained sources. List every source in both `source_snapshots`
+  and `lineage` and give joined outputs distinct names. For example,
+  `{"prod.analytics.events":"42","prod.analytics.customers":"71"}` selects
+  those two snapshots independently. Publishing and reopening check every
+  source's current SELECT permission and exact retained owner. A later commit
+  to either table leaves both published selections intact. Snapshot reads
+  provide no global row count, order or resume cursor.
 - `MATERIALIZED`: explicitly creates a reusable checksummed tabular output
   through the shared Native export path. PUBLISH may return before export
-  completion; wait for durable PUBLISHED state.
+  completion; wait for durable PUBLISHED state. This strategy requires one source.
 
 The `DESCRIBE TRAINING DATASET` result appends `source_versions_json`, a
 VARCHAR containing the canonical nonempty JSON array of authorized logical

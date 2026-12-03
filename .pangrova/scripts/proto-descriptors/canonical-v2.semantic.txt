@@ -2369,6 +2369,12 @@ file {
     }
   }
   message_type {
+    name: "IcebergReadableMetricField"
+    field { name: "source_field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "sourceFieldId" }
+    field { name: "name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "name" }
+    field { name: "iceberg_type" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "icebergType" }
+  }
+  message_type {
     name: "SystemTableSplitDetail"
     field { name: "kind" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.SystemTableSplitDetail.Kind" json_name: "kind" }
     field { name: "snapshot_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "snapshotId" }
@@ -2389,6 +2395,7 @@ file {
     field { name: "iceberg_child_spec_id" number: 17 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "icebergChildSpecId" }
     field { name: "iceberg_child_content" number: 18 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "icebergChildContent" }
     field { name: "paimon_files" number: 19 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonFilesReadContext" json_name: "paimonFiles" }
+    field { name: "iceberg_readable_metric_fields" number: 20 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergReadableMetricField" json_name: "icebergReadableMetricFields" }
     enum_type {
       name: "Kind"
       value { name: "KIND_UNSPECIFIED" number: 0 }
@@ -3353,6 +3360,10 @@ file {
     field { name: "catalog" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
     field { name: "file_detail" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.FileSplitDetail" json_name: "fileDetail" }
     field { name: "exact_source_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "exactSourceRevision" }
+    field { name: "iceberg_exact_table_root" number: 14 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "icebergExactTableRoot" proto3_optional: true }
+    field { name: "paimon_exact_table_root" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "paimonExactTableRoot" proto3_optional: true }
+    oneof_decl { name: "_iceberg_exact_table_root" }
+    oneof_decl { name: "_paimon_exact_table_root" }
     reserved_range { start: 10 end: 11 }
     reserved_name: "connector_detail"
   }

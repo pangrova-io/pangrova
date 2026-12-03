@@ -306,10 +306,7 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   std::optional<IcebergDeleteIdentity> iceberg_delete_identity_;
   std::vector<std::unique_ptr<delete_filter::RowDeleteFilter>> delete_filters_;
 
-  bool artifact_candidate_filter_enabled_ = false;
-  std::unordered_set<uint64_t> artifact_candidate_positions_;
-  bool materialized_retrieval_score_enabled_ = false;
-  std::unordered_map<uint64_t, double> materialized_retrieval_scores_;
+  std::shared_ptr<const split::RetrievalCandidateRows> retrieval_candidates_;
 
   // Adaptive batch sizer — computes optimal row count from output schema
   // and adjusts under memory pressure. NOT thread-safe; single-threaded

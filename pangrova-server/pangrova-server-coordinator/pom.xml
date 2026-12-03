@@ -150,7 +150,7 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-generation-codec</artifactId>
-            <scope>test</scope>
+            <scope>runtime</scope>
         </dependency>
 
         <dependency>
@@ -492,7 +492,7 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-security-codec</artifactId>
-            <scope>test</scope>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

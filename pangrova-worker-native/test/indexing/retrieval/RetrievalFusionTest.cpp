@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/velox/plan/ArtifactInputMemory.h"
 #include "indexing/retrieval/RetrievalFusion.h"
 
 namespace pangrova::retrieval::test {
@@ -123,6 +124,68 @@ TEST(RetrievalFusionTest, IndependentRankingAndRepresentativeSurviveRepartition)
       EXPECT_EQ(rows.at(linear[i].representative_ordinal).source_id, "image");
     }
   }
+}
+
+TEST(RetrievalFusionTest, ScratchAllocationsDrainOnSuccessCancellationAndBudgetFailure) {
+  std::vector<Candidate> rows;
+  const auto sources = twoSources();
+  for (size_t i = 0; i < 2048; ++i) {
+    rows.push_back({std::to_string(i), sources[i % 2].source_id, double(i % 31), i});
+  }
+  for (const bool linear : {false, true}) {
+    auto run = [&](resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) {
+      return linear
+          ? RetrievalFusion::linear(rows, sources, 100, rows.size(), 2, owner, checkpoint)
+          : RetrievalFusion::rrf(rows, sources, 60, 100, rows.size(), 2, owner, checkpoint);
+    };
+    velox::ArtifactInputMemory memory(resource::standaloneHeapResource(), 2 * 1024 * 1024);
+    size_t checkpoints = 0;
+    ASSERT_EQ(run(memory, [&] { ++checkpoints; }).size(), 100);
+    EXPECT_GT(memory.peakBytes(), rows.size() * sizeof(size_t));
+    EXPECT_EQ(memory.liveBytes(), 0);
+    ASSERT_GT(checkpoints, 8);
+    struct Cancelled {};
+    for (const auto stop : {size_t{1}, checkpoints / 2, checkpoints}) {
+      size_t observed = 0;
+      EXPECT_THROW(run(memory, [&] {
+        if (++observed == stop) throw Cancelled{};
+      }), Cancelled);
+      EXPECT_EQ(observed, stop);
+      EXPECT_EQ(memory.liveBytes(), 0);
+    }
+    velox::ArtifactInputMemory tiny(resource::standaloneHeapResource(), 2048);
+    EXPECT_THROW(run(tiny, {}), std::runtime_error);
+    EXPECT_GT(tiny.peakBytes(), 0);
+    EXPECT_EQ(tiny.liveBytes(), 0);
+  }
+}
+
+TEST(RetrievalFusionTest, PooledRankingChargesLongKeysAndReturnsOnlyTheWinningPositions) {
+  velox::ArtifactInputMemory memory(resource::standaloneHeapResource(), 1 << 20);
+  const std::vector<SourceConfig> sources{{"text", ScoreDirection::kHigherIsBetter}};
+  const std::string prefix(4096, 'x');
+  {
+    resource::OwnerVector<PooledCandidate> rows(&memory);
+    const auto add = [&](const char suffix, double score) {
+      CandidateString key(prefix.data(), prefix.size(), &memory);
+      key.push_back(suffix);
+      rows.push_back({std::move(key), CandidateString("text", &memory), score});
+    };
+    add('z', 2);
+    add('a', 2);
+    add('b', 0);
+    const auto retained = memory.liveBytes();
+    ASSERT_GE(retained, 3 * prefix.size() + rows.capacity() * sizeof(PooledCandidate));
+    for (const auto k : {std::optional<uint64_t>(60), std::optional<uint64_t>()}) {
+      const auto result = RetrievalFusion::rank(rows, sources, {k, 2, rows.size(), 1}, memory, {});
+      ASSERT_EQ(result.size(), 2);
+      EXPECT_EQ(result[0].candidate_index, 1);
+      EXPECT_EQ(result[1].candidate_index, 0);
+      EXPECT_EQ(memory.liveBytes() - retained, result.capacity() * sizeof(RankedRow));
+    }
+    EXPECT_EQ(memory.liveBytes(), retained);
+  }
+  EXPECT_EQ(memory.liveBytes(), 0);
 }
 
 TEST(RetrievalFusionTest, EmbeddedNulCannotAliasAnotherSourceKeyPair) {

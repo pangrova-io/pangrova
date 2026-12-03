@@ -89,18 +89,18 @@ final class IcebergRetainedSnapshotClosure {
      * manifest list and each live data/delete manifest, and verify the exact physical leaf versions.
      * No partially traversed closure is returned. The caller retains the FileIO owner.
      */
-    static Evidence verify(Selection expected, IcebergRetainedFileIO io) throws IOException {
+    static Evidence verify(Selection expected, IcebergOriginalFileIO io) throws IOException {
         return verify(expected, io, ignored -> {}, ignored -> {});
     }
 
     /** The same SDK traversal, with bounded caller-owned logical selection and live-leaf evidence. */
-    static Evidence verify(Selection expected, IcebergRetainedFileIO io,
+    static Evidence verify(Selection expected, IcebergOriginalFileIO io,
             Consumer<Required> selected, Consumer<Required> leaves) throws IOException {
         return verify(expected, io, selected, leaves, ignored -> {});
     }
 
     /** Internal format traversal also reports complete live SDK content descriptors to the caller. */
-    static Evidence verify(Selection expected, IcebergRetainedFileIO io,
+    static Evidence verify(Selection expected, IcebergOriginalFileIO io,
             Consumer<Required> selected, Consumer<Required> leaves, Consumer<ContentFile<?>> content)
             throws IOException {
         Objects.requireNonNull(expected);
@@ -179,7 +179,7 @@ final class IcebergRetainedSnapshotClosure {
         }
     }
 
-    private static void verifyManifest(IcebergRetainedFileIO io, Map<Integer, PartitionSpec> specs,
+    private static void verifyManifest(IcebergOriginalFileIO io, Map<Integer, PartitionSpec> specs,
             ManifestFile manifest, Totals totals, Consumer<Required> selected,
             Consumer<Required> leaves, Consumer<ContentFile<?>> content) throws IOException {
         IcebergManifestCompatibility.requireManifest(specs, manifest);
@@ -201,7 +201,7 @@ final class IcebergRetainedSnapshotClosure {
         if (visited != expected) throw new IllegalStateException("Retained Iceberg manifest live-file count differs");
     }
 
-    private static void verifyLeaf(IcebergRetainedFileIO io, ManifestFile manifest, ContentFile<?> file, boolean data) {
+    private static void verifyLeaf(IcebergOriginalFileIO io, ManifestFile manifest, ContentFile<?> file, boolean data) {
         if (file.specId() != manifest.partitionSpecId() || file.fileSizeInBytes() <= 0 || file.recordCount() < 0
                 || file.format() != FileFormat.PARQUET || hasKeyMetadata(file.keyMetadata())) {
             throw new IllegalStateException("Retained Iceberg content file is outside qualified v2 Parquet scope");

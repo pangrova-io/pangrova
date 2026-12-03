@@ -651,6 +651,7 @@ TEST(TypedRetrievalPlanConversionTest, RrfMergeBuildsNativeBoundedPlanNode) {
   ASSERT_NE(merge, nullptr);
   EXPECT_EQ(merge->config().kind, RetrievalMergeKind::kRrf);
   EXPECT_EQ(merge->config().rrf_k, 60);
+  EXPECT_EQ(merge->config().max_candidate_rows, 10);
   EXPECT_EQ(merge->config().output_limit, 10);
   EXPECT_EQ(merge->config().sources.size(), 2);
   ASSERT_EQ(merge->sources().size(), 1);
@@ -673,6 +674,23 @@ TEST(TypedRetrievalPlanConversionTest, RrfMergeBuildsNativeBoundedPlanNode) {
       (std::vector<std::string>{physicalFieldAlias(0), physicalFieldAlias(1), physicalFieldAlias(2)}));
   EXPECT_EQ(converter.resultColumnLabels(),
       (std::vector<std::string>{"id", "score", "source_id"}));
+}
+
+TEST(TypedRetrievalPlanConversionTest, MergeUsesBothOperatorAndTaskCandidateBudgets) {
+  auto grant = std::make_shared<RetrievalCandidateGrant>(8'192);
+  VeloxPlanConverter converter(facebook::velox::exec::FunctionRegistrySnapshot::capture(), nullptr, grant);
+  auto rel = retrievalMergeRelation(true);
+  auto bindings = operatorBindings(rel);
+  auto& binding = bindings.begin()->second;
+  binding.mutable_execution_policy()->mutable_approximation()->set_candidate_limit(32);
+  binding.mutable_resources()->set_candidate_rows(32);
+  binding.mutable_resources()->set_candidate_bytes(4'096);
+  auto result = converter.convert(serializePlan(rel), {}, bindings);
+  auto merge = std::dynamic_pointer_cast<const RetrievalMergeNode>(result);
+  ASSERT_NE(merge, nullptr);
+  EXPECT_EQ(merge->config().max_candidate_bytes, 4'096);
+  EXPECT_EQ(merge->config().max_candidate_rows, 32);
+  EXPECT_EQ(merge->config().task_candidate_grant, grant);
 }
 
 TEST(TypedRetrievalPlanConversionTest, LinearMergeBindsPerSourceWeights) {

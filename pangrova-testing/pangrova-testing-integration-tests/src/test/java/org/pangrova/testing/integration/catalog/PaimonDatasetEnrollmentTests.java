@@ -120,7 +120,10 @@ final class PaimonDatasetEnrollmentTests {
             assertThat(resumedService.createQualificationCandidate(statement, resumed)).isEqualTo(created);
             assertThat(restarted.sourceHolds(key)).isEqualTo(members);
             assertThat(owners(fixture.db())).isEqualTo(owners);
-            assertThatThrownBy(() -> resumedService.create(statement, resumed)).hasMessageContaining("not yet qualified");
+            assertThatThrownBy(() -> resumedService.create(statement, resumed))
+                    .isInstanceOf(org.pangrova.metadata.api.exception.CatalogNotFoundException.class)
+                    .hasMessageContaining(sources.paimon().catalog());
+            assertThat(restarted.sourceHolds(key)).isEqualTo(members);
             assertThatThrownBy(() -> resumedService.publish(new PublishTrainingDatasetStatement(name, 1), resumed))
                     .hasMessageContaining("not yet qualified");
             assertThat(restarted.find(key).orElseThrow().state()).isEqualTo(State.DEFINED);
@@ -159,6 +162,11 @@ final class PaimonDatasetEnrollmentTests {
 
     static TrainingDatasetStatementService service(Fixture fixture, JdbcTrainingDatasetLifecycleStore lifecycle,
             PaimonSourceAuthority observer) {
+        return service(fixture, lifecycle, observer, java.time.Clock.systemUTC());
+    }
+
+    static TrainingDatasetStatementService service(Fixture fixture, JdbcTrainingDatasetLifecycleStore lifecycle,
+            PaimonSourceAuthority observer, java.time.Clock clock) {
         var jobs = GenerationJobStore.class.cast(Proxy.newProxyInstance(GenerationJobStore.class.getClassLoader(),
                 new Class<?>[]{GenerationJobStore.class}, (proxy, method, arguments) -> {
                     throw new AssertionError("No generation job for metadata-only enrollment");
@@ -166,7 +174,7 @@ final class PaimonDatasetEnrollmentTests {
         return new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(fixture.db()), lifecycle, jobs,
                 fixture.access(), fixture.dispatcher()::compileAuthorizedRelation,
                 new SnapshotGenerationSplitPlanner(fixture.registry()), "file:/unused-private-enrollment",
-                fixture.registry(), reference -> { throw new AssertionError("No storage grant"); }, Optional.of(observer));
+                fixture.registry(), reference -> { throw new AssertionError("No storage grant"); }, Optional.of(observer), clock);
     }
 
     private static JdbcTrainingDatasetLifecycleStore metadataOnlyStore(DataSource db) {

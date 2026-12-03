@@ -26,6 +26,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -38,36 +39,18 @@ final class IcebergReadBinder {
     static ConnectorReadSelection bind(IcebergCatalogTables tables, ConnectorTableHandle selector) {
         if (selector instanceof IcebergPartitionTableHandle partitions) {
             for (var input : partitions.derivedQuery().inputs()) validate(tables, input.binding());
-            var columns = partitions.typedColumns();
-            var metadata = new ConnectorTableMetadata(
-                    new SchemaTableName(partitions.baseTable().schemaName(), partitions.tableName()),
-                    columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
-            return new ConnectorReadSelection(partitions, new ConnectorTableReadMetadata(metadata,
-                    TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
-                    ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    partitions.sourceIdentity(), Optional.empty(), Optional.empty(), Optional.empty());
+            return manifestMetadata(partitions, partitions.baseTable(), partitions.tableName(),
+                    partitions.typedColumns(), partitions.sourceIdentity());
         }
         if (selector instanceof IcebergFileTableHandle files) {
             IcebergFileReadSelector.validate(files, tables.resolveTable(files.baseTable()));
-            var columns = files.typedColumns();
-            var metadata = new ConnectorTableMetadata(
-                    new SchemaTableName(files.baseTable().schemaName(), files.tableName()),
-                    columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
-            return new ConnectorReadSelection(files, new ConnectorTableReadMetadata(metadata,
-                    TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
-                    ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    fileSourceIdentity(files), java.util.Optional.empty(), Optional.empty(), Optional.empty());
+            return manifestMetadata(files, files.baseTable(), files.tableName(),
+                    files.typedColumns(), fileSourceIdentity(files));
         }
         if (selector instanceof IcebergManifestTableHandle manifests) {
             IcebergManifestReadSelector.validate(manifests, tables.resolveTable(manifests.baseTable()));
-            var columns = manifests.typedColumns();
-            var metadata = new ConnectorTableMetadata(
-                    new SchemaTableName(manifests.baseTable().schemaName(), manifests.tableName()),
-                    columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
-            return new ConnectorReadSelection(manifests, new ConnectorTableReadMetadata(metadata,
-                    TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
-                    ReadSnapshotState.METADATA, OptionalLong.empty(),
-                    manifestSourceIdentity(manifests), java.util.Optional.empty(), Optional.empty(), Optional.empty());
+            return manifestMetadata(manifests, manifests.baseTable(), manifests.tableName(),
+                    manifests.typedColumns(), manifestSourceIdentity(manifests));
         }
         if (selector instanceof IcebergSystemTableHandle system) {
             IcebergMetadataBase.captured(system).orElseThrow().requireCurrent(tables);
@@ -86,17 +69,21 @@ final class IcebergReadBinder {
 
     static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,
             Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
-        return bindData(table, handle, beforeSnapshotBinding, null);
+        return bindData(table, handle, beforeSnapshotBinding, null, null);
     }
 
     /** Reuses the encodings produced from the same query-owned JDBC table during discovery. */
     static ConnectorReadSelection bindDiscoveredData(Table table, IcebergTableHandle discovered,
             IcebergTableHandle selected, Consumer<Optional<TableIdentity>> beforeSnapshotBinding) {
-        return bindData(table, selected, beforeSnapshotBinding, discovered);
+        return bindData(table, selected, beforeSnapshotBinding, discovered, null);
+    }
+
+    static ConnectorReadSelection bindRetainedData(Table table, IcebergTableHandle handle, String membership) {
+        return bindData(table, handle, null, null, membership);
     }
 
     private static ConnectorReadSelection bindData(Table table, IcebergTableHandle handle,
-            Consumer<Optional<TableIdentity>> beforeSnapshotBinding, IcebergTableHandle discovered) {
+            Consumer<Optional<TableIdentity>> beforeSnapshotBinding, IcebergTableHandle discovered, String membership) {
         var capturedMetadata = metadata(table);
         String currentSchemaJson = discovered == null ? null : discovered.schemaJson();
         if (beforeSnapshotBinding != null) {
@@ -108,7 +95,11 @@ final class IcebergReadBinder {
         String identity = identity(capturedMetadata, snapshot);
         var properties = new LinkedHashMap<>(table.properties());
         properties.put(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
-        var readSchema = IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson);
+        properties.remove(IcebergAcceptedReads.MEMBERSHIP_PROPERTY);
+        if (membership != null) properties.put(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, membership);
+        var readSchema = membership == null
+                ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
+                : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);
         var declaration = IcebergCatalogTables.readDeclaration(handle, readSchema);
         var schema = readSchema.schema();
         var schemaIdentity = declaration.declarationEvidence() == TableDeclarationEvidence.EXACT
@@ -120,7 +111,7 @@ final class IcebergReadBinder {
         String partitionSpecJson = discovered == null
                 ? PartitionSpecParser.toJson(capturedMetadata.spec()) : discovered.partitionSpecJson();
         var bound = new IcebergTableHandle(handle.schemaName(), handle.tableName(), capturedMetadata.location(),
-                snapshot == null ? Optional.empty() : Optional.of(snapshot.snapshotId()),
+                Optional.ofNullable(snapshot).map(Snapshot::snapshotId),
                 readSchema.schemaJson(), partitionSpecJson,
                 capturedMetadata.formatVersion(), properties, handle.readMode(), handle.fromSnapshotId(),
                 handle.toSnapshotId(), handle.pushedLimit());
@@ -199,13 +190,13 @@ final class IcebergReadBinder {
             throw new IllegalStateException("Selected table or snapshot identity changed");
         }
         String observed = identity(selectedMetadata, snapshot);
-        if (binding.physicalOwner().filter(owner -> !owner.identity().equals(identity(selectedMetadata, null)))
-                .isPresent()) {
-            throw new IllegalStateException("Selected physical source owner changed");
-        }
         String selected = handle.properties().get(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY);
         if (!binding.sourceIdentity().equals(observed) || (selected != null && !selected.equals(observed))) {
             throw new IllegalStateException("Selected table or snapshot identity changed");
+        }
+        if (binding.physicalOwner().filter(owner -> !owner.identity().equals(identity(selectedMetadata, null)))
+                .isPresent()) {
+            throw new IllegalStateException("Selected physical source owner changed");
         }
     }
 
@@ -265,6 +256,17 @@ final class IcebergReadBinder {
         return operations.operations().current();
     }
 
+    private static ConnectorReadSelection manifestMetadata(ConnectorTableHandle handle, IcebergTableHandle base,
+            String name, List<ConnectorTableMetadata.Column> columns, String identity) {
+        var metadata = new ConnectorTableMetadata(new SchemaTableName(base.schemaName(), name),
+                columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
+        OptionalLong snapshot = base.snapshotId().stream().mapToLong(Long::longValue).findFirst();
+        return new ConnectorReadSelection(handle,
+                new ConnectorTableReadMetadata(metadata, TableDeclarationEvidence.EXACT),
+                TableStatistics.UNKNOWN, snapshot.isPresent() ? ReadSnapshotState.SNAPSHOT : ReadSnapshotState.METADATA,
+                snapshot, identity, Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
     private static String manifestSourceIdentity(IcebergManifestTableHandle manifests) {
         return manifests.empty() ? manifests.tableUuid()
                 : manifests.manifestListLocation() + "#" + manifests.manifestListSha256();
@@ -275,6 +277,9 @@ final class IcebergReadBinder {
         identity.append('\0').append(files.manifestSelection().metadataLocation());
         for (var spec : files.manifestSelection().protocolPartitionSpecs()) {
             identity.append('\0').append(java.util.HexFormat.of().formatHex(spec.toByteArray()));
+        }
+        for (var metric : files.metricFields()) {
+            identity.append('\0').append(java.util.HexFormat.of().formatHex(metric.toByteArray()));
         }
         if (files.entries()) {
             identity.append("\0entries");

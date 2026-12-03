@@ -72,6 +72,13 @@ contracts, not bundled model services. See
 5. Retain live dependencies and reclaim exact revisions only after verified
    ownership, reachability and drain. Preserve uncertain receipts for reconciliation.
 
+Materialized Dataset reclamation now seals original export receipts, including
+zero-row files, and processes four objects per page. A PostgreSQL test retired
+257 objects in 65 pages and verified indexed lookups on the last page. After a
+restart the Coordinator honors the stored retry time. A pre-V240 publication
+requires one bounded verification of its original manifest before indexed
+reclamation. [Dataset lifecycle](../architecture/training-dataset-read-adr.md)
+
 ### Python and training contracts
 
 Expose authenticated parameterized SQL, bounded Arrow batches and file reads,
@@ -80,15 +87,27 @@ A dataset definition describes selection and publication policy; an immutable
 published version identifies exact inputs, membership or materialization,
 schema, checksummed manifest, lineage, splits and retention.
 
-The current development cohort distinguishes ordinary `SNAPSHOT` SQL over
-one retained Iceberg or accepted managed Lance source from explicit
-`MATERIALIZED` exports with verified immutable ordinal range reads. Ordinary
-snapshot SQL reopens from the beginning; it does not promise exact row count,
-stable ordering or a resumable split cursor. Public Paimon Dataset enrollment,
-Native read/Flight delivery, multi-source publication and resumable snapshot
-cursors remain gated despite private source qualification. See the
+A published `SNAPSHOT` Dataset can select one retained source or a vector of
+independently retained sources. Each SQL read starts from the beginning,
+recompiles the published selection and verifies the original references, plan,
+manifest and current authorization. PostgreSQL integration tests commit new
+snapshots to two Iceberg tables, reopen the Dataset service and verify that
+both members still select their published snapshots. An independent CLI,
+Coordinator and two Workers queried a published two-source join over REST and
+Arrow Flight after both Iceberg tables advanced. The join returned the historical
+rows. After the query drained and retention elapsed, both source tags were released.
+A Dataset can also publish a single accepted Paimon snapshot on versioned S3 and
+read its historical rows over Flight. Explicit `MATERIALIZED` exports support
+immutable ordinal range reads. Multi-source Paimon Datasets, exact snapshot row
+counts, stable ordering and resumable snapshot cursors remain open. See the
 [Dataset read strategy](../architecture/training-dataset-read-adr.md) and
 [Python reader](clients/python-training.md) for current contracts.
+
+External Lance registration can retain its original S3 manifest and observed file
+versions as internal evidence. PostgreSQL and MinIO tests check owner isolation and
+PyLance reads both historical versions after current objects change. Public external
+Lance Dataset reads still require complete source membership and a storage retention
+agreement. See [Lance compatibility](connectors/lance-compatibility.md#external-registration-evidence).
 
 Provide a runnable **external PyTorch loading example** using the public
 Python client. The application controls rank assignment, shuffle, batching,
@@ -105,6 +124,20 @@ required.
 Qualify the execution foundation, official SDK/Native boundary, provider ×
 format × operation matrix, and exact object and snapshot lifecycle.
 
+Public `FOR VERSION AS OF` queries over managed Iceberg v2 on S3 now
+carry the committed object versions through split planning to the Velox
+Parquet reader. A PostgreSQL and versioned MinIO test replaced the metadata
+and data at their original keys, then queried two snapshots and verified the
+rows in each. This covers whole Parquet data files. Delete files,
+index-assisted reads and lifecycle qualification remain open.
+
+Paimon's read-only `metastore=pangrova` catalog on versioned S3 serves
+current and retained main-branch append snapshots. Public SQL returned the
+same rows as the Paimon SDK for two snapshots after every current object was
+replaced. Removing an original data version caused the historical query to
+fail. The query released its holds after drain in both cases. Public writes,
+indexes, maintenance and OSS scans remain open for this catalog.
+
 #### 1. Python, dataset delivery and managed pilot
 
 Deliver the first authenticated retained-source publication and streaming
@@ -116,11 +149,29 @@ external consumer through public interfaces using the
 
 #### 2. Open-format and multimodal lifecycle
 
-Qualify Lance Blob v2, stable row identity, external import, supported writes,
-schema/version changes and maintenance. Extend multi-source versioned datasets
-and test retained readers through mutation and cleanup.
+The Rust read adapter can stream a selected byte interval from a historical
+Lance Blob, including values packed at a nonzero offset in a shared sidecar.
+Four official 14.0.3 SDK snapshots cover this behavior in the adapter tests.
+Public Blob v2 reads still require the upgraded Native SDK, Worker ownership
+and accepted object inventory. Stable row identity through mutation, external
+import, supported writes, schema/version changes and maintenance remain open. Qualify Paimon and external Lance dataset references through mutation and cleanup.
 
 #### 3. Retrieval and incremental computation
+
+BM25, HNSW, IVF-PQ and DiskANN retrieval can share one candidate set across
+disjoint byte ranges of the same source object. Native tests compare the
+physical row positions and BM25 scores with a whole-object scan. Parquet
+row-group tests verify the selected rows across splits. Public SQL tests
+compare published DiskANN results with an independent recall calculation
+and exercise filtering and duplicate physical rows.
+
+RRF and linear fusion charge retained input batches, encoded keys and ranking
+scratch to the operator and task candidate-byte limits. Tests cover shared
+grants across operator pools, a task cancelled between output batches and
+concurrent tasks where one exhausts its grant while another finishes. Ranking
+releases batches with no selected rows, and cancellation releases pending
+winners. Spill, end-to-end resource isolation under load and full accounting
+of transient allocations remain open.
 
 Qualify incremental index publication, coverage, freshness, and supported
 scalar/vector/text/hybrid plans. Reuse durable versioned publication for
@@ -152,7 +203,7 @@ alongside each supported workflow.
 |---|---|
 | Continuous queries | Interval and constrained Iceberg CDC paths have implementations; affected-key and exact acquisition/drain/release cohorts have focused private evidence. Public runtime dispatch/publication, watermark and cross-source ordering still need qualification; see [streaming](../architecture/streaming.md). |
 | Model metadata | Durable dependency reservations and lifecycle reconciliation for configured models |
-| Paimon catalog and system tables | Typed metadata queries and local historical SDK checks have evidence; authoritative catalog updates, metadata/provider coverage and public Native reads still need qualification. |
+| Paimon catalog and system tables | Public SQL reads all 12 partition statistics columns for current and historical filesystem snapshots. Deletion-vector indexes, mixed bucket counts, additional partition key encodings and external catalog partition properties need qualification. |
 | Session and catalog | PostgreSQL startup seeds and durable session revisions exist; complete receipt compaction, independent-host recovery and supported Native execution remain open. See [sessions](../sql-reference/session.md). |
 | Partition-scoped reclustering | Iceberg v2 admits constrained identity and aligned year/month/day DATE or microsecond TIMESTAMP ranges; local staging/publication/journal coverage does not prove independent-host or mixed-version rollout. See [maintenance](../sql-reference/maintenance.md#recluster-table). |
 | Iceberg CDC | Bounded stable identity partition mutations have qualified local cohorts; transformed/evolved partitions and further source ordering require independent evidence. |

@@ -106,34 +106,50 @@ TEST(PaimonSnapshotJsonReaderTest, DecodesEscapedSpaceAndRejectsMalformedFileUri
       pool.get()), std::invalid_argument);
 }
 
-TEST(PaimonSnapshotJsonReaderTest, ExposesFixedPaimon141SchemaAndNulls) {
+TEST(PaimonSnapshotJsonReaderTest, ProjectsOriginalWriterAndLogicalOperation) {
+  auto pool = pangrova::test::testLeafPool("PaimonSnapshotWriter");
+  std::string json = R"({"id":7,"writerVersion":"2.1.1","operation":"DELETE","commitKind":"OVERWRITE"})";
+  SnapshotFile file(json);
+  auto type = facebook::velox::ROW({"writer_version", "operation"},
+      {facebook::velox::VARCHAR(), facebook::velox::VARCHAR()});
+  PaimonSnapshotJsonReader reader(PaimonSnapshotReadUnit{{file.path(), file.size(), digest(json)}, 7},
+      type, pool.get());
+  auto row = reader.next(1);
+  ASSERT_NE(row, nullptr);
+  EXPECT_EQ(row->childAt(0)->asFlatVector<facebook::velox::StringView>()->valueAt(0).str(), "2.1.1");
+  EXPECT_EQ(row->childAt(1)->asFlatVector<facebook::velox::StringView>()->valueAt(0).str(), "DELETE");
+  EXPECT_EQ(reader.next(1), nullptr);
+}
+
+TEST(PaimonSnapshotJsonReaderTest, ExposesPaimon211SchemaForOlderSnapshot) {
   auto pool = pangrova::test::testLeafPool("PaimonSnapshotFullSchema");
   SnapshotFile file(kSnapshot);
   auto type = facebook::velox::ROW(
       {"snapshot_id", "schema_id", "commit_user", "commit_identifier",
        "commit_kind", "commit_time", "base_manifest_list",
        "delta_manifest_list", "changelog_manifest_list", "total_record_count",
-       "delta_record_count", "changelog_record_count", "watermark", "next_row_id"},
+       "delta_record_count", "changelog_record_count", "watermark", "next_row_id", "operation", "writer_version"},
       {facebook::velox::BIGINT(), facebook::velox::BIGINT(),
        facebook::velox::VARCHAR(), facebook::velox::BIGINT(),
        facebook::velox::VARCHAR(), facebook::velox::TIMESTAMP(),
        facebook::velox::VARCHAR(), facebook::velox::VARCHAR(),
        facebook::velox::VARCHAR(), facebook::velox::BIGINT(),
        facebook::velox::BIGINT(), facebook::velox::BIGINT(),
-       facebook::velox::BIGINT(), facebook::velox::BIGINT()});
+       facebook::velox::BIGINT(), facebook::velox::BIGINT(),
+       facebook::velox::VARCHAR(), facebook::velox::VARCHAR()});
   PaimonSnapshotJsonReader reader(PaimonSnapshotReadUnit{{file.path(), file.size(), digest(kSnapshot)}, 7},
       type,
       pool.get());
   auto row = reader.next(1);
   ASSERT_NE(row, nullptr);
-  ASSERT_EQ(row->childrenSize(), 14);
+  ASSERT_EQ(row->childrenSize(), 16);
   EXPECT_EQ(row->childAt(2)->asFlatVector<facebook::velox::StringView>()
                 ->valueAt(0).str(), "writer");
   EXPECT_EQ(row->childAt(3)->asFlatVector<int64_t>()->valueAt(0), 9);
   EXPECT_EQ(row->childAt(6)->asFlatVector<facebook::velox::StringView>()
                 ->valueAt(0).str(), "manifest-list-base");
   EXPECT_EQ(row->childAt(10)->asFlatVector<int64_t>()->valueAt(0), 2);
-  for (int index : {8, 11, 12, 13}) {
+  for (int index : {8, 11, 12, 13, 14, 15}) {
     EXPECT_TRUE(row->childAt(index)->isNullAt(0));
   }
 }

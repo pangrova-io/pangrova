@@ -2,6 +2,7 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.FileSystemSchemaManager;
@@ -80,7 +81,7 @@ final class PaimonAppendManifestClosure {
     }
 
     /** The primary data-file subset comes from SDK manifest entries, not filename conventions. */
-    record DataFile(String uri, long bytes, long rows, long schemaId) {}
+    record DataFile(String uri, long bytes, long rows, long schemaId, BinaryRow partition) {}
 
     record Selection(List<CatalogObjectMembership.Required> objects, Map<String, DataFile> dataFiles) {
         Selection {
@@ -207,7 +208,8 @@ final class PaimonAppendManifestClosure {
             }
         }
         String primary = members.get(0).toString();
-        dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId()));
+        dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
+                entry.partition().copy()));
     }
 
     private void requireCurrentSchema(long id) {

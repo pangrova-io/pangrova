@@ -493,23 +493,18 @@ class IcebergMetadataTest {
         IcebergSplitManager splitManager = new IcebergSplitManager(
                 "test_catalog", catalog, new IcebergExpressionToSubstrait());
 
-        for (String suffix : List.of("snapshots", "history")) {
+        for (String suffix : List.of("snapshots", "history", "refs")) {
             ConnectorTableHandle handle = metadata.getTableHandle(
                     SESSION, new SchemaTableName("db", "orders$" + suffix));
             assertThat(handle).isInstanceOf(IcebergSystemTableHandle.class);
             IcebergSystemTableHandle system = (IcebergSystemTableHandle) handle;
             assertThat(system.metadataLocation()).isNotBlank();
             assertThat(system.metadataLength()).isPositive();
-            if (suffix.equals("snapshots")) {
-                var sdkSchema = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(
-                        catalog.loadTable(TableIdentifier.of("db", "orders")),
-                        org.apache.iceberg.MetadataTableType.SNAPSHOTS).schema();
-                var expected = org.pangrova.connector.iceberg.type.IcebergTypeMapper.toPangrovaColumns(sdkSchema);
-                assertThat(system.typedColumns()).usingRecursiveFieldByFieldElementComparatorIgnoringFields(
-                        "parameterizedType").containsExactlyElementsOf(expected);
-                assertThat(system.typedColumns().get(0).parameterizedType()).isEqualTo(expected.get(0).parameterizedType());
-                assertThat(system.typedColumns().get(5).parameterizedType()).isEqualTo(expected.get(5).parameterizedType());
-            }
+            var sdkSchema = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(
+                    catalog.loadTable(TableIdentifier.of("db", "orders")),
+                    org.apache.iceberg.MetadataTableType.from(suffix)).schema();
+            var expected = org.pangrova.connector.iceberg.type.IcebergTypeMapper.toPangrovaColumns(sdkSchema);
+            assertThat(system.typedColumns()).containsExactlyElementsOf(expected);
             assertThat(metadata.getTableMetadata(SESSION, system).typedColumns())
                     .containsExactlyElementsOf(system.typedColumns());
 
@@ -526,9 +521,7 @@ class IcebergMetadataTest {
                 var detail = DataSplitProtoCodec.fileDetail(proto);
                 assertThat(detail.getFileFormat()).isEqualTo(FileFormat.FILE_FORMAT_METADATA_JSON);
                 assertThat(detail.getSystemTable().getKind()).isEqualTo(
-                        suffix.equals("snapshots")
-                                ? SystemTableSplitDetail.Kind.ICEBERG_SNAPSHOTS
-                                : SystemTableSplitDetail.Kind.ICEBERG_HISTORY);
+                        SystemTableSplitDetail.Kind.valueOf("ICEBERG_" + suffix.toUpperCase(java.util.Locale.ROOT)));
             } finally {
                 source.close();
             }

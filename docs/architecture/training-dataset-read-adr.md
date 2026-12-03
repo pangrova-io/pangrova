@@ -7,8 +7,9 @@ description: "Logical dataset versions, qualified streaming reads, and optional 
 
 Status: architectural direction and draft implementation, not production
 qualification. The current draft separates explicit materialized reads from
-ordinary reference snapshot SQL reads for retained Iceberg or accepted managed Lance.
-Neither an external Lance registration nor Paimon currently qualifies. The reproducible
+ordinary reference snapshot SQL reads for retained Iceberg, accepted managed Lance,
+or one accepted Paimon snapshot in a serving Pangrova catalog on versioned S3.
+External Lance registration and multi-source Paimon reads remain unqualified. The reproducible
 within-split streaming cursor below remains a target, not an enabled contract.
 This decision supersedes the requirement that every Dataset publication copy
 its projected rows into Arrow IPC.
@@ -37,7 +38,13 @@ atomic cross-provider transaction or evidence of an available read route.
 |---|---|---|
 | Existing scalar version | Preserve its previous proof; never synthesize historical manifest evidence. | Unchanged. |
 | One qualified source | Record and reconfirm the exact selection; retirement releases only its own hold. | Existing single-source strategies only. |
-| Two to sixteen sources | Atomically reserve all authorized intents; confirm and retire individual owners. A lost acknowledgement stays unresolved unless the connector can terminally fence that owner. | No publication, export or read. Independent split/replay and multi-source SQL still require separate qualification. |
+| Public SNAPSHOT, two to sixteen sources | Reserve the members together, confirm every connector owner, then commit the full physical vector and its manifest in one publication transaction. | The ordinary read reopens the same compiled selection after checking every member, current authorization and owner. |
+| Private qualification, two to sixteen sources | Reserve all authorized intents and record each confirmed owner independently. | Only the private metadata qualification lease is available. |
+
+For a public SNAPSHOT read, the Coordinator prepares the exact read lease before
+dispatch. When ordinary SQL publishes its Flight endpoint, the Coordinator
+activates that lease under the current execution fence before returning the endpoint.
+Whole-query retirement supplies the physical drain proof after streaming.
 
 The Coordinator's internal qualification entry enrolls an explicitly declared set
 of two to sixteen exact snapshot selectors. It uses the same protected query
@@ -108,11 +115,13 @@ route is installed.
 
 Actual local PostgreSQL and the official Paimon SDK verify retained historical
 data, restarted owners and descriptors across three accepted publications,
-including isolated S3 and OSS provider fixtures. Ordinary Native admission
-still rejects these exact-revision descriptors. Private metadata, SDK and
-provider-wire qualification neither enables public Paimon Dataset enrollment
-or SQL/Flight execution nor proves cloud performance, transactional
-cross-provider order, catalog-exclusive physical DROP/expiry or GC eligibility.
+including isolated S3 and OSS provider fixtures. For a public single-source
+SNAPSHOT Dataset the serving S3 catalog verifies the tenant's active managed table
+and pins the accepted publication while holding the table name and registry locks.
+The public read recompiles the historical query, checks current source permission
+and starts an ordinary Native query. Its Flight result uses the original S3 versions.
+Retiring the Dataset releases its own publication owner after retention and reader drain.
+OSS, multi-source Paimon enrollment and physical GC remain outside this public contract.
 
 ### Shared member lifecycle
 
@@ -132,14 +141,16 @@ its exact owner tombstone, including late acquire.
 
 Multi-member preparation validates the persisted catalog/source map, each
 member's current SELECT policy, exact owner, compiled selection and coverage
-after compilation. The existing public scalar snapshot preparation uses the
-same immutable version compilation and complete enrolled-member comparison
-as private qualification; it rechecks the published manifest and authorization
-before admitting its ordinary read fence. A stale SQL confirmation is not a
+after compilation. Public snapshot preparation recompiles the immutable
+version and rechecks the published manifest and authorization before admitting
+the ordinary read fence. V239 records an explicit public mode at definition
+time. Publication stores a canonical array of all member receipts in ordinal
+order and binds their identities, schemas, catalog deployments and retention
+owners to the manifest. Existing scalar manifests and private candidates keep
+their original identities. A stale SQL confirmation is not a
 physical pin. Incomplete, ambiguous or unpinned membership cannot fall back to
-the primary source. The internal candidate read fence is not public publication
-or read admission; public multi-source publication and ordered split reads
-remain unqualified.
+the primary source. The private candidate read fence admits only its metadata qualification.
+Ordered split reads require separate execution and replay evidence.
 
 The version vector is explicit per-source, for example `A@old` and `B@new`.
 Independent later commits and mutable tags cannot replace either retained
@@ -286,8 +297,8 @@ commit. Global row count may be unknown. Do not infer it from source statistics;
 if exact count is advertised, prove it separately. The loader, not Pangrova,
 owns epoch, sampling and elastic topology semantics.
 
-Initial versioned query eligibility should be a single retained managed source
-and deterministic relational content. Resumable split eligibility additionally
+Ordinary versioned SQL can select a retained source or a published source vector.
+Resumable split eligibility additionally
 requires connector/Native semantics that prove within-split logical order. Arbitrary filtering, join/aggregate/global ordering,
 volatile expressions, unproven deletion semantics, ambiguous source membership
 and changing policy results are not automatically eligible. A deterministic
@@ -301,10 +312,10 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
 
 ## Lifetime and authorization ownership
 
-- The logical dataset version owns one durable source retention root, through
-  the connector's exact `SnapshotPinProvider`. Retention is separate from
-  temporary execution ownership. A pin is established before publishing the
-  read plan; ambiguous external effects retain their intent for reconciliation.
+- The logical dataset version owns a durable retention hold on each selected
+  source through the connector's exact `SnapshotPinProvider`. Every hold must
+  be confirmed before publication. An uncertain acquisition keeps its durable
+  intent for reconciliation.
 - Every read independently reauthorizes the current actor, source and version,
   compares the frozen policy/plan identity, and binds the exact query execution
   owner. If policy changes can alter the projected rows or ordering, reject
@@ -325,15 +336,31 @@ verified immutable tabular objects, but does not redefine a v1 checkpoint.
   source pins and accepted execution roots remain binding until their own
   conditions converge. Snapshot mode has no output objects to reclaim.
 
-Complete materialized-output inspection still checks the entire admitted
-manifest (up to 65,536 descriptors, including zero-row schema-bearing objects).
-Its PostgreSQL metadata query uses a 256-row driver fetch window inside the
-existing transaction; the complete bounded descriptor list is still retained.
-Verification sorts once in the canonical Java order and computes counters and
-receipt transcript from that same order. This does not skip the complete
-manifest proof, change any reclaim authority, or establish an overall heap
-bound. Repeated retirement batches still revalidate the whole manifest;
-a durable all-output seal and fair bounded recovery remain separate work.
+Materialized publication validates the complete manifest, up to 65,536 output
+descriptors. After verification, the same PostgreSQL transaction seals every
+original output in the reclaim index, including zero-row schema-bearing objects.
+Each entry binds its job, work page, object, checksum, size and backend revision.
+Foreign keys preserve the original rows and the sealed membership is immutable.
+
+The Coordinator selects at most 32 due versions in due-time order and four
+outstanding S3 receipts per version. After a full page with remaining work, the
+next pass runs one second later. An idle queue is checked once a minute.
+A blocked version has a durable 15-minute backoff. Restart preserves these
+deadlines and all acknowledged receipts. Publication has its own one-minute
+schedule, independent of an active reclaim backlog.
+It checks each selected row against its publication entry before the provider
+operation and checks it again when acknowledging the result. A lost response
+leaves the same original version eligible on restart. At the first reclaim of
+a historical published job, the Coordinator verifies the full original manifest
+once, including previously acknowledged rows, before creating its index. This
+upgrade uses the original 65,536-descriptor publication limit. PostgreSQL
+returns rows in windows of 256. The Coordinator holds the descriptors for one
+canonical sort and digest, reading at most one additional descriptor to detect
+an over-limit cohort. An interrupted upgrade rolls back and retries from the
+original manifest. A committed index survives restart and subsequent batches
+verify only the selected receipts.
+For failed or cancelled exports, each selected object must match the original
+successful Worker page report. An uncertain attempt continues to hold retirement.
 
 ### Recovery of public snapshot read receipts
 
@@ -358,8 +385,9 @@ only intent; callers do not receive a premature physical-drain guarantee.
 
 1. **Read strategies:** the single definition/catalog owner separates logical
    read-manifest identity from actual MATERIALIZED artifact identity. Retained
-   Iceberg and accepted managed Lance qualify for the ordinary single-source
-   snapshot path without an export, generation or fake empty artifact.
+   Iceberg, accepted managed Lance and accepted versioned-S3 Paimon qualify for
+   the ordinary single-source snapshot path. All three stream the selected rows
+   without creating an export or generation.
    Materialized shape checks remain independent.
 2. **Stable splits:** require a proven retained Native/Flight query, canonical
    split plan and ordered within-split replay before enabling a versioned
@@ -417,6 +445,10 @@ and the protected compiled selection with current PostgreSQL authorization.
 Policy and the joined TableControl owner must agree before definition or pin.
 The accepted snapshot observation is rechecked before atomically enrolling V177
 members; a private Paimon-containing DEFINED version initially has ABSENT holds.
+SQL reads and Dataset versions can hold the same accepted Paimon publication
+independently. Dataset inspection and retirement require the canonical Dataset
+member owner. Releasing that owner preserves any active SQL query hold on the
+same provider versions.
 A retained historical Lance selection uses its exact typed physical declaration,
 not unproven format field IDs. The V193 receipt covers each selected file set;
 the PREPARING metadata lease and V208 retirement use the shared member-owned

@@ -144,6 +144,11 @@ final class JdbcTrainingReadIndex {
 
     static void requirePublishedIdentity(Connection connection, Key key, Version version,
             Export export, GenerationManifest manifest) throws SQLException {
+        requirePublishedIdentity(connection, key, version, export, manifest, "ACTIVE");
+    }
+
+    static void requirePublishedIdentity(Connection connection, Key key, Version version,
+            Export export, GenerationManifest manifest, String generationState) throws SQLException {
         if (!key.id().tenantId().equals(manifest.tenantId()) || !export.jobId().equals(manifest.jobId())
                 || !export.artifactId().equals(manifest.artifactId())
                 || !export.generation().equals(manifest.generation())
@@ -157,12 +162,13 @@ final class JdbcTrainingReadIndex {
                 SELECT g.*,j.dependency_set_sha256 FROM tabular_export_generations g JOIN artifact_build_jobs j
                   ON g.tenant_id=j.tenant_id AND g.job_id=j.job_id
                 WHERE g.tenant_id=? AND g.artifact_id=? AND g.generation=? AND g.job_id=?
-                  AND g.state='ACTIVE' AND j.state='PUBLISHED' FOR SHARE OF g,j
+                  AND g.state=? AND j.state='PUBLISHED' FOR SHARE OF g,j
                 """)) {
             statement.setString(1, key.id().tenantId());
             statement.setString(2, export.artifactId());
             statement.setString(3, export.generation());
             statement.setString(4, export.jobId());
+            statement.setString(5, generationState);
             try (var rows = statement.executeQuery()) {
                 if (!rows.next() || !matchesManifestRow(manifest, rows)) {
                     throw new IllegalStateException("Training Dataset generic publication is missing or changed");
@@ -187,7 +193,7 @@ final class JdbcTrainingReadIndex {
      * Preserve the generic all-pages barrier within the already locked publication.
      * It is needed once when admitting the complete range index, not on each indexed read.
      */
-    private static void requireCompletePages(Connection connection, Version version) throws SQLException {
+    static void requireCompletePages(Connection connection, Version version) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT j.expected_pages, (
                     SELECT COUNT(*) FROM artifact_build_pages p
@@ -232,6 +238,7 @@ final class JdbcTrainingReadIndex {
             throw new IllegalStateException("Training Dataset index exceeds manifest limit");
         }
         var index = TabularReadIndex.build(binding(version, manifest), manifest, outputs);
+        JdbcTrainingReclaimIndex.seal(connection, version, manifest);
         try (var insert = connection.prepareStatement("""
                 INSERT INTO training_dataset_read_segments
                     (tenant_id,job_id,segment_index,row_start,row_stop,page_id,object_id,merkle_proof)
@@ -384,6 +391,10 @@ final class JdbcTrainingReadIndex {
         if (rows.getString("object_id") == null || rows.getTimestamp("training_reclaimed_at") != null) {
             throw new IllegalStateException("Training Dataset indexed object is missing or reclaimed");
         }
+        return originalOutput(rows);
+    }
+
+    static GenerationOutput originalOutput(ResultSet rows) throws SQLException {
         return new GenerationOutput(rows.getString("object_id"), rows.getString("opaque_uri"),
                 rows.getString("object_role"), rows.getString("source_object_id"), rows.getInt("object_ordinal"),
                 GenerationOutputScope.valueOf(rows.getString("object_scope")), rows.getLong("size_bytes"),

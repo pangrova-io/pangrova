@@ -391,8 +391,15 @@ public final class TaskRequestFactory {
                 .setProviderResponseBytes(provider.responseBytes())
                 .setMediaBytes(Math.max(provider.mediaBytes(), template.getMediaBytes()));
         if (candidate.rows() > 0) {
-            grant.setCandidateBytes(candidate.bytes() > 0
-                    ? candidate.bytes() : template.getNativeMemoryBytes());
+            long byteLimit = template.getCandidateBytes() == 0 ? template.getNativeMemoryBytes()
+                    : Math.min(template.getCandidateBytes(), template.getNativeMemoryBytes());
+            if (candidate.bytes() > byteLimit || (template.getCandidateRows() > 0
+                    && candidate.rows() > template.getCandidateRows())) {
+                throw new IllegalArgumentException("candidate requirements exceed the admitted stage grant");
+            }
+            boolean usesStageByteLimit = operatorBindings.stream().map(OperatorBinding::getResources)
+                    .anyMatch(resources -> resources.getCandidateRows() > 0 && resources.getCandidateBytes() == 0);
+            grant.setCandidateBytes(usesStageByteLimit ? byteLimit : candidate.bytes());
         }
         return grant.build();
     }

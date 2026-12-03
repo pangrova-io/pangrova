@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon.handle;
 
+import org.apache.paimon.table.system.SnapshotsTable;
+import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.util.List;
@@ -97,20 +99,6 @@ public record PaimonSystemTableHandle(
                 new ConnectorTableMetadata.Column("create_time", PangrovaType.TIMESTAMP),
                 new ConnectorTableMetadata.Column("time_retained", PangrovaType.VARCHAR));
         }
-        return List.of(
-                new ConnectorTableMetadata.Column("snapshot_id", PangrovaType.BIGINT),
-                new ConnectorTableMetadata.Column("schema_id", PangrovaType.BIGINT),
-                new ConnectorTableMetadata.Column("commit_user", PangrovaType.VARCHAR),
-                new ConnectorTableMetadata.Column("commit_identifier", PangrovaType.BIGINT),
-                new ConnectorTableMetadata.Column("commit_kind", PangrovaType.VARCHAR),
-                new ConnectorTableMetadata.Column("commit_time", PangrovaType.TIMESTAMP),
-                new ConnectorTableMetadata.Column("base_manifest_list", PangrovaType.VARCHAR),
-                new ConnectorTableMetadata.Column("delta_manifest_list", PangrovaType.VARCHAR),
-                new ConnectorTableMetadata.Column("changelog_manifest_list", PangrovaType.VARCHAR),
-                new ConnectorTableMetadata.Column("total_record_count", PangrovaType.BIGINT),
-                new ConnectorTableMetadata.Column("delta_record_count", PangrovaType.BIGINT),
-                new ConnectorTableMetadata.Column("changelog_record_count", PangrovaType.BIGINT),
-                new ConnectorTableMetadata.Column("watermark", PangrovaType.BIGINT),
-                new ConnectorTableMetadata.Column("next_row_id", PangrovaType.BIGINT));
+        return PaimonTypeMapper.toPangrovaColumns(SnapshotsTable.TABLE_TYPE);
     }
 }

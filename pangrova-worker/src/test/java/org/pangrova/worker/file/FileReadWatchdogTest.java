@@ -3,6 +3,7 @@ package org.pangrova.worker.file;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -23,10 +24,10 @@ class FileReadWatchdogTest {
         var alarm = new ManualFileReadAlarm();
         var entered = new CountDownLatch(1);
         var aborted = new CountDownLatch(1);
-        var closes = new AtomicInteger();
-        var aborts = new AtomicInteger();
+        var transportEvents = new CopyOnWriteArrayList<String>();
         var body = new InputStream() {
             @Override public int read() throws IOException {
+                transportEvents.add("read");
                 entered.countDown();
                 try {
                     if (!aborted.await(5, TimeUnit.SECONDS)) throw new IOException("Abort did not release read");
@@ -36,11 +37,11 @@ class FileReadWatchdogTest {
                 }
                 throw new IOException("Socket aborted");
             }
-            @Override public void close() { closes.incrementAndGet(); }
+            @Override public void close() { transportEvents.add("close"); }
         };
         var response = new ResponseInputStream<>(GetObjectResponse.builder().contentLength(1L).eTag("etag").contentRange("bytes 0-0/1").build(),
                 AbortableInputStream.create(body, () -> {
-                    aborts.incrementAndGet();
+                    transportEvents.add("abort");
                     aborted.countDown();
                 }));
         var client = new software.amazon.awssdk.services.s3.S3Client() {
@@ -68,13 +69,12 @@ class FileReadWatchdogTest {
             assertThatThrownBy(() -> result.get(5, TimeUnit.SECONDS))
                     .isInstanceOf(ExecutionException.class).cause()
                     .isInstanceOf(IOException.class).hasMessageContaining("expired");
-            assertThat(aborts.get()).isEqualTo(1);
-            assertThat(closes.get()).isZero();
         } finally {
             aborted.countDown();
             reader.shutdownNow();
             assertThat(reader.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
+        assertThat(transportEvents).containsExactly("read", "abort", "close");
     }
 
     @Test

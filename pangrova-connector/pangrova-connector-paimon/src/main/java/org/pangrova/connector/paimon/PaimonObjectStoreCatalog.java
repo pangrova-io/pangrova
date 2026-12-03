@@ -72,7 +72,7 @@ final class PaimonObjectStoreCatalog {
     static ObjectLocation route(Map<String, String> config) {
         String warehouse = require(config, "warehouse");
         URI root = CatalogObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse);
-        if (!"filesystem".equals(config.getOrDefault("metastore", "filesystem"))
+        if (!java.util.Set.of("filesystem", "pangrova").contains(config.getOrDefault("metastore", "filesystem"))
                 || config.keySet().stream().anyMatch(PaimonObjectStoreCatalog::alternateStorage)) {
             throw new IllegalArgumentException(
                     "Scoped object metadata requires the filesystem catalog and native storage authority");

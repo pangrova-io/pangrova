@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.api.enums.FileGranularity;
 import com.github.benmanes.caffeine.cache.Cache;
@@ -55,6 +56,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
 
     private final String catalogName;
     private final Catalog catalog;
+    private final IcebergAcceptedReads acceptedReads;
     private final QuerySnapshotRegistry snapshotRegistry;
     private final IcebergTaskToSplit taskToSplit;
 
@@ -76,6 +78,8 @@ public class IcebergSplitManager implements ConnectorSplitManager {
     public IcebergSplitManager(String catalogName, Catalog catalog,
                               IcebergExpressionToSubstrait expressionConverter,
                               QuerySnapshotRegistry snapshotRegistry) {
+        this.acceptedReads = snapshotRegistry instanceof IcebergMetadata metadata
+                ? metadata.acceptedReads : IcebergAcceptedReads.NONE;
         this.catalogName = catalogName;
         this.catalog = catalog;
         this.snapshotRegistry = snapshotRegistry;
@@ -124,6 +128,25 @@ public class IcebergSplitManager implements ConnectorSplitManager {
                     system.metadataLength())));
         }
         IcebergTableHandle icebergTable = (IcebergTableHandle) table;
+        var accepted = acceptedReads.lookup(session, icebergTable);
+        if (accepted.isPresent()) {
+            var selected = accepted.get();
+            if (icebergTable.snapshotId().isEmpty() && snapshotRegistry != null) {
+                String queryId = session.getProperties().get("queryId");
+                var pinned = queryId == null ? java.util.Optional.<Long>empty()
+                        : snapshotRegistry.getPinnedSnapshot(queryId, icebergTable.schemaName(),
+                            icebergTable.tableName());
+                if (pinned.isPresent() && pinned.get() != selected.snapshot()) {
+                    icebergTable = icebergTable.withSnapshotId(pinned.get());
+                    selected = acceptedReads.lookup(session, icebergTable).orElseThrow();
+                }
+            }
+            if (snapshotRegistry != null && session.getProperties().containsKey("queryId")) {
+                snapshotRegistry.pinSnapshotForQuery(session.getProperties().get("queryId"),
+                        icebergTable.schemaName(), icebergTable.tableName(), selected.snapshot());
+            }
+            return acceptedSplits(selected, icebergTable, null, constraint, null);
+        }
         Table icebergSdkTable = resolveTable(icebergTable);
         IcebergReadBinder.validateSelected(icebergSdkTable, icebergTable);
         return planBoundSplits(session, icebergTable, icebergSdkTable, constraint, null);
@@ -139,9 +162,25 @@ public class IcebergSplitManager implements ConnectorSplitManager {
             return ConnectorSplitManager.super.getBoundSplits(
                     transaction, session, metadata, binding, dynamicFilter, constraint, budget);
         }
+        var accepted = acceptedReads.lookup(session, handle);
+        if (accepted.isPresent()) return acceptedSplits(accepted.get(), handle, binding, constraint, budget);
         Table table = IcebergCatalogTables.resolveTable(catalog, handle);
         IcebergReadBinder.validate(table, handle, binding);
         return planBoundSplits(session, handle, table, constraint, budget);
+    }
+
+    private ConnectorSplitSource acceptedSplits(RetainedIcebergSnapshot selected,
+            IcebergTableHandle handle, ConnectorReadSelection binding, Constraint constraint,
+            SplitPlanningBudget budget) {
+        if (IcebergTableHandle.READ_MODE_INCREMENTAL.equals(handle.readMode())) {
+            throw new UnsupportedOperationException("Retained Iceberg publication needs one snapshot");
+        }
+        return acceptedReads.withTable(selected, table -> {
+            if (binding != null) IcebergReadBinder.validate(table, handle, binding);
+            else IcebergReadBinder.validateSelected(table, handle);
+            return ConnectorSplitSource.fixed(
+                    IcebergRetainedFileScan.plan(selected, table, handle, constraint, budget));
+        });
     }
 
     private ConnectorSplitSource planBoundSplits(ConnectorSession session, IcebergTableHandle handle,
@@ -391,7 +430,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
         }
     }
 
-    private TableScan applyConstraintFilter(TableScan scan, Constraint constraint) {
+    static TableScan applyConstraintFilter(TableScan scan, Constraint constraint) {
         try {
             Expression combined = IcebergConstraintExpressions.fromConstraint(constraint, scan.schema());
             if (combined == null) {

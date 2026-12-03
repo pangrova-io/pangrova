@@ -273,7 +273,7 @@ TEST(ParquetRangeScanTest, PhysicalLocatorsSurviveProjectionOrderRangesAndDelete
   ASSERT_LT(boundary, size);
 
   auto read = [&](const sdk::RowTypePtr& projection, int64_t start, int64_t length,
-                  uint64_t batchRows, bool filter) {
+                  uint64_t batchRows, bool filter, std::shared_ptr<const split::RetrievalCandidateRows> candidates = {}) {
     PangrovaVeloxDataSource source(pool.get(), projection, data->rowType());
     source.setReadBudget(std::make_shared<resource::TaskObjectReadBudget>(
         std::numeric_limits<uint64_t>::max()));
@@ -284,6 +284,7 @@ TEST(ParquetRangeScanTest, PhysicalLocatorsSurviveProjectionOrderRangesAndDelete
     split::SplitConfig split;
     split.file_path = path;
     split.file_format = split::FileFormatType::PARQUET;
+    split.retrieval_candidates = std::move(candidates);
     split.start_offset = start;
     split.length = length;
     split.iceberg.emplace().delete_files.push_back({
@@ -341,6 +342,14 @@ TEST(ParquetRangeScanTest, PhysicalLocatorsSurviveProjectionOrderRangesAndDelete
     const auto right = read(projection, boundary, size - boundary, 2, false);
     adjacent.insert(adjacent.end(), right.begin(), right.end());
     EXPECT_EQ(adjacent, visible);
+
+    const auto candidates = std::make_shared<const split::RetrievalCandidateRows>(std::vector<uint64_t>{0, 5});
+    const auto selected = read(projection, 0, size, 4, false, candidates);
+    EXPECT_EQ(selected, expected(projection, {0, 5}));
+    auto ranged = read(projection, 0, boundary, 1, false, candidates);
+    const auto last = read(projection, boundary, size - boundary, 1, false, candidates);
+    ranged.insert(ranged.end(), last.begin(), last.end());
+    EXPECT_EQ(ranged, selected);
     if (projection->containsChild("id")) {
       EXPECT_EQ(read(projection, 0, size, 4, true), expected(projection, {0, 2, 3}));
     }

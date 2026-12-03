@@ -72,8 +72,8 @@ read/write and lifecycle qualification on its actual provider.
 
 | Table format | AWS S3 and certified S3-compatible stores | Alibaba Cloud OSS |
 | --- | --- | --- |
-| Iceberg | Published Apache Iceberg 1.12.0, scoped JDBC and official S3FileIO. Private original Worker JVM append/whole-table overwrite receipts, retained historical reads, exact acceptance/replay and same-database pointer CAS pass PostgreSQL and actual AWS SDK 2.54.17 against a local versioned S3 HTTPS fixture. Unknown original writes remain held. Native S3 exists; real cloud and packaged lifecycle acceptance remain open. Hadoop/REST object warehouses and vended credentials are separate. | Published Apache Iceberg 1.12.0; scoped official metadata FileIO and the shared OSS Java V2 provider use explicit V4 and region. Private coordinator publication and original issued Worker JVM append/whole-table overwrite receipts pass PostgreSQL and the actual OSS Java V2 SDK against a local versioned HTTPS fixture, including gzip metadata, exact historical reads, rollback/replay and an unknown original write held without publication. Arbitrary mutation, public Native admission, real cloud and reclamation remain gated. |
-| Paimon | Official Paimon 2.1.1 and shared filesystem FileIO. Private catalog CAS, original Worker JVM append receipts, immutable membership and historical reads pass PostgreSQL and the actual AWS SDK 2.54.17 against a local versioned S3 HTTPS fixture. Native S3 exists; public object-storage catalog admission, real cloud and distributed commit/drain qualification remain open. | Official Paimon 2.1.1 and shared OSS Java V2 provider pass actual V4 SDK/TLS and PostgreSQL integration for partitioned append, immutable receipts, historical reads and exact accepted replay; private unpartitioned JVM Worker Parquet issuance also passes original acknowledgement adoption, retained history and the same catalog CAS. Native scans, public catalog admission, real cloud and reclamation remain gated. |
+| Iceberg | Published Apache Iceberg 1.12.0, scoped JDBC and official S3FileIO. Private original Worker JVM append/whole-table overwrite receipts, retained historical reads, exact acceptance/replay and same-database pointer CAS pass PostgreSQL and actual AWS SDK 2.54.17 against a local versioned S3 HTTPS fixture. Unknown original writes remain held. Public historical SQL through the Coordinator, Worker and Velox reads whole Parquet files from their original S3 versions. PostgreSQL and versioned MinIO verify the selected rows after same-key replacements of the metadata and data. Delete files, index-assisted reads, real cloud and packaged lifecycle qualification remain open. Hadoop/REST object warehouses and vended credentials are separate. | Published Apache Iceberg 1.12.0; scoped official metadata FileIO and the shared OSS Java V2 provider use explicit V4 and region. Private coordinator publication and original issued Worker JVM append/whole-table overwrite receipts pass PostgreSQL and the actual OSS Java V2 SDK against a local versioned HTTPS fixture, including gzip metadata, exact historical reads, rollback/replay and an unknown original write held without publication. Arbitrary mutation, public Native admission, real cloud and reclamation remain gated. |
+| Paimon | Official Paimon 2.1.1 and shared filesystem FileIO. Private catalog CAS, original Worker JVM append receipts, immutable membership and historical reads pass PostgreSQL and the actual AWS SDK 2.54.17 against a local versioned S3 HTTPS fixture. The read-only `metastore=pangrova` route serves accepted main-branch append snapshots through Native S3. Real-cloud and distributed write qualification remain open. | Official Paimon 2.1.1 and shared OSS Java V2 provider pass actual V4 SDK/TLS and PostgreSQL integration for partitioned append, immutable receipts, historical reads and exact accepted replay; private unpartitioned JVM Worker Parquet issuance also passes original acknowledgement adoption, retained history and the same catalog CAS. Native scans, public catalog admission, real cloud and reclamation remain gated. |
 | Managed Lance | Scoped Native Rust SDK S3 storage and accepted snapshot publication components; independent upstream local SDK fixtures do not attest remote object receipts. End-to-end provider, exact retained membership and cleanup qualification remain open. | Independent Java JNI 0.39.0 has an upstream native OSS provider, not the pinned managed writer. Its OSS endpoint/virtual-host behavior is separate from Pangrova's exact versioned Native SPI. The pinned Rust 0.20.0 route still rejects OSS; public admission is disabled. |
 
 The Java provider/format integration evidence above uses an isolated versioned
@@ -136,8 +136,8 @@ issuing a write. The candidate does not provide mutable hint replacement,
 atomic rename, empty directory creation or destructive metadata cleanup. Its
 per-open version pin prevents a read from mixing object replacements but is
 not a durable historical table-version proof; retained metadata object
-membership and full commit/recovery qualification remain required. Both public
-Paimon object-storage routes remain gated.
+membership must come from the authoritative catalog. Enrolled S3 tables use
+that membership for reads. OSS and external filesystem catalogs remain gated.
 
 The private Paimon 2.1.1 catalog commit adapter accepts only a previously
 sealed main-branch append on an exclusively catalog-managed table. The SDK's
@@ -324,13 +324,13 @@ connector still rejects REST writes through that server.
 
 ### Paimon Connector (`connector: paimon`)
 
-The Paimon connector supports **filesystem** (default) and **REST** catalog modes.
+The Paimon connector supports filesystem (default), REST and catalog-managed S3 reads.
 
 #### Mode selection
 
 | Property | Type | Default | Description |
 |----------|------|---------|-------------|
-| `metastore` | string | `"filesystem"` | Catalog implementation: `filesystem` or `rest` |
+| `metastore` | string | `"filesystem"` | Catalog implementation (`filesystem`, `rest` or `pangrova`) |
 
 #### Filesystem mode properties
 
@@ -340,9 +340,11 @@ The Paimon connector supports **filesystem** (default) and **REST** catalog mode
 | `temp-dir` | string | `$TMPDIR/paimon-temp` | No | Temporary directory for Paimon I/O operations |
 
 Other properties are passed to Paimon Options for the admitted catalog mode.
-The public connector still rejects S3 and OSS object warehouses until scoped
-Native execution and the authoritative write/retention lifecycle are qualified.
-The private metadata discovery path is not a public connector mode.
+For read-only access to an enrolled S3 deployment, set `metastore=pangrova`,
+`warehouse=s3://<bucket>/<prefix>`, and the scoped `native.storage.s3.*`
+settings. Tables appear after their first accepted main-branch append. Both
+current and historical reads require the original object versions. Object
+warehouses in filesystem and REST mode, OSS, and public writes remain gated.
 
 With the official local `LocalFileIO`, `table$snapshots`, `table$schemas`, and
 `table$tags` also bound each SDK directory pass to 65,536 examined entries,

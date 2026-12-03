@@ -191,7 +191,7 @@ TEST(IcebergMetadataJsonReaderTest, ComputesCurrentSnapshotAncestry) {
   MetadataFile file(kMetadata);
   auto type = facebook::velox::ROW(
       {"made_current_at", "snapshot_id", "parent_id", "is_current_ancestor"},
-      {facebook::velox::BIGINT(), facebook::velox::BIGINT(),
+      {facebook::velox::TIMESTAMP(), facebook::velox::BIGINT(),
        facebook::velox::BIGINT(), facebook::velox::BOOLEAN()});
   IcebergMetadataJsonReader reader(file.path(), file.size(),
       split::SystemTableKind::ICEBERG_HISTORY, type, pool.get());
@@ -202,8 +202,39 @@ TEST(IcebergMetadataJsonReaderTest, ComputesCurrentSnapshotAncestry) {
   EXPECT_TRUE(ancestors->valueAt(0));
   EXPECT_FALSE(ancestors->valueAt(1));
   EXPECT_TRUE(ancestors->valueAt(2));
-  EXPECT_EQ(rows->childAt(0)->asFlatVector<int64_t>()->valueAt(2), 3000);
+  EXPECT_EQ(rows->childAt(0)->asFlatVector<facebook::velox::Timestamp>()->valueAt(2),
+      facebook::velox::Timestamp::fromMillis(3000));
   EXPECT_EQ(reader.next(10), nullptr);
+}
+
+TEST(IcebergMetadataJsonReaderTest, HistoryEndsAncestryAtExpiredParent) {
+  auto pool = pangrova::test::testLeafPool("ExpiredHistoryParent");
+  MetadataFile file(R"({"current-snapshot-id":2,
+    "snapshots":[{"snapshot-id":2,"parent-snapshot-id":1}],
+    "snapshot-log":[{"snapshot-id":1,"timestamp-ms":1001},{"snapshot-id":2,"timestamp-ms":2002}]})");
+  auto type = facebook::velox::ROW({"parent_id", "is_current_ancestor"},
+      {facebook::velox::BIGINT(), facebook::velox::BOOLEAN()});
+  IcebergMetadataJsonReader reader(file.path(), file.size(),
+      split::SystemTableKind::ICEBERG_HISTORY, type, pool.get());
+  auto rows = reader.next(2);
+  ASSERT_NE(rows, nullptr);
+  ASSERT_EQ(rows->size(), 2);
+  EXPECT_TRUE(rows->childAt(0)->isNullAt(0));
+  EXPECT_FALSE(rows->childAt(1)->asFlatVector<bool>()->valueAt(0));
+  EXPECT_EQ(rows->childAt(0)->asFlatVector<int64_t>()->valueAt(1), 1);
+  EXPECT_TRUE(rows->childAt(1)->asFlatVector<bool>()->valueAt(1));
+  EXPECT_EQ(reader.next(2), nullptr);
+}
+
+TEST(IcebergMetadataJsonReaderTest, HistoryRejectsMissingCurrentSnapshotAndCyclicAncestry) {
+  auto pool = pangrova::test::testLeafPool("InvalidHistoryAncestry");
+  auto type = facebook::velox::ROW({"snapshot_id"}, {facebook::velox::BIGINT()});
+  for (const auto& snapshots : {"[]", R"([{"snapshot-id":2,"parent-snapshot-id":2}])"}) {
+    MetadataFile file(std::string(R"({"current-snapshot-id":2,"snapshot-log":[],"snapshots":)")
+        + snapshots + "}");
+    EXPECT_THROW(IcebergMetadataJsonReader(file.path(), file.size(),
+        split::SystemTableKind::ICEBERG_HISTORY, type, pool.get()), std::runtime_error);
+  }
 }
 
 TEST(IcebergMetadataJsonReaderTest, RejectsChangedPinnedObjectLength) {

@@ -113,7 +113,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real JVM Worker Arrow SDK receipt, original V156 issuance and existing authoritative Paimon CAS, on OSS TLS. */
 @Isolated
-class PaimonIssuedWorkerIntegrationTest {
+public class PaimonIssuedWorkerIntegrationTest {
     private static final String HASH = "a".repeat(64);
     private static final String WORKER = "worker-1";
     @TempDir Path directory;
@@ -501,7 +501,7 @@ class PaimonIssuedWorkerIntegrationTest {
             builder.setAttempt(builder.getAttempt().toBuilder().setExecutionOwner(
                     ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
                             .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())));
-            builder.setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"));
+            builder.setSecurity(SecurityContext.newBuilder().setTenantId(plan.root().tenant()).setPrincipal("alice"));
             builder.setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
                     .setTargetTable("lake.db.docs").setWriteMode("INSERT").setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                     .setOutputBinding(binding)));
@@ -616,7 +616,7 @@ class PaimonIssuedWorkerIntegrationTest {
             List<CatalogObjectMembership.Receipt> members, ObjectLocation location, Path drafts, long limit) {
         try {
             return PaimonIssuedPageSink.open(issued.permit(), issued.handle(), plan.seed(), parent, members.iterator(),
-                    location, () -> ObjectStoreProviders.open(StorageType.OSS,
+                    location, () -> ObjectStoreProviders.open(location.profile().type(),
                             PaimonIssuedWorkerIntegrationTest.class.getClassLoader()), drafts, limit);
         } catch (Exception failure) {
             throw new IllegalStateException("Cannot open exact Paimon Worker", failure);
@@ -719,12 +719,66 @@ class PaimonIssuedWorkerIntegrationTest {
                         new WriteDeclarationSnapshot(table, HASH, HASH, false), List.of()))));
         long base = plan.snapshot() == 0 ? -1 : plan.snapshot();
         String id = owner.executionId();
-        var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(id, "tenant", "lake",
+        var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(id, plan.root().tenant(), "lake",
                 "db.docs", "INSERT", base, plan.outputWire(), "alice", auth, null), fragments);
         new JdbcWriteCommitJournal(db).recordIntent(new WriteCommitEntry(id, "lake", "db.docs",
-                WriteCommitState.PENDING, System.currentTimeMillis(), fragments, "INSERT", fingerprint, "tenant",
+                WriteCommitState.PENDING, System.currentTimeMillis(), fragments, "INSERT", fingerprint, plan.root().tenant(),
                 "alice", auth, base, plan.outputWire(), fingerprint, owner.ownerId(), owner.ownerIncarnation(),
                 owner.fencingToken(), null, null, null));
+    }
+
+    public record Published(PaimonRetainedPublication publication, String key) {
+        public List<Long> sdkRows(DataSource db) throws Exception {
+            var catalog = discover(db).open(publication.root().deployment());
+            var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sql-sdk-comparison");
+            catalog.pin(publication, owner);
+            var rows = new ArrayList<Long>();
+            try {
+                catalog.read(publication.reference(), owner, row -> rows.add(row.getLong("id")));
+            } finally {
+                catalog.revoke(publication, owner);
+            }
+            return rows.stream().sorted().toList();
+        }
+    }
+
+    /** Original JVM Worker Arrow/file acknowledgement through catalog adoption for a serving SQL reader. */
+    public static List<Published> publishForSql(DataSource db, SourceCatalogDeclaration declaration, String tenant,
+            Path drafts) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        new org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore(db)
+                .addUserToTenant(tenant, "alice", org.pangrova.security.api.enums.TenantRole.MEMBER);
+        PaimonInitialRegistrationFixture.grantCreate(db);
+        var catalog = discover(db).open(declaration.deployment());
+        var created = PaimonInitialRegistrationFixture.create(db, catalog, tenant,
+                "CREATE TABLE lake.db.docs (id BIGINT) WITH ('file.format'='parquet','manifest.merge-min-count'='1000')");
+        var properties = declaration.properties();
+        var location = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE, StorageType.S3,
+                created.root().scope().tableRoot(), properties.get("native.storage.s3.endpoint"),
+                properties.get("native.storage.s3.region"), Map.of("access-key-id", properties.get("native.storage.s3.access-key"),
+                        "secret-access-key", properties.get("native.storage.s3.secret-key")), Map.of("path-style-access", "true"));
+        var retained = new JdbcPaimonRetainedPublications(db);
+        var issuedFiles = new ArrayList<Published>();
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
+            var issuer = new Issuer(db, journal, catalog, false);
+            for (long value : List.of(7L, 9L)) {
+                var plan = catalog.planAppend(tenant, created.root().tableUuid());
+                var anchor = owner(db);
+                var issued = issuer.issue(plan, anchor, 0);
+                var parent = plan.snapshot() == 0 ? Optional.<PaimonAcceptedRequest>empty()
+                        : Optional.of(retained.taskParent(issued.admission()));
+                var members = parent.isPresent() ? retained.taskMembers(issued.admission(), 0, 256)
+                        : List.<CatalogObjectMembership.Receipt>of();
+                byte[] fragment = produce(issued, plan, parent, members, location, drafts, value);
+                finish(journal, anchor, issued, "FINISHED");
+                record(db, plan, anchor, List.of(fragment));
+                var accepted = catalog.appendIssued(anchor, created.root().tableUuid(), drafts);
+                var receipt = PaimonWorkerWriteReceipt.decode(fragment);
+                assertAdopted(db, issued, receipt);
+                issuedFiles.add(new Published(accepted, receipt.object().revision().objectKey()));
+            }
+        }
+        return List.copyOf(issuedFiles);
     }
 
     private static void assertArchived(DataSource db, Issued issued) throws Exception {

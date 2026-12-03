@@ -1,7 +1,6 @@
 package org.pangrova.connector.iceberg;
 
 import org.apache.iceberg.CatalogProperties;
-import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -20,7 +19,7 @@ import java.util.Map;
 import java.util.Objects;
 
 /** Private, retained-only local Iceberg SDK view. No current-object, write, delete or public catalog route. */
-final class IcebergRetainedFileIO implements FileIO, IcebergExactInputFile.LeaseSource {
+final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExactInputFile.LeaseSource {
     @Serial
     private static final long serialVersionUID = 1L;
 

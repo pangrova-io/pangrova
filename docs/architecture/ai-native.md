@@ -73,6 +73,12 @@ The shared building blocks are:
 | `ExecutionPolicy` | Completeness, retry, fallback, freshness, and approximation policy |
 | `TaskReport` | Attempt identity, output endpoint, coverage, artifacts, usage, and classified failure |
 
+For retrieval tasks, dispatch caps candidate bytes at the smaller of native
+memory and an explicit stage candidate-byte limit. If a candidate operator
+does not specify its own byte requirement, it shares that stage budget.
+Dispatch rejects combined requirements that exceed the admitted bytes or an
+explicit stage row limit.
+
 `SubmitTaskRequest` is only an encoded canonical `TaskRequest` envelope. The
 Worker validates it and forwards the exact bytes to Native. REST DTO fields do
 not mirror or reconstruct protocol state.
@@ -340,12 +346,24 @@ source shards
 Candidate rows carry stable row identity, score value, score direction, source
 identity, rank, snapshot, generation, and coverage metadata. `source_id` is an
 opaque identity; semantic type comes from the exact capability, not a string
-prefix.
+prefix. Value-field fusion compares the underlying text or binary bytes across
+flat, dictionary and constant inputs, including embedded zero bytes.
 
 RRF, calibrated linear fusion, cross-encoder reranking, and cascades are explicit
 typed operators. Score direction is never inferred from a field called
 `distance`. Tie ordering is deterministic from stable keys.
 
+During global RRF and linear fusion, the Velox operator's memory pool owns the
+encoded candidate keys and source IDs, candidate and input row arrays, source
+rank lists, aggregation hash table, and rank-selection workspace. The selected
+positions and scores refer back to their input rows. The input byte limit
+covers the larger of each loaded batch's flat estimate and retained buffer
+size, including backing buffers held by dictionary vectors. The merge enforces
+the bound input row count and charges retained batches and pool-aligned fusion
+allocations to both the operator limit and the task's shared candidate-byte
+grant. Concurrent tasks have separate grants. The operator checks task
+cancellation during input, sorting, fusion and output. After ranking it releases batches with no selected rows. It releases
+the remaining input references as their rows are copied into output batches.
 Candidate rows/bytes, rescore and task resources have bounded admitted contracts. Broader fusion, model reranking and reduction-tree behavior are target design unless the exact execution path is qualified; reserved provider-token fields are not active accounting guarantees.
 
 Retrieval follows the same boundary. SQL semantics live in the Substrait physical
@@ -450,9 +468,10 @@ A Dataset version is a logical retained source selection, not a training job.
 The existing SQL command name remains compatible, but new definitions choose
 an explicit read strategy. `SNAPSHOT` publishes retained logical metadata
 without an artifact warehouse or export job; ordinary authenticated query,
-Native execution and Flight deliver the selected source. The initial SNAPSHOT
-cohort is one retained Iceberg source and a proven deterministic projection or
-filter. It does not promise dense row ordinals, total rows, shuffle or resumable
+Native execution and Flight deliver the selected rows. Scalar SNAPSHOT reads
+require a proven deterministic projection or filter. Public multi-source
+SNAPSHOT definitions publish two to sixteen exact selections together and
+reopen each original source under its own retained owner. It does not promise dense row ordinals, total rows, shuffle or resumable
 split ordering. Managed Lance direct reads require the generic accepted-source
 execution-retirement proof before activation. External training/data loaders
 own their own sampling and checkpoint semantics.

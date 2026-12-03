@@ -20,6 +20,7 @@ import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance;
 import org.pangrova.connector.api.exception.ClusteringPublicationException;
@@ -375,7 +376,10 @@ public final class ControlledTableMaintenance {
         LeaseEntry held = acquired.orElseThrow();
         try (var ownership = new MaintenanceLeaseGuard(lease, held, leaseTtl)) {
             String versionBefore = observeVersion(metadata, session, handle);
-            run = policyService.beginRun(record, operation, mode, versionBefore, actor);
+            var admission = operation.isCompaction() ? ConnectorMaintenanceRun.admission(
+                    session.getProperties().getOrDefault("tenant_id", ""), held.holderId(), held.epoch())
+                    : Map.<String, String>of();
+            run = policyService.beginRun(record, operation, mode, versionBefore, actor, admission);
             List<TypedRow> rows;
             String versionAfter;
             boolean executionStarted = false;
@@ -386,7 +390,9 @@ public final class ControlledTableMaintenance {
                 ownership.requireHeld();
 
                 executionStarted = true;
-                rows = executeConnector(metadata, session, operation, connectorArguments);
+                var selectedRun = new ConnectorMaintenanceRun(record.tableId(), run.runId(), held.holderId(),
+                        held.epoch(), versionBefore);
+                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun);
                 versionAfter = observeVersionFresh(metadata, session, ref);
                 control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
                         operation.name());
@@ -568,10 +574,10 @@ public final class ControlledTableMaintenance {
     }
 
     private List<TypedRow> executeConnector(ConnectorMetadata metadata, ConnectorSession session,
-            MaintenanceOperation operation, Map<String, String> args) {
+            MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run) {
         List<TypedRow> rows;
         if (operation.isCompaction()) {
-            rows = metadata.executeProcedure(session, "compact", args);
+            rows = metadata.executeCompaction(session, args, run);
         } else if (operation.isOrphanCleanup()) {
             rows = metadata.executeProcedure(session, "remove_orphan_files", args);
         } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
