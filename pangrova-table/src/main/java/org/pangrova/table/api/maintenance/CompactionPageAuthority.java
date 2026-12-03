@@ -39,7 +39,7 @@ public interface CompactionPageAuthority {
     record Issued(CompactionPlanPage page, List<CompactionStage.Attempt> attempts) {
         public Issued {
             Objects.requireNonNull(page, "admitted page");
-            attempts = page.verifyIssued(attempts);
+            attempts = List.copyOf(page.verifyIssued(attempts));
         }
     }
 

@@ -53,6 +53,18 @@ class CompactionPageExecutionTest {
     }
 
     @Test
+    void issuanceOwnsAnImmutableCanonicalCopyOfProvidedAttempts() {
+        var page = new Fixture().pages.get(FIRST);
+        var first = new CompactionStage.Attempt(PLAN, page.groups().get(0), id("attempt-0"));
+        var second = new CompactionStage.Attempt(PLAN, page.groups().get(1), id("attempt-1"));
+        var supplied = new ArrayList<>(List.of(second, first));
+        var issued = new CompactionPageAuthority.Issued(page, supplied);
+
+        supplied.clear();
+        assertThat(issued.attempts()).containsExactly(first, second);
+    }
+
+    @Test
     void interruptedAdmissionRecoversOriginalAttemptsWithoutReplanning() {
         var fixture = new Fixture();
         fixture.failAfterIssue = true;
