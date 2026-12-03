@@ -108,6 +108,23 @@ std::pair<std::string_view, std::string_view> requireExactObjectLocation(
   }
   return {bucket, key};
 }
+void requireTypedArtifactRevision(const ArtifactStorageAuthority& authority, const ArtifactObject& object) {
+  if (!object.has_exact_revision()) return;
+  const auto& revision = object.exact_revision();
+  if (!authority.require_s3_version() || authority.exact_revision_scope_sha256().size() != 32
+      || !validExactObjectRevisionEnvelope(revision) || revision.provider() != ExactObjectRevisionRef::PROVIDER_S3
+      || revision.scope_sha256() != authority.exact_revision_scope_sha256()
+      || revision.version_id() != object.s3_version_id() || revision.size_bytes() != object.size_bytes()) {
+    throw std::invalid_argument("Typed artifact differs from its frozen S3 storage authority");
+  }
+  const auto [bucket, key] = requireExactObjectLocation(revision.provider(), object.opaque_uri(), false);
+  const auto [rootBucket, root] = requireExactObjectLocation(revision.provider(), authority.root_uri(), true);
+  if (bucket != rootBucket || root.empty() || key != revision.object_key()
+      || !key.starts_with(std::string(root) + "/")) {
+    throw std::invalid_argument("Typed artifact differs from its original generation root and key");
+  }
+}
+
 ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
   if ((source.profile == ExactObjectRouteProfile::OrdinarySource) != source.root_uri.empty()) {

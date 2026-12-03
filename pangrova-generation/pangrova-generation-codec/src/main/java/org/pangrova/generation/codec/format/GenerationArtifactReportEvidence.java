@@ -6,6 +6,7 @@ import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactWorkReport;
 import org.pangrova.protocol.v2.Checksum;
@@ -86,7 +87,7 @@ public final class GenerationArtifactReportEvidence {
         }
     }
 
-    /** The current wire projection retains the actual version string, but cannot invent a typed route receipt. */
+    /** Restore exactly the original report projection, including any typed provider receipt it carries. */
     public static GenerationOutput output(ArtifactObject object) {
         if (object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || object.getChecksum().getDigest().size() != 32) {
@@ -101,7 +102,8 @@ public final class GenerationArtifactReportEvidence {
         return new GenerationOutput(object.getObjectId(), object.getOpaqueUri(), object.getObjectRole(),
                 object.getSourceObjectId(), object.getOrdinal(), scope, object.getSizeBytes(), object.getRowCount(),
                 HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray()),
-                object.getEncryptionKeyRef(), object.getS3VersionId());
+                object.getEncryptionKeyRef(), object.getS3VersionId(),
+                ArtifactStorageAuthorityContract.decodeTypedRevision(object));
     }
 
     private static void requireExactReportIdentity(TaskReport report, Identity expected) {

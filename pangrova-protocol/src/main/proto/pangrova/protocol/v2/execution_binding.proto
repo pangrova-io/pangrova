@@ -73,6 +73,10 @@ message ArtifactObject {
   ArtifactObjectScope scope = 10;
   // Exact write-completion S3 version. Empty implies no proof for physical reclaim.
   string s3_version_id = 11;
+  // Original typed object receipt tied to the frozen storage authority. The
+  // currently admitted S3 cohort also carries the original S3 projection;
+  // an unqualified provider is not admitted by adding this transport field.
+  ExactObjectRevisionRef exact_revision = 12;
 }
 
 message ArtifactBinding {

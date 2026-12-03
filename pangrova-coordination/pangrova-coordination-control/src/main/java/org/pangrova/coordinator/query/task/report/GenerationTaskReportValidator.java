@@ -206,6 +206,7 @@ final class GenerationTaskReportValidator {
         String prefix = target.getStagingUri().endsWith("/")
                 ? target.getStagingUri() : target.getStagingUri() + "/";
         if (!hasValidOutputIdentity(object, prefix)
+                || (object.hasExactRevision() && !ordered)
                 || !hasValidOutputContent(object, target)
                 || !objectIds.add(object.getObjectId())
                 || !locations.add(object.getOpaqueUri())
@@ -243,6 +244,7 @@ final class GenerationTaskReportValidator {
 
     private static boolean validS3Version(ArtifactObject object, ArtifactWriteBinding target) {
         String version = object.getS3VersionId();
+        ArtifactStorageAuthorityContract.requireTypedRevision(target.getStorageAuthority(), object);
         if (target.hasStorageAuthority()) {
             var authority = target.getStorageAuthority();
             ArtifactStorageAuthorityContract.validate(authority);

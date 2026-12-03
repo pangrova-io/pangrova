@@ -14,6 +14,7 @@
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
@@ -80,6 +81,7 @@ void validate(const protocol::v2::TrainingReadDetail& read,
   for (int i = 0; i < read.object_ranges_size(); ++i) {
     const auto& range = read.object_ranges(i);
     const auto& object = range.object();
+    resource::requireTypedArtifactRevision(read.storage_authority(), object);
     const bool same_source = i > 0 && object.source_object_id() == current_source;
     require(range.has_object() && !unknown(range) && !unknown(object) &&
         !blank(object.object_id()) && object_ids.emplace(object.object_id()).second &&

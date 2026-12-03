@@ -4,6 +4,7 @@
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "capabilities/artifact/ArtifactCacheCompletionWait.h"
 #include "capabilities/artifact/ArtifactCacheBookkeeping.h"
+#include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -269,6 +270,13 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       object.s3_version_id().size() > 1024)) {
     throw std::invalid_argument("Versioned artifact read requires exact scoped storage authority");
   }
+  if (object.has_exact_revision()) {
+    protocol::v2::ArtifactStorageAuthority authority;
+    if (!authority.ParseFromString(storage_authority)) {
+      throw std::invalid_argument("Typed artifact requires its original storage authority");
+    }
+    resource::requireTypedArtifactRevision(authority, object);
+  }
   // Hold the actual task drain owner through local verification, waiting,
   // bounded backend reads, publication and failure cleanup. The nested range
   // operations alone charge payload bytes and count physical calls.
@@ -436,7 +444,8 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       std::optional<resource::ArtifactObjectRevision> original_revision;
       if (versioned) {
         original_revision.emplace(resource::ArtifactObjectProvider::S3,
-            object.opaque_uri(), object.s3_version_id(), object.size_bytes(), expected_digest);
+            object.opaque_uri(), object.has_exact_revision() ? object.exact_revision().version_id()
+                : object.s3_version_id(), object.size_bytes(), expected_digest);
         versioned_storage = resource::openScopedArtifactStorage(
             resource::ArtifactObjectProvider::S3, storage_binding);
       } else {

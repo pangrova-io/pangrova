@@ -44,6 +44,12 @@ bool boundedExactObjectField(std::string_view value, std::size_t maximum);
 // Common version-envelope shape shared by exact source and artifact routes.
 // Object key/root membership and task admission remain separately verified.
 bool validExactObjectRevisionEnvelope(const protocol::v2::ExactObjectRevisionRef& receipt);
+// The artifact wire retains the original typed S3 receipt under the already
+// admitted generation owner. Missing typed fields retain the historical wire;
+// this contract does not admit other providers.
+void requireTypedArtifactRevision(const protocol::v2::ArtifactStorageAuthority& authority,
+    const protocol::v2::ArtifactObject& object);
+
 std::string_view exactObjectProviderName(protocol::v2::ExactObjectRevisionRef::Provider provider);
 
 // Views point into the supplied URI, which must outlive their use.

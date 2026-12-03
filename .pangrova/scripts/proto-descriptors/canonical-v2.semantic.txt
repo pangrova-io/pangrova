@@ -2515,6 +2515,7 @@ file {
     field { name: "ordinal" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "ordinal" }
     field { name: "scope" number: 10 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ArtifactObjectScope" json_name: "scope" }
     field { name: "s3_version_id" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "s3VersionId" }
+    field { name: "exact_revision" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "exactRevision" }
   }
   message_type {
     name: "ArtifactBinding"

@@ -42,6 +42,30 @@ TEST(ExactObjectRouteTest, ReadsTheCanonicalJavaArtifactRevisionWire) {
   }
 }
 
+TEST(ExactObjectRouteTest, RetainsOriginalTypedArtifactAndLegacyProjectionForTheSameScope) {
+  ArtifactStorageAuthority authority;
+  authority.set_require_s3_version(true);
+  authority.set_root_uri("s3://bucket/warehouse/generation-001");
+  authority.set_exact_revision_scope_sha256(fixture::unhex(
+      "b034da842a56d333281d7937bdbb7a0928b52484d03ba16c4b0017d1dc114cae"));
+  ArtifactObject original;
+  original.set_opaque_uri("s3://bucket/warehouse/generation-001/artifact.bin");
+  original.set_s3_version_id("original");
+  original.set_size_bytes(17);
+  EXPECT_NO_THROW(requireTypedArtifactRevision(authority, original));
+  auto* receipt = original.mutable_exact_revision();
+  receipt->set_provider(ExactObjectRevisionRef::PROVIDER_S3);
+  receipt->set_scope_sha256(authority.exact_revision_scope_sha256());
+  receipt->set_object_key("warehouse/generation-001/artifact.bin");
+  receipt->set_version_id("original");
+  receipt->set_size_bytes(17);
+  ArtifactObject restored;
+  ASSERT_TRUE(restored.ParseFromString(original.SerializeAsString()));
+  ASSERT_TRUE(restored.has_exact_revision());
+  EXPECT_EQ(restored.exact_revision().SerializeAsString(), receipt->SerializeAsString());
+  EXPECT_NO_THROW(requireTypedArtifactRevision(authority, restored));
+}
+
 // Independent canonical eleven-field framing with the artifact-generation-v2
 // profile. This is identity arithmetic, not a provider or publication grant.
 TEST(ExactObjectRouteTest, PreservesArtifactRootIdentityAcrossQualifiedAddressingModes) {
