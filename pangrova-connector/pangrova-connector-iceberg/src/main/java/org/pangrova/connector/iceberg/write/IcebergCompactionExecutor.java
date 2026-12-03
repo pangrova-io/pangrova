@@ -19,11 +19,8 @@ import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
-import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.io.DataWriter;
-import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.puffin.Puffin;
 import org.apache.iceberg.puffin.PuffinReader;
@@ -392,7 +389,7 @@ public final class IcebergCompactionExecutor {
             Set<DataFile> oldDataFiles, Set<DataFile> newDataFiles) {
         var sample = group.fileScanTasks().get(0);
         var schema = table.schema();
-        try (var output = new RollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
+        try (var output = new IcebergRollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
                 targetFileSizeBytes, SortOrder.unsorted(), "")) {
             for (var task : group.fileScanTasks()) {
                 long rows = scanSurvivingRows(table, schema, task, Set.of(),
@@ -405,69 +402,6 @@ public final class IcebergCompactionExecutor {
             newDataFiles.addAll(output.finish());
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to finish streamed compacted data files", failure);
-        }
-    }
-
-    /** Local rolling SDK output; only successful close yields a file descriptor. */
-    private static final class RollingDataFiles implements AutoCloseable {
-        private final Table table;
-        private final Schema schema;
-        private final PartitionSpec spec;
-        private final org.apache.iceberg.StructLike partition;
-        private final long targetBytes;
-        private final SortOrder order;
-        private final String filePrefix;
-        private final List<DataFile> files = new ArrayList<>();
-        private DataWriter<Record> current;
-
-        private RollingDataFiles(Table table, Schema schema, PartitionSpec spec,
-                org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String filePrefix) {
-            this.table = table;
-            this.schema = schema;
-            this.spec = spec;
-            this.partition = partition;
-            this.targetBytes = targetBytes;
-            this.order = order;
-            this.filePrefix = filePrefix;
-        }
-
-        private void write(Record row) {
-            try {
-                if (current == null) {
-                    current = newWriter(table, schema, spec, partition, order, filePrefix);
-                }
-                current.write(row);
-                if (current.length() >= targetBytes) {
-                    finishCurrent();
-                }
-            } catch (IOException failure) {
-                throw new UncheckedIOException("Failed to write streamed compacted row", failure);
-            }
-        }
-
-        private List<DataFile> finish() throws IOException {
-            finishCurrent();
-            return List.copyOf(files);
-        }
-
-        private void finishCurrent() throws IOException {
-            if (current != null) {
-                var writer = current;
-                writer.close();
-                current = null;
-                files.add(writer.toDataFile());
-            }
-        }
-
-        @Override
-        public void close() throws IOException {
-            // A failure does not publish a partial descriptor. Leave the owner
-            // available until close finishes; the reserved FileIO separately
-            // accounts for all original physical I/O and uncertain receipts.
-            if (current != null) {
-                current.close();
-                current = null;
-            }
         }
     }
 
@@ -701,7 +635,7 @@ public final class IcebergCompactionExecutor {
             Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, List<Record> rows,
             long targetFileSizeBytes, SortOrder order, String filePrefix) {
-        try (var output = new RollingDataFiles(table, schema, spec, partition, targetFileSizeBytes, order,
+        try (var output = new IcebergRollingDataFiles(table, schema, spec, partition, targetFileSizeBytes, order,
                 filePrefix)) {
             for (Record row : rows) {
                 output.write(row);
@@ -710,21 +644,6 @@ public final class IcebergCompactionExecutor {
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to write compacted data files", failure);
         }
-    }
-
-    private static DataWriter<Record> newWriter(Table table, Schema schema,
-            PartitionSpec spec, org.apache.iceberg.StructLike partition, SortOrder order, String filePrefix)
-            throws IOException {
-        String path = table.location() + "/data/" + filePrefix + UUID.randomUUID() + ".parquet";
-        OutputFile outputFile = table.io().newOutputFile(path);
-        return Parquet.writeData(outputFile)
-                .schema(schema)
-                .withSpec(spec)
-                .withPartition(partition)
-                .withSortOrder(order)
-                .createWriterFunc(GenericParquetWriter::create)
-                .overwrite()
-                .build();
     }
 
     private static void commitRewrite(

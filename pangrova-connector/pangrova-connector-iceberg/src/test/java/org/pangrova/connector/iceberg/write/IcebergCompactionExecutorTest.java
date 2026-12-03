@@ -149,6 +149,56 @@ class IcebergCompactionExecutorTest {
         }
     }
 
+    @Test
+    void stagesOnePlainGroupWithoutPublishingAndSeparatelyCommitsExactOutput() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "plain_group_stage");
+        var table = catalog.createTable(id, TEST_SCHEMA, PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(),
+                Map.of("format-version", "2"));
+        writePartitionFile(table, "blue", 4);
+        writePartitionFile(table, "blue", 3);
+        writePartitionFile(table, "red", 1);
+        long snapshot = table.currentSnapshot().snapshotId();
+        long sequence = table.currentSnapshot().sequenceNumber();
+        List<FileScanTask> input = new ArrayList<>();
+        var blue = org.apache.iceberg.expressions.Expressions.equal("name", "blue");
+        try (var tasks = table.newScan().useSnapshot(snapshot).filter(blue).planFiles()) {
+            tasks.forEach(input::add);
+        }
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var unusedDiscard = new java.util.concurrent.atomic.AtomicBoolean();
+        UUID attempt = UUID.randomUUID();
+        var limits = new IcebergCompactionDataStage.Limits(2, 4L * 1024 * 1024,
+                1, 4L * 1024 * 1024, 2L * 1024 * 1024);
+        IcebergCompactionDataStage.Result result;
+        try (var stage = new IcebergCompactionDataStage(table, snapshot, input, attempt, limits,
+                () -> unusedDiscard.set(true))) {
+            result = stage.execute(attempts::incrementAndGet);
+        }
+        assertThat(attempts.get()).isGreaterThan(3);
+        assertThat(unusedDiscard).isFalse();
+        assertThat(result.inputRows()).isEqualTo(2L);
+        assertThat(result.files()).singleElement().satisfies(file -> {
+            assertThat(file.path().toString()).contains("/data/compact-" + attempt + "-");
+            assertThat(file.recordCount()).isEqualTo(2L);
+            assertThat(table.io().newInputFile(file.path().toString()).getLength()).isEqualTo(file.fileSizeInBytes());
+        });
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id")).containsExactlyInAnyOrder(4L, 3L, 1L);
+        var oldFiles = input.stream().map(FileScanTask::file).collect(java.util.stream.Collectors.toSet());
+        table.newRewrite().validateFromSnapshot(snapshot).dataSequenceNumber(sequence)
+                .rewriteFiles(oldFiles, new java.util.HashSet<>(result.files())).commit();
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(snapshot);
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id")).containsExactlyInAnyOrder(4L, 3L, 1L);
+        try (var files = table.newScan().useSnapshot(snapshot).planFiles()) {
+            assertThat(files).hasSize(3);
+        }
+        try (var files = table.newScan().planFiles()) {
+            assertThat(files).hasSize(2);
+        }
+    }
+
     private static void writePartitionFile(Table table, String name, long id) throws IOException {
         var partition = new org.apache.iceberg.PartitionKey(table.spec(), table.schema());
         var row = GenericRecord.create(table.schema());
