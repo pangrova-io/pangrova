@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.feature;
 
 import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
@@ -30,6 +31,7 @@ import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -60,8 +62,39 @@ public final class DatasetStableScanPlan {
         }
     }
 
-    /** Original Native descriptor travels unchanged, including its admitted revision and publication root. */
-    public record Member(String id, String descriptorSha256, DataSplit descriptor) {}
+    /** Owns the canonical Native descriptor bytes, including its admitted revision and publication root. */
+    public static final class Member {
+        private final String id;
+        private final String descriptorSha256;
+        private final byte[] descriptorBytes;
+
+        private Member(String id, byte[] descriptorBytes) {
+            this.id = id;
+            this.descriptorBytes = descriptorBytes.clone();
+            descriptorSha256 = Sha256Digests.sha256Hex(this.descriptorBytes);
+        }
+
+        public String id() { return id; }
+
+        public String descriptorSha256() { return descriptorSha256; }
+
+        /** Never expose the retained byte buffer or a shared generated protobuf object. */
+        public DataSplit descriptor() {
+            try {
+                return DataSplit.parseFrom(descriptorBytes.clone());
+            } catch (InvalidProtocolBufferException malformed) {
+                throw new IllegalStateException("Invalid canonical stable split descriptor", malformed);
+            }
+        }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof Member member && id.equals(member.id)
+                    && descriptorSha256.equals(member.descriptorSha256)
+                    && Arrays.equals(descriptorBytes, member.descriptorBytes);
+        }
+
+        @Override public int hashCode() { return Objects.hash(id, descriptorSha256); }
+    }
 
     private final String sha256;
     private final List<Member> members;
@@ -174,7 +207,7 @@ public final class DatasetStableScanPlan {
                 throw new IllegalArgumentException("Stable split scope differs or repeats an object");
             }
             bytes += size;
-            var member = new Member(split.getSplitId(), descriptorDigest(split), split);
+            var member = new Member(split.getSplitId(), canonicalDescriptorBytes(split));
             if (members.putIfAbsent(member.id(), member) != null) {
                 throw new IllegalArgumentException("Stable scan repeats a split identity");
             }
@@ -200,7 +233,7 @@ public final class DatasetStableScanPlan {
         }
     }
 
-    private static String descriptorDigest(DataSplit split) {
+    private static byte[] canonicalDescriptorBytes(DataSplit split) {
         byte[] encoded = new byte[split.getSerializedSize()];
         var output = CodedOutputStream.newInstance(encoded);
         output.useDeterministicSerialization();
@@ -210,7 +243,7 @@ public final class DatasetStableScanPlan {
         } catch (IOException failure) {
             throw new UncheckedIOException(failure);
         }
-        return Sha256Digests.sha256Hex(encoded);
+        return encoded;
     }
 
     private static void frame(MessageDigest digest, String value) {

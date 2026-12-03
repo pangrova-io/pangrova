@@ -85,6 +85,13 @@ class DatasetPhysicalSplitPlanTest {
         assertThat(ordered.members()).extracting(DatasetStableScanPlan.Member::id).isSorted();
         assertThat(ordered.members()).extracting(DatasetStableScanPlan.Member::descriptor)
                 .containsExactlyInAnyOrder(first, second);
+        for (var member : ordered.members()) {
+            var decoded = member.descriptor();
+            assertThat(member.descriptor()).isEqualTo(decoded).isNotSameAs(decoded);
+            assertThat(member.descriptorSha256()).isEqualTo(
+                    reordered.members().stream().filter(other -> other.id().equals(member.id()))
+                            .findFirst().orElseThrow().descriptorSha256());
+        }
         assertThat(DatasetStableScanPlan.fromAcceptedSplits(context, List.of()).members()).isEmpty();
         assertThatThrownBy(() -> DatasetStableScanPlan.fromAcceptedSplits(context, List.of(first, first)))
                 .hasMessageContaining("repeats");
