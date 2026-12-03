@@ -1,6 +1,16 @@
 // Native callback fixture links only in the explicitly requested existing
 // proof target. The ordinary SDK graph has no C++ fixture dependency.
 fn main() {
+    // The shared Native sources select optional code only in the actual
+    // owning modern SDK feature graph, not in the legacy production crate.
+    println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_semantic_output)");
+    println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_local_stage_output)");
+    if std::env::var_os("CARGO_FEATURE_SNAPSHOT_READER").is_some() {
+        println!("cargo:rustc-cfg=pangrova_sdk_semantic_output");
+    }
+    if std::env::var_os("CARGO_FEATURE_STAGED_WRITER").is_some() {
+        println!("cargo:rustc-cfg=pangrova_sdk_local_stage_output");
+    }
     println!("cargo:rerun-if-env-changed=PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS");
     if std::env::var_os("CARGO_FEATURE_NATIVE_OWNER_FIXTURES").is_none() {
         return;

@@ -3,6 +3,11 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    // These shared sources are compiled by both SDK crates. Declare their
+    // owner markers for rustc's checked cfg vocabulary, but the legacy crate
+    // never selects the modern reader/writer implementations.
+    println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_semantic_output)");
+    println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_local_stage_output)");
     let crate_root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest root"));
     let protocol = crate_root.join("../../pangrova-protocol/src/main/proto");
     let imports = crate_root.join("../../pangrova-protocol/src/main/proto-imports");

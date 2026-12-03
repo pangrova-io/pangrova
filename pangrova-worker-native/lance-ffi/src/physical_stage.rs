@@ -1,10 +1,16 @@
 //! Private, bounded file staging. Only the final storage PUT creates the allocated object.
 use std::fmt::{Display, Formatter};
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(pangrova_sdk_local_stage_output)]
+use std::{
+    fs::OpenOptions,
+    io::{self, Write},
+    sync::Mutex,
+};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -26,6 +32,7 @@ pub(crate) struct FileStage {
     opened: Arc<AtomicBool>,
     object: Path,
     limit: u64,
+    #[cfg(pangrova_sdk_local_stage_output)]
     local_digest: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
@@ -63,6 +70,7 @@ impl FileStage {
             opened: Arc::new(AtomicBool::new(false)),
             object,
             limit: spill_bytes,
+            #[cfg(pangrova_sdk_local_stage_output)]
             local_digest: Arc::new(Mutex::new(None)),
         })
     }
@@ -83,6 +91,7 @@ impl FileStage {
     /// Open the same private stage through one explicitly owned local sink.
     /// It shares the existing write-before ledger and single-open ownership
     /// with both SDK ObjectStore representations.
+    #[cfg(pangrova_sdk_local_stage_output)]
     pub(crate) fn open_local_output(&self) -> io::Result<LocalStageOutput> {
         if self.opened.swap(true, Ordering::AcqRel) {
             return Err(io::Error::other("Physical stage may only be written once"));
@@ -103,6 +112,7 @@ impl FileStage {
 
     /// One-pass digest of bytes actually completed by the local writer. It is
     /// not the later provider's exact object receipt or publication evidence.
+    #[cfg(pangrova_sdk_local_stage_output)]
     pub(crate) fn closed_local_digest(&self) -> io::Result<[u8; 32]> {
         let digest = *self.local_digest
             .lock()
@@ -177,6 +187,7 @@ impl Drop for FileStage {
 
 /// Local spill output whose writes complete on the calling staging thread.
 /// No multipart upload, detached operation or second allocation is created.
+#[cfg(pangrova_sdk_local_stage_output)]
 pub(crate) struct LocalStageOutput {
     file: Option<File>,
     quota: Arc<Quota>,
@@ -186,6 +197,7 @@ pub(crate) struct LocalStageOutput {
     closed_digest: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
+#[cfg(pangrova_sdk_local_stage_output)]
 impl LocalStageOutput {
     pub(crate) fn position(&self) -> u64 {
         self.position

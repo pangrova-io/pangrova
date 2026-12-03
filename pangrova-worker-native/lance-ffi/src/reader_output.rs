@@ -27,6 +27,7 @@ pub(crate) fn next_nonempty<E>(
 /// semantic identities require the actual RecordBatch schema on the wire.
 enum SchemaExport {
     Physical,
+    #[cfg(any(test, pangrova_sdk_semantic_output))]
     Semantic,
 }
 
@@ -86,6 +87,7 @@ impl ReadProgress {
         self.emit_with_schema(batch, SchemaExport::Physical)
     }
 
+    #[cfg(any(test, pangrova_sdk_semantic_output))]
     pub(crate) fn emit_semantic(&mut self, batch: RecordBatch) -> Result<ExportedBatch, String> {
         self.emit_with_schema(batch, SchemaExport::Semantic)
     }
@@ -104,6 +106,7 @@ impl ReadProgress {
         let pair = match schema_export {
             SchemaExport::Physical => ffi::to_ffi(&StructArray::from(batch).into_data())
                 .map_err(|error| format!("Arrow FFI export error: {error}"))?,
+            #[cfg(any(test, pangrova_sdk_semantic_output))]
             SchemaExport::Semantic => {
                 // Export the actual schema once, rather than building then
                 // discarding the metadata-free StructArray root schema.
