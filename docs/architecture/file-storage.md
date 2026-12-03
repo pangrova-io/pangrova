@@ -30,7 +30,8 @@ confined to Native provider adapters.
 | `pangrova-filesystem-s3` | S3 transfer, publication, cancellation, owned clients and presigners | Filesystem API/Common plus S3 SDK |
 | `pangrova-filesystem-oss` | OSS governed FILE publication and isolated versioned object-transfer SPI | Filesystem API/Common plus OSS SDK; Native and cloud end-to-end qualification remains pending |
 | `pangrova-file` | Namespace definitions, grants, authorization, URL issuance, directory refresh and Worker HTTP client | Compiles against Filesystem and Security contracts. Jackson handles the signed descriptor in the implementation; the File API can be loaded on its own contract classpath. |
-| `pangrova-persistence-file-api` | File space/profile revision, directory attempts and COPY claim/admission ports | Control-plane contracts; no JDBC, backend SDK or Worker dependency |
+| `pangrova-persistence-file-api` | File space/profile revision, directory attempts, COPY claim/admission and Stage import job/evidence ports | File-only contracts; the evidence callback borrows a JDBC transaction, without Table, Workflow, backend SDK or Worker dependencies |
+| `pangrova-persistence-workflow-api` | Cross-domain operations, including Stage import current target and destination base selection | Composes File and Table contracts; no concrete provider dependency |
 | `pangrova-persistence-file-postgresql` | File PostgreSQL implementations | Implements File persistence contracts; Security authority gates are supplied by `pangrova-persistence-security-postgresql`; initialization remains in `pangrova-schema-migrations` |
 
 `pangrova-file` publishes a single artifact. Server composition supplies its Worker HTTP
@@ -281,6 +282,20 @@ generation and accepted lifecycle are proved. The generic multipart transfer SPI
 does not by itself supply this durable Native publication authority.
 
 ## Stage import retention foundation
+
+The application resolver `StageImportCurrentAuthority` belongs to
+Coordinator control's file-import domain. It selects the current subject,
+Stage/profile revision, destination table identity and managed FILE column
+through the existing application contracts; it does not own a JDBC connection.
+The file-persistence API exposes the Stage-specific transaction authority and
+current-selection ports. `JdbcStageImportStore` supplies its own existing
+transaction connection to `JdbcStageImportAuthority` in Workflow PostgreSQL,
+which verifies original issuance, prepared and joined receipts, accepted child
+publication and abort evidence on that same connection. The independent
+`JdbcStageImportBaseReader` captures the initial destination version when the
+application resolves a new submission. Server only composes these owners; the
+file store does not depend on the concrete workflow provider, and the general
+workflow API does not gain Stage-specific dependencies.
 
 A copy-to-managed import freezes explicit source paths with their exact provider
 version IDs, independently of ETags and checksums. The durable manifest owns

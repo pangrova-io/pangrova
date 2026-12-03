@@ -14,7 +14,7 @@ import io.substrait.proto.SortRel;
 import io.substrait.proto.Type;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
+import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
 import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.planner.api.enums.RetrievalScoreDirection;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;

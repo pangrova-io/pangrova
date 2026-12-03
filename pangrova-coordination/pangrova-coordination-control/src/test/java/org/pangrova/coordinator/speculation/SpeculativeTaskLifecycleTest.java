@@ -132,7 +132,7 @@ class SpeculativeTaskLifecycleTest {
                 new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", java.util.Map.of()), null, null);
         var transport = new Rec() {
             @Override public SubmitTaskRequest bindControlIdentity(SubmitTaskRequest request) {
-                return org.pangrova.execution.binding.TaskDispatchAuthority.bind(request, null, null);
+                return org.pangrova.execution.context.TaskDispatchAuthority.bind(request, null, null);
             }
         };
         var adapter = new CoordinatorSpeculativeAttemptDispatcher(transport, writes);

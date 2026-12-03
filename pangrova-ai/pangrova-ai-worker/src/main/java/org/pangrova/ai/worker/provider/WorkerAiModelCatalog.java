@@ -15,7 +15,7 @@ package org.pangrova.ai.worker.provider;
 
 import org.pangrova.ai.api.model.AiModelCatalog;
 import org.pangrova.ai.api.model.AiModelDescriptor;
-import org.pangrova.ai.control.config.AiModelConfigParser;
+import org.pangrova.ai.config.AiModelConfigParser;
 import org.pangrova.ai.worker.config.AiFunctionActivation;
 
 import java.util.List;

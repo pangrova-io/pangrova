@@ -1,7 +1,7 @@
 #include "PlanConversionTestFixture.h"
 #include "CanonicalTestPlan.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
-#include "GovernedPlanTestBindings.h"
+#include "GovernedOperatorTestInputs.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
 
 namespace pangrova::velox::test {

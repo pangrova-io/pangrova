@@ -5,7 +5,7 @@ import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
-import org.pangrova.streaming.maintenance.MaintenanceTableSource;
+import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 
 import java.util.Collection;
 import java.util.List;

@@ -24,13 +24,21 @@ class ObjectStoreAccessorFactoryLifecycleTest {
     @TempDir Path directory;
 
     @Test
-    void defaultFactorySelectsInstalledLocalAndS3Providers() {
+    void defaultFactorySelectsInstalledLocalS3AndOssProviders() {
         try (var factory = ObjectStoreAccessorFactory.discover()) {
             assertThat(factory.accessor(profile("local"))).isInstanceOf(LocalObjectStoreAccessor.class);
             var s3 = new StorageProfile("remote", StorageType.S3, "bucket", "landing", "", "us-east-1",
                     Map.of(), Map.of());
-            assertThat(factory.accessor(s3))
-                    .isInstanceOf(org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor.class);
+            var s3Accessor = factory.accessor(s3);
+            assertThat(s3Accessor.storageType()).isEqualTo(StorageType.S3);
+            assertThat(s3Accessor.supportsExactVersionReads()).isTrue();
+            var oss = new StorageProfile("oss", StorageType.OSS, "bucket", "landing",
+                    "https://localhost:1", "cn-hangzhou",
+                    Map.of("access-key-id", "test-id", "secret-access-key", "test-secret"),
+                    Map.of("path-style-access", "true"));
+            var ossAccessor = factory.accessor(oss);
+            assertThat(ossAccessor.storageType()).isEqualTo(StorageType.OSS);
+            assertThat(ossAccessor.supportsExactVersionReads()).isTrue();
         }
     }
 

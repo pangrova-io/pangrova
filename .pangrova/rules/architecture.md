@@ -50,7 +50,7 @@ the family directory.
 | `pangrova-batch` | — | Batch values, ownership contracts and the Arrow codec |
 | `pangrova-config` | — | Immutable YAML configuration |
 | `pangrova-function` | `api` | Scalar, aggregate and table function contracts |
-| `pangrova-execution` | `api`, `binding` | Task stage values; canonical task/split/lease binding |
+| `pangrova-execution` | `api`, `context` | Task stage values; canonical task, split, authority and lease context |
 | `pangrova-protocol` | — | Canonical v2 protobuf execution contracts, Substrait version validation, capability identities |
 | `pangrova-parser` | — | AST, diagnostics, ANTLR parsing, recovery and formatting (`.api` / `.core`) |
 | `pangrova-planner` | — | Calcite planning, optimization, fragmentation, Substrait conversion |
@@ -98,7 +98,9 @@ interop and wire contract. Share buffers with explicit ownership, preserve
 semantics in necessary conversions, and measure copy bytes and CPU per boundary
 before making performance claims. IPC, compression, TLS and network transport are
 not zero-copy. Private page payloads and unmeasured row upcalls are migration gaps,
-not compliant alternative paths.
+not compliant alternative paths. The client transport decodes Arrow results to
+bounded, type-erased client values and does not own engine Page serialization
+or directly import the engine Batch and Types artifacts.
 
 ### Native Targets
 
@@ -121,22 +123,41 @@ Protocol sources are generated from `pangrova-protocol`.
 
 | Component | Allowed dependencies |
 |---|---|
-| `jni/` | `command/`, execution resources, JVM callbacks |
+| `jni/` | `command/`, execution resources, JVM callbacks; `indexing/text/bm25/Bm25Scoring.h` for the dense scoring adapter |
 | `command/` | Protocol, execution, capabilities, Lance dataset commands |
 | `engine/velox/` | Velox, Arrow, Protobuf, `engine/columnar/`, capability/index/vector registries; the named seams below |
 | `engine/executor/` | `engine/{velox,memory,shuffle,result,observability,write,lance}/`; `capabilities/artifact/ArtifactWorkReportState.h` as task-local report state |
 | `engine/shuffle/` | Arrow Flight, `engine/velox/serde/` VectorSerde boundary, `engine/{columnar,memory,observability}/` |
 | `engine/memory/` | Velox memory, Arrow allocation, `engine/observability/`, JVM allocation upcall |
-| `engine/columnar/` | Arrow, `engine/memory/` |
+| `engine/columnar/` | Arrow, Protocol typed schemas, `engine/memory/` |
 | `engine/{merge,delete,split}/` | `engine/velox/connector/`, `engine/memory/` |
 | `engine/result/` | Arrow Flight, Velox output buffers, Protocol, `engine/{columnar,memory}/`, shuffle ticket-security APIs only |
 | `engine/observability/` | OpenTelemetry only; no business logic |
 | `engine/compat/` | Build-time platform/ABI adapters; never semantic or execution fallback |
 | `capabilities/` | Velox, Protocol, `engine/velox/`, `indexing/`, `vector/` |
-| `indexing/` | Velox, `engine/{observability,split}/`, `capabilities/artifact/` |
-| `vector/` | Arrow, `engine/{memory,velox}/`, `capabilities/artifact/` |
-| `udf/` | Velox, `command/resource/` handle registry, `engine/` |
-| `lance/` | Lance C FFI, Arrow, `engine/observability/`, `capabilities/` |
+| `indexing/` | Velox, `engine/{observability,resource,split}/` |
+| `vector/` | Arrow, `engine/{memory,resource,velox}/` |
+| `udf/` | Velox, JNI callback declarations, `engine/` |
+| `lance/` | Lance C FFI, Arrow, `engine/observability/`, `engine/velox/type/`, `engine/columnar/` |
+
+Canonical Substrait-to-Velox physical type projection belongs to
+`engine/velox/type/`; logical storage/Arrow validation belongs to
+`engine/columnar/`. Lance and the execution engine use these common contracts.
+The stricter AI/model FLOAT32 embedding validator remains capability-owned; it
+is not part of the storage or Lance type contract.
+
+The shared parsed-artifact cache belongs to `engine/resource/`: it owns the
+weighted in-memory quota and retained lease accounting for immutable parsed
+payloads, not the BM25 or ANN implementations or their artifact planning.
+Engine runtime configures and shuts down the shared quota; capability inventory
+reads readiness directly from that owner. Algorithm-specific caches retain only
+artifact access and eviction, not global quota, readiness or accounting.
+`capabilities/`, `indexing/` and `vector/` may consume that resource without
+the indexing or vector implementations depending on capability-owned headers.
+
+The BM25 equation and its sparse/dense numerical specializations belong to
+`indexing/text/bm25/`. The JNI dense scoring entry marshals arrays and delegates;
+it does not own a separate scoring formula.
 
 Red lines:
 
@@ -145,8 +166,13 @@ Red lines:
   `engine/memory/PangrovaAllocationListener.h`, `engine/shuffle/ShuffleEgressExecutor.h`,
   `engine/write/NativeWriteExecutor.h`, `engine/velox/runtime/NativeEngineLifecycle.h`
   and `udf/JvmScalarFunction.h`.
+- Engine and UDF must not include command-owned headers, directly or transitively.
+  JNI entry-point implementations assemble handles; their shared declarations
+  must not expose the command registry to callback consumers.
+- Lance must not depend on command, JNI, or capability-owned headers, including
+  through an intermediate header.
 - No local include cycles and no new edges inside a cyclic component group; remove a
-  resolved edge from `check-native-boundaries.sh` in the same change. Inspect edges
+  resolved component edge from `check-native-includes.py` in the same change. Inspect edges
   with `python3 .pangrova/scripts/check-native-includes.py pangrova-worker-native/src --components`.
 - `engine/` reaches `capabilities/artifact/` or `indexing/` only through these seams:
   the `engine/velox/plan/` artifact, retrieval-merge and generated-values operators and
@@ -188,8 +214,10 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
 
 - **Metadata/Semantic/AI.** `metadata-catalog` owns technical identity, schema,
   version, binding and statistics; business concepts and Semantic Views belong to
-  `pangrova-semantic`; grounding/evaluation state to `ai-control`. Metadata imports
-  neither. Graph and RDF/OWL types stay in semantic adapter packages. Projections and
+  `pangrova-semantic`; grounding/evaluation state to `ai-control`. AI model
+  configuration and installed provider discovery belong to `ai-config`, which
+  depends only on AI API and Common. Worker AI runtime uses this boundary, not
+  AI control implementation. Metadata imports neither state domain. Graph and RDF/OWL types stay in semantic adapter packages. Projections and
   indexes are rebuildable, never authority. AI-produced SQL or actions pass grounding,
   semantic compilation, Planner validation and a Security decision; LLM output never
   authorizes execution.
@@ -209,7 +237,9 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
   `CurrentModelAuthority`; AI Control implements it and Metadata consumes it without
   importing AI Control.
 - **Filesystem.** Filesystem API carries no provider or cloud SDK, even for tests.
-  Providers never depend on Worker, File Core or JDBC stores; callers keep
+  Worker compiles against this API; S3 and OSS are peer runtime providers and
+  their SDKs belong to the provider artifacts. Role assembly installs them through
+  runtime dependencies, not implementation imports. Providers never depend on Worker, File Core or JDBC stores; callers keep
   authorization, SQL and budgets. Publication copies and verifies staging before an
   atomic no-replace link. COPY sources require exact S3 versions; OSS implements only
   content publication. SDK clients receive non-owning credential views. Mutable-version
@@ -225,7 +255,7 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
 - **Query and coordination.** Server or test assembly selects Query and Coordination
   backends. HA binds one execution-anchor backend before startup; task completion
   requires an explicitly selected write journal. In-memory leases provide no
-  inter-process exclusion. Query owns session and stage completion; Execution Core
+  inter-process exclusion. Query owns session and stage completion; Execution Context
   owns `QueryExecutionScope` and binds it at dispatch. Placement shares the
   topology-owned cache-affinity router and never imports Query split lease managers.
 - **AI Control.** The process root supplies the real

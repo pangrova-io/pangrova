@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
-import org.pangrova.execution.binding.TaskRequestFactory;
+import org.pangrova.execution.context.TaskRequestFactory;
 
 import java.time.Instant;
 import java.util.List;

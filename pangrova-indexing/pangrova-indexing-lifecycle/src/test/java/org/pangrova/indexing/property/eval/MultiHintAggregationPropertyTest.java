@@ -80,7 +80,7 @@ class MultiHintAggregationPropertyTest {
         var descriptors = new ArrayList<IndexDescriptor>();
         for (int i = 0; i < results.size(); i++) {
             String id = "hint-" + i;
-            cache.put(id, "file", 1, new ResultData(results.get(i)));
+            cache.put(new IndexCache.CacheKey(id, "file", 1, "index/" + id), new ResultData(results.get(i)));
             descriptors.add(new IndexDescriptor(id, id, "cat", "schema", "table",
                     List.of("c"), IndexType.HASH, Map.of(), IndexState.READY,
                     null, 1, "1", "1", Instant.EPOCH, Instant.EPOCH, "tenant"));
