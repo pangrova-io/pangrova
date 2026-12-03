@@ -5,6 +5,11 @@ and COPY source claim/admission contracts under `org.pangrova.persistence.file.a
 File domain values, authorization and access contracts remain in `pangrova-file`;
 physical object access belongs to Filesystem. No universal StorageProvider is introduced.
 
+Stage import job state and its borrowed-transaction evidence port belong to File
+persistence. Current File/Table target selection and destination base capture are
+cross-domain Workflow API contracts; only Workflow composes these with Table control.
+File persistence has no Table or Workflow dependency.
+
 `pangrova-persistence-file-postgresql` owns the existing six PostgreSQL implementations.
 Each borrows an externally owned DataSource, acquires and closes operation connections,
 and leaves pool and schema lifetime to assembly. Initialization uses only the canonical

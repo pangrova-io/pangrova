@@ -16,7 +16,7 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.execution.binding.TaskDispatchAuthority;
+import org.pangrova.execution.context.TaskDispatchAuthority;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;

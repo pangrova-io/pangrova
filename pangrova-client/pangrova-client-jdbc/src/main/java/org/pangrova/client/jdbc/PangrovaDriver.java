@@ -3,7 +3,7 @@ package org.pangrova.client.jdbc;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.authentication.ClientAuthentication;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

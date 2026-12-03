@@ -4,8 +4,8 @@ import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.shuffle.api.coordinator.ExternalShuffleDescriptorEncoder;
 
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
-import org.pangrova.execution.binding.TaskDispatchAuthority;
-import org.pangrova.execution.binding.TaskRequestFactory;
+import org.pangrova.execution.context.TaskDispatchAuthority;
+import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.execution.api.stage.TaskStage;
 import org.pangrova.execution.api.enums.TaskPurpose;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;

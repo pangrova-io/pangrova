@@ -107,7 +107,7 @@ class CanonicalPartitionedOutputExecutionTest : public ::testing::Test {
         schema::computed("key", schema::primitive("i64", substrait::Type::NULLABILITY_NULLABLE)),
         schema::computed("text", schema::primitive("string", substrait::Type::NULLABILITY_NULLABLE))});
     const auto serde = std::make_shared<const CanonicalSerdeOptionsFactory>(
-        CanonicalSerdeOptionsFactory::SchemaBindings{{output->id(), declared}}, 256LL * 1024 * 1024);
+        CanonicalSerdeOptionsFactory::NodeSchemas{{output->id(), declared}}, 256LL * 1024 * 1024);
     auto query = core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
         facebook::velox::core::QueryConfig({{"require_function_registry_snapshot", "true"},
             {"require_vector_serde_options_factory", "true"}},

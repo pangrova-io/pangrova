@@ -24,7 +24,7 @@
 #include "engine/result/FlightResultServer.h"
 #include "engine/result/ResultPayloadProducer.h"
 #include "engine/result/ResultFrameCredit.h"
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 
 // Logging for dynamic filter injection warnings.
 #if __has_include(<glog/logging.h>)

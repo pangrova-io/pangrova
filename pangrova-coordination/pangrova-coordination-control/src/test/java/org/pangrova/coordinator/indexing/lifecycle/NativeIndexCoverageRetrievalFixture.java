@@ -4,7 +4,7 @@ import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSour
 import org.pangrova.generation.publication.read.PublishedGenerationBindingResolver;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalGenerationResolver;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
+import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
 import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.planner.api.enums.RetrievalScoreDirection;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;

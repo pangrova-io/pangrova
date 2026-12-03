@@ -39,7 +39,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-flight</artifactId><scope>test</scope></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-ai-control</artifactId>
+            <artifactId>pangrova-ai-config</artifactId>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -67,7 +67,7 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-connector-lance</artifactId>
-            <scope>runtime</scope>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -81,9 +81,12 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-filesystem-api</artifactId>
         </dependency>
+        <!-- Installed filesystem providers own their SDKs. Their runtime dependencies
+             are also available to the provider-specific Worker integration tests. -->
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-filesystem-s3</artifactId>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -101,11 +104,6 @@
             <artifactId>pangrova-config</artifactId>
         </dependency>
 
-
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-operations</artifactId>
-        </dependency>
 
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -158,16 +156,6 @@
         <dependency>
             <groupId>com.github.ben-manes.caffeine</groupId>
             <artifactId>caffeine</artifactId>
-        </dependency>
-
-        <!-- AWS SDK S3 for shuffle remote persistence (MEMORY_AND_REMOTE mode) -->
-        <dependency>
-            <groupId>software.amazon.awssdk</groupId>
-            <artifactId>s3</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>software.amazon.awssdk</groupId>
-            <artifactId>apache5-client</artifactId>
         </dependency>
 
         <!-- Arrow Flight (transport layer for result/exchange streaming) -->
