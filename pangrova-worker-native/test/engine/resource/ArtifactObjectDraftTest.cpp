@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 #include "engine/resource/ArtifactObjectDraft.h"
+#include "engine/resource/ScopedArtifactStorage.h"
 
 #include <gtest/gtest.h>
 
@@ -35,6 +36,54 @@ TEST(ArtifactObjectDraftTest, SharesOriginalContentAddressAcrossScopedProviders)
       observed.append(part);
     });
     EXPECT_EQ(observed, bytes);
+  }
+}
+
+// A transport-free ordinary recording owner. Its positive fixture receipt
+// tests common SPI composition, not physical S3/OSS backend qualification.
+class RecordingArtifactStorage final : public ScopedArtifactStorage {
+ public:
+  explicit RecordingArtifactStorage(ArtifactObjectProvider provider) : provider_(provider) {}
+  ArtifactObjectProvider provider() const noexcept override { return provider_; }
+  void readVersionRange(const ArtifactObjectRevision&, uint64_t, uint64_t, char*) override {
+    throw std::logic_error("Recording test owns preparation only");
+  }
+  const std::string& observed() const { return observed_; }
+  int calls() const { return calls_; }
+
+ private:
+  ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
+      facebook::velox::memory::MemoryPool*) override {
+    ++calls_;
+    std::array<char, 3> window{};
+    copyExactFileContent(source, draft.content(), window, [&](std::string_view bytes) {
+      observed_.append(bytes);
+    });
+    return ArtifactObjectRevision(provider_, draft.uri(), "recorded-original",
+        draft.content().size, draft.content().sha256);
+  }
+
+  const ArtifactObjectProvider provider_;
+  std::string observed_;
+  int calls_ = 0;
+};
+
+TEST(ArtifactObjectDraftTest, TransfersOnePreparedIdentityThroughTheCommonScopedSpi) {
+  const std::string bytes = "ordinary prepared spool contents";
+  for (const auto provider : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
+    std::istringstream source(bytes);
+    const auto root = provider == ArtifactObjectProvider::S3 ?
+        "s3://warehouse/generation" : "oss://warehouse/generation";
+    std::array<char, 4> window{};
+    const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window);
+    rewindFileContent(source);
+    RecordingArtifactStorage storage(provider);
+    const auto original = storage.putVersionedFile(source, draft, nullptr);
+    EXPECT_EQ(storage.calls(), 1);
+    EXPECT_EQ(storage.observed(), bytes);
+    EXPECT_EQ(original.provider(), provider);
+    EXPECT_EQ(original.version(), "recorded-original");
+    EXPECT_TRUE(draft.matches(original));
   }
 }
 

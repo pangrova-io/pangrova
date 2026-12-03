@@ -3,8 +3,11 @@
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
+#include "engine/resource/ArtifactObjectDraft.h"
 #include "engine/resource/ArtifactObjectRevision.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
@@ -22,13 +25,37 @@ class ScopedArtifactStorage {
   ScopedArtifactStorage& operator=(const ScopedArtifactStorage&) = delete;
 
   virtual ArtifactObjectProvider provider() const noexcept = 0;
-  virtual ArtifactObjectRevision putVersionedFile(std::istream& source, const std::string& uri,
-      uint64_t size, const std::string& sha256, facebook::velox::memory::MemoryPool* pool) = 0;
+
+  // One prepared intent from the original spool crosses this SPI. The scoped
+  // provider retains all deployment admission, joined I/O and acknowledgement
+  // ownership; this common boundary verifies the resulting original identity.
+  ArtifactObjectRevision putVersionedFile(std::istream& source, const ArtifactObjectDraft& draft,
+      facebook::velox::memory::MemoryPool* pool) {
+    const auto expectedProvider = provider();
+    std::string_view scheme;
+    switch (expectedProvider) {
+      case ArtifactObjectProvider::S3: scheme = "s3://"; break;
+      case ArtifactObjectProvider::OSS: scheme = "oss://"; break;
+      default: throw std::invalid_argument("Unknown scoped artifact provider");
+    }
+    if (!draft.uri().starts_with(scheme)) {
+      throw std::invalid_argument("Prepared artifact differs from its scoped provider");
+    }
+    auto original = putPreparedVersion(source, draft, pool);
+    if (original.provider() != expectedProvider || !draft.matches(original)) {
+      throw std::logic_error("Prepared artifact differs from its original provider acknowledgement");
+    }
+    return original;
+  }
+
   virtual void readVersionRange(const ArtifactObjectRevision& object,
       uint64_t offset, uint64_t count, char* destination) = 0;
 
  protected:
   ScopedArtifactStorage() = default;
+
+  virtual ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
+      facebook::velox::memory::MemoryPool* pool) = 0;
 };
 
 // The current public artifact receipt is explicitly S3-only. An OSS source

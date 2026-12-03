@@ -42,18 +42,22 @@ class S3ScopedArtifactStorage final : public ScopedArtifactStorage {
   explicit S3ScopedArtifactStorage(const std::string& binding) : storage_(checkedBinding(binding)) {}
 
   ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::S3; }
-  ArtifactObjectRevision putVersionedFile(std::istream& source, const std::string& uri,
-      uint64_t size, const std::string& sha256, facebook::velox::memory::MemoryPool* pool) override;
   void readVersionRange(const ArtifactObjectRevision& object,
       uint64_t offset, uint64_t count, char* destination) override;
 
  private:
+  ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
+      facebook::velox::memory::MemoryPool* pool) override;
+
   lance::LanceStorageContext storage_;
 };
 
-ArtifactObjectRevision S3ScopedArtifactStorage::putVersionedFile(
-    std::istream& source, const std::string& uri, uint64_t size,
-    const std::string& sha256, facebook::velox::memory::MemoryPool* pool) {
+ArtifactObjectRevision S3ScopedArtifactStorage::putPreparedVersion(
+    std::istream& source, const ArtifactObjectDraft& draft,
+    facebook::velox::memory::MemoryPool* pool) {
+  const auto& uri = draft.uri();
+  const auto& sha256 = draft.content().sha256;
+  const auto size = draft.content().size;
   // First version uses one conditional PUT with an actual task-owned payload.
   // Larger outputs must be repartitioned, not written without version proof.
   constexpr uint64_t kMaximumVersionedPutBytes = 64ULL * 1024 * 1024;

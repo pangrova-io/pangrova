@@ -74,9 +74,8 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
   if (object.uri.starts_with("s3://") && !storage_binding.empty()) {
     auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, storage_binding);
     resource::rewindFileContent(input);
-    const auto revision = storage->putVersionedFile(input, object.uri,
-        object.size_bytes, object.sha256, task_pool);
-    if (revision.provider() != resource::ArtifactObjectProvider::S3 || !draft.matches(revision)) {
+    const auto revision = storage->putVersionedFile(input, draft, task_pool);
+    if (revision.provider() != resource::ArtifactObjectProvider::S3) {
       throw std::logic_error("Existing artifact wire receipt requires the original S3 object identity");
     }
     object.s3_version_id = revision.version();
