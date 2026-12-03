@@ -47,6 +47,50 @@ final class IcebergAcceptedReads {
         });
     }
 
+    boolean hasReceiptBackedPublication(SchemaTableName name) {
+        return authority.map(owner -> owner.hasReceiptBackedIcebergPublication(name)).orElse(false);
+    }
+
+    void requireOrdinaryTable(SchemaTableName name) {
+        if (hasReceiptBackedPublication(name)) {
+            throw new UnsupportedOperationException(
+                    "Iceberg lifecycle operation requires receipt-backed publication for an accepted table");
+        }
+    }
+
+    <T> T runOrdinaryMutation(SchemaTableName name, Supplier<T> action) {
+        if (authority.isEmpty()) return action.get();
+        return authority.orElseThrow().runOrdinaryIcebergMutation(name, action);
+    }
+
+    void runOrdinaryMutation(SchemaTableName name, Runnable action) {
+        runOrdinaryMutation(name, () -> {
+            action.run();
+            return null;
+        });
+    }
+
+    /** Ordinary SDK metadata paths must not change an enrolled exact-version publication. */
+    void requireOrdinaryMutation(ConnectorSession session, SchemaTableName table) {
+        if (lookup(session, table, OptionalLong.empty()).isPresent()) {
+            throw new UnsupportedOperationException(
+                    "Iceberg mutation requires receipt-backed publication for an accepted table");
+        }
+    }
+
+    void requireOrdinarySystemTable(ConnectorSession session, SchemaTableName table) {
+        if (lookup(session, table, OptionalLong.empty()).isPresent()) {
+            throw new UnsupportedOperationException(
+                    "Iceberg system metadata requires original manifest versions for receipt-backed tables");
+        }
+    }
+
+    IcebergTableHandle retainedHandle(RetainedIcebergSnapshot selected) {
+        var name = selected.key().table();
+        return withTable(selected, table -> IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table)
+                .asRetainedReadOnly());
+    }
+
     <T> T runRewrite(ConnectorSession session, SchemaTableName name, ConnectorMaintenanceRun run, Supplier<T> rewrite,
             java.util.function.Function<RetainedIcebergSnapshot, T> enrolled) {
         if (authority.isEmpty()) return rewrite.get();
@@ -84,7 +128,7 @@ final class IcebergAcceptedReads {
     ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session,
             RetainedIcebergSnapshot head) {
         var name = head.key().table();
-        var handle = withTable(head, table -> IcebergTableHandleFactory.fromTable(name.schema(), name.table(), table));
+        var handle = retainedHandle(head);
         return new ConnectorReadDiscovery(metadata, handle, (caller, selected, check) -> {
             var requested = (IcebergTableHandle) selected;
             if (!handle.schemaName().equals(requested.schemaName()) || !handle.tableName().equals(requested.tableName())

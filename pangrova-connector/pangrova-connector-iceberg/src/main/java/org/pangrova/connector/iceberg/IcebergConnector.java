@@ -82,7 +82,7 @@ public class IcebergConnector implements Connector {
                 accessibleEncryptionKeys, fileIO, exactTableNameLookup, reads);
         this.splitManager = new IcebergSplitManager(catalogName, catalog, new IcebergExpressionToSubstrait(), metadata);
         this.pageSourceProvider = new IcebergPageSourceProvider(catalog);
-        this.materializationSourceProvider = new IcebergMaterializationSourceProvider(catalogName, catalog);
+        this.materializationSourceProvider = new IcebergMaterializationSourceProvider(catalogName, catalog, reads);
         this.pinEvictionScheduler = ManagedExecutorFactory
                 .newSingleThreadScheduledExecutor("iceberg-pin-eviction");
         try {

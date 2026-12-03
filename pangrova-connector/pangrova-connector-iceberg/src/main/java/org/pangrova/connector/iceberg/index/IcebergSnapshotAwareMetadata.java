@@ -35,11 +35,18 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
     private final Catalog catalog;
     private final String schemaName;
     private final String tableName;
+    private final Runnable requireOrdinary;
 
     public IcebergSnapshotAwareMetadata(Catalog catalog, String schemaName, String tableName) {
+        this(catalog, schemaName, tableName, () -> {});
+    }
+
+    public IcebergSnapshotAwareMetadata(Catalog catalog, String schemaName, String tableName,
+            Runnable requireOrdinary) {
         this.catalog = catalog;
         this.schemaName = schemaName;
         this.tableName = tableName;
+        this.requireOrdinary = java.util.Objects.requireNonNull(requireOrdinary);
     }
 
     @Override
@@ -185,6 +192,7 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
     }
 
     private Table loadTable() {
+        requireOrdinary.run();
         return catalog.loadTable(TableIdentifier.of(schemaName, tableName));
     }
 }

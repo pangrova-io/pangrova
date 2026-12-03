@@ -11,6 +11,8 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.SnapshotRef;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
@@ -24,15 +26,34 @@ import java.util.Objects;
 /** Persists one index attempt's snapshot hold as an Iceberg tag in source table metadata. */
 final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     private final Catalog catalog;
+    private final IcebergAcceptedReads reads;
+    private final ConnectorSession retainedSession;
 
     IcebergSnapshotPinProvider(Catalog catalog) {
+        this(catalog, IcebergAcceptedReads.NONE, null);
+    }
+
+    IcebergSnapshotPinProvider(Catalog catalog, IcebergAcceptedReads reads, ConnectorSession retainedSession) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
+        this.reads = Objects.requireNonNull(reads, "reads");
+        this.retainedSession = retainedSession;
+    }
+
+    private void requireOrdinary(String schema, String table) {
+        var name = new SchemaTableName(schema, table);
+        if (retainedSession != null) reads.requireOrdinaryMutation(retainedSession, name);
+        reads.requireOrdinaryTable(name);
+    }
+
+    private void mutate(String schema, String table, Runnable action) {
+        requireOrdinary(schema, table);
+        reads.runOrdinaryMutation(new SchemaTableName(schema, table), action);
     }
 
     @Override
     public void pinSnapshot(String catalogName, String schemaName, String tableName,
                             String snapshotToken, SnapshotPinOwner owner) {
-        pin(load(schemaName, tableName), snapshotToken, owner);
+        mutate(schemaName, tableName, () -> pin(load(schemaName, tableName), snapshotToken, owner));
     }
 
     private static void pin(Table table, String snapshotToken, SnapshotPinOwner owner) {
@@ -52,7 +73,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void unpinSnapshot(String catalogName, String schemaName, String tableName,
                               String snapshotToken, SnapshotPinOwner owner) {
-        unpin(load(schemaName, tableName), snapshotToken, owner);
+        mutate(schemaName, tableName, () -> unpin(load(schemaName, tableName), snapshotToken, owner));
     }
 
     private static void unpin(Table table, String snapshotToken, SnapshotPinOwner owner) {
@@ -92,13 +113,13 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
             SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
-        pin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner);
+        mutate(schema, table, () -> pin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner));
     }
 
     @Override
     public void unpinScalarSnapshot(String catalogName, String schema, String table, String snapshot,
             SnapshotPinOwner owner, PhysicalSourceOwner physicalOwner) {
-        unpin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner);
+        mutate(schema, table, () -> unpin(guardedPhysicalTable(schema, table, physicalOwner), snapshot, owner));
     }
 
     private Table guardedPhysicalTable(String schema, String name, PhysicalSourceOwner expected) {
@@ -118,19 +139,22 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        pin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+        mutate(schemaName, tableName,
+                () -> pin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner));
     }
 
     @Override
     public void validateRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
+        requireOrdinary(schemaName, tableName);
         validate(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
     }
 
     @Override
     public void unpinRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        unpin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner);
+        mutate(schemaName, tableName,
+                () -> unpin(guardedDatasetTable(schemaName, tableName, owner, expected), snapshotToken, owner));
     }
 
     private Table guardedDatasetTable(String schema, String name, SnapshotPinOwner owner, TableIdentity expected) {
@@ -204,6 +228,7 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     }
 
     private Table load(String schemaName, String tableName) {
+        reads.requireOrdinaryTable(new SchemaTableName(schemaName, tableName));
         Table table = catalog.loadTable(TableIdentifier.of(schemaName, tableName));
         table.refresh();
         return table;

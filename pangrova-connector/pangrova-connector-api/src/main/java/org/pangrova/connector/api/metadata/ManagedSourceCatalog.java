@@ -26,6 +26,19 @@ public interface ManagedSourceCatalog {
         return Optional.empty();
     }
 
+    /**
+     * Connector-internal, table-scoped capability classification. It neither selects a tenant's
+     * data nor grants publication or mutation authority.
+     */
+    default boolean hasReceiptBackedIcebergPublication(SchemaTableName table) {
+        throw new UnsupportedOperationException("Catalog cannot classify an Iceberg table publication");
+    }
+
+    /** Serializes an already-authorized ordinary SDK metadata mutation with receipt-backed enrollment. */
+    default <T> T runOrdinaryIcebergMutation(SchemaTableName table, java.util.function.Supplier<T> mutation) {
+        throw new UnsupportedOperationException("Catalog cannot fence an ordinary Iceberg mutation");
+    }
+
     /** Serializes an SDK rewrite with the first receipt-backed publication of this physical table. */
     default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
         return runIcebergRewrite(key, rewrite, snapshot -> {

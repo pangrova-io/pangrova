@@ -105,7 +105,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         this.notifier = new IcebergCommitNotifier(catalogName);
         this.writeCommitter = new IcebergWriteCommitter(catalog, catalogName, commitTimeoutMs, notifier);
         this.indexAccessors = new IcebergIndexAccessors(
-                catalog, fileIO, nativeIndexEvaluator, notifier);
+                catalog, fileIO, nativeIndexEvaluator, notifier, reads);
         this.viewStore = new IcebergViewStore(catalogName);
     }
 
@@ -132,13 +132,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forInsert(handle, writeTable(handle));
+        return IcebergOutputHandles.forInsert(handle, writeTable(session, handle));
     }
 
     @Override
     public ConnectorOutputTableHandle beginMerge(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forMerge(handle, writeTable(handle));
+        return IcebergOutputHandles.forMerge(handle, writeTable(session, handle));
     }
 
     @Override
@@ -149,7 +149,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public ConnectorOutputTableHandle beginCdcMerge(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        Table target = writeTable(handle);
+        Table target = writeTable(session, handle);
         IcebergOutputTableHandle output = (IcebergOutputTableHandle) IcebergOutputHandles.forMerge(handle, target);
         org.pangrova.connector.iceberg.write.IcebergCdcPageSink.requireSupported(target, output);
         return output;
@@ -158,34 +158,45 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forOverwrite(handle, writeTable(handle));
+        return IcebergOutputHandles.forOverwrite(handle, writeTable(session, handle));
     }
 
     @Override
     public ConnectorOutputTableHandle beginOverwrite(
             ConnectorSession session, ConnectorTableHandle table, Map<String, String> staticPartitions) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forOverwrite(handle, writeTable(handle), staticPartitions);
+        return IcebergOutputHandles.forOverwrite(handle, writeTable(session, handle), staticPartitions);
     }
 
     @Override
     public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forDelete(handle, writeTable(handle));
+        return IcebergOutputHandles.forDelete(handle, writeTable(session, handle));
     }
 
-    private Table writeTable(IcebergTableHandle handle) {
+    private Table writeTable(ConnectorSession session, IcebergTableHandle handle) {
+        requireOrdinaryMutation(session, handle);
         Table table = catalogTables.resolveTable(handle);
         IcebergDeclarationCommit.requireSupported(catalog, table);
         IcebergManifestCompatibility.requireWrite(table, -1L);
         return table;
     }
 
+    private void requireOrdinaryMutation(ConnectorSession session, ConnectorTableHandle table) {
+        var handle = (IcebergTableHandle) table;
+        acceptedPublications.requireOrdinaryMutation(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
+    }
+
     @Override
     public Optional<org.pangrova.connector.api.clustering.ClusteringMaintenance> clusteringMaintenance(
             ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return Optional.of(new IcebergClusteringMaintenance(catalog, writeTable(handle), handle, notifier, session));
+        if (acceptedPublications.lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
+                java.util.OptionalLong.empty()).isPresent()) {
+            return Optional.empty();
+        }
+        return Optional.of(new IcebergClusteringMaintenance(catalog, writeTable(session, handle), handle, notifier,
+                session, acceptedPublications));
     }
 
     @Override
@@ -208,6 +219,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             DistributedWriteCommitContext context) {
         var handle = (IcebergOutputTableHandle) outputHandle;
         String tenant = tenantId(session);
+        acceptedPublications.requireOrdinaryMutation(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
         writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
     }
@@ -264,6 +276,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         java.util.Objects.requireNonNull(context, "Required publication needs its exact commit context");
         var handle = (IcebergOutputTableHandle) outputHandle;
         String tenant = tenantId(session);
+        acceptedPublications.requireOrdinaryMutation(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
         var completion = writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
         if (completion.completion() == IcebergCommitCompletion.VERIFIED_AFTER_TIMEOUT) {
@@ -321,6 +334,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.dropTable(catalog, (IcebergTableHandle) table);
     }
 
@@ -332,12 +346,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public void addColumn(ConnectorSession session, ConnectorTableHandle table,
                           String columnName, PangrovaType columnType) {
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.addColumn(catalog, (IcebergTableHandle) table, columnName, columnType);
     }
 
     @Override
     public void addColumn(ConnectorSession session, ConnectorTableHandle table,
                           String columnName, PangrovaType columnType, Object defaultValue) {
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.addColumn(
                 catalog, (IcebergTableHandle) table, columnName, columnType, defaultValue);
     }
@@ -345,24 +361,28 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public void dropColumn(ConnectorSession session, ConnectorTableHandle table,
                            String columnName) {
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.dropColumn(catalog, (IcebergTableHandle) table, columnName);
     }
 
     @Override
     public void renameColumn(ConnectorSession session, ConnectorTableHandle table,
                              String oldName, String newName) {
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.renameColumn(catalog, (IcebergTableHandle) table, oldName, newName);
     }
 
     @Override
     public void renameTable(ConnectorSession session, ConnectorTableHandle table,
                             String newSchemaName, String newTableName) {
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.renameTable(catalog, (IcebergTableHandle) table, newSchemaName, newTableName);
     }
 
     @Override
     public void changeColumnType(ConnectorSession session, ConnectorTableHandle table,
                                  String columnName, PangrovaType newType) {
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.changeColumnType(catalog, (IcebergTableHandle) table, columnName, newType.name());
     }
 
@@ -374,6 +394,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                         t.functionName() != null ? t.functionName() : "",
                         t.arguments()))
                 .toList();
+        requireOrdinaryMutation(session, table);
         IcebergDdlOperations.setPartitionSpec(catalog, (IcebergTableHandle) table, entries);
     }
 
@@ -386,7 +407,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                                 ConnectorTableHandle table,
                                 DeleteFilter filter) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        writeCommitter.deleteByFilter(writeTable(handle), handle, filter, tenantId(session));
+        writeCommitter.deleteByFilter(writeTable(session, handle), handle, filter, tenantId(session));
     }
 
     private static String tenantId(ConnectorSession session) {
@@ -447,6 +468,12 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+            ConnectorSession session) {
+        return Optional.of(indexAccessors.retainedSnapshotPinProvider(session));
+    }
+
+    @Override
     public List<DataFileStatistics> getFileStatistics(
             String targetCatalogName, String schemaName, String tableName,
             List<String> dataFilePaths) {
@@ -457,12 +484,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     public void createBranch(ConnectorSession session, ConnectorTableHandle table, String branchName,
             org.pangrova.connector.api.metadata.BranchCreationOptions options) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        requireOrdinaryMutation(session, table);
         IcebergRefOperations.createBranch(catalogTables.resolveTable(handle), handle, branchName, options);
     }
 
     @Override
     public void dropBranch(ConnectorSession session, ConnectorTableHandle table, String branchName) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        requireOrdinaryMutation(session, table);
         IcebergRefOperations.dropBranch(catalogTables.resolveTable(handle), handle, branchName);
     }
 
@@ -471,6 +500,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             ConnectorSession session, ConnectorTableHandle table,
             String branchName, long expectedSnapshotId) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        requireOrdinaryMutation(session, table);
         return IcebergRefOperations.dropBranchIfSnapshotMatches(
                 catalog, catalogTables.resolveTable(handle), handle, branchName, expectedSnapshotId);
     }
@@ -478,12 +508,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public void createTag(ConnectorSession session, ConnectorTableHandle table, String tagName) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        requireOrdinaryMutation(session, table);
         IcebergRefOperations.createTag(catalogTables.resolveTable(handle), handle, tagName);
     }
 
     @Override
     public void dropTag(ConnectorSession session, ConnectorTableHandle table, String tagName) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        requireOrdinaryMutation(session, table);
         IcebergRefOperations.dropTag(catalogTables.resolveTable(handle), handle, tagName);
     }
 
@@ -555,7 +587,9 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     private List<org.pangrova.types.value.TypedRow> executeMaintenance(ConnectorSession session, String procedureName,
             Map<String, String> arguments, ConnectorMaintenanceRun run) {
-        if ("compact".equalsIgnoreCase(procedureName) || "rewrite_manifests".equalsIgnoreCase(procedureName)) {
+        if (Set.of("compact", "rewrite_manifests", "expire_snapshots", "remove_orphan_files",
+                "rollback_to_snapshot", "set_current_snapshot", "cherrypick_snapshot")
+                .contains(procedureName.toLowerCase(java.util.Locale.ROOT))) {
             var target = IcebergMaintenanceProcedures.requireTableName(arguments);
             var id = IcebergMaintenanceProcedures.tableIdentifier(target);
             var name = new SchemaTableName(id.namespace().toString(), id.name());

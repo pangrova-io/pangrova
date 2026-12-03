@@ -117,6 +117,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public boolean hasReceiptBackedIcebergPublication(SchemaTableName table) {
+        return transaction(c -> JdbcIcebergRetainedSnapshots.isEnrolled(c, deployment, table, false));
+    }
+
+    @Override
+    public <T> T runOrdinaryIcebergMutation(SchemaTableName table, java.util.function.Supplier<T> mutation) {
+        return transaction(c -> {
+            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            if (JdbcIcebergRetainedSnapshots.isEnrolled(c, deployment, table, true)) {
+                throw new UnsupportedOperationException(
+                        "Iceberg mutation requires receipt-backed publication for an accepted table");
+            }
+            return mutation.get();
+        });
+    }
+
+    @Override
     public <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite,
             Function<RetainedIcebergSnapshot, T> enrolled) {
         return runIcebergRewrite(key, null, null, rewrite, enrolled);
