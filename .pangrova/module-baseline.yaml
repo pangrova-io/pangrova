@@ -944,7 +944,6 @@ artifacts:
       pangrova-observability-instrumentation: compile
       pangrova-observability-noop: test
       pangrova-observability-sdk: test
-      pangrova-operations: compile
       pangrova-parser: compile
       pangrova-persistence-ai-postgresql: test
       pangrova-persistence-catalog-api: compile

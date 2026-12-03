@@ -248,6 +248,12 @@ type actually called. HTTP, Flight, JNI, OpenTelemetry, and database transaction
 are named by concrete protocol or capability. Interfaces must explain the origin of
 credentials, caller-visible errors, and resource-release order.
 
+Operational policy and recovery composition belongs to Server Coordinator,
+which constructs the RecoveryPlaybook directly. Coordination Control does not
+import Operations or require it in its runtime closure; the Server role declares
+that dependency explicitly. The reusable control plane and the Worker role
+therefore do not acquire the operational policy implementation transitively.
+
 ## Actual Package Boundaries of Flat Domains
 
 Each of these domains publishes one JAR from its root POM.

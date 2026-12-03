@@ -148,10 +148,6 @@
             <artifactId>pangrova-config</artifactId>
         </dependency>
         <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-operations</artifactId>
-        </dependency>
-        <dependency>
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-circuitbreaker</artifactId>
         </dependency>

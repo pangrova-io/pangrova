@@ -293,6 +293,17 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void operationalPoliciesAreAssembledByServerNotCoordinationCore() {
+        String core = "pangrova-coordination-control";
+        String server = "pangrova-server-coordinator";
+        String operations = "pangrova-operations";
+        assertThat(MODEL.imports(core).get("main")).doesNotContain(operations);
+        assertProductionClosureExcludes(core, Set.of(operations));
+        assertThat(MODEL.pomDependencies(server)).containsEntry(operations, "compile");
+        assertThat(MODEL.imports(server).get("main")).contains(operations);
+    }
+
+    @Test
     void workerProductionClosureExcludesCoordinatorPlannerAndOperationalPolicies() {
         Set<String> forbidden = Set.of("pangrova-server-coordinator", "pangrova-coordination-control",
                 "pangrova-planner", "pangrova-operations");
