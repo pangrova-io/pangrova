@@ -1,6 +1,6 @@
 #include "engine/velox/serde/CanonicalResultNullability.h"
 
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
 #include "velox/vector/DecodedVector.h"
 

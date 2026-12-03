@@ -8,7 +8,7 @@
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "engine/velox/plan/CanonicalOrdinalIdentity.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 
 namespace pangrova::velox {
 using namespace facebook::velox;

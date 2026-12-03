@@ -142,12 +142,12 @@ public final class ImmutableFilterBoundary {
             {"org.pangrova.query.lifecycle.QueryTerminalCleanup$Context", "state", "", "org.pangrova.query.lifecycle.QueryStateMachine", "state", "org.pangrova.query.lifecycle.QueryStateMachine", "EI_EXPOSE_REP"},
             {"org.pangrova.query.lifecycle.QueryTerminalCleanup$Context", "<init>", "java.lang.String,org.pangrova.query.lifecycle.QueryStateMachine,java.lang.String", "void", "state", "org.pangrova.query.lifecycle.QueryStateMachine", "EI_EXPOSE_REP2"},
             {"org.pangrova.query.retention.QueryRetentionScheduler", "<init>", "java.util.concurrent.ConcurrentHashMap,java.util.function.Predicate,java.lang.Runnable", "void", "queries", "java.util.concurrent.ConcurrentHashMap", "EI_EXPOSE_REP2"},
-            {"org.pangrova.execution.stage.binding.RerankIntent", "modelLimits", "", "org.pangrova.protocol.v2.CapabilityLimits", "modelLimits", "org.pangrova.protocol.v2.CapabilityLimits", "EI_EXPOSE_REP"},
-            {"org.pangrova.execution.stage.binding.RerankIntent", "<init>", "int,int,java.lang.String,java.lang.String,byte[],org.pangrova.protocol.v2.LogicalType,org.pangrova.protocol.v2.CapabilityLimits,java.lang.String,java.lang.String", "void", "modelLimits", "org.pangrova.protocol.v2.CapabilityLimits", "EI_EXPOSE_REP2"},
-            {"org.pangrova.execution.stage.binding.RerankIntent", "modelOutputType", "", "org.pangrova.protocol.v2.LogicalType", "modelOutputType", "org.pangrova.protocol.v2.LogicalType", "EI_EXPOSE_REP"},
-            {"org.pangrova.execution.stage.binding.RerankIntent", "<init>", "int,int,java.lang.String,java.lang.String,byte[],org.pangrova.protocol.v2.LogicalType,org.pangrova.protocol.v2.CapabilityLimits,java.lang.String,java.lang.String", "void", "modelOutputType", "org.pangrova.protocol.v2.LogicalType", "EI_EXPOSE_REP2"},
-            {"org.pangrova.execution.stage.binding.RetrievalGenerationIntent", "capability", "", "org.pangrova.protocol.v2.CapabilityRef", "capability", "org.pangrova.protocol.v2.CapabilityRef", "EI_EXPOSE_REP"},
-            {"org.pangrova.execution.stage.binding.RetrievalGenerationIntent", "<init>", "java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,org.pangrova.protocol.v2.CapabilityRef,java.util.List,int", "void", "capability", "org.pangrova.protocol.v2.CapabilityRef", "EI_EXPOSE_REP2"}
+            {"org.pangrova.execution.stage.intent.RerankIntent", "modelLimits", "", "org.pangrova.protocol.v2.CapabilityLimits", "modelLimits", "org.pangrova.protocol.v2.CapabilityLimits", "EI_EXPOSE_REP"},
+            {"org.pangrova.execution.stage.intent.RerankIntent", "<init>", "int,int,java.lang.String,java.lang.String,byte[],org.pangrova.protocol.v2.LogicalType,org.pangrova.protocol.v2.CapabilityLimits,java.lang.String,java.lang.String", "void", "modelLimits", "org.pangrova.protocol.v2.CapabilityLimits", "EI_EXPOSE_REP2"},
+            {"org.pangrova.execution.stage.intent.RerankIntent", "modelOutputType", "", "org.pangrova.protocol.v2.LogicalType", "modelOutputType", "org.pangrova.protocol.v2.LogicalType", "EI_EXPOSE_REP"},
+            {"org.pangrova.execution.stage.intent.RerankIntent", "<init>", "int,int,java.lang.String,java.lang.String,byte[],org.pangrova.protocol.v2.LogicalType,org.pangrova.protocol.v2.CapabilityLimits,java.lang.String,java.lang.String", "void", "modelOutputType", "org.pangrova.protocol.v2.LogicalType", "EI_EXPOSE_REP2"},
+            {"org.pangrova.execution.stage.intent.RetrievalGenerationIntent", "capability", "", "org.pangrova.protocol.v2.CapabilityRef", "capability", "org.pangrova.protocol.v2.CapabilityRef", "EI_EXPOSE_REP"},
+            {"org.pangrova.execution.stage.intent.RetrievalGenerationIntent", "<init>", "java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,org.pangrova.protocol.v2.CapabilityRef,java.util.List,int", "void", "capability", "org.pangrova.protocol.v2.CapabilityRef", "EI_EXPOSE_REP2"}
         };
         for (String[] c : cases) {
             String sig = SignatureUtil.createMethodSignature(c[2], c[3]);
@@ -165,7 +165,7 @@ public final class ImmutableFilterBoundary {
             check(full, c[0], c[1], params, result, c[4], type,
                     c[6].equals("EI_EXPOSE_REP") ? "EI_EXPOSE_REP2" : "EI_EXPOSE_REP", false);
         }
-        String rerank = "org.pangrova.execution.stage.binding.RerankIntent";
+        String rerank = "org.pangrova.execution.stage.intent.RerankIntent";
         check(full, rerank, "modelSignature", "", "[B", "modelSignature", "[B", "EI_EXPOSE_REP", false);
         check(full, "org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RerankIntent",
                 "modelLimits", "", "Lorg/pangrova/protocol/v2/CapabilityLimits;", "modelLimits",
@@ -202,7 +202,7 @@ public final class ImmutableFilterBoundary {
         Filter full = Filter.parseFilter(fullFilterPath);
         String type = "Lorg/pangrova/protocol/v2/StageResourceGrant;";
         for (String record : new String[]{"LeafTask", "DmlWriteTask"}) {
-            String owner = "org.pangrova.execution.binding.TaskRequestFactory$" + record;
+            String owner = "org.pangrova.execution.context.TaskRequestFactory$" + record;
             check(full, owner, "resourceGrant", "", type, "resourceGrant", type, "EI_EXPOSE_REP", true);
             check(full, owner + "Other", "resourceGrant", "", type, "resourceGrant", type, "EI_EXPOSE_REP", false);
             check(full, owner, "otherGrant", "", type, "resourceGrant", type, "EI_EXPOSE_REP", false);

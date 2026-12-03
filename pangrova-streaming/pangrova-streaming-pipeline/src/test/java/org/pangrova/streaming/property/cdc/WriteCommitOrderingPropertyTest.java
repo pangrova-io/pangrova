@@ -12,15 +12,12 @@ import org.pangrova.streaming.api.cdc.*;
 import org.pangrova.streaming.api.checkpoint.*;
 import org.pangrova.streaming.api.source.*;
 import org.pangrova.streaming.api.watermark.*;
-import org.pangrova.connector.api.write.WriteResult;
 import org.pangrova.streaming.cdc.*;
-import org.pangrova.streaming.maintenance.*;
 import org.pangrova.streaming.watermark.WatermarkTracker;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -43,7 +40,7 @@ class WriteCommitOrderingPropertyTest {
      * Validates: Requirements 10.3, 11.1
      *
      * For any batch of records, the call sequence must be:
-     * writeBatch → commitOffsets (never commit before write).
+     * writeBatch → writeComplete → commitOffsets (never acknowledge before the completed write notification).
      */
     @Property(tries = 10)
     void offsetCommittedOnlyAfterSuccessfulWrite(
@@ -57,7 +54,7 @@ class WriteCommitOrderingPropertyTest {
                 STREAM, new SourceId(STREAM), TABLE,
                 100, Duration.ofMillis(50), 10, 3, 5, Duration.ofSeconds(5));
 
-        CdcPipelineLoop loop = new CdcPipelineLoop(config, buildDeps(reader, writeSink));
+        CdcPipelineLoop loop = new CdcPipelineLoop(config, buildDeps(reader, writeSink, callLog));
         reader.setLoop(loop);
 
         Thread t = new Thread(loop);
@@ -68,12 +65,18 @@ class WriteCommitOrderingPropertyTest {
 
         // Verify ordering: every commitOffsets must be preceded by a writeBatch
         int writeCount = 0;
+        int completionCount = 0;
         int commitCount = 0;
         for (String call : callLog) {
             if ("writeBatch".equals(call)) {
                 writeCount++;
+            } else if ("writeComplete".equals(call)) {
+                completionCount++;
+                assertThat(writeCount).isEqualTo(completionCount);
+                assertThat(commitCount).isEqualTo(completionCount - 1);
             } else if ("commitOffsets".equals(call)) {
                 commitCount++;
+                assertThat(completionCount).isEqualTo(commitCount);
                 assertThat(writeCount)
                         .as("commitOffsets at position must have at least as many preceding writeBatch calls")
                         .isGreaterThanOrEqualTo(commitCount);
@@ -82,6 +85,7 @@ class WriteCommitOrderingPropertyTest {
         // At least one write+commit cycle should have occurred
         assertThat(writeCount).isGreaterThanOrEqualTo(1);
         assertThat(commitCount).isGreaterThanOrEqualTo(1);
+        assertThat(completionCount).isEqualTo(writeCount);
     }
 
     /**
@@ -101,7 +105,7 @@ class WriteCommitOrderingPropertyTest {
                 STREAM, new SourceId(STREAM), TABLE,
                 100, Duration.ofMillis(10), 10, 1, 5, Duration.ofSeconds(5));
 
-        CdcPipelineLoop loop = new CdcPipelineLoop(config, buildDeps(reader, writeSink));
+        CdcPipelineLoop loop = new CdcPipelineLoop(config, buildDeps(reader, writeSink, callLog));
 
         Thread t = new Thread(loop);
         t.start();
@@ -113,6 +117,7 @@ class WriteCommitOrderingPropertyTest {
         assertThat(callLog.stream().filter("commitOffsets"::equals).count())
                 .as("commitOffsets must not be called when all writes fail")
                 .isZero();
+        assertThat(callLog).doesNotContain("writeComplete");
     }
 
     // --- Fakes ---
@@ -181,14 +186,14 @@ class WriteCommitOrderingPropertyTest {
         @Override public void close() {}
     }
 
-    private static CdcPipelineLoopContext buildDeps(CdcSourceReader reader, CdcWriteSink writeSink) {
+    private static CdcPipelineLoopContext buildDeps(CdcSourceReader reader, CdcWriteSink writeSink, List<String> callLog) {
         return new CdcPipelineLoopContext(
                 reader,
                 new StubConverter(),
                 writeSink,
                 new CdcQuotaEnforcer(10, 1_000_000),
                 new WatermarkTracker(new InMemoryWatermarkStore()),
-                new StubMaintenanceScheduler(),
+                (tableName, result) -> callLog.add("writeComplete"),
                 new CdcPipelineRuntimeHooks(new NoOpMetricsProvider(), e -> {}, BackoffStrategy.retry(10, 100), null));
     }
 
@@ -204,25 +209,4 @@ class WriteCommitOrderingPropertyTest {
         @Override public Optional<Instant> load(String t) { return Optional.empty(); }
     }
 
-    static class StubMaintenanceScheduler extends MaintenanceScheduler {
-        StubMaintenanceScheduler() {
-            super(new StubMaintenanceSpi(), MaintenanceConfig.defaults());
-        }
-        @Override public void onWriteComplete(String tableName, WriteResult result) {}
-    }
-
-    static class StubMaintenanceSpi implements TableMaintenance {
-        @Override public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0L));
-        }
-        @Override public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0L));
-        }
-        @Override public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
-        }
-        @Override public MaintenanceStatus getMaintenanceStatus(String t) {
-            return MaintenanceStatus.unavailable(t);
-        }
-    }
 }

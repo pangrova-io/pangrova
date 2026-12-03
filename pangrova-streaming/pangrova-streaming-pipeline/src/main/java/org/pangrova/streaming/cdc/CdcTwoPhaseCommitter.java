@@ -104,7 +104,7 @@ final class CdcTwoPhaseCommitter {
             // Publish through the sink; catalog atomicity and replay safety are sink-specific.
             if (!envelopes.isEmpty()) {
                 CdcWriteResult result = deps.writeSink().publish(staged);
-                deps.maintenanceScheduler().onWriteComplete(config.targetTable(), new WriteResult(
+                deps.writeCompletionListener().onWriteComplete(config.targetTable(), new WriteResult(
                         config.targetTable(), result.rowsWritten(), result.dataFilesProduced(),
                         0, 0, Instant.now()));
             }

@@ -26,35 +26,7 @@ create_venv() {
 }
 
 run_contract_tests() {
-    # Discovery with zero tests, optional-dependency skips or missing suites
-    # must not produce a successful required check.
-    "$@" -c '
-from pathlib import Path
-import sys
-import unittest
-
-root = Path(sys.argv[1])
-required = {"test_client.py", "test_flight.py", "test_sql.py",
-            "test_dataset_client.py", "test_files.py", "test_stage.py"}
-if not required <= {path.name for path in root.glob("test_*.py")}:
-    raise SystemExit("Required SDK contract suites are missing")
-acceptance = Path(sys.argv[2])
-required_acceptance = {"test_multimodal_contract.py", "test_consumer_contract.py",
-                       "test_file_consumer_contract.py"}
-if not required_acceptance <= {path.name for path in acceptance.glob("test_*.py")}:
-    raise SystemExit("Required acceptance fixture contract suites are missing")
-suite = unittest.TestLoader().discover(str(root))
-for name in sorted(required_acceptance):
-    contracts = unittest.TestLoader().discover(str(acceptance), pattern=name)
-    if not contracts.countTestCases():
-        raise SystemExit("Required acceptance fixture contract suite is empty: " + name)
-    suite.addTests(contracts)
-if not suite.countTestCases():
-    raise SystemExit("No SDK tests discovered")
-result = unittest.TextTestRunner(verbosity=2).run(suite)
-if not result.wasSuccessful() or result.skipped:
-    raise SystemExit("SDK contract tests failed or skipped")
-' "$sdk/tests" "$sdk/acceptance"
+    "$@" "$root/.pangrova/scripts/run_python_sdk_contracts.py" "$sdk/tests" "$sdk/acceptance"
 }
 
 create_venv "$work/base"

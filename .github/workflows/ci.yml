@@ -655,9 +655,11 @@ jobs:
       - name: E2E truthfulness gate
         run: bash .pangrova/scripts/check-e2e-truthfulness.sh
 
-      - name: Proto descriptor diff gate
+      - name: Proto descriptor binary and semantic gates
         if: needs.change-scope.outputs.runtime == 'true'
-        run: bash .pangrova/scripts/proto-descriptor-diff.sh
+        run: |
+          bash .pangrova/scripts/proto-descriptor-diff.sh
+          bash .pangrova/scripts/tests/proto-descriptor-semantic-test.sh
 
   static-analysis:
     name: Java static analysis

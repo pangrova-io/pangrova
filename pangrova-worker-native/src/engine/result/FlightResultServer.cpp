@@ -2,7 +2,7 @@
 #include "engine/result/ResultFlightStream.h"
 #include "engine/result/ResultPayloadQueue.h"
 #include "engine/result/ResultReadAuthority.h"
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "engine/columnar/StorageLogicalTypeContract.h"
 #include <arrow/util/key_value_metadata.h>
 #include <chrono>
 #include <fstream>

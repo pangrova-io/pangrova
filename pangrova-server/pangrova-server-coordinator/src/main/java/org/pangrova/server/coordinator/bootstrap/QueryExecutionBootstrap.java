@@ -39,7 +39,7 @@ import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.shuffle.api.coordinator.ShuffleCoordinatorSession;
 import org.pangrova.observability.api.tracing.TracingProvider;
-import org.pangrova.streaming.maintenance.MaintenanceScheduler;
+import org.pangrova.table.maintenance.MaintenanceScheduler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

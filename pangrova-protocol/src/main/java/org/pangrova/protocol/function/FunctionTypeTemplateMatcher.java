@@ -21,12 +21,12 @@ final class FunctionTypeTemplateMatcher {
         this.projector = projector;
     }
 
-    boolean match(FunctionTypeTemplate template, Type actual, FunctionSignatureBindings bindings,
+    boolean match(FunctionTypeTemplate template, Type actual, FunctionVariableAssignments bindings,
                   Function<List<FunctionTypePathStep>, String> fieldNames) {
         return match(template, actual, bindings, fieldNames, 0);
     }
 
-    private boolean match(FunctionTypeTemplate template, Type actual, FunctionSignatureBindings bindings,
+    private boolean match(FunctionTypeTemplate template, Type actual, FunctionVariableAssignments bindings,
                           Function<List<FunctionTypePathStep>, String> fieldNames, int depth) {
         consume(template, depth);
         if (template.hasTypeVariable()) return bindings.bindType(template.getTypeVariable(), actual);
@@ -51,7 +51,7 @@ final class FunctionTypeTemplateMatcher {
         return matchSkeleton(template, normalized, bindings, fieldNames, depth);
     }
 
-    private boolean matchSkeleton(FunctionTypeTemplate template, Type actual, FunctionSignatureBindings bindings,
+    private boolean matchSkeleton(FunctionTypeTemplate template, Type actual, FunctionVariableAssignments bindings,
                                   Function<List<FunctionTypePathStep>, String> names, int depth) {
         Message normalized = actual;
         var paths = new HashSet<List<FunctionTypePathStep>>();
@@ -84,7 +84,7 @@ final class FunctionTypeTemplateMatcher {
         return normalized.equals(template.getSkeleton());
     }
 
-    private boolean homogeneous(FunctionTypeTemplate template, Type actual, FunctionSignatureBindings bindings,
+    private boolean homogeneous(FunctionTypeTemplate template, Type actual, FunctionVariableAssignments bindings,
                                 Function<List<FunctionTypePathStep>, String> names, int depth) {
         if (!template.getSkeleton().hasStruct() || template.getSkeleton().getStruct().getTypesCount() != 1
                 || template.getSlotsCount() != 1 || !template.getSlots(0).hasType()) {
@@ -104,7 +104,7 @@ final class FunctionTypeTemplateMatcher {
     }
 
     private static boolean matchInteger(org.pangrova.protocol.v2.FunctionTypeFormula formula,
-                                        FunctionTypePath.Leaf leaf, FunctionSignatureBindings bindings) {
+                                        FunctionTypePath.Leaf leaf, FunctionVariableAssignments bindings) {
         if (leaf.field().getType() != FieldDescriptor.Type.INT32 || !(leaf.value() instanceof Integer value)) {
             throw new IllegalArgumentException("Registered integer slot is not a canonical int32 field");
         }

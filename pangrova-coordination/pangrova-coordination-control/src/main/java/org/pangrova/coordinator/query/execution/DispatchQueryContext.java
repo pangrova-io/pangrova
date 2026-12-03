@@ -2,7 +2,7 @@ package org.pangrova.coordinator.query.execution;
 
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.rerank.RerankerPlanNode;
-import org.pangrova.indexing.planner.vector.VectorSearchNode;
+import org.pangrova.planner.retrieval.vector.VectorSearchNode;
 
 import java.util.List;
 import java.util.Map;

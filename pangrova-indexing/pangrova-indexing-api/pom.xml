@@ -15,8 +15,10 @@
     </properties>
     <dependencies>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-api</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-types</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-batch</artifactId><scope>test</scope></dependency>
+        <!-- Preserve the Connector API's production type and batch contracts. A direct test
+             scope would shadow those legitimate transitive runtime dependencies. -->
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-types</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-batch</artifactId></dependency>
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-api</artifactId></dependency>
         <dependency>

@@ -17,6 +17,7 @@
 
     <modules>
         <module>pangrova-ai-api</module>
+        <module>pangrova-ai-config</module>
         <module>pangrova-ai-http</module>
         <module>pangrova-ai-openai</module>
         <module>pangrova-ai-qwen</module>

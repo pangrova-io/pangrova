@@ -5,7 +5,7 @@
 
 #include <arrow/c/abi.h>
 
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceDatasetPublication.h"

@@ -22,7 +22,7 @@ substrait::NamedStruct declared() {
 
 TEST(CanonicalSerdeOptionsFactoryTest, ActualSdkCallerReceivesIndependentTaskOptions) {
   auto factory = std::make_shared<const CanonicalSerdeOptionsFactory>(
-      CanonicalSerdeOptionsFactory::SchemaBindings{{"output", declared()}}, 1024);
+      CanonicalSerdeOptionsFactory::NodeSchemas{{"output", declared()}}, 1024);
   const facebook::velox::core::QueryConfig query(
       std::unordered_map<std::string, std::string>{{"require_vector_serde_options_factory", "true"}},
       nullptr, factory);
@@ -49,7 +49,7 @@ TEST(CanonicalSerdeOptionsFactoryTest, ActualSdkCallerRejectsMissingTaskOwner) {
 
 TEST(CanonicalSerdeOptionsFactoryTest, ActualSdkCallerRejectsMissingOrUnsupportedNodeBinding) {
   auto factory = std::make_shared<const CanonicalSerdeOptionsFactory>(
-      CanonicalSerdeOptionsFactory::SchemaBindings{{"output", declared()}}, 1024);
+      CanonicalSerdeOptionsFactory::NodeSchemas{{"output", declared()}}, 1024);
   const facebook::velox::core::QueryConfig query(
       std::unordered_map<std::string, std::string>{{"require_vector_serde_options_factory", "true"}},
       nullptr, factory);
