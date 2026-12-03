@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ScopedSourceReaderFactory.h"
 #include "engine/split/SplitConfig.h"
 #include "engine/delete/RowDeleteFilter.h"
 #include "engine/merge/MergeReader.h"
@@ -118,7 +119,8 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
       int64_t preferredOutputBatchBytes = kDefaultBatchTargetBytes,
       int64_t eagerFirstStripeThresholdBytes = 1L * 1024 * 1024,
       facebook::velox::core::ExpressionEvaluator* expressionEvaluator = nullptr,
-      std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig = nullptr);
+      std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig = nullptr,
+      resource::ScopedSourceReaderFactory scopedSourceReaderFactory = {});
 
   void addSplit(
       std::shared_ptr<facebook::velox::connector::ConnectorSplit> split)
@@ -153,6 +155,9 @@ class PangrovaVeloxDataSource : public facebook::velox::connector::DataSource {
   folly::CancellationToken cancellation_token_{cancellation_source_.getToken()};
   std::shared_ptr<resource::TaskObjectReadBudget> read_budget_;
   const std::shared_ptr<const facebook::velox::config::ConfigBase> file_system_config_;
+  // Only the in-process assembler can provide this factory. Task messages
+  // never select a provider implementation or provide trust material.
+  const resource::ScopedSourceReaderFactory scoped_source_reader_factory_;
   std::string current_source_id_;
   std::string current_source_snapshot_;
   // Apply dynamic filters to a RowVector, returning a filtered vector.

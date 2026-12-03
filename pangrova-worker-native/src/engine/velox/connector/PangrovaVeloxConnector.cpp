@@ -199,8 +199,10 @@ PangrovaVeloxDataSource::PangrovaVeloxDataSource(
     int64_t preferredOutputBatchBytes,
     int64_t eagerFirstStripeThresholdBytes,
     facebook::velox::core::ExpressionEvaluator* expressionEvaluator,
-    std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig)
+    std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig,
+    resource::ScopedSourceReaderFactory scopedSourceReaderFactory)
     : file_system_config_(std::move(fileSystemConfig)),
+      scoped_source_reader_factory_(std::move(scopedSourceReaderFactory)),
       pool_(pool),
       output_type_(outputType),
       scan_schema_(scanSchema),
@@ -487,7 +489,7 @@ void PangrovaVeloxDataSource::createReaderPair(
     const auto& exact = *splitConfig.exact_source;
     readFile = resource::ExactSourceReadFile::open(exact.split, *exact.storage,
         exact.storage->tenant_id(), exact.deadline_epoch_ms, read_budget_,
-        pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
+        pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_, scoped_source_reader_factory_);
   } else {
     if (cleanPath.starts_with("s3://") && !splitConfig.file_system_config) {
       throw std::runtime_error("Native S3 read requires the exact Worker-local catalog");

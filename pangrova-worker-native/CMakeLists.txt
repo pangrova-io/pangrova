@@ -679,6 +679,7 @@ if(PANGROVA_BUILD_TESTS)
     target_include_directories(pangrova_native_tests PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${CMAKE_CURRENT_SOURCE_DIR}/test
+      ${CMAKE_CURRENT_SOURCE_DIR}/test-tools/oss-range-qualification
     )
     # Keep tests and Velox in one Mach-O image. Velox RTTI is hidden, so linking
     # tests through the dylib makes header-level dynamic_cast calls compare
