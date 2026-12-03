@@ -3,6 +3,7 @@
 //! It publishes no provider object and does not claim failure/abort drain
 //! evidence. The existing production ABI and writer remain separately gated.
 use std::{
+    collections::BTreeMap,
     io,
     path::Path,
     pin::Pin,
@@ -71,6 +72,15 @@ enum StageState {
     Closed(Option<FileWriteSummary>),
 }
 
+/// Actual successful encoding facts, still local to this stage. The
+/// governing publication authority must independently assign the object
+/// location and freeze its provider revision.
+pub(crate) struct StagedFileFacts {
+    pub(crate) summary: FileWriteSummary,
+    pub(crate) field_ids: Vec<i32>,
+    pub(crate) column_indices: Vec<i32>,
+}
+
 /// A private physical stage for the original ordinary V2.0 file grammar.
 /// Future provider publication and failure joins are independent gates;
 /// successful SDK file closure alone cannot establish either.
@@ -79,6 +89,9 @@ pub(crate) struct ModernStagedWriter {
     writer: Option<FileWriter>,
     stage: FileStage,
     schema: SchemaRef,
+    field_ids: Vec<i32>,
+    column_indices: Vec<i32>,
+    facts: Option<StagedFileFacts>,
     rows: u64,
     state: StageState,
 }
@@ -90,6 +103,42 @@ impl ModernStagedWriter {
         writer_cache_bytes: u64,
         schema: SchemaRef,
     ) -> Result<Self> {
+        let lance_schema = Schema::try_from(schema.as_ref())?;
+        Self::open_with_schema(
+            parent,
+            spill_bytes,
+            writer_cache_bytes,
+            schema,
+            lance_schema,
+        )
+    }
+
+    /// Append must encode the original accepted field IDs, not mint new IDs
+    /// from Arrow positions. The supplied Lance schema is owned by the
+    /// caller's original snapshot; this method has no catalog admission.
+    pub(crate) fn open_for_accepted_schema(
+        parent: &Path,
+        spill_bytes: u64,
+        writer_cache_bytes: u64,
+        lance_schema: &Schema,
+    ) -> Result<Self> {
+        let schema = std::sync::Arc::new(arrow_schema::Schema::from(lance_schema));
+        Self::open_with_schema(
+            parent,
+            spill_bytes,
+            writer_cache_bytes,
+            schema,
+            lance_schema.clone(),
+        )
+    }
+
+    fn open_with_schema(
+        parent: &Path,
+        spill_bytes: u64,
+        writer_cache_bytes: u64,
+        schema: SchemaRef,
+        lance_schema: Schema,
+    ) -> Result<Self> {
         if writer_cache_bytes == 0 || writer_cache_bytes > i64::MAX as u64 {
             return Err(Error::invalid_input(
                 "Modern physical writer requires an explicit cache bound",
@@ -98,12 +147,21 @@ impl ModernStagedWriter {
         // This ordinary physical cohort deliberately preserves the historical
         // wire grammar and V1 schema fence. It is not a Blob writer.
         crate::physical_file::legacy_digest(schema.as_ref())?;
+        lance_schema.validate()?;
+        let (field_ids, column_indices) =
+            versions::data_file_columns(ConcreteFileVersion::V2_0, &lance_schema);
+        let declared = ordinary_column_map(&field_ids, &column_indices)?;
+        if declared.is_empty() {
+            return Err(Error::invalid_input(
+                "No ordinary physical fields to encode",
+            ));
+        }
         let stage = FileStage::new(parent, spill_bytes).map_err(Error::invalid_input)?;
         let sink = OfficialStageSink(stage.open_local_output()?);
         let writer = versions::create_writer(
             ConcreteFileVersion::V2_0,
             Box::new(sink),
-            Schema::try_from(schema.as_ref())?,
+            lance_schema,
             FileWriterOptions {
                 data_cache_bytes: Some(writer_cache_bytes),
                 max_page_bytes: Some(writer_cache_bytes),
@@ -114,6 +172,9 @@ impl ModernStagedWriter {
             writer: Some(writer),
             stage,
             schema,
+            field_ids,
+            column_indices,
+            facts: None,
             rows: 0,
             state: StageState::Open,
         })
@@ -171,6 +232,16 @@ impl ModernStagedWriter {
             return Ok(None);
         }
         let summary = writer.finish().await?;
+        // Bind the persisted field-order map to the actual SDK encoder, not
+        // a positional Arrow reconstruction or an unchecked descriptor.
+        let actual = writer.field_id_to_column_indices();
+        let actual_map = actual.iter().copied().collect::<BTreeMap<_, _>>();
+        let declared_map = ordinary_column_map(&self.field_ids, &self.column_indices)?;
+        if actual.len() != actual_map.len() || actual_map != declared_map {
+            return Err(Error::invalid_input(
+                "Official writer field map differs from its declared physical schema",
+            ));
+        }
         drop(writer);
         if summary.num_rows != self.rows
             || summary.size_bytes != self.stage.size().map_err(Error::invalid_input)?
@@ -180,8 +251,19 @@ impl ModernStagedWriter {
                 "Official closed stage differs from the actual write summary",
             ));
         }
+        self.facts = Some(StagedFileFacts {
+            summary,
+            field_ids: std::mem::take(&mut self.field_ids),
+            column_indices: std::mem::take(&mut self.column_indices),
+        });
         self.state = StageState::Closed(Some(summary));
         Ok(Some(summary))
+    }
+
+    pub(crate) fn closed_facts(&self) -> Result<&StagedFileFacts> {
+        self.facts.as_ref().ok_or_else(|| {
+            Error::invalid_input("Modern physical stage has no closed encoding facts")
+        })
     }
 
     pub(crate) fn closed_stage(&self) -> Result<&FileStage> {
@@ -195,6 +277,25 @@ impl ModernStagedWriter {
     }
 }
 
+fn ordinary_column_map(fields: &[i32], columns: &[i32]) -> Result<BTreeMap<u32, u32>> {
+    if fields.len() != columns.len() {
+        return Err(Error::invalid_input(
+            "Ordinary physical field map is incomplete",
+        ));
+    }
+    let mut map = BTreeMap::new();
+    for (&field, &column) in fields.iter().zip(columns) {
+        let field = u32::try_from(field)
+            .map_err(|_| Error::invalid_input("Ordinary writer requires stable field IDs"))?;
+        let column = u32::try_from(column)
+            .map_err(|_| Error::invalid_input("Ordinary writer requires physical columns"))?;
+        if map.insert(field, column).is_some() {
+            return Err(Error::invalid_input("Ordinary physical field IDs repeat"));
+        }
+    }
+    Ok(map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +304,75 @@ mod tests {
     use futures::TryStreamExt;
     use object_store::{local::LocalFileSystem, ObjectStore};
     use std::sync::Arc;
+
+    #[test]
+    fn official_staged_writer_keeps_nonpositional_dataset_field_ids() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let arrow = Arc::new(ArrowSchema::new(vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("label", DataType::Utf8, true),
+            ]));
+            let mut durable = Schema::try_from(arrow.as_ref()).unwrap();
+            durable.fields[0].id = 7;
+            durable.fields[1].id = 42;
+            let batch = RecordBatch::try_new(
+                arrow.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![71, 72])),
+                    Arc::new(StringArray::from(vec![Some("seventy-one"), None])),
+                ],
+            )
+            .unwrap();
+            let mut writer = ModernStagedWriter::open_for_accepted_schema(
+                &std::env::temp_dir(),
+                1_048_576,
+                65_536,
+                &durable,
+            )
+            .unwrap();
+            writer.write(&batch).await.unwrap();
+            let summary = writer.finish().await.unwrap().unwrap();
+            let facts = writer.closed_facts().unwrap();
+            assert_eq!(facts.summary, summary);
+            assert_eq!(facts.field_ids, vec![7, 42]);
+            assert_eq!(facts.column_indices, vec![0, 1]);
+
+            let stage = writer.closed_stage().unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let observed = crate::control_metadata::observe(store.as_ref(), stage.object(), None)
+                .await
+                .unwrap();
+            let exact = crate::exact_object::ExactObject::new(store, observed, 1_048_576).unwrap();
+            let reader = crate::physical_file::open_exact_file(
+                exact,
+                ConcreteFileVersion::V2_0,
+                2,
+                Some(crate::physical_file::legacy_digest(arrow.as_ref()).unwrap()),
+                crate::physical_file::METADATA_BUDGET,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                reader
+                    .schema()
+                    .fields
+                    .iter()
+                    .map(|field| field.id)
+                    .collect::<Vec<_>>(),
+                facts.field_ids
+            );
+            let mut decoded =
+                crate::physical_file::read_projected(&reader, &["key", "label"], 0..2, 2)
+                    .await
+                    .unwrap();
+            assert_eq!(decoded.try_next().await.unwrap().unwrap(), batch);
+            assert!(decoded.try_next().await.unwrap().is_none());
+        });
+    }
 
     #[test]
     fn official_staged_writer_round_trips_real_ordinary_file_with_exact_summary() {

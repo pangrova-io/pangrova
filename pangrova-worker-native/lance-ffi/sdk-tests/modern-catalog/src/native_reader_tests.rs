@@ -133,6 +133,78 @@ fn owned_partition_retains_exact_snapshot_until_close_and_c_data_lives_on() {
 }
 
 #[test]
+fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let document: Value =
+            serde_json::from_slice(&std::fs::read(root.join("lineage-fixtures.json")).unwrap())
+                .unwrap();
+        let fixture = document
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["label"] == "2.0-inline")
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, fixture, &store).await).await.unwrap();
+        let fragment = &fixture["fragments"][0];
+        let expected_schema = session.schema();
+        let expected_map = lance_file::versions::data_file_columns(
+            lance_file::version::ConcreteFileVersion::V2_0,
+            &session.manifest.schema,
+        );
+        let mut partition = session
+            .partition(
+                number(&fragment["id"]),
+                number(&fragment["rows"]),
+                hash(&fixture["manifest"]["sha256"]),
+                legacy_digest(&expected_schema).unwrap(),
+            )
+            .unwrap();
+        let original = import(partition.next(2).await.unwrap().unwrap());
+        let mut writer = session
+            .stage_ordinary_append(&std::env::temp_dir(), 1_048_576, 65_536)
+            .await
+            .unwrap();
+        assert_eq!(original.schema().as_ref(), &expected_schema);
+        writer.write(&original).await.unwrap();
+        let summary = writer.finish().await.unwrap().unwrap();
+        assert_eq!(summary.num_rows, original.num_rows() as u64);
+        let facts = writer.closed_facts().unwrap();
+        assert_eq!(facts.field_ids, expected_map.0);
+        assert_eq!(facts.column_indices, expected_map.1);
+
+        let stage = writer.closed_stage().unwrap();
+        let observed = observe(store.as_ref(), stage.object(), None).await.unwrap();
+        let exact = ExactObject::new(store, observed, 1_048_576).unwrap();
+        let physical = crate::physical_file::open_exact_file(
+            exact,
+            lance_file::version::ConcreteFileVersion::V2_0,
+            original.num_rows() as u64,
+            Some(legacy_digest(&expected_schema).unwrap()),
+            METADATA_BUDGET,
+        )
+        .await
+        .unwrap();
+        let names = expected_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        let mut decoded = crate::physical_file::read_projected(
+            &physical,
+            &names,
+            0..original.num_rows() as u64,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded.try_next().await.unwrap().unwrap(), original);
+        assert!(decoded.try_next().await.unwrap().is_none());
+    });
+}
+
+#[test]
 fn owned_blob_retains_exact_snapshot_until_range_handle_closes() {
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");

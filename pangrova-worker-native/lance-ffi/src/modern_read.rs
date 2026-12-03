@@ -399,6 +399,29 @@ impl SnapshotReadSession {
         )
     }
 
+    /// Private ordinary append encoding uses exactly this accepted schema.
+    /// Its successful local stage remains a candidate, never publication.
+    #[cfg(feature = "staged-writer")]
+    pub(crate) async fn stage_ordinary_append(
+        &self,
+        parent: &std::path::Path,
+        spill_bytes: u64,
+        writer_cache_bytes: u64,
+    ) -> Result<crate::modern_staged_writer::ModernStagedWriter> {
+        self.manifest_object.verify().await?;
+        if self.manifest.data_storage_format.lance_file_format()
+            != lance_file::version::ConcreteFileVersion::V2_0
+        {
+            return Err(invalid("Ordinary append stage requires the existing V2.0 grammar"));
+        }
+        crate::modern_staged_writer::ModernStagedWriter::open_for_accepted_schema(
+            parent,
+            spill_bytes,
+            writer_cache_bytes,
+            &self.manifest.schema,
+        )
+    }
+
     /// Resolve one qualified Blob through exact stable visibility and the
     /// accepted field's actual single carrier. Need no Arrow binary payload,
     /// provider-specific URI opening, listing or whole-object collection.
