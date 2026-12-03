@@ -394,6 +394,84 @@ TEST_F(RetrievalMergeExecutionTest, PhysicalIdentityPreservesDomainsAndFusesOnly
       {"snapshot-a", "object-a"}, {"snapshot-a", "object-b"}, {"snapshot-b", "object-a"}}));
 }
 
+TEST_F(RetrievalMergeExecutionTest, NestedDictionaryPhysicalKeysMatchFlatBatches) {
+  namespace fv = facebook::velox;
+  fv::test::VectorMaker maker(pool_.get());
+  constexpr fv::vector_size_t kRows = 512;
+  constexpr fv::vector_size_t kShift = 13;
+  auto reverse = fv::allocateIndices(kRows, pool_.get());
+  auto rotate = fv::allocateIndices(kRows, pool_.get());
+  for (fv::vector_size_t row = 0; row < kRows; ++row) {
+    reverse->asMutable<fv::vector_size_t>()[row] = kRows - 1 - row;
+    rotate->asMutable<fv::vector_size_t>()[row] = (row + kShift) % kRows;
+  }
+  auto encode = [&](fv::VectorPtr flat, bool dictionary) -> fv::VectorPtr {
+    if (!dictionary) return flat;
+    // Two dictionary levels compose into a nonidentity mapping. The flat
+    // counterpart below generates the same logical order independently.
+    auto inner = fv::BaseVector::wrapInDictionary(nullptr, reverse, kRows, std::move(flat));
+    auto outer = fv::BaseVector::wrapInDictionary(nullptr, rotate, kRows, std::move(inner));
+    EXPECT_EQ(outer->encoding(), fv::VectorEncoding::Simple::DICTIONARY);
+    EXPECT_TRUE(outer->valueVector());
+    if (outer->valueVector()) {
+      EXPECT_EQ(outer->valueVector()->encoding(), fv::VectorEncoding::Simple::DICTIONARY);
+    }
+    return outer;
+  };
+  auto batch = [&](std::string source, bool dictionary) {
+    std::vector<double> scores;
+    std::vector<std::string> payloads, tables, snapshots, objects;
+    std::vector<int64_t> positions;
+    for (fv::vector_size_t row = 0; row < kRows; ++row) {
+      scores.push_back(source == "vector" ? 0.1 + row / 1000.0 : 1.0 + row);
+      payloads.push_back("payload-" + std::to_string(row));
+      const auto physical = dictionary ? row : kRows - 1 - (row + kShift) % kRows;
+      tables.push_back("table-" + std::to_string(physical / 256));
+      snapshots.push_back("snapshot-" + std::to_string((physical / 128) % 2));
+      objects.push_back("object-" + std::to_string((physical / 32) % 4));
+      positions.push_back(physical % 32);
+    }
+    return maker.rowVector(
+        {"stable_key", "score", "source_id", "payload", std::string(kSourceIdColumnName),
+         std::string(kSourceSnapshotColumnName), std::string(kSourceObjectIdColumnName),
+         std::string(kPhysicalRowPositionColumnName)},
+        {maker.flatVector<std::string>(std::vector<std::string>(kRows, "same")),
+         maker.flatVector<double>(scores),
+         maker.flatVector<std::string>(std::vector<std::string>(kRows, source)),
+         maker.flatVector<std::string>(payloads),
+         encode(maker.flatVector<std::string>(tables), dictionary),
+         encode(maker.flatVector<std::string>(snapshots), dictionary),
+         encode(maker.flatVector<std::string>(objects), dictionary),
+         encode(maker.flatVector<int64_t>(positions), dictionary)});
+  };
+  auto run = [&](RetrievalMergeKind kind, bool dictionary) {
+    auto values = std::make_shared<fv::core::ValuesNode>("physical-key-inputs",
+        std::vector<RowVectorPtr>{batch("vector", dictionary), batch("text", dictionary)}, false);
+    RetrievalMergeConfig config{kind, 1, 2, {4, 5, 6, 7},
+        {{"vector", retrieval::ScoreDirection::kLowerIsBetter, 1.0},
+         {"text", retrieval::ScoreDirection::kHigherIsBetter, 1.0}},
+        kRows, 2 * kRows, 16 * 1024 * 1024, 2, 60, true};
+    return execute(std::make_shared<RetrievalMergeNode>("physical-key-merge", config, values));
+  };
+  for (auto kind : {RetrievalMergeKind::kRrf, RetrievalMergeKind::kLinear}) {
+    const auto flat = run(kind, false);
+    const auto encoded = run(kind, true);
+    // The two sources overlap on all physical rows; the other identity
+    // domains remain distinct even though every visible stable key is equal.
+    ASSERT_EQ(flat.size(), kRows);
+    ASSERT_EQ(encoded.size(), flat.size());
+    for (size_t row = 0; row < flat.size(); ++row) {
+      EXPECT_EQ(encoded[row].key, flat[row].key);
+      EXPECT_EQ(encoded[row].snapshot, flat[row].snapshot);
+      EXPECT_EQ(encoded[row].object, flat[row].object);
+      EXPECT_EQ(encoded[row].position, flat[row].position);
+      EXPECT_EQ(encoded[row].source, flat[row].source);
+      EXPECT_EQ(encoded[row].payload, flat[row].payload);
+      EXPECT_DOUBLE_EQ(encoded[row].score, flat[row].score);
+    }
+  }
+}
+
 TEST_F(RetrievalMergeExecutionTest, PhysicalRankTiesUseTopNLexicalObjectOrder) {
   facebook::velox::test::VectorMaker maker(pool_.get());
   auto batch = maker.rowVector(
