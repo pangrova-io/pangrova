@@ -7,6 +7,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import java.time.Instant;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -63,5 +64,25 @@ class TrainingDatasetLifecycleDefinitionTest {
                 bytes, hash, Instant.EPOCH.plusSeconds(60), "pin",
                 TrainingDatasetReadStrategy.SNAPSHOT, hash, true))
                 .hasMessageContaining("requires retained Paimon snapshot metadata");
+    }
+
+    @Test
+    void servingS3PaimonAndIcebergShapePreservesIndependentMemberOrder() {
+        var key = new TrainingDatasetLifecycleStore.Key(
+                new FeatureCatalogStore.TrainingDatasetId("tenant", "lake", "raw", "dataset"), 1);
+        var iceberg = new TrainingDatasetLifecycleStore.Source("ice.raw.table", "7", "ICEBERG",
+                "iceberg-uuid", "file:/data/iceberg", "schema-identity");
+        var paimon = new TrainingDatasetLifecycleStore.Source("lake.raw.table", "3", "PAIMON",
+                "paimon-uuid", "s3://bucket/lake/table", "schema-identity");
+        byte[] schema = {1, 2, 3};
+        String hash = Sha256Digests.sha256Hex(schema);
+        var definition = new TrainingDatasetLifecycleStore.Definition(key, iceberg, List.of("id"),
+                Base64.getEncoder().encodeToString(schema), hash, Instant.EPOCH.plusSeconds(60), "pin",
+                TrainingDatasetReadStrategy.SNAPSHOT, hash, false, true);
+        var first = new DatasetSourceHold(iceberg, hash, "iceberg-reference", "pin");
+        var second = new DatasetSourceHold(paimon, hash, "paimon-reference", "independent-pin");
+        assertThat(DatasetSourceHold.validate(List.of(second, first), definition,
+                Map.of(iceberg.id(), iceberg.snapshot(), paimon.id(), paimon.snapshot())))
+                .containsExactly(first, second);
     }
 }

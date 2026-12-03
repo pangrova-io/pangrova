@@ -9,7 +9,7 @@ description: "Diagnose and recover from cluster network partitions"
 
 **Risk and recovery contract:** Coordinator peers do not form a majority-consensus election. Shared JDBC metadata grants a single named control lease; query ownership and client routing are separate.
 
-[Repository qualification scenario](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/operations/game-day/scenarios/gd-004-network-partition.md). It is a staging exercise, not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
+A staging exercise is not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
 
 ## Step 1: Confirm the partition
 

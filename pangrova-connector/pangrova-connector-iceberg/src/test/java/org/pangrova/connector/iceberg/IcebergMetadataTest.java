@@ -85,6 +85,35 @@ class IcebergMetadataTest {
     }
 
     @Test
+    void ordinaryTableRetainsItsDeclaredCapabilitiesAndSchemaEvolution() {
+        createNamespace("db");
+        var tableId = TableIdentifier.of("db", "ordinary");
+        catalog.createTable(tableId, TEST_SCHEMA);
+        var handle = metadata.getTableHandle(SESSION, new SchemaTableName("db", "ordinary"));
+        assertThat(handle.capabilities()).isEqualTo(IcebergTableHandle.CAPABILITIES);
+        assertThat(metadata.getTableCapabilities(SESSION, handle)).isEqualTo(IcebergTableHandle.CAPABILITIES);
+        metadata.addColumn(SESSION, handle, "region", PangrovaType.VARCHAR);
+        assertThat(catalog.loadTable(tableId).schema().findField("region")).isNotNull();
+    }
+
+    @Test
+    void retainedReadCapabilityFollowsTheSnapshotSelector() {
+        createNamespace("db");
+        var tableId = TableIdentifier.of("db", "retained");
+        catalog.createTable(tableId, TEST_SCHEMA);
+        var handle = (IcebergTableHandle) metadata.getTableHandle(SESSION, new SchemaTableName("db", "retained"));
+        var retained = handle.asRetainedReadOnly();
+        assertThat(retained.capabilities()).isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
+        assertThat(retained.withSnapshotId(1).withLimit(10).capabilities())
+                .isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
+        assertThat(retained.capabilities().supportsSnapshotIsolation()).isTrue();
+        assertThat(retained.capabilities().supportsWrite()).isFalse();
+        assertThat(retained.capabilities().allowedMaintenanceOperations()).isEmpty();
+        assertThat(retained.capabilities().systemTables()).isEmpty();
+        assertThat(handle.capabilities()).isEqualTo(IcebergTableHandle.CAPABILITIES);
+    }
+
+    @Test
     void listSchemaNames_returnsCreatedNamespaces() {
         createNamespace("sales");
         createNamespace("analytics");

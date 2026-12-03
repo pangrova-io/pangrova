@@ -174,7 +174,7 @@ final class PaimonDatasetReferenceTests {
                 CanonicalJsonMapper.writeValueAsStringUnchecked(lineage), definition, Sha256Digests.sha256Hex(definition), now);
     }
 
-    private static JdbcTrainingDatasetLifecycleStore store(DataSource db, Intent intent, String tenant) {
+    static JdbcTrainingDatasetLifecycleStore store(DataSource db, Intent intent, String tenant) {
         var authority = new GenerationTransactionAuthority() {
             @Override public AuthorizedDispatch authorize(java.sql.Connection c, String t, String job) {
                 throw new AssertionError("No generic job");

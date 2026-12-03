@@ -96,7 +96,11 @@ final class IcebergReadBinder {
         var properties = new LinkedHashMap<>(table.properties());
         properties.put(IcebergTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
         properties.remove(IcebergAcceptedReads.MEMBERSHIP_PROPERTY);
-        if (membership != null) properties.put(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, membership);
+        properties.remove(IcebergTableHandle.RETAINED_READ_ONLY_PROPERTY);
+        if (membership != null) {
+            properties.put(IcebergAcceptedReads.MEMBERSHIP_PROPERTY, membership);
+            properties.put(IcebergTableHandle.RETAINED_READ_ONLY_PROPERTY, "true");
+        }
         var readSchema = membership == null
                 ? IcebergReadSchema.resolve(handle, table, capturedMetadata, currentSchemaJson)
                 : IcebergReadSchema.fromAcceptedPublication(handle, table, capturedMetadata, snapshot);

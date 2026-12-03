@@ -1,8 +1,10 @@
 #include "engine/velox/plan/RetrievalMergeOperator.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -31,6 +33,31 @@ void appendLength(retrieval::CandidateString& output, size_t length) {
   for (int shift = 56; shift >= 0; shift -= 8) {
     output.push_back(static_cast<char>((value >> shift) & 0xffU));
   }
+}
+
+using PhysicalKeyColumns = std::array<facebook::velox::DecodedVector, 4>;
+
+// Read one key from the batch's already-decoded physical identity columns.
+retrieval::CandidateString encodePhysicalStableKey(
+    const PhysicalKeyColumns& columns,
+    facebook::velox::vector_size_t row,
+    RetrievalCandidateMemory& memory) {
+  PhysicalRowKeyEncoder<retrieval::CandidateString> key{&memory};
+  uint64_t row_position = 0;
+  for (size_t ordinal = 0; ordinal < columns.size(); ++ordinal) {
+    const auto& value = columns[ordinal];
+    VELOX_USER_CHECK(!value.isNullAt(row), "Physical retrieval identity must be non-null");
+    if (ordinal == 3) {
+      const int64_t position = value.valueAt<int64_t>(row);
+      VELOX_USER_CHECK_GE(position, 0, "Physical retrieval position must be nonnegative");
+      row_position = static_cast<uint64_t>(position);
+    } else {
+      const auto text = value.valueAt<facebook::velox::StringView>(row);
+      VELOX_USER_CHECK(!text.empty(), "Physical retrieval authority must be nonempty");
+      key.appendText(std::string_view(text.data(), text.size()));
+    }
+  }
+  return std::move(key).finish(row_position);
 }
 
 }  // namespace
@@ -86,6 +113,18 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
   facebook::velox::DecodedVector sources(
       *input->childAt(config_.source_id_channel));
 
+  // A nested dictionary may compose its mappings during decode. Do that
+  // once per physical column rather than repeatedly for each candidate row.
+  std::optional<PhysicalKeyColumns> physical_key;
+  if (config_.physical_identity) {
+    auto& columns = physical_key.emplace();
+    VELOX_USER_CHECK_EQ(config_.stable_key_channels.size(), columns.size(),
+                       "Physical retrieval identity requires four channels");
+    for (size_t ordinal = 0; ordinal < columns.size(); ++ordinal) {
+      columns[ordinal].decode(*input->childAt(config_.stable_key_channels[ordinal]));
+    }
+  }
+
   size_t batch_index = input_batches_.size();
   for (facebook::velox::vector_size_t row = 0; row < input->size(); ++row) {
     if (row % 256 == 0) checkpoint();
@@ -99,7 +138,8 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
         "RetrievalMerge candidate value violates the canonical contract");
     row_references_.push_back(RowReference{batch_index, row});
     candidates_.push_back(retrieval::PooledCandidate{
-        encodeStableKey(input, row),
+        physical_key ? encodePhysicalStableKey(*physical_key, row, memory_)
+                     : encodeStableKey(input, row),
         retrieval::CandidateString(source_view.data(), source_view.size(), &memory_),
         score});
   }
@@ -109,26 +149,6 @@ void RetrievalMergeOperator::addInput(facebook::velox::RowVectorPtr input) {
 retrieval::CandidateString RetrievalMergeOperator::encodeStableKey(
     const facebook::velox::RowVectorPtr& input,
     facebook::velox::vector_size_t row) {
-  if (config_.physical_identity) {
-    VELOX_USER_CHECK_EQ(config_.stable_key_channels.size(), 4,
-                       "Physical retrieval identity requires four channels");
-    PhysicalRowKeyEncoder<retrieval::CandidateString> key{&memory_};
-    uint64_t row_position = 0;
-    for (size_t ordinal = 0; ordinal < 4; ++ordinal) {
-      facebook::velox::DecodedVector value(*input->childAt(config_.stable_key_channels[ordinal]));
-      VELOX_USER_CHECK(!value.isNullAt(row), "Physical retrieval identity must be non-null");
-      if (ordinal == 3) {
-        const int64_t position = value.valueAt<int64_t>(row);
-        VELOX_USER_CHECK_GE(position, 0, "Physical retrieval position must be nonnegative");
-        row_position = static_cast<uint64_t>(position);
-      } else {
-        const auto text = value.valueAt<facebook::velox::StringView>(row);
-        VELOX_USER_CHECK(!text.empty(), "Physical retrieval authority must be nonempty");
-        key.appendText(std::string_view(text.data(), text.size()));
-      }
-    }
-    return std::move(key).finish(row_position);
-  }
   retrieval::CandidateString result(&memory_);
   for (size_t channel : config_.stable_key_channels) {
     const auto& value = input->childAt(channel);

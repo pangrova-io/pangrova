@@ -40,6 +40,7 @@ import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.RetainedReadRelease;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 import static org.pangrova.connector.iceberg.IcebergMaterializationPins.requireExact;
@@ -63,6 +64,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
 
     private final Catalog catalog;
     private final String catalogName;
+    private final IcebergAcceptedReads reads;
 
     /**
      * Creates the provider over a resolved Iceberg catalog.
@@ -71,11 +73,16 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
      * @param catalog Iceberg catalog used for snapshots and manifests
      */
     public IcebergMaterializationSourceProvider(String catalogName, Catalog catalog) {
+        this(catalogName, catalog, IcebergAcceptedReads.NONE);
+    }
+
+    IcebergMaterializationSourceProvider(String catalogName, Catalog catalog, IcebergAcceptedReads reads) {
         if (catalogName == null || catalogName.isBlank()) {
             throw new IllegalArgumentException("catalogName must not be blank");
         }
         this.catalogName = catalogName;
         this.catalog = Objects.requireNonNull(catalog, "catalog");
+        this.reads = Objects.requireNonNull(reads, "reads");
     }
 
     @Override
@@ -86,6 +93,10 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
     @Override
     public MaterializationCapabilities capabilities(SourceRef source) {
         requireSource(source);
+        if (reads.hasReceiptBackedPublication(tableName(source))) {
+            return new MaterializationCapabilities(MaterializationCapabilities.CURRENT_VERSION,
+                    false, false, false, false, false, false, false, false);
+        }
         return new MaterializationCapabilities(
                 MaterializationCapabilities.CURRENT_VERSION,
                 true,
@@ -172,6 +183,10 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         requireText(tenant, "tenant");
         requireText(pinOwner, "pinOwner");
         requireExpected(source, expected);
+        return reads.runOrdinaryMutation(tableName(source), () -> pinOrdinary(source, tenant, expected, pinOwner));
+    }
+
+    private PinnedSource pinOrdinary(SourceRef source, String tenant, SourceSnapshotRef expected, String pinOwner) {
         Table table = load(source);
         if (expected.isEmptySource()) {
             return pinEmpty(source, tenant, expected, pinOwner, table);
@@ -318,8 +333,9 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
     @Override
     public RetainedReadRelease.Receipt releaseRetainedRead(RetainedReadRelease.Request request) {
         requireSource(request.pin().source());
-        return IcebergRetainedReadRelease.release(catalog, () -> load(request.pin().source()), request,
-                tagName(request.pin().pinOwner(), request.selectedSnapshot()));
+        return reads.runOrdinaryMutation(tableName(request.pin().source()), () ->
+                IcebergRetainedReadRelease.release(catalog, () -> load(request.pin().source()), request,
+                        tagName(request.pin().pinOwner(), request.selectedSnapshot())));
     }
 
     @Override
@@ -328,6 +344,10 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         if (pinned.snapshot().isEmptySource()) {
             return;
         }
+        reads.runOrdinaryMutation(tableName(pinned.source()), () -> unpinOrdinary(pinned));
+    }
+
+    private void unpinOrdinary(PinnedSource pinned) {
         Table table = load(pinned.source());
         long snapshotId = parseSnapshot(pinned.snapshot(), pinned.source(), table);
         String tag = tagName(pinned.pinOwner(), snapshotId);
@@ -734,7 +754,12 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         return canonical.toString();
     }
 
+    private static SchemaTableName tableName(SourceRef source) {
+        return new SchemaTableName(source.schema(), source.table());
+    }
+
     private Table load(SourceRef source) {
+        reads.requireOrdinaryTable(tableName(source));
         try {
             Table table = catalog.loadTable(TableIdentifier.of(source.schema(), source.table()));
             table.refresh();
