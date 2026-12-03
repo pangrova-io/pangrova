@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.retrieval;
 
+import com.google.protobuf.UnknownFieldSet;
 import org.pangrova.indexing.api.enums.HybridSearchMode;
 import org.pangrova.execution.api.enums.RetrievalMergeStrategy;
 
@@ -56,6 +57,32 @@ class RetrievalIntentCollectorTest {
                                 assertThat(option.getValue().getInt64Value()).isEqualTo(4));
             }
         }
+    }
+
+    @Test
+    void bindsFilteredDiskAnnWithoutChangingCapabilityWireIdentity() {
+        var capability = BuiltInCapabilityCatalog.filteredDiskAnnRetrievalPlanRef().toBuilder()
+                .mergeUnknownFields(UnknownFieldSet.newBuilder()
+                        .addField(100, UnknownFieldSet.Field.newBuilder().addVarint(7).build())
+                        .build())
+                .build();
+        var node = new VectorSearchNode("catalog.sales.documents", "embedding", new float[]{1.0f, 0.0f},
+                2, DistanceMetric.L2, "index-1", capability, 4, List.of("category = 'science'"),
+                new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, 2), 7, "41", "41", 0);
+        var intents = collector.collectRetrievalArtifactIntents(
+                Optional.of(node), Optional.empty(), "tenant", selectedSources());
+        assertThat(intents).singleElement().satisfies(intent -> {
+            assertThat(intent.capability().toByteArray()).isEqualTo(capability.toByteArray());
+            assertThat(intent.invocationOptions())
+                    .filteredOn(option -> option.getName().equals("search_list_size"))
+                    .singleElement().satisfies(option -> assertThat(option.getValue().getInt64Value()).isEqualTo(4));
+        });
+        var ordinaryAnn = new VectorSearchNode("catalog.sales.documents", "embedding", new float[]{1.0f, 0.0f},
+                2, DistanceMetric.L2, "index-1", BuiltInCapabilityCatalog.hnswRetrievalPlanRef(), 4,
+                List.of("category = 'science'"), new VectorHybridSearchStrategy(HybridSearchMode.ANN_THEN_FILTER, 2),
+                7, "41", "41", 0);
+        assertThat(collector.collectRetrievalArtifactIntents(
+                Optional.of(ordinaryAnn), Optional.empty(), "tenant", selectedSources())).isEmpty();
     }
 
     @Test

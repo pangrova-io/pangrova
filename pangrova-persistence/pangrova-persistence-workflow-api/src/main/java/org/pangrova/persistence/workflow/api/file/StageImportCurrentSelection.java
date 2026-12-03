@@ -1,8 +1,9 @@
-package org.pangrova.persistence.file.api.importing;
+package org.pangrova.persistence.workflow.api.file;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.table.api.ownership.TableControlRecord;
 

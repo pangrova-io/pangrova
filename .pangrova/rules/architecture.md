@@ -149,6 +149,9 @@ is not part of the storage or Lance type contract.
 The shared parsed-artifact cache belongs to `engine/resource/`: it owns the
 weighted in-memory quota and retained lease accounting for immutable parsed
 payloads, not the BM25 or ANN implementations or their artifact planning.
+Engine runtime configures and shuts down the shared quota; capability inventory
+reads readiness directly from that owner. Algorithm-specific caches retain only
+artifact access and eviction, not global quota, readiness or accounting.
 `capabilities/`, `indexing/` and `vector/` may consume that resource without
 the indexing or vector implementations depending on capability-owned headers.
 

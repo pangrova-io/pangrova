@@ -2673,7 +2673,6 @@ artifacts:
       pangrova-file: compile
       pangrova-filesystem-api: compile
       pangrova-security-api: compile
-      pangrova-table: compile
     imports:
       main:
         - pangrova-common
@@ -2681,7 +2680,6 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-security-api
-        - pangrova-table
       test:
         - pangrova-common
         - pangrova-execution-api
@@ -3461,25 +3459,31 @@ artifacts:
     path: pangrova-persistence/pangrova-persistence-workflow-api
     mainPackages:
       - org.pangrova.persistence.workflow.api.exception
+      - org.pangrova.persistence.workflow.api.file
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     pomDependencies:
       pangrova-common: compile
+      pangrova-file: compile
       pangrova-metadata-api: compile
       pangrova-persistence-catalog-api: compile
+      pangrova-persistence-file-api: compile
       pangrova-security-api: compile
       pangrova-table: compile
     imports:
       main:
         - pangrova-common
+        - pangrova-file
         - pangrova-metadata-api
         - pangrova-persistence-catalog-api
+        - pangrova-persistence-file-api
         - pangrova-security-api
         - pangrova-table
       test:
         - pangrova-metadata-api
     exportedPackages:
       - org.pangrova.persistence.workflow.api.exception
+      - org.pangrova.persistence.workflow.api.file
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     providers:

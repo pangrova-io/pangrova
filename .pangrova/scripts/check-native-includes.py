@@ -13,7 +13,7 @@ SOURCE_SUFFIXES = {".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".inc", ".ipp"}
 # to form between independent components.
 EXISTING_CYCLIC_EDGES = {
     "capabilities": {"engine", "indexing", "vector"},
-    "command": {"capabilities", "engine", "jni", "lance", "udf", "vector"},
+    "command": {"capabilities", "engine", "jni", "lance", "udf"},
     "engine": {"capabilities", "indexing", "jni", "lance", "udf", "vector"},
     "indexing": {"engine"},
     "jni": {"capabilities", "command", "engine", "indexing", "udf"},

@@ -120,19 +120,27 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
-    void stageImportTransactionEvidenceUsesFileApiWithoutConcreteProviderCoupling() {
+    void stageImportSelectionUsesWorkflowApiWithoutCouplingFilePersistence() {
         assertThat(MODEL.pomDependencies("pangrova-persistence-file-api"))
-                .containsEntry("pangrova-table", "compile");
+                .doesNotContainKeys("pangrova-table", "pangrova-persistence-workflow-api",
+                        "pangrova-persistence-workflow-postgresql");
+        Set<String> crossDomain = Set.of("pangrova-table", "pangrova-persistence-workflow-api",
+                "pangrova-persistence-workflow-postgresql");
+        assertProductionClosureExcludes("pangrova-persistence-file-api", crossDomain);
+        assertProductionClosureExcludes("pangrova-persistence-file-postgresql", crossDomain);
         assertThat(MODEL.pomDependencies("pangrova-persistence-file-postgresql"))
                 .containsEntry("pangrova-persistence-file-api", "compile")
                 .doesNotContainKeys("pangrova-persistence-workflow-api", "pangrova-persistence-workflow-postgresql");
         assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-api"))
-                .doesNotContainKeys("pangrova-file", "pangrova-persistence-file-api");
+                .containsEntry("pangrova-file", "compile")
+                .containsEntry("pangrova-persistence-file-api", "compile")
+                .containsEntry("pangrova-table", "compile");
         assertThat(MODEL.pomDependencies("pangrova-persistence-workflow-postgresql"))
                 .containsEntry("pangrova-persistence-file-api", "compile")
                 .doesNotContainKeys("pangrova-persistence-file-postgresql", "pangrova-coordination-control",
                         "pangrova-server-coordinator");
         assertThat(MODEL.pomDependencies("pangrova-coordination-control"))
+                .containsEntry("pangrova-persistence-workflow-api", "compile")
                 .containsEntry("pangrova-persistence-workflow-postgresql", "test");
         assertThat(MODEL.imports("pangrova-coordination-control").get("main"))
                 .doesNotContain("pangrova-persistence-workflow-postgresql");

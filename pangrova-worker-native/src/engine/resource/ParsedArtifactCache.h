@@ -22,6 +22,8 @@ namespace pangrova::artifact {
  * Evicted entries with outstanding leases remain resident and charged until
  * they can actually be destroyed. Active lookup ownership and memory
  * ownership are separate: invalidation never grants premature capacity.
+ * The Native runtime owns configuration and shutdown; typed index consumers
+ * use this cache for lookup and eviction, not independent lifecycle control.
  */
 class ParsedArtifactCache final {
  public:

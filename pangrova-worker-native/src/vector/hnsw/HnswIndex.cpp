@@ -519,8 +519,4 @@ std::shared_ptr<HnswIndex> HnswIndexCache::getOrLoad(
       });
 }
 
-bool HnswIndexCache::enabled() const {
-  return artifact::ParsedArtifactCache::instance().enabled();
-}
-
 }  // namespace pangrova::vector::hnsw

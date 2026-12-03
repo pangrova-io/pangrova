@@ -624,8 +624,4 @@ std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
       });
 }
 
-bool IvfPqIndexCache::enabled() const {
-  return artifact::ParsedArtifactCache::instance().enabled();
-}
-
 }  // namespace pangrova::vector::ivfpq

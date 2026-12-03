@@ -26,7 +26,7 @@
 #include "indexing/text/bm25/Bm25Segment.h"
 #include "vector/ann/BinaryIndexIo.h"
 #include "vector/diskann/DiskAnnBuilder.h"
-#include "vector/diskann/DiskAnnIndexCache.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "vector/hnsw/HnswIndex.h"
 #include "vector/ivfpq/IvfPqIndex.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"
@@ -95,8 +95,8 @@ class TestDirectory final {
   }
   ~TestDirectory() {
     ImmutableArtifactCache::instance().shutdown();
-    if (vector::diskann::DiskAnnIndexCache::instance().enabled()) {
-      vector::diskann::DiskAnnIndexCache::instance().shutdown();
+    if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
+      pangrova::artifact::ParsedArtifactCache::instance().shutdown();
     }
     std::error_code ignored;
     std::filesystem::remove_all(path_, ignored);
@@ -465,7 +465,7 @@ TEST(ArtifactRetrievalPlannerTest, DiskAnnPreparationRequiresItsOwnLiveMemoryAnd
   buildArtifacts(directory.path());
   ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto bindings = std::unordered_map<std::string, proto::OperatorBinding>{
       {"diskann-1", buildBinding(directory.path())}};
   split::SplitConfig split;
@@ -497,7 +497,7 @@ TEST(ArtifactRetrievalPlannerTest, MaterializesSearchesAndReusesImmutableCache) 
   buildArtifacts(directory.path());
   ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBinding(directory.path());
   split::SplitConfig split;
   split.split_id = "split-1";
@@ -568,7 +568,7 @@ TEST(ArtifactRetrievalPlannerTest, HnswAndIvfPqExecuteInNativeWithExactRescore) 
     buildArtifacts(directory.path(), algorithm);
     ImmutableArtifactCache::instance().configure(
         (directory.path() / "cache").string(), 16 * 1024 * 1024);
-    vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     auto binding = buildBinding(directory.path(), algorithm);
     split::SplitConfig split;
     split.split_id = "split-1";
@@ -615,7 +615,7 @@ TEST(ArtifactRetrievalPlannerTest, EveryAnnMetricUsesMatchingExactRescore) {
           vector::distanceMetricFromName(metric_name), vectors);
       ImmutableArtifactCache::instance().configure(
           (directory.path() / "cache").string(), 16 * 1024 * 1024);
-      vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+      pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
       auto binding = buildBinding(directory.path(), algorithm, metric_name, 4);
       split::SplitConfig split;
       split.split_id = "split-1";
@@ -652,7 +652,7 @@ TEST(ArtifactRetrievalPlannerTest, AnnExactTieUsesPhysicalPositionBeforeLocalTru
         std::array<uint64_t, 4>{40, 10, 30, 20});
     ImmutableArtifactCache::instance().configure(
         (directory.path() / "cache").string(), 16 * 1024 * 1024);
-    vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     auto binding = buildBinding(directory.path(), algorithm, "L2", 4);
     split::SplitConfig split;
     split.split_id = "split-1";
@@ -675,7 +675,7 @@ TEST(ArtifactRetrievalPlannerTest, AnnMetricFencesQueryBindingAndPersistedBytes)
     buildArtifacts(directory.path(), algorithm); // Persisted L2 bytes.
     ImmutableArtifactCache::instance().configure(
         (directory.path() / "cache").string(), 16 * 1024 * 1024);
-    vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     const auto plan_node = annName(algorithm) + "-1";
     split::SplitConfig split;
     split.split_id = "split-1";
@@ -721,7 +721,7 @@ TEST(ArtifactRetrievalPlannerTest, DisjointSourceRangesUseTheSameCandidatesAndSc
     if (bm25) buildBm25Artifacts(directory.path());
     else buildArtifacts(directory.path(), ann);
     ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
-    vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+    pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
     const auto plan = bm25 ? buildBm25Plan() : buildPlan(ann);
     const auto binding = bm25 ? buildBm25Binding(directory.path()) : buildBinding(directory.path(), ann);
     const auto node = bm25 ? "bm25-1" : annName(ann) + "-1";
@@ -773,7 +773,7 @@ TEST(ArtifactRetrievalPlannerTest, FailsClosedOnDimensionDrift) {
   buildArtifacts(directory.path());
   ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBinding(directory.path());
   binding.mutable_artifacts(0)
       ->mutable_properties(0)
@@ -794,7 +794,7 @@ TEST(ArtifactRetrievalPlannerTest, MaterializesBm25CandidatesAndExactScores) {
   buildBm25Artifacts(directory.path());
   ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBm25Binding(directory.path());
   split::SplitConfig split;
   split.split_id = "split-1";
@@ -834,7 +834,7 @@ TEST(ArtifactRetrievalPlannerTest, Bm25TruncatesEqualScoresByPhysicalPositionNot
   RowLocatorSidecar::writePhysicalRowPositions((directory.path() / "segment.locators").string(),
       std::array<uint64_t, 4>{40, 10, 30, 20});
   ImmutableArtifactCache::instance().configure((directory.path() / "cache").string(), 16 * 1024 * 1024);
-  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBm25Binding(directory.path());
   split::SplitConfig split;
   split.split_id = "split-1";
@@ -855,7 +855,7 @@ TEST(ArtifactRetrievalPlannerTest, Bm25AnalyzerDriftFailsClosed) {
   buildBm25Artifacts(directory.path());
   ImmutableArtifactCache::instance().configure(
       (directory.path() / "cache").string(), 16 * 1024 * 1024);
-  vector::diskann::DiskAnnIndexCache::instance().configure(16 * 1024 * 1024);
+  pangrova::artifact::ParsedArtifactCache::instance().configure(16 * 1024 * 1024);
   auto binding = buildBm25Binding(directory.path());
   binding.mutable_artifacts(0)
       ->mutable_properties(0)

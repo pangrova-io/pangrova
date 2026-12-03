@@ -1254,8 +1254,8 @@ artifacts:
     moduleName: org.pangrova.persistence.file.api
     packageRoots: [org.pangrova.persistence.file.api]
     exports: [org.pangrova.persistence.file.api]
-    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-file, pangrova-filesystem-api, pangrova-security-api, pangrova-table]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-metadata-catalog, pangrova-persistence-generation-postgresql, pangrova-persistence-generation-api, pangrova-persistence-file-postgresql, pangrova-protocol, pangrova-security-access]
+    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-file, pangrova-filesystem-api, pangrova-security-api]
+    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-metadata-catalog, pangrova-persistence-generation-postgresql, pangrova-persistence-generation-api, pangrova-persistence-file-postgresql, pangrova-protocol, pangrova-security-access, pangrova-table, pangrova-persistence-workflow-api, pangrova-persistence-workflow-postgresql]
     friendExports:
       pangrova-file: [org.pangrova.file.api]
     providers: {}
@@ -1296,7 +1296,7 @@ artifacts:
     moduleName: org.pangrova.persistence.workflow.api
     packageRoots: [org.pangrova.persistence.workflow.api]
     exports: [org.pangrova.persistence.workflow.api]
-    allowedImports: [pangrova-metadata-api, pangrova-persistence-catalog-api, pangrova-common, pangrova-security-api, pangrova-table]
+    allowedImports: [pangrova-metadata-api, pangrova-persistence-catalog-api, pangrova-common, pangrova-security-api, pangrova-table, pangrova-file, pangrova-persistence-file-api]
     forbiddenImports: [pangrova-metadata-catalog, pangrova-coordination-control, pangrova-worker, pangrova-server-coordinator, pangrova-planner]
     providers: {}
 

@@ -5,7 +5,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcAcceptedSourceWriteProof;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
-import org.pangrova.persistence.file.api.importing.StageImportDestinationBaseReader;
+import org.pangrova.persistence.workflow.api.file.StageImportDestinationBaseReader;
 import org.pangrova.table.api.ownership.TableControlRecord;
 
 import javax.sql.DataSource;
