@@ -249,7 +249,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var selected = NativeDatasetReadPlanCodec.decode(request, planned);
         var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
         NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
-        return hydrated;
+        return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());
     }
 
     /** Private metadata port; no Native task or public reader is issued here. */

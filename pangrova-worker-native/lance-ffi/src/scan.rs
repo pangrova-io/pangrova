@@ -1,19 +1,25 @@
 //! Canonical manifest partition metadata and exact single-partition readers.
 use crate::{
-    canonical_schema_fingerprint, managed,
-    remaining_commit_time, CanonicalChecksum, StorageContext,
+    managed_reference::{remaining_commit_time, validate},
+    storage::StorageContext,
 };
-use arrow_array::RecordBatch;
+#[cfg(not(pangrova_sdk_modern_storage))]
+use crate::{canonical_schema_fingerprint, managed};
+#[cfg(pangrova_sdk_modern_storage)]
+use crate::modern_managed_read as managed;
 use arrow_schema::Schema;
+#[cfg(not(pangrova_sdk_modern_storage))]
 use futures::StreamExt;
+#[cfg(not(pangrova_sdk_modern_storage))]
 use lance_io::stream::BatchStream;
+#[cfg(not(pangrova_sdk_modern_storage))]
 use lance::Dataset;
 use lance_table::format::Fragment;
 use prost::Message;
 
 pub(crate) use crate::canonical::pangrova::protocol::v2::ScanPartitionDetail as Partition;
 use crate::canonical::pangrova::protocol::v2::{
-    checksum::Algorithm, DatasetScanPartitionsRequest as Request,
+    checksum::Algorithm, Checksum as CanonicalChecksum, DatasetScanPartitionsRequest as Request,
     DatasetScanPartitionsResult as Page,
 };
 
@@ -63,14 +69,17 @@ pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<
 
 async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Vec<u8>, String> {
     let reference = request.accepted_snapshot.as_ref().ok_or("Dataset scan lacks accepted membership")?;
-    managed::validate(reference, &request.dataset_uri, request.version)?;
+    validate(reference, &request.dataset_uri, request.version)?;
     if reference.catalog != request.catalog || reference.tenant_id != request.security.as_ref().unwrap().tenant_id
         || reference.physical_schema_sha256 != request.physical_schema_sha256 {
         return Err("Dataset scan differs from its accepted identity, deployment or schema".into());
     }
     let dataset = managed::open(storage, reference).await?;
     let schema: Schema = dataset.schema().into();
+    #[cfg(not(pangrova_sdk_modern_storage))]
     let schema = canonical_schema_fingerprint(&schema);
+    #[cfg(pangrova_sdk_modern_storage)]
+    let schema = crate::physical_file::legacy_digest(&schema).map_err(|error| error.to_string())?;
     require_checksum(request.physical_schema_sha256.as_ref(), &schema)?;
     let manifest = reference.manifest_sha256.as_ref().unwrap().digest.as_slice();
     let fragments = dataset.manifest().fragments.as_slice();
@@ -134,6 +143,7 @@ fn fragment_page(
     crate::fragment_page::ordered_fragment_page(fragments, after, page_size)
 }
 
+#[cfg(not(pangrova_sdk_modern_storage))]
 pub(crate) async fn select(
     storage: &StorageContext,
     uri: &str,
@@ -156,6 +166,7 @@ pub(crate) async fn select(
 
 /// Physical SDK metadata validation after the caller has established snapshot authority.
 /// This function cannot open a Dataset or establish accepted source membership.
+#[cfg(not(pangrova_sdk_modern_storage))]
 pub(crate) fn select_manifest_fragment(dataset: &Dataset, version: u64, manifest_digest: &[u8],
         partition: &Partition) -> Result<Fragment, String> {
     if dataset.version().version != version {
@@ -184,6 +195,7 @@ pub(crate) fn select_manifest_fragment(dataset: &Dataset, version: u64, manifest
 
 /// Starts the single physical partition scanner used by the accepted reader.
 /// Snapshot identity and catalog authorization remain the caller's mandatory admission.
+#[cfg(not(pangrova_sdk_modern_storage))]
 pub(crate) async fn start_dataset_scan(dataset: &Dataset, partition: &Fragment,
         columns: Option<&[String]>) -> Result<BatchStream, String> {
     let mut scanner = dataset.scan();
@@ -208,11 +220,8 @@ pub(crate) async fn start_dataset_scan(dataset: &Dataset, partition: &Fragment,
 }
 
 /// Shares Arrow buffers while preserving the caller's current batch limit and remainder.
-pub(crate) fn bounded_batch(batch: RecordBatch, requested: usize) -> (RecordBatch, Option<RecordBatch>) {
-    let returned = batch.num_rows().min(requested);
-    let remainder = (returned < batch.num_rows()).then(|| batch.slice(returned, batch.num_rows() - returned));
-    (batch.slice(0, returned), remainder)
-}
+#[cfg(not(pangrova_sdk_modern_storage))]
+pub(crate) use crate::reader_output::bounded_batch;
 
-#[cfg(test)]
+#[cfg(all(test, not(pangrova_sdk_modern_storage)))]
 mod tests;

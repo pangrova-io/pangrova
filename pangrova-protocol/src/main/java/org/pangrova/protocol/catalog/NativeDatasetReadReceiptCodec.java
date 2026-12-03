@@ -97,6 +97,9 @@ public final class NativeDatasetReadReceiptCodec {
                 || wire.getCompleteDataObjects() > SourceExactClosureAck.MAX_DATA_OBJECTS) {
             throw new IllegalArgumentException("Invalid bounded selected receipt set");
         }
+        if (wire.getPhysicalProjectionCount() != 0) {
+            NativeDatasetReadPlanCodec.requireProjection(wire.getPhysicalProjectionList());
+        }
         var scope = new CatalogObjectMembership.Scope(snapshot.exactRevisionScopeSha256(), snapshot.datasetUri());
         var manifest = decodeManifest(snapshot, scope, wire.getManifest());
         var objects = decodeObjects(snapshot, manifest, wire.getObjectsList());

@@ -83,6 +83,71 @@ pub(crate) async fn open_exact_file(
     Ok(reader)
 }
 
+/// Open an ordinary immutable physical FILE using its original table
+/// snapshot's byte size and row interval. The provider observation is local
+/// to this open stream; it cannot become a retained snapshot receipt or
+/// select a versioned table member. All ranges remain pinned to that same
+/// observation during this scan.
+#[cfg(feature = "native-read-abi")]
+pub(crate) async fn open_ordinary_file(
+    storage: &crate::storage::StorageContext,
+    uri: &str,
+    expected_size: u64,
+    scan: &crate::canonical::pangrova::protocol::v2::PhysicalFileScanDetail,
+) -> Result<FileReader> {
+    use crate::control_metadata::{observe, read_exact_range_observed};
+    if expected_size < 40 || scan.row_start > scan.row_end || scan.row_end > scan.physical_rows {
+        return Err(Error::invalid_input("Physical file requires exact size and bounded row interval"));
+    }
+    let (store, path) = storage.ordinary_object_store(uri).await
+        .map_err(Error::invalid_input)?;
+    let observed = observe(store.as_ref(), &path, None).await?;
+    if observed.size != expected_size {
+        return Err(Error::invalid_input("Physical file size differs from its table snapshot"));
+    }
+    let budget = MetadataReadBudget::new(METADATA_BUDGET);
+    // Preserve the original finite footer grammar and limits before the
+    // official file reader allocates/decodes column metadata.
+    budget.charge(40)?;
+    let footer = read_exact_range_observed(
+        store.as_ref(), &observed, expected_size - 40..expected_size, 40, Default::default(),
+    ).await?.bytes().await?;
+    if &footer[36..40] != b"LANC" {
+        return Err(Error::invalid_input("Physical file has invalid Lance footer magic"));
+    }
+    let version = ConcreteFileVersion::from_footer_numbers(
+        u16::from_le_bytes(footer[32..34].try_into().unwrap()),
+        u16::from_le_bytes(footer[34..36].try_into().unwrap()),
+    )?;
+    if !matches!(version, ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1) {
+        return Err(Error::invalid_input("Unsupported ordinary physical file format"));
+    }
+    let globals = u32::from_le_bytes(footer[24..28].try_into().unwrap()) as u64;
+    let columns = u32::from_le_bytes(footer[28..32].try_into().unwrap());
+    let global_start = u64::from_le_bytes(footer[16..24].try_into().unwrap());
+    let global_bytes = globals * 16;
+    if globals == 0 || columns == 0 || columns > 4096
+        || global_start > expected_size - 40
+        || global_bytes > expected_size - 40 - global_start
+        || global_bytes > METADATA_BUDGET
+    {
+        return Err(Error::invalid_input("Physical footer metadata offsets violate their bounds"));
+    }
+    budget.charge(16)?;
+    let first_global = read_exact_range_observed(
+        store.as_ref(), &observed, global_start..global_start + 16, 16, Default::default(),
+    ).await?.bytes().await?;
+    let schema_start = u64::from_le_bytes(first_global[..8].try_into().unwrap());
+    if schema_start > global_start || expected_size - schema_start > METADATA_BUDGET {
+        return Err(Error::invalid_input("Physical metadata exceeds the 64 MiB bound"));
+    }
+    let object = ExactObject::new(store, observed, METADATA_BUDGET as usize)?;
+    let reader = open_scoped_file_with_budget(object, version, scan.physical_rows, None, budget).await?;
+    let schema: ArrowSchema = reader.schema().as_ref().into();
+    crate::blob_contract::require_physical_file_schema(&schema).map_err(Error::invalid_input)?;
+    Ok(reader)
+}
+
 /// The modern raw-file self-described schema is insufficient for Blob V2:
 /// use the exact accepted manifest's logical field IDs and physical mapping,
 /// following the official dataset fragment reader. Never infer the mapping

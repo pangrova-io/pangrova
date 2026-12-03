@@ -68,6 +68,20 @@ fn modern_arrow_batch_c_data_keeps_ownership_and_legacy_id_fence() {
     assert_eq!(imported, batch);
 }
 
+#[cfg(feature = "native-read-abi")]
+#[test]
+fn modern_native_v1_schema_abi_preserves_existing_real_c_data_identity() {
+    let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
+    let exported = FFI_ArrowSchema::try_from(&schema).unwrap();
+    let mut digest = [0u8; 32];
+    assert_eq!(unsafe { crate::modern_read_ffi::lance_ffi_schema_fingerprint(
+        &exported, digest.as_mut_ptr(), digest.len()) }, 0);
+    assert_eq!(hex_digest(digest),
+        "f5ec7d1b9450836a07119c2c1e6735acc873588ad38278d38a8a9a8d02efa3a1");
+    // Original C schema is still owned by the caller and independently usable.
+    assert_eq!(Schema::try_from(&exported).unwrap(), schema);
+}
+
 fn hex_digest(digest: [u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }

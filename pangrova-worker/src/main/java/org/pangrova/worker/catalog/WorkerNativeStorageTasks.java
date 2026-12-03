@@ -11,6 +11,8 @@ import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
@@ -106,13 +108,15 @@ public final class WorkerNativeStorageTasks {
 
     private static void requireSplitLocations(TaskRequest request, CatalogExecutionBinding catalog,
             CatalogControlLease lease) {
+        PhysicalProjection frozenProjection = null;
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
                 if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()) {
                     var partition = split.getFileDetail().getScanPartition();
                     if (partition.hasExactReadReceipts()) {
-                        requireSelectedLanceRead(request, split, partition, lease);
+                        if (frozenProjection == null) frozenProjection = selectedProjection(request);
+                        requireSelectedLanceRead(request, split, partition, lease, frozenProjection);
                     } else if (partition.hasAcceptedSnapshot()) {
                         WorkerStorageRevisionScope.requireSourceSnapshot(
                                 partition.getAcceptedSnapshot(), lease.storageBinding());
@@ -128,7 +132,15 @@ public final class WorkerNativeStorageTasks {
 
     static void requireSelectedLanceRead(TaskRequest request, DataSplit split,
             ScanPartitionDetail partition, CatalogControlLease lease) {
+        requireSelectedLanceRead(request, split, partition, lease, selectedProjection(request));
+    }
+
+    private static void requireSelectedLanceRead(TaskRequest request, DataSplit split,
+            ScanPartitionDetail partition, CatalogControlLease lease, PhysicalProjection projection) {
         var selected = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+        if (!projection.requireSplit(split).equals(partition.getExactReadReceipts().getPhysicalProjectionList())) {
+            throw new IllegalArgumentException("Selected Lance receipt differs from its bound physical projection");
+        }
         var source = partition.getAcceptedSnapshot();
         if (request.getTaskKind() != TaskKind.TASK_KIND_READ
                 || !"lance".equals(split.getConnectorId())
@@ -144,6 +156,18 @@ public final class WorkerNativeStorageTasks {
         WorkerStorageRevisionScope.requireSourceSnapshot(source, lease.storageBinding());
         lease.requireDatasetLocation(selected.manifest().uri());
         selected.objects().forEach(object -> lease.requireDatasetLocation(object.uri()));
+    }
+
+    private static PhysicalProjection selectedProjection(TaskRequest request) {
+        if (request.getOperatorBindingsCount() != 0 || request.getSubstraitPlan().isEmpty()) {
+            throw new IllegalArgumentException("Selected Lance read requires its bound ordinary physical plan");
+        }
+        try {
+            return NativeDatasetReadPlanCodec.physicalProjection(
+                    org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(request.getSubstraitPlan()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Selected Lance read plan is malformed", malformed);
+        }
     }
 
     /** Compare the frozen non-secret route with the actual admitted Worker-local deployment. */

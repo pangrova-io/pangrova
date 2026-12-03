@@ -2329,6 +2329,7 @@ file {
     field { name: "selected_membership_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "selectedMembershipSha256" }
     field { name: "complete_data_objects" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "completeDataObjects" }
     field { name: "complete_membership_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
+    field { name: "physical_projection" number: 6 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
   }
   message_type {
     name: "PhysicalFileScanDetail"

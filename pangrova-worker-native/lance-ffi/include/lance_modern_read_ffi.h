@@ -99,6 +99,16 @@ void lance_modern_s3_managed_session_close(LanceCModernS3ReadSession** session);
 LanceCVersionReader* lance_modern_s3_managed_version_reader_open(
     const LanceCModernS3ReadRoute* route);
 
+/* Existing ordinary exact source profiles. They keep the original admitted
+ * root and literal path-style route; this is not a new storage authority.
+ * The caller validates the canonical split, tenant, catalog and task lease.
+ * All three use the same modern exact Reader and stat/read/close ABI. */
+#define PANGROVA_LANCE_S3_ORDINARY_SOURCE 1u
+#define PANGROVA_LANCE_S3_ICEBERG_WAREHOUSE 2u
+#define PANGROVA_LANCE_S3_PAIMON_RETAINED_SOURCE 3u
+LanceCVersionReader* lance_modern_s3_source_version_reader_open(
+    const LanceCModernS3ReadRoute* route, uint32_t profile);
+
 typedef struct LanceCModernObjectRequirement {
   LanceCModernText path;
   uint32_t has_expected_size;

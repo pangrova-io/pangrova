@@ -8,6 +8,7 @@ fn main() {
     // never selects the modern reader/writer implementations.
     println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_semantic_output)");
     println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_local_stage_output)");
+    println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_modern_storage)");
     let crate_root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest root"));
     let protocol = crate_root.join("../../pangrova-protocol/src/main/proto");
     let imports = crate_root.join("../../pangrova-protocol/src/main/proto-imports");

@@ -2,7 +2,8 @@
 //! process. The canonical C++ filesystem SPI remains the task admission
 //! owner. This adapter reuses the original native scope codec and the
 //! existing synchronous stat/read/close contract, without a new signer.
-use std::{ffi::c_char, ptr, slice, time::Duration};
+use std::{ptr, slice, sync::Arc, time::Duration};
+use tokio::runtime::Runtime;
 
 use object_store::{
     aws::{AmazonS3, AmazonS3Builder}, client::HttpClient, path::Path, RetryConfig,
@@ -13,7 +14,7 @@ use crate::{
     exact_s3_transport::{self, require_s3_scope},
     exact_version_range::{ExactStatFailure, ExactVersionReader, MAX_RANGE_BYTES},
     joined_owner::native_owner::LanceCObjectStat,
-    modern_read_ffi::{ffi, lance_modern_read_last_error, runtime, set_error, LanceCModernText},
+    modern_read_ffi::{ffi, runtime, set_error, LanceCModernText},
 };
 
 #[repr(C)]
@@ -35,14 +36,12 @@ pub struct LanceCModernS3ReadRoute {
 
 pub struct LanceCVersionReader {
     reader: ExactVersionReader,
+    runtime: Arc<Runtime>,
 }
 
-// Both ordinary provider callbacks and the modern dataset C reader report
-// through the same thread-local error. This is not an ABI17 version claim.
-#[no_mangle]
-pub extern "C" fn lance_ffi_last_error() -> *const c_char {
-    lance_modern_read_last_error()
-}
+// The common runtime owns the sole existing C error symbol.
+#[cfg(test)]
+use crate::modern_read_ffi::lance_ffi_last_error;
 
 fn credential(value: String) -> Result<String, String> {
     if value.trim().is_empty() || value.chars().any(char::is_control) {
@@ -75,11 +74,48 @@ pub struct LanceCModernS3ReadSession {
     store: AmazonS3,
     client: HttpClient,
     tls: bool,
+    runtime: Arc<Runtime>,
+}
+
+#[derive(Clone, Copy)]
+enum ReadProfile {
+    Managed,
+    Ordinary,
+    Iceberg,
+    Paimon,
+}
+
+impl ReadProfile {
+    fn from_source_abi(profile: u32) -> Result<Self, String> {
+        match profile {
+            1 => Ok(Self::Ordinary),
+            2 => Ok(Self::Iceberg),
+            3 => Ok(Self::Paimon),
+            _ => Err("Invalid original S3 source profile".into()),
+        }
+    }
+
+    fn scope(self) -> &'static str {
+        match self {
+            Self::Managed => "managed-source-v2",
+            Self::Ordinary => "ordinary-source-file-v1",
+            Self::Iceberg => "iceberg-warehouse",
+            Self::Paimon => "paimon-retained-source-v1",
+        }
+    }
 }
 
 impl LanceCModernS3ReadSession {
     unsafe fn open(route: &LanceCModernS3ReadRoute) -> Result<Self, String> {
-        if route.path_style > 1 || route.tls > 1 {
+        unsafe { Self::open_profile(route, ReadProfile::Managed) }
+    }
+
+    unsafe fn open_profile(route: &LanceCModernS3ReadRoute, profile: ReadProfile) -> Result<Self, String> {
+        // Ordinary source publications retain the existing qualified literal
+        // path-style cohort. Do not extend it via the managed reader's routes.
+        if route.path_style > 1 || route.tls > 1
+            || (!matches!(profile, ReadProfile::Managed) && route.path_style != 1)
+        {
             return Err("Invalid admitted S3 exact route".into());
         }
         let root = unsafe { route.root_uri.copy(8192)? };
@@ -87,13 +123,27 @@ impl LanceCModernS3ReadSession {
         let endpoint = unsafe { route.endpoint.copy(2048)? };
         let region = unsafe { route.region.copy(256)? };
         let root_key = root.strip_prefix("s3://").and_then(|uri| uri.split_once('/'))
-            .filter(|(original_bucket, prefix)| *original_bucket == bucket
-                && !prefix.is_empty() && !prefix.ends_with('/'))
-            .map(|(_, prefix)| prefix)
-            .ok_or("Original managed root differs from S3 route")?.to_owned();
+            .filter(|(original_bucket, _)| *original_bucket == bucket)
+            .map(|(_, prefix)| if matches!(profile, ReadProfile::Ordinary) {
+                // Same ordinary warehouse framing as require_s3_scope:
+                // one optional trailing separator, never an empty bucket root.
+                prefix.strip_suffix('/').unwrap_or(prefix)
+            } else { prefix })
+            .filter(|prefix| !prefix.is_empty() && !prefix.ends_with('/'))
+            .ok_or("Original source root differs from S3 route")?.to_owned();
         // The original manifest is the existing admitted seed, not a grant.
         let original = route.original();
-        unsafe { Self::require_original(&root_key, &route.scope_sha256, &original)?; }
+        let (original_path, original_version) = unsafe {
+            Self::require_original(&root_key, &route.scope_sha256, &original)?
+        };
+        // Keep the ordinary source's existing canonical literal URI and
+        // exact version vocabulary. Managed admission remains unchanged.
+        if !matches!(profile, ReadProfile::Managed)
+            && (original_path.as_ref().contains(['%', '\\', '?', '#'])
+                || original_version.contains(' '))
+        {
+            return Err("Non-canonical original S3 source identity".into());
+        }
         let origin = Url::parse(&endpoint).map_err(|_| "Invalid admitted S3 endpoint")?;
         if origin.path() != "/" || endpoint.ends_with('/') || origin.host().is_none()
             || !origin.username().is_empty() || origin.password().is_some()
@@ -104,7 +154,7 @@ impl LanceCModernS3ReadSession {
             return Err("Invalid original literal S3 endpoint".into());
         }
         let path_style = if route.path_style == 1 { "true" } else { "false" };
-        require_s3_scope("managed-source-v2", &root, &endpoint, &region,
+        require_s3_scope(profile.scope(), &root, &endpoint, &region,
             path_style, &route.scope_sha256)?;
 
         // Explicit original task credentials, never from environment or an
@@ -128,7 +178,7 @@ impl LanceCModernS3ReadSession {
         // new reqwest client or connection pool per selected object.
         let client = HttpClient::new(exact_s3_transport::client(&origin)?);
         Ok(Self { root_key, region, scope_sha256: route.scope_sha256, store, client,
-            tls: route.tls == 1 })
+            tls: route.tls == 1, runtime: runtime()? })
     }
 
     // Borrowed FFI views must be valid for the synchronous call.
@@ -158,9 +208,9 @@ impl LanceCModernS3ReadSession {
     unsafe fn reader(&self, original: &LanceCModernS3ReadOriginal) -> Result<LanceCVersionReader, String> {
         let (path, version) = unsafe { Self::require_original(
             &self.root_key, &self.scope_sha256, original)? };
-        let reader = runtime()?.block_on(ExactVersionReader::in_session(
+        let reader = self.runtime.block_on(ExactVersionReader::in_session(
             &self.store, &self.client, &path, &self.region, &version, original.object_size, self.tls))?;
-        Ok(LanceCVersionReader { reader })
+        Ok(LanceCVersionReader { reader, runtime: self.runtime.clone() })
     }
 }
 
@@ -209,6 +259,20 @@ pub unsafe extern "C" fn lance_modern_s3_managed_version_reader_open(
     })
 }
 
+/// Existing ordinary source owners select only their original canonical
+/// profile. This uses the same provider and version Reader as managed parts.
+#[no_mangle]
+pub unsafe extern "C" fn lance_modern_s3_source_version_reader_open(
+    route: *const LanceCModernS3ReadRoute, profile: u32,
+) -> *mut LanceCVersionReader {
+    ffi(ptr::null_mut(), || {
+        let route = unsafe { route.as_ref() }.ok_or("Missing admitted S3 source route")?;
+        let profile = ReadProfile::from_source_abi(profile)?;
+        let session = unsafe { LanceCModernS3ReadSession::open_profile(route, profile)? };
+        Ok(Box::into_raw(Box::new(unsafe { session.reader(&route.original())? })))
+    })
+}
+
 /// Borrow the caller's exact destination only while the joined local read
 /// is active. The existing C++ task deadline and budget surround this call.
 #[no_mangle]
@@ -227,7 +291,7 @@ pub unsafe extern "C" fn lance_ffi_version_reader_read_with_timeout(
         }
         let destination = unsafe { slice::from_raw_parts_mut(destination, count) };
         let timeout = Duration::from_millis(timeout_ms.min(30_000));
-        match runtime()?.block_on(async {
+        match reader.runtime.block_on(async {
             tokio::time::timeout(timeout, reader.reader.read(offset, destination)).await
         }) {
             Ok(Ok(())) => Ok(0),
@@ -262,7 +326,7 @@ pub unsafe extern "C" fn lance_ffi_version_reader_stat(
             set_error("Scoped exact metadata deadline expired".into());
             return Ok(-2);
         }
-        match runtime()?.block_on(reader.reader.stat(Duration::from_millis(timeout_ms))) {
+        match reader.runtime.block_on(reader.reader.stat(Duration::from_millis(timeout_ms))) {
             Ok(observed) => {
                 let mut result = LanceCObjectStat::default();
                 result.size = observed.size;

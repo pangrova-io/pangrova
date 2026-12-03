@@ -281,6 +281,10 @@ message LancePartitionReadReceipts {
   // Original complete seal is distinct from this bounded selected subset.
   uint64 complete_data_objects = 4;
   Checksum complete_membership_sha256 = 5;
+  // Final physical scan projection in exact ordinal order. The metadata-only
+  // original manifest request has none; a dispatched selected reader must
+  // carry the projection echoed by the SDK and resolved from its bound ReadRel.
+  repeated string physical_projection = 6;
 }
 
 message PhysicalFileScanDetail {

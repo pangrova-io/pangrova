@@ -23,6 +23,12 @@ pub(crate) fn next_nonempty<E>(
     }
 }
 
+pub(crate) fn bounded_batch(batch: RecordBatch, requested: usize) -> (RecordBatch, Option<RecordBatch>) {
+    let returned = batch.num_rows().min(requested);
+    let remainder = (returned < batch.num_rows()).then(|| batch.slice(returned, batch.num_rows() - returned));
+    (batch.slice(0, returned), remainder)
+}
+
 /// The existing physical ABI keeps its historical metadata-free root;
 /// semantic identities require the actual RecordBatch schema on the wire.
 enum SchemaExport {
@@ -131,6 +137,17 @@ mod tests {
     use arrow_array::{Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
+
+    #[test]
+    fn physical_batch_limit_preserves_the_remaining_rows_without_copy() {
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int64, false)]));
+        let source = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
+        let (first, rest) = bounded_batch(source, 1);
+        assert_eq!(first.num_rows(), 1);
+        let rest = rest.unwrap();
+        assert_eq!(rest.num_rows(), 2);
+        assert_eq!(rest.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[2, 3]);
+    }
 
     #[test]
     fn empty_sdk_batches_are_not_eof_and_do_not_hide_next_error_or_data() {

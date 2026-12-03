@@ -73,15 +73,28 @@ class SelectedLanceReadAdmissionTest {
         var publication = SourceRetentionIdentity.from(source);
         var requirements = new Requirements(publication, 7, 2,
                 List.of(new ObjectRequirement("data/part-a.lance", 4)));
-        var wire = NativeDatasetReadReceiptCodec.bind(partition, new Hydrated(source, requirements,
-                new SelectedMembers(new AcceptedSourceClosure(publication, manifest, 1, selected),
-                        List.of(data), selected)));
+        var wire = org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.freezeProjection(
+                NativeDatasetReadReceiptCodec.bind(partition, new Hydrated(source, requirements,
+                    new SelectedMembers(new AcceptedSourceClosure(publication, manifest, 1, selected),
+                            List.of(data), selected))), List.of("key"));
         var split = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
-                "lance", "lake.table", "3", "table:3:7", root, 0, 0, Map.of(),
+                "lance", "lake.data.table", "3", "table:3:7", root, 0, 0, Map.of(),
                 FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
                         .setScanPartition(wire).build())).toBuilder().setCatalog(catalog).build();
+        var schema = io.substrait.proto.NamedStruct.newBuilder().addNames("key")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().addTypes(io.substrait.proto.Type.newBuilder()
+                        .setI64(io.substrait.proto.Type.I64.newBuilder()
+                                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED))));
+        var read = io.substrait.proto.ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                        .addAllNames(List.of("lake", "data", "table")));
+        var plan = io.substrait.proto.Plan.newBuilder()
+                .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
+                        .setInput(io.substrait.proto.Rel.newBuilder().setRead(read)).addNames("key"))).build();
         var request = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ)
-                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant")).addSplits(split).build();
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant")).addSplits(split)
+                .setSubstraitPlan(plan.toByteString()).build();
         var released = new AtomicInteger();
         try (var lease = new CatalogControlLease(released::incrementAndGet, storage)) {
             WorkerNativeStorageTasks.requireSelectedLanceRead(request, split, wire, lease);

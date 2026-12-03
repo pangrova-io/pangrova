@@ -38,6 +38,14 @@ def legacy(root: Path) -> None:
         stream.seek(-8, 2)
         assert stream.read() == bytes([0, 0, 3, 0]) + b"LANC"
     assert ds.to_table().to_pylist() == table.to_pylist()
+    # A distinct genuine old SDK snapshot with one deleted physical row.
+    # Keep the original DATA/manifest corpus untouched for both read paths.
+    deleted_root = root / "legacy-deleted-dataset"
+    deleted = lance.write_dataset(table, deleted_root, data_storage_version="2.0")
+    deleted.delete("id = 7")
+    deleted = lance.dataset(deleted_root)
+    assert deleted.version == 2
+    assert deleted.to_table(columns=["id"]).column("id").to_pylist() == [-(2**63), 2**63 - 1]
     print(json.dumps({"sdk": version("pylance"), "file": output.name,
                       **receipt(output)}))
 

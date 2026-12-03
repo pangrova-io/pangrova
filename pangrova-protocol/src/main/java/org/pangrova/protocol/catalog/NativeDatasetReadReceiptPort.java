@@ -7,6 +7,10 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -113,6 +117,22 @@ public interface NativeDatasetReadReceiptPort {
      * original catalog authority hydrates those selected members. Not a public scan admission. */
     ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
             ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection);
+
+    /** Plan one actual physical split from the already bound ordinary stage.
+     * This is the private exact receipt path; it does not select a Worker or
+     * activate unqualified production admission. */
+    default DataSplit planReadSplit(ConnectorSession session, DataSplit split, PhysicalProjection finalProjection) {
+        var projection = finalProjection.requireSplit(split);
+        DataSplitProtoCodec.requireStableSplitId(split);
+        var partition = split.getFileDetail().getScanPartition();
+        var snapshot = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), split.getCatalog());
+        var selected = planPartitionReadReceipts(session, partition, snapshot, projection);
+        if (!selected.getExactReadReceipts().getPhysicalProjectionList().equals(projection)
+                || !selected.toBuilder().clearExactReadReceipts().build().equals(partition)) {
+            throw new IllegalArgumentException("Selected receipts differ from the final physical scan");
+        }
+        return split.toBuilder().setFileDetail(split.getFileDetail().toBuilder().setScanPartition(selected)).build();
+    }
 
     Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             Requirements requirements);

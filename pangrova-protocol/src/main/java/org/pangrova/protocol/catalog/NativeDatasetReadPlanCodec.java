@@ -9,6 +9,13 @@ import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
+import io.substrait.proto.Plan;
+import io.substrait.proto.ReadRel;
+import io.substrait.proto.Rel;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -36,13 +43,97 @@ public final class NativeDatasetReadPlanCodec {
         var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
         if (!request.getSecurity().getTenantId().equals(source.tenant())
                 || !source.datasetUri().startsWith("s3://") || !original.objects().isEmpty()
+                || partition.getExactReadReceipts().getPhysicalProjectionCount() != 0
                 || source.manifestSize() > request.getMetadataBudgetBytes()) {
             throw new IllegalArgumentException("Read plan requires its exact original manifest-only selection");
         }
         return source;
     }
 
-    private static void requireProjection(List<String> columns) {
+    /** One frozen ordinary scan identity and exact physical projection. The
+     * stage and Worker parse their final plan once, then recheck every split
+     * against that same immutable projection rather than walking it per split. */
+    public static final class PhysicalProjection {
+        private final String catalog;
+        private final String sourceId;
+        private final List<String> columns;
+
+        private PhysicalProjection(String catalog, String sourceId, List<String> columns) {
+            this.catalog = catalog;
+            this.sourceId = sourceId;
+            this.columns = List.copyOf(columns);
+        }
+
+        /** Verifies that this immutable split belongs to the original final ReadRel. */
+        public List<String> requireSplit(DataSplit split) {
+            var detail = split.getFileDetail();
+            if (!"lance".equals(split.getConnectorId()) || !split.hasCatalog()
+                    || !split.hasFileDetail() || detail.getFileFormat() != FileFormat.FILE_FORMAT_LANCE
+                    || !detail.hasScanPartition() || !detail.getScanPartition().hasAcceptedSnapshot()
+                    || detail.hasSchemaEvolution() || detail.hasSchemaDescriptorRef()
+                    || detail.getIndexEvalHintsCount() != 0 || detail.getRequiredSubfieldsCount() != 0
+                    || split.getPartitionValuesCount() != 0
+                    || !catalog.equals(split.getCatalog().getCatalogName())
+                    || !sourceId.equals(split.getSourceId())) {
+                throw new IllegalArgumentException("Exact retained read requires its original ordinary scan");
+            }
+            return columns;
+        }
+    }
+
+    /** The Native TableScan reads the complete ReadRel base schema before
+     * Filter/Project, not root SQL outputs or flattened DFS field labels. */
+    public static PhysicalProjection physicalProjection(Plan plan) {
+        SubstraitProtocolVersion.validate(plan);
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
+            throw new IllegalArgumentException("Exact retained read requires a single final plan root");
+        }
+        ReadRel read = ordinaryRead(plan.getRelations(0).getRoot().getInput());
+        var names = read.getNamedTable().getNamesList();
+        if (!read.hasNamedTable() || names.size() != 3 || !read.hasBaseSchema()
+                || names.stream().anyMatch(name -> name.isBlank() || name.contains("."))) {
+            throw new IllegalArgumentException("Final ReadRel requires an unambiguous physical source");
+        }
+        var fields = SubstraitRelationLayout.topLevelNames(read.getBaseSchema());
+        if (new HashSet<>(fields).size() != fields.size()) {
+            throw new IllegalArgumentException("Final ReadRel repeats a physical source field");
+        }
+        var physical = new ArrayList<String>();
+        boolean rowPosition = false;
+        for (String name : fields) {
+            switch (name) {
+                case "$pangrova$row_position" -> rowPosition = true;
+                case "$pangrova$source_id", "$pangrova$source_snapshot", "$pangrova$source_object_id" -> { }
+                case "$pangrova$retrieval_score" ->
+                        throw new IllegalArgumentException("Retrieval overlays require their own read qualification");
+                default -> physical.add(name);
+            }
+        }
+        // Source identities are constants; if no value column is requested,
+        // the SDK's actual visible physical row position is the bounded carrier.
+        if (rowPosition || physical.isEmpty()) physical.add("$pangrova$row_position");
+        requireProjection(physical);
+        return new PhysicalProjection(names.get(0), String.join(".", names), physical);
+    }
+
+    private static ReadRel ordinaryRead(Rel root) {
+        Rel relation = root;
+        for (int depth = 0; depth < 1024; depth++) {
+            if (relation.hasRead()) return relation.getRead();
+            relation = switch (relation.getRelTypeCase()) {
+                case FILTER -> relation.getFilter().getInput();
+                case PROJECT -> relation.getProject().getInput();
+                case FETCH -> relation.getFetch().getInput();
+                case SORT -> relation.getSort().getInput();
+                case EXCHANGE -> relation.getExchange().getInput();
+                default -> throw new IllegalArgumentException("Retained read requires one ordinary relation chain");
+            };
+        }
+        throw new IllegalArgumentException("Retained read relation chain exceeds its bound");
+    }
+
+    /** Existing common physical projection bounds, used by metadata and dispatch. */
+    public static void requireProjection(List<String> columns) {
         if (columns.isEmpty() || columns.size() > MAX_PROJECTION) {
             throw new IllegalArgumentException("Read plan requires a bounded physical projection");
         }
@@ -78,6 +169,17 @@ public final class NativeDatasetReadPlanCodec {
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed Native partition requirements", malformed);
         }
+    }
+
+    /** Freeze the actual SDK-echoed projection only after original receipt hydration. */
+    public static ScanPartitionDetail freezeProjection(ScanPartitionDetail selected, List<String> columns) {
+        NativeDatasetReadReceiptCodec.decodeOriginalSelection(selected);
+        requireProjection(columns);
+        if (selected.getExactReadReceipts().getPhysicalProjectionCount() != 0) {
+            throw new IllegalArgumentException("A selected receipt already has a frozen projection");
+        }
+        return selected.toBuilder().setExactReadReceipts(selected.getExactReadReceipts().toBuilder()
+                .addAllPhysicalProjection(columns)).build();
     }
 
     /** The second original-authority read must preserve the exact manifest and complete original seal. */

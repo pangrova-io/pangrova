@@ -81,6 +81,38 @@ mod exact_version_range;
 #[cfg(feature = "native-read-abi")]
 #[path = "../../../src/modern_s3_read_ffi.rs"]
 mod modern_s3_read_ffi;
+#[cfg(feature = "native-read-abi")]
+pub mod canonical {
+    include!(concat!(env!("OUT_DIR"), "/canonical.rs"));
+}
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/storage.rs"]
+mod storage;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/modern_storage_ffi.rs"]
+mod modern_storage_ffi;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/modern_ordinary_read_ffi.rs"]
+mod modern_ordinary_read_ffi;
+#[cfg(feature = "managed-dataset-abi")]
+#[path = "../../../src/managed_reference.rs"]
+mod managed_reference;
+#[cfg(feature = "managed-dataset-abi")]
+#[path = "../../../src/scan.rs"]
+mod scan;
+#[cfg(feature = "managed-dataset-abi")]
+#[path = "../../../src/scan_identity.rs"]
+mod scan_identity;
+#[cfg(feature = "managed-dataset-abi")]
+#[path = "../../../src/modern_managed_read.rs"]
+mod modern_managed_read;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/physical_payload.rs"]
+mod physical_payload;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/modern_artifact_storage_ffi.rs"]
+mod modern_artifact_storage_ffi;
+
 #[cfg(feature = "arrow-fence")]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;

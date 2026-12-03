@@ -8,7 +8,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     slice,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use arrow_array::ffi::FFI_ArrowArray;
@@ -40,14 +40,38 @@ thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
 }
 
-// This runtime belongs only to the independent modern SDK process. A coherent
-// production cutover uses the one existing Native runtime, never both graphs.
-static RUNTIME: OnceLock<Result<Runtime>> = OnceLock::new();
+// Same one-runtime-per-active-Native-lifecycle contract as the existing
+// product. Open handles retain their actual runtime, so dropping the global
+// reference never detaches or invalidates an active operation. This module
+// belongs only to the single official modern SDK graph.
+static RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
 
-pub(crate) fn runtime() -> Result<&'static Runtime> {
-    RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread()
-        .enable_all().build().map_err(|error| error.to_string()))
-        .as_ref().map_err(Clone::clone)
+pub(crate) fn runtime() -> Result<Arc<Runtime>> {
+    let mut active = RUNTIME.lock().unwrap_or_else(|failure| failure.into_inner());
+    if let Some(runtime) = active.as_ref() {
+        return Ok(runtime.clone());
+    }
+    let created = Arc::new(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_name("lance-ffi-rt")
+        .enable_all().build().map_err(|error| error.to_string())?);
+    *active = Some(created.clone());
+    Ok(created)
+}
+
+#[no_mangle]
+pub extern "C" fn lance_ffi_runtime_init() -> i32 {
+    ffi(-1, || runtime().map(|_| 0))
+}
+
+#[no_mangle]
+pub extern "C" fn lance_ffi_runtime_shutdown() {
+    ffi((), || {
+        let active = RUNTIME.lock().unwrap_or_else(|failure| failure.into_inner()).take();
+        // Runtime drop can join; never hold the global mutex while waiting.
+        drop(active);
+        Ok(())
+    })
 }
 
 pub(crate) fn set_error(error: String) {
@@ -240,6 +264,7 @@ async fn observe(source: JoinedReadSource) -> Result<ExactObject> {
 
 pub struct LanceCModernReadTask {
     task: Arc<JoinedReadTask>,
+    runtime: Arc<Runtime>,
 }
 
 pub struct LanceCModernPartitionPlan {
@@ -248,6 +273,7 @@ pub struct LanceCModernPartitionPlan {
 
 pub struct LanceCModernPartitionReader {
     reader: JoinedPartitionReader,
+    runtime: Arc<Runtime>,
 }
 
 #[no_mangle]
@@ -255,12 +281,47 @@ pub extern "C" fn lance_modern_read_last_error() -> *const c_char {
     LAST_ERROR.with(|slot| slot.borrow().as_ptr())
 }
 
+// Historical callers retrieve the same per-thread error on this graph.
+#[no_mangle]
+pub extern "C" fn lance_ffi_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| {
+        let error = slot.borrow();
+        if error.as_bytes().is_empty() { ptr::null() } else { error.as_ptr() }
+    })
+}
+
+/// Preserve the established public V1 physical schema fence. The modern
+/// semantic V3 authority is distinct: it must never replace this digest.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_schema_fingerprint(
+    schema: *const FFI_ArrowSchema, out_sha256: *mut u8, out_len: usize,
+) -> i32 {
+    ffi(-1, || {
+        if schema.is_null() || out_sha256.is_null() || out_len != 32 {
+            return Err("Schema and 32-byte fingerprint output are required".into());
+        }
+        // Both imports borrow the exact Arrow C schema, never its array
+        // buffers or its release callback. The original ordinary managed
+        // schema policy remains in force; no V3 or Blob admission here.
+        let current = arrow_schema::Schema::try_from(unsafe { &*schema })
+            .map_err(|error| error.to_string())?;
+        crate::blob_contract::require_managed_dataset_schema(&current)?;
+        let historical = unsafe { pangrova_lance_schema_fence::import_c_schema(schema.cast()) }
+            .map_err(|error| error.to_string())?;
+        let fingerprint = pangrova_lance_schema_fence::try_fingerprint(&historical)
+            .map_err(|error| error.to_string())?;
+        unsafe { ptr::copy_nonoverlapping(fingerprint.as_ptr(), out_sha256, fingerprint.len()); }
+        Ok(0)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn lance_modern_read_task_open() -> *mut LanceCModernReadTask {
     ffi(ptr::null_mut(), || {
-        runtime()?;
+        let runtime = runtime()?;
         Ok(Box::into_raw(Box::new(LanceCModernReadTask {
             task: Arc::new(JoinedReadTask::default()),
+            runtime,
         })))
     })
 }
@@ -272,7 +333,7 @@ pub unsafe extern "C" fn lance_modern_read_task_close(slot: *mut *mut LanceCMode
         let slot = unsafe { slot.as_mut() }.ok_or("Missing modern task handle slot")?;
         let Some(task) = (unsafe { (*slot).as_ref() }) else { return Ok(0); };
         // Only actual joined completion consumes the task handle.
-        runtime()?.block_on(task.task.close()).map_err(|error| error.to_string())?;
+        task.runtime.block_on(task.task.close()).map_err(|error| error.to_string())?;
         drop(unsafe { Box::from_raw(*slot) });
         *slot = ptr::null_mut();
         Ok(0)
@@ -290,7 +351,7 @@ pub unsafe extern "C" fn lance_modern_partition_plan(
         let unit = unsafe { ReadUnit::decode(unit.as_ref().ok_or("Missing read unit")?)? };
         let manifest = unsafe { take_object(&task.task, manifest.as_mut().ok_or("Missing manifest owner")?)? };
         unit.require_manifest(&manifest)?;
-        runtime()?.block_on(async {
+        task.runtime.block_on(async {
             let reader = unit.open(&task.task, observe(manifest).await?, HashMap::new()).await?;
             let required = reader.required_objects().map_err(|error| error.to_string())?;
             let requirements = required.into_iter().map(|object| {
@@ -362,7 +423,7 @@ pub unsafe extern "C" fn lance_modern_partition_reader_open(
                 sources.push(unsafe { take_object(&task.task, object)? });
             }
         }
-        runtime()?.block_on(async {
+        task.runtime.block_on(async {
             let manifest = observe(manifest).await?;
             // Open only the original manifest first. Derive actual physical
             // requirements before any data-carrier HEAD or payload IO.
@@ -395,7 +456,9 @@ pub unsafe extern "C" fn lance_modern_partition_reader_open(
             let reader = reader.hydrate_exact_selection(receipts)
                 .map_err(|error| error.to_string())?
                 .with_joined_task(&task.task).map_err(|error| error.to_string())?;
-            Ok(Box::into_raw(Box::new(LanceCModernPartitionReader { reader })))
+            Ok(Box::into_raw(Box::new(LanceCModernPartitionReader {
+                reader, runtime: task.runtime.clone(),
+            })))
         })
     })
 }
@@ -424,7 +487,7 @@ pub unsafe extern "C" fn lance_modern_partition_reader_next(
     ffi(-1, || {
         if array.is_null() || schema.is_null() { return Err("Missing Arrow batch output".into()); }
         let reader = unsafe { reader.as_mut() }.ok_or("Missing modern partition reader")?;
-        let next = runtime()?.block_on(reader.reader.next(max_rows)).map_err(|error| error.to_string())?;
+        let next = reader.runtime.block_on(reader.reader.next(max_rows)).map_err(|error| error.to_string())?;
         if let Some((data, declared)) = next {
             unsafe { ptr::write(array, data); ptr::write(schema, declared); }
             Ok(1)

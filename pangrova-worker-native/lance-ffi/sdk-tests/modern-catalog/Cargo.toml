@@ -23,7 +23,9 @@ lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append"]
 native-owner-fixtures = ["snapshot-reader"]
 # Real private standalone C ABI, not linked into the old production SDK.
-native-read-abi = ["snapshot-reader", "dep:reqwest"]
+native-read-abi = ["snapshot-reader", "dep:reqwest", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]
+# Existing ordinary managed Dataset API, distinct from retained selected reads.
+managed-dataset-abi = ["native-read-abi", "dep:lance"]
 transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
 catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
 
@@ -35,6 +37,7 @@ bytes = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
+lance = { version = "=15.0.0", default-features = false, optional = true }
 lance-table = { version = "=15.0.0", optional = true }
 lance-io = { version = "=15.0.0", default-features = false, optional = true }
 lance-core = { version = "=15.0.0", optional = true }
@@ -52,6 +55,11 @@ url = { version = "=2.5.9", optional = true }
 chrono = { version = "=0.4.45", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 prost = { version = "=0.14.6", optional = true }
+prost-types = { version = "=0.14.6", optional = true }
+percent-encoding = { version = "2", optional = true }
+
+[build-dependencies]
+prost-build = { version = "=0.14.6", optional = true }
 
 [profile.dev]
 debug = 0

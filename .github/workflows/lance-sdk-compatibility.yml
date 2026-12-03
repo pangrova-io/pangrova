@@ -4,12 +4,24 @@ on:
   pull_request:
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-protocol/src/main/proto/**'
+      - 'pangrova-protocol/src/main/proto-imports/**'
+      - '.pangrova/scripts/proto-descriptors/**'
+      - '.pangrova/scripts/proto-descriptor-diff.sh'
+      - '.pangrova/scripts/ProtoDescriptorManifest.java'
+      - 'pom.xml'
       - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
       - '.github/workflows/lance-sdk-compatibility.yml'
   push:
     branches: [main, develop]
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-protocol/src/main/proto/**'
+      - 'pangrova-protocol/src/main/proto-imports/**'
+      - '.pangrova/scripts/proto-descriptors/**'
+      - '.pangrova/scripts/proto-descriptor-diff.sh'
+      - '.pangrova/scripts/ProtoDescriptorManifest.java'
+      - 'pom.xml'
       - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
       - '.github/workflows/lance-sdk-compatibility.yml'
 
@@ -29,6 +41,13 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Verify canonical binary and semantic descriptors for Rust codegen
+        run: bash .pangrova/scripts/proto-descriptor-diff.sh
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -40,3 +59,51 @@ jobs:
           echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
       - name: Run genuine released SDK compatibility corpus
         run: bash pangrova-worker-native/lance-ffi/sdk-tests/run-modern-compatibility.sh "$RUNNER_TEMP/lance-sdk-compatibility"
+
+  ordinary-full-dataset:
+    name: Official full Dataset SDK and ordinary C Data reader
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: maven
+      - name: Verify canonical binary and semantic descriptors for Rust codegen
+        run: bash .pangrova/scripts/proto-descriptor-diff.sh
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify repository-pinned Rust toolchain
+        working-directory: pangrova-worker-native/lance-ffi
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
+          echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
+      - name: Build the full official Dataset crate and read a real historical Dataset through the ordinary ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          work="$RUNNER_TEMP/lance-ordinary-dataset"
+          mkdir -p -- "$work"
+          python3 -m venv "$work/legacy-python"
+          legacy="$work/legacy-python/bin/python"
+          "$legacy" -m pip install --only-binary=:all: pylance==0.20.0 pyarrow==20.0.0 numpy==2.3.5
+          "$legacy" -m pip check
+          export PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$work/physical"
+          "$legacy" "$fixture/physical_fixtures.py" legacy "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"
+          export CARGO_TARGET_DIR="$work/target"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          cargo build --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
+            --no-default-features --features managed-dataset-abi --lib
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
+            --no-default-features --features managed-dataset-abi,physical-fixtures \
+            modern_managed_read::tests::ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses \
+            -- --exact --test-threads=1 2>&1 | tee "$work/ordinary-dataset-test.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/ordinary-dataset-test.log"

@@ -13,6 +13,7 @@ use reqwest::header;
 use url::Url;
 
 use crate::{exact_range_policy, exact_s3_transport};
+pub(crate) use crate::exact_s3_transport::require_s3_scope;
 pub(crate) use crate::exact_range_policy::{
     ExactStatFailure, ExactVersionStat, MAX_RANGE_BYTES,
 };

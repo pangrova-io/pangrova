@@ -14,7 +14,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::error::ArrowError;
@@ -35,6 +34,8 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 mod managed;
+mod managed_reference;
+use managed_reference::{remaining_commit_time, MAX_MANIFEST_BYTES};
 mod control_metadata;
 mod blob_contract;
 mod preparation;
@@ -68,7 +69,6 @@ const SHA256_DIGEST_SIZE: usize = 32;
 const MAX_TRANSACTION_SIDECAR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INLINE_FRAGMENT_BYTES: usize = 64 * 1024;
 const MAX_AGGREGATE_TRANSACTION_BYTES: usize = 256 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
 macro_rules! ffi_guard {
     ($operation:literal, $failure_value:expr, $body:block) => {{
@@ -788,19 +788,6 @@ fn transaction_row_count(transaction: &Transaction) -> Result<u64, String> {
         })
 }
 
-fn remaining_commit_time(deadline_epoch_ms: u64) -> Result<Duration, String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("invalid system clock: {error}"))?
-        .as_millis();
-    let remaining = u128::from(deadline_epoch_ms)
-        .checked_sub(now)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| "Lance publication deadline expired".to_owned())?;
-    Ok(Duration::from_millis(u64::try_from(remaining).map_err(
-        |_| "Lance publication deadline exceeds supported range",
-    )?))
-}
 
 struct ValidatedFragmentReference {
     fragment: LanceWriteFragment,

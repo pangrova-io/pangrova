@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
@@ -66,7 +67,9 @@ class NativeDatasetReadReceiptCodecTest {
         var hydrated = new Hydrated(snapshot, requirements, new SelectedMembers(closure, List.of(first), selected));
 
         var bound = NativeDatasetReadReceiptCodec.bind(partition, hydrated);
-        var wire = ScanPartitionDetail.parseFrom(bound.toByteArray());
+        var wire = ScanPartitionDetail.parseFrom(
+                NativeDatasetReadPlanCodec.freezeProjection(bound, List.of("key")).toByteArray());
+        assertThat(wire.getExactReadReceipts().getPhysicalProjectionList()).containsExactly("key");
         assertThat(wire.getAcceptedSnapshot()).isEqualTo(reference);
         assertThat(wire.getExactReadReceipts().getManifest().getRevision())
                 .isEqualTo(ObjectRevisionCodec.encode(manifest.revision()));
@@ -90,6 +93,48 @@ class NativeDatasetReadReceiptCodecTest {
         assertThat(decoded).isEqualTo(original);
         var manifestOnly = manifestPlan(snapshot, partition, closure, scope, requirements);
         NativeDatasetReadPlanCodec.requireSameCompleteSeal(manifestOnly, wire);
+    }
+
+    @Test
+    void finalReadRelRetainsPredicateColumnAndNestedRootWithPhysicalPositionInExactOrder() {
+        var i64 = io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64.newBuilder()
+                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)).build();
+        var string = io.substrait.proto.Type.newBuilder().setString(io.substrait.proto.Type.String.newBuilder()
+                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)).build();
+        var nested = io.substrait.proto.Type.newBuilder().setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED).addTypes(i64)).build();
+        var schema = io.substrait.proto.NamedStruct.newBuilder()
+                .addAllNames(List.of("payload", "member", "predicate", "$pangrova$row_position",
+                        "$pangrova$source_id"))
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                        .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(nested).addTypes(i64).addTypes(i64).addTypes(string));
+        var read = io.substrait.proto.ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                        .addAllNames(List.of("lake", "data", "table")));
+        // The bound read still needs all physical base fields even though
+        // the final project emits only its first logical nested column.
+        var projected = io.substrait.proto.ProjectRel.newBuilder()
+                .setInput(io.substrait.proto.Rel.newBuilder().setRead(read))
+                .setCommon(io.substrait.proto.RelCommon.newBuilder()
+                        .setEmit(io.substrait.proto.RelCommon.Emit.newBuilder().addOutputMapping(0)));
+        var plan = io.substrait.proto.Plan.newBuilder()
+                .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
+                        .setInput(io.substrait.proto.Rel.newBuilder().setProject(projected))
+                        .addAllNames(List.of("payload", "member")))).build();
+        var split = org.pangrova.protocol.v2.DataSplit.newBuilder().setConnectorId("lance")
+                .setSourceId("lake.data.table").setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake"))
+                .setFileDetail(org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
+                        .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE)
+                        .setScanPartition(ScanPartitionDetail.newBuilder().setAcceptedSnapshot(
+                                AcceptedSourceSnapshotRef.newBuilder().setVersion(3)))).build();
+        var physical = NativeDatasetReadPlanCodec.physicalProjection(plan);
+        assertThat(physical.requireSplit(split)).containsExactly("payload", "predicate", "$pangrova$row_position");
+        // A second partition reuses the same frozen stage projection.
+        var second = split.toBuilder().setFileDetail(split.getFileDetail().toBuilder()
+                .setScanPartition(split.getFileDetail().getScanPartition().toBuilder().setPartitionId(9))).build();
+        assertThat(physical.requireSplit(second)).containsExactly("payload", "predicate", "$pangrova$row_position");
     }
 
     private static ScanPartitionDetail manifestPlan(AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition,
