@@ -28,6 +28,7 @@
 #include "engine/shuffle/ShuffleEgressExecutor.h"
 #include "engine/shuffle/ShuffleTransferLimits.h"
 #include "engine/shuffle/ShuffleTicketKeys.h"
+#include "indexing/text/bm25/Bm25Scoring.h"
 #include "udf/JvmScalarFunction.h"
 #include "engine/velox/exchange/PangrovaExchangeSource.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
@@ -1045,7 +1046,6 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeRegisterEgress0(
 // ---------------------------------------------------------------------------
 // BM25 Native Scorer JNI — batch BM25 scoring for full-text hybrid search.
 // ---------------------------------------------------------------------------
-#include "indexing/text/Bm25Scorer.h"
 
 extern "C" {
 
@@ -1067,10 +1067,9 @@ Java_org_pangrova_ai_worker_text_Bm25NativeScorer_nativeScoreBatch(
       return nullptr;
     }
 
-    pangrova::text::Bm25Config config;
-    config.k1 = static_cast<double>(k1);
-    config.b = static_cast<double>(b);
-    config.avgDocLength = static_cast<double>(avgDocLength);
+    const size_t nd = static_cast<size_t>(numDocs);
+    const size_t nt = static_cast<size_t>(numTerms);
+    std::vector<double> scores(nd, 0.0);
 
     // PERF-T6: Use GetPrimitiveArrayCritical for zero-copy JNI array access.
     // WARNING: No other JNI calls allowed while critical arrays are held.
@@ -1087,39 +1086,18 @@ Java_org_pangrova_ai_worker_text_Bm25NativeScorer_nativeScoreBatch(
       return nullptr;
     }
 
-    // PERF-T6: Inlined BM25 scoring with loop structure friendly to
-    // compiler auto-vectorization (no branches, no function calls in inner loop).
-    int nd = static_cast<int>(numDocs);
-    int nt = static_cast<int>(numTerms);
-    std::vector<double> scores(nd, 0.0);
-
-    const double k1_val = config.k1;
-    const double b_val = config.b;
-    const double avgDl = config.avgDocLength;
-    const double k1_plus_1 = k1_val + 1.0;
-    const double b_div_avg = b_val / avgDl;
-    const double one_minus_b = 1.0 - b_val;
-
-    for (int t = 0; t < nt; ++t) {
-      double termIdf = idfPtr[t];
-      const jint* tfRow = tfPtr + t * nd;
-      // Inner loop: auto-vectorizable (no branches, simple arithmetic)
-      for (int d = 0; d < nd; ++d) {
-        double tf = static_cast<double>(tfRow[d]);
-        double dl = static_cast<double>(dlPtr[d]);
-        double norm = one_minus_b + b_div_avg * dl;
-        scores[d] += termIdf * (tf * k1_plus_1) / (tf + k1_val * norm);
-      }
-    }
+    pangrova::text::bm25::accumulateDenseBatchScores(
+        {idfPtr, nt}, {tfPtr, nt * nd}, {dlPtr, nd},
+        k1, b, avgDocLength, scores);
 
     // Release with JNI_ABORT (read-only, skip copy-back)
     env->ReleasePrimitiveArrayCritical(docLengths, dlPtr, JNI_ABORT);
     env->ReleasePrimitiveArrayCritical(termFreqs, tfPtr, JNI_ABORT);
     env->ReleasePrimitiveArrayCritical(idfs, idfPtr, JNI_ABORT);
 
-    jdoubleArray result = env->NewDoubleArray(nd);
+    jdoubleArray result = env->NewDoubleArray(numDocs);
     if (!result) return nullptr;
-    env->SetDoubleArrayRegion(result, 0, nd, scores.data());
+    env->SetDoubleArrayRegion(result, 0, numDocs, scores.data());
     return static_cast<jdoubleArray>(frame.popWithResult(result));
   } JNI_CATCH_AND_THROW(env)
   return nullptr;

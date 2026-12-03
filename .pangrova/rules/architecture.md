@@ -123,7 +123,7 @@ Protocol sources are generated from `pangrova-protocol`.
 
 | Component | Allowed dependencies |
 |---|---|
-| `jni/` | `command/`, execution resources, JVM callbacks |
+| `jni/` | `command/`, execution resources, JVM callbacks; `indexing/text/bm25/Bm25Scoring.h` for the dense scoring adapter |
 | `command/` | Protocol, execution, capabilities, Lance dataset commands |
 | `engine/velox/` | Velox, Arrow, Protobuf, `engine/columnar/`, capability/index/vector registries; the named seams below |
 | `engine/executor/` | `engine/{velox,memory,shuffle,result,observability,write,lance}/`; `capabilities/artifact/ArtifactWorkReportState.h` as task-local report state |
@@ -145,6 +145,10 @@ weighted in-memory quota and retained lease accounting for immutable parsed
 payloads, not the BM25 or ANN implementations or their artifact planning.
 `capabilities/`, `indexing/` and `vector/` may consume that resource without
 the indexing or vector implementations depending on capability-owned headers.
+
+The BM25 equation and its sparse/dense numerical specializations belong to
+`indexing/text/bm25/`. The JNI dense scoring entry marshals arrays and delegates;
+it does not own a separate scoring formula.
 
 Red lines:
 
