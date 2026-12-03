@@ -168,8 +168,8 @@ journal and Native ownership tests; a class move alone is not execution evidence
 Query Core depends on the Connector contract to manage the issued query scope; it
 has no Coordinator, Worker, Planner, Connector Runtime or persistence-provider dependency.
 Core lifecycle implementation classes are internal engine collaborators, not additional
-public API/SPI artifacts. Final target structure and outstanding work are tracked in the
-[modularization ADR](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/architecture/domain-modularization-adr.md) and its implementation ledger.
+public API/SPI artifacts. The [architecture rules](https://github.com/pangrova-io/pangrova/blob/main/.pangrova/rules/architecture.md)
+and module manifest define contract ownership, runtime assembly and allowed dependencies.
 
 ---
 

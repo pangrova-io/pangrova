@@ -735,7 +735,7 @@
   "nonPublishedAssets": [
     {
       "path": "operations/game-day/tools/measure-recovery-time.sh",
-      "purpose": "Existing repository-only recovery measurement utility referenced by the historical exercise records. It is not an online documentation page or a precedent for new tools."
+      "purpose": "Existing recovery measurement utility. It is not an online documentation page or a precedent for new tools."
     }
   ]
 }

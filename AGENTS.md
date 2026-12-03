@@ -17,7 +17,6 @@ C++20 Velox runtime through JNI and exchange Arrow data over Flight.
 | `pangrova-protocol/` | Protobuf execution boundary shared by Java and C++ |
 | `pangrova-testing/` | Test kit, integration/E2E/smoke suites and JMH benchmarks |
 | `docs/`, `website/` | Formal published documentation and the Docusaurus site |
-| `engineering-records/` | Repository-only historical evidence and engineering records, outside site publication |
 | `.pangrova/` | Canonical rules, module manifest and executable repository gates |
 
 `.pangrova/modules.yaml` records each artifact's owner and allowed dependencies.
