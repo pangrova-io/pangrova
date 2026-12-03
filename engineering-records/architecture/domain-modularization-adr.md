@@ -248,6 +248,12 @@ type actually called. HTTP, Flight, JNI, OpenTelemetry, and database transaction
 are named by concrete protocol or capability. Interfaces must explain the origin of
 credentials, caller-visible errors, and resource-release order.
 
+Typed configuration owns its option values, YAML loading and validation. The
+standalone Config artifact uses YAML and logging without importing an internal
+domain or acquiring Common's JSON stack. Process roles declare their actual
+domain dependencies; configuration must not become an incidental carrier for
+those dependencies.
+
 Operational policy and recovery composition belongs to Server Coordinator,
 which constructs the RecoveryPlaybook directly. Coordination Control does not
 import Operations or require it in its runtime closure; the Server role declares

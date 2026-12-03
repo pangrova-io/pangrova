@@ -513,8 +513,7 @@ artifacts:
       - org.pangrova.config.enums
       - org.pangrova.config.exception
       - org.pangrova.config.file
-    pomDependencies:
-      pangrova-common: compile
+    pomDependencies: []
     imports:
       main: []
       test: []

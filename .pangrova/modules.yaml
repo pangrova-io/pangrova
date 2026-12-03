@@ -48,8 +48,8 @@ artifacts:
     moduleName: org.pangrova.config
     packageRoots: [org.pangrova.config]
     exports: [org.pangrova.config]
-    allowedImports: [pangrova-common]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker]
+    allowedImports: []
+    forbiddenImports: [pangrova-common, pangrova-coordination-control, pangrova-worker]
     providers: {}
 
   pangrova-protocol:

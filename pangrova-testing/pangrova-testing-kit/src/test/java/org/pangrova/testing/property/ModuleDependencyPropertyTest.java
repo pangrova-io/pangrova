@@ -64,6 +64,14 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void typedConfigurationHasNoInternalModuleDependencies() {
+        String config = "pangrova-config";
+        assertThat(MODEL.pomDependencies(config)).isEmpty();
+        assertThat(MODEL.imports(config).get("main")).isEmpty();
+        assertThat(MODEL.imports(config).get("test")).isEmpty();
+    }
+
+    @Test
     void providerNeutralQueryTracingDoesNotRequireObservabilitySdkAtRuntime() {
         String sdk = "pangrova-observability-sdk";
         assertThat(MODEL.pomDependencies("pangrova-coordination-control")).containsEntry(sdk, "test");
