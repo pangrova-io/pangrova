@@ -56,6 +56,3 @@ format and read strategy described in the
 components, and format capabilities must be
 evaluated independently. Review the [production checklist](../deployment/production-checklist.md)
 before accepting deployment or comparative performance claims.
-
-The earlier detailed positioning analysis and repository-discovery notes are
-retained in the [repository record](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/getting-started/_project-positioning-record.md).

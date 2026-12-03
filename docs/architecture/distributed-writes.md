@@ -634,7 +634,7 @@ process tests also exercise Iceberg and Paimon recovery before Worker staging,
 after staging, during catalog publication, after publication with a PENDING
 intent, and after COMMITTED with a failed source-offset acknowledgement. The
 tests verify the original fingerprint when a durable intent exists, a single
-publication, and the exact acknowledged source offset. See [process acceptance](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/testing/speculative-process-e2e.md#independent-cdc-and-cross-encoder-acceptance).
+publication, and the exact acknowledged source offset.
 
 One source batch must bind tenant,
 stream ID, source ownership epoch, exact topic/partition offset ranges, target table UUID,
