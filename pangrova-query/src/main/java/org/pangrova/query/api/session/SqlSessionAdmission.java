@@ -1,5 +1,7 @@
 package org.pangrova.query.api.session;
 
+import org.pangrova.query.api.exception.SqlSessionException;
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.util.HashMap;
@@ -55,7 +57,7 @@ public record SqlSessionAdmission(String queryId, SqlSessionState state, Map<Str
     }
 
     private static SqlSessionState.Owner owner(QuerySession query) {
-        if (query.userIdentity() == null) throw new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
+        if (query.userIdentity() == null) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         return new SqlSessionState.Owner(query.tenantId(), query.userIdentity().principal());
     }
 }

@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.DataOperations;
@@ -26,7 +27,7 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJour
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.FileFormat;
@@ -264,7 +265,7 @@ public class IcebergIssuedWorkerIntegrationTest {
             empty = issue(taskJournal, planned, binding, handle, 3);
             selected = produce(planned, handle, winner, stores, spool, 77L);
             byte[] losing = produce(planned, handle, loser, stores, spool, 88L);
-            IcebergWorkerWriteReceipt.decode(losing).requireOperation(Operation.WHOLE_TABLE_OVERWRITE);
+            IcebergWorkerWriteReceipt.decode(losing).requireOperation(IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE);
             finish(taskJournal, planned, winner, "FINISHED");
             finish(taskJournal, planned, loser, "FINISHED");
             cancel(planned, handle, cancelled, stores, spool);
@@ -290,8 +291,8 @@ public class IcebergIssuedWorkerIntegrationTest {
         assertThat(adoptedCount(db, planned.owner().executionId())).isZero();
         assertThat(journal.getEntry(planned.owner().executionId())).isEmpty();
         var receipt = IcebergWorkerWriteReceipt.decode(selected);
-        receipt.requireOperation(Operation.WHOLE_TABLE_OVERWRITE);
-        assertThatThrownBy(() -> receipt.requireOperation(Operation.APPEND)).hasMessageContaining("original write operation");
+        receipt.requireOperation(IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE);
+        assertThatThrownBy(() -> receipt.requireOperation(IcebergPublicationOperation.APPEND)).hasMessageContaining("original write operation");
         assertThat(receipt.object().uri()).isEqualTo(winner.allocation().uri());
         assertThat(receipt.encode()).containsExactly(selected);
         var fixture = planned.record(db, List.of(selected));
@@ -473,7 +474,7 @@ public class IcebergIssuedWorkerIntegrationTest {
             var page = authority.recoverPage(after, 2);
             if (page.isEmpty()) return Map.copyOf(result);
             for (var row : page) {
-                assertThat(row.state()).isEqualTo(CatalogWriteObjectReservation.State.VERIFIED);
+                assertThat(row.state()).isEqualTo(CatalogWriteObjectState.VERIFIED);
                 var slot = row.slot();
                 result.put(slot.uri(), slot.verified(row.original().orElseThrow(), slot.sha256()));
             }

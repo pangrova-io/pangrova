@@ -1,5 +1,6 @@
 package org.pangrova.shuffle.server;
 
+import org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.List;
@@ -59,7 +60,7 @@ final class FilesystemShuffleStorage implements ShuffleObjectStorage {
                 sha256, Map.of(MANIFEST_RESERVATION, reservationId.toString())));
     }
 
-    private static PutResult outcome(VersionedObjectNamespace.CreateOutcome result) {
+    private static PutResult outcome(ObjectNamespaceCreateOutcome result) {
         return switch (result) {
             case CREATED -> PutResult.CONFIRMED;
             case CONFLICT -> PutResult.CONDITIONAL_WRITE_REJECTED;

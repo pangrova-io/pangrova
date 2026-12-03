@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.enums.StageImportHttpOperation;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 
 import java.net.URI;
@@ -12,20 +13,6 @@ import java.util.function.Consumer;
 
 /** Borrows the existing REST request owner, authentication and response mapping without creating a client. */
 final class StageImportTransport {
-    enum Operation {
-        SUBMIT("POST", HttpStatusCodes.ACCEPTED),
-        STATUS("GET", HttpStatusCodes.OK),
-        SOURCES("GET", HttpStatusCodes.OK),
-        CANCEL("DELETE", HttpStatusCodes.ACCEPTED);
-
-        private final String method;
-        private final int expectedStatus;
-
-        Operation(String method, int expectedStatus) {
-            this.method = method;
-            this.expectedStatus = expectedStatus;
-        }
-    }
 
     private final EndpointSelector routing;
     private final RetryableHttpExecutor executor;
@@ -49,8 +36,9 @@ final class StageImportTransport {
         return requestTimeout;
     }
 
-    <T> T exchange(Operation operation, String path, Object body, Duration timeout, Class<T> responseType) {
-        if ((operation == Operation.SUBMIT) != (body != null)) {
+    <T> T exchange(StageImportHttpOperation operation, String path, Object body, Duration timeout, Class<T>
+            responseType) {
+        if ((operation == StageImportHttpOperation.SUBMIT) != (body != null)) {
             throw new IllegalArgumentException("Stage import request body differs from operation");
         }
         var selection = routing.current();
@@ -58,9 +46,9 @@ final class StageImportTransport {
         var builder = HttpRequest.newBuilder().uri(URI.create(selection.baseUrl() + path))
                 .timeout(limit).header("Accept", "application/json");
         if (body == null) {
-            builder.method(operation.method, HttpRequest.BodyPublishers.noBody());
+            builder.method(operation.method(), HttpRequest.BodyPublishers.noBody());
         } else {
-            builder.method(operation.method, HttpRequest.BodyPublishers.ofByteArray(serializer.apply(body, path)))
+            builder.method(operation.method(), HttpRequest.BodyPublishers.ofByteArray(serializer.apply(body, path)))
                     .header("Content-Type", "application/json")
                     .header("X-Pangrova-Request-Id", UUID.randomUUID().toString());
         }
@@ -68,10 +56,10 @@ final class StageImportTransport {
         // Import identity is in the caller's request. Never create a second intent or silently replay a mutation.
         var response = executor.execute(routing.bind(selection, builder.build()));
         responses.check(response);
-        if (response.statusCode() != operation.expectedStatus) {
+        if (response.statusCode() != operation.expectedStatus()) {
             throw invalidResponse(response.statusCode());
         }
-        T result = responses.deserialize(response.body(), responseType, operation.method + " " + path);
+        T result = responses.deserialize(response.body(), responseType, operation.method() + " " + path);
         if (result == null) throw invalidResponse(response.statusCode());
         return result;
     }

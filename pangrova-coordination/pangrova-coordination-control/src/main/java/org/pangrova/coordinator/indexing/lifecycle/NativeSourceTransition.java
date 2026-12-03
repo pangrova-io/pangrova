@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.enums.NativeSourceObservation;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -15,7 +16,6 @@ import java.util.Optional;
 
 /** Exact current/original published owner admission; never a lineage or mapping-reuse proof. */
 final class NativeSourceTransition {
-    enum Observation { QUALIFIED, UNQUALIFIED, UNAVAILABLE }
 
     private NativeSourceTransition() {}
 
@@ -24,40 +24,41 @@ final class NativeSourceTransition {
                 && SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT.equals(active.sourceSnapshot());
     }
 
-    static Observation observe(IndexMetadataStore indexes, IndexBuildServices builds,
+    static NativeSourceObservation observe(IndexMetadataStore indexes, IndexBuildServices builds,
             IndexDescriptor descriptor, IndexGenerationManifest active,
             ConnectorAccessorResolver accessors, String targetSnapshot) {
         if (!descriptor.indexType().requiresNativeArtifact()
                 || (active != null && active.generation() != descriptor.generation())
                 || descriptor.lastIndexedSnapshotId() == null) {
-            return Observation.UNAVAILABLE;
+            return NativeSourceObservation.UNAVAILABLE;
         }
         var selected = currentSelection(descriptor, accessors, targetSnapshot).orElse(null);
-        if (selected == null) return Observation.UNAVAILABLE;
+        if (selected == null) return NativeSourceObservation.UNAVAILABLE;
         var result = qualify(descriptor, builds, active, accessors, selected,
                 descriptor.lastIndexedSnapshotId().equals(targetSnapshot));
-        if (result == Observation.UNAVAILABLE) return result;
+        if (result == NativeSourceObservation.UNAVAILABLE) return result;
         // Only the same current source and immutable active descriptor may
         // yield a definitive decision; the reservation CAS is still required.
         return observationCurrent(indexes, descriptor, active, accessors, targetSnapshot, selected)
-                ? result : Observation.UNAVAILABLE;
+                ? result : NativeSourceObservation.UNAVAILABLE;
     }
 
-    private static Observation qualify(IndexDescriptor descriptor, IndexBuildServices builds,
+    private static NativeSourceObservation qualify(IndexDescriptor descriptor, IndexBuildServices builds,
             IndexGenerationManifest active, ConnectorAccessorResolver accessors,
             ConnectorReadSelection selected, boolean sameSnapshot) {
         var expected = builds.aiNative().publishedSourceProof(descriptor, active).orElse(null);
         if (expected == null) {
-            return active != null && sameSnapshot ? Observation.UNQUALIFIED : Observation.UNAVAILABLE;
+            return active != null && sameSnapshot ? NativeSourceObservation.UNQUALIFIED
+                : NativeSourceObservation.UNAVAILABLE;
         }
         if (!IndexSourceSelection.matchesDeclaration(descriptor, selected)
                 || (sameSnapshot && !expected.selectedIdentity().equals(selected.sourceIdentity()))) {
-            return Observation.UNQUALIFIED;
+            return NativeSourceObservation.UNQUALIFIED;
         }
         var owner = accessors.validateSelectedSourceOwner(descriptor.catalogName(), selected);
-        if (owner.isEmpty()) return Observation.UNAVAILABLE;
+        if (owner.isEmpty()) return NativeSourceObservation.UNAVAILABLE;
         return expected.ownerIdentity().equals(owner.orElseThrow().identity())
-                ? Observation.QUALIFIED : Observation.UNQUALIFIED;
+                ? NativeSourceObservation.QUALIFIED : NativeSourceObservation.UNQUALIFIED;
     }
 
     /** Current source selected with the exact requested snapshot, independently of publication admission. */

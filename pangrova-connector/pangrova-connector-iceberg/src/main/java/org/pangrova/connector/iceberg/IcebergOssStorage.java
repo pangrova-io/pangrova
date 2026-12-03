@@ -5,7 +5,7 @@ import org.apache.iceberg.io.DelegateFileIO;
 import org.apache.iceberg.io.FileInfo;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.oss.blob.OssV1SdkClients;
@@ -33,7 +33,7 @@ final class IcebergOssStorage implements DelegateFileIO {
 
     static IcebergOssStorage create(Map<String, String> properties) {
         validate(properties);
-        String warehouse = CatalogObjectScope.canonical(PROVIDER, require(properties, "warehouse")).toString();
+        String warehouse = StorageObjectScope.canonical(PROVIDER, require(properties, "warehouse")).toString();
         var profile = IcebergStorageProfile.from(warehouse, StorageType.OSS, properties);
         var settings = OssV1SdkClients.explicit(profile);
         var sdk = new OSSFileIO(settings::open);
@@ -46,7 +46,7 @@ final class IcebergOssStorage implements DelegateFileIO {
     }
 
     static void validate(Map<String, String> properties) {
-        CatalogObjectScope.canonical(PROVIDER, require(properties, "warehouse"));
+        StorageObjectScope.canonical(PROVIDER, require(properties, "warehouse"));
         if (!"jdbc".equals(properties.get("type")) || properties.containsKey("catalog-impl")) {
             throw new IllegalArgumentException("Scoped Iceberg OSS metadata currently requires JDBC catalog");
         }
@@ -84,8 +84,8 @@ final class IcebergOssStorage implements DelegateFileIO {
 
     @Override
     public void deletePrefix(String prefix) {
-        String directory = CatalogObjectScope.directory(PROVIDER, warehouse, prefix);
-        if (directory.equals(CatalogObjectScope.directory(PROVIDER, warehouse, warehouse))) {
+        String directory = StorageObjectScope.directory(PROVIDER, warehouse, prefix);
+        if (directory.equals(StorageObjectScope.directory(PROVIDER, warehouse, warehouse))) {
             throw new IllegalArgumentException("Iceberg OSS cannot delete its entire catalog warehouse");
         }
         // Format-level logical deletion, not a backend-version reclaim receipt.
@@ -100,7 +100,7 @@ final class IcebergOssStorage implements DelegateFileIO {
     }
 
     private String object(String path) {
-        return CatalogObjectScope.object(PROVIDER, warehouse, path);
+        return StorageObjectScope.object(PROVIDER, warehouse, path);
     }
 
     @Override

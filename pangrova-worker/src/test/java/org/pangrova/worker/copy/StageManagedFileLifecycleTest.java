@@ -1,5 +1,6 @@
 package org.pangrova.worker.copy;
 
+import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -336,9 +337,9 @@ class StageManagedFileLifecycleTest {
             }
             emptyVerifications++;
         }
-        @Override public PublicationPresence probePublication(BlobObjectId object) {
+        @Override public ManagedPublicationPresence probePublication(BlobObjectId object) {
             return unknownProbe ? null
-                    : publications == 0 ? PublicationPresence.ABSENT : PublicationPresence.PRESENT;
+                    : publications == 0 ? ManagedPublicationPresence.ABSENT : ManagedPublicationPresence.PRESENT;
         }
         @Override public String objectUri(BlobObjectId object) {
             return rootUri() + "/" + object.tenantScope() + "/" + object.checksum();

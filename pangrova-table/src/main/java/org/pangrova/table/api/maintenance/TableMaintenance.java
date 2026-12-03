@@ -2,6 +2,7 @@ package org.pangrova.table.api.maintenance;
 
 import org.pangrova.common.api.annotation.Internal;
 
+import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
@@ -40,6 +41,6 @@ public interface TableMaintenance {
      * completed. A completed procedure does not imply any unreported metric.</p>
      */
     default CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName) {
-        return compactAsync(tableName).thenApply(ScheduledMaintenanceOutcome::forCompaction);
+        return compactAsync(tableName).thenApply(result -> ScheduledMaintenanceOutcome.forCompaction(result.outcome()));
     }
 }

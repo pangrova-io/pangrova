@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.api.object;
 
+import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -11,7 +12,7 @@ import java.util.function.Supplier;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
 
 /** Common bounded byte verification and live owner checkpoints for existing exact reclaim. */
 @Internal
@@ -34,10 +35,6 @@ public final class ExactObjectReclaimVerifier {
         }
     }
 
-    /** Failure classification belongs solely to the provider that issued the exact deletion. */
-    public enum DeleteFailure {
-        EXACT_ABSENCE, AMBIGUOUS, TERMINAL
-    }
 
     /**
      * Once exact byte verification has completed, issue the authorized delete at most once and
@@ -45,8 +42,8 @@ public final class ExactObjectReclaimVerifier {
      * No positive receipt can cross an owner loss, and a failed confirmation preserves the original
      * uncertain mutation outcome.
      */
-    public static AbsenceReason deleteAndConfirmAbsence(Runnable requireOwner, Runnable delete,
-            Function<RuntimeException, DeleteFailure> classify, Supplier<AbsenceReason> confirm) {
+    public static ExactObjectAbsenceReason deleteAndConfirmAbsence(Runnable requireOwner, Runnable delete,
+            Function<RuntimeException, ExactDeleteFailure> classify, Supplier<ExactObjectAbsenceReason> confirm) {
         Objects.requireNonNull(delete, "delete");
         Objects.requireNonNull(classify, "classify");
         Objects.requireNonNull(confirm, "confirm");
@@ -55,15 +52,15 @@ public final class ExactObjectReclaimVerifier {
         try {
             delete.run();
         } catch (RuntimeException failure) {
-            DeleteFailure disposition = classify.apply(failure);
-            if (disposition == DeleteFailure.AMBIGUOUS) {
+            ExactDeleteFailure disposition = classify.apply(failure);
+            if (disposition == ExactDeleteFailure.AMBIGUOUS) {
                 uncertain = failure;
-            } else if (disposition != DeleteFailure.EXACT_ABSENCE) {
+            } else if (disposition != ExactDeleteFailure.EXACT_ABSENCE) {
                 throw failure;
             }
         }
         checkpointAfterDelete(requireOwner, uncertain);
-        AbsenceReason absence;
+        ExactObjectAbsenceReason absence;
         try {
             absence = Objects.requireNonNull(confirm.get(), "exact absence");
         } catch (RuntimeException failure) {

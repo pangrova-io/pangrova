@@ -18,8 +18,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -296,12 +296,12 @@ class OssObjectStoreAccessorHttpTest {
             var deleted = accessor.reclaimRevisionWithEvidence(location, revision, digest(first));
             assertThat(deleted.revision()).isEqualTo(revision);
             assertThat(deleted.checksumSha256()).isEqualTo(digest(first));
-            assertThat(deleted.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
-            assertThat(deleted.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+            assertThat(deleted.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+            assertThat(deleted.absenceReason()).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
             http.missingVersionCode = "NoSuchKey";
             var retry = accessor.reclaimRevisionWithEvidence(location, revision, digest(first));
-            assertThat(retry.observation()).isEqualTo(Observation.ALREADY_ABSENT);
-            assertThat(retry.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_KEY);
+            assertThat(retry.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
+            assertThat(retry.absenceReason()).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_KEY);
             assertThat(http.deletes).hasValue(1);
             assertThat(accessor.head(location, "part").immutableVersionId()).isEqualTo("second-version");
             try (var input = accessor.openRange(location, "part", 0, -1, replacement.immutableVersionId())) {

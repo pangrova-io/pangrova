@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.enums.LogicalRowIdOperation;
 import java.util.OptionalLong;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 
@@ -121,7 +122,7 @@ public interface ManagedSourceCatalog {
 
     /** Reserve IDs before dispatch; only an exact current execution owner may allocate them. */
     default LogicalRowIdRange reserveLogicalRowIds(SourceTableState base, String executionId,
-            String logicalWriterId, int rangeSequence, LogicalRowIdRange.Operation operation, long count) {
+            String logicalWriterId, int rangeSequence, LogicalRowIdOperation operation, long count) {
         throw new UnsupportedOperationException("Managed logical row identity is unsupported");
     }
 

@@ -4,8 +4,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.client.http.FileRangeCheckpoint;
-import org.pangrova.client.http.FileVersion;
+import org.pangrova.client.http.file.FileRangeCheckpoint;
+import org.pangrova.client.http.file.FileVersion;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 

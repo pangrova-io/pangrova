@@ -65,7 +65,7 @@ import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLea
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
 import org.pangrova.persistence.generation.postgresql.publication.JdbcIndexGenerationPublicationStore;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.NativeIndexCoverageInvalidException;
+import org.pangrova.persistence.indexing.api.exception.NativeIndexCoverageInvalidException;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;

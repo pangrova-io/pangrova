@@ -1,5 +1,7 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.enums.StageImportState;
+import org.pangrova.common.enums.StageImportSourcePhase;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
@@ -7,8 +9,7 @@ import org.pangrova.client.http.authentication.ClientAuthentication;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.stage.StageImportSource;
 import org.pangrova.common.client.stage.StageImportSourcePage;
-import org.pangrova.common.client.stage.StageImportStatus;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.common.json.JsonMapperFactory;
 
@@ -78,7 +79,7 @@ class StageImportSourcePageTest {
             assertThat(queries).hasSize(3);
             var last = cursor.next();
             assertThat(last.relativePath()).isEqualTo("\uE000.txt");
-            assertThat(last.phase()).isEqualTo(StageImportSource.Phase.VERIFIED);
+            assertThat(last.phase()).isEqualTo(StageImportSourcePhase.VERIFIED);
             assertThat(last.contentSha256()).isEqualTo(CONTENT);
             assertThat(last.mimeType()).isEqualTo("text/plain");
             assertThat(cursor.hasNext()).isFalse();
@@ -107,7 +108,7 @@ class StageImportSourcePageTest {
         try (var client = client(server)) {
             var stage = client.stageImports();
             var first = stage.sourcePage(IMPORT);
-            assertThat(first.status().state()).isEqualTo(StageImportStatus.State.PUBLISHED);
+            assertThat(first.status().state()).isEqualTo(StageImportState.PUBLISHED);
             assertThat(first.sources()).hasSize(1);
             assertThat(first.nextOffset()).isNull();
             var end = stage.sourcePage(IMPORT, 1, StageImportSourcePage.DEFAULT_PAGE_SIZE);
@@ -132,7 +133,7 @@ class StageImportSourcePageTest {
                 var sources = client.stageImports().sourcePage(IMPORT, 0, 2);
                 assertThat(sources.status().discoveredSources()).isZero();
                 var first = sources.sources().get(0);
-                assertThat(first.phase()).isEqualTo(StageImportSource.Phase.DISCOVERY_PENDING);
+                assertThat(first.phase()).isEqualTo(StageImportSourcePhase.DISCOVERY_PENDING);
                 assertThat(first.discoveryFailureCode()).isEqualTo(code);
                 assertThat(first.sourceSha256()).isNull();
                 assertThat(first.sizeBytes()).isNull();
@@ -355,7 +356,7 @@ class StageImportSourcePageTest {
         });
         try (var client = client(invalid)) {
             var cursor = client.stageImports().sources(IMPORT, 1).iterator();
-            assertThat(cursor.next().phase()).isEqualTo(StageImportSource.Phase.PUBLISHED);
+            assertThat(cursor.next().phase()).isEqualTo(StageImportSourcePhase.PUBLISHED);
             assertThatThrownBy(cursor::hasNext).isInstanceOf(PangrovaProtocolException.class);
             assertThat(cursor.hasNext()).isFalse();
             assertThat(transitions).hasValue(2);

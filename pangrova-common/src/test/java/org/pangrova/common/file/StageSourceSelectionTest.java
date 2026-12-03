@@ -1,5 +1,6 @@
 package org.pangrova.common.file;
 
+import org.pangrova.common.enums.StageSourceSelectionMode;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -55,7 +56,7 @@ class StageSourceSelectionTest {
         var exactSource = new StageSourceSelection.Source("a.jpg", "immutable-version", 7L);
         assertThatThrownBy(() -> StageSourceSelection.expectedExact(List.of(currentSource)))
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> new StageSourceSelection(StageSourceSelection.Mode.DISCOVER_CURRENT,
+        assertThatThrownBy(() -> new StageSourceSelection(StageSourceSelectionMode.DISCOVER_CURRENT,
                 List.of(exactSource))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> StageSourceSelection.discoverCurrent(List.of("a.jpg", "a.jpg")))
                 .isInstanceOf(IllegalArgumentException.class);

@@ -17,12 +17,12 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
 import org.pangrova.protocol.v2.DataSplit;
 import java.util.function.Consumer;
 import org.pangrova.query.api.session.QuerySession;
 
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import java.util.Objects;
@@ -118,7 +118,7 @@ final class TrainingDatasetSourceRetention {
                         () -> new IllegalStateException("Dataset exact source disappeared: " + name));
     }
 
-    Source observe(SourceContext context, ReadStrategy strategy, ConnectorReadSelection selected) {
+    Source observe(SourceContext context, TrainingDatasetReadStrategy strategy, ConnectorReadSelection selected) {
         var selector = context.selector();
         return context.paimon().isPresent()
                 ? observePaimon(selector.name(), selector.snapshot(), strategy,
@@ -127,13 +127,13 @@ final class TrainingDatasetSourceRetention {
                         context.deployment().fingerprint());
     }
 
-    private Source observePaimon(QualifiedTableName name, String snapshot, ReadStrategy strategy,
+    private Source observePaimon(QualifiedTableName name, String snapshot, TrainingDatasetReadStrategy strategy,
             ObservedMetadata observation,
             ConnectorReadSelection selected) {
         var publication = observation.publication();
         var root = publication.root();
         var observed = observation.selection();
-        if (strategy != ReadStrategy.SNAPSHOT
+        if (strategy != TrainingDatasetReadStrategy.SNAPSHOT
                 || !observed.handle().tableIdentity().equals(selected.handle().tableIdentity())
                 || !observed.withHandle(selected.handle()).equals(selected)
                 || !name.catalog().equals(root.deployment().catalog()) || !name.schema().equals(root.schema())
@@ -145,7 +145,7 @@ final class TrainingDatasetSourceRetention {
     }
 
     Source observe(QualifiedTableName name, String snapshot, ConnectorSession session,
-            ReadStrategy strategy, ConnectorReadSelection selected, String catalogSha256) {
+            TrainingDatasetReadStrategy strategy, ConnectorReadSelection selected, String catalogSha256) {
         var deployment = deployment(name, session, catalogSha256);
         var metadata = deployment.serving().getMetadata(session);
         if (!selected.declaration().metadata().table().equals(new SchemaTableName(name.schema(), name.table()))
@@ -168,8 +168,9 @@ final class TrainingDatasetSourceRetention {
                 identity.location(), identity.schemaFingerprint());
     }
 
-    static void requireSupported(ReadStrategy strategy, String format) {
-        if (!"ICEBERG".equals(format) && !(strategy == ReadStrategy.SNAPSHOT && "LANCE".equals(format))) {
+    static void requireSupported(TrainingDatasetReadStrategy strategy, String format) {
+        if (!"ICEBERG".equals(format) && !(strategy == TrainingDatasetReadStrategy.SNAPSHOT
+                && "LANCE".equals(format))) {
             throw new IllegalStateException("Dataset retained read strategy is not qualified for this source format");
         }
     }
@@ -187,7 +188,8 @@ final class TrainingDatasetSourceRetention {
         context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
         var observation = context.paimon().orElseThrow();
         var publication = observation.publication();
-        var actual = observePaimon(context.selector().name(), context.selector().snapshot(), ReadStrategy.SNAPSHOT,
+        var actual = observePaimon(context.selector().name(), context.selector().snapshot(),
+                TrainingDatasetReadStrategy.SNAPSHOT,
                 observation, observation.selection());
         if (!hold.source().equals(actual) || !hold.readIdentity().equals(publication.reference().readIdentity())) {
             throw new IllegalStateException("Paimon retained owner differs from the compiled Dataset member");
@@ -248,7 +250,7 @@ final class TrainingDatasetSourceRetention {
             return true;
         }
         var session = retainedSession(version, hold.source());
-        if (claim.action() == ReleaseAction.REVOKE_UNCERTAIN) {
+        if (claim.action() == TrainingDatasetReleaseAction.REVOKE_UNCERTAIN) {
             return revokeUnconfirmed(hold.source(), hold.owner(), session, hold.catalogSha256());
         }
         unpin(hold.source(), hold.owner(), session, hold.catalogSha256());

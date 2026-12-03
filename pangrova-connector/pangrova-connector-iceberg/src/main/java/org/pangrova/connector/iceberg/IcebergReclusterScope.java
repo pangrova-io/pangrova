@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergTemporalPartitionKind;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SingleValueParser;
 import org.apache.iceberg.Table;
@@ -8,8 +9,8 @@ import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -40,7 +41,7 @@ final class IcebergReclusterScope {
     private static final int MAX_TOKEN = 4096;
     private static final int MAX_TERMS = 32;
 
-    private record TermKey(int fieldId, PartitionOperator operator) {}
+    private record TermKey(int fieldId, PartitionPredicateOperator operator) {}
 
     private record ParsedTerm(TermKey key, Expression expression, Object value) {}
 
@@ -155,11 +156,11 @@ final class IcebergReclusterScope {
         var field = table.schema().findField(id);
         if (id <= 0 || field == null) throw invalid();
         requireTopLevelPartition(table, field);
-        PartitionOperator operator = rangeVersion ? PartitionOperator.valueOf(input.readUTF()) : null;
+        PartitionPredicateOperator operator = rangeVersion ? PartitionPredicateOperator.valueOf(input.readUTF()) : null;
         String json = input.readUTF();
         var isNull = json.equals("null");
-        if (operator == null) operator = isNull ? PartitionOperator.IS_NULL : PartitionOperator.EQUAL;
-        if (isNull != (operator == PartitionOperator.IS_NULL)) throw invalid();
+        if (operator == null) operator = isNull ? PartitionPredicateOperator.IS_NULL : PartitionPredicateOperator.EQUAL;
+        if (isNull != (operator == PartitionPredicateOperator.IS_NULL)) throw invalid();
         requireOperator(field.type(), operator);
         Object value = isNull ? null : SingleValueParser.fromJson(field.type(), json);
         if (!isNull && (value == null || !json.equals(SingleValueParser.toJson(field.type(), value)))) {
@@ -171,10 +172,10 @@ final class IcebergReclusterScope {
 
     /** Common admission/decoder authority: one canonical prefix for exactly the proved partition scope. */
     private static final class ScopeFields {
-        private final Map<Integer, EnumMap<PartitionOperator, Object>> fields = new HashMap<>();
+        private final Map<Integer, EnumMap<PartitionPredicateOperator, Object>> fields = new HashMap<>();
 
-        void add(int fieldId, PartitionOperator operator, Object value) {
-            var terms = fields.computeIfAbsent(fieldId, ignored -> new EnumMap<>(PartitionOperator.class));
+        void add(int fieldId, PartitionPredicateOperator operator, Object value) {
+            var terms = fields.computeIfAbsent(fieldId, ignored -> new EnumMap<>(PartitionPredicateOperator.class));
             if (terms.keySet().stream().anyMatch(prior -> !prior.compatibleWith(operator))) throw invalid();
             terms.put(operator, value);
         }
@@ -188,12 +189,12 @@ final class IcebergReclusterScope {
                 var field = table.schema().findField(entry.getKey());
                 if (!hasIdentity(table, entry.getKey())) {
                     var kind = IcebergTemporalPartitionRange.requireAligned(table, field, entry.getValue());
-                    dateTransformed = dateTransformed || kind == IcebergTemporalPartitionRange.Kind.DATE;
-                    timestampTransformed = timestampTransformed || kind == IcebergTemporalPartitionRange.Kind.TIMESTAMP;
+                    dateTransformed = dateTransformed || kind == IcebergTemporalPartitionKind.DATE;
+                    timestampTransformed = timestampTransformed || kind == IcebergTemporalPartitionKind.TIMESTAMP;
                 } else if (isNonNullTimestampIdentity(field, entry.getValue())) {
                     timestampIdentity = true;
                 }
-                ranges = ranges || entry.getValue().keySet().stream().anyMatch(PartitionOperator::range);
+                ranges = ranges || entry.getValue().keySet().stream().anyMatch(PartitionPredicateOperator::range);
             }
             if (timestampIdentity) return timestampIdentityPrefix(table, dateTransformed || timestampTransformed);
             if (timestampTransformed) return TIMESTAMP_TRANSFORM_PREFIX;
@@ -202,9 +203,9 @@ final class IcebergReclusterScope {
         }
 
         private static boolean isNonNullTimestampIdentity(Types.NestedField field,
-                Map<PartitionOperator, Object> terms) {
+                Map<PartitionPredicateOperator, Object> terms) {
             if (!(field.type() instanceof Types.TimestampType timestamp)
-                    || terms.keySet().stream().allMatch(operator -> operator == PartitionOperator.IS_NULL)) {
+                    || terms.keySet().stream().allMatch(operator -> operator == PartitionPredicateOperator.IS_NULL)) {
                 return false;
             }
             if (timestamp.shouldAdjustToUTC() || terms.values().stream()
@@ -233,7 +234,7 @@ final class IcebergReclusterScope {
         };
     }
 
-    private static void requireOperator(Type type, PartitionOperator operator) {
+    private static void requireOperator(Type type, PartitionPredicateOperator operator) {
         if (!operator.range()) return;
         switch (type.typeId()) {
             case INTEGER, LONG, DATE, DECIMAL, TIMESTAMP -> { }
@@ -241,7 +242,7 @@ final class IcebergReclusterScope {
         }
     }
 
-    private static Expression expression(String field, PartitionOperator operator, Object value) {
+    private static Expression expression(String field, PartitionPredicateOperator operator, Object value) {
         return switch (operator) {
             case EQUAL -> Expressions.equal(field, value);
             case IS_NULL -> Expressions.isNull(field);
@@ -266,21 +267,23 @@ final class IcebergReclusterScope {
     }
 
     private static Object exactValue(Type type, PartitionTerm term) {
-        if (term.kind() == LiteralKind.NULL && term.text().isEmpty()) return null;
+        if (term.kind() == PartitionLiteralKind.NULL && term.text().isEmpty()) return null;
         return switch (type.typeId()) {
-            case INTEGER -> Math.toIntExact(Long.parseLong(require(term, LiteralKind.INTEGER)));
-            case LONG -> Long.parseLong(require(term, LiteralKind.INTEGER));
+            case INTEGER -> Math.toIntExact(Long.parseLong(require(term, PartitionLiteralKind.INTEGER)));
+            case LONG -> Long.parseLong(require(term, PartitionLiteralKind.INTEGER));
             case BOOLEAN -> {
-                String text = require(term, LiteralKind.BOOLEAN);
+                String text = require(term, PartitionLiteralKind.BOOLEAN);
                 if (!text.equals("true") && !text.equals("false")) throw invalid();
                 yield Boolean.parseBoolean(text);
             }
-            case STRING -> require(term, LiteralKind.STRING);
-            case DATE -> Math.toIntExact(LocalDate.parse(require(term, LiteralKind.DATE)).toEpochDay());
+            case STRING -> require(term, PartitionLiteralKind.STRING);
+            case DATE -> Math.toIntExact(LocalDate.parse(require(term, PartitionLiteralKind.DATE)).toEpochDay());
             case TIMESTAMP -> timestampMicros((Types.TimestampType) type, term);
-            case UUID -> UUID.fromString(require(term, LiteralKind.UUID));
+            case UUID -> UUID.fromString(require(term, PartitionLiteralKind.UUID));
             case DECIMAL -> {
-                if (term.kind() != LiteralKind.INTEGER && term.kind() != LiteralKind.DECIMAL) throw invalid();
+                if (term.kind() != PartitionLiteralKind.INTEGER && term.kind() != PartitionLiteralKind.DECIMAL) {
+                    throw invalid();
+                }
                 var decimal = (Types.DecimalType) type;
                 var value = new BigDecimal(term.text()).setScale(decimal.scale(), java.math.RoundingMode.UNNECESSARY);
                 if (value.precision() > decimal.precision()) throw invalid();
@@ -292,7 +295,7 @@ final class IcebergReclusterScope {
 
     private static long timestampMicros(Types.TimestampType type, PartitionTerm term) {
         if (type.shouldAdjustToUTC()) throw invalid();
-        String text = require(term, LiteralKind.TIMESTAMP).replace(' ', 'T');
+        String text = require(term, PartitionLiteralKind.TIMESTAMP).replace(' ', 'T');
         var timestamp = LocalDateTime.parse(text, DateTimeFormatter.ISO_LOCAL_DATE_TIME);
         if (timestamp.getNano() % 1000 != 0) throw invalid();
         long micros = org.apache.iceberg.util.DateTimeUtil.microsFromTimestamp(timestamp);
@@ -300,7 +303,7 @@ final class IcebergReclusterScope {
         return micros;
     }
 
-    private static String require(PartitionTerm term, LiteralKind kind) {
+    private static String require(PartitionTerm term, PartitionLiteralKind kind) {
         if (term.kind() != kind) throw invalid();
         return term.text();
     }

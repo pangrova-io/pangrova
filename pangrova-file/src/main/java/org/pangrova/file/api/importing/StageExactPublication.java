@@ -1,5 +1,6 @@
 package org.pangrova.file.api.importing;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -33,7 +34,7 @@ public final class StageExactPublication {
     public record ReservationCandidate(UUID publicationId, CopyReceipt content, ExactObjectRevision.Target target) {
         public ReservationCandidate {
             Objects.requireNonNull(publicationId);
-            requireTarget(content, target, TransferKind.SINGLE);
+            requireTarget(content, target, StageTransferKind.SINGLE);
         }
 
         /** Propose a fresh canonical target only after the actual provider's pure preflight. */
@@ -63,12 +64,11 @@ public final class StageExactPublication {
 
     /** An actual new durable reservation, issued exactly once before payload I/O. */
     public record Reservation(UUID publicationId, CopyReceipt content, String relativePath,
-                              ExactObjectRevision.Target target, TransferKind transferKind) {
+                              ExactObjectRevision.Target target, StageTransferKind transferKind) {
         public Reservation(UUID publicationId, CopyReceipt content, String relativePath,
                 ExactObjectRevision.Target target) {
-            this(publicationId, content, relativePath, target, TransferKind.SINGLE);
+            this(publicationId, content, relativePath, target, StageTransferKind.SINGLE);
         }
-
 
         public Reservation {
             Objects.requireNonNull(publicationId);
@@ -77,20 +77,18 @@ public final class StageExactPublication {
         }
     }
 
-    private static void requireTarget(CopyReceipt content, ExactObjectRevision.Target target, TransferKind kind) {
+    private static void requireTarget(CopyReceipt content, ExactObjectRevision.Target target, StageTransferKind kind) {
         Objects.requireNonNull(content);
         Objects.requireNonNull(target);
         Objects.requireNonNull(kind);
         if (target.sizeBytes() != content.object().size()
                 || !Sha256Digests.equalSha256(target.scopeSha256(), content.backendSha256())
-                || (kind == TransferKind.SINGLE && target.sizeBytes() > MAX_SINGLE_OBJECT_BYTES)
-                || (kind == TransferKind.MULTIPART && (target.sizeBytes() <= MAX_SINGLE_OBJECT_BYTES
+                || (kind == StageTransferKind.SINGLE && target.sizeBytes() > MAX_SINGLE_OBJECT_BYTES)
+                || (kind == StageTransferKind.MULTIPART && (target.sizeBytes() <= MAX_SINGLE_OBJECT_BYTES
                     || target.sizeBytes() > StageExactMultipartPublication.MAX_BYTES))) {
             throw new IllegalArgumentException("Stage exact target differs from prepared content/backend");
         }
     }
-
-    public enum TransferKind { SINGLE, MULTIPART }
 
     /** An immutable selected physical object, still private until every managed-reference reader is qualified. */
     public record Selection(UUID publicationId, BlobObjectId object, String backendSha256,

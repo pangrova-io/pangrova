@@ -1,5 +1,7 @@
 package org.pangrova.streaming.source.kafka;
 
+import org.pangrova.streaming.source.kafka.enums.InitialOffsetPolicy;
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.MockConsumer;
@@ -36,27 +38,27 @@ class KafkaCdcSourceReaderTest {
         assertThat(props.getProperty(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG)).isEqualTo("none");
         assertThat(props.getProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG)).isEqualTo("false");
         assertThat(KafkaCdcSourceReader.initialPolicy(initial))
-                .isEqualTo(KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST);
+                .isEqualTo(InitialOffsetPolicy.EARLIEST);
         assertThat(KafkaCdcSourceReader.initialPolicy(Map.of()))
-                .isEqualTo(KafkaCdcSourceReader.InitialOffsetPolicy.LATEST);
+                .isEqualTo(InitialOffsetPolicy.LATEST);
     }
 
     @Test
     void firstReadChoosesOnlyExplicitInitialPolicy() {
         var earliest = consumer(3, 10);
-        try (var reader = reader(earliest, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(earliest, InitialOffsetPolicy.EARLIEST)) {
             earliest.rebalance(List.of(FIRST, SECOND));
             assertThat(earliest.position(FIRST)).isEqualTo(3);
             assertThat(earliest.position(SECOND)).isZero();
         }
         var latest = consumer(3, 10);
-        try (var reader = reader(latest, KafkaCdcSourceReader.InitialOffsetPolicy.LATEST)) {
+        try (var reader = reader(latest, InitialOffsetPolicy.LATEST)) {
             latest.rebalance(List.of(FIRST, SECOND));
             assertThat(latest.position(FIRST)).isEqualTo(10);
             assertThat(latest.position(SECOND)).isEqualTo(10);
         }
         var none = consumer(3, 10);
-        try (var reader = reader(none, KafkaCdcSourceReader.InitialOffsetPolicy.NONE)) {
+        try (var reader = reader(none, InitialOffsetPolicy.NONE)) {
             assertThatThrownBy(() -> none.rebalance(List.of(FIRST)))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("No initial Kafka offset");
         }
@@ -65,13 +67,13 @@ class KafkaCdcSourceReaderTest {
     @Test
     void existingGroupReceiptNeverFallsBackToInitialPolicy() {
         var valid = consumer(3, 10);
-        try (var reader = reader(valid, KafkaCdcSourceReader.InitialOffsetPolicy.LATEST)) {
+        try (var reader = reader(valid, InitialOffsetPolicy.LATEST)) {
             valid.commitSync(Map.of(FIRST, new OffsetAndMetadata(6)));
             valid.rebalance(List.of(FIRST));
             assertThat(valid.position(FIRST)).isEqualTo(6);
         }
         var expired = consumer(5, 10);
-        try (var reader = reader(expired, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(expired, InitialOffsetPolicy.EARLIEST)) {
             expired.commitSync(Map.of(FIRST, new OffsetAndMetadata(2)));
             assertThatThrownBy(() -> expired.rebalance(List.of(FIRST)))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("history has expired");
@@ -83,11 +85,11 @@ class KafkaCdcSourceReaderTest {
     @Test
     void positiveInitialObservationDoesNotConsumeOrResetAnExistingCheckpoint() {
         var consumer = consumer(3, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
             assertThat(reader.initialPositions(List.of(FIRST_OFFSET, SECOND_OFFSET)))
                     .containsExactlyInAnyOrderEntriesOf(Map.of(
-                            FIRST_OFFSET, new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST, 3, 10, 3),
-                            SECOND_OFFSET, new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST, 0, 10, 0)));
+                            FIRST_OFFSET, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 3, 10, 3),
+                            SECOND_OFFSET, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 10, 0)));
             assertThat(consumer.assignment()).isEmpty();
             assertThat(consumer.subscription()).containsExactly(TOPIC);
             // The SDK MockConsumer returns a synthetic zero for unassigned committed entries.
@@ -95,16 +97,16 @@ class KafkaCdcSourceReaderTest {
             consumer.rebalance(List.of(FIRST, SECOND));
             consumer.commitSync(Map.of(FIRST, new OffsetAndMetadata(6)));
             assertThat(reader.initialPositions(List.of(FIRST_OFFSET))).containsExactlyEntriesOf(Map.of(
-                    FIRST_OFFSET, new CdcInitialPosition(CdcInitialPosition.Origin.GROUP_COMMITTED, 3, 10, 6)));
+                    FIRST_OFFSET, new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 3, 10, 6)));
             reader.seekToOffsets(Map.of(FIRST_OFFSET, 6L));
             assertThatThrownBy(() -> reader.initialPositions(List.of(FIRST_OFFSET)))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("explicit checkpoint");
             assertThat(consumer.position(FIRST)).isEqualTo(6);
         }
         var latest = consumer(3, 10);
-        try (var reader = reader(latest, KafkaCdcSourceReader.InitialOffsetPolicy.LATEST)) {
+        try (var reader = reader(latest, InitialOffsetPolicy.LATEST)) {
             assertThat(reader.initialPositions(List.of(FIRST_OFFSET))).containsExactlyEntriesOf(Map.of(
-                    FIRST_OFFSET, new CdcInitialPosition(CdcInitialPosition.Origin.LATEST, 3, 10, 10)));
+                    FIRST_OFFSET, new CdcInitialPosition(CdcInitialPositionOrigin.LATEST, 3, 10, 10)));
             latest.rebalance(List.of(FIRST));
             latest.commitSync(Map.of(FIRST, new OffsetAndMetadata(2)));
             assertThatThrownBy(() -> reader.initialPositions(List.of(FIRST_OFFSET)))
@@ -115,7 +117,7 @@ class KafkaCdcSourceReaderTest {
     @Test
     void exactCheckpointAssignmentDoesNotUseGroupOrOtherPartitions() {
         var consumer = consumer(0, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.LATEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.LATEST)) {
             consumer.commitSync(Map.of(FIRST, new OffsetAndMetadata(9), SECOND, new OffsetAndMetadata(9)));
             reader.seekToOffsets(Map.of(FIRST_OFFSET, 2L));
             assertThat(consumer.subscription()).isEmpty();
@@ -133,7 +135,7 @@ class KafkaCdcSourceReaderTest {
     @Test
     void compactedInteriorHolesAndTruncatedPollSeekBackRemainValid() {
         var consumer = consumer(0, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
             reader.seekToOffsets(Map.of(FIRST_OFFSET, 1L));
             consumer.addRecord(record(3));
             consumer.addRecord(record(5));
@@ -154,7 +156,7 @@ class KafkaCdcSourceReaderTest {
     @Test
     void emptyPollUsesActualPositionAndNeverTheLogEnd() {
         var consumer = consumer(0, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
             reader.seekToOffsets(Map.of(FIRST_OFFSET, 2L));
             assertThat(reader.traversedPositions(List.of(FIRST_OFFSET))).isEmpty();
             assertThat(reader.pollBatch(10, Duration.ZERO)).isEmpty();
@@ -168,7 +170,7 @@ class KafkaCdcSourceReaderTest {
     @Test
     void retentionOrTruncationBetweenPollAndTraversalInvalidatesTheProof() {
         var consumer = consumer(0, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
             reader.seekToOffsets(Map.of(FIRST_OFFSET, 2L));
             consumer.addRecord(record(3));
             assertThat(reader.pollBatch(10, Duration.ZERO)).hasSize(1);
@@ -186,7 +188,7 @@ class KafkaCdcSourceReaderTest {
     @Test
     void expiredTruncatedOrUnknownCheckpointFailsWithoutSubscriptionFallback() {
         var consumer = consumer(3, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
             assertThatThrownBy(() -> reader.seekToOffsets(Map.of(FIRST_OFFSET, 2L)))
                     .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("history has expired");
             assertThatThrownBy(() -> reader.pollBatch(10, Duration.ZERO))
@@ -203,7 +205,7 @@ class KafkaCdcSourceReaderTest {
     @Test
     void retentionOrTruncationAfterExplicitSeekCannotBeAcknowledgedAsAnInteriorHole() {
         var consumer = consumer(0, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
             reader.seekToOffsets(Map.of(FIRST_OFFSET, 2L));
             consumer.updateBeginningOffsets(Map.of(FIRST, 4L));
             assertThatThrownBy(() -> reader.pollBatch(10, Duration.ZERO))
@@ -218,7 +220,7 @@ class KafkaCdcSourceReaderTest {
     @Test
     void actualSdkOutOfRangeDuringPollFailsUntilNewExactSeek() {
         var consumer = consumer(0, 10);
-        try (var reader = reader(consumer, KafkaCdcSourceReader.InitialOffsetPolicy.LATEST)) {
+        try (var reader = reader(consumer, InitialOffsetPolicy.LATEST)) {
             reader.seekToOffsets(Map.of(FIRST_OFFSET, 2L));
             consumer.setPollException(new OffsetOutOfRangeException(Map.of(FIRST, 2L)));
             assertThatThrownBy(() -> reader.pollBatch(10, Duration.ZERO))
@@ -229,7 +231,7 @@ class KafkaCdcSourceReaderTest {
     }
 
     private static KafkaCdcSourceReader reader(MockConsumer<byte[], byte[]> mock,
-            KafkaCdcSourceReader.InitialOffsetPolicy initial) {
+            InitialOffsetPolicy initial) {
         return new KafkaCdcSourceReader(TOPIC, initial, mock);
     }
 

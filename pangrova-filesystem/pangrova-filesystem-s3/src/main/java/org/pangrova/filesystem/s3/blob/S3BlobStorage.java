@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.s3.blob;
 
+import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import org.pangrova.filesystem.api.blob.BlobObjectId;
@@ -279,14 +280,14 @@ public final class S3BlobStorage implements ManagedBlobStorage {
     }
 
     @Override
-    public PublicationPresence probePublication(BlobObjectId object) throws IOException {
+    public ManagedPublicationPresence probePublication(BlobObjectId object) throws IOException {
         try {
             var response = client.headObject(headRequest(objectKey(object.tenantScope(), object.checksum())));
             verifyMetadata(response.contentLength(), response.metadata(), object.checksum(), object.size());
             verifyEncryption(response.serverSideEncryption(), response.ssekmsKeyId());
-            return PublicationPresence.PRESENT;
+            return ManagedPublicationPresence.PRESENT;
         } catch (software.amazon.awssdk.services.s3.model.S3Exception failure) {
-            if (failure.statusCode() == NOT_FOUND) return PublicationPresence.ABSENT;
+            if (failure.statusCode() == NOT_FOUND) return ManagedPublicationPresence.ABSENT;
             throw ioFailure("Managed publication outcome is unknown", failure);
         } catch (SdkException failure) {
             throw ioFailure("Managed publication outcome is unknown", failure);

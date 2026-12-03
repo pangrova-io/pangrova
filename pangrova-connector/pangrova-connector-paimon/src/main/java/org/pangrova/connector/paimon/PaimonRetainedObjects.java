@@ -13,7 +13,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 
 /**
  * Immutable, size-limited captured membership. A manifest read and a later prepare-row lookup can never
@@ -34,7 +34,7 @@ final class PaimonRetainedObjects {
         long bytes = 0;
         String provider = java.net.URI.create(scope.tableRoot()).getScheme();
         for (var e : source.entrySet()) {
-            String uri = CatalogObjectScope.object(provider, scope.tableRoot(), e.getKey());
+            String uri = StorageObjectScope.object(provider, scope.tableRoot(), e.getKey());
             var item = e.getValue();
             if (!scope.namespaceId().equals(item.namespace())) {
                 throw new IllegalArgumentException("Pin namespace differs");

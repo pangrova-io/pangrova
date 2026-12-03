@@ -1,5 +1,6 @@
 package org.pangrova.worker.copy;
 
+import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -273,10 +274,10 @@ final class VersionedCopyStager {
         stageCheckpoint(deadline, budget);
         var presence = managedStorage.probePublication(prepared.object());
         stageCheckpoint(deadline, budget);
-        if (presence == ManagedBlobStorage.PublicationPresence.PRESENT) {
+        if (presence == ManagedPublicationPresence.PRESENT) {
             return Optional.of(verifyAndMint(prepared, signer, sink, deadline, budget));
         }
-        if (presence != ManagedBlobStorage.PublicationPresence.ABSENT) {
+        if (presence != ManagedPublicationPresence.ABSENT) {
             throw new IOException("Managed publication probe did not establish definite presence or absence");
         }
         return Optional.empty();

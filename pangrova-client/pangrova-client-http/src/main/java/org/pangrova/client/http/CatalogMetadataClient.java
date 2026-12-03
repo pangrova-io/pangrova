@@ -1,5 +1,8 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.enums.CatalogFileStorage;
+import org.pangrova.client.http.enums.CatalogVolumeType;
+import org.pangrova.client.http.enums.CatalogStageType;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.metadata.MetadataNamePattern;
@@ -297,18 +300,14 @@ public final class CatalogMetadataClient {
                 CatalogMetadataRow::read, ignored -> true), new QueryObservation(timeout));
     }
 
-    public enum StageType { INTERNAL, EXTERNAL }
-
-    public enum VolumeType { MANAGED, EXTERNAL }
-
     public sealed interface FileSpaceInfo permits StageInfo, VolumeInfo {
         String name();
     }
 
-    public record StageInfo(String name, StageType type, String url, String storageProfile,
+    public record StageInfo(String name, CatalogStageType type, String url, String storageProfile,
             boolean directoryEnabled, String comment, String owner) implements FileSpaceInfo {}
 
-    public record VolumeInfo(String name, VolumeType type, String storageProfile, String location,
+    public record VolumeInfo(String name, CatalogVolumeType type, String storageProfile, String location,
             String comment, String owner) implements FileSpaceInfo {}
 
     /** The actual native metadata timestamps, not a FILE object version or provider credential. */
@@ -322,24 +321,24 @@ public final class CatalogMetadataClient {
     }
 
     private static StageInfo stageInfo(ResultCursor row) {
-        StageType type = switch (text(row, 1)) {
-            case "INTERNAL" -> StageType.INTERNAL;
-            case "EXTERNAL" -> StageType.EXTERNAL;
+        CatalogStageType type = switch (text(row, 1)) {
+            case "INTERNAL" -> CatalogStageType.INTERNAL;
+            case "EXTERNAL" -> CatalogStageType.EXTERNAL;
             default -> throw CatalogMetadataPlan.invalid();
         };
         if (!(row.value(4) instanceof Boolean directory)) throw CatalogMetadataPlan.invalid();
-        return new StageInfo(text(row, 0), type, location(row, 2, type == StageType.EXTERNAL),
+        return new StageInfo(text(row, 0), type, location(row, 2, type == CatalogStageType.EXTERNAL),
                 string(row, 3), directory, string(row, 5), text(row, 6));
     }
 
     private static VolumeInfo volumeInfo(ResultCursor row) {
-        VolumeType type = switch (text(row, 1)) {
-            case "MANAGED" -> VolumeType.MANAGED;
-            case "EXTERNAL" -> VolumeType.EXTERNAL;
+        CatalogVolumeType type = switch (text(row, 1)) {
+            case "MANAGED" -> CatalogVolumeType.MANAGED;
+            case "EXTERNAL" -> CatalogVolumeType.EXTERNAL;
             default -> throw CatalogMetadataPlan.invalid();
         };
         return new VolumeInfo(text(row, 0), type, string(row, 2),
-                location(row, 3, type == VolumeType.EXTERNAL), string(row, 4), text(row, 5));
+                location(row, 3, type == CatalogVolumeType.EXTERNAL), string(row, 4), text(row, 5));
     }
 
     private static <T extends FileSpaceInfo> FileSpaceDescription<T> describeFileSpace(String expected, T definition,
@@ -377,9 +376,7 @@ public final class CatalogMetadataClient {
 
     public record ColumnDescription(String columnName, String dataType) {}
 
-    public record ExtendedColumnDescription(String columnName, String dataType, FileStorage fileStorage) {}
-
-    public enum FileStorage { MANAGED, EXTERNAL }
+    public record ExtendedColumnDescription(String columnName, String dataType, CatalogFileStorage fileStorage) {}
 
     public record CatalogDescription(String catalogName, String catalogType, String provider,
             String catalogState, long revision) {}
@@ -391,8 +388,8 @@ public final class CatalogMetadataClient {
         if (value == null) return new ExtendedColumnDescription(name, type, null);
         if (!(value instanceof String storage) || !"STRUCT".equals(type)) throw CatalogMetadataPlan.invalid();
         return switch (storage) {
-            case "MANAGED" -> new ExtendedColumnDescription(name, type, FileStorage.MANAGED);
-            case "EXTERNAL" -> new ExtendedColumnDescription(name, type, FileStorage.EXTERNAL);
+            case "MANAGED" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.MANAGED);
+            case "EXTERNAL" -> new ExtendedColumnDescription(name, type, CatalogFileStorage.EXTERNAL);
             default -> throw CatalogMetadataPlan.invalid();
         };
     }

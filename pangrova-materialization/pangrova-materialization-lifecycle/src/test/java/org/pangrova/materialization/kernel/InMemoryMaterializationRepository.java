@@ -1,5 +1,6 @@
 package org.pangrova.materialization.kernel;
 
+import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
 import org.pangrova.materialization.api.enums.GcState;
 
 import java.time.Duration;
@@ -104,7 +105,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         String key = commandKey(attempt.object().tenant(), attempt.commandId());
         if (!commands.containsKey(key)) {
             putAttemptCommand(new AttemptCommandReceipt(attempt.commandId(), attempt.object(),
-                    attempt.incarnation(), attempt.requesting(), AttemptCommandReceipt.Admission.RESERVED,
+                    attempt.incarnation(), attempt.requesting(), MaterializationAttemptAdmission.RESERVED,
                     attempt.trigger(), attempt.baseObjectRevision(), attempt.definitionRevision(),
                     Optional.empty(), Optional.empty()));
         }
@@ -413,7 +414,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         putDefinition(definition);
         putSchedule(schedule);
         putAttemptCommand(AttemptCommandReceipt.admitted(commandId, object, event.requesting(),
-                AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION, intent));
+                MaterializationAttemptAdmission.CREATED, TriggerKind.CREATION, intent));
         events.add(event);
     }
 
@@ -578,7 +579,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         objects.put(object.id(), object);
         if (change instanceof DefinitionChange.Replace replacement) {
             putAttemptCommand(AttemptCommandReceipt.admitted(commandId, object, event.requesting(),
-                    AttemptCommandReceipt.Admission.REDEFINED, TriggerKind.REPAIR, replacement.intent()));
+                    MaterializationAttemptAdmission.REDEFINED, TriggerKind.REPAIR, replacement.intent()));
             replacement.intent().targetLag().ifPresent(lag -> {
                 Schedule schedule = findSchedule(object.id()).orElseThrow();
                 putSchedule(schedule.changeTargetLag(lag, object.updatedAt()));

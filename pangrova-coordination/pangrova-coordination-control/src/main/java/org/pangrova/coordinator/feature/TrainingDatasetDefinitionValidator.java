@@ -7,7 +7,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
@@ -48,7 +48,7 @@ final class TrainingDatasetDefinitionValidator {
 
     record Definition(List<SourceSelector> sources, String query,
                       String schemaJson, String lineageJson, Instant retentionUntil, String canonicalJson,
-                      String sha256, ReadStrategy strategy) {
+                      String sha256, TrainingDatasetReadStrategy strategy) {
         Definition {
             sources = List.copyOf(sources);
         }
@@ -85,7 +85,7 @@ final class TrainingDatasetDefinitionValidator {
             }
             var strategy = strategy(root);
             var selected = requireSources(root);
-            if (selected.size() > 1 && strategy != ReadStrategy.SNAPSHOT) {
+            if (selected.size() > 1 && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
                 throw invalid("Multi-source materialized Dataset is not qualified");
             }
             String query = text(root, "source_query");
@@ -103,9 +103,9 @@ final class TrainingDatasetDefinitionValidator {
         }
     }
 
-    private static ReadStrategy strategy(JsonNode root) {
+    private static TrainingDatasetReadStrategy strategy(JsonNode root) {
         try {
-            return ReadStrategy.valueOf(
+            return TrainingDatasetReadStrategy.valueOf(
                     text(root, "read_strategy"));
         } catch (IllegalArgumentException unknown) {
             throw invalid("Unsupported Dataset read_strategy");
@@ -191,7 +191,7 @@ final class TrainingDatasetDefinitionValidator {
         }
         try {
             FeatureExportStageGraph.requireAdmitted(relation.stageGraph(), expected);
-            if (definition.strategy() == ReadStrategy.SNAPSHOT && expected.size() == 1
+            if (definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT && expected.size() == 1
                     && (!relation.splitIndependent() || relation.stageGraph().stages().size() != 1
                         || !relation.stageGraph().transfers().isEmpty())) {
                 throw invalid("Snapshot Dataset requires a proven deterministic single-source projection/filter");

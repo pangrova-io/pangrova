@@ -1,5 +1,6 @@
 package org.pangrova.materialization.kernel;
 
+import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -308,8 +309,8 @@ public final class MaterializationTestFixtures {
         }
 
         @Override
-        public RetentionMode selectRetention(RefreshAttempt attempt) {
-            return RetentionMode.ATTEMPT_SOURCE_PINS;
+        public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
+            return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
         }
 
         @Override
@@ -362,8 +363,8 @@ public final class MaterializationTestFixtures {
     public static SourceSnapshotPinner unpinnableSources() {
         return new SourceSnapshotPinner() {
             @Override
-            public RetentionMode selectRetention(RefreshAttempt attempt) {
-                return RetentionMode.ATTEMPT_SOURCE_PINS;
+            public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
+                return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
             }
 
             @Override

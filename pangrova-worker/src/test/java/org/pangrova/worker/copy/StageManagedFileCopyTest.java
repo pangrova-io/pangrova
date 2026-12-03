@@ -1,6 +1,6 @@
 package org.pangrova.worker.copy;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;

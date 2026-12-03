@@ -1,5 +1,10 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileRangeCheckpoint;
+import org.pangrova.client.http.file.FileVersion;
+import org.pangrova.client.http.file.FileSpace;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.enums.FileSpaceKind;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.json.JsonMapperFactory;
 
@@ -11,7 +16,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class FileRangeCheckpointTest {
     private static final long LARGE_OFFSET = 100L * 1024 * 1024 * 1024;
     private static final FileLocation LOCATION = new FileLocation(
-            new FileSpace(FileSpace.Kind.STAGE, "lake", "media", "incoming"),
+            new FileSpace(FileSpaceKind.STAGE, "lake", "media", "incoming"),
             "emoji/" + new String(Character.toChars(0x1F600)) + "/tail" + Character.toString(0x00A0));
 
     @Test

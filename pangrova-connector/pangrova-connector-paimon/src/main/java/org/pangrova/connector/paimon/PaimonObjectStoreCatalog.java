@@ -11,7 +11,7 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 
 import java.net.URI;
@@ -71,7 +71,7 @@ final class PaimonObjectStoreCatalog {
 
     static ObjectLocation route(Map<String, String> config) {
         String warehouse = require(config, "warehouse");
-        URI root = CatalogObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse);
+        URI root = StorageObjectScope.canonical(URI.create(warehouse).getScheme(), warehouse);
         if (!java.util.Set.of("filesystem", "pangrova").contains(config.getOrDefault("metastore", "filesystem"))
                 || config.keySet().stream().anyMatch(PaimonObjectStoreCatalog::alternateStorage)) {
             throw new IllegalArgumentException(
@@ -110,9 +110,9 @@ final class PaimonObjectStoreCatalog {
     static ObjectLocation retainedRoute(Map<String, String> config, String tableRoot) {
         var warehouse = route(config);
         String root = require(config, "warehouse").replaceAll("/+$", "");
-        CatalogObjectScope.object(URI.create(root).getScheme(), root, tableRoot);
+        StorageObjectScope.object(URI.create(root).getScheme(), root, tableRoot);
         var profile = warehouse.profile();
-        return ObjectLocation.forRoot(org.pangrova.protocol.catalog.PaimonRetainedPublication.REVISION_PROFILE,
+        return ObjectLocation.forRoot(org.pangrova.protocol.source.ExactSourceReadContract.PAIMON_REVISION_PROFILE,
                 profile.type(), tableRoot, profile.endpoint(), profile.region(), profile.credentials(),
                 profile.options());
     }

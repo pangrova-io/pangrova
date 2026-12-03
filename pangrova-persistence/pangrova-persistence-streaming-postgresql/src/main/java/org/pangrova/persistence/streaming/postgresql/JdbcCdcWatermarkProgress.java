@@ -5,7 +5,7 @@ import org.pangrova.common.cdc.CdcWatermarkPolicyJson;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot;
-import org.pangrova.streaming.api.watermark.CdcWatermarkSnapshot.State;
+import org.pangrova.streaming.api.enums.CdcWatermarkState;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -126,7 +126,7 @@ final class JdbcCdcWatermarkProgress {
         }
         var header = existing.orElseThrow();
         if (!header.sourceFormat().equals(stream.sourceFormat())) {
-            updatePolicy(connection, header.policy().policyId(), State.BLOCKED_SOURCE_CHANGED,
+            updatePolicy(connection, header.policy().policyId(), CdcWatermarkState.BLOCKED_SOURCE_CHANGED,
                     header.frontier(), fingerprint);
             return;
         }
@@ -160,16 +160,18 @@ final class JdbcCdcWatermarkProgress {
         }
         var next = candidate.frontier();
         if (header.frontier() != null && (next == null || next.compareTo(header.frontier()) < 0)) {
-            updatePolicy(connection, header.policy().policyId(), State.BLOCKED_COVERAGE,
+            updatePolicy(connection, header.policy().policyId(), CdcWatermarkState.BLOCKED_COVERAGE,
                     header.frontier(), fingerprint);
             return;
         }
         if (next != null && (next.compareTo(MIN_INSTANT) < 0 || next.compareTo(MAX_INSTANT) > 0)) {
-            updatePolicy(connection, header.policy().policyId(), State.BLOCKED_UNKNOWN, header.frontier(), fingerprint);
+            updatePolicy(connection, header.policy().policyId(), CdcWatermarkState.BLOCKED_UNKNOWN, header.frontier(),
+                fingerprint);
             return;
         }
         updatePartitions(connection, header.policy().policyId(), candidate.updates, fingerprint);
-        updatePolicy(connection, header.policy().policyId(), next == null ? State.INITIALIZING : State.ACTIVE,
+        updatePolicy(connection, header.policy().policyId(), next == null ? CdcWatermarkState.INITIALIZING
+                : CdcWatermarkState.ACTIVE,
                 next, fingerprint);
     }
 
@@ -187,7 +189,7 @@ final class JdbcCdcWatermarkProgress {
                     return Optional.empty();
                 }
                 var policy = CdcWatermarkPolicyJson.decode(row.getString("enrollment"));
-                return Optional.of(new Header(policy, row.getString("source_format"), State.valueOf(
+                return Optional.of(new Header(policy, row.getString("source_format"), CdcWatermarkState.valueOf(
                         row.getString("state")), numeric(row, "frontier_ns")));
             }
         }
@@ -246,7 +248,7 @@ final class JdbcCdcWatermarkProgress {
         }
     }
 
-    private static void updatePolicy(Connection connection, UUID id, State state, BigInteger frontier,
+    private static void updatePolicy(Connection connection, UUID id, CdcWatermarkState state, BigInteger frontier,
             String fingerprint) throws SQLException {
         try (var statement = connection.prepareStatement(UPDATE_POLICY)) {
             statement.setString(1, state.name());
@@ -278,7 +280,8 @@ final class JdbcCdcWatermarkProgress {
         return Instant.ofEpochSecond(parts[0].longValueExact(), parts[1].longValueExact());
     }
 
-    private record Header(CdcWatermarkPolicy policy, String sourceFormat, State state, BigInteger frontier) {}
+    private record Header(CdcWatermarkPolicy policy, String sourceFormat, CdcWatermarkState state, BigInteger
+            frontier) {}
 
     private record Point(long covered, BigInteger maximum) {}
 
@@ -288,7 +291,7 @@ final class JdbcCdcWatermarkProgress {
         private final Map<TopicPartitionOffset, Point> previous;
         private final Map<TopicPartitionOffset, Point> updates = new LinkedHashMap<>();
         private final BigInteger delay;
-        private State blocked;
+        private CdcWatermarkState blocked;
 
         private Candidate(Header header, Map<TopicPartitionOffset, Point> previous,
                 Map<TopicPartitionOffset, Long> savedOffsets, Optional<CdcWatermarkPolicy> observed) {
@@ -298,18 +301,18 @@ final class JdbcCdcWatermarkProgress {
             this.delay = BigInteger.valueOf(lateness.getSeconds()).multiply(NANOS_PER_SECOND)
                     .add(BigInteger.valueOf(lateness.getNano()));
             if (observed.isEmpty()) {
-                blocked = State.BLOCKED_UNKNOWN;
+                blocked = CdcWatermarkState.BLOCKED_UNKNOWN;
                 return;
             }
             var policy = observed.orElseThrow();
             if (!policy.policyId().equals(header.policy().policyId()) || !policy.allowedLateness().equals(lateness)
                     || !header.policy().inventory().sameMembership(policy.inventory())) {
-                blocked = State.BLOCKED_SOURCE_CHANGED;
+                blocked = CdcWatermarkState.BLOCKED_SOURCE_CHANGED;
                 return;
             }
             if (previous.size() != policy.inventory().partitions().size()
                     || !previous.keySet().containsAll(savedOffsets.keySet())) {
-                blocked = State.BLOCKED_COVERAGE;
+                blocked = CdcWatermarkState.BLOCKED_COVERAGE;
                 return;
             }
             for (var extent : policy.inventory().partitions()) {
@@ -317,7 +320,7 @@ final class JdbcCdcWatermarkProgress {
                 var point = previous.get(key);
                 if (point == null || point.covered() != savedOffsets.getOrDefault(key, 0L)
                         || extent.beginOffset() > point.covered() || extent.endOffset() < point.covered()) {
-                    blocked = State.BLOCKED_COVERAGE;
+                    blocked = CdcWatermarkState.BLOCKED_COVERAGE;
                     return;
                 }
             }
@@ -328,24 +331,24 @@ final class JdbcCdcWatermarkProgress {
             var prior = previous.get(key);
             var point = updates.getOrDefault(key, prior);
             if (point == null) {
-                blocked = State.BLOCKED_SOURCE_CHANGED;
+                blocked = CdcWatermarkState.BLOCKED_SOURCE_CHANGED;
                 return;
             }
             if (end <= point.covered()) {
                 return;
             }
             if (start != point.covered()) {
-                blocked = State.BLOCKED_COVERAGE;
+                blocked = CdcWatermarkState.BLOCKED_COVERAGE;
                 return;
             }
             if (missing != 0) {
-                blocked = State.BLOCKED_UNKNOWN;
+                blocked = CdcWatermarkState.BLOCKED_UNKNOWN;
                 return;
             }
             if (earliest != null && ((prior.maximum() != null
                     && earliest.compareTo(prior.maximum().subtract(delay)) < 0)
                     || (header.frontier() != null && earliest.compareTo(header.frontier()) < 0))) {
-                blocked = State.BLOCKED_LATE;
+                blocked = CdcWatermarkState.BLOCKED_LATE;
                 return;
             }
             BigInteger maximum = point.maximum();

@@ -6,8 +6,8 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 
 import java.lang.reflect.Proxy;
 import java.time.Clock;
@@ -51,8 +51,8 @@ class TrainingDatasetReadReconcilerTest {
         }
     }
 
-    private Pending add(String id, ReadStrategy strategy, Instant expires, ReadState state) {
-        var request = strategy == ReadStrategy.MATERIALIZED
+    private Pending add(String id, TrainingDatasetReadStrategy strategy, Instant expires, TrainingDatasetReadState state) {
+        var request = strategy == TrainingDatasetReadStrategy.MATERIALIZED
                 ? new ReadRequest(KEY, MANIFEST, "trainer", id, 0, 10, List.of("id"),
                         "worker", "worker-incarnation", "owner", "owner-incarnation", 43, expires)
                 : ReadRequest.snapshot(KEY, MANIFEST, "trainer", id, List.of("id"),
@@ -63,8 +63,8 @@ class TrainingDatasetReadReconcilerTest {
         return entry;
     }
 
-    private static ReadLease lease(ReadRequest request, ReadState state) {
-        return new ReadLease(request, request.strategy() == ReadStrategy.SNAPSHOT ? null : "generation", state);
+    private static ReadLease lease(ReadRequest request, TrainingDatasetReadState state) {
+        return new ReadLease(request, request.strategy() == TrainingDatasetReadStrategy.SNAPSHOT ? null : "generation", state);
     }
 
     private void poll() {
@@ -78,9 +78,9 @@ class TrainingDatasetReadReconcilerTest {
 
     @Test
     void laterClosingAndDrainedReadersProgressEvenWhenFirstLookupFails() {
-        var failed = add("a-failed", ReadStrategy.MATERIALIZED, NOW.plusSeconds(60), ReadState.CLOSING);
-        add("b-closing", ReadStrategy.MATERIALIZED, NOW.plusSeconds(60), ReadState.CLOSING);
-        add("c-drained", ReadStrategy.MATERIALIZED, NOW.plusSeconds(60), ReadState.DRAINED);
+        var failed = add("a-failed", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        add("b-closing", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        add("c-drained", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.DRAINED);
         var failure = new IllegalStateException("temporary lookup failure");
         store.lookupFailures.put("a-failed", failure);
 
@@ -96,7 +96,7 @@ class TrainingDatasetReadReconcilerTest {
 
         // The failed read is retried; only its separately proved drain forgets it.
         store.lookupFailures.clear();
-        store.leases.put("a-failed", lease(failed.request, ReadState.DRAINED));
+        store.leases.put("a-failed", lease(failed.request, TrainingDatasetReadState.DRAINED));
         poll();
         assertFalse(pending.containsKey("a-failed"));
         assertTrue(pending.containsKey("b-closing"));
@@ -105,9 +105,9 @@ class TrainingDatasetReadReconcilerTest {
 
     @Test
     void retirementAndCancelFailuresDoNotAbandonLaterReadsOrRecovery() {
-        add("a-snapshot", ReadStrategy.SNAPSHOT, NOW.plusSeconds(60), ReadState.ACTIVE);
-        add("b-cancel", ReadStrategy.MATERIALIZED, NOW.minusSeconds(1), ReadState.ACTIVE);
-        add("c-snapshot", ReadStrategy.SNAPSHOT, NOW.plusSeconds(60), ReadState.ACTIVE);
+        add("a-snapshot", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("b-cancel", TrainingDatasetReadStrategy.MATERIALIZED, NOW.minusSeconds(1), TrainingDatasetReadState.ACTIVE);
+        add("c-snapshot", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
         retired.addAll(List.of("a-snapshot", "c-snapshot"));
         store.provenRetired.add("c-snapshot");
         var reconciliation = new IllegalStateException("retirement lookup failed");
@@ -129,13 +129,13 @@ class TrainingDatasetReadReconcilerTest {
 
     @Test
     void exactProofRulesRetainUnprovenReadsAndRemoveOnlyTheObservedEntry() {
-        add("a-active", ReadStrategy.MATERIALIZED, NOW.plusSeconds(60), ReadState.ACTIVE);
-        add("b-expired", ReadStrategy.MATERIALIZED, NOW, null);
-        add("c-closing", ReadStrategy.SNAPSHOT, NOW.plusSeconds(60), ReadState.CLOSING);
-        add("d-unproved", ReadStrategy.SNAPSHOT, NOW.plusSeconds(60), ReadState.ACTIVE);
-        add("e-proved", ReadStrategy.SNAPSHOT, NOW.plusSeconds(60), ReadState.ACTIVE);
-        add("f-absent-retired", ReadStrategy.SNAPSHOT, NOW.plusSeconds(60), null);
-        var replaced = add("g-replaced", ReadStrategy.MATERIALIZED, NOW.plusSeconds(60), ReadState.DRAINED);
+        add("a-active", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("b-expired", TrainingDatasetReadStrategy.MATERIALIZED, NOW, null);
+        add("c-closing", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        add("d-unproved", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("e-proved", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("f-absent-retired", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), null);
+        var replaced = add("g-replaced", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.DRAINED);
         var replacement = new Pending(replaced.request);
         store.beforeLookup = readId -> {
             if ("g-replaced".equals(readId)) pending.put(readId, replacement);
@@ -155,8 +155,8 @@ class TrainingDatasetReadReconcilerTest {
 
     @Test
     void reusedFailureInstanceIsReportedWithoutSelfSuppression() {
-        add("a-first", ReadStrategy.MATERIALIZED, NOW.plusSeconds(60), ReadState.ACTIVE);
-        add("b-second", ReadStrategy.MATERIALIZED, NOW.plusSeconds(60), ReadState.ACTIVE);
+        add("a-first", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        add("b-second", TrainingDatasetReadStrategy.MATERIALIZED, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
         var sharedFailure = new IllegalStateException("dependency unavailable");
         store.lookupFailures.put("a-first", sharedFailure);
         store.lookupFailures.put("b-second", sharedFailure);
@@ -202,7 +202,7 @@ class TrainingDatasetReadReconcilerTest {
                         case "reconcileSnapshotRead" -> {
                             var request = (ReadRequest) args[0];
                             assertEquals(NOW, args[1]);
-                            assertEquals(ReadStrategy.SNAPSHOT, request.strategy());
+                            assertEquals(TrainingDatasetReadStrategy.SNAPSHOT, request.strategy());
                             reconciled.add(request.readId());
                             var failure = reconcileFailures.get(request.readId());
                             if (failure != null) throw failure;

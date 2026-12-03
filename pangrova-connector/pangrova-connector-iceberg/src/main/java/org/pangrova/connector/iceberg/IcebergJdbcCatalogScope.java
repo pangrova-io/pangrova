@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.exception.IcebergMetadataLookupException;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.ClientPool;
@@ -146,7 +147,7 @@ final class IcebergJdbcCatalogScope {
             return super.run(connection -> {
                 try {
                     return action.run(scopedConnection(connection));
-                } catch (MetadataLookupFailure failure) {
+                } catch (IcebergMetadataLookupException failure) {
                     // Iceberg's existence predicate treats SQLException as absence. Lift the error
                     // outside that predicate, then restore the SDK's normal pool retry semantics.
                     throw (SQLException) failure.getCause();
@@ -161,7 +162,7 @@ final class IcebergJdbcCatalogScope {
                         DatabaseMetaData metadata = connection.getMetaData();
                         return scopedMetadata(metadata, requireIdentity(connection, metadata));
                     } catch (SQLException failure) {
-                        throw new MetadataLookupFailure(failure);
+                        throw new IcebergMetadataLookupException(failure);
                     }
                 }
                 return invoke(connection, method, arguments);
@@ -225,7 +226,7 @@ final class IcebergJdbcCatalogScope {
                     return exactRows(rows, identity, table, column);
                 }
             } catch (SQLException failure) {
-                throw new MetadataLookupFailure(failure);
+                throw new IcebergMetadataLookupException(failure);
             }
             return invoke(metadata, method, arguments);
         });
@@ -279,7 +280,7 @@ final class IcebergJdbcCatalogScope {
                     }
                     return invoke(rows, method, arguments);
                 } catch (SQLException failure) {
-                    throw new MetadataLookupFailure(failure);
+                    throw new IcebergMetadataLookupException(failure);
                 }
             });
         } catch (RuntimeException | Error failure) {
@@ -307,9 +308,5 @@ final class IcebergJdbcCatalogScope {
         }
     }
 
-    private static final class MetadataLookupFailure extends RuntimeException {
-        private static final long serialVersionUID = 1L;
 
-        private MetadataLookupFailure(SQLException cause) { super(cause); }
-    }
 }

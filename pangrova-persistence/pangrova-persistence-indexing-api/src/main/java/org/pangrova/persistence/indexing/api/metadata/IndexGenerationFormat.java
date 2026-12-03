@@ -2,7 +2,7 @@ package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
+import org.pangrova.indexing.api.constants.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.api.enums.IndexType;
 
 import static org.pangrova.common.validation.Preconditions.requireText;

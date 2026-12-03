@@ -98,7 +98,7 @@ class S3ExpectedOwnerTlsTest {
             var result = storage.reclaimRevisionWithEvidence(location, receipt, Sha256Digests.sha256Hex(DATA));
             assertThat(result.revision()).isEqualTo(receipt);
             assertThat(result.observation()).isEqualTo(
-                    org.pangrova.common.file.ExactObjectReclaimEvidence.Observation.AFTER_DELETE_REQUEST);
+                    org.pangrova.common.enums.ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
             assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "GET", "DELETE", "GET");
             fixture.verifyOwner();
         }
@@ -110,7 +110,7 @@ class S3ExpectedOwnerTlsTest {
                 var namespace = S3VersionedObjectNamespace.takeOwnership(fixture.client(), fixture.location)) {
             var digest = Sha256Digests.sha256().digest(DATA);
             assertThat(namespace.create("retired/object", S3ExpectedOwnerTlsTest::input, DATA.length, digest, Map.of()))
-                    .isEqualTo(org.pangrova.filesystem.api.object.VersionedObjectNamespace.CreateOutcome.CREATED);
+                    .isEqualTo(org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome.CREATED);
             assertThat(namespace.matches("retired/object", DATA.length, digest)).isTrue();
             try (var bytes = namespace.open("retired/object", DATA.length)) {
                 assertThat(bytes.readAllBytes()).isEqualTo(DATA);

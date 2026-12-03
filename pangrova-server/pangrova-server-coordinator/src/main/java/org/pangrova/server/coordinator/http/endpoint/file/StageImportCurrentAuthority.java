@@ -1,9 +1,10 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilityKeyring;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -176,7 +177,7 @@ public final class StageImportCurrentAuthority
     private static java.util.List<String> managedFileColumns(ConnectorTableMetadata metadata) {
         try {
             return metadata.fileColumns().stream()
-                    .filter(column -> column.storage() == FileColumnDeclaration.StorageMode.MANAGED)
+                    .filter(column -> column.storage() == FileColumnStorageMode.MANAGED)
                     .map(FileColumnDeclaration::columnName).toList();
         } catch (IllegalArgumentException malformedDeclaration) {
             throw denied();

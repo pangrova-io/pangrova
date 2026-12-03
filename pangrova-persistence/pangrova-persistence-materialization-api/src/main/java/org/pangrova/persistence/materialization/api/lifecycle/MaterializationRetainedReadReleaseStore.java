@@ -3,7 +3,7 @@ package org.pangrova.persistence.materialization.api.lifecycle;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.materialization.RetainedReadRelease;
 import org.pangrova.materialization.api.domain.AttemptId;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
 
@@ -18,7 +18,7 @@ public interface MaterializationRetainedReadReleaseStore {
     int MAX_CANDIDATE_PAGE = 256;
 
     /** A bounded scheduling hint, never connector mutation authority. */
-    record PendingMember(AttemptId attempt, Role role) {
+    record PendingMember(AttemptId attempt, RetainedReadRole role) {
         public PendingMember {
             Objects.requireNonNull(attempt, "attempt");
             Objects.requireNonNull(role, "role");
@@ -48,7 +48,7 @@ public interface MaterializationRetainedReadReleaseStore {
     }
 
     /** Commits intent before any connector mutation. Only exact positive retired original roles qualify. */
-    Intent begin(AttemptId attempt, Role role);
+    Intent begin(AttemptId attempt, RetainedReadRole role);
 
     /** First observation is immutable; final confirmation releases the original base reader atomically when present. */
     Intent confirm(Intent expected, RetainedReadRelease.Receipt observed, String catalogSha256);

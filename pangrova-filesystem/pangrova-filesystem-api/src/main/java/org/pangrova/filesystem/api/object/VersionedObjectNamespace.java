@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.api.object;
 
+import org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome;
 import java.io.InputStream;
 import java.time.Duration;
 import java.util.List;
@@ -17,10 +18,10 @@ import org.pangrova.common.api.annotation.Experimental;
  */
 @Experimental
 public interface VersionedObjectNamespace extends AutoCloseable {
-    enum CreateOutcome { CREATED, CONFLICT, NAMESPACE_MISSING }
 
     /** Streaming single-attempt conditional creation with a provider-verified SHA-256 checksum. */
-    CreateOutcome create(String key, Supplier<InputStream> bytes, long size, byte[] sha256, Map<String, String> tags);
+    ObjectNamespaceCreateOutcome create(String key, Supplier<InputStream> bytes, long size, byte[] sha256, Map<String,
+            String> tags);
 
     /** Read the current object in a write-once namespace only if it matches the declared length. */
     InputStream open(String key, long expectedSize);

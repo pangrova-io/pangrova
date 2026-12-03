@@ -1,6 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import jakarta.ws.rs.container.ContainerRequestContext;
 import org.junit.jupiter.api.Test;
@@ -83,7 +84,7 @@ class StageImportSourceOutcomesPostgresTest {
                 assertThat(response.getHeaderString("Cache-Control")).isEqualTo("no-store");
                 StageImportJobService.SourcePage page = (StageImportJobService.SourcePage) response.getEntity();
                 assertThat(page.sources()).containsExactly(new StageImportJobStore.SourceObservation(
-                        0, fixture.source.relativePath(), StageImportJobStore.SourcePhase.DISCOVERED,
+                        0, fixture.source.relativePath(), StoredStageSourcePhase.DISCOVERED,
                         fixture.source.sha256(), fixture.source.sizeBytes(), null, null, null));
                 var mapper = JsonMapperFactory.create();
                 String json = mapper.writeValueAsString(page);

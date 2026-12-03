@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
+import org.pangrova.streaming.api.enums.CdcWatermarkState;
 import com.google.protobuf.ByteString;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
@@ -149,7 +151,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             assertThat(new JdbcStreamStateStore(db).createState(stream)).isTrue();
             var offsets = new JdbcStreamOffsetStore(db);
             var first = offsets.freezeObservedPositions(stream, inventory(stream.sourceProvider(), 5, 7), Map.of(PARTITION,
-                    new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST, 5, 7, 5)));
+                    new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 5, 7, 5)));
             assertThat(first).containsExactlyEntriesOf(Map.of(PARTITION, 5L));
             assertThat(new JdbcDistributedLease(db).tryAcquire("coordinator_leader", OWNER, Duration.ofMinutes(15)))
                     .isPresent();
@@ -174,7 +176,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                     .containsExactlyInAnyOrder("1:x:4", "2:x:8", "3:x:6", "4:z:10");
             assertThat(new JdbcStreamOffsetStore(db).freezeObservedPositions(stream,
                     inventory(stream.sourceProvider(), 6, 9), Map.of(PARTITION,
-                        new CdcInitialPosition(CdcInitialPosition.Origin.LATEST, 6, 9, 9))))
+                        new CdcInitialPosition(CdcInitialPositionOrigin.LATEST, 6, 9, 9))))
                     .containsExactlyEntriesOf(Map.of(PARTITION, 7L));
         }
     }
@@ -202,7 +204,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             var offsets = new JdbcStreamOffsetStore(db);
             var observed = inventory(stream.sourceProvider(), 5, 9);
             assertThat(offsets.freezeObservedPositions(stream, observed, Map.of(PARTITION,
-                    new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST, 5, 9, 5))))
+                    new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 5, 9, 5))))
                     .containsExactlyEntriesOf(Map.of(PARTITION, 5L));
             assertThat(new JdbcDistributedLease(db).tryAcquire("coordinator_leader", OWNER, Duration.ofMinutes(15)))
                     .isPresent();
@@ -411,7 +413,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         assertThat(states.createState(stream)).isTrue();
         var offsets = new JdbcStreamOffsetStore(db);
         var starts = offsets.freezeObservedPositions(stream, inventory(stream.sourceProvider(), 5, 8), Map.of(PARTITION,
-                new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST, 5, 8, 5)));
+                new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 5, 8, 5)));
         assertThat(new JdbcDistributedLease(db).tryAcquire("coordinator_leader", OWNER, Duration.ofMinutes(15)))
                 .isPresent();
         var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(name, OWNER, UUID.randomUUID().toString(),
@@ -528,7 +530,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             assertThat(states.createState(stream)).isTrue();
             var offsetStore = new JdbcStreamOffsetStore(db);
             assertThat(offsetStore.freezeObservedPositions(stream, inventory(stream.sourceProvider(), 0),
-                    Map.of(PARTITION, new CdcInitialPosition(CdcInitialPosition.Origin.EARLIEST, 0, 0, 0))))
+                    Map.of(PARTITION, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 0, 0))))
                     .containsExactlyEntriesOf(Map.of(PARTITION, 0L));
             Optional<CdcWatermarkPolicy> enrollment = qualified
                     ? Optional.of(new CdcWatermarkPolicy(UUID.randomUUID(), Duration.ofSeconds(5),
@@ -681,7 +683,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                     .containsExactlyEntriesOf(Map.of(PARTITION, 5L));
             if (qualified) {
                 var status = recoveredOffsets.watermarkSnapshot(replacement).orElseThrow();
-                assertThat(status.state()).isEqualTo(CdcWatermarkSnapshot.State.BLOCKED_UNKNOWN);
+                assertThat(status.state()).isEqualTo(CdcWatermarkState.BLOCKED_UNKNOWN);
                 assertThat(status.currentFrontier()).isEmpty();
                 assertThat(status.historicalFrontier()).contains(Instant.ofEpochMilli(1700000001000L).minusSeconds(5));
             }

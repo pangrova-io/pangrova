@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -8,7 +9,7 @@ import org.pangrova.connector.api.materialization.RetainedReadRelease;
 import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.Generation;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
@@ -38,7 +39,7 @@ final class MaterializationRetainedReadReleaseFixture {
     private MaterializationRetainedReadReleaseFixture() {}
 
     static void requireNotReady(DataSource db, AttemptId attempt, boolean settled) {
-        assertThatThrownBy(() -> new JdbcMaterializationRetainedReadReleases(db).begin(attempt, Role.TARGET))
+        assertThatThrownBy(() -> new JdbcMaterializationRetainedReadReleases(db).begin(attempt, RetainedReadRole.TARGET))
                 .hasMessageContaining("begin retained read release").rootCause().hasMessageContaining(settled
                         ? "exact positive retirement" : "settled original attempt");
     }
@@ -102,26 +103,26 @@ final class MaterializationRetainedReadReleaseFixture {
         assertThat(lost.matches(request)).isTrue();
         table.refresh();
         assertThat(table.refs()).doesNotContainKey(tag);
-        assertThat(store.begin(attempt, Role.BEFORE)).isEqualTo(first);
+        assertThat(store.begin(attempt, RetainedReadRole.BEFORE)).isEqualTo(first);
         assertProtected(db, attempt, published, true);
         assertThat(provider.resolveExactSnapshot(before).snapshotId()).isPresent();
-        var replayed = recovered.release(attempt, Role.BEFORE);
+        var replayed = recovered.release(attempt, RetainedReadRole.BEFORE);
         assertThat(replayed.confirmed()).isTrue();
         assertThat(replayed.id()).isEqualTo(first.id());
-        assertThat(recovered.release(attempt, Role.BEFORE)).isEqualTo(replayed);
+        assertThat(recovered.release(attempt, RetainedReadRole.BEFORE)).isEqualTo(replayed);
         assertProtected(db, attempt, published, true);
 
         // Confirm only an actual receipt on its own original intent.
-        var targetIntent = store.begin(attempt, Role.TARGET);
+        var targetIntent = store.begin(attempt, RetainedReadRole.TARGET);
         assertThatThrownBy(() -> store.confirm(targetIntent, lost, targetIntent.selection().identity().catalogSha256()))
                 .hasMessageContaining("Conflicting retained read release");
-        assertThat(store.begin(attempt, Role.TARGET).confirmed()).isFalse();
+        assertThat(store.begin(attempt, RetainedReadRole.TARGET).confirmed()).isFalse();
 
         var pool = Executors.newFixedThreadPool(2);
         try {
-            var targetRelease = pool.submit(() -> recovered.release(attempt, Role.TARGET));
+            var targetRelease = pool.submit(() -> recovered.release(attempt, RetainedReadRole.TARGET));
             var baseRelease = pool.submit(() -> new CoordinatorRetainedReadRelease(fixture.registry(),
-                    new JdbcMaterializationRetainedReadReleases(db)).release(attempt, Role.BASE_PHYSICAL));
+                    new JdbcMaterializationRetainedReadReleases(db)).release(attempt, RetainedReadRole.BASE_PHYSICAL));
             assertThat(List.of(targetRelease.get(30, TimeUnit.SECONDS), baseRelease.get(30, TimeUnit.SECONDS)))
                     .allMatch(Intent::confirmed);
         } finally {
@@ -134,8 +135,8 @@ final class MaterializationRetainedReadReleaseFixture {
         assertProtected(db, attempt, published, false);
         var finalHolds = new JdbcMaterializationRetainedReadHolds(db).find(attempt).orElseThrow();
         assertThat(finalHolds).isEqualTo(holds);
-        assertThat(finalHolds.states().values()).containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
-        for (var role : Role.values()) {
+        assertThat(finalHolds.states().values()).containsOnly(RetainedReadHoldState.HELD);
+        for (var role : RetainedReadRole.values()) {
             var released = store.begin(attempt, role);
             assertThat(released.confirmed()).isTrue();
             var physical = fixture.sdk().loadTable(TableIdentifier.of(released.selection().source().schema(),
@@ -186,8 +187,8 @@ final class MaterializationRetainedReadReleaseFixture {
     private static Intent concurrentBegin(DataSource db, AttemptId attempt) throws Exception {
         var pool = Executors.newFixedThreadPool(2);
         try {
-            var first = pool.submit(() -> new JdbcMaterializationRetainedReadReleases(db).begin(attempt, Role.BEFORE));
-            var second = pool.submit(() -> new JdbcMaterializationRetainedReadReleases(db).begin(attempt, Role.BEFORE));
+            var first = pool.submit(() -> new JdbcMaterializationRetainedReadReleases(db).begin(attempt, RetainedReadRole.BEFORE));
+            var second = pool.submit(() -> new JdbcMaterializationRetainedReadReleases(db).begin(attempt, RetainedReadRole.BEFORE));
             var original = first.get(30, TimeUnit.SECONDS);
             assertThat(second.get(30, TimeUnit.SECONDS)).isEqualTo(original);
             return original;

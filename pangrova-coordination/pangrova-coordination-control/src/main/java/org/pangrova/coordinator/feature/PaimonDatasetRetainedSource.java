@@ -2,10 +2,10 @@ package org.pangrova.coordinator.feature;
 
 import java.util.UUID;
 import java.util.function.BiFunction;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -31,9 +31,11 @@ public final class PaimonDatasetRetainedSource {
             BiFunction<Reference, SnapshotPinOwner, PaimonRetainedPublication> publications) {
         var definition = version.definition();
         var hold = member.hold();
-        if (definition.strategy() != ReadStrategy.SNAPSHOT || !"PAIMON".equals(hold.source().format())
-                || (version.state() != State.PUBLISHING && version.state() != State.PUBLISHED)
-                || version.pinState() != PinState.PINNED || member.state() != PinState.PINNED
+        if (definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || !"PAIMON".equals(hold.source().format())
+                || (version.state() != TrainingDatasetState.PUBLISHING
+                    && version.state() != TrainingDatasetState.PUBLISHED)
+                || version.pinState() != TrainingDatasetPinState.PINNED
+                    || member.state() != TrainingDatasetPinState.PINNED
                 || version.intent().isEmpty()) {
             throw new IllegalStateException("Paimon Dataset reference requires confirmed retained source authority");
         }

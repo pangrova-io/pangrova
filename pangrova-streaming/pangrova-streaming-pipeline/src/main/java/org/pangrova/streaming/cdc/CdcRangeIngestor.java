@@ -1,5 +1,6 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.streaming.api.enums.CdcDecodedRecordKind;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
@@ -378,7 +379,7 @@ public final class CdcRangeIngestor {
 
         private void observe(CdcDecodedRecord result) {
             consumed++;
-            if (result.kind() != CdcDecodedRecord.Kind.DATA_CHANGE) {
+            if (result.kind() != CdcDecodedRecordKind.DATA_CHANGE) {
                 controls++;
             }
             for (CdcEnvelope envelope : result.envelopes()) {

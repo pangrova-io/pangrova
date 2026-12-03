@@ -4,8 +4,8 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.client.http.FileVersion;
-import org.pangrova.client.http.MultipartReceipt;
+import org.pangrova.client.http.file.FileVersion;
+import org.pangrova.client.http.file.MultipartReceipt;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 
@@ -89,7 +89,7 @@ class CliFileUploadTest {
             assertThat(fixture.completes).hasValue(1);
             var finalReceipt = MultipartReceipt.fromJson(Files.readString(receiptPath));
             assertThat(finalReceipt.completionAttempted()).isTrue();
-            assertThat(finalReceipt.parts()).extracting(org.pangrova.client.http.MultipartPart::sourceSha256)
+            assertThat(finalReceipt.parts()).extracting(org.pangrova.client.http.file.MultipartPart::sourceSha256)
                     .containsExactlyElementsOf(finalReceipt.sourceManifest().partSha256());
             int grants = fixture.grants.get();
             assertThat(process(fixture, directory, abort(receiptPath)).status()).isNotZero();

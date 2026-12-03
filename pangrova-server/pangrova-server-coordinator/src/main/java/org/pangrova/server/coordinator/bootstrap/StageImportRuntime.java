@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.file.api.FileCapabilityKeys;

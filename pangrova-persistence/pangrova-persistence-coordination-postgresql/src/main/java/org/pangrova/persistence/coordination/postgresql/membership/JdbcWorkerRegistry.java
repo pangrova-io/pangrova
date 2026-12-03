@@ -12,7 +12,7 @@ import org.pangrova.coordination.api.heartbeat.HeartbeatSnapshot;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
 import org.pangrova.coordination.api.membership.WorkerSnapshot;
 import org.pangrova.common.file.StagePreparationCapability;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

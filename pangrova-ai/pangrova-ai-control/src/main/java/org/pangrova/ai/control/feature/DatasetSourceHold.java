@@ -1,5 +1,6 @@
 package org.pangrova.ai.control.feature;
 
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
@@ -68,7 +69,7 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
                 throw new IllegalArgumentException("Dataset member source and owner must be unique");
             }
         }
-        if (ordered.size() > 1 && definition.strategy() != TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT) {
+        if (ordered.size() > 1 && definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
             throw new IllegalArgumentException("Multi-source materialized Dataset is not qualified");
         }
         var primary = ordered.get(0);

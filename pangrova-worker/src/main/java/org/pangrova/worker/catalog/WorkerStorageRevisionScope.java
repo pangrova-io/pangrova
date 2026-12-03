@@ -5,7 +5,6 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
-import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -57,7 +56,7 @@ public final class WorkerStorageRevisionScope {
     static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
         if ("paimon".equals(split.getConnectorId()) && split.hasPaimonExactTableRoot()) {
             NativeObjectStoreBindingFactory.requireLocation(storage, split.getPaimonExactTableRoot());
-            return sourceFileLocation(split, storage, PaimonRetainedPublication.REVISION_PROFILE,
+            return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE,
                     split.getPaimonExactTableRoot());
         }
         if (!"iceberg".equals(split.getConnectorId())) {
@@ -81,7 +80,7 @@ public final class WorkerStorageRevisionScope {
         }
         String tableRoot = root.scope().tableRoot();
         NativeObjectStoreBindingFactory.requireLocation(storage, tableRoot);
-        return sourceFileLocation(split, storage, PaimonRetainedPublication.REVISION_PROFILE, tableRoot);
+        return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE, tableRoot);
     }
 
     private static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage,

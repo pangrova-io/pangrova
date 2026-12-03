@@ -1,6 +1,7 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -131,7 +132,7 @@ class StageExactPublicationAuthorityTest {
                         .orElseThrow();
                 assertThat(progress.job().terminal()).isEmpty();
                 assertThat(progress.sources()).containsExactly(new StageImportJobStore.SourceObservation(0,
-                        draft.source().relativePath(), StageImportJobStore.SourcePhase.PREPARED,
+                        draft.source().relativePath(), StoredStageSourcePhase.PREPARED,
                         draft.source().sha256(), draft.source().sizeBytes(), null, null, null));
             }
             assertThat(http.requestCount()).isEqualTo(requestsBefore);

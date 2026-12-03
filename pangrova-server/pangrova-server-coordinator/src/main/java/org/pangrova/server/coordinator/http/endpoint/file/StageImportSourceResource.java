@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
@@ -117,7 +118,7 @@ public final class StageImportSourceResource {
         AuthenticationFilter.requireInternalServiceIdentity(context);
         var request = request(command.request());
         var resolution = new ManagedBlobStorage.MultipartResolution(multipart(command.transfer()),
-                ManagedBlobStorage.MultipartDisposition.valueOf(command.disposition()), command.authoredVersion());
+                ManagedMultipartDisposition.valueOf(command.disposition()), command.authoredVersion());
         store.resolveMultipart(request, resolution, identity(command.request()),
                 currentAnchor.apply(request.attempt().executionId()));
         return command.transfer();

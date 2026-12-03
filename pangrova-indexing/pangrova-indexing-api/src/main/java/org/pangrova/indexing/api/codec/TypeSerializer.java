@@ -1,5 +1,6 @@
 package org.pangrova.indexing.api.codec;
 
+import org.pangrova.indexing.api.constants.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.common.api.annotation.Experimental;
 

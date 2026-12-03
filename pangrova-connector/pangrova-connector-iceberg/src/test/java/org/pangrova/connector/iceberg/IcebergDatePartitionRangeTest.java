@@ -21,8 +21,8 @@ import org.apache.iceberg.transforms.Transforms;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 
@@ -124,10 +124,10 @@ class IcebergDatePartitionRangeTest {
                     // Aligned civil dates, but the SDK's historical compatibility projections differ.
                     range("1970-02-01", "1970-03-01"),
                     range("2024-03-01", "2024-03-01"),
-                    List.of(term("2024-02-01", PartitionOperator.GREATER_THAN_OR_EQUAL)),
-                    List.of(term("2024-02-01", PartitionOperator.GREATER_THAN_OR_EQUAL),
-                            term("2024-02-29", PartitionOperator.LESS_THAN_OR_EQUAL)),
-                    List.of(new PartitionTerm("event_date", LiteralKind.NULL, "")))) {
+                    List.of(term("2024-02-01", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL)),
+                    List.of(term("2024-02-01", PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                            term("2024-02-29", PartitionPredicateOperator.LESS_THAN_OR_EQUAL)),
+                    List.of(new PartitionTerm("event_date", PartitionLiteralKind.NULL, "")))) {
                 assertThatThrownBy(() -> IcebergReclusterScope.bind(month, "revision", bounds))
                         .hasMessageContaining("exactly aligned");
             }
@@ -182,12 +182,12 @@ class IcebergDatePartitionRangeTest {
                         String lower, String upper, String first, String second) {}
 
     private static List<PartitionTerm> range(String lower, String upper) {
-        return List.of(term(lower, PartitionOperator.GREATER_THAN_OR_EQUAL),
-                term(upper, PartitionOperator.LESS_THAN));
+        return List.of(term(lower, PartitionPredicateOperator.GREATER_THAN_OR_EQUAL),
+                term(upper, PartitionPredicateOperator.LESS_THAN));
     }
 
-    private static PartitionTerm term(String value, PartitionOperator operator) {
-        return new PartitionTerm("event_date", LiteralKind.DATE, value, operator);
+    private static PartitionTerm term(String value, PartitionPredicateOperator operator) {
+        return new PartitionTerm("event_date", PartitionLiteralKind.DATE, value, operator);
     }
 
     private static void write(Table table, Transform<Integer, Integer> transform, LocalDate date, String payload)

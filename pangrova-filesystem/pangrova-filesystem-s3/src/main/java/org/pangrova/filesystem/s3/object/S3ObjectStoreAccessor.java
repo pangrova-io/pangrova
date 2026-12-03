@@ -12,8 +12,8 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
@@ -650,7 +650,8 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         var absent = verifyOrObserveAbsence(request, receipt, sha256, requireOwner);
         ExactObjectReclaimVerifier.checkpoint(requireOwner);
         if (absent.isPresent()) {
-            return new ExactObjectReclaimEvidence(receipt, sha256, Observation.ALREADY_ABSENT, absent.orElseThrow());
+            return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.ALREADY_ABSENT,
+                absent.orElseThrow());
         }
         try {
             var deleted = client.deleteObject(DeleteObjectRequest.builder().bucket(request.bucket())
@@ -672,10 +673,12 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         ExactObjectReclaimVerifier.checkpoint(requireOwner);
         var confirmed = confirmExactAbsence(request);
         ExactObjectReclaimVerifier.checkpoint(requireOwner);
-        return new ExactObjectReclaimEvidence(receipt, sha256, Observation.AFTER_DELETE_REQUEST, confirmed);
+        return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
+                confirmed);
     }
 
-    private Optional<AbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision receipt,
+    private Optional<ExactObjectAbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision
+            receipt,
             String sha256, Runnable requireOwner) throws IOException {
         // Only the initial exact GET may prove absence. Owner cancellation or an
         // error reading an already returned response cannot stand in for this observation.
@@ -705,7 +708,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         return Optional.empty();
     }
 
-    private AbsenceReason confirmExactAbsence(GetObjectRequest request) {
+    private ExactObjectAbsenceReason confirmExactAbsence(GetObjectRequest request) {
         // A HEAD 404 has no provider error body. Use the exact GET and abort immediately
         // if any object is returned; never consume the full object a second time.
         try {
@@ -720,7 +723,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private static Optional<AbsenceReason> exactAbsenceReason(S3Exception failure) {
+    private static Optional<ExactObjectAbsenceReason> exactAbsenceReason(S3Exception failure) {
         if (failure.statusCode() != NOT_FOUND) {
             return Optional.empty();
         }
@@ -731,7 +734,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
             return Optional.empty();
         }
         // An exact GET must not acknowledge latest-key absence due to a delete marker.
-        return AbsenceReason.fromProviderCode(details.errorCode());
+        return ExactObjectAbsenceReason.fromProviderCode(details.errorCode());
     }
 
     private HeadObjectResponse headObject(ObjectLocation location, String key) {

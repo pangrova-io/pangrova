@@ -6,7 +6,7 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.client.http.QueryDiagnosticsClient.ProfileSource;
+import org.pangrova.client.http.enums.QueryProfileSource;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
@@ -74,7 +74,7 @@ class QueryProfileClientTest {
                     .coordinatorPort(server.getAddress().getPort()).useTls(true).trustStorePath(store.toString())
                     .trustStorePassword("fixture-password").bearerToken(TOKEN).build()) {
                 var diagnostics = rest.queryDiagnostics();
-                for (var source : ProfileSource.values()) {
+                for (var source : QueryProfileSource.values()) {
                     var observed = diagnostics.profile(ID, source);
                     assertThat(observed.queryId()).isEqualTo(ID);
                     assertThat(observed.source()).isEqualTo(source);
@@ -119,7 +119,7 @@ class QueryProfileClientTest {
         payload.put("success", false);
         var server = server(exchange -> sendJson(exchange, 200, payload));
         try (var rest = rest(server)) {
-            var observed = rest.queryDiagnostics().profile(ID, ProfileSource.DURABLE_HISTORY);
+            var observed = rest.queryDiagnostics().profile(ID, QueryProfileSource.DURABLE_HISTORY);
             assertThat(observed.telemetryAvailable()).isFalse();
             assertThat(observed.success()).isFalse();
             assertThat(observed.taskAttempts()).isEmpty();
@@ -159,7 +159,7 @@ class QueryProfileClientTest {
         try (var rest = rest(server)) {
             for (String value : malformed) {
                 reply.set(value);
-                assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, ProfileSource.CURRENT_COORDINATOR))
+                assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, QueryProfileSource.CURRENT_COORDINATOR))
                         .isInstanceOf(PangrovaProtocolException.class)
                         .satisfies(error -> assertThat(((PangrovaProtocolException) error).errorCode())
                                 .isEqualTo("INVALID_QUERY_DIAGNOSTICS_RESPONSE"))
@@ -181,14 +181,14 @@ class QueryProfileClientTest {
         });
         try (var rest = rest(server)) {
             var diagnostics = rest.queryDiagnostics();
-            assertThatThrownBy(() -> diagnostics.profile(ID, ProfileSource.CURRENT_COORDINATOR))
+            assertThatThrownBy(() -> diagnostics.profile(ID, QueryProfileSource.CURRENT_COORDINATOR))
                     .isInstanceOf(PangrovaClientException.class).hasMessage("Profile unavailable");
             status.set(503);
-            assertThatThrownBy(() -> diagnostics.profile(ID, ProfileSource.DURABLE_HISTORY))
+            assertThatThrownBy(() -> diagnostics.profile(ID, QueryProfileSource.DURABLE_HISTORY))
                     .isInstanceOf(PangrovaServerException.class).hasMessage("Profile unavailable");
             assertThat(calls).hasValue(2);
             rest.close();
-            assertThatThrownBy(() -> diagnostics.profile(ID, ProfileSource.DURABLE_HISTORY))
+            assertThatThrownBy(() -> diagnostics.profile(ID, QueryProfileSource.DURABLE_HISTORY))
                     .isInstanceOf(IllegalStateException.class);
             assertThat(calls).hasValue(2);
         } finally {
@@ -256,7 +256,7 @@ class QueryProfileClientTest {
             }
         });
         try (var rest = rest(oversized)) {
-            assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, ProfileSource.DURABLE_HISTORY))
+            assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, QueryProfileSource.DURABLE_HISTORY))
                     .isInstanceOf(PangrovaProtocolException.class).hasMessageContaining("byte limit");
             assertThatThrownBy(() -> rest.queryDiagnostics().flameGraph(ID))
                     .isInstanceOf(PangrovaProtocolException.class).hasMessageContaining("byte limit");
@@ -280,7 +280,7 @@ class QueryProfileClientTest {
         });
         try (var rest = PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
                 .coordinatorPort(delayed.getAddress().getPort()).requestTimeout(Duration.ofMillis(600)).build()) {
-            assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, ProfileSource.CURRENT_COORDINATOR))
+            assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, QueryProfileSource.CURRENT_COORDINATOR))
                     .isInstanceOf(PangrovaConnectionException.class)
                     .satisfies(error -> assertThat(((PangrovaConnectionException) error).errorCode())
                             .isEqualTo("QUERY_DIAGNOSTICS_REQUEST_TIMEOUT"));

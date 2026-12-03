@@ -24,10 +24,10 @@ import org.pangrova.common.client.exception.PangrovaServerException;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy;
+import org.pangrova.common.enums.DatasetReadCapability;
+import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.State;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.client.http.session.ConnectionPoolConfig;
@@ -175,7 +175,7 @@ class DatasetReadClientFlightTest {
     void ordinarySnapshotHasNoRangeOrCountAndHandlesEmptyAndNonemptyActualFlight() throws Exception {
         for (int rows : List.of(0, 3)) {
             try (var fixture = new Fixture(rows); var rest = fixture.client(false)) {
-                var selected = status(ReadStrategy.SNAPSHOT, Instant.now().plusSeconds(60));
+                var selected = status(DatasetReadStrategy.SNAPSHOT, Instant.now().plusSeconds(60));
                 try (var cursor = rest.trainingDatasets().openSnapshot(selected, TIMEOUT)) {
                     assertThat(cursor.range()).isEmpty();
                     assertThat(cursor.versionStatus()).isEqualTo(selected);
@@ -328,7 +328,7 @@ class DatasetReadClientFlightTest {
             var datasets = rest.trainingDatasets();
             assertThatThrownBy(() -> datasets.openSnapshot(range().versionStatus(), TIMEOUT))
                     .isInstanceOf(IllegalArgumentException.class);
-            var expired = status(ReadStrategy.MATERIALIZED, Instant.ofEpochMilli(1));
+            var expired = status(DatasetReadStrategy.MATERIALIZED, Instant.ofEpochMilli(1));
             assertThatThrownBy(() -> datasets.openRange(new DatasetRangeRequest(expired, START, STOP, COLUMNS), TIMEOUT))
                     .isInstanceOf(PangrovaClientException.class);
             assertThat(fixture.openRequests).isEmpty();
@@ -337,14 +337,14 @@ class DatasetReadClientFlightTest {
     }
 
     private static DatasetRangeRequest range() {
-        return new DatasetRangeRequest(status(ReadStrategy.MATERIALIZED, Instant.now().plusSeconds(60)),
+        return new DatasetRangeRequest(status(DatasetReadStrategy.MATERIALIZED, Instant.now().plusSeconds(60)),
                 START, STOP, COLUMNS);
     }
 
-    private static DatasetVersionStatus status(ReadStrategy strategy, Instant expires) {
-        boolean materialized = strategy == ReadStrategy.MATERIALIZED;
-        return new DatasetVersionStatus(ID, State.PUBLISHED, strategy,
-                materialized ? ReadCapability.MATERIALIZED_RANGE : ReadCapability.SNAPSHOT_SQL,
+    private static DatasetVersionStatus status(DatasetReadStrategy strategy, Instant expires) {
+        boolean materialized = strategy == DatasetReadStrategy.MATERIALIZED;
+        return new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, strategy,
+                materialized ? DatasetReadCapability.MATERIALIZED_RANGE : DatasetReadCapability.SNAPSHOT_SQL,
                 DIGEST, DIGEST, COLUMNS, materialized ? STOP : null,
                 materialized ? DatasetVersionStatus.MATERIALIZED_ORDER_VERSION : null,
                 materialized ? 0 : null, expires.toEpochMilli(), materialized ? "generation" : null,

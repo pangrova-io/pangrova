@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldOutcome;
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.flywaydb.core.Flyway;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ResultDisposition;
@@ -18,7 +20,7 @@ import org.pangrova.execution.context.TaskDispatchAuthority;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
@@ -104,11 +106,11 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         var store = new JdbcMaterializationRetainedReadHolds(db);
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
         var reservation = new MaterializationRetainedReadHolds(scope, List.of(
-                edge.capture(scope, Role.TARGET, target.source(), target.snapshot(), provider.resolveExactSnapshot(target)),
-                edge.capture(scope, Role.BEFORE, before.source(), before.snapshot(), provider.resolveExactSnapshot(before)),
-                edge.capture(scope, Role.BASE_PHYSICAL, base.source(), base.snapshot(), provider.resolveExactSnapshot(base))));
-        assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
-        for (var role : Role.values()) assertThat(edge.acquire(scope, role).matches(scope, reservation.selection(role))).isTrue();
+                edge.capture(scope, RetainedReadRole.TARGET, target.source(), target.snapshot(), provider.resolveExactSnapshot(target)),
+                edge.capture(scope, RetainedReadRole.BEFORE, before.source(), before.snapshot(), provider.resolveExactSnapshot(before)),
+                edge.capture(scope, RetainedReadRole.BASE_PHYSICAL, base.source(), base.snapshot(), provider.resolveExactSnapshot(base))));
+        assertThat(edge.reserve(reservation)).isEqualTo(RetainedReadHoldOutcome.RESERVED);
+        for (var role : RetainedReadRole.values()) assertThat(edge.acquire(scope, role).matches(scope, reservation.selection(role))).isTrue();
         openIssuance();
     }
 
@@ -118,28 +120,28 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         initialize(full, java.util.Optional.empty(), full.attempt().object().tenant().value());
         var store = new JdbcMaterializationRetainedReadHolds(db);
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
-        var selection = edge.capture(scope, Role.TARGET, source, observed, selected);
+        var selection = edge.capture(scope, RetainedReadRole.TARGET, source, observed, selected);
         var reservation = new MaterializationRetainedReadHolds(scope, List.of(selection));
-        assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
+        assertThat(edge.reserve(reservation)).isEqualTo(RetainedReadHoldOutcome.RESERVED);
         assertThat(store.find(scope.attempt()).orElseThrow().states())
-                .containsExactlyEntriesOf(java.util.Map.of(Role.TARGET, MaterializationRetainedReadHoldStore.State.RESERVED));
+                .containsExactlyEntriesOf(java.util.Map.of(RetainedReadRole.TARGET, RetainedReadHoldState.RESERVED));
         if (mode == MaterializationRuntimeQualification.ALLOCATION_UNKNOWN) {
             // Lose the actual provider receipt before durable HELD confirmation.
-            assertThat(store.begin(scope, Role.TARGET)).isEqualTo(MaterializationRetainedReadHoldStore.State.ACQUIRING);
-            var prior = provider.pin(source, scope.tenant(), observed, scope.pinOwner(Role.TARGET));
+            assertThat(store.begin(scope, RetainedReadRole.TARGET)).isEqualTo(RetainedReadHoldState.ACQUIRING);
+            var prior = provider.pin(source, scope.tenant(), observed, scope.pinOwner(RetainedReadRole.TARGET));
             openIssuance();
             return prior;
         }
-        var receipt = edge.acquire(scope, Role.TARGET);
+        var receipt = edge.acquire(scope, RetainedReadRole.TARGET);
         assertThat(receipt.matches(scope, selection)).isTrue();
-        assertThat(edge.acquire(scope, Role.TARGET)).isEqualTo(receipt);
+        assertThat(edge.acquire(scope, RetainedReadRole.TARGET)).isEqualTo(receipt);
         openIssuance();
         return receipt.pin();
     }
 
-    record SelectedInput(Role role, SourceRef source, SourceSnapshotRef snapshot, ConnectorReadSelection selected) {}
+    record SelectedInput(RetainedReadRole role, SourceRef source, SourceSnapshotRef snapshot, ConnectorReadSelection selected) {}
 
-    java.util.Map<Role, PinnedSource> acquireInterval(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+    java.util.Map<RetainedReadRole, PinnedSource> acquireInterval(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
             AffectedKeyInsertReadFenceIntegrationTest.Reserved next, Generation published, List<SelectedInput> selected) {
         initialize(next, java.util.Optional.of(new Base(published.id(), published.producingAttempt())),
                 next.attempt().object().tenant().value());
@@ -147,8 +149,8 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         var edge = new CoordinatorRetainedReadHolds(fixture.registry(), store);
         var reservation = new MaterializationRetainedReadHolds(scope, selected.stream().map(input ->
                 edge.capture(scope, input.role(), input.source(), input.snapshot(), input.selected())).toList());
-        assertThat(edge.reserve(reservation)).isEqualTo(MaterializationRetainedReadHoldStore.Outcome.RESERVED);
-        var result = new java.util.EnumMap<Role, PinnedSource>(Role.class);
+        assertThat(edge.reserve(reservation)).isEqualTo(RetainedReadHoldOutcome.RESERVED);
+        var result = new java.util.EnumMap<RetainedReadRole, PinnedSource>(RetainedReadRole.class);
         for (var role : scope.roles()) {
             var receipt = edge.acquire(scope, role);
             assertThat(receipt.matches(scope, reservation.selection(role))).isTrue();
@@ -248,7 +250,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
             finishLocal();
         }
         assertThat(new JdbcMaterializationRetainedReadHolds(db).find(scope.attempt()).orElseThrow().states().values())
-                .containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
+                .containsOnly(RetainedReadHoldState.HELD);
         assertThat(count("""
                 SELECT count(*) FROM materialization.reader_pins
                 WHERE generation_id=(SELECT base_generation_id FROM materialization.retained_read_holds
@@ -276,7 +278,7 @@ final class MaterializationRetainedExecutionDrainFixture implements AutoCloseabl
         assertThat(count("SELECT count(*) FROM materialization.retained_execution_terminals WHERE attempt_id=?")).isZero();
         assertThat(count("SELECT count(*) FROM materialization.retained_execution_drain_receipts WHERE attempt_id=?")).isZero();
         assertThat(new JdbcMaterializationRetainedReadHolds(db).find(scope.attempt()).orElseThrow().states().values())
-                .containsOnly(MaterializationRetainedReadHoldStore.State.ACQUIRING);
+                .containsOnly(RetainedReadHoldState.ACQUIRING);
     }
 
     private void finishLocal() throws Exception {

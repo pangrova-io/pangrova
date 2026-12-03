@@ -20,7 +20,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCatalogCommit;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
@@ -179,7 +179,7 @@ public final class JdbcPaimonCatalogAuthority {
         Objects.requireNonNull(scope);
         Objects.requireNonNull(registration);
         String tableRoot = root.scope().tableRoot();
-        CatalogObjectScope.object(URI.create(tableRoot).getScheme(),
+        StorageObjectScope.object(URI.create(tableRoot).getScheme(),
                 tableRoot, seed.objectUri());
         if (!deployment.equals(root.deployment()) || root.schemaId() != 0
                 || !root.schemaFingerprint().equals(seed.fingerprint())) {

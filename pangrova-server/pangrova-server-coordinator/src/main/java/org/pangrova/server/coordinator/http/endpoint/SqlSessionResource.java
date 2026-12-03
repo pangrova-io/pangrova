@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -19,7 +20,7 @@ import org.pangrova.common.client.query.SqlSessionRevisionResponse;
 import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.SqlSessionStore;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
@@ -84,7 +85,7 @@ public final class SqlSessionResource {
         var owner = owner(context);
         var key = new SqlSessionState.ReceiptKey(canonicalUuid(sessionId), canonicalUuid(queryId).toString());
         var accepted = store.mutationReceipt(owner, key)
-                .orElseThrow(() -> new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE));
+                .orElseThrow(() -> new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE));
         return noStore(Response.ok(receipt(accepted)));
     }
 

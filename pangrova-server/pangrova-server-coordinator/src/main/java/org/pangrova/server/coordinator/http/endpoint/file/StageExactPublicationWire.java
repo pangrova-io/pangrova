@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -39,7 +40,7 @@ final class StageExactPublicationWire {
         var content = read(candidate.content());
         return new StageExactPublication.Reservation(candidate.publicationId(), content,
                 StageExactPublication.publicationPath(candidate.publicationId(), content), candidate.target(),
-                StageExactPublication.TransferKind.MULTIPART);
+                StageTransferKind.MULTIPART);
     }
 
     static StageExactPublicationHttp.Selected write(StageExactPublication.Selection selected) {

@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;

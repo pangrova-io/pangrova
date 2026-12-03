@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -28,7 +29,7 @@ public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long b
         Objects.requireNonNull(reservation);
         Objects.requireNonNull(plan);
         String table = plan.root().scope().tableRoot();
-        CatalogObjectScope.object(URI.create(table).getScheme(), table, uri);
+        StorageObjectScope.object(URI.create(table).getScheme(), table, uri);
         if (bytes < 0 || !Sha256Digests.isSha256Hex(sha256)
                 || objectKey(uri).getBytes(StandardCharsets.UTF_8).length > 1024
                 || !eligible(uri.substring(table.length() + 1))) {

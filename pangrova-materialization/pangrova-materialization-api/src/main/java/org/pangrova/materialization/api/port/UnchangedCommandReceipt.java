@@ -1,5 +1,6 @@
 package org.pangrova.materialization.api.port;
 
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import java.util.Optional;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.GenerationId;
@@ -34,7 +35,7 @@ public record UnchangedCommandReceipt(
             throw new IllegalArgumentException("invalid observed materialization revision");
         }
         if (requestedIntent instanceof AttemptCommandIntent.Definition definition) {
-            if (definition.operation() != AttemptCommandIntent.DefinitionOperation.CREATE
+            if (definition.operation() != MaterializationDefinitionOperation.CREATE
                     || !definition.ifNotExists()) {
                 throw new IllegalArgumentException(
                         "only CREATE IF NOT EXISTS can observe an unchanged definition");

@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import com.google.protobuf.ByteString;
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -9,7 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.stage.StageImportRequest;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.connector.lance.LanceHistoricalReadFixture;
 import org.pangrova.connector.lance.LanceTableHandle;

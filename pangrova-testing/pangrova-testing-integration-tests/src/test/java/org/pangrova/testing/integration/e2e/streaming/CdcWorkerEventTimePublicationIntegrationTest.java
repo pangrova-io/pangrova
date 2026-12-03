@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.streaming;
 
+import org.pangrova.streaming.api.enums.CdcWatermarkState;
 import com.google.protobuf.ByteString;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogUtil;
@@ -217,7 +218,7 @@ class CdcWorkerEventTimePublicationIntegrationTest extends ContainerTestBase {
             assertThat(status.currentFrontier()).isEmpty();
             assertThat(status.historicalFrontier()).contains(frontier);
             assertThat(status.state()).isEqualTo(mode == PolicyMode.LATE_TIME
-                    ? CdcWatermarkSnapshot.State.BLOCKED_LATE : CdcWatermarkSnapshot.State.BLOCKED_UNKNOWN);
+                    ? CdcWatermarkState.BLOCKED_LATE : CdcWatermarkState.BLOCKED_UNKNOWN);
         } else {
             assertThat(reopened.watermarkSnapshot(replacement)).isEmpty();
         }

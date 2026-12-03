@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.PlanAdmissionOutcome;
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -212,7 +214,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
     }
 
     static AttemptCommandIntent.Definition definitionIntent(MaterializationObject header, DefinitionRevision definition,
-            Optional<TargetLag> targetLag, AttemptCommandIntent.DefinitionOperation operation) {
+            Optional<TargetLag> targetLag, MaterializationDefinitionOperation operation) {
         return new AttemptCommandIntent.Definition(operation, header.kind(), definition.binding().canonicalSql(),
                 definition.definer(), definition.definerGroups(), definition.securityMode(), header.refreshMode(),
                 header.incrementalStrategy(), targetLag, definition.sessionProperties(), false);
@@ -303,7 +305,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var command = CommandId.random();
         repository.createObject(header, definition, Schedule.scheduled(object, new TargetLag(Duration.ofMinutes(5)),
                 Instant.now()), command, definitionIntent(header, definition, Optional.of(new TargetLag(Duration.ofMinutes(5))),
-                        AttemptCommandIntent.DefinitionOperation.CREATE), event(MaterializationEventType.OBJECT_CREATED, object));
+                        MaterializationDefinitionOperation.CREATE), event(MaterializationEventType.OBJECT_CREATED, object));
         if (runtime.pausedReplacement()) {
             MaterializationStatusFixture.creating(fixture, header, access);
         }
@@ -363,7 +365,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         baseTable.refresh();
         assertThat(baseTable.currentSnapshot().snapshotId()).isEqualTo(nativePublication.publishedVersion());
         if (enrolled) {
-            assertThat(store.admit(allocated.admission())).isEqualTo(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
+            assertThat(store.admit(allocated.admission())).isEqualTo(PlanAdmissionOutcome.REPLAYED);
             var changed = allocated.admission();
             var differentPlan = new MaterializationPlanAdmission(changed.attempt(), changed.owner(), changed.sourceVectorHash(),
                     "1".repeat(64), changed.affectedMembershipSha256(), changed.connectorInterval(), changed.read(), changed.base(), changed.output());
@@ -470,8 +472,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             var second = concurrent.submit(() -> new JdbcMaterializationPlanAdmissions(db).admit(admission));
             assertThat(List.of(first.get(10, java.util.concurrent.TimeUnit.SECONDS),
                     second.get(10, java.util.concurrent.TimeUnit.SECONDS)))
-                    .containsExactlyInAnyOrder(MaterializationPlanAdmissionStore.Outcome.ADMITTED,
-                            MaterializationPlanAdmissionStore.Outcome.REPLAYED);
+                    .containsExactlyInAnyOrder(PlanAdmissionOutcome.ADMITTED,
+                            PlanAdmissionOutcome.REPLAYED);
         } finally {
             concurrent.shutdownNow();
         }
@@ -553,9 +555,9 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
                 }
                 if (enrolled) {
                     assertThat(store.admit(allocated.admission())).isEqualTo(runtime.affectedRuntime()
-                            ? MaterializationPlanAdmissionStore.Outcome.REPLAYED
-                            : MaterializationPlanAdmissionStore.Outcome.ADMITTED);
-                    assertThat(store.admit(allocated.admission())).isEqualTo(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
+                            ? PlanAdmissionOutcome.REPLAYED
+                            : PlanAdmissionOutcome.ADMITTED);
+                    assertThat(store.admit(allocated.admission())).isEqualTo(PlanAdmissionOutcome.REPLAYED);
                     assertThat(allocated.admission().base()).isPresent();
                     var intent = intent(next, allocated, List.of());
                     assertThat(journal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);

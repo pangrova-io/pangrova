@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import org.eclipse.jetty.server.Server;
 import org.eclipse.jetty.servlet.ServletContextHandler;
@@ -181,7 +182,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         PaimonInitialRegistrationFixture.grantCreate(db);
         var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant", sql);
         var table = created.root().tableUuid();
-        var location = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE, StorageType.OSS,
+        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, StorageType.OSS,
                 created.root().scope().tableRoot(), wire.endpoint(), "cn-hangzhou",
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));
@@ -753,7 +754,7 @@ public class PaimonIssuedWorkerIntegrationTest {
         var created = PaimonInitialRegistrationFixture.create(db, catalog, tenant,
                 "CREATE TABLE lake.db.docs (id BIGINT) WITH ('file.format'='parquet','manifest.merge-min-count'='1000')");
         var properties = declaration.properties();
-        var location = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE, StorageType.S3,
+        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, StorageType.S3,
                 created.root().scope().tableRoot(), properties.get("native.storage.s3.endpoint"),
                 properties.get("native.storage.s3.region"), Map.of("access-key-id", properties.get("native.storage.s3.access-key"),
                         "secret-access-key", properties.get("native.storage.s3.secret-key")), Map.of("path-style-access", "true"));

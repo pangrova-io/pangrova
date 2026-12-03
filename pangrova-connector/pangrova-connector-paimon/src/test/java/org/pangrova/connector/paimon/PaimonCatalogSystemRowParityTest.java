@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
@@ -24,7 +25,7 @@ class PaimonCatalogSystemRowParityTest {
             PaimonAppendManifestClosureTest.append(data, 55L);
             var snapshot = data.snapshotManager().latestSnapshot();
             var row = PaimonCatalogSystemTables.snapshotRow(snapshot);
-            var type = PaimonCatalogSystemTables.rowType(PaimonCatalogSystemTables.View.SNAPSHOTS);
+            var type = PaimonCatalogSystemTables.rowType(PaimonSystemTableView.SNAPSHOTS);
             assertThat(type).isEqualTo(SnapshotsTable.TABLE_TYPE);
             assertThat(row.getFieldCount()).isEqualTo(type.getFieldCount()).isEqualTo(16);
             assertThat(type.getFieldNames()).endsWith("operation", "writer_version");

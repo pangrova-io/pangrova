@@ -16,8 +16,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -54,11 +54,11 @@ class OssExactReclaimOwnerHttpTest {
             var first = accessor.reclaimRevisionWithEvidence(location, original, Sha256Digests.sha256Hex(data),
                     checks::incrementAndGet);
             assertThat(first.revision()).isEqualTo(original);
-            assertThat(first.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
+            assertThat(first.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
             assertThat(checks.get()).isGreaterThan(4);
             var retry = accessor.reclaimRevisionWithEvidence(location, original, Sha256Digests.sha256Hex(data),
                     checks::incrementAndGet);
-            assertThat(retry.observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(retry.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
             assertThat(http.deletes).hasValue(1);
             assertThat(accessor.statRevision(location, replacement).size()).isEqualTo(2);
         }
@@ -85,9 +85,9 @@ class OssExactReclaimOwnerHttpTest {
             }
             String checksum = Sha256Digests.sha256Hex(bytes);
             assertThat(accessor.reclaimRevisionWithEvidence(location, first, checksum).observation())
-                    .isEqualTo(Observation.AFTER_DELETE_REQUEST);
+                    .isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
             assertThat(accessor.reclaimRevisionWithEvidence(location, first, checksum).observation())
-                    .isEqualTo(Observation.ALREADY_ABSENT);
+                    .isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
             assertThat(http.deletes).hasValue(1);
             assertThat(http.immutableVersions).hasSize(1);
             try (var input = accessor.openRevisionRange(location, second, 0, -1)) {
@@ -180,7 +180,7 @@ class OssExactReclaimOwnerHttpTest {
             assertThat(http.deletes).hasValue(1);
             var next = accessor.reclaimRevisionWithEvidence(location, original, Sha256Digests.sha256Hex(data),
                     () -> {});
-            assertThat(next.observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(next.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
             assertThat(http.deletes).hasValue(1);
         }
     }
@@ -209,8 +209,8 @@ class OssExactReclaimOwnerHttpTest {
             }
             var evidence = accessor.reclaimRevisionWithEvidence(location, original, Sha256Digests.sha256Hex(data));
             assertThat(evidence.revision()).isEqualTo(original);
-            assertThat(evidence.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
-            assertThat(evidence.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+            assertThat(evidence.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+            assertThat(evidence.absenceReason()).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
             assertThat(http.deletes).hasValue(1);
             assertThat(http.exactGetRequests).hasValue(2);
             assertThat(http.lastExactGetVersion).isEqualTo(original.versionId());
@@ -304,8 +304,8 @@ class OssExactReclaimOwnerHttpTest {
             assertThat(http.deletes).hasValue(1);
             assertThat(http.exactGetRequests).hasValue(1);
             var observed = accessor.reclaimRevisionWithEvidence(location, original, checksum);
-            assertThat(observed.observation()).isEqualTo(Observation.ALREADY_ABSENT);
-            assertThat(observed.absenceReason()).isEqualTo(AbsenceReason.NO_SUCH_VERSION);
+            assertThat(observed.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
+            assertThat(observed.absenceReason()).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
             assertThat(http.deletes).hasValue(1);
             assertThat(http.exactGetRequests).hasValue(2);
         }
@@ -349,7 +349,7 @@ class OssExactReclaimOwnerHttpTest {
             assertThat(http.deletes).hasValue(1);
             assertThat(http.exactGetRequests).hasValue(1);
             var evidence = accessor.reclaimRevisionWithEvidence(location, original, Sha256Digests.sha256Hex(data));
-            assertThat(evidence.observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(evidence.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
             assertThat(http.deletes).hasValue(1);
             assertThat(http.exactGetRequests).hasValue(2);
         }

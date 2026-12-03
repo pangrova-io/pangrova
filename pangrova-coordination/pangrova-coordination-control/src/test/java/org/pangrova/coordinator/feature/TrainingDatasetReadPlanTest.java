@@ -1,5 +1,8 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import com.google.protobuf.ByteString;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
@@ -214,7 +217,7 @@ class TrainingDatasetReadPlanTest {
                 "s3://acceptance/source", "e".repeat(64));
         var def = new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id", "label"),
                 Base64.getEncoder().encodeToString(schema.toByteArray()), schemaSha, NOW.plusSeconds(3600), "pin",
-                TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, "e".repeat(64));
+                TrainingDatasetReadStrategy.MATERIALIZED, "e".repeat(64));
         var intent = new TrainingDatasetLifecycleStore.Intent("trainer", DeferredAuthorizationScope.raw(
                 new QualifiedTableName("cat", "db", "source"), Set.of("id", "label"),
                 new QualifiedTableName("cat", "db", "dataset")));
@@ -238,8 +241,8 @@ class TrainingDatasetReadPlanTest {
                 identity.emptyPartitionPolicy(), identity.formatId(), identity.formatMajor(), identity.formatMinor(),
                 identity.schemaSha256(), identity.writerBuildId(), summary.manifestUri(), summary.manifestSha256(),
                 summary.objectCount(), summary.rowCount(), summary.totalBytes(), NOW);
-        var version = new TrainingDatasetLifecycleStore.Version(def, TrainingDatasetLifecycleStore.State.PUBLISHED,
-                TrainingDatasetLifecycleStore.PinState.PINNED, Optional.of(intent), Optional.of(export),
+        var version = new TrainingDatasetLifecycleStore.Version(def, TrainingDatasetState.PUBLISHED,
+                TrainingDatasetPinState.PINNED, Optional.of(intent), Optional.of(export),
                 Optional.of(new TrainingDatasetLifecycleStore.Published(summary.manifestSha256(), schemaSha,
                         summary.rowCount(), summary.objectCount(), summary.totalBytes(), NOW)));
         return new PublicationFixture(version, manifest, objects);

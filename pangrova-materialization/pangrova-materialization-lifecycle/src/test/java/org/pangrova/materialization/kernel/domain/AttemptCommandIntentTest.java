@@ -1,5 +1,6 @@
 package org.pangrova.materialization.kernel.domain;
 
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
@@ -57,7 +58,7 @@ class AttemptCommandIntentTest {
 
     private static AttemptCommandIntent.Definition definition(String sql, Set<String> groups,
             Map<String, String> props) {
-        return new AttemptCommandIntent.Definition(AttemptCommandIntent.DefinitionOperation.CREATE,
+        return new AttemptCommandIntent.Definition(MaterializationDefinitionOperation.CREATE,
                 MaterializationKind.DYNAMIC_TABLE, sql, MaterializationTestFixtures.DEFINER, groups,
                 SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(),
                 Optional.of(new TargetLag(Duration.ofMinutes(5))), props, false);

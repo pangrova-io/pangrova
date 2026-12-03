@@ -8,10 +8,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.metadata.DatasetVersionId;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadCapability;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.ReadStrategy;
+import org.pangrova.common.enums.DatasetReadCapability;
+import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.State;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -64,9 +64,9 @@ class CliDatasetMetadataTest {
                 assertThat(result.exit()).isZero();
                 var status = status(result.stdout());
                 assertThat(status.id()).isEqualTo(ID);
-                assertThat(status.state()).isEqualTo(State.DEFINED);
-                assertThat(status.readStrategy()).isEqualTo(ReadStrategy.SNAPSHOT);
-                assertThat(status.readCapability()).isEqualTo(ReadCapability.SNAPSHOT_SQL);
+                assertThat(status.state()).isEqualTo(DatasetVersionState.DEFINED);
+                assertThat(status.readStrategy()).isEqualTo(DatasetReadStrategy.SNAPSHOT);
+                assertThat(status.readCapability()).isEqualTo(DatasetReadCapability.SNAPSHOT_SQL);
                 assertThat(status.manifestSha256()).isNull();
                 assertThat(status.rowCount()).isNull();
                 assertThat(status.columns()).containsExactly("id", "媒体");
@@ -85,8 +85,8 @@ class CliDatasetMetadataTest {
             assertThat(result.exit()).isZero();
             var status = status(result.stdout());
             assertThat(status.id().version()).isEqualTo(LARGE);
-            assertThat(status.state()).isEqualTo(State.PUBLISHED);
-            assertThat(status.readCapability()).isEqualTo(ReadCapability.MATERIALIZED_RANGE);
+            assertThat(status.state()).isEqualTo(DatasetVersionState.PUBLISHED);
+            assertThat(status.readCapability()).isEqualTo(DatasetReadCapability.MATERIALIZED_RANGE);
             assertThat(status.rowCount()).isEqualTo(LARGE);
             assertThat(status.manifestSha256()).isEqualTo(DIGEST);
             assertThat(status.generation()).isEqualTo("generation-1");
@@ -94,7 +94,7 @@ class CliDatasetMetadataTest {
             fixture.reply.set(new Reply(200, materialized("RETIRED")));
             var retired = process(arguments(fixture, "127.0.0.1"));
             assertThat(retired.exit()).isZero();
-            assertThat(status(retired.stdout()).state()).isEqualTo(State.RETIRED);
+            assertThat(status(retired.stdout()).state()).isEqualTo(DatasetVersionState.RETIRED);
             assertThat(fixture.received).containsExactly(new Received("GET", PATH, "Bearer " + TOKEN, 0),
                     new Received("GET", PATH, "Bearer " + TOKEN, 0));
         }

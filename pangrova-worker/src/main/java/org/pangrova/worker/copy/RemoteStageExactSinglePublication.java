@@ -1,5 +1,6 @@
 package org.pangrova.worker.copy;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.file.api.importing.StageExactPublication;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -36,7 +37,7 @@ public final class RemoteStageExactSinglePublication implements StageExactPublic
 
     @Override
     public void acknowledge(StageExactPublication.OriginalAcknowledgement acknowledgement) {
-        if (acknowledgement.reservation().transferKind() != StageExactPublication.TransferKind.SINGLE) {
+        if (acknowledgement.reservation().transferKind() != StageTransferKind.SINGLE) {
             throw new IllegalArgumentException("Stage exact single channel cannot carry a multipart receipt");
         }
         var payload = StageExactPublicationWire.write(acknowledgement);

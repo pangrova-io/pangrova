@@ -1,5 +1,8 @@
 package org.pangrova.common.client.metadata;
 
+import org.pangrova.common.enums.DatasetReadCapability;
+import org.pangrova.common.enums.DatasetReadStrategy;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.text.Utf8Order;
 
 import java.time.Instant;
@@ -10,9 +13,9 @@ import java.util.Objects;
 /** Detached, immutable Dataset lifecycle observation, never authority to open a read. */
 public record DatasetVersionStatus(
         DatasetVersionId id,
-        State state,
-        ReadStrategy readStrategy,
-        ReadCapability readCapability,
+        DatasetVersionState state,
+        DatasetReadStrategy readStrategy,
+        DatasetReadCapability readCapability,
         String manifestSha256,
         String schemaSha256,
         List<String> columns,
@@ -29,17 +32,7 @@ public record DatasetVersionStatus(
     private static final long MAX_RETENTION_EPOCH_MILLIS = 253_402_300_799_999L;
     private static final String SHA256_PATTERN = "[0-9a-f]{64}";
 
-    public enum State {
-        DEFINED, PUBLISHING, PUBLISHED, FAILED, RETIRING, RETIRED
-    }
 
-    public enum ReadStrategy {
-        SNAPSHOT, MATERIALIZED
-    }
-
-    public enum ReadCapability {
-        SNAPSHOT_SQL, MATERIALIZED_RANGE
-    }
 
     public DatasetVersionStatus {
         Objects.requireNonNull(id, "Dataset version ID");
@@ -47,7 +40,7 @@ public record DatasetVersionStatus(
         Objects.requireNonNull(readStrategy, "Dataset read strategy");
         Objects.requireNonNull(readCapability, "Dataset read capability");
         if (!isDigest(schemaSha256) || (manifestSha256 != null && !isDigest(manifestSha256))
-                || (state == State.PUBLISHED && manifestSha256 == null)) {
+                || (state == DatasetVersionState.PUBLISHED && manifestSha256 == null)) {
             throw new IllegalArgumentException("Invalid Dataset manifest or schema digest");
         }
         if (retentionUntilEpochMs <= 0 || retentionUntilEpochMs > MAX_RETENTION_EPOCH_MILLIS) {
@@ -83,34 +76,36 @@ public record DatasetVersionStatus(
         }
     }
 
-    private static void requireReadShape(State state, ReadStrategy strategy, ReadCapability capability,
+    private static void requireReadShape(DatasetVersionState state, DatasetReadStrategy strategy,
+            DatasetReadCapability capability,
             Long rowCount, String orderVersion, Integer epoch, String generation, String jobId) {
-        if (strategy == ReadStrategy.SNAPSHOT) {
+        if (strategy == DatasetReadStrategy.SNAPSHOT) {
             requireSnapshotShape(capability, rowCount, orderVersion, epoch, generation, jobId);
         } else {
             requireMaterializedShape(state, capability, rowCount, orderVersion, epoch, generation, jobId);
         }
     }
 
-    private static void requireSnapshotShape(ReadCapability capability, Long rowCount, String orderVersion,
+    private static void requireSnapshotShape(DatasetReadCapability capability, Long rowCount, String orderVersion,
             Integer epoch, String generation, String jobId) {
-        if (capability != ReadCapability.SNAPSHOT_SQL || rowCount != null || orderVersion != null
+        if (capability != DatasetReadCapability.SNAPSHOT_SQL || rowCount != null || orderVersion != null
                 || epoch != null || generation != null || jobId != null) {
             throw new IllegalArgumentException(
                     "Logical snapshot cannot advertise materialized row order or objects");
         }
     }
 
-    private static void requireMaterializedShape(State state, ReadCapability capability, Long rowCount,
+    private static void requireMaterializedShape(DatasetVersionState state, DatasetReadCapability capability,
+            Long rowCount,
             String orderVersion, Integer epoch, String generation, String jobId) {
-        if (capability != ReadCapability.MATERIALIZED_RANGE || !MATERIALIZED_ORDER_VERSION.equals(orderVersion)
+        if (capability != DatasetReadCapability.MATERIALIZED_RANGE || !MATERIALIZED_ORDER_VERSION.equals(orderVersion)
                 || epoch == null || epoch != 0 || (rowCount != null && rowCount < 0)) {
             throw new IllegalArgumentException("Invalid Dataset materialization metadata");
         }
         if ((generation != null && !validText(generation)) || (jobId != null && !validText(jobId))) {
             throw new IllegalArgumentException("Invalid Dataset generation identity");
         }
-        if (state == State.PUBLISHED && (rowCount == null || generation == null || jobId == null)) {
+        if (state == DatasetVersionState.PUBLISHED && (rowCount == null || generation == null || jobId == null)) {
             throw new IllegalArgumentException("Published materialization lacks complete generation metadata");
         }
     }

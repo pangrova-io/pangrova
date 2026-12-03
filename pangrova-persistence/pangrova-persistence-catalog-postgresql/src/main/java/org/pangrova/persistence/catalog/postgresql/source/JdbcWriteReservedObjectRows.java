@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -79,7 +80,7 @@ final class JdbcWriteReservedObjectRows {
                 throw new IllegalStateException("Original Worker ACK was not adopted");
             }
         }
-        return new CatalogWriteObjectReservation.Recorded(s, CatalogWriteObjectReservation.State.ACKNOWLEDGED,
+        return new CatalogWriteObjectReservation.Recorded(s, CatalogWriteObjectState.ACKNOWLEDGED,
                 Optional.of(original.revision()));
     }
 
@@ -89,7 +90,7 @@ final class JdbcWriteReservedObjectRows {
         var slot = new CatalogWriteObjectReservation(event, p, receipt.uri(), receipt.bytes(), receipt.sha256());
         slot.requireRevision(original.revision());
         var retained = retainedAdopted(c, slot, event, original);
-        if (retained.isEmpty() || retained.orElseThrow().state() != CatalogWriteObjectReservation.State.VERIFIED) {
+        if (retained.isEmpty() || retained.orElseThrow().state() != CatalogWriteObjectState.VERIFIED) {
             throw new IllegalStateException("Worker winner has no independently verified original adopted ACK");
         }
     }
@@ -107,7 +108,7 @@ final class JdbcWriteReservedObjectRows {
                     throw new IllegalStateException("Original Worker adoption differs from the retained slot");
                 }
                 return Optional.of(new CatalogWriteObjectReservation.Recorded(slot,
-                        CatalogWriteObjectReservation.State.valueOf(row.getString("state")),
+                        CatalogWriteObjectState.valueOf(row.getString("state")),
                         Optional.of(original.revision())));
             }
         }
@@ -135,7 +136,7 @@ final class JdbcWriteReservedObjectRows {
                             : Optional.of(new ExactObjectRevision(plan.provider(), plan.scope().namespaceId(),
                                     slot.objectKey(), version, slot.bytes()));
                     result.add(new CatalogWriteObjectReservation.Recorded(slot,
-                            CatalogWriteObjectReservation.State.valueOf(rows.getString("state")), original));
+                            CatalogWriteObjectState.valueOf(rows.getString("state")), original));
                 }
             }
             return List.copyOf(result);

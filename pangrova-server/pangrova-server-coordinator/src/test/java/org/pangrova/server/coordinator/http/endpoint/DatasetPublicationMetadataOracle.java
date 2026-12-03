@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.SourceVersion;
@@ -26,11 +26,11 @@ public final class DatasetPublicationMetadataOracle {
         assertThat(wire.path("jobId").asText()).isEqualTo(manifest.jobId());
         assertThat(wire.path("schemaSha256").asText()).isEqualTo(version.definition().outputSchemaSha256());
         assertThat(wire.path("sourceVersions").get(0).path("snapshot").asText()).isEqualTo(manifest.sourceSnapshot());
-        if (version.state() == State.PUBLISHING) {
+        if (version.state() == TrainingDatasetState.PUBLISHING) {
             assertThat(wire.path("manifestSha256").isNull()).isTrue();
             assertThat(wire.path("splitRowCounts").isNull()).isTrue();
         } else {
-            assertThat(version.state()).isEqualTo(State.PUBLISHED);
+            assertThat(version.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
             assertThat(wire.path("manifestSha256").asText()).isEqualTo(manifest.manifestSha256());
             assertThat(wire.path("splitRowCounts").path("all").longValue()).isEqualTo(manifest.rowCount());
         }

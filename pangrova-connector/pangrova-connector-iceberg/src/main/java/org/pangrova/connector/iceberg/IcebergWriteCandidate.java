@@ -17,7 +17,7 @@ import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -42,12 +42,12 @@ public final class IcebergWriteCandidate {
         IcebergOutputTableHandle handle;
         ObjectLocation location;
         CatalogWriteObjectReservation.Plan plan;
-        Operation operation;
+        IcebergPublicationOperation operation;
         try {
             plan = Objects.requireNonNull(authority).plan();
             IcebergReservedWritePlan.verify(intent, declaration, plan, baseUri);
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
-            operation = Operation.require(intent.writeMode(), plan.baseSnapshot());
+            operation = IcebergPublicationOperation.require(intent.writeMode(), plan.baseSnapshot());
             location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
@@ -72,9 +72,9 @@ public final class IcebergWriteCandidate {
                 io.freeze();
                 return request;
             }
-            if (operation == Operation.APPEND) {
+            if (operation == IcebergPublicationOperation.APPEND) {
                 IcebergWriteCommitter.appendFiles(table, handle, winners, intent.commitContext());
-            } else if (operation == Operation.WHOLE_TABLE_OVERWRITE) {
+            } else if (operation == IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE) {
                 IcebergWriteCommitter.overwriteFiles(table, handle, winners, intent.commitContext());
             } else {
                 throw new IllegalStateException("Unqualified exact Iceberg SDK write operation");

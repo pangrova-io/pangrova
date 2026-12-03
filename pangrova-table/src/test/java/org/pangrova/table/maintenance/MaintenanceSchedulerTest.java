@@ -1,9 +1,11 @@
 package org.pangrova.table.maintenance;
 
+import org.pangrova.table.maintenance.enums.TriggerPriority;
+
 import org.pangrova.table.api.maintenance.CompactionResult;
 import org.pangrova.table.api.maintenance.MaintenanceStatus;
 import org.pangrova.table.api.maintenance.OrphanCleanupResult;
-import org.pangrova.table.api.maintenance.ScheduledMaintenanceOutcome;
+import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.table.api.maintenance.SnapshotExpirationResult;
 import org.pangrova.table.api.maintenance.TableMaintenance;
 

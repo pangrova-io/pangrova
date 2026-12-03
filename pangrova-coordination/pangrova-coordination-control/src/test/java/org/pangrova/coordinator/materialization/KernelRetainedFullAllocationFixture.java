@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -22,7 +23,7 @@ import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.MaterializationId;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.RefreshPlan;
@@ -176,9 +177,9 @@ final class KernelRetainedFullAllocationFixture {
         var attempt = runtime.repository().findAttempt(id).orElseThrow();
         assertThat(attempt.sourceVector().snapshotOf(SOURCE)).contains(runtime.expected().get());
         assertThat(runtime.source().currentSnapshot().snapshotId())
-                .isNotEqualTo(runtime.holds().find(id).orElseThrow().reservation().selection(Role.TARGET).selectedSnapshot());
+                .isNotEqualTo(runtime.holds().find(id).orElseThrow().reservation().selection(RetainedReadRole.TARGET).selectedSnapshot());
         assertThat(runtime.holds().find(id).orElseThrow().states())
-                .containsExactlyEntriesOf(Map.of(Role.TARGET, MaterializationRetainedReadHoldStore.State.HELD));
+                .containsExactlyEntriesOf(Map.of(RetainedReadRole.TARGET, RetainedReadHoldState.HELD));
         assertThat(count(runtime, id, "SELECT count(*) FROM materialization.source_pins WHERE attempt_id=?")).isZero();
         assertThat(count(runtime, id, "SELECT count(*) FROM materialization.attempt_plan_admissions WHERE attempt_id=?")).isZero();
         assertThatThrownBy(() -> new CoordinatorSourceSnapshotPinner(fixture.registry()).selectRetention(attempt))
@@ -226,8 +227,8 @@ final class KernelRetainedFullAllocationFixture {
 
             @Override public RefreshPlan plan(RefreshContext context) {
                 var original = runtime.holds().find(originalAttempt(runtime)).orElseThrow();
-                assertThat(original.states().values()).containsOnly(MaterializationRetainedReadHoldStore.State.HELD);
-                runtime.provider().resolveExactSnapshot(original.reservation().selection(Role.TARGET)
+                assertThat(original.states().values()).containsOnly(RetainedReadHoldState.HELD);
+                runtime.provider().resolveExactSnapshot(original.reservation().selection(RetainedReadRole.TARGET)
                         .expectedPin(original.reservation().scope()));
                 // A genuine independent SDK schema change fails the strategy's precise source recheck.
                 runtime.source().refresh();
@@ -247,7 +248,7 @@ final class KernelRetainedFullAllocationFixture {
             assertThat(request.retainedRead()).contains(runtime.holds().find(request.attempt().id())
                     .orElseThrow().reservation());
             var original = request.retainedRead().orElseThrow();
-            assertThat(request.heldSources()).containsExactly(original.selection(Role.TARGET).expectedPin(original.scope()));
+            assertThat(request.heldSources()).containsExactly(original.selection(RetainedReadRole.TARGET).expectedPin(original.scope()));
             return failProtectedExecution(runtime, extensions, request);
         };
     }
@@ -311,12 +312,12 @@ final class KernelRetainedFullAllocationFixture {
     private static void requireQuarantinedNotDrained(Runtime runtime, AttemptId id) {
         var releases = new JdbcMaterializationRetainedReadReleases(runtime.fixture().db());
         assertThat(releases.pendingAfter(Optional.empty(), 1)).isEmpty();
-        assertThatThrownBy(() -> releases.begin(id, Role.TARGET))
+        assertThatThrownBy(() -> releases.begin(id, RetainedReadRole.TARGET))
                 .hasMessageContaining("begin retained read release").rootCause()
                 .hasMessageContaining(runtime.mode() == MaterializationRuntimeQualification.KERNEL_RETAINED_EXECUTION_FAILURE_UPGRADE
                         ? "settled original attempt" : "exact positive retirement");
         var original = runtime.holds().find(id).orElseThrow().reservation();
-        runtime.provider().resolveExactSnapshot(original.selection(Role.TARGET).expectedPin(original.scope()));
+        runtime.provider().resolveExactSnapshot(original.selection(RetainedReadRole.TARGET).expectedPin(original.scope()));
     }
 
     private static void verifyRelease(Runtime runtime, AttemptId id) throws Exception {
@@ -345,8 +346,8 @@ final class KernelRetainedFullAllocationFixture {
         var physical = candidateIdentity(runtime, candidate);
         var hold = runtime.holds().find(id).orElseThrow();
         var original = hold.reservation();
-        var pin = original.selection(Role.TARGET).expectedPin(original.scope());
-        long snapshot = original.selection(Role.TARGET).selectedSnapshot();
+        var pin = original.selection(RetainedReadRole.TARGET).expectedPin(original.scope());
+        long snapshot = original.selection(RetainedReadRole.TARGET).selectedSnapshot();
         runtime.provider().resolveExactSnapshot(pin);
         runtime.source().refresh();
         long sourceHead = runtime.source().currentSnapshot().snapshotId();
@@ -360,8 +361,8 @@ final class KernelRetainedFullAllocationFixture {
             runtime.provider().resolveExactSnapshot(pin);
             assertThat(candidateIdentity(runtime, candidate)).isEqualTo(physical);
         }
-        assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, Role.TARGET));
-        var intent = store.begin(id, Role.TARGET);
+        assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, RetainedReadRole.TARGET));
+        var intent = store.begin(id, RetainedReadRole.TARGET);
         assertThat(intent.confirmed()).isFalse();
         assertThat(runtime.provider().releaseRetainedRead(intent.request()).matches(intent.request())).isTrue();
         // Actual SDK CAS succeeded; lose its acknowledgement before the durable confirmation.
@@ -371,10 +372,10 @@ final class KernelRetainedFullAllocationFixture {
         assertThat(report.examined()).isOne();
         assertThat(report.confirmed()).isOne();
         assertThat(report.failed()).isZero();
-        var confirmed = releases.release(id, Role.TARGET);
+        var confirmed = releases.release(id, RetainedReadRole.TARGET);
         assertThat(confirmed.id()).isEqualTo(intent.id());
         assertThat(confirmed.confirmed()).isTrue();
-        assertThat(releases.release(id, Role.TARGET)).isEqualTo(confirmed);
+        assertThat(releases.release(id, RetainedReadRole.TARGET)).isEqualTo(confirmed);
         assertThat(store.pendingAfter(Optional.empty(), 1)).isEmpty();
         assertThat(count(runtime, id, "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?")).isOne();
         assertThat(runtime.holds().find(id).orElseThrow()).isEqualTo(hold);
@@ -408,8 +409,8 @@ final class KernelRetainedFullAllocationFixture {
     private static void upgradeQuarantinedAllocation(Runtime runtime, AttemptId id,
             JdbcMaterializationRetainedReadReleases store) throws java.sql.SQLException {
         // The new bounded scheduling hint is not authority: the old V230 function still refuses this role.
-        assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, Role.TARGET));
-        assertThatThrownBy(() -> store.begin(id, Role.TARGET))
+        assertThat(store.pendingAfter(Optional.empty(), 1)).containsExactly(new PendingMember(id, RetainedReadRole.TARGET));
+        assertThatThrownBy(() -> store.begin(id, RetainedReadRole.TARGET))
                 .hasMessageContaining("begin retained read release").rootCause().hasMessageContaining("settled original attempt");
         var previous = originalRows(runtime, id);
         var flyway = Flyway.configure().dataSource(runtime.fixture().db()).locations("classpath:db/migration")

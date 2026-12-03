@@ -3,7 +3,7 @@ package org.pangrova.testing.integration.catalog;
 import org.pangrova.coordinator.feature.DatasetSelectedSourceEvidence;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
@@ -364,7 +364,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
                 restarted.revoke(publication, held.owner());
                 lifecycle.acknowledgeSourceRelease(claim, expired);
             });
-            assertThat(lifecycle.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+            assertThat(lifecycle.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
             assertThatThrownBy(() -> restarted.inspect(restored.reference(), held.owner(), file -> {
                 throw new AssertionError("Retired Dataset must not receive metadata");
             })).isInstanceOf(IllegalStateException.class);
@@ -417,7 +417,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
 
     private static void replaceCurrent(PaimonRetainedPublication.Root root, OssVersionedObjectFixture wire)
             throws Exception {
-        var location = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE, StorageType.OSS,
+        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, StorageType.OSS,
                 root.scope().tableRoot(), wire.endpoint(), "cn-hangzhou",
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));

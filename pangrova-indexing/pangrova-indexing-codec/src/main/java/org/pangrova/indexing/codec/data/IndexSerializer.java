@@ -1,6 +1,6 @@
 package org.pangrova.indexing.codec.data;
 
-import org.pangrova.indexing.api.codec.ScalarIndexArtifactFormat;
+import org.pangrova.indexing.api.constants.ScalarIndexArtifactFormat;
 import org.pangrova.indexing.api.codec.TypeSerializer;
 
 import org.pangrova.indexing.api.enums.IndexType;

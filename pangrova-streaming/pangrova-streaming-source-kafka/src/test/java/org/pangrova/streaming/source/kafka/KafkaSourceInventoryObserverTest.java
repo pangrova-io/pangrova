@@ -1,5 +1,6 @@
 package org.pangrova.streaming.source.kafka;
 
+import org.pangrova.streaming.source.kafka.enums.InitialOffsetPolicy;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
@@ -180,7 +181,7 @@ class KafkaSourceInventoryObserverTest {
     @Test
     void injectedDeterministicConsumerHasNoPhysicalRpcAttestation() {
         var consumer = initialize(new MockConsumer<byte[], byte[]>(OffsetResetStrategy.NONE));
-        try (var reader = new KafkaCdcSourceReader(TOPIC, KafkaCdcSourceReader.InitialOffsetPolicy.EARLIEST,
+        try (var reader = new KafkaCdcSourceReader(TOPIC, InitialOffsetPolicy.EARLIEST,
                 consumer)) {
             assertThat(reader.exactInventory()).isEmpty();
         }

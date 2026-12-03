@@ -12,7 +12,7 @@ import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
-import org.pangrova.streaming.api.source.CdcInitialPosition.Origin;
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.streaming.api.commit.CdcBatchCheckpoint;
 import org.pangrova.streaming.api.commit.OffsetRange;
 import org.pangrova.streaming.api.commit.PrepareToken;
@@ -48,7 +48,7 @@ class JdbcStreamStateStoreTest extends ContainerTestBase {
         var offsets = new JdbcStreamOffsetStore(dataSource);
         offsets.freezeObservedPositions(state, new CdcSourceInventory(state.sourceProvider(), "fixture-physical-source",
                 java.util.List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 11, 11))),
-                Map.of(partition, new CdcInitialPosition(Origin.EARLIEST, 11, 11, 11)));
+                Map.of(partition, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 11, 11, 11)));
         assertThat(offsets.loadOffsets(state.streamName())).containsEntry(partition, 11L);
         var journal = new JdbcCdcCommitStateStore(dataSource);
         var source = new SourceId(state.checkpointId());

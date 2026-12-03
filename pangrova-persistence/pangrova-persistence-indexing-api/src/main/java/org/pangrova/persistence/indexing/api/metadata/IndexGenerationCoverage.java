@@ -1,5 +1,6 @@
 package org.pangrova.persistence.indexing.api.metadata;
 
+import org.pangrova.persistence.indexing.api.exception.NativeIndexCoverageInvalidException;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 

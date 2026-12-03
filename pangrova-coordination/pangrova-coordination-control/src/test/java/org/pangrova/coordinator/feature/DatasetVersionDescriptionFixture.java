@@ -2,7 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcFeatureCatalogStore;
@@ -29,7 +29,7 @@ final class DatasetVersionDescriptionFixture {
     private DatasetVersionDescriptionFixture() {}
 
     static void verify(DataSource db, JdbcTrainingDatasetLifecycleStore store, CatalogRegistry catalogs,
-            QuerySession caller, Key key, State expectedState, List<Source> sources) {
+            QuerySession caller, Key key, TrainingDatasetState expectedState, List<Source> sources) {
         var checked = new ArrayList<String>();
         var service = service(db, store, catalogs, access(caller.userIdentity(), checked, null));
         var description = service.describeVersion(key, caller);

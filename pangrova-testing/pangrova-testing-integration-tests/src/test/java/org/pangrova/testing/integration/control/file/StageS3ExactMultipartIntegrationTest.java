@@ -1,11 +1,12 @@
 package org.pangrova.testing.integration.control.file;
 
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
@@ -150,7 +151,7 @@ class StageS3ExactMultipartIntegrationTest {
                     assertThat(stat.immutableVersionId()).isNull();
                     assertThat(stat.providerVersion()).isEqualTo(stat.etag());
                     var rejected = jobs.rejectDiscovery(id, stat, owner);
-                    assertThat(rejected.terminal()).contains(StageImportJobStore.Terminal.ABORTED);
+                    assertThat(rejected.terminal()).contains(StageImportTerminal.ABORTED);
                     assertThat(rejected.failureCode()).isEqualTo("STAGE_SOURCE_IMMUTABLE_VERSION_UNAVAILABLE");
                     assertThat(rejected.discovered()).isEmpty();
                     assertThat(rejected.manifest()).isEmpty();

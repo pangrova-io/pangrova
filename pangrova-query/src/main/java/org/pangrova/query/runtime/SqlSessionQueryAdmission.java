@@ -1,12 +1,13 @@
 package org.pangrova.query.runtime;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
 import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.api.session.SqlSessionAdmission;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.session.SqlSessionRevisionReader;
 import org.pangrova.query.lifecycle.QueryJournalLifecyclePort;
@@ -29,7 +30,7 @@ final class SqlSessionQueryAdmission {
     }
 
     Result admit(QuerySession query, QueryAcceptanceRequest rawRequest, SqlSessionState.Selection selection) {
-        if (!enabled()) throw new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
+        if (!enabled()) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         var request = scopedAcceptance(rawRequest, query.tenantId(), selection);
         var existing = retainedAcceptance(request);
         if (existing.isPresent()) return new Result(query, request, existing);

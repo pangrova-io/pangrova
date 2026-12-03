@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
+import org.pangrova.connector.api.enums.LogicalRowIdOperation;
 import java.util.OptionalLong;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
@@ -316,23 +318,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public SourceSnapshot pinRetainedSnapshot(SourceTableKey key, long version,
             TableIdentity identity,
             SnapshotPinOwner owner) {
-        return retainedSnapshot(key, version, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.PIN);
+        return retainedSnapshot(key, version, identity, owner, RetainedSourceSnapshotOperation.PIN);
     }
 
     @Override public SourceSnapshot validateRetainedSnapshot(SourceTableKey key, long version,
             TableIdentity identity,
             SnapshotPinOwner owner) {
-        return retainedSnapshot(key, version, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.VALIDATE);
+        return retainedSnapshot(key, version, identity, owner, RetainedSourceSnapshotOperation.VALIDATE);
     }
 
     @Override public void unpinRetainedSnapshot(SourceTableKey key, long version,
             TableIdentity identity,
             SnapshotPinOwner owner) {
-        retainedSnapshot(key, version, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE);
+        retainedSnapshot(key, version, identity, owner, RetainedSourceSnapshotOperation.RELEASE);
     }
 
     private SourceSnapshot retainedSnapshot(SourceTableKey key, long version,
-            TableIdentity identity, SnapshotPinOwner owner, JdbcRetainedSourceSnapshotAuthority.Operation operation) {
+            TableIdentity identity, SnapshotPinOwner owner, RetainedSourceSnapshotOperation operation) {
         if (version <= 0 || !identity.format().equals("LANCE") || !identity.hasFormatUuid()) {
             throw new IllegalArgumentException("Retained Lance snapshot requires an exact positive version");
         }
@@ -346,21 +348,21 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public SourceSnapshot pinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
             SnapshotPinOwner owner) {
-        return retainedPublication(key, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.PIN);
+        return retainedPublication(key, identity, owner, RetainedSourceSnapshotOperation.PIN);
     }
 
     @Override public SourceSnapshot validateRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
             SnapshotPinOwner owner) {
-        return retainedPublication(key, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.VALIDATE);
+        return retainedPublication(key, identity, owner, RetainedSourceSnapshotOperation.VALIDATE);
     }
 
     @Override public void unpinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
             SnapshotPinOwner owner) {
-        retainedPublication(key, identity, owner, JdbcRetainedSourceSnapshotAuthority.Operation.RELEASE);
+        retainedPublication(key, identity, owner, RetainedSourceSnapshotOperation.RELEASE);
     }
 
     private SourceSnapshot retainedPublication(SourceTableKey key, SourceRetentionIdentity expected,
-            SnapshotPinOwner owner, JdbcRetainedSourceSnapshotAuthority.Operation operation) {
+            SnapshotPinOwner owner, RetainedSourceSnapshotOperation operation) {
         return transaction(connection -> {
             guard.requireCatalog(connection, key.tenant());
             return JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
@@ -384,7 +386,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override public LogicalRowIdRange reserveLogicalRowIds(SourceTableState base, String executionId,
-            String logicalWriterId, int rangeSequence, LogicalRowIdRange.Operation operation, long count) {
+            String logicalWriterId, int rangeSequence, LogicalRowIdOperation operation, long count) {
         ExecutionAnchor expected = currentOwner.apply(executionId);
         if (!expected.executionId().equals(executionId)) {
             throw new SecurityException("Logical row identity execution owner differs");

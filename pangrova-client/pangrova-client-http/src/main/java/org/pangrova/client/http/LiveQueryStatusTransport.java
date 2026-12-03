@@ -1,5 +1,7 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.QueryStatusResponse;
@@ -95,7 +97,7 @@ final class LiveQueryStatusTransport {
             var request = request(origin, null, new Identity(readId, observer, version),
                     target, deadlineEpochMillis, true);
             var response = executor.executeBounded(routing.bind(origin, request.request()),
-                    DatasetMetadataWire.MAX_RESPONSE_BYTES, BoundedHttpExchange.Purpose.DATASET_READ);
+                    DatasetMetadataWire.MAX_RESPONSE_BYTES, HttpExchangePurpose.DATASET_READ);
             responses.checkBounded(response);
             if (response.statusCode() != HttpStatusCodes.OK) {
                 throw DatasetReadWire.invalid("Dataset read live status requires HTTP 200");

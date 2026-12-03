@@ -1,5 +1,8 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.persistence.indexing.api.enums.ScalarGenerationCoverageState;
+import org.pangrova.coordinator.enums.NativeSourceObservation;
+import org.pangrova.coordinator.enums.ScalarSourceObservation;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.coordinator.indexing.ddl.IndexSourceAuthority;
 import org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver;
@@ -8,8 +11,7 @@ import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.indexing.config.ConsistencyConfig;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
-import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
-import org.pangrova.persistence.indexing.api.metadata.NativeIndexCoverageInvalidException;
+import org.pangrova.persistence.indexing.api.exception.NativeIndexCoverageInvalidException;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
@@ -213,10 +215,10 @@ public final class IndexConsistencyChecker implements AutoCloseable {
             String snapshot, ConnectorAccessorResolver accessors) {
         var observed = NativeSourceTransition.observe(
                 deps.metadataStore(), deps.buildServices(), descriptor, active, accessors, snapshot);
-        if (observed == NativeSourceTransition.Observation.UNQUALIFIED) {
+        if (observed == NativeSourceObservation.UNQUALIFIED) {
             markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
         }
-        return observed == NativeSourceTransition.Observation.QUALIFIED;
+        return observed == NativeSourceObservation.QUALIFIED;
     }
 
     private void reconcileNativeFirstSnapshot(IndexDescriptor descriptor, ConsistencyConfig config,
@@ -225,8 +227,8 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         if (!config.autoRebuildEnabled()) {
             var observation = NativeSourceTransition.observe(deps.metadataStore(), deps.buildServices(),
                     descriptor, active, accessors, snapshot);
-            if (observation != NativeSourceTransition.Observation.UNAVAILABLE) {
-                markIndexStale(descriptor, observation == NativeSourceTransition.Observation.QUALIFIED
+            if (observation != NativeSourceObservation.UNAVAILABLE) {
+                markIndexStale(descriptor, observation == NativeSourceObservation.QUALIFIED
                         ? "source_empty_to_snapshot" : IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
             }
             return; // Never retire a retained logical empty publication merely because data arrived.
@@ -277,10 +279,10 @@ public final class IndexConsistencyChecker implements AutoCloseable {
         }
         var observed = ScalarPublicationSource.observeCurrent(
                 deps.metadataStore(), descriptor, active, accessors);
-        if (observed == ScalarPublicationSource.Observation.UNQUALIFIED) {
+        if (observed == ScalarSourceObservation.UNQUALIFIED) {
             markIndexStale(descriptor, IndexSchemaRebuildPolicy.SOURCE_INCARNATION_UNVERIFIED);
         }
-        return observed == ScalarPublicationSource.Observation.QUALIFIED;
+        return observed == ScalarSourceObservation.QUALIFIED;
     }
 
     /** No snapshot ID is not sufficient evidence that an index has zero physical members. */
@@ -380,8 +382,8 @@ public final class IndexConsistencyChecker implements AutoCloseable {
     private Optional<Boolean> completeScalarCoverage(IndexDescriptor descriptor, ConsistencyConfig config,
             String snapshot, IndexGenerationManifest active, List<SnapshotDataFile> target) {
         var proof = deps.metadataStore().inspectScalarGeneration(active);
-        if (proof.state() == ScalarGenerationCoverage.State.OBSERVATION_CHANGED) return Optional.empty();
-        if (proof.state() != ScalarGenerationCoverage.State.VERIFIED) {
+        if (proof.state() == ScalarGenerationCoverageState.OBSERVATION_CHANGED) return Optional.empty();
+        if (proof.state() != ScalarGenerationCoverageState.VERIFIED) {
             LOG.warn("action=scalar_publication_metadata_inconsistent indexId={} generation={}",
                     descriptor.indexId(), active.generation());
             return Optional.of(false);

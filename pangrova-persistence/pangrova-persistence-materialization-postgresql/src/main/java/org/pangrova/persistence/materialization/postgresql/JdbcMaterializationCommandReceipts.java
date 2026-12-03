@@ -1,5 +1,6 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
 import com.fasterxml.jackson.databind.JsonNode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -91,7 +92,7 @@ final class JdbcMaterializationCommandReceipts {
                         number(json, "revision"), number(json, "definition_revision"),
                         new GenerationId(UUID.fromString(text(json, "generation"))));
             }
-            var admission = AttemptCommandReceipt.Admission.valueOf(text(json, "admission").toUpperCase(Locale.ROOT));
+            var admission = MaterializationAttemptAdmission.valueOf(text(json, "admission").toUpperCase(Locale.ROOT));
             Optional<AttemptCommandReceipt.Publication> published;
             if ("published".equals(action)) {
                 published = Optional.of(new AttemptCommandReceipt.Publication(
@@ -206,7 +207,7 @@ final class JdbcMaterializationCommandReceipts {
         var record = lock(connection, claim.object().tenant(), claim.commandId()).orElseThrow(() ->
                 MaterializationException.evidenceMismatch("scheduled completion has no original publication receipt"));
         var receipt = decodeAttempt(record);
-        receipt.requireIntent(AttemptCommandReceipt.Admission.RESERVED, TriggerKind.SCHEDULED);
+        receipt.requireIntent(MaterializationAttemptAdmission.RESERVED, TriggerKind.SCHEDULED);
         if (!receipt.object().equals(claim.object()) || !receipt.incarnation().equals(claim.incarnation())) {
             throw MaterializationException.evidenceMismatch("scheduled publication belongs to another incarnation");
         }

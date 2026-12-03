@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.file.importing;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
 import org.pangrova.coordinator.worker.WorkerInfo;

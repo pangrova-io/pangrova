@@ -2,7 +2,7 @@ package org.pangrova.coordinator.materialization;
 
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.materialization.api.domain.AttemptId;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadReleaseStore.PendingMember;
@@ -52,7 +52,7 @@ final class CoordinatorRetainedReadRelease {
         return new SweepReport(candidates.size(), confirmed, failed);
     }
 
-    MaterializationRetainedReadReleaseStore.Intent release(AttemptId attempt, Role role) {
+    MaterializationRetainedReadReleaseStore.Intent release(AttemptId attempt, RetainedReadRole role) {
         var intent = store.begin(attempt, role);
         if (intent.confirmed()) return intent;
         var selected = intent.selection();

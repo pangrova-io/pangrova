@@ -1,5 +1,6 @@
 package org.pangrova.query.runtime;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import org.pangrova.query.retention.QueryRetentionScheduler;
@@ -20,7 +21,7 @@ import org.pangrova.query.api.journal.QueryAcceptance;
 import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 
@@ -219,7 +220,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     public CompletionStage<QuerySubmissionResult> submitSessionQueryAsync(String queryId, String sql,
             QuerySession session, QueryAcceptanceRequest acceptance, SqlSessionState.Selection selection) {
         if (!sqlSessionAdmission.enabled() || tenantAdmission == null) {
-            throw new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
+            throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
         }
         checkNotNull(acceptance, "SQL session requires durable query acceptance");
         checkNotNull(selection, "SQL session requires an explicit revision");
@@ -388,7 +389,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             sm.setTenantId(tenantId);
             enriched = session.withTenantId(tenantId);
             if (sqlSession != null) {
-                if (tenant == null) throw new SqlSessionException(SqlSessionException.Reason.UNAVAILABLE);
+                if (tenant == null) throw new SqlSessionException(SqlSessionFailureReason.UNAVAILABLE);
                 var admitted = sqlSessionAdmission.admit(enriched, acceptanceRequest, sqlSession);
                 if (admitted.replay().isPresent()) {
                     return replayAcceptance(queryId, sm, admitted.replay().orElseThrow());

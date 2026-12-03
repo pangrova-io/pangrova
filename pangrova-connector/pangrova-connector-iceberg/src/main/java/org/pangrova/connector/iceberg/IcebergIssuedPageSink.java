@@ -22,7 +22,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -64,7 +64,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     private final ObjectLocation location;
     private final IcebergReservedFileIO io;
     private final ColumnarPageSink delegate;
-    private final Operation operation;
+    private final IcebergPublicationOperation operation;
     private long rows;
     private byte[] finished;
     private boolean stopped;
@@ -135,7 +135,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
             IcebergReservedFileIO.Limits limits) {
         Objects.requireNonNull(owner);
         IcebergIssuedWrite allocation;
-        Operation operation;
+        IcebergPublicationOperation operation;
         try {
             allocation = permit.claim();
             operation = IcebergReservedWritePlan.requireExactOperation(handle);
@@ -182,7 +182,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     }
 
     private IcebergIssuedPageSink(IcebergIssuedWrite allocation, ObjectLocation location,
-            IcebergReservedFileIO io, ColumnarPageSink delegate, Operation operation) {
+            IcebergReservedFileIO io, ColumnarPageSink delegate, IcebergPublicationOperation operation) {
         this.allocation = allocation;
         this.location = location;
         this.io = io;

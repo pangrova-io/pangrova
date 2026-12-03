@@ -1,6 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.json.JsonMapperFactory;

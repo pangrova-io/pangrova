@@ -9,7 +9,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -42,8 +42,8 @@ final class IcebergObjectListing implements AutoCloseable, Serializable {
 
     IcebergObjectListing(String warehouse, StorageProfile profile) {
         scheme = profile.type().name().toLowerCase(Locale.ROOT);
-        root = CatalogObjectScope.directory(scheme, warehouse, warehouse);
-        var uri = CatalogObjectScope.canonical(scheme, root);
+        root = StorageObjectScope.directory(scheme, warehouse, warehouse);
+        var uri = StorageObjectScope.canonical(scheme, root);
         bucket = uri.getAuthority();
         base = uri.getPath().substring(1).replaceAll("/+$", "");
         if (!bucket.equals(profile.bucket()) || !base.equals(profile.prefix())) {
@@ -62,7 +62,7 @@ final class IcebergObjectListing implements AutoCloseable, Serializable {
     }
 
     Iterable<FileInfo> list(String prefix) {
-        String directory = CatalogObjectScope.directory(scheme, root, prefix);
+        String directory = StorageObjectScope.directory(scheme, root, prefix);
         String relative = directory.substring(root.length()).replaceAll("/+$", "");
         synchronized (this) {
             requireOpen();
@@ -140,7 +140,7 @@ final class IcebergObjectListing implements AutoCloseable, Serializable {
                 if (!uri.startsWith(directory) || uri.equals(directory)) {
                     throw new IllegalStateException("Iceberg listing escaped its exact directory");
                 }
-                CatalogObjectScope.object(scheme, root, uri);
+                StorageObjectScope.object(scheme, root, uri);
                 converted.add(new FileInfo(uri, file.size(), file.lastModified().toEpochMilli()));
             }
             String next = page.nextPageToken();

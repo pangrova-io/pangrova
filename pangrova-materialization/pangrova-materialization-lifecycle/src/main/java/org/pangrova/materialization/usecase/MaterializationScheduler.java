@@ -1,5 +1,6 @@
 package org.pangrova.materialization.usecase;
 
+import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import java.time.Duration;
 import java.util.Optional;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -74,8 +75,8 @@ public final class MaterializationScheduler {
     }
 
     private Run settle(ScheduleClaim claim, ScheduleSettlement settlement, RuntimeException failure) {
-        SettlementStatus status = repository.settleScheduleClaim(claim, settlement)
-                ? SettlementStatus.SETTLED : SettlementStatus.CLAIM_LOST;
+        ScheduleSettlementStatus status = repository.settleScheduleClaim(claim, settlement)
+                ? ScheduleSettlementStatus.SETTLED : ScheduleSettlementStatus.CLAIM_LOST;
         return new Run(claim, settlement instanceof ScheduleSettlement.Success,
                 settlement instanceof ScheduleSettlement.Deferred, failure, status);
     }
@@ -157,12 +158,7 @@ public final class MaterializationScheduler {
      * @param settlementStatus whether the requested schedule transition was durably applied
      */
     public record Run(ScheduleClaim claimed, boolean succeeded, boolean deferred,
-            RuntimeException failure, SettlementStatus settlementStatus) {
+            RuntimeException failure, ScheduleSettlementStatus settlementStatus) {
     }
 
-    /** Outcome of the repository's conditional schedule transition. */
-    public enum SettlementStatus {
-        SETTLED,
-        CLAIM_LOST
-    }
 }

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
+import org.pangrova.persistence.indexing.api.enums.ScalarGenerationCoverageState;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
@@ -21,7 +22,7 @@ final class JdbcScalarManifestCoverage {
 
     static ScalarGenerationCoverage read(Connection connection, IndexGenerationManifest manifest) throws SQLException {
         if (manifest.scalarSourceAuthority().filter(authority -> authority.verifies(manifest)).isEmpty()) {
-            return new ScalarGenerationCoverage(ScalarGenerationCoverage.State.INCONSISTENT, Optional.empty());
+            return new ScalarGenerationCoverage(ScalarGenerationCoverageState.INCONSISTENT, Optional.empty());
         }
         try {
             var streamed = readOrdered(connection, manifest);
@@ -33,7 +34,7 @@ final class JdbcScalarManifestCoverage {
         } catch (IllegalArgumentException | ArithmeticException inconsistent) {
             // A malformed persisted mapping cannot establish even its complete
             // typed member inventory. SQL/connection failures are not swallowed.
-            return new ScalarGenerationCoverage(ScalarGenerationCoverage.State.INCONSISTENT, Optional.empty());
+            return new ScalarGenerationCoverage(ScalarGenerationCoverageState.INCONSISTENT, Optional.empty());
         }
     }
 
@@ -104,7 +105,7 @@ final class JdbcScalarManifestCoverage {
     private static ScalarGenerationCoverage finish(IndexGenerationManifest manifest,
             ScalarManifestTranscript transcript, Map<String, Long> indexedRows) {
         var state = transcript.finish().matches(manifest)
-                ? ScalarGenerationCoverage.State.VERIFIED : ScalarGenerationCoverage.State.INCONSISTENT;
+                ? ScalarGenerationCoverageState.VERIFIED : ScalarGenerationCoverageState.INCONSISTENT;
         return new ScalarGenerationCoverage(state, Optional.of(indexedRows));
     }
 }

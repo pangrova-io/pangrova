@@ -5,13 +5,13 @@ import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
@@ -219,14 +219,14 @@ final class DatasetServerEnrollmentFixture {
             grantSource(fixture.grants(), original.get(1).id());
         }
         var created = service.create(statement, caller);
-        assertThat(created.state()).isEqualTo(State.DEFINED);
+        assertThat(created.state()).isEqualTo(TrainingDatasetState.DEFINED);
         assertThat(created.definition().publicSnapshotVector()).isEqualTo(vector);
         var enrolled = store.sourceHolds(key);
         assertThat(enrolled).extracting(member -> member.hold().source()).containsExactlyElementsOf(original);
         fixture.expectedIntent().set(intent(key, caller, fixture.compiled().get()));
         var published = service.publish(new PublishTrainingDatasetStatement(name, 1), caller);
-        assertThat(published.state()).isEqualTo(State.PUBLISHED);
-        assertThat(published.pinState()).isEqualTo(PinState.PINNED);
+        assertThat(published.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        assertThat(published.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
         assertThat(published.export()).isEmpty();
         verifySqlDescription(service, caller, published, original);
         assertThat(store.sourceHolds(key)).extracting(member -> member.hold())
@@ -281,13 +281,13 @@ final class DatasetServerEnrollmentFixture {
                     published.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(),
                     anchor.fencingToken(), now.plusSeconds(60));
             var lease = persistence.reopened().prepareRead(request, read.intent(), now);
-            assertThat(lease.state()).isEqualTo(ReadState.PREPARING);
+            assertThat(lease.state()).isEqualTo(TrainingDatasetReadState.PREPARING);
             assertThat(lease.request()).isEqualTo(request);
             assertThat(persistence.reopened().findRead(caller.tenantId(), readId)).contains(lease);
             assertThat(persistence.reopened().prepareRead(request, read.intent(), now)).isEqualTo(lease);
             // This test owns only metadata preparation: no Worker task or data ticket is issued.
             assertThat(persistence.reopened().requestClose(caller.tenantId(), readId,
-                    reader.userIdentity().principal(), now).orElseThrow().state()).isEqualTo(ReadState.CLOSING);
+                    reader.userIdentity().principal(), now).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.CLOSING);
         } finally {
             state.tryTransition(org.pangrova.query.api.enums.QueryState.CANCELLED);
             tracker.sealQueryIssuance(readId);
@@ -297,9 +297,9 @@ final class DatasetServerEnrollmentFixture {
         }
         assertThat(persistence.reopened().reconcileSnapshotRead(request, now.plusSeconds(1))).isTrue();
         assertThat(persistence.reopened().findRead(caller.tenantId(), readId).orElseThrow().state())
-                .isEqualTo(ReadState.DRAINED);
+                .isEqualTo(TrainingDatasetReadState.DRAINED);
         assertThat(store.find(key)).contains(published);
-        assertThat(store.sourceHolds(key)).allSatisfy(member -> assertThat(member.state()).isEqualTo(PinState.PINNED));
+        assertThat(store.sourceHolds(key)).allSatisfy(member -> assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
         if (vector) {
             assertThat(restarted.publish(new PublishTrainingDatasetStatement(name, 1), caller)).isEqualTo(published);
             try (var connection = persistence.db().getConnection(); var sqlStatement = connection.createStatement()) {
@@ -320,11 +320,11 @@ final class DatasetServerEnrollmentFixture {
                 assertThatThrownBy(() -> sqlStatement.executeUpdate("UPDATE training_dataset_lifecycle "
                         + "SET public_snapshot_vector=FALSE" + where)).isInstanceOf(java.sql.SQLException.class);
             }
-            assertThat(restarted.retire(key, caller).state()).isEqualTo(State.RETIRING);
+            assertThat(restarted.retire(key, caller).state()).isEqualTo(TrainingDatasetState.RETIRING);
             assertThat(store.claimSourceReleases(key, now)).isEmpty();
             release(fixture, published, now);
             assertThat(store.sourceHolds(key)).allSatisfy(member ->
-                    assertThat(member.state()).isEqualTo(PinState.RELEASED));
+                    assertThat(member.state()).isEqualTo(TrainingDatasetPinState.RELEASED));
         }
     }
 
@@ -358,15 +358,15 @@ final class DatasetServerEnrollmentFixture {
                 "id >= 0", List.of(ROLE), true, 1, null));
         var created = service.createQualificationCandidate(statement, caller);
         var relation = fixture.compiled().get();
-        assertThat(created.state()).isEqualTo(State.DEFINED);
-        assertThat(created.definition().strategy()).isEqualTo(ReadStrategy.SNAPSHOT);
+        assertThat(created.state()).isEqualTo(TrainingDatasetState.DEFINED);
+        assertThat(created.definition().strategy()).isEqualTo(TrainingDatasetReadStrategy.SNAPSHOT);
         assertThat(created.definition().source()).isEqualTo(first.source());
         verifySqlDescription(service, caller, created, List.of(first.source(), second.source()));
         assertThat(relation.observedPolicies().get(second.source().id()).rowFilter()).hasValueSatisfying(
                 filter -> assertThat(filter).contains("0"));
         var members = store.sourceHolds(key);
         assertThat(members).extracting(member -> member.hold().source()).containsExactly(first.source(), second.source());
-        assertThat(members).allMatch(member -> member.state() == PinState.ABSENT);
+        assertThat(members).allMatch(member -> member.state() == TrainingDatasetPinState.ABSENT);
         var primary = members.get(0).hold();
         var secondary = members.get(1).hold();
         assertThat(primary.owner()).isEqualTo(created.definition().pinOwner());
@@ -397,7 +397,7 @@ final class DatasetServerEnrollmentFixture {
         assertThat(store.sourceHolds(single.definition().key())).hasSize(1);
         fixture.expectedIntent().set(intent(single.definition().key(), caller, fixture.compiled().get()));
         var published = service.publish(new PublishTrainingDatasetStatement(scalar, 1), caller);
-        assertThat(published.state()).isEqualTo(State.PUBLISHED);
+        assertThat(published.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
         assertThat(published.readManifestSha256()).isPresent();
         verifySqlDescription(service, caller, published, List.of(first.source()));
         release(fixture, published, Instant.now());
@@ -500,8 +500,8 @@ final class DatasetServerEnrollmentFixture {
         grantSource(fixture.grants(), secondary.toString());
         var receipt = service.qualifyPublication(key, caller);
         var pinned = store.find(key).orElseThrow();
-        assertThat(pinned.pinState()).isEqualTo(PinState.PINNED);
-        assertThat(pinned.state()).isEqualTo(State.PUBLISHING);
+        assertThat(pinned.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
+        assertThat(pinned.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
         assertThat(receipt.memberCount()).isEqualTo(2);
         assertThat(pinned.readManifestSha256()).isEmpty();
         DatasetRetainedSourceAuthorityIntegrationTest.append(sdk.loadTable(TableIdentifier.of("raw", "a")),
@@ -540,7 +540,7 @@ final class DatasetServerEnrollmentFixture {
             assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId)).isEmpty();
             grantSource(fixture.grants(), secondary.toString());
             var metadata = restarted.prepareQualificationRead(request, fresh);
-            assertThat(metadata.lease().state()).isEqualTo(ReadState.PREPARING);
+            assertThat(metadata.lease().state()).isEqualTo(TrainingDatasetReadState.PREPARING);
             assertThat(metadata.coverageSha256()).isEqualTo(receipt.coverageSha256());
             var first = metadata.page(secondary.toString(), metadata.start(secondary.toString()), 1);
             assertThat(first.members()).hasSize(1);
@@ -562,7 +562,7 @@ final class DatasetServerEnrollmentFixture {
         assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
         assertThat(store.snapshotQualifications().reconcileQualification(request, expired)).isTrue();
         assertThat(store.snapshotQualifications().findQualification(caller.tenantId(), queryId).orElseThrow().state())
-                .isEqualTo(ReadState.DRAINED);
+                .isEqualTo(TrainingDatasetReadState.DRAINED);
     }
 
     private static void verifyTerminalMemberFailure(EnrollmentServices fixture, QuerySession caller,
@@ -584,13 +584,13 @@ final class DatasetServerEnrollmentFixture {
                 .isTrue();
         assertThatThrownBy(() -> service.qualifyPublication(key, caller)).isInstanceOf(RuntimeException.class);
         var partial = store.find(key).orElseThrow();
-        assertThat(partial.state()).isEqualTo(State.PUBLISHING);
+        assertThat(partial.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
         assertThat(partial.readManifestSha256()).isEmpty();
         assertThat(store.sourceHolds(key)).extracting(status -> status.state())
-                .containsExactly(PinState.PINNED, PinState.INTENDED);
+                .containsExactly(TrainingDatasetPinState.PINNED, TrainingDatasetPinState.INTENDED);
         assertThatThrownBy(() -> service.qualifyPublication(key, caller)).isInstanceOf(RuntimeException.class);
         assertThat(store.sourceHolds(key)).extracting(status -> status.state())
-                .containsExactly(PinState.PINNED, PinState.INTENDED);
+                .containsExactly(TrainingDatasetPinState.PINNED, TrainingDatasetPinState.INTENDED);
         release(fixture, partial, Instant.now());
     }
 
@@ -605,14 +605,14 @@ final class DatasetServerEnrollmentFixture {
         for (var claim : claims) {
             var hold = claim.hold();
             var session = TrainingDatasetSourceRetention.retainedSession(version, hold.source());
-            if (claim.action() == ReleaseAction.REVOKE_UNCERTAIN) {
+            if (claim.action() == TrainingDatasetReleaseAction.REVOKE_UNCERTAIN) {
                 assertThat(retention.revokeUnconfirmed(hold.source(), hold.owner(), session, hold.catalogSha256())).isTrue();
             } else {
                 retention.unpin(hold.source(), hold.owner(), session, hold.catalogSha256());
             }
             store.acknowledgeSourceRelease(claim, expired);
         }
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+        assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
     }
 
     private static void revokeSource(JdbcGrantStore grants, QualifiedTableName name) {

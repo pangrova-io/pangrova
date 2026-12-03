@@ -1,5 +1,6 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.time.Duration;
@@ -116,7 +117,7 @@ final class MaterializationCommandIntentJson {
             }
             properties.put(entry.getKey(), entry.getValue().textValue());
         });
-        return new AttemptCommandIntent.Definition(AttemptCommandIntent.DefinitionOperation.valueOf(operation),
+        return new AttemptCommandIntent.Definition(MaterializationDefinitionOperation.valueOf(operation),
                 MaterializationKind.valueOf(text(intent, "kind")), text(intent, "canonical_sql"),
                 new Principal(text(intent, "definer")), groups,
                 SecurityMode.valueOf(text(intent, "security")), RefreshMode.valueOf(text(intent, "mode")),

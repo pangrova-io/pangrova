@@ -18,7 +18,7 @@ import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
@@ -123,14 +123,14 @@ final class PartitionRetainedReadFixture {
                     "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
             var pins = drain.acquireInterval(fixture, next, published, List.of(
                     new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            Role.TARGET, SOURCE, observed, targetSelected),
+                            RetainedReadRole.TARGET, SOURCE, observed, targetSelected),
                     new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            Role.BEFORE, SOURCE, before, beforeSelected),
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(Role.BASE_PHYSICAL, baseSource,
+                            RetainedReadRole.BEFORE, SOURCE, before, beforeSelected),
+                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(RetainedReadRole.BASE_PHYSICAL, baseSource,
                             baseObserved, baseSelected)));
-            var change = provider.changeSet(pins.get(Role.BEFORE), pins.get(Role.TARGET),
+            var change = provider.changeSet(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET),
                     ChangeSetMode.PARTITION_REPLACE);
-            var proof = provider.verify(pins.get(Role.BEFORE), pins.get(Role.TARGET), change);
+            var proof = provider.verify(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET), change);
             assertThat(proof.complete()).isTrue();
             verifyRows(input, change);
             var key = PlanningSnapshotSelectors.tableKey(SOURCE.catalog(), SOURCE.schema(), SOURCE.table());
@@ -145,14 +145,14 @@ final class PartitionRetainedReadFixture {
                     alignment));
             strategy.verify(plan, proof);
             var baseRead = new MaterializationAdmissionEvidence.BaseRead(published,
-                    pins.get(Role.BASE_PHYSICAL), pins.get(Role.BEFORE));
+                    pins.get(RetainedReadRole.BASE_PHYSICAL), pins.get(RetainedReadRole.BEFORE));
 
             var included = files(input.base(), input.baseSnapshot());
             if (input.changed()) input.added().forEach(file -> included.add(file.path().toString()));
             var excluded = input.changed() ? new ArrayList<String>() : files(input.source(), input.target());
             var laterSource = rawFile(input.source(), 1000, "future", 999);
             input.source().newAppend().appendFile(laterSource).commit();
-            requireFullFenceRejectsRange(fixture, input, pins.get(Role.TARGET));
+            requireFullFenceRejectsRange(fixture, input, pins.get(RetainedReadRole.TARGET));
             var laterBase = aggregateFile(input.base(), "future-base", 1, 999);
             input.base().newAppend().appendFile(laterBase).commit();
             excluded.add(laterSource.path().toString());
@@ -160,7 +160,7 @@ final class PartitionRetainedReadFixture {
 
             var allocated = RetainedMaterializationSchedulerFixture.interval(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, next, context.definition(), plan,
-                            provider, pins.get(Role.TARGET), context.admissions()), baseRead,
+                            provider, pins.get(RetainedReadRole.TARGET), context.admissions()), baseRead,
                     fixture.authority(published.physicalTable()), included, excluded, drain::issue);
             var interval = allocated.admission().connectorInterval().orElseThrow();
             assertThat(allocated.admission().affectedMembershipSha256()).isEmpty();

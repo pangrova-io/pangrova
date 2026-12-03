@@ -1,5 +1,6 @@
 package org.pangrova.persistence.table.postgresql.maintenance;
 
+import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.enums.MaintenanceOperation;
@@ -160,7 +161,7 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             try {
                 Optional<TableMaintenanceRun> applied = applyTerminal(conn, transition);
                 MaintenanceRunTransition.Settlement result = applied.isPresent()
-                        ? new MaintenanceRunTransition.Settlement(MaintenanceRunTransition.Disposition.APPLIED,
+                        ? new MaintenanceRunTransition.Settlement(MaintenanceRunDisposition.APPLIED,
                                 applied.orElseThrow())
                         : requireTerminalReplay(conn, transition);
                 conn.commit();
@@ -227,7 +228,7 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             MaintenanceRunTransition transition) throws SQLException {
         return findRun(conn, transition.expected().runId())
                 .filter(transition::matchesReplay)
-                .map(run -> new MaintenanceRunTransition.Settlement(MaintenanceRunTransition.Disposition.REPLAYED, run))
+                .map(run -> new MaintenanceRunTransition.Settlement(MaintenanceRunDisposition.REPLAYED, run))
                 .orElseThrow(() -> TableControlException.staleWrite(
                         "Maintenance run admission or terminal receipt differs: " + transition.expected().runId()));
     }
@@ -240,7 +241,7 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
         try (Connection conn = dataSource.getConnection()) {
             Optional<TableMaintenanceRun> observed = findRun(conn, transition.expected().runId());
             if (observed.filter(transition::matchesReplay).isPresent()) {
-                return new MaintenanceRunTransition.Settlement(MaintenanceRunTransition.Disposition.REPLAYED,
+                return new MaintenanceRunTransition.Settlement(MaintenanceRunDisposition.REPLAYED,
                         observed.orElseThrow());
             }
         } catch (SQLException | RuntimeException observationFailure) {

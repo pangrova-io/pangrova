@@ -2,7 +2,7 @@ package org.pangrova.file.api.importing;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.filesystem.api.blob.BlobObjectId;

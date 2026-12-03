@@ -1,13 +1,14 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.common.file.StagePublicationMode;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.common.enums.StagePublicationMode;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePhase;
+import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
@@ -56,9 +57,9 @@ class StageImportPublicJobPostgresTest {
         assertThat(store.cancel(id, "tenant", USER).cancelRequested()).isTrue();
         assertThat(store.allowChildSubmission(id, second)).isFalse();
         assertThat(store.owned(id, second).childSubmissionStarted()).isFalse();
-        assertThatThrownBy(() -> store.finish(id, StageImportJobStore.Terminal.ABORTED, second))
+        assertThatThrownBy(() -> store.finish(id, StageImportTerminal.ABORTED, second))
                 .isInstanceOf(AccessDeniedException.class);
-        assertThatThrownBy(() -> store.finish(id, StageImportJobStore.Terminal.PUBLISHED, second))
+        assertThatThrownBy(() -> store.finish(id, StageImportTerminal.PUBLISHED, second))
                 .isInstanceOf(AccessDeniedException.class);
         assertThat(store.owned(id, second).manifest()).contains(sealed);
         assertThat(store.owned(id, second).terminal()).isEmpty();
@@ -74,8 +75,8 @@ class StageImportPublicJobPostgresTest {
         var anchor = anchors.tryAcquire(submission.executionId(), "owner", "incarnation", Duration.ofMinutes(2))
                 .orElseThrow();
         store.cancel(submission.importId(), "tenant", USER);
-        var finished = store.finish(submission.importId(), StageImportJobStore.Terminal.ABORTED, anchor);
-        assertThat(finished.terminal()).contains(StageImportJobStore.Terminal.ABORTED);
+        var finished = store.finish(submission.importId(), StageImportTerminal.ABORTED, anchor);
+        assertThat(finished.terminal()).contains(StageImportTerminal.ABORTED);
         assertThat(store.runnable(StagePublicationMode.GOVERNED_CONTENT, 10)).doesNotContain(submission.importId());
     }
 
@@ -92,7 +93,7 @@ class StageImportPublicJobPostgresTest {
         assertThat(first.sources()).extracting(StageImportJobStore.SourceObservation::relativePath)
                 .containsExactly("a.txt", "b.pdf");
         assertThat(first.sources()).extracting(StageImportJobStore.SourceObservation::phase)
-                .containsOnly(SourcePhase.DISCOVERY_PENDING);
+                .containsOnly(StoredStageSourcePhase.DISCOVERY_PENDING);
         assertThat(first.nextOffset()).isEqualTo(2);
 
         var owner = anchors.tryAcquire(submission.executionId(), "owner", "incarnation", Duration.ofMinutes(2))
@@ -105,7 +106,7 @@ class StageImportPublicJobPostgresTest {
         assertThat(second.sources()).extracting(StageImportJobStore.SourceObservation::relativePath)
                 .containsExactly("z.png", "\uD83D\uDE00");
         assertThat(second.sources().get(0)).isEqualTo(new StageImportJobStore.SourceObservation(
-                2, "z.png", SourcePhase.DISCOVERED, source.sha256(), 7L, null, null, null));
+                2, "z.png", StoredStageSourcePhase.DISCOVERED, source.sha256(), 7L, null, null, null));
         assertThat(second.job().discovered()).containsExactly(source);
         assertThat(second.nextOffset()).isEqualTo(4);
         assertThat(store.sources(id, "tenant", "alice", 4, 2).orElseThrow().sources())
@@ -120,11 +121,11 @@ class StageImportPublicJobPostgresTest {
         var nextOwner = anchors.tryAcquire(submission.executionId(), "next", "incarnation", Duration.ofMinutes(2))
                 .orElseThrow();
         store.cancel(id, "tenant", USER);
-        store.finish(id, StageImportJobStore.Terminal.ABORTED, nextOwner);
+        store.finish(id, StageImportTerminal.ABORTED, nextOwner);
         var cancelled = store.sources(id, "tenant", "alice", 0, 5).orElseThrow();
-        assertThat(cancelled.job().terminal()).contains(StageImportJobStore.Terminal.ABORTED);
-        assertThat(cancelled.sources().get(2).phase()).isEqualTo(SourcePhase.DISCOVERED);
-        assertThat(cancelled.sources().get(0).phase()).isEqualTo(SourcePhase.DISCOVERY_PENDING);
+        assertThat(cancelled.job().terminal()).contains(StageImportTerminal.ABORTED);
+        assertThat(cancelled.sources().get(2).phase()).isEqualTo(StoredStageSourcePhase.DISCOVERED);
+        assertThat(cancelled.sources().get(0).phase()).isEqualTo(StoredStageSourcePhase.DISCOVERY_PENDING);
     }
 
     @Test
@@ -144,7 +145,7 @@ class StageImportPublicJobPostgresTest {
             assertThat(page.sources()).extracting(StageImportJobStore.SourceObservation::relativePath)
                     .containsExactlyElementsOf(paths.subList(offset, next));
             assertThat(page.sources()).extracting(StageImportJobStore.SourceObservation::phase)
-                    .containsOnly(SourcePhase.DISCOVERY_PENDING);
+                    .containsOnly(StoredStageSourcePhase.DISCOVERY_PENDING);
             assertThat(page.nextOffset()).isEqualTo(next == paths.size() ? null : next);
             offset = next;
         }

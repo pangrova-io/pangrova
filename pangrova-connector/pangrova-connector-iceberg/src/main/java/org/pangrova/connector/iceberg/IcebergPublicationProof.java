@@ -26,7 +26,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
-import org.pangrova.protocol.catalog.IcebergCatalogPublication.Operation;
+import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -54,14 +54,14 @@ public final class IcebergPublicationProof {
             ObjectStoreAccessorProvider owner) throws IOException {
         Objects.requireNonNull(owner);
         IcebergOutputTableHandle handle;
-        Operation operation;
+        IcebergPublicationOperation operation;
         ObjectLocation location;
         Map<String, ExactObjectRevision> members;
         try {
             IcebergReservedWritePlan.verify(intent, declaration, plan, request.baseMetadataUri());
             IcebergReservedWritePlan.verify(intent, declaration, plan, request.metadataUri());
             handle = IcebergReservedWritePlan.verifiedHandle(intent, declaration, plan);
-            operation = Operation.require(handle.writeMode(), plan.baseSnapshot());
+            operation = IcebergPublicationOperation.require(handle.writeMode(), plan.baseSnapshot());
             location = IcebergReservedWritePlan.location(declaration, plan.scope().tableRoot());
             members = revisions(plan, admitted);
         } catch (RuntimeException | Error failure) {
@@ -95,7 +95,7 @@ public final class IcebergPublicationProof {
     private static IcebergCatalogPublication.Evidence inspect(WriteCommitEntry intent,
             IcebergOutputTableHandle handle, CatalogWriteObjectReservation.Plan plan,
             IcebergCatalogPublication.Request request, Map<String, Receipt> admitted, IcebergRetainedFileIO io,
-            Operation operation) throws IOException {
+            IcebergPublicationOperation operation) throws IOException {
         var base = IcebergPublicationMetadata.read(io, request.baseMetadataUri());
         var next = IcebergPublicationMetadata.read(io, request.metadataUri());
         requireTransition(handle, plan, request, base, next, operation);
@@ -106,7 +106,7 @@ public final class IcebergPublicationProof {
         var inherited = new HashMap<String, String>();
         if (base.currentSnapshot() != null) {
             verifyClosure(base, io, ignored -> {}, file -> {
-                if (operation == Operation.WHOLE_TABLE_OVERWRITE
+                if (operation == IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE
                         && (file.content() != FileContent.DATA || file.specId() != base.spec().specId())) {
                     throw new IllegalArgumentException(
                             "Exact Iceberg overwrite parent requires plain current-spec Parquet data");
@@ -143,15 +143,17 @@ public final class IcebergPublicationProof {
     }
 
     private static void requireExactWinners(TableMetadata base, java.util.List<org.apache.iceberg.DataFile> expected,
-            Map<String, String> inherited, Map<String, String> live, Operation operation) {
-        int oldFiles = operation == Operation.APPEND ? inherited.size() : 0;
-        if (operation == Operation.WHOLE_TABLE_OVERWRITE && inherited.isEmpty()) {
+            Map<String, String> inherited, Map<String, String> live, IcebergPublicationOperation operation) {
+        int oldFiles = operation == IcebergPublicationOperation.APPEND ? inherited.size() : 0;
+        if (operation == IcebergPublicationOperation.WHOLE_TABLE_OVERWRITE && inherited.isEmpty()) {
             throw new IllegalArgumentException("Exact Iceberg overwrite requires a nonempty original parent");
         }
         if (live.size() != Math.addExact(oldFiles, expected.size())) {
             throw new IllegalArgumentException("Iceberg write live closure differs from original winners");
         }
-        if (operation == Operation.APPEND) inherited.forEach((uri, digest) -> requireDescriptor(live, uri, digest));
+        if (operation == IcebergPublicationOperation.APPEND) {
+            inherited.forEach((uri, digest) -> requireDescriptor(live, uri, digest));
+        }
         for (var file : expected) {
             if (inherited.containsKey(file.location())) {
                 throw new IllegalArgumentException("Iceberg write repeats an original parent file");
@@ -189,7 +191,8 @@ public final class IcebergPublicationProof {
     }
 
     private static void requireTransition(IcebergOutputTableHandle handle, CatalogWriteObjectReservation.Plan plan,
-            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next, Operation operation) {
+            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next, IcebergPublicationOperation
+                operation) {
         requireDeclaration(handle, base);
         requireDeclaration(handle, next);
         requireSnapshotParent(plan, r, base, next, operation);
@@ -203,11 +206,13 @@ public final class IcebergPublicationProof {
     }
 
     private static void requireSnapshotParent(CatalogWriteObjectReservation.Plan plan,
-            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next, Operation operation) {
+            IcebergCatalogPublication.Request r, TableMetadata base, TableMetadata next, IcebergPublicationOperation
+                operation) {
         var parent = base.currentSnapshot();
         var snapshot = next.currentSnapshot();
         var prior = next.previousFiles();
-        String expected = operation == Operation.APPEND ? DataOperations.APPEND : DataOperations.OVERWRITE;
+        String expected = operation == IcebergPublicationOperation.APPEND ? DataOperations.APPEND
+                : DataOperations.OVERWRITE;
         if (!base.metadataFileLocation().equals(r.baseMetadataUri())
                 || !next.metadataFileLocation().equals(r.metadataUri())
                 || (parent == null ? -1 : parent.snapshotId()) != plan.baseSnapshot()

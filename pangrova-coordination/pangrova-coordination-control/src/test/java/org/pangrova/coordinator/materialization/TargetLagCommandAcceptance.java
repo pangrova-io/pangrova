@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -91,7 +92,7 @@ final class TargetLagCommandAcceptance {
         assertThat(catalog.registryEpoch(object.tenant())).isEqualTo(epoch);
         assertThat(catalog.findPublished(object)).contains(generation);
 
-        var pause = AtomicPauseFixture.command(header, SchedulingPauseCommand.Action.SUSPEND);
+        var pause = AtomicPauseFixture.command(header, SchedulePauseAction.SUSPEND);
         repo.controlSchedule(pause);
         var paused = repo.findStatus(object).orElseThrow();
         var later = new SetTargetLag(object, actor, new TargetLag(Duration.ofMillis(17001)), CommandId.random());

@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileVersion;
 import org.pangrova.common.concurrency.GuardedBy;
 
 import java.io.IOException;

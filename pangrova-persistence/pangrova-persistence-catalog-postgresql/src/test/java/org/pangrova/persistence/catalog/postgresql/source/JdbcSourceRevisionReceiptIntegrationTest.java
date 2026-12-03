@@ -3,8 +3,8 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
@@ -188,7 +188,7 @@ class JdbcSourceRevisionReceiptIntegrationTest {
             assertThatThrownBy(() -> JdbcSourceObjectCleanup.reserve(connection, reservation, true))
                     .hasMessageContaining("original winner byte proof");
             connection.rollback(save);
-            var proof = syntheticProof(batch, Observation.AFTER_DELETE_REQUEST, AbsenceReason.NO_SUCH_VERSION);
+            var proof = syntheticProof(batch, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST, ExactObjectAbsenceReason.NO_SUCH_VERSION);
             if (historical) {
                 // Actual V185 schema allowed the old echo-only completion.
                 JdbcSourceObjectCleanup.markDeleted(connection, reservation, batch);
@@ -219,8 +219,8 @@ class JdbcSourceRevisionReceiptIntegrationTest {
     private record CompletedCleanup(SourcePublicationReservation reservation, SourceCleanupBatch batch,
             SourceCleanupAbsenceProof proof) {}
 
-    private static SourceCleanupAbsenceProof syntheticProof(SourceCleanupBatch batch, Observation observation,
-            AbsenceReason reason) {
+    private static SourceCleanupAbsenceProof syntheticProof(SourceCleanupBatch batch, ExactObjectReclaimObservation observation,
+            ExactObjectAbsenceReason reason) {
         // DB-only fixture, no claim of an actual provider observation or business deletion.
         return SourceCleanupAbsenceProof.of(batch, java.util.stream.IntStream.range(0, batch.objects().size())
                 .mapToObj(index -> new ExactObjectReclaimEvidence(batch.exactRevisions().get(index),
@@ -236,7 +236,7 @@ class JdbcSourceRevisionReceiptIntegrationTest {
                 "different-version", first.sizeBytes());
         var substitute = new SourceCleanupAbsenceProof(batch.exactReceiptSha256(), List.of(
                 new ExactObjectReclaimEvidence(wrong, proof.observations().get(0).checksumSha256(),
-                        Observation.AFTER_DELETE_REQUEST, AbsenceReason.NO_SUCH_VERSION)));
+                        ExactObjectReclaimObservation.AFTER_DELETE_REQUEST, ExactObjectAbsenceReason.NO_SUCH_VERSION)));
         assertThatThrownBy(() -> JdbcSourceObjectCleanup.complete(connection, reservation, batch,
                 Optional.of(substitute))).hasMessageContaining("substitutes a retired revision");
         var save = connection.setSavepoint();
@@ -248,7 +248,7 @@ class JdbcSourceRevisionReceiptIntegrationTest {
         }).hasMessageContaining("complete provider absence proof");
         connection.rollback(save);
         JdbcSourceObjectCleanup.complete(connection, reservation, batch, Optional.of(proof));
-        var retry = syntheticProof(batch, Observation.ALREADY_ABSENT, AbsenceReason.NO_SUCH_KEY);
+        var retry = syntheticProof(batch, ExactObjectReclaimObservation.ALREADY_ABSENT, ExactObjectAbsenceReason.NO_SUCH_KEY);
         JdbcSourceObjectCleanup.complete(connection, reservation, batch, Optional.of(retry));
         try (var statement = connection.createStatement(); var result = statement.executeQuery(
                 "SELECT p.absence_sha256,m.observation,m.absence_reason,m.version_id "

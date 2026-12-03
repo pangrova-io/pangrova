@@ -1,5 +1,6 @@
 package org.pangrova.materialization.api.port;
 
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -30,11 +31,9 @@ import static org.pangrova.common.validation.Preconditions.requireText;
 public sealed interface AttemptCommandIntent permits AttemptCommandIntent.Definition,
         AttemptCommandIntent.Refresh, AttemptCommandIntent.ModeChange {
 
-    enum DefinitionOperation { CREATE, CREATE_OR_REPLACE }
-
     /** One canonical parsed definition and all immutable options that determine its requested behavior. */
     record Definition(
-            DefinitionOperation operation,
+            MaterializationDefinitionOperation operation,
             MaterializationKind kind,
             String canonicalSql,
             Principal definer,
@@ -56,7 +55,7 @@ public sealed interface AttemptCommandIntent permits AttemptCommandIntent.Defini
             requireNonNullField(strategy, "strategy");
             requireNonNullField(targetLag, "targetLag");
             sessionProperties = Map.copyOf(sessionProperties);
-            if (operation == DefinitionOperation.CREATE_OR_REPLACE && ifNotExists) {
+            if (operation == MaterializationDefinitionOperation.CREATE_OR_REPLACE && ifNotExists) {
                 throw new IllegalArgumentException("replacement cannot be IF NOT EXISTS");
             }
             if (mode == RefreshMode.FULL && strategy.isPresent()) {

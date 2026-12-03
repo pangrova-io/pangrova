@@ -1,5 +1,6 @@
 package org.pangrova.materialization.strategy;
 
+import org.pangrova.connector.api.enums.AffectedKeyScalarType;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.materialization.AffectedKeyMembership;
@@ -113,7 +114,7 @@ public final class AffectedKeyRefreshStrategy implements RefreshStrategy {
     }
 
     private static boolean matchesOutputType(RefreshContext context, String output,
-            AffectedKeyMembership.ScalarType type) {
+            AffectedKeyScalarType type) {
         return context.definition().outputSchema().columns().stream()
                 .filter(column -> column.name().equals(output))
                 .anyMatch(column -> {

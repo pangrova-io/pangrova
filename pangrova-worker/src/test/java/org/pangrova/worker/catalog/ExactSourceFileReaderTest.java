@@ -184,7 +184,7 @@ class ExactSourceFileReaderTest {
         var catalog = fixture.split.getCatalog().toBuilder().setConnectorProvider("paimon").build();
         String region = fixture.type == StorageType.S3 ? fixture.storage.getS3().getRegion()
                 : fixture.storage.getOss().getRegion();
-        var route = ObjectLocation.forRoot(PaimonRetainedPublication.REVISION_PROFILE, fixture.type,
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, fixture.type,
                 fixture.root, fixture.endpoint, region, Map.of(), Map.of("path-style-access", "true"));
         String uri = fixture.split.getOpaqueLocation();
         var scan = PhysicalFileScanDetail.newBuilder().setPhysicalRows(1).setRowEnd(1)

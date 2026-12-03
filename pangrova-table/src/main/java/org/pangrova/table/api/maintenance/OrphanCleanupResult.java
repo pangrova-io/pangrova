@@ -1,5 +1,6 @@
 package org.pangrova.table.api.maintenance;
 
+import org.pangrova.table.api.enums.MaintenanceOutcome;
 import java.util.Objects;
 import java.util.OptionalLong;
 

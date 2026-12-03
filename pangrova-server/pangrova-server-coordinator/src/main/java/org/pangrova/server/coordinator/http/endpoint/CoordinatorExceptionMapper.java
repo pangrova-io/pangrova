@@ -12,7 +12,7 @@ import org.pangrova.coordinator.exception.UnregisteredWorkerException;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.exception.TenantQuotaExceededException;

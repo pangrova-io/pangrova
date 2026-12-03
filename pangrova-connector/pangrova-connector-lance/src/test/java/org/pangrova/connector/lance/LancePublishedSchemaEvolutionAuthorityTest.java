@@ -12,7 +12,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
-import org.pangrova.connector.api.metadata.table.FileColumnDeclaration.StorageMode;
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
@@ -83,9 +83,9 @@ class LancePublishedSchemaEvolutionAuthorityTest {
             var metadata = connector.getMetadata(session);
             var live = metadata.getTableHandle(session, TABLE);
             assertThat(metadata.getFileColumnDeclarations(session, live)).containsExactly(
-                    new FileColumnDeclaration("attachment", StorageMode.MANAGED));
+                    new FileColumnDeclaration("attachment", FileColumnStorageMode.MANAGED));
             assertThat(metadata.getFileColumnDeclarations(session, live.withTimeTravelSnapshot("1"))).containsExactly(
-                    new FileColumnDeclaration("payload", StorageMode.MANAGED));
+                    new FileColumnDeclaration("payload", FileColumnStorageMode.MANAGED));
             assertThat(calls.get()).isEqualTo(2);
         } finally {
             Files.move(held, data);

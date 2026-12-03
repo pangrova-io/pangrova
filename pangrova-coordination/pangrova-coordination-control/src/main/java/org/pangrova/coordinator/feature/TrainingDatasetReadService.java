@@ -3,8 +3,8 @@ package org.pangrova.coordinator.feature;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.client.result.ResultEndpoint;
@@ -118,7 +118,7 @@ public final class TrainingDatasetReadService {
         }
         taskOwner.addExecutionDrainListener(this::localDrained);
         taskOwner.addQueryRetirementListener(readId -> localReads.computeIfPresent(readId,
-                (id, pending) -> pending.request.strategy() == ReadStrategy.SNAPSHOT ? pending : null));
+                (id, pending) -> pending.request.strategy() == TrainingDatasetReadStrategy.SNAPSHOT ? pending : null));
     }
 
     /** External requests contain exactly version/range/projection, never file locations or execution grants. */
@@ -206,7 +206,7 @@ public final class TrainingDatasetReadService {
             }
             var lease = lifecycle.findReadByExecution(readId).orElseThrow();
             var request = lease.request();
-            if (lease.state() != ReadState.ACTIVE || !request.expiresAt().isAfter(clock.instant())
+            if (lease.state() != TrainingDatasetReadState.ACTIVE || !request.expiresAt().isAfter(clock.instant())
                     || !request.key().equals(range.key(caller.tenantId()))
                     || !request.principal().equals(caller.userIdentity().principal())
                     || !request.manifestSha256().equals(range.manifestSha256())
@@ -245,7 +245,7 @@ public final class TrainingDatasetReadService {
                     var pending = localReads.get(readId);
                     if (pending == null) throw new IllegalStateException("Dataset snapshot read is no longer local");
                     var request = pending.request;
-                    if (request.strategy() != ReadStrategy.SNAPSHOT || !request.key().equals(key)
+                    if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT || !request.key().equals(key)
                             || !request.principal().equals(caller.userIdentity().principal())
                             || !Sha256Digests.equalSha256(request.manifestSha256(), manifestSha256)
                             || !lifecycle.activateRead(request, clock.instant())) {
@@ -280,7 +280,7 @@ public final class TrainingDatasetReadService {
             }
             if (state.isTerminal()) throw new IllegalStateException("Dataset snapshot read was cancelled");
             var lease = lifecycle.prepareRead(request, read.intent(), now);
-            if (lease.state() != ReadState.PREPARING || !lease.request().equals(request)) {
+            if (lease.state() != TrainingDatasetReadState.PREPARING || !lease.request().equals(request)) {
                 throw new IllegalStateException("Dataset snapshot read preparation differs from exact query owner");
             }
             // Reuse normal SQL planning, scheduling, Native execution and result ownership.
@@ -374,7 +374,7 @@ public final class TrainingDatasetReadService {
                 }
                 var prepared = lifecycle.prepareRead(
                         leaseRequest, publication.version().intent().orElseThrow(), clock.instant());
-                if (prepared.state() != ReadState.PREPARING || !prepared.request().equals(leaseRequest)
+                if (prepared.state() != TrainingDatasetReadState.PREPARING || !prepared.request().equals(leaseRequest)
                         || !prepared.generation().equals(publication.manifest().generation())) {
                     throw new IllegalStateException("Training read preparation differs from exact issued authority");
                 }
@@ -409,7 +409,7 @@ public final class TrainingDatasetReadService {
     /** Persists close intent; only an exact physical drain proof releases the read lease. */
     public void close(String tenant, String readId, String principal) {
         var lease = lifecycle.requestClose(tenant, readId, principal, clock.instant());
-        if (lease.isPresent() && lease.orElseThrow().state() != ReadState.DRAINED) {
+        if (lease.isPresent() && lease.orElseThrow().state() != TrainingDatasetReadState.DRAINED) {
             cancelRead.accept(readId);
         }
     }
@@ -422,7 +422,7 @@ public final class TrainingDatasetReadService {
 
     private void localDrained(TaskReport report) {
         var pending = localReads.get(report.getAttempt().getQueryOrJobId());
-        if (pending == null || pending.request.strategy() == ReadStrategy.SNAPSHOT) return;
+        if (pending == null || pending.request.strategy() == TrainingDatasetReadStrategy.SNAPSHOT) return;
         synchronized (pending) {
             var request = pending.request;
             verifyDrain(request, report);
@@ -439,7 +439,7 @@ public final class TrainingDatasetReadService {
     /** The recovery poll calls this only after validating the original exact task admission seal. */
     public void recoveredDrained(TaskReport report) {
         var lease = lifecycle.findReadByExecution(report.getAttempt().getQueryOrJobId());
-        lease.filter(value -> value.request().strategy() == ReadStrategy.MATERIALIZED)
+        lease.filter(value -> value.request().strategy() == TrainingDatasetReadStrategy.MATERIALIZED)
                 .ifPresent(value -> recordDrained(value.request(), report));
     }
 

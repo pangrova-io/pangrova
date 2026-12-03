@@ -1,6 +1,6 @@
 package org.pangrova.table.maintenance;
 
-import org.pangrova.table.api.maintenance.MaintenanceOutcome;
+import org.pangrova.table.api.enums.MaintenanceOutcome;
 import org.pangrova.table.api.maintenance.SnapshotExpirationResult;
 import org.pangrova.table.api.maintenance.TableMaintenance;
 

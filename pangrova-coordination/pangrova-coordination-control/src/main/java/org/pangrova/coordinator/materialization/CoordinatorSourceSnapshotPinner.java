@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
@@ -45,11 +46,11 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
     }
 
     @Override
-    public RetentionMode selectRetention(RefreshAttempt attempt) {
+    public SourceRetentionMode selectRetention(RefreshAttempt attempt) {
         var members = attempt.sourceVector().snapshots();
         boolean exact = members.entrySet().stream().anyMatch(member ->
                 provider(member.getKey()).recognizesExactReadToken(member.getValue()));
-        if (!exact) return RetentionMode.ATTEMPT_SOURCE_PINS;
+        if (!exact) return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
         if (originalFull.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
                 || attempt.baseGeneration().isPresent() || members.size() != 1
                 || !attempt.requesting().equals(attempt.definer())
@@ -57,12 +58,12 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
             throw MaterializationException.capabilityUnavailable(
                     "Exact source requires a qualified original retained FULL");
         }
-        return RetentionMode.ORIGINAL_FULL_TARGET;
+        return SourceRetentionMode.ORIGINAL_FULL_TARGET;
     }
 
     @Override
     public MaterializationRetainedReadHolds.Acquired acquireOriginalFull(RefreshAttempt attempt) {
-        if (selectRetention(attempt) != RetentionMode.ORIGINAL_FULL_TARGET) {
+        if (selectRetention(attempt) != SourceRetentionMode.ORIGINAL_FULL_TARGET) {
             throw MaterializationException.capabilityUnavailable("Original retained FULL was not selected");
         }
         var authority = originalFull.orElseThrow();

@@ -1,5 +1,7 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -35,7 +37,7 @@ public record CatalogWriteObjectReservation(UUID id, Plan plan, String uri, long
                     || baseSnapshot < -1 || (provider != StorageType.S3 && provider != StorageType.OSS)) {
                 throw new IllegalArgumentException("Invalid original catalog write object plan");
             }
-            CatalogObjectScope.canonical(provider.name().toLowerCase(Locale.ROOT), scope.tableRoot());
+            StorageObjectScope.canonical(provider.name().toLowerCase(Locale.ROOT), scope.tableRoot());
         }
 
         public String qualifiedTable() { return schema + "." + table; }
@@ -45,7 +47,7 @@ public record CatalogWriteObjectReservation(UUID id, Plan plan, String uri, long
         Objects.requireNonNull(id);
         Objects.requireNonNull(plan);
         text(uri, MAX_URI_BYTES);
-        CatalogObjectScope.object(plan.provider().name().toLowerCase(Locale.ROOT), plan.scope().tableRoot(), uri);
+        StorageObjectScope.object(plan.provider().name().toLowerCase(Locale.ROOT), plan.scope().tableRoot(), uri);
         new ExactObjectRevision.Target(plan.provider(), plan.scope().namespaceId(), key(uri), bytes);
         if (!Sha256Digests.isSha256Hex(sha256)) throw new IllegalArgumentException("Invalid reserved object digest");
     }
@@ -81,15 +83,15 @@ public record CatalogWriteObjectReservation(UUID id, Plan plan, String uri, long
         }
     }
 
-    public enum State { RESERVED, STARTED, ACKNOWLEDGED, VERIFIED }
-
     /** Original durable state, not inferred from an object-store lookup. */
-    public record Recorded(CatalogWriteObjectReservation slot, State state, Optional<ExactObjectRevision> original) {
+    public record Recorded(CatalogWriteObjectReservation slot, CatalogWriteObjectState state,
+            Optional<ExactObjectRevision> original) {
         public Recorded {
             Objects.requireNonNull(slot);
             Objects.requireNonNull(state);
             Objects.requireNonNull(original);
-            if (original.isPresent() != (state == State.ACKNOWLEDGED || state == State.VERIFIED)) {
+            if (original.isPresent() != (state == CatalogWriteObjectState.ACKNOWLEDGED
+                || state == CatalogWriteObjectState.VERIFIED)) {
                 throw new IllegalArgumentException("Durable reservation state and ACK differ");
             }
             if (original.isPresent()) slot.requireRevision(original.orElseThrow());

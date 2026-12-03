@@ -1,8 +1,8 @@
 package org.pangrova.coordinator.query.statement;
 
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.LiteralKind;
+import org.pangrova.connector.api.enums.PartitionLiteralKind;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionTerm;
-import org.pangrova.connector.api.clustering.ClusteringMaintenance.PartitionOperator;
+import org.pangrova.connector.api.enums.PartitionPredicateOperator;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
@@ -34,8 +34,8 @@ final class ReclusterPartitionTerms {
                 pending.push(binary.left());
             } else if (node instanceof BetweenExpression between) {
                 String name = column(between.value());
-                add(terms, literal(name, between.low(), PartitionOperator.GREATER_THAN_OR_EQUAL));
-                add(terms, literal(name, between.high(), PartitionOperator.LESS_THAN_OR_EQUAL));
+                add(terms, literal(name, between.low(), PartitionPredicateOperator.GREATER_THAN_OR_EQUAL));
+                add(terms, literal(name, between.high(), PartitionPredicateOperator.LESS_THAN_OR_EQUAL));
             } else {
                 add(terms, term(node));
             }
@@ -54,7 +54,7 @@ final class ReclusterPartitionTerms {
 
     private static PartitionTerm term(Expression node) {
         if (node instanceof IsNullExpression n && !n.negated()) {
-            return new PartitionTerm(column(n.operand()), LiteralKind.NULL, "");
+            return new PartitionTerm(column(n.operand()), PartitionLiteralKind.NULL, "");
         }
         if (!(node instanceof BinaryExpression b)) throw unsupported();
         boolean reversed = b.right() instanceof Identifier;
@@ -64,47 +64,48 @@ final class ReclusterPartitionTerms {
         return literal(name, value, operator);
     }
 
-    private static PartitionOperator operator(BinaryExpressionOperator operator, boolean reversed) {
+    private static PartitionPredicateOperator operator(BinaryExpressionOperator operator, boolean reversed) {
         return switch (operator) {
-            case EQUAL -> PartitionOperator.EQUAL;
-            case GREATER_THAN -> reversed ? PartitionOperator.LESS_THAN : PartitionOperator.GREATER_THAN;
+            case EQUAL -> PartitionPredicateOperator.EQUAL;
+            case GREATER_THAN -> reversed ? PartitionPredicateOperator.LESS_THAN
+                : PartitionPredicateOperator.GREATER_THAN;
             case GREATER_THAN_OR_EQUAL -> reversed
-                    ? PartitionOperator.LESS_THAN_OR_EQUAL : PartitionOperator.GREATER_THAN_OR_EQUAL;
-            case LESS_THAN -> reversed ? PartitionOperator.GREATER_THAN : PartitionOperator.LESS_THAN;
+                    ? PartitionPredicateOperator.LESS_THAN_OR_EQUAL : PartitionPredicateOperator.GREATER_THAN_OR_EQUAL;
+            case LESS_THAN -> reversed ? PartitionPredicateOperator.GREATER_THAN : PartitionPredicateOperator.LESS_THAN;
             case LESS_THAN_OR_EQUAL -> reversed
-                    ? PartitionOperator.GREATER_THAN_OR_EQUAL : PartitionOperator.LESS_THAN_OR_EQUAL;
+                    ? PartitionPredicateOperator.GREATER_THAN_OR_EQUAL : PartitionPredicateOperator.LESS_THAN_OR_EQUAL;
             default -> throw unsupported();
         };
     }
 
-    private static PartitionTerm literal(String name, Expression value, PartitionOperator operator) {
+    private static PartitionTerm literal(String name, Expression value, PartitionPredicateOperator operator) {
         boolean minus = value instanceof UnaryMinusExpression;
         if (minus) value = ((UnaryMinusExpression) value).operand();
         if (!(value instanceof Literal literal)) throw unsupported();
         var v = literal.value();
         if (v instanceof LiteralValue.IntegerValue i) {
             long signed = minus ? Math.negateExact(i.value()) : i.value();
-            return new PartitionTerm(name, LiteralKind.INTEGER, Long.toString(signed), operator);
+            return new PartitionTerm(name, PartitionLiteralKind.INTEGER, Long.toString(signed), operator);
         }
         if (v instanceof LiteralValue.DecimalValue d) {
             var signed = minus ? d.value().negate() : d.value();
-            return new PartitionTerm(name, LiteralKind.DECIMAL, signed.toPlainString(), operator);
+            return new PartitionTerm(name, PartitionLiteralKind.DECIMAL, signed.toPlainString(), operator);
         }
         if (minus) throw unsupported();
         if (v instanceof LiteralValue.StringValue t) {
-            return new PartitionTerm(name, LiteralKind.STRING, t.value(), operator);
+            return new PartitionTerm(name, PartitionLiteralKind.STRING, t.value(), operator);
         }
         if (v instanceof LiteralValue.BooleanValue t) {
-            return new PartitionTerm(name, LiteralKind.BOOLEAN, Boolean.toString(t.value()), operator);
+            return new PartitionTerm(name, PartitionLiteralKind.BOOLEAN, Boolean.toString(t.value()), operator);
         }
         if (v instanceof LiteralValue.DateValue t) {
-            return new PartitionTerm(name, LiteralKind.DATE, t.value(), operator);
+            return new PartitionTerm(name, PartitionLiteralKind.DATE, t.value(), operator);
         }
         if (v instanceof LiteralValue.TimestampValue t) {
-            return new PartitionTerm(name, LiteralKind.TIMESTAMP, t.value(), operator);
+            return new PartitionTerm(name, PartitionLiteralKind.TIMESTAMP, t.value(), operator);
         }
         if (v instanceof LiteralValue.UuidValue t) {
-            return new PartitionTerm(name, LiteralKind.UUID, t.value().toString(), operator);
+            return new PartitionTerm(name, PartitionLiteralKind.UUID, t.value().toString(), operator);
         }
         throw unsupported();
     }

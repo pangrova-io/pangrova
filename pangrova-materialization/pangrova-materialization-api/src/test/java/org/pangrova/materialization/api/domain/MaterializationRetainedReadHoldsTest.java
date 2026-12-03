@@ -8,7 +8,7 @@ import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.ConnectorIntervalEvidence;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.Owner;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission.PhysicalIdentity;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Scope;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
 import org.pangrova.materialization.api.enums.RefreshKind;
@@ -36,9 +36,9 @@ class MaterializationRetainedReadHoldsTest {
         var retained = new MaterializationRetainedReadHolds(scope, supplied);
         supplied.clear();
         assertThat(retained.selections()).containsExactlyElementsOf(members);
-        assertThat(retained.selection(Role.BEFORE).readRelationKey()).isEmpty();
-        assertThat(retained.selection(Role.TARGET).expectedPin(scope).pinOwner())
-                .isNotEqualTo(retained.selection(Role.BEFORE).expectedPin(scope).pinOwner());
+        assertThat(retained.selection(RetainedReadRole.BEFORE).readRelationKey()).isEmpty();
+        assertThat(retained.selection(RetainedReadRole.TARGET).expectedPin(scope).pinOwner())
+                .isNotEqualTo(retained.selection(RetainedReadRole.BEFORE).expectedPin(scope).pinOwner());
         assertThatThrownBy(() -> new MaterializationRetainedReadHolds(scope, members.subList(0, 2)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Incomplete");
         var oldAffected = scope(RefreshKind.INCREMENTAL_AFFECTED_KEY);
@@ -79,10 +79,10 @@ class MaterializationRetainedReadHoldsTest {
     void appendScopeAndModeCannotBeSubstitutedForSnapshots() {
         var scope = scope(RefreshKind.INCREMENTAL_APPEND_ONLY);
         var hold = new MaterializationRetainedReadHolds(scope, members(scope));
-        assertThat(hold.selection(Role.BEFORE).readRelationKey()).isEmpty();
-        var target = hold.selection(Role.TARGET);
-        var base = hold.selection(Role.BASE_PHYSICAL);
-        var before = hold.selection(Role.BEFORE);
+        assertThat(hold.selection(RetainedReadRole.BEFORE).readRelationKey()).isEmpty();
+        var target = hold.selection(RetainedReadRole.TARGET);
+        var base = hold.selection(RetainedReadRole.BASE_PHYSICAL);
+        var before = hold.selection(RetainedReadRole.BEFORE);
         var targetRead = new MaterializationReadScope.SnapshotMember(target.readRelationKey().orElseThrow(),
                 target.selectedSnapshot(), target.sourceIdentity(), DIGEST);
         var baseRead = new MaterializationReadScope.SnapshotMember(base.readRelationKey().orElseThrow(),
@@ -131,12 +131,12 @@ class MaterializationRetainedReadHoldsTest {
     private static List<Selection> members(Scope scope) {
         var identity = identity("file:/fixture/source");
         var base = identity("file:/fixture/base");
-        return List.of(member(scope, Role.TARGET, SOURCE, identity, 11),
-                member(scope, Role.BEFORE, SOURCE, identity, 10),
-                member(scope, Role.BASE_PHYSICAL, BASE_SOURCE, base, 12));
+        return List.of(member(scope, RetainedReadRole.TARGET, SOURCE, identity, 11),
+                member(scope, RetainedReadRole.BEFORE, SOURCE, identity, 10),
+                member(scope, RetainedReadRole.BASE_PHYSICAL, BASE_SOURCE, base, 12));
     }
 
-    private static Selection member(Scope scope, Role role, SourceRef source, PhysicalIdentity identity, long snapshot) {
+    private static Selection member(Scope scope, RetainedReadRole role, SourceRef source, PhysicalIdentity identity, long snapshot) {
         return new Selection(role, source, new SourceSnapshotRef("iceberg", "fixture-" + snapshot, DIGEST, DIGEST,
                 Instant.EPOCH, true), snapshot, "source-" + snapshot, identity,
                 scope.recordsRelationKey(role) ? Optional.of(source.catalog() + "." + source.schema() + "." + source.table())

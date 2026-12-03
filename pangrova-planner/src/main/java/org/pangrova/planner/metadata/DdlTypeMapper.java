@@ -1,5 +1,6 @@
 package org.pangrova.planner.metadata;
 
+import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.parser.api.enums.FileStorageMode;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
@@ -51,7 +52,7 @@ public final class DdlTypeMapper {
             properties.put(FileColumnDeclaration.COLUMN_PREFIX + name, "true");
             if (file.storage() == FileStorageMode.MANAGED) {
                 properties.put(FileColumnDeclaration.STORAGE_PREFIX + name,
-                        FileColumnDeclaration.StorageMode.MANAGED.name());
+                        FileColumnStorageMode.MANAGED.name());
             }
         }
         return Map.copyOf(properties);

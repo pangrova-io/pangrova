@@ -13,10 +13,10 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -91,7 +91,7 @@ class DatasetQualificationMigrationIntegrationTest extends ContainerTestBase {
             var definition = new Definition(key, selected.source(), relation.outputNames(),
                     Base64.getEncoder().encodeToString(physical), Sha256Digests.sha256Hex(physical),
                     now.plusSeconds(120), SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("legacy-v193")).id(),
-                    ReadStrategy.SNAPSHOT, catalogSha);
+                    TrainingDatasetReadStrategy.SNAPSHOT, catalogSha);
             var logical = logical(key, Map.of(selected.source().id(), selected.source().snapshot()),
                     relation, "SELECT id FROM lake.raw.a", now, definition.retentionUntil());
             var permissions = new ArrayList<>(relation.requireReadPermissions());
@@ -135,7 +135,7 @@ class DatasetQualificationMigrationIntegrationTest extends ContainerTestBase {
                     .isEqualTo(request);
             assertThat(lifecycle.snapshotQualifications().findQualification(context.tenantId(), request.readId())).isEmpty();
             assertThat(lifecycle.activateRead(request, now)).isTrue();
-            assertThat(lifecycle.findReadByExecution(request.readId()).orElseThrow().state()).isEqualTo(ReadState.ACTIVE);
+            assertThat(lifecycle.findReadByExecution(request.readId()).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.ACTIVE);
             lifecycle.retire(key, now);
             var expired = definition.retentionUntil().plusSeconds(1);
             assertThat(lifecycle.claimSourceReleases(key, expired)).isEmpty();
@@ -145,7 +145,7 @@ class DatasetQualificationMigrationIntegrationTest extends ContainerTestBase {
             assertThat(release.hold()).isEqualTo(hold);
             provider.unpinRetainedSnapshot("lake", "raw", "a", hold.source().snapshot(),
                     SnapshotPinOwner.fromId(hold.owner()), selected.identity());
-            assertThat(lifecycle.acknowledgeSourceRelease(release, expired).state()).isEqualTo(State.RETIRED);
+            assertThat(lifecycle.acknowledgeSourceRelease(release, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
             requireLegacyPurpose(db, request);
         }
     }

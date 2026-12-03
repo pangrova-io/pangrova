@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.connector.api.enums.LogicalRowIdOperation;
 import org.pangrova.connector.api.metadata.LogicalRowIdRange;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
@@ -28,7 +29,7 @@ final class JdbcLogicalRowIdentityAuthority {
 
     static LogicalRowIdRange reserve(Connection connection, SourceCatalogDeployment deployment,
             SourceSnapshot accepted, ExecutionAnchor owner, String writer, int sequence,
-            LogicalRowIdRange.Operation operation, long count) throws SQLException {
+            LogicalRowIdOperation operation, long count) throws SQLException {
         LogicalRowIdRange.requireWriter(writer, sequence);
         if (operation == null || count <= 0 || count > LogicalRowIdRange.MAX_RANGE_SIZE) {
             throw new IllegalArgumentException("Logical row identity reservation requires a bounded range");

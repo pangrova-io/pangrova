@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import com.google.protobuf.ByteString;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.LocationProviders;
@@ -161,7 +162,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         var recovered = recoverSlots(current);
         var recordedLate = recovered.stream().filter(recorded -> recorded.slot().uri().equals(late.uri()))
                 .findFirst().orElseThrow();
-        assertThat(recordedLate.state()).isEqualTo(CatalogWriteObjectReservation.State.ACKNOWLEDGED);
+        assertThat(recordedLate.state()).isEqualTo(CatalogWriteObjectState.ACKNOWLEDGED);
         assertThat(recordedLate.original()).contains(original);
         var proven = IcebergReservedFileIO.recoverAcknowledged(current, recordedLate.slot(), location, stores.get());
         assertThat(proven.version()).isEqualTo(original.versionId());
@@ -169,7 +170,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 .isEqualTo(proven);
         var recordedUnknown = recovered.stream().filter(recorded -> recorded.slot().uri().equals(unknown.uri()))
                 .findFirst().orElseThrow();
-        assertThat(recordedUnknown.state()).isEqualTo(CatalogWriteObjectReservation.State.STARTED);
+        assertThat(recordedUnknown.state()).isEqualTo(CatalogWriteObjectState.STARTED);
         assertThat(recordedUnknown.original()).isEmpty();
         assertThatThrownBy(() -> IcebergReservedFileIO.recoverAcknowledged(current, recordedUnknown.slot(),
                 location, stores.get())).hasMessageContaining("acknowledgement is unknown");

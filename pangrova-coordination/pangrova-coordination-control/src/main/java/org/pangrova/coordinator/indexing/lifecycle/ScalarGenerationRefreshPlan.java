@@ -1,5 +1,8 @@
 package org.pangrova.coordinator.indexing.lifecycle;
 
+import org.pangrova.coordinator.exception.ScalarPublicationMetadataInvalidException;
+import org.pangrova.persistence.indexing.api.enums.ScalarGenerationCoverageState;
+import org.pangrova.coordinator.enums.ScalarSourceObservation;
 import org.pangrova.connector.api.enums.SnapshotRelation;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -12,7 +15,6 @@ import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.build.DataFileInfo;
 import org.pangrova.persistence.indexing.api.metadata.IndexGenerationManifest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.ScalarGenerationCoverage;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -36,10 +38,10 @@ record ScalarGenerationRefreshPlan(ScalarSelectedSource target, List<DataFileInf
         var target = ScalarPublicationSource.capture(descriptor, accessors, selected);
         var active = store.findActiveIndexGeneration(descriptor.indexId()).orElse(null);
         var observation = ScalarPublicationSource.observe(descriptor, active, target);
-        if (observation == ScalarPublicationSource.Observation.UNQUALIFIED) {
+        if (observation == ScalarSourceObservation.UNQUALIFIED) {
             throw new GenerationSourceUnqualifiedException("Scalar replacement cannot inherit another source owner");
         }
-        if (observation != ScalarPublicationSource.Observation.QUALIFIED) {
+        if (observation != ScalarSourceObservation.QUALIFIED) {
             throw new IllegalStateException("Scalar replacement source owner evidence is unavailable");
         }
         var files = accessors.selectedScalarFiles(descriptor.catalogName(), selected);
@@ -93,7 +95,7 @@ record ScalarGenerationRefreshPlan(ScalarSelectedSource target, List<DataFileInf
         var oldFiles = byPath(accessors.selectedScalarFiles(descriptor.catalogName(), prior));
         var newFiles = byPath(files);
         var proof = store.inspectScalarGeneration(active);
-        if (proof.state() == ScalarGenerationCoverage.State.OBSERVATION_CHANGED) {
+        if (proof.state() == ScalarGenerationCoverageState.OBSERVATION_CHANGED) {
             throw new IllegalStateException("Scalar base publication changed during refresh");
         }
         var priorRows = oldFiles.values().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(

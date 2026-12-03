@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 
@@ -16,7 +17,7 @@ public record PaimonInitialSchema(String fingerprint, String objectUri, String j
 
     public PaimonInitialSchema {
         Objects.requireNonNull(json);
-        CatalogObjectScope.canonical(URI.create(objectUri).getScheme(), objectUri);
+        StorageObjectScope.canonical(URI.create(objectUri).getScheme(), objectUri);
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
         if (!Sha256Digests.isSha256Hex(fingerprint) || bytes.length == 0 || bytes.length > MAX_BYTES
                 || !Sha256Digests.equalSha256(sha256, Sha256Digests.sha256Hex(bytes))) {

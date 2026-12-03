@@ -1,5 +1,6 @@
 package org.pangrova.filesystem.s3.blob;
 
+import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
@@ -42,7 +43,7 @@ class S3ManagedMultipartHttpTest {
             assertThat(fixture.admitted).hasValue(9L * MIB);
             assertThat(fixture.opened).isNotNull();
             assertThat(fixture.resolutions).containsExactly(new ManagedBlobStorage.MultipartResolution(fixture.opened,
-                    ManagedBlobStorage.MultipartDisposition.OWN_COMPLETED, "authored-version"));
+                    ManagedMultipartDisposition.OWN_COMPLETED, "authored-version"));
             assertThat(fixture.complete).isEqualTo(1);
             assertThat(fixture.abort).isZero();
         }
@@ -59,7 +60,7 @@ class S3ManagedMultipartHttpTest {
             assertThat(fixture.abort).isEqualTo(1);
             assertThat(fixture.list).isEqualTo(1);
             assertThat(fixture.resolutions).containsExactly(new ManagedBlobStorage.MultipartResolution(fixture.opened,
-                    ManagedBlobStorage.MultipartDisposition.ABORTED, null));
+                    ManagedMultipartDisposition.ABORTED, null));
         }
     }
 
@@ -70,7 +71,7 @@ class S3ManagedMultipartHttpTest {
             fixture.storage.publishMultipart(fixture.object, fixture.draft, fixture.admitted::addAndGet, fixture);
             assertThat(fixture.abort).isEqualTo(1);
             assertThat(fixture.resolutions).containsExactly(new ManagedBlobStorage.MultipartResolution(fixture.opened,
-                    ManagedBlobStorage.MultipartDisposition.EXISTING, null));
+                    ManagedMultipartDisposition.EXISTING, null));
         }
     }
 
@@ -102,7 +103,7 @@ class S3ManagedMultipartHttpTest {
             assertThat(fixture.abort).isEqualTo(1);
             assertThat(fixture.list).isEqualTo(1);
             assertThat(fixture.resolutions).containsExactly(new ManagedBlobStorage.MultipartResolution(fixture.opened,
-                    ManagedBlobStorage.MultipartDisposition.ABORTED, null));
+                    ManagedMultipartDisposition.ABORTED, null));
         }
     }
 
@@ -116,7 +117,7 @@ class S3ManagedMultipartHttpTest {
             assertThat(fixture.complete).isZero();
             assertThat(fixture.abort).isEqualTo(1);
             assertThat(fixture.resolutions).containsExactly(new ManagedBlobStorage.MultipartResolution(fixture.opened,
-                    ManagedBlobStorage.MultipartDisposition.ABORTED, null));
+                    ManagedMultipartDisposition.ABORTED, null));
         }
     }
 

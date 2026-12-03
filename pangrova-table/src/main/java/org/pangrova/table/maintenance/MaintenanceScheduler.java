@@ -1,9 +1,11 @@
 package org.pangrova.table.maintenance;
 
+import org.pangrova.table.maintenance.enums.TriggerPriority;
+
 import org.pangrova.table.api.maintenance.CompactionResult;
 import org.pangrova.table.api.maintenance.MaintenanceStatus;
 import org.pangrova.table.api.maintenance.MaintenanceTableSource;
-import org.pangrova.table.api.maintenance.ScheduledMaintenanceOutcome;
+import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.table.api.maintenance.TableMaintenance;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
@@ -284,7 +286,7 @@ public class MaintenanceScheduler implements AutoCloseable {
                 CompletableFuture<CompactionResult> compaction =
                         maintenance.compactAsync(task.tableName());
                 issued = compaction;
-                awaited = compaction.thenApply(ScheduledMaintenanceOutcome::forCompaction);
+                awaited = compaction.thenApply(result -> ScheduledMaintenanceOutcome.forCompaction(result.outcome()));
             }
             ScheduledMaintenanceOutcome outcome = awaited
                 .orTimeout(config.taskTimeout().toMillis(), TimeUnit.MILLISECONDS)

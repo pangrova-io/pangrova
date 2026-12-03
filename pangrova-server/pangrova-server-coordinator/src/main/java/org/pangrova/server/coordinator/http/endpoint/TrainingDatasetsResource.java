@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.DELETE;
@@ -18,7 +19,7 @@ import jakarta.ws.rs.core.Response;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
@@ -127,8 +128,8 @@ public final class TrainingDatasetsResource {
         var key = key(session, catalog, schema, name, version);
         String manifestSha = request.path("manifestSha256").asText();
         var selected = reads.describe(key, session);
-        if (selected.definition().strategy() != TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT
-                || selected.state() != State.PUBLISHED
+        if (selected.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || selected.state() != TrainingDatasetState.PUBLISHED
                 || !selected.definition().retentionUntil().isAfter(clock.instant())
                 || !selected.readManifestSha256().filter(manifestSha::equals).isPresent()) {
             throw new WebApplicationException("Dataset snapshot version is not readable", Response.Status.CONFLICT);
@@ -148,8 +149,9 @@ public final class TrainingDatasetsResource {
     private void requireReadableVersion(TrainingDatasetReadService.Range range, QuerySession session) {
         var version = reads.describe(key(session, range.catalog(), range.schema(), range.name(), range.version()),
                 session);
-        if (version.definition().strategy() != TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED
-                || version.state() != State.PUBLISHED || !version.definition().retentionUntil().isAfter(clock.instant())
+        if (version.definition().strategy() != TrainingDatasetReadStrategy.MATERIALIZED
+                || version.state() != TrainingDatasetState.PUBLISHED
+                    || !version.definition().retentionUntil().isAfter(clock.instant())
                 || !version.published().orElseThrow().manifestSha256().equals(range.manifestSha256())) {
             throw new WebApplicationException("Training Dataset version is not readable", Response.Status.CONFLICT);
         }
@@ -223,7 +225,7 @@ public final class TrainingDatasetsResource {
         var id = def.key().id();
         var published = version.published().orElse(null);
         var job = version.export().orElse(null);
-        boolean reference = def.strategy() == TrainingDatasetLifecycleStore.ReadStrategy.SNAPSHOT;
+        boolean reference = def.strategy() == TrainingDatasetReadStrategy.SNAPSHOT;
         return new VersionMetadata(id.catalogName(), id.schemaName(), id.datasetName(), def.key().version(),
                 version.state().name(), job == null ? null : job.generation(),
                 version.readManifestSha256().orElse(null), def.outputSchemaSha256(), def.columns(),

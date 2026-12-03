@@ -1,5 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.file.api.enums.StageTransferKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -221,7 +222,7 @@ final class JdbcStageExactPublicationRows {
                         rows.getString(3), rows.getString(4), rows.getLong(5));
                 var reservation = new StageExactPublication.Reservation(id, receipt,
                         StageExactPublication.publicationPath(id, receipt), target,
-                        StageExactPublication.TransferKind.valueOf(rows.getString(6)));
+                        StageTransferKind.valueOf(rows.getString(6)));
                 if (rows.next()) throw denied();
                 JdbcStageOriginalReceipts.requireActive(connection, reservation, nonce, issued);
                 return Optional.of(new JoinedCandidate(id, selected(connection, manifest, reservation)));

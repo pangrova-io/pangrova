@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.RetainedReadHoldState;
 import org.pangrova.execution.api.stage.MaterializationReadScope;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Table;
@@ -12,7 +13,7 @@ import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Selection;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.refresh.RefreshContext;
@@ -68,12 +69,12 @@ final class FullRetainedReadFixture {
                             Optional.empty(), command), List.of());
             var pin = drain.acquireFull(fixture, full, provider, SOURCE, observed, fixture.selected("raw", "events"));
             var hold = new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow();
-            assertThat(hold.states()).containsExactlyEntriesOf(Map.of(Role.TARGET,
+            assertThat(hold.states()).containsExactlyEntriesOf(Map.of(RetainedReadRole.TARGET,
                     mode == MaterializationRuntimeQualification.ALLOCATION_UNKNOWN
-                            ? MaterializationRetainedReadHoldStore.State.ACQUIRING
-                            : MaterializationRetainedReadHoldStore.State.HELD));
+                            ? RetainedReadHoldState.ACQUIRING
+                            : RetainedReadHoldState.HELD));
             assertThat(hold.reservation().scope().base()).isEmpty();
-            var original = hold.reservation().selection(Role.TARGET);
+            var original = hold.reservation().selection(RetainedReadRole.TARGET);
             requireCanonicalScope(db, original);
             long snapshot = original.selectedSnapshot();
             sourceTable.refresh();
@@ -87,7 +88,7 @@ final class FullRetainedReadFixture {
                                 MaterializationEventType.ATTEMPT_FAILED, header.id()));
                 drain.finishUnknownAllocation();
                 org.assertj.core.api.Assertions.assertThatThrownBy(
-                        () -> new JdbcMaterializationRetainedReadReleases(db).begin(id, Role.TARGET))
+                        () -> new JdbcMaterializationRetainedReadReleases(db).begin(id, RetainedReadRole.TARGET))
                         .hasMessageContaining("begin retained read release");
                 sourceTable.refresh();
                 assertThat(sourceTable.refs()).containsKey(originalTag);
@@ -120,7 +121,7 @@ final class FullRetainedReadFixture {
 
             // Lose the actual official JDBC-catalog CAS acknowledgement before confirmation.
             var releaseStore = new JdbcMaterializationRetainedReadReleases(db);
-            var release = releaseStore.begin(id, Role.TARGET);
+            var release = releaseStore.begin(id, RetainedReadRole.TARGET);
             assertThat(release.confirmed()).isFalse();
             assertThat(provider.releaseRetainedRead(release.request()).matches(release.request())).isTrue();
             sourceTable.refresh();
@@ -130,10 +131,10 @@ final class FullRetainedReadFixture {
                     """)).isZero();
             var recovered = new CoordinatorRetainedReadRelease(fixture.registry(),
                     new JdbcMaterializationRetainedReadReleases(db));
-            var confirmed = recovered.release(id, Role.TARGET);
+            var confirmed = recovered.release(id, RetainedReadRole.TARGET);
             assertThat(confirmed.confirmed()).isTrue();
             assertThat(confirmed.id()).isEqualTo(release.id());
-            assertThat(recovered.release(id, Role.TARGET)).isEqualTo(confirmed);
+            assertThat(recovered.release(id, RetainedReadRole.TARGET)).isEqualTo(confirmed);
             assertThat(count(db, id, """
                     SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?
                     """)).isOne();
@@ -174,7 +175,7 @@ final class FullRetainedReadFixture {
                 + " WHERE attempt_id=? AND scope_kind IS NULL AND task_count=0")).isOne();
         var releases = new JdbcMaterializationRetainedReadReleases(db);
         assertThat(releases.pendingAfter(Optional.empty(), 1)).isEmpty();
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> releases.begin(id, Role.TARGET))
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> releases.begin(id, RetainedReadRole.TARGET))
                 .hasMessageContaining("begin retained read release").rootCause()
                 .hasMessageContaining("original allocation-only drain");
         assertThat(new JdbcMaterializationRetainedReadHolds(db).find(id).orElseThrow()).isEqualTo(hold);

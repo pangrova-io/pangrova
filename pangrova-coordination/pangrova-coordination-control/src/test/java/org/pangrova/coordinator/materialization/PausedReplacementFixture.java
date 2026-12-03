@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -79,7 +81,7 @@ final class PausedReplacementFixture {
             AtomicPauseFixture.verify(previous, old);
         }
         var header = repository.findObject(old.object()).orElseThrow();
-        var pause = AtomicPauseFixture.command(header, SchedulingPauseCommand.Action.SUSPEND);
+        var pause = AtomicPauseFixture.command(header, SchedulePauseAction.SUSPEND);
         repository.controlSchedule(pause);
         var suspended = repository.findObject(old.object()).orElseThrow();
 
@@ -100,7 +102,7 @@ final class PausedReplacementFixture {
             var newLag = new TargetLag(Duration.ofMinutes(10));
             var replacement = new DefinitionChange.Replace(
                     AffectedKeyInsertReadFenceIntegrationTest.definitionIntent(pending, definition, Optional.of(newLag),
-                            AttemptCommandIntent.DefinitionOperation.CREATE_OR_REPLACE));
+                            MaterializationDefinitionOperation.CREATE_OR_REPLACE));
             if (mode == MaterializationRuntimeQualification.PAUSED_REPLACEMENT_DIRECT) {
                 var beforeSchedule = repository.findSchedule(header.id()).orElseThrow();
                 var failing = new JdbcMaterializationRepository(JdbcMutationFault.afterMutation(fixture.db(),
@@ -293,7 +295,7 @@ final class PausedReplacementFixture {
 
     private static void resume(JdbcMaterializationRepository repo, Generation current) {
         var header = repo.findObject(current.object()).orElseThrow();
-        repo.controlSchedule(AtomicPauseFixture.command(header, SchedulingPauseCommand.Action.RESUME));
+        repo.controlSchedule(AtomicPauseFixture.command(header, SchedulePauseAction.RESUME));
     }
 
     private static void verifyHead(JdbcMaterializationRepository repo,

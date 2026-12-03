@@ -12,9 +12,9 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactRec
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -224,7 +224,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 "s3://warehouse/source", "schema-fingerprint"), List.of("label"),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
                 now.plusSeconds(60), "fixture-pin",
-                org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy.MATERIALIZED, SHA);
+                org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED, SHA);
         String definitionJson = """
                 {"source_snapshots":{"lake.raw.source":"42"},"source_query":"SELECT label FROM lake.raw.source",
                  "schema":{"label":"BIGINT"},
@@ -259,7 +259,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 0, 1, 1, GenerationPageKind.RELATIONAL_PARTITION, List.of(), List.of(), 1));
         assertThat(lifecycle.bindExport(key, request, job, dispatch, pages,
                 Base64.getEncoder().encodeToString(binding.getStorageAuthority().toByteArray()), now).state())
-                .isEqualTo(State.PUBLISHING);
+                .isEqualTo(TrainingDatasetState.PUBLISHING);
         try (var executions = new CoordinatorGenerationExecutionFixtures(ds)) {
             var anchor = executions.takeOwnership(id.tenantId(), job.jobId(), "dispatcher", 1);
             var lease = jobs.claimNextPage(id.tenantId(), job.jobId(), anchor, 1,
@@ -323,7 +323,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 for (var receipt : receipts) {
                     assertThat(lifecycle.recordArtifactReclaimed(key, receipt, now.plusSeconds(61))).isTrue();
                 }
-                assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRING);
+                assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRING);
                 return;
             }
             assertThat(jobs.loadCompleteOutputs(job.tenantId(), job.jobId())).containsExactlyElementsOf(expected);
@@ -362,7 +362,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     assertThat(receipts).singleElement().satisfies(receipt ->
                             assertThat(receipt.exactRevision()).isEqualTo(expected.get(0).exactRevision()));
                     assertThat(lifecycle.recordArtifactReclaimed(key, receipts.get(0), now.plusSeconds(61))).isTrue();
-                    assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
+                    assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRED);
                 } else {
                     retireCohort(lifecycle, key, job, executions, now);
                     verifyHistoricalReclaim(ds, lifecycle, key, manifest, now.plusSeconds(61));
@@ -393,7 +393,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                             new TabularExportManifestCodec.ObjectRange(expected.get(1), 0, 2));
             assertThat(lifecycle.publicationCandidates(10, now)).contains(key);
             var published = publishWithConcurrentMetadataPolls(ds, lifecycle, key, manifest, intent, expected);
-            assertThat(published.state()).isEqualTo(State.PUBLISHED);
+            assertThat(published.state()).isEqualTo(TrainingDatasetState.PUBLISHED);
             assertThat(published.published().orElseThrow().schemaSha256())
                     .isEqualTo(definition.outputSchemaSha256()).isNotEqualTo(manifest.schemaSha256());
             var indexed = lifecycle.indexedPage(key, manifest, intent, 2, 7, 16, 2, Instant.now());
@@ -438,7 +438,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(61))).isEmpty();
             executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
             var released = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
-            assertThat(lifecycle.find(key).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
+            assertThat(lifecycle.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.RELEASING);
             try (var c = ds.getConnection(); var query = c.createStatement(); var rows = query.executeQuery(
                     "SELECT state FROM tabular_export_generations WHERE tenant_id='training-tenant'")) {
                 assertThat(rows.next()).isTrue();
@@ -474,12 +474,12 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(lifecycle.recordArtifactReclaimed(key, new ArtifactReclaim(output.jobId(), output.pageId(),
                     output.objectId(), output.uri(), output.sizeBytes(), output.checksumSha256(), "wrong-version"),
                     now.plusSeconds(61))).isFalse();
-            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRING);
+            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRING);
             // Simulates the exact provider's deletion/absence ACK; separate S3 SDK fixture tests the actual mutation.
             assertThat(lifecycle.recordArtifactReclaimed(key, output, now.plusSeconds(61))).isTrue();
-            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRING);
+            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRING);
             assertThat(lifecycle.recordArtifactReclaimed(key, reclaims.get(1), now.plusSeconds(61))).isTrue();
-            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(State.RETIRED);
+            assertThat(lifecycle.finishRetirement(key, now.plusSeconds(61)).state()).isEqualTo(TrainingDatasetState.RETIRED);
             assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61), Optional.empty())).isEmpty();
         }
     }
@@ -518,14 +518,14 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         assertThat(restarted.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEqualTo(page);
         assertThat(restarted.recordArtifactReclaimed(key, page.get(0), expired)).isTrue();
         assertThat(restarted.recordArtifactReclaimed(key, page.get(0), expired)).isTrue();
-        assertThat(restarted.finishRetirement(key, expired).state()).isEqualTo(State.RETIRED);
+        assertThat(restarted.finishRetirement(key, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
     }
 
     private static TrainingDatasetLifecycleStore.Version publishWithConcurrentMetadataPolls(
             DataSource source, TrainingDatasetLifecycleStore lifecycle, Key key, GenerationManifest manifest,
             Intent intent, List<GenerationOutput> expected) throws Exception {
         var before = lifecycle.find(key).orElseThrow();
-        assertThat(before.state()).isEqualTo(State.PUBLISHING);
+        assertThat(before.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
         org.pangrova.server.coordinator.http.endpoint.DatasetPublicationMetadataOracle.verify(before, manifest);
         // The old complete-output reader enforced the successful-pages barrier.
         // A consistency failure must still reject publication before admitting receipts.

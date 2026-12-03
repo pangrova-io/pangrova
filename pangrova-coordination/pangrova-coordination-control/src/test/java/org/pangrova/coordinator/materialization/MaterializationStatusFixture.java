@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
@@ -35,7 +36,7 @@ final class MaterializationStatusFixture {
             MaterializationObject header, DynamicRbacAccessControl access) {
         SuspendedPublicationFixture.grantLogical(fixture, header.definer().name(), header.id().name().parts());
         var repository = new JdbcMaterializationRepository(fixture.db());
-        var pause = AtomicPauseFixture.command(header, SchedulingPauseCommand.Action.SUSPEND);
+        var pause = AtomicPauseFixture.command(header, SchedulePauseAction.SUSPEND);
         assertThatThrownBy(() -> repository.controlSchedule(pause)).isInstanceOf(MaterializationException.class);
         assertThat(repository.findCommand(header.id().tenant(), pause.commandId())).isEmpty();
         assertThat(repository.claimDueSchedule("unpublished", Duration.ofMinutes(1))).isEmpty();

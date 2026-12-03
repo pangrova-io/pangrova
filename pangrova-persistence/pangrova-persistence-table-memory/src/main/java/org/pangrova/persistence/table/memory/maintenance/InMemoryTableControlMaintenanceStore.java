@@ -1,5 +1,6 @@
 package org.pangrova.persistence.table.memory.maintenance;
 
+import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.exception.TableControlException;
@@ -52,14 +53,14 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
 
     @Override
     public MaintenanceRunTransition.Settlement applyTerminalTransition(MaintenanceRunTransition transition) {
-        AtomicReference<MaintenanceRunTransition.Disposition> disposition = new AtomicReference<>();
+        AtomicReference<MaintenanceRunDisposition> disposition = new AtomicReference<>();
         TableMaintenanceRun settled = runs.compute(transition.expected().runId(), (id, current) -> {
             if (transition.expected().equals(current)) {
-                disposition.set(MaintenanceRunTransition.Disposition.APPLIED);
+                disposition.set(MaintenanceRunDisposition.APPLIED);
                 return transition.terminal();
             }
             if (transition.matchesReplay(current)) {
-                disposition.set(MaintenanceRunTransition.Disposition.REPLAYED);
+                disposition.set(MaintenanceRunDisposition.REPLAYED);
                 return current;
             }
             throw TableControlException.staleWrite("Maintenance run admission or terminal receipt differs: " + id);

@@ -6,7 +6,7 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.client.http.FileVersion;
+import org.pangrova.client.http.file.FileVersion;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;

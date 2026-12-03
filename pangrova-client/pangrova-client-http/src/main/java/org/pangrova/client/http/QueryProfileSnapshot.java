@@ -1,7 +1,7 @@
 package org.pangrova.client.http;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import org.pangrova.client.http.QueryDiagnosticsClient.ProfileSource;
+import org.pangrova.client.http.enums.QueryProfileSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -20,7 +20,7 @@ public final class QueryProfileSnapshot {
             "outputBytes", "shuffleReadBytes", "shuffleWriteBytes");
 
     private final String queryId;
-    private final ProfileSource source;
+    private final QueryProfileSource source;
     private final boolean success;
     private final boolean telemetryAvailable;
     private final Timing timing;
@@ -28,7 +28,7 @@ public final class QueryProfileSnapshot {
     private final List<Map<String, Object>> taskAttempts;
     private final Map<String, Object> document;
 
-    QueryProfileSnapshot(JsonNode node, String expectedId, ProfileSource source) {
+    QueryProfileSnapshot(JsonNode node, String expectedId, QueryProfileSource source) {
         requireFields(node, FIELDS);
         if (!node.get("queryId").isTextual() || !expectedId.equals(node.get("queryId").textValue())
                 || !node.get("success").isBoolean() || !node.get("telemetryAvailable").isBoolean()
@@ -61,7 +61,7 @@ public final class QueryProfileSnapshot {
     public String queryId() { return queryId; }
 
     /** The diagnostic source selected by the caller, not a result or route grant. */
-    public ProfileSource source() { return source; }
+    public QueryProfileSource source() { return source; }
 
     /** Whether the recorded audit outcome succeeded. */
     public boolean success() { return success; }

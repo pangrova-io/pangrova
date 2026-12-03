@@ -16,7 +16,7 @@ import org.pangrova.coordinator.query.execution.MaterializationSchedulerOracle;
 import org.pangrova.execution.api.stage.MaterializationReadScope.AppendMember;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
-import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Role;
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
@@ -108,13 +108,13 @@ final class AppendRetainedReadFixture {
                     "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
             var pins = drain.acquireInterval(fixture, next, published, List.of(
                     new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            Role.TARGET, SOURCE, observed, targetSelected),
+                            RetainedReadRole.TARGET, SOURCE, observed, targetSelected),
                     new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            Role.BEFORE, SOURCE, before, beforeSelected),
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(Role.BASE_PHYSICAL, baseSource,
+                            RetainedReadRole.BEFORE, SOURCE, before, beforeSelected),
+                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(RetainedReadRole.BASE_PHYSICAL, baseSource,
                             baseObserved, baseSelected)));
-            var change = provider.changeSet(pins.get(Role.BEFORE), pins.get(Role.TARGET), ChangeSetMode.APPEND_ONLY);
-            var proof = provider.verify(pins.get(Role.BEFORE), pins.get(Role.TARGET), change);
+            var change = provider.changeSet(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET), ChangeSetMode.APPEND_ONLY);
+            var proof = provider.verify(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET), change);
             assertThat(proof.complete()).isTrue();
             verifyRows(input);
 
@@ -128,8 +128,8 @@ final class AppendRetainedReadFixture {
                     next.attempt().sourceVector(), context.destination(), Map.of(SOURCE, change), Optional.of(proof),
                     CoordinatorMaterializationPlanner.partitionAlignment(original)));
             strategy.verify(plan, proof);
-            var baseRead = new MaterializationAdmissionEvidence.BaseRead(published, pins.get(Role.BASE_PHYSICAL),
-                    pins.get(Role.BEFORE));
+            var baseRead = new MaterializationAdmissionEvidence.BaseRead(published, pins.get(RetainedReadRole.BASE_PHYSICAL),
+                    pins.get(RetainedReadRole.BEFORE));
 
             // Current tables advance after original holds. Neither later snapshot is part of the admitted read.
             var included = new ArrayList<String>();
@@ -150,7 +150,7 @@ final class AppendRetainedReadFixture {
 
             var allocated = RetainedMaterializationSchedulerFixture.interval(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, next, context.definition(), plan,
-                            provider, pins.get(Role.TARGET), context.admissions()), baseRead,
+                            provider, pins.get(RetainedReadRole.TARGET), context.admissions()), baseRead,
                     fixture.authority(physical), included, excluded, result -> {
                         verifyScope(result, fixture, input, key, physical, context.destination(), plan.canonicalSql(),
                                 beforeSelected.sourceIdentity(), targetSelected.sourceIdentity());

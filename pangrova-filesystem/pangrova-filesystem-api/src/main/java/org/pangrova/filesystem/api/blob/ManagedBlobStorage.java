@@ -1,5 +1,7 @@
 package org.pangrova.filesystem.api.blob;
 
+import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
+import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.function.LongConsumer;
@@ -27,17 +29,15 @@ public interface ManagedBlobStorage extends BlobStorage {
         @Override public String toString() { return "ManagedMultipartHandle[redacted]"; }
     }
 
-    /** ABORTED closes only the incomplete upload ID; it never asserts object absence or deletion. */
-    enum MultipartDisposition { OWN_COMPLETED, EXISTING, ABORTED }
-
     /** An exact provider resolution; only an original successful write may identify its authored version. */
-    record MultipartResolution(MultipartHandle handle, MultipartDisposition disposition, String authoredVersion) {
+    record MultipartResolution(MultipartHandle handle, ManagedMultipartDisposition disposition, String
+            authoredVersion) {
         private static final int MAX_VERSION_CHARS = 4096;
 
         public MultipartResolution {
             java.util.Objects.requireNonNull(handle);
             java.util.Objects.requireNonNull(disposition);
-            if (authoredVersion != null && (disposition != MultipartDisposition.OWN_COMPLETED
+            if (authoredVersion != null && (disposition != ManagedMultipartDisposition.OWN_COMPLETED
                     || authoredVersion.isBlank() || authoredVersion.length() > MAX_VERSION_CHARS
                     || "null".equals(authoredVersion)
                     || authoredVersion.codePoints().anyMatch(Character::isISOControl))) {
@@ -76,10 +76,8 @@ public interface ManagedBlobStorage extends BlobStorage {
     /** Verifies an empty object without attempting an empty payload range. */
     void verifyEmptyPublication(BlobObjectId object) throws IOException;
 
-    enum PublicationPresence { PRESENT, ABSENT }
-
     /** Exact metadata probe; only a provider-definitive absence may permit replay, never a timeout or denial. */
-    default PublicationPresence probePublication(BlobObjectId object) throws IOException {
+    default ManagedPublicationPresence probePublication(BlobObjectId object) throws IOException {
         throw new UnsupportedOperationException("Managed publication probe is not qualified for this provider");
     }
 

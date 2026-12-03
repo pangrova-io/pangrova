@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.connector.api.enums.LogicalRowIdOperation;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.LogicalRowIdRange;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -158,7 +159,7 @@ class JdbcLogicalRowIdentityAuthorityTest {
         var base = authority.load(key).orElseThrow();
         assertThat(authority.retainedLogicalRowIdentity(base)).isEmpty();
         assertThatThrownBy(() -> authority.reserveLogicalRowIds(base, "query", "stage:1:partition:0:plan:0", 0,
-                LogicalRowIdRange.Operation.APPEND, 10)).isInstanceOf(IllegalStateException.class);
+                LogicalRowIdOperation.APPEND, 10)).isInstanceOf(IllegalStateException.class);
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("INSERT INTO managed_source_logical_row_epochs VALUES ('rowids','" + inc
                     + "','tenant','table-id',1,1,'" + fingerprint
@@ -174,9 +175,9 @@ class JdbcLogicalRowIdentityAuthorityTest {
         LogicalRowIdRange right;
         try {
             var leftFuture = executor.submit(() -> authority.reserveLogicalRowIds(base, "query", leftWriter, 0,
-                    LogicalRowIdRange.Operation.APPEND, 10));
+                    LogicalRowIdOperation.APPEND, 10));
             var rightFuture = executor.submit(() -> authority.reserveLogicalRowIds(base, "query", rightWriter, 0,
-                    LogicalRowIdRange.Operation.MERGE_INSERT, 20));
+                    LogicalRowIdOperation.MERGE_INSERT, 20));
             left = leftFuture.get(10, TimeUnit.SECONDS);
             right = rightFuture.get(10, TimeUnit.SECONDS);
         } finally {
@@ -186,23 +187,23 @@ class JdbcLogicalRowIdentityAuthorityTest {
         assertThat(left.endExclusive() <= right.firstId() || right.endExclusive() <= left.firstId()).isTrue();
         assertThat(Math.min(left.firstId(), right.firstId())).isEqualTo(3);
         assertThat(authority.reserveLogicalRowIds(base, "query", leftWriter, 0,
-                LogicalRowIdRange.Operation.APPEND, 10)).isEqualTo(left);
+                LogicalRowIdOperation.APPEND, 10)).isEqualTo(left);
         assertThatThrownBy(() -> authority.reserveLogicalRowIds(base, "query", leftWriter, 0,
-                LogicalRowIdRange.Operation.APPEND, 11)).isInstanceOf(IllegalStateException.class);
+                LogicalRowIdOperation.APPEND, 11)).isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> authority.reserveLogicalRowIds(base, "query", leftWriter, 2,
-                LogicalRowIdRange.Operation.APPEND, 10)).isInstanceOf(IllegalStateException.class);
+                LogicalRowIdOperation.APPEND, 10)).isInstanceOf(IllegalStateException.class);
         assertThat(authority.reserveLogicalRowIds(base, "query", leftWriter, 1,
-                LogicalRowIdRange.Operation.APPEND, 4).firstId()).isEqualTo(33);
+                LogicalRowIdOperation.APPEND, 4).firstId()).isEqualTo(33);
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("UPDATE managed_source_logical_row_epochs SET next_row_id=9223372036854775806");
         }
         assertThatThrownBy(() -> authority.reserveLogicalRowIds(base, "query", leftWriter, 2,
-                LogicalRowIdRange.Operation.APPEND, 10)).isInstanceOf(IllegalStateException.class);
+                LogicalRowIdOperation.APPEND, 10)).isInstanceOf(IllegalStateException.class);
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("UPDATE execution_anchor SET fencing_token=2 WHERE execution_id='query'");
         }
         assertThatThrownBy(() -> authority.reserveLogicalRowIds(base, "query", leftWriter, 0,
-                LogicalRowIdRange.Operation.APPEND, 10)).isInstanceOf(RuntimeException.class);
+                LogicalRowIdOperation.APPEND, 10)).isInstanceOf(RuntimeException.class);
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("UPDATE managed_source_heads SET revision=3,visible_version=2,row_count=3");
         }

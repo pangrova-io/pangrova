@@ -1,5 +1,7 @@
 package org.pangrova.table.maintenance;
 
+import org.pangrova.table.maintenance.enums.TriggerPriority;
+
 import java.time.Instant;
 
 /**

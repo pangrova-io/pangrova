@@ -3,7 +3,7 @@ package org.pangrova.client.http;
 import org.pangrova.common.client.stage.StageImportSource;
 import org.pangrova.common.client.stage.StageImportSourcePage;
 import org.pangrova.common.client.stage.StageImportStatus;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
 
 import java.util.Iterator;
 import java.util.List;

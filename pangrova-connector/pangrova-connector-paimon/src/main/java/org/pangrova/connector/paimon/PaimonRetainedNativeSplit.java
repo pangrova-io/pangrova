@@ -17,7 +17,7 @@ import org.pangrova.connector.paimon.handle.PaimonPhysicalFile;
 import org.pangrova.connector.paimon.handle.PaimonSplit;
 import org.pangrova.connector.paimon.scan.PaimonPartitionExtractor;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
-import org.pangrova.protocol.catalog.CatalogObjectScope;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -63,7 +63,7 @@ final class PaimonRetainedNativeSplit {
             throw new IllegalArgumentException("Native Paimon candidate differs from its retained catalog authority");
         }
         // Membership was admitted with the exact table root, not this catalog's current warehouse HEAD.
-        CatalogObjectScope.object(URI.create(root.scope().tableRoot()).getScheme(),
+        StorageObjectScope.object(URI.create(root.scope().tableRoot()).getScheme(),
                 declaration.properties().get("warehouse"), root.scope().tableRoot());
         return CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
                 .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())

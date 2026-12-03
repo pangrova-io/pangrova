@@ -1,5 +1,6 @@
 package org.pangrova.persistence.table.postgresql.maintenance;
 
+import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.enums.OwnershipMode;
@@ -48,11 +49,11 @@ final class JdbcMaintenanceRunContract {
         assertThat(new JdbcTableControlMaintenanceStore(source).listRuns(run.tableId(), 10)).containsExactly(run);
         var intended = success(run, NOW.plusSeconds(2));
         var applied = store.applyTerminalTransition(intended);
-        assertThat(applied.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.APPLIED);
+        assertThat(applied.disposition()).isEqualTo(MaintenanceRunDisposition.APPLIED);
         assertThat(applied.run()).isEqualTo(intended.terminal());
         var restarted = new JdbcTableControlMaintenanceStore(source);
         var replay = restarted.applyTerminalTransition(success(run, NOW.plusSeconds(3)));
-        assertThat(replay.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.REPLAYED);
+        assertThat(replay.disposition()).isEqualTo(MaintenanceRunDisposition.REPLAYED);
         assertThat(replay.run()).isEqualTo(applied.run());
         assertThat(replay.run().details()).containsEntry("admission", "original");
         assertThatThrownBy(() -> restarted.applyTerminalTransition(failure(run))).isInstanceOf(TableControlException.class);
@@ -90,7 +91,7 @@ final class JdbcMaintenanceRunContract {
         var intended = success(run, NOW.plusSeconds(1));
         var uncertain = new JdbcTableControlMaintenanceStore(commitFailure(source, true));
         var recovered = uncertain.applyTerminalTransition(intended);
-        assertThat(recovered.disposition()).isEqualTo(MaintenanceRunTransition.Disposition.REPLAYED);
+        assertThat(recovered.disposition()).isEqualTo(MaintenanceRunDisposition.REPLAYED);
         assertThat(recovered.run()).isEqualTo(intended.terminal());
         assertThat(ordinary.listRuns(run.tableId(), 10)).containsExactly(intended.terminal());
         // Failure before COMMIT must not result in a second mutation or an invented receipt.
@@ -106,7 +107,7 @@ final class JdbcMaintenanceRunContract {
             MaintenanceRunTransition transition) throws Exception {
         if (!gate.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("Test start was not signalled");
         try {
-            return store.applyTerminalTransition(transition).disposition() == MaintenanceRunTransition.Disposition.APPLIED;
+            return store.applyTerminalTransition(transition).disposition() == MaintenanceRunDisposition.APPLIED;
         } catch (TableControlException rejected) {
             return false;
         }

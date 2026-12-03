@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.SchedulePauseAction;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Duration;
@@ -32,8 +33,8 @@ final class AtomicPauseFixture {
         var right = new JdbcMaterializationRepository(fixture.db());
         var active = left.findStatus(published.object()).orElseThrow();
         var object = active.object();
-        var pause = command(object, SchedulingPauseCommand.Action.SUSPEND);
-        var resume = command(object, SchedulingPauseCommand.Action.RESUME);
+        var pause = command(object, SchedulePauseAction.SUSPEND);
+        var resume = command(object, SchedulePauseAction.RESUME);
         left.updateSchedule(active.schedule().defer(Instant.now().minusSeconds(1)), active.schedule().version());
         var claimed = left.claimDueSchedule("previous-scheduler", Duration.ofMinutes(1)).orElseThrow();
         assertThat(claimed.object()).isEqualTo(published.object());
@@ -66,7 +67,7 @@ final class AtomicPauseFixture {
         assertThat(right.findStatus(published.object())).contains(resumed);
         assertThat(right.findCommand(published.object().tenant(), pause.commandId())).contains(immutableReceipt);
         var differentIntent = new SchedulingPauseCommand(object.id(), object.incarnation(),
-                SchedulingPauseCommand.Action.RESUME, pause.requester(), pause.commandId());
+                SchedulePauseAction.RESUME, pause.requester(), pause.commandId());
         assertThatThrownBy(() -> right.controlSchedule(differentIntent))
                 .isInstanceOfSatisfying(MaterializationException.class,
                         failure -> assertThat(failure.getErrorCode())
@@ -74,10 +75,10 @@ final class AtomicPauseFixture {
         assertThat(left.findStatus(published.object())).contains(resumed);
 
         tenantEpochOrder(fixture, left, published, object);
-        left.controlSchedule(command(object, SchedulingPauseCommand.Action.RESUME));
+        left.controlSchedule(command(object, SchedulePauseAction.RESUME));
         simultaneous(left, right, published, object);
         var after = left.findStatus(published.object()).orElseThrow();
-        left.controlSchedule(command(after.object(), SchedulingPauseCommand.Action.RESUME));
+        left.controlSchedule(command(after.object(), SchedulePauseAction.RESUME));
         var finalStatus = right.findStatus(published.object()).orElseThrow();
         assertThat(finalStatus.object().state()).isEqualTo(ObjectState.ACTIVE);
         assertThat(finalStatus.schedule().state()).isEqualTo(ScheduleState.ACTIVE);
@@ -88,7 +89,7 @@ final class AtomicPauseFixture {
         var autoPaused = left.findStatus(published.object()).orElseThrow();
         assertThat(autoPaused.object().state()).isEqualTo(ObjectState.ACTIVE);
         assertThat(autoPaused.schedule().state()).isEqualTo(ScheduleState.SUSPENDED);
-        left.controlSchedule(command(autoPaused.object(), SchedulingPauseCommand.Action.RESUME));
+        left.controlSchedule(command(autoPaused.object(), SchedulePauseAction.RESUME));
         assertThat(right.findStatus(published.object()).orElseThrow().object().revision())
                 .isEqualTo(autoPaused.object().revision());
     }
@@ -109,7 +110,7 @@ final class AtomicPauseFixture {
             }
             // The other coordinator takes the object before waiting on the publication epoch.
             var operation = CompletableFuture.runAsync(
-                    () -> repository.controlSchedule(command(object, SchedulingPauseCommand.Action.SUSPEND)));
+                    () -> repository.controlSchedule(command(object, SchedulePauseAction.SUSPEND)));
             awaitHeaderLocked(fixture, object);
             // This is the existing publication order for advancing a dependent schedule.
             try (var statement = publication.prepareStatement(
@@ -155,8 +156,8 @@ final class AtomicPauseFixture {
     private static void simultaneous(JdbcMaterializationRepository left, JdbcMaterializationRepository right,
             Generation published, MaterializationObject object) {
         var ready = new CountDownLatch(1);
-        var pause = command(object, SchedulingPauseCommand.Action.SUSPEND);
-        var resume = command(object, SchedulingPauseCommand.Action.RESUME);
+        var pause = command(object, SchedulePauseAction.SUSPEND);
+        var resume = command(object, SchedulePauseAction.RESUME);
         CompletableFuture<Void> suspending = CompletableFuture.runAsync(() -> {
             await(ready);
             left.controlSchedule(pause);
@@ -185,7 +186,7 @@ final class AtomicPauseFixture {
         }
     }
 
-    static SchedulingPauseCommand command(MaterializationObject object, SchedulingPauseCommand.Action action) {
+    static SchedulingPauseCommand command(MaterializationObject object, SchedulePauseAction action) {
         return new SchedulingPauseCommand(object.id(), object.incarnation(), action, object.definer(),
                 CommandId.random());
     }

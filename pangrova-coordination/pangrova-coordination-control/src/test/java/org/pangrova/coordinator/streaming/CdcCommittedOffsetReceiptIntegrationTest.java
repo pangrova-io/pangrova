@@ -15,7 +15,7 @@ import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.exception.StreamingStoreException;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
-import org.pangrova.streaming.api.source.CdcInitialPosition.Origin;
+import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -140,8 +140,8 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         var journal = new JdbcWriteCommitJournal(db);
         var stream = stream();
         assertThat(states.createState(stream)).isTrue();
-        var latest = new CdcInitialPosition(Origin.LATEST, 2, 10, 10);
-        var earliest = new CdcInitialPosition(Origin.EARLIEST, 3, 7, 3);
+        var latest = new CdcInitialPosition(CdcInitialPositionOrigin.LATEST, 2, 10, 10);
+        var earliest = new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 3, 7, 3);
         var initial = Map.of(FIRST, latest, SECOND, earliest);
         var observedInitial = CoordinatorWriteReceiptFixtures.fixtureInventory(stream, List.of(
                 new PartitionExtent("orders", 0, 2, 10), new PartitionExtent("orders", 1, 3, 7)));
@@ -160,8 +160,8 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
                 new PartitionExtent("orders", 0, 2, 100), new PartitionExtent("orders", 1, 3, 7),
                 new PartitionExtent("orders", 2, 0, 9)));
         assertThat(offsets.freezeObservedPositions(stream, expanded, Map.of(
-                FIRST, new CdcInitialPosition(Origin.LATEST, 2, 100, 100),
-                OTHER, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 9, 4))))
+                FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.LATEST, 2, 100, 100),
+                OTHER, new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 9, 4))))
                 .containsExactlyInAnyOrderEntriesOf(Map.of(FIRST, 15L, SECOND, 3L, OTHER, 4L));
         assertThat(initialEvidence(db, stream, FIRST)).isEqualTo(originalEvidence);
         assertThat(initialEvidence(db, stream, OTHER)).contains("\"origin\": \"GROUP_COMMITTED\"");
@@ -191,10 +191,10 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         assertThat(states.createState(race)).isTrue();
         var raceInventory = CoordinatorWriteReceiptFixtures.fixtureInventory(race, List.of(
                 new PartitionExtent("orders", 0, 0, 100), new PartitionExtent("orders", 1, 0, 100)));
-        var firstChoice = Map.of(FIRST, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 10),
-                SECOND, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 3));
-        var other = Map.of(FIRST, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 20),
-                SECOND, new CdcInitialPosition(Origin.GROUP_COMMITTED, 0, 100, 5));
+        var firstChoice = Map.of(FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 100, 10),
+                SECOND, new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 100, 3));
+        var other = Map.of(FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 100, 20),
+                SECOND, new CdcInitialPosition(CdcInitialPositionOrigin.GROUP_COMMITTED, 0, 100, 5));
         var ready = new CountDownLatch(2);
         var peers = Executors.newFixedThreadPool(2);
         try {
@@ -320,7 +320,7 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
         var journal = new JdbcWriteCommitJournal(db);
         var inventory = CoordinatorWriteReceiptFixtures.fixtureInventory(historical,
                 List.of(new PartitionExtent("orders", 0, 0, 4)));
-        var zero = Map.of(FIRST, new CdcInitialPosition(Origin.EARLIEST, 0, 4, 0));
+        var zero = Map.of(FIRST, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 4, 0));
 
         assertThat(journal.getEntry(original.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
         assertThat(journal.getReceipt(original.queryId())).isEmpty();

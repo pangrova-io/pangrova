@@ -7,8 +7,8 @@ import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.Job;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourceObservation;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePage;
-import org.pangrova.persistence.file.api.importing.StageImportJobStore.SourcePhase;
-import org.pangrova.persistence.file.api.importing.StageImportJobStore.Terminal;
+import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.StageImportStore.SnapshotPublication;
 
 import java.sql.Connection;
@@ -43,7 +43,7 @@ final class JdbcStageJobSourceProgress {
                 .collect(Collectors.toUnmodifiableSet());
         var verified = ledger.verified().stream().collect(Collectors.toUnmodifiableMap(
                 copy -> copy.receipt().sourceSha256(), StageImportManifest.VerifiedCopy::receipt));
-        boolean published = job.terminal().filter(value -> value == Terminal.PUBLISHED).isPresent();
+        boolean published = job.terminal().filter(value -> value == StageImportTerminal.PUBLISHED).isPresent();
         if (published && (selected.size() != end - offset || ledger.joined().size() != selected.size())) {
             throw unresolved();
         }
@@ -61,15 +61,17 @@ final class JdbcStageJobSourceProgress {
             Map<String, StageImportManifest.CopyReceipt> verified, Set<String> joined, Job job) {
         var source = discovered.get(path);
         if (source == null) {
-            return new SourceObservation(ordinal, path, SourcePhase.DISCOVERY_PENDING, null, null, null, null,
+            return new SourceObservation(ordinal, path, StoredStageSourcePhase.DISCOVERY_PENDING, null, null, null,
+                null,
                     job.discoveryFailure(path));
         }
         String digest = source.sha256();
         var copy = verified.get(digest);
-        SourcePhase phase = job.terminal().orElse(null) == Terminal.PUBLISHED ? SourcePhase.PUBLISHED
-                : joined.contains(digest) ? SourcePhase.JOINED
-                : copy != null ? SourcePhase.VERIFIED
-                : prepared.contains(digest) ? SourcePhase.PREPARED : SourcePhase.DISCOVERED;
+        StoredStageSourcePhase phase = job.terminal().orElse(null) == StageImportTerminal.PUBLISHED
+                ? StoredStageSourcePhase.PUBLISHED
+                : joined.contains(digest) ? StoredStageSourcePhase.JOINED
+                : copy != null ? StoredStageSourcePhase.VERIFIED
+                : prepared.contains(digest) ? StoredStageSourcePhase.PREPARED : StoredStageSourcePhase.DISCOVERED;
         return new SourceObservation(ordinal, path, phase, digest, source.sizeBytes(),
                 copy == null ? null : copy.object().checksum(), copy == null ? null : copy.mimeType(), null);
     }
@@ -85,7 +87,7 @@ final class JdbcStageJobSourceProgress {
             try (var rows = query.executeQuery()) {
                 if (!rows.next()) {
                     // Discovery can be ahead of the physical seal. Cancellation before any seal is legitimate.
-                    if (job.terminal().filter(value -> value == Terminal.PUBLISHED).isPresent()
+                    if (job.terminal().filter(value -> value == StageImportTerminal.PUBLISHED).isPresent()
                             || job.terminal().isPresent() && job.manifest().isPresent()) throw unresolved();
                     return NONE;
                 }
@@ -110,13 +112,13 @@ final class JdbcStageJobSourceProgress {
             throws SQLException {
         Long version = rows.getObject(6, Long.class);
         boolean aborted = rows.getBoolean(9);
-        if (job.terminal().filter(value -> value == Terminal.PUBLISHED).isPresent()) {
+        if (job.terminal().filter(value -> value == StageImportTerminal.PUBLISHED).isPresent()) {
             if (version == null || aborted) throw unresolved();
             // The same positive accepted snapshot receipt used by the fenced Stage state.
             new SnapshotPublication(manifest.destinationTableId(), version, rows.getString(7),
                     manifest.sha256(), rows.getString(8));
         }
-        if (job.terminal().filter(value -> value == Terminal.ABORTED).isPresent()
+        if (job.terminal().filter(value -> value == StageImportTerminal.ABORTED).isPresent()
                 && (!aborted || version != null)) throw unresolved();
     }
 

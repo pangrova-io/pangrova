@@ -1,5 +1,6 @@
 package org.pangrova.table.api.maintenance;
 
+import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.exception.TableControlException;
@@ -33,7 +34,7 @@ public record MaintenanceRunTransition(TableMaintenanceRun expected, TableMainte
      * replay preserves the original completion instant.
      */
     public TableMaintenanceRun requireConfirmedReceipt(Settlement settlement) {
-        if (settlement == null || !(settlement.disposition() == Disposition.APPLIED
+        if (settlement == null || !(settlement.disposition() == MaintenanceRunDisposition.APPLIED
                 ? terminal.equals(settlement.run()) : matchesReplay(settlement.run()))) {
             throw new TableControlException("Maintenance terminal acknowledgement does not match transition "
                     + expected.runId());
@@ -48,13 +49,8 @@ public record MaintenanceRunTransition(TableMaintenanceRun expected, TableMainte
                 && first.startedAt().equals(second.startedAt());
     }
 
-    public enum Disposition {
-        APPLIED,
-        REPLAYED
-    }
-
     /** The persisted terminal receipt, including its original completion instant. */
-    public record Settlement(Disposition disposition, TableMaintenanceRun run) {
+    public record Settlement(MaintenanceRunDisposition disposition, TableMaintenanceRun run) {
         public Settlement {
             Objects.requireNonNull(disposition, "disposition");
             Objects.requireNonNull(run, "run");

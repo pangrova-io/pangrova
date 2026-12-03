@@ -3,7 +3,7 @@ package org.pangrova.connector.lance;
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
@@ -107,7 +107,7 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
             assertThat(result.getDeletedCount()).isEqualTo(1);
             var firstAbsence = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(request), result);
             assertThat(firstAbsence.observations()).singleElement().satisfies(evidence -> {
-                assertThat(evidence.observation()).isEqualTo(Observation.AFTER_DELETE_REQUEST);
+                assertThat(evidence.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
                 assertThat(evidence.revision().versionId()).isEqualTo(original);
             });
             assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
@@ -117,7 +117,7 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
             assertThat(retry.getCleanupId()).isEqualTo(request.getCleanupId());
             var retried = sdk.cleanupPage(retry);
             var retryAbsence = SourceCleanupCodec.decodeAbsence(SourceCleanupCodec.decodeExact(retry), retried);
-            assertThat(retryAbsence.observations().get(0).observation()).isEqualTo(Observation.ALREADY_ABSENT);
+            assertThat(retryAbsence.observations().get(0).observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
             fixture.completeCleanup(allocation.executionId(), retried);
             requireDurableAbsence(fixture, retry.getCleanupId(), original, retryAbsence.sha256());
             assertThat(fixture.cleanupRequest(allocation.executionId())).isEmpty();

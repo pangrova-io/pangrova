@@ -2,7 +2,7 @@ package org.pangrova.persistence.file.postgresql.importing;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.RelativeObjectPath;
-import org.pangrova.common.file.StageDiscoveryFailureCode;
+import org.pangrova.common.enums.StageDiscoveryFailureCode;
 import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.object.FileStat;

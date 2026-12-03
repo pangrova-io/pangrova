@@ -1,5 +1,9 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.file.FileSpace;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.enums.ProviderUrlMode;
 import java.net.URI;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -32,9 +36,9 @@ final class FileCoordinatorTransport {
         return FileWire.grant(response.body(), config, path, operation);
     }
 
-    ProviderUrl presign(FileLocation location, ProviderUrl.Mode mode, long ttlSeconds) {
+    ProviderUrl presign(FileLocation location, ProviderUrlMode mode, long ttlSeconds) {
         var response = post(location.space(), "presign", Map.of("path", location.path(),
-                "read", mode == ProviderUrl.Mode.READ, "ttlSeconds", ttlSeconds));
+                "read", mode == ProviderUrlMode.READ, "ttlSeconds", ttlSeconds));
         return FileWire.providerUrl(response.body(), location, mode, ttlSeconds);
     }
 

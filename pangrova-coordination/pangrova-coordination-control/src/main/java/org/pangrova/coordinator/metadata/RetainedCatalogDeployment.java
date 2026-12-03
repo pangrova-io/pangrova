@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.coordinator.enums.RetainedCatalogScope;
 import java.util.Objects;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -14,12 +15,11 @@ public final class RetainedCatalogDeployment {
     private final String name;
     private final String tenant;
     private final String fingerprint;
-    private final Scope scope;
+    private final RetainedCatalogScope scope;
 
-    private enum Scope { SERVING_CONNECTOR, PAIMON_AUTHORITATIVE_METADATA }
 
     private RetainedCatalogDeployment(CatalogRegistry registry, String name, String tenant,
-            CatalogDescriptor observed, Scope scope) {
+            CatalogDescriptor observed, RetainedCatalogScope scope) {
         this.registry = registry;
         this.name = name;
         this.tenant = tenant;
@@ -32,7 +32,7 @@ public final class RetainedCatalogDeployment {
     public static RetainedCatalogDeployment open(CatalogRegistry registry, String name, String tenant) {
         if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Retained source lacks a tenant");
         return new RetainedCatalogDeployment(registry, name, tenant, registry.getCatalog(name).getDescriptor(),
-                Scope.SERVING_CONNECTOR);
+                RetainedCatalogScope.SERVING_CONNECTOR);
     }
 
     /** The private authoritative Paimon host proves its own exact root without a public serving handle. */
@@ -42,7 +42,8 @@ public final class RetainedCatalogDeployment {
         if (!"paimon".equals(descriptor.provider())) {
             throw new IllegalStateException("Authoritative retained metadata requires its exact Paimon deployment");
         }
-        return new RetainedCatalogDeployment(registry, name, tenant, descriptor, Scope.PAIMON_AUTHORITATIVE_METADATA);
+        return new RetainedCatalogDeployment(registry, name, tenant, descriptor,
+                RetainedCatalogScope.PAIMON_AUTHORITATIVE_METADATA);
     }
 
     /** A null requested digest is used only by pre-enrollment legacy versions or for the initial capture. */
@@ -80,18 +81,18 @@ public final class RetainedCatalogDeployment {
 
     /** Returns only the exact tenant-visible current declaration, not a connector handle. */
     public CatalogDescriptor descriptor() {
-        var descriptor = scope == Scope.PAIMON_AUTHORITATIVE_METADATA
+        var descriptor = scope == RetainedCatalogScope.PAIMON_AUTHORITATIVE_METADATA
                 ? registry.requireRetainedSourceDescriptor(name, tenant)
                 : registry.requireVisibleDescriptor(name, tenant);
         if (descriptor.state() != CatalogState.ACTIVE || !fingerprint.equals(digest(descriptor))) {
             throw new IllegalStateException("Retained source catalog deployment changed");
         }
-        if (scope == Scope.SERVING_CONNECTOR) serving();
+        if (scope == RetainedCatalogScope.SERVING_CONNECTOR) serving();
         return descriptor;
     }
 
     private void requireServingScope() {
-        if (scope != Scope.SERVING_CONNECTOR) {
+        if (scope != RetainedCatalogScope.SERVING_CONNECTOR) {
             throw new IllegalStateException("Authoritative Paimon metadata is not a serving connector");
         }
     }

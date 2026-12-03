@@ -3,8 +3,8 @@ package org.pangrova.protocol.source;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectReclaimEvidence;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.AbsenceReason;
-import org.pangrova.common.file.ExactObjectReclaimEvidence.Observation;
+import org.pangrova.common.enums.ExactObjectAbsenceReason;
+import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
 import org.pangrova.connector.api.metadata.SourceCleanupBatch;
@@ -138,13 +138,13 @@ public final class SourceCleanupCodec {
             throw new IllegalArgumentException("Incomplete exact provider absence observation");
         }
         var observation = switch (actual.getObservation()) {
-            case OBSERVATION_ALREADY_ABSENT -> Observation.ALREADY_ABSENT;
-            case OBSERVATION_AFTER_DELETE_REQUEST -> Observation.AFTER_DELETE_REQUEST;
+            case OBSERVATION_ALREADY_ABSENT -> ExactObjectReclaimObservation.ALREADY_ABSENT;
+            case OBSERVATION_AFTER_DELETE_REQUEST -> ExactObjectReclaimObservation.AFTER_DELETE_REQUEST;
             default -> throw new IllegalArgumentException("Unknown exact absence observation");
         };
         var reason = switch (actual.getAbsenceReason()) {
-            case ABSENCE_NO_SUCH_VERSION -> AbsenceReason.NO_SUCH_VERSION;
-            case ABSENCE_NO_SUCH_KEY -> AbsenceReason.NO_SUCH_KEY;
+            case ABSENCE_NO_SUCH_VERSION -> ExactObjectAbsenceReason.NO_SUCH_VERSION;
+            case ABSENCE_NO_SUCH_KEY -> ExactObjectAbsenceReason.NO_SUCH_KEY;
             default -> throw new IllegalArgumentException("Unknown exact provider absence reason");
         };
         return new ExactObjectReclaimEvidence(ObjectRevisionCodec.decode(retired.getRevision()),

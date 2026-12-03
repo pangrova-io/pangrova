@@ -17,18 +17,18 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReleaseAction;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotQualificationReceipt;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -169,7 +169,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         var definition = new Definition(key, first.source(), relation.outputNames(),
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema), now.plusSeconds(120),
                 SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("mixed")).id(),
-                ReadStrategy.SNAPSHOT, iceCatalog);
+                TrainingDatasetReadStrategy.SNAPSHOT, iceCatalog);
         var a = new DatasetSourceHold(first.source(), iceCatalog, first.selection().sourceIdentity(), definition.pinOwner());
         var b = new DatasetSourceHold(second.source(), lanceCatalog, second.selection().sourceIdentity(),
                 SnapshotPinOwner.forTrainingDataset(DatasetSourceHold.ownerDigest(
@@ -183,7 +183,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         var store = store(db, intent, new JdbcExecutionTransactionFence());
         store.createWithSources(logical, definition, List.of(b, a), false, now);
         DatasetVersionDescriptionFixture.verify(db, store, registry, context, key,
-                State.DEFINED, List.of(a.source(), b.source()));
+                TrainingDatasetState.DEFINED, List.of(a.source(), b.source()));
         store.reservePublication(key, intent, now);
         var retention = new TrainingDatasetSourceRetention(registry, java.util.Optional.empty());
         store.confirmSourceHold(key, intent, a, hold ->
@@ -208,7 +208,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
             var replay = compileMixed(rebound, second);
             var restarted = store(db, intent, new JdbcExecutionTransactionFence());
             DatasetVersionDescriptionFixture.verify(db, restarted, registry, context, key,
-                    State.PUBLISHING, List.of(a.source(), b.source()));
+                    TrainingDatasetState.PUBLISHING, List.of(a.source(), b.source()));
             assertThat(qualification.inspectCandidate(restarted, key, intent, now,
                     admitted, replay)).isEqualTo(proof.plan());
             assertThat(qualification.qualifyCandidate(restarted, key, intent, now.plusMillis(1),
@@ -232,7 +232,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
             assertThatThrownBy(() -> qualification.prepareQualification(restarted,
                     proof.request(), intent, now, admitted, replay)).isInstanceOf(IllegalStateException.class);
             retention.validate(a.source(), a.owner(), iceSession, a.catalogSha256());
-            assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.PUBLISHING);
+            assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHING);
             assertThat(store.find(key).orElseThrow().readManifestSha256()).isEmpty();
             requireRetirementBarrier(db, store, proof.request(), now, expired);
         } finally {
@@ -246,10 +246,10 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
         assertThat(store.reconcileRetiredSnapshotReads(32, expired)).isZero();
         assertThat(store.snapshotQualifications().findQualification(context.tenantId(), context.queryId())
-                .orElseThrow().state()).isEqualTo(ReadState.CLOSING);
+                .orElseThrow().state()).isEqualTo(TrainingDatasetReadState.CLOSING);
         assertThat(store.snapshotQualifications().reconcileQualification(proof.request(), expired)).isTrue();
         assertThat(store.snapshotQualifications().findQualification(context.tenantId(), context.queryId())
-                .orElseThrow().state()).isEqualTo(ReadState.DRAINED);
+                .orElseThrow().state()).isEqualTo(TrainingDatasetReadState.DRAINED);
         var claims = store.claimSourceReleases(key, expired);
         assertThat(claims).extracting(claim -> claim.hold()).containsExactly(a, b);
         retention.unpin(a.source(), a.owner(), iceSession, a.catalogSha256());
@@ -257,7 +257,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         assertThat(store.claimSourceReleases(key, expired)).containsExactly(claims.get(1));
         retention.unpin(b.source(), b.owner(), lanceSession, b.catalogSha256());
         store.acknowledgeSourceRelease(claims.get(1), expired);
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.RETIRED);
+        assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
         assertThat(store.snapshotQualifications().findQualification(context.tenantId(), context.queryId()))
                 .isPresent();
         verifyUnacknowledgedAcquisition(db, relation, definition, a, b, retention, iceSession, lanceSession, true);
@@ -306,8 +306,8 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         assertThat(claims).hasSize(2);
         var unpin = claims.stream().filter(c -> c.hold().equals(confirmed)).findFirst().orElseThrow();
         var revoke = claims.stream().filter(c -> c.hold().equals(uncertain)).findFirst().orElseThrow();
-        assertThat(unpin.action()).isEqualTo(ReleaseAction.UNPIN_CONFIRMED);
-        assertThat(revoke.action()).isEqualTo(ReleaseAction.REVOKE_UNCERTAIN);
+        assertThat(unpin.action()).isEqualTo(TrainingDatasetReleaseAction.UNPIN_CONFIRMED);
+        assertThat(revoke.action()).isEqualTo(TrainingDatasetReleaseAction.REVOKE_UNCERTAIN);
         retention.unpin(confirmed.source(), confirmed.owner(), confirmedSession, confirmed.catalogSha256());
         store.acknowledgeSourceRelease(unpin, expired);
         var recovered = store(db, intent, new JdbcExecutionTransactionFence());
@@ -320,11 +320,11 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                     uncertainSession, uncertain.catalogSha256())).hasMessageContaining("no active pin");
             assertThatThrownBy(() -> retention.pin(uncertain.source(), uncertain.owner(),
                     uncertainSession, uncertain.catalogSha256())).hasMessageContaining("no active pin");
-            assertThat(recovered.acknowledgeSourceRelease(revoke, expired).state()).isEqualTo(State.RETIRED);
+            assertThat(recovered.acknowledgeSourceRelease(revoke, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
         } else {
             assertThat(revoked).isFalse();
             retention.validate(uncertain.source(), uncertain.owner(), uncertainSession, uncertain.catalogSha256());
-            assertThat(recovered.find(key).orElseThrow().pinState()).isEqualTo(PinState.RELEASING);
+            assertThat(recovered.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.RELEASING);
             assertThat(recovered.claimSourceReleases(key, expired)).containsExactly(revoke);
         }
     }
@@ -353,7 +353,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         var handoff = qualification.prepareQualificationPlan(store, request, intent,
                 now, caller, relation);
         var lease = handoff.lease();
-        assertThat(lease.state()).isEqualTo(ReadState.PREPARING);
+        assertThat(lease.state()).isEqualTo(TrainingDatasetReadState.PREPARING);
         assertThat(handoff.coverageSha256()).isEqualTo(receipt.coverageSha256());
         verifyStableMetadataPages(handoff, plan);
         assertThat(store.findRead(caller.tenantId(), caller.queryId())).isEmpty();
@@ -373,7 +373,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
 
     private static void verifyReopenedMetadata(QualificationProof proof,
             DatasetRetainedSourceAuthority.PreparedQualificationPlan reopened) {
-        assertThat(reopened.lease().state()).isEqualTo(ReadState.PREPARING);
+        assertThat(reopened.lease().state()).isEqualTo(TrainingDatasetReadState.PREPARING);
         assertThat(reopened.coverageSha256()).isEqualTo(proof.receipt().coverageSha256());
         String source = "lance_schema.db.records";
         var checkpoint = proof.handoff().page(source, proof.handoff().start(source), 1).next();
@@ -507,7 +507,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         assertThat(store.snapshotQualifications().closeQualification(request, now)).isTrue();
         assertThat(store.snapshotQualifications().reconcileQualification(request, expired)).isFalse();
         assertThat(store.claimSourceReleases(key, expired)).isEmpty();
-        assertThat(store.find(key).orElseThrow().state()).isEqualTo(State.RETIRING);
+        assertThat(store.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRING);
         try (var connection = db.getConnection(); var query = connection.prepareStatement(
                 "SELECT state FROM training_dataset_read_leases WHERE read_id=?")) {
             query.setString(1, request.readId());

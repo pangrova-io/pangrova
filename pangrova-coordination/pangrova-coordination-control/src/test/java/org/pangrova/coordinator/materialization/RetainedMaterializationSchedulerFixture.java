@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.persistence.materialization.api.enums.PlanAdmissionOutcome;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -135,7 +136,7 @@ final class RetainedMaterializationSchedulerFixture {
                         result.compiler()), input.provider(), target, base,
                 retainedRead);
         var exact = MaterializationAdmissionEvidence.capture(reserved.attempt(), plan, reserved.anchor(), protectedInput, output);
-        assertThat(input.store().admit(exact)).isEqualTo(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
+        assertThat(input.store().admit(exact)).isEqualTo(PlanAdmissionOutcome.REPLAYED);
         if (observer != null) observer.accept(result);
         return new Allocation(exact, output);
     }
@@ -211,7 +212,7 @@ final class RetainedMaterializationSchedulerFixture {
             var peers = java.util.concurrent.Executors.newFixedThreadPool(2);
             try {
                 var start = new java.util.concurrent.CountDownLatch(2);
-                java.util.concurrent.Callable<MaterializationPlanAdmissionStore.Outcome> admit = () -> {
+                java.util.concurrent.Callable<PlanAdmissionOutcome> admit = () -> {
                     start.countDown();
                     if (!start.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
                         throw new AssertionError("both admission peers must start");
@@ -223,12 +224,12 @@ final class RetainedMaterializationSchedulerFixture {
                 var outcomes = List.of(first.get(15, java.util.concurrent.TimeUnit.SECONDS),
                         second.get(15, java.util.concurrent.TimeUnit.SECONDS));
                 if (firstCall.getAndSet(false)) {
-                    assertThat(outcomes).containsExactlyInAnyOrder(MaterializationPlanAdmissionStore.Outcome.ADMITTED,
-                            MaterializationPlanAdmissionStore.Outcome.REPLAYED);
-                    return MaterializationPlanAdmissionStore.Outcome.ADMITTED;
+                    assertThat(outcomes).containsExactlyInAnyOrder(PlanAdmissionOutcome.ADMITTED,
+                            PlanAdmissionOutcome.REPLAYED);
+                    return PlanAdmissionOutcome.ADMITTED;
                 }
-                assertThat(outcomes).containsOnly(MaterializationPlanAdmissionStore.Outcome.REPLAYED);
-                return MaterializationPlanAdmissionStore.Outcome.REPLAYED;
+                assertThat(outcomes).containsOnly(PlanAdmissionOutcome.REPLAYED);
+                return PlanAdmissionOutcome.REPLAYED;
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new AssertionError("original admission peers interrupted", interrupted);

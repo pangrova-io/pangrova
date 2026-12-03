@@ -20,25 +20,6 @@ public final class IcebergCatalogPublication {
 
     private IcebergCatalogPublication() {}
 
-    /** Qualified logical mutation of the original journal intent, not a provider write permission. */
-    public enum Operation {
-        APPEND, WHOLE_TABLE_OVERWRITE;
-
-        /** Resolve only a qualified logical operation from the original, fenced write intent. */
-        public static Operation require(String writeMode, long baseSnapshot) {
-            return switch (writeMode) {
-                case "INSERT" -> APPEND;
-                case "OVERWRITE" -> {
-                    if (baseSnapshot <= 0) {
-                        throw new IllegalArgumentException("Exact Iceberg overwrite needs an accepted parent snapshot");
-                    }
-                    yield WHOLE_TABLE_OVERWRITE;
-                }
-                default -> throw new IllegalArgumentException("Unqualified exact Iceberg publication operation");
-            };
-        }
-    }
-
     /** Frozen original write membership reopened by the host after authorizing a historical table read. */
     public record Retained(CatalogWriteObjectReservation.Plan plan, String metadataUri, long snapshot,
             long sequence, String digest, Map<String, CatalogObjectMembership.Receipt> members) {

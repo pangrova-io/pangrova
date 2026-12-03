@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 
@@ -23,7 +24,7 @@ public record PaimonAppendSelection(PaimonRetainedPublication.Root root, UUID re
                 || (snapshot == 0) != parent.isEmpty()) {
             throw new IllegalArgumentException("Invalid original Paimon append selection");
         }
-        CatalogObjectScope.object(URI.create(root.scope().tableRoot()).getScheme(), root.scope().tableRoot(),
+        StorageObjectScope.object(URI.create(root.scope().tableRoot()).getScheme(), root.scope().tableRoot(),
                 seed.objectUri());
         if (parent.isPresent()) {
             var accepted = parent.orElseThrow();

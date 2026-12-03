@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -54,7 +55,7 @@ public record PaimonIssuedWrite(byte[] canonicalSeal, PaimonRetainedPublication.
             throw new IllegalArgumentException("Noncanonical original Paimon allocation prefix");
         }
         var provider = URI.create(root.scope().tableRoot()).getScheme();
-        CatalogObjectScope.object(provider, root.scope().tableRoot(),
+        StorageObjectScope.object(provider, root.scope().tableRoot(),
                 root.scope().tableRoot() + "/bucket-0/" + dataPrefix + generation(seal) + ".parquet");
     }
 

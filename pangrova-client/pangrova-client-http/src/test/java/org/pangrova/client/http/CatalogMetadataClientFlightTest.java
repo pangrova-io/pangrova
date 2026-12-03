@@ -1,5 +1,8 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.enums.CatalogFileStorage;
+import org.pangrova.client.http.enums.CatalogVolumeType;
+import org.pangrova.client.http.enums.CatalogStageType;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.flight.FlightServer;
@@ -73,7 +76,7 @@ class CatalogMetadataClientFlightTest {
             assertThat(read(metadata.describeTableExtended(TABLE, TIMEOUT))).containsExactly(
                     new CatalogMetadataClient.ExtendedColumnDescription("id", "BIGINT", null),
                     new CatalogMetadataClient.ExtendedColumnDescription("media", "STRUCT",
-                            CatalogMetadataClient.FileStorage.MANAGED));
+                            CatalogFileStorage.MANAGED));
             assertThat(read(metadata.describeCatalog("lake", TIMEOUT))).containsExactly(
                     new CatalogMetadataClient.CatalogDescription("lake", "ICEBERG", "iceberg", "ACTIVE", 3));
             assertThat(fixture.sql).containsExactly("SHOW CATALOGS", "SHOW SCHEMAS IN \"lake\"",
@@ -94,12 +97,12 @@ class CatalogMetadataClientFlightTest {
             var metadata = client.catalogMetadata();
             var namespace = List.of("lake", "raw");
             assertThat(read(metadata.listViews(namespace, TIMEOUT))).containsExactly("summary");
-            var stage = new CatalogMetadataClient.StageInfo("media", CatalogMetadataClient.StageType.EXTERNAL,
+            var stage = new CatalogMetadataClient.StageInfo("media", CatalogStageType.EXTERNAL,
                     "s3://acme/media", "profile", true, "", "alice");
-            var internal = new CatalogMetadataClient.StageInfo("scratch", CatalogMetadataClient.StageType.INTERNAL,
+            var internal = new CatalogMetadataClient.StageInfo("scratch", CatalogStageType.INTERNAL,
                     "", "", false, "", "alice");
             assertThat(read(metadata.listStages(namespace, TIMEOUT))).containsExactly(stage, internal);
-            var volume = new CatalogMetadataClient.VolumeInfo("landing", CatalogMetadataClient.VolumeType.EXTERNAL,
+            var volume = new CatalogMetadataClient.VolumeInfo("landing", CatalogVolumeType.EXTERNAL,
                     "profile", "oss://acme/media", "", "alice");
             assertThat(read(metadata.listVolumes(namespace, TIMEOUT))).containsExactly(volume);
             var created = Instant.parse("2026-11-30T00:00:00Z");

@@ -4,10 +4,10 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -106,8 +106,8 @@ class TrainingDatasetsResourceTest {
                         "file:/private-location", "private-schema"),
                 List.of("id"), Base64.getEncoder().encodeToString(new byte[] {1}),
                 Sha256Digests.sha256Hex(new byte[] {1}), Instant.ofEpochMilli(1893456000000L),
-                "private-pin", ReadStrategy.SNAPSHOT, "a".repeat(64));
-        var version = new Version(definition, State.DEFINED, PinState.ABSENT, Optional.empty(),
+                "private-pin", TrainingDatasetReadStrategy.SNAPSHOT, "a".repeat(64));
+        var version = new Version(definition, TrainingDatasetState.DEFINED, TrainingDatasetPinState.ABSENT, Optional.empty(),
                 Optional.empty(), Optional.empty(), Optional.empty());
         var primary = new SourceVersion("lake.raw.a", "ICEBERG", "9007199254740993");
         var secondary = new SourceVersion("lance_schema.db.records", "LANCE", "1");

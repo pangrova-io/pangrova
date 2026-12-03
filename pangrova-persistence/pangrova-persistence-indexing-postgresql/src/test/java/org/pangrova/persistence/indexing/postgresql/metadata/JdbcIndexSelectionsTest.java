@@ -1,5 +1,6 @@
 package org.pangrova.persistence.indexing.postgresql.metadata;
 
+import org.pangrova.persistence.indexing.api.enums.ScalarGenerationCoverageState;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
@@ -215,7 +216,7 @@ class JdbcIndexSelectionsTest {
                 TableWriteAuthorityFixture.create()::requireCurrent);
         var proof = reader.inspectScalarGeneration(ordinary);
         assertThat(queries).hasValue(2); // exact ACTIVE + streaming mapping cursor
-        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverageState.VERIFIED);
         assertThat(proof.indexedRows().orElseThrow()).hasSize(paths.size());
         assertThat(proof.indexedRows().orElseThrow().keySet()).containsExactlyInAnyOrderElementsOf(paths);
         assertThat(proof.verifiesExactCoverage(proof.indexedRows().orElseThrow())).isTrue();
@@ -229,7 +230,7 @@ class JdbcIndexSelectionsTest {
         queries.set(0);
         var unicodeProof = reader.inspectScalarGeneration(unicode);
         assertThat(queries).hasValue(3); // C order inversion takes exact Java sorted fallback
-        assertThat(unicodeProof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+        assertThat(unicodeProof.state()).isEqualTo(ScalarGenerationCoverageState.VERIFIED);
         assertThat(unicode.manifestSha256()).isEqualTo(canonicalDigest(unicode,
                 store.getIndexFileMappings(unicode.indexId())));
         measureMetadataRead(ordinary, paths);
@@ -247,7 +248,7 @@ class JdbcIndexSelectionsTest {
         }
         var observed = store.findActiveIndexGeneration(original.indexId()).orElseThrow();
         var proof = store.inspectScalarGeneration(observed);
-        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverage.State.INCONSISTENT);
+        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverageState.INCONSISTENT);
         assertThat(proof.indexedRows()).isEmpty();
         assertThat(store.batchGetIndexArtifacts(Map.of(observed.indexId(),
                 new IndexFileSelection(observed.generation(), observed.sourceSnapshot(),
@@ -325,7 +326,7 @@ class JdbcIndexSelectionsTest {
             var proof = store.inspectScalarGeneration(manifest);
             elapsed = System.nanoTime() - wall;
             cpuElapsed = clock.getCurrentThreadCpuTime() - cpu;
-            assertThat(proof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+            assertThat(proof.state()).isEqualTo(ScalarGenerationCoverageState.VERIFIED);
             assertThat(proof.indexedRows().orElseThrow()).hasSize(paths.size());
             if (round > 0) {
                 proofWall += elapsed;
@@ -349,9 +350,9 @@ class JdbcIndexSelectionsTest {
             assertThat(aggregate.executeUpdate()).isEqualTo(1);
             var altered = store.findActiveIndexGeneration(original.indexId()).orElseThrow();
             assertThat(store.inspectScalarGeneration(original).state())
-                    .isEqualTo(ScalarGenerationCoverage.State.OBSERVATION_CHANGED);
+                    .isEqualTo(ScalarGenerationCoverageState.OBSERVATION_CHANGED);
             var inconsistent = store.inspectScalarGeneration(altered);
-            assertThat(inconsistent.state()).isEqualTo(ScalarGenerationCoverage.State.INCONSISTENT);
+            assertThat(inconsistent.state()).isEqualTo(ScalarGenerationCoverageState.INCONSISTENT);
             assertThat(inconsistent.indexedRows().orElseThrow()).hasSize(Math.toIntExact(original.objectCount()));
             restore.setLong(1, original.rowCount());
             restore.setString(2, original.indexId());
@@ -362,7 +363,7 @@ class JdbcIndexSelectionsTest {
             member.setString(3, path);
             assertThat(member.executeUpdate()).isEqualTo(1);
             var changedMember = store.inspectScalarGeneration(original);
-            assertThat(changedMember.state()).isEqualTo(ScalarGenerationCoverage.State.INCONSISTENT);
+            assertThat(changedMember.state()).isEqualTo(ScalarGenerationCoverageState.INCONSISTENT);
             assertThat(changedMember.indexedRows().orElseThrow()).hasSize(Math.toIntExact(original.objectCount()));
         }
     }
@@ -385,13 +386,13 @@ class JdbcIndexSelectionsTest {
         }), TableWriteAuthorityFixture.create()::requireCurrent);
         var proof = reader.inspectScalarGeneration(old);
         assertThat(queries).hasValue(2);
-        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+        assertThat(proof.state()).isEqualTo(ScalarGenerationCoverageState.VERIFIED);
         assertThat(proof.indexedRows().orElseThrow()).hasSize(paths.size());
         assertThat(store.inspectScalarGeneration(old).state())
-                .isEqualTo(ScalarGenerationCoverage.State.OBSERVATION_CHANGED);
+                .isEqualTo(ScalarGenerationCoverageState.OBSERVATION_CHANGED);
         var next = store.findActiveIndexGeneration(old.indexId()).orElseThrow();
         assertThat(next.generation()).isEqualTo(1);
-        assertThat(store.inspectScalarGeneration(next).state()).isEqualTo(ScalarGenerationCoverage.State.VERIFIED);
+        assertThat(store.inspectScalarGeneration(next).state()).isEqualTo(ScalarGenerationCoverageState.VERIFIED);
     }
 
     @Test

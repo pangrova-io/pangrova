@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.enums.MaterializationDefinitionOperation;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.coordinator.materialization.AffectedKeyInsertReadFenceIntegrationTest.event;
@@ -40,7 +41,7 @@ final class ModeChangeCompletionFixture {
         assertThat(noWork.generation()).isEqualTo(old.id());
         assertThat(new JdbcMaterializationRepository(previous.db()).observeUnchanged(
                 header, noWork.commandId(), definition.definer(), sameMode)).isEqualTo(noWork);
-        var createIfAbsent = new AttemptCommandIntent.Definition(AttemptCommandIntent.DefinitionOperation.CREATE,
+        var createIfAbsent = new AttemptCommandIntent.Definition(MaterializationDefinitionOperation.CREATE,
                 header.kind(), definition.binding().canonicalSql(), definition.definer(), definition.definerGroups(),
                 definition.securityMode(), header.refreshMode(), header.incrementalStrategy(), Optional.empty(),
                 definition.sessionProperties(), true);

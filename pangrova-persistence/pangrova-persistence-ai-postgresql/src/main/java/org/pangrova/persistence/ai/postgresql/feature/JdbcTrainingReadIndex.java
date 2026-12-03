@@ -1,14 +1,15 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
+import org.pangrova.persistence.ai.postgresql.enums.TrainingReadLock;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Export;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.IndexedPage;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.IndexedRange;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.PinState;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Published;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.State;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.output.GenerationOutput;
@@ -50,12 +51,12 @@ final class JdbcTrainingReadIndex {
             Version initial = JdbcTrainingDatasetLifecycleStore.require(connection, key, false);
             // Most requests take compatible shared locks; only a pre-V164 publication
             // enters the full one-time index build under the exclusive lifecycle lock.
-            boolean absent = header(connection, initial, Lock.NONE) == null;
-            var header = header(connection, initial, absent ? Lock.UPDATE : Lock.SHARE);
+            boolean absent = header(connection, initial, TrainingReadLock.NONE) == null;
+            var header = header(connection, initial, absent ? TrainingReadLock.UPDATE : TrainingReadLock.SHARE);
             Version version = JdbcTrainingDatasetLifecycleStore.require(connection, key, false);
             JdbcTrainingDatasetLifecycleStore.requireIntent(version, intent);
             JdbcTrainingDatasetLifecycleStore.requireUnexpired(version, now);
-            if (version.state() != State.PUBLISHED
+            if (version.state() != TrainingDatasetState.PUBLISHED
                     || !version.published().orElseThrow().manifestSha256().equals(manifest.manifestSha256())) {
                 throw new IllegalStateException("Training Dataset indexed publication is no longer readable");
             }
@@ -82,17 +83,18 @@ final class JdbcTrainingReadIndex {
         requirePublishedIdentity(connection, key, version, export, manifest);
         var publication = new Published(manifest.manifestSha256(), version.definition().outputSchemaSha256(),
                 manifest.rowCount(), manifest.objectCount(), manifest.totalBytes(), manifest.publishedAt());
-        if (version.state() == State.PUBLISHED) {
+        if (version.state() == TrainingDatasetState.PUBLISHED) {
             if (!version.published().orElseThrow().equals(publication)) {
                 throw new IllegalStateException("Published Training Dataset manifest changed");
             }
-            if (header(connection, version, Lock.NONE) == null) {
+            if (header(connection, version, TrainingReadLock.NONE) == null) {
                 recordHeader(connection, version,
                         build(connection, version, manifest, requireOutput));
             }
             return version;
         }
-        if (version.state() != State.PUBLISHING || version.pinState() != PinState.PINNED) {
+        if (version.state() != TrainingDatasetState.PUBLISHING
+                || version.pinState() != TrainingDatasetPinState.PINNED) {
             throw new IllegalStateException("Training Dataset cannot publish without its live confirmed pin");
         }
         var index = build(connection, version, manifest, requireOutput);
@@ -113,9 +115,8 @@ final class JdbcTrainingReadIndex {
         return require(connection, key, false);
     }
 
-    enum Lock { NONE, UPDATE, SHARE }
 
-    static Header header(Connection connection, Version version, Lock lock) throws SQLException {
+    static Header header(Connection connection, Version version, TrainingReadLock lock) throws SQLException {
         var statement = switch (lock) {
             case NONE -> connection.prepareStatement("""
                     SELECT range_index_root,range_index_segments FROM training_dataset_lifecycle

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
 import org.pangrova.materialization.api.enums.GcState;
 
 import java.nio.charset.StandardCharsets;
@@ -127,7 +128,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             JdbcMaterializationWrites.insertDefinition(connection, object.id(), definition);
             JdbcMaterializationWrites.insertSchedule(connection, schedule);
             JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
-                    object, event.requesting(), AttemptCommandReceipt.Admission.CREATED, TriggerKind.CREATION, intent),
+                    object, event.requesting(), MaterializationAttemptAdmission.CREATED, TriggerKind.CREATION, intent),
                     event.occurredAt());
             JdbcMaterializationWrites.insertEvent(connection, event);
             return true;
@@ -214,7 +215,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             JdbcMaterializationWrites.insertDefinition(connection, replacement.id(), definition);
             JdbcMaterializationWrites.insertSchedule(connection, schedule);
             JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
-                    replacement, event.requesting(), AttemptCommandReceipt.Admission.CREATED,
+                    replacement, event.requesting(), MaterializationAttemptAdmission.CREATED,
                     TriggerKind.CREATION, intent),
                     event.occurredAt());
             JdbcMaterializationWrites.insertEvent(connection, event);
@@ -327,7 +328,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             if (change instanceof DefinitionChange.Replace replacement) {
                 replacement.intent().requireApplied(object, definition);
                 JdbcMaterializationCommandReceipts.admit(connection, AttemptCommandReceipt.admitted(commandId,
-                        object, event.requesting(), AttemptCommandReceipt.Admission.REDEFINED,
+                        object, event.requesting(), MaterializationAttemptAdmission.REDEFINED,
                         TriggerKind.REPAIR, replacement.intent()),
                         event.occurredAt());
                 if (replacement.intent().targetLag().isPresent()) {

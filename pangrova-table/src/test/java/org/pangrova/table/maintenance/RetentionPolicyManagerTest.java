@@ -13,8 +13,10 @@
  */
 package org.pangrova.table.maintenance;
 
+import org.pangrova.table.maintenance.enums.RetentionAction;
+
 import org.pangrova.table.api.maintenance.CompactionResult;
-import org.pangrova.table.api.maintenance.MaintenanceOutcome;
+import org.pangrova.table.api.enums.MaintenanceOutcome;
 import org.pangrova.table.api.maintenance.MaintenanceStatus;
 import org.pangrova.table.api.maintenance.OrphanCleanupResult;
 import org.pangrova.table.api.maintenance.SnapshotExpirationResult;

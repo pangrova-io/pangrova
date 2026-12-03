@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query;
 
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.query.execution.dispatch.task.SetSessionTask;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
@@ -15,7 +16,7 @@ import org.pangrova.persistence.query.postgresql.session.JdbcSqlSessionStore;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
 import org.pangrova.query.api.journal.QueryAcceptanceRequest;
 import org.pangrova.query.api.session.QuerySession;
-import org.pangrova.query.api.session.SqlSessionException;
+import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.query.api.session.SqlSessionState;
 import org.pangrova.query.api.submission.AsyncSubmitConfig;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -150,7 +151,7 @@ class SqlSessionQueryAdmissionIntegrationTest extends ContainerTestBase {
             assertThatThrownBy(() -> manager.submitSessionQueryAsync("stale-new", READ_SQL,
                     session("stale-new"), acceptance("b"), opened.selection()))
                     .isInstanceOfSatisfying(SqlSessionException.class, failure ->
-                            assertThat(failure.reason()).isEqualTo(SqlSessionException.Reason.REVISION_CONFLICT));
+                            assertThat(failure.reason()).isEqualTo(SqlSessionFailureReason.REVISION_CONFLICT));
 
             var statelessContext = new StatementExecutionContext(null, "stateless", session("stateless"));
             assertThatThrownBy(() -> new SetSessionTask().execute((SetSessionStatement)
