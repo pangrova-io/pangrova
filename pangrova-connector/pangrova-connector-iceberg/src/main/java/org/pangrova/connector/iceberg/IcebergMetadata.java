@@ -184,7 +184,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     private void requireOrdinaryMutation(ConnectorSession session, ConnectorTableHandle table) {
         var handle = (IcebergTableHandle) table;
-        acceptedPublications.requireOrdinaryMutation(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
+        acceptedPublications.requireOrdinaryMutation(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()));
     }
 
     @Override
@@ -219,7 +220,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             DistributedWriteCommitContext context) {
         var handle = (IcebergOutputTableHandle) outputHandle;
         String tenant = tenantId(session);
-        acceptedPublications.requireOrdinaryMutation(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
+        acceptedPublications.requireOrdinaryMutation(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()));
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
         writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
     }
@@ -276,7 +278,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         java.util.Objects.requireNonNull(context, "Required publication needs its exact commit context");
         var handle = (IcebergOutputTableHandle) outputHandle;
         String tenant = tenantId(session);
-        acceptedPublications.requireOrdinaryMutation(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
+        acceptedPublications.requireOrdinaryMutation(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()));
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
         var completion = writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
         if (completion.completion() == IcebergCommitCompletion.VERIFIED_AFTER_TIMEOUT) {

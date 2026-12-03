@@ -41,6 +41,14 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
         this(catalog, schemaName, tableName, () -> {});
     }
 
+    /**
+     * Creates snapshot metadata scoped to a table and its current ordinary-read admission.
+     *
+     * @param catalog Iceberg catalog
+     * @param schemaName table namespace
+     * @param tableName table name
+     * @param requireOrdinary current table admission check
+     */
     public IcebergSnapshotAwareMetadata(Catalog catalog, String schemaName, String tableName,
             Runnable requireOrdinary) {
         this.catalog = catalog;
