@@ -17,6 +17,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor.CompactionSummary;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -119,6 +120,12 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                 assertThat(added.keySet().stream().filter(uri -> uri.endsWith(".parquet"))).hasSize(2);
                 assertThat(added.keySet().stream().filter(uri -> uri.endsWith(".avro"))).isNotEmpty();
                 assertThat(candidate.inventory()).containsAllEntriesOf(original).containsAllEntriesOf(added);
+                long originalDataBytes = original.values().stream().filter(r -> r.uri().endsWith(".parquet"))
+                        .mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
+                long producedDataBytes = added.values().stream().filter(r -> r.uri().endsWith(".parquet"))
+                        .mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
+                assertThat(candidate.summary()).isEqualTo(
+                        new CompactionSummary(10, 2, originalDataBytes, originalDataBytes - producedDataBytes, 0));
                 assertThat(candidate.evidence().selected()).extracting(CatalogObjectMembership.Required::uri)
                         .contains(candidate.metadataUri()).doesNotContain(baseUri);
                 assertThat(candidate.evidence().membershipDigest()).matches("[0-9a-f]{64}");

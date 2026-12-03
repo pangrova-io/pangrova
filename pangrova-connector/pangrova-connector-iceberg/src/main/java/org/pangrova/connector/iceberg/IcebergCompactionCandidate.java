@@ -5,6 +5,7 @@ import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.TableMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
+import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor.CompactionSummary;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.common.text.Utf8Order;
@@ -17,7 +18,7 @@ import java.util.Optional;
 /** Stages a private SDK REPLACE using only the original parent and the admitted run's reserved FileIO. */
 final class IcebergCompactionCandidate {
     record Candidate(String parentUri, String metadataUri, IcebergCatalogPublication.Evidence evidence,
-            Map<String, CatalogObjectMembership.Receipt> inventory) {
+            Map<String, CatalogObjectMembership.Receipt> inventory, CompactionSummary summary) {
         Candidate {
             inventory = Map.copyOf(inventory);
         }
@@ -39,24 +40,31 @@ final class IcebergCompactionCandidate {
             throw new IllegalArgumentException("Iceberg compaction requires its observed exact version-2 parent");
         }
         String candidateUri = IcebergWriteCandidate.candidateUri(plan, base);
+        CompactionSummary fresh = null;
         if (!io.hasVerified(candidateUri)) {
             var table = new BaseTable(new IcebergWriteCandidate.CandidateOperations(io, base, candidateUri),
                     plan.qualifiedTable());
-            var result = IcebergCompactionExecutor.compact(table,
+            fresh = IcebergCompactionExecutor.compact(table,
                     IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES, run.runId());
-            if (result.filesCompacted() == 0) {
+            if (fresh.filesCompacted() == 0) {
                 io.freeze();
                 return Optional.empty();
             }
         }
         var candidate = IcebergPublicationMetadata.read(io, candidateUri);
         requireCandidate(run, base, candidate);
+        var statistics = new IcebergCompactionStatistics();
+        IcebergPublicationProof.verifyClosure(base, io, ignored -> {}, statistics::original);
         var selected = new java.util.TreeMap<String, CatalogObjectMembership.Required>(Utf8Order::compareUnsigned);
         IcebergPublicationProof.verifyClosure(candidate, io,
-                row -> IcebergPublicationProof.add(selected, row), file -> {});
+                row -> IcebergPublicationProof.add(selected, row), statistics::candidate);
+        var summary = statistics.summary();
+        if (fresh != null && !fresh.equals(summary)) {
+            throw new IllegalStateException("Iceberg compaction result differs from exact snapshot accounting");
+        }
         var inventory = io.freeze();
         return Optional.of(new Candidate(parentUri, candidateUri,
-                IcebergPublicationProof.evidence(plan, candidate, selected, inventory), inventory));
+                IcebergPublicationProof.evidence(plan, candidate, selected, inventory), inventory, summary));
     }
 
     private static void requireCandidate(ConnectorMaintenanceRun run, TableMetadata base, TableMetadata next) {
