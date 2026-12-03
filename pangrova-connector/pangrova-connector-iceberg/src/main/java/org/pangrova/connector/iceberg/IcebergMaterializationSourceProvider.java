@@ -383,6 +383,21 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
     }
 
     @Override
+    public Optional<SourceSnapshotRef> describeOriginalRetainedFull(SourceRef source, String tenant,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policyFingerprint) {
+        requireSource(source);
+        requireText(tenant, "tenant");
+        requireText(policyFingerprint, "policyFingerprint");
+        Table table = load(source);
+        if (selected.statisticsVersion().isEmpty()
+                || !IcebergRetainedReadRelease.supportsOriginalRetention(catalog, table)) {
+            return Optional.empty();
+        }
+        return Optional.of(IcebergMaterializationSnapshotIdentity.describeSelected(table, source, selected,
+                policyFingerprint, schemaFingerprint(table), physicalTableUuid(table)));
+    }
+
+    @Override
     public boolean recognizesExactReadToken(SourceSnapshotRef snapshot) {
         return CONNECTOR_ID.equals(snapshot.connectorId())
                 && IcebergMaterializationSnapshotIdentity.exact(snapshot.snapshotToken());

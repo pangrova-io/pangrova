@@ -104,7 +104,7 @@ public final class MaterializationKernelFactory {
                                 coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken,
                                 extensions, selected -> compiler.get().forSession(
                                         SessionContextConverter.toConnectorSession(selected)), accessControl)),
-                new CoordinatorSourceSnapshotPinner(catalogs),
+                sourcePinning(),
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,
                 fence,
@@ -143,8 +143,12 @@ public final class MaterializationKernelFactory {
         return new NativeCommitPublicationVerifier(metadataDataSource);
     }
 
+    /** Returns the shared ordinary and original retained FULL pinning strategy. */
     public org.pangrova.materialization.api.port.SourceSnapshotPinner sourcePinning() {
-        return new CoordinatorSourceSnapshotPinner(catalogs);
+        var authority = new CoordinatorSourceSnapshotPinner.OriginalFullAuthority(
+                new CoordinatorRetainedReadHolds(catalogs, retainedAuthority.holds()),
+                coordination::requireExecutionAnchor);
+        return new CoordinatorSourceSnapshotPinner(catalogs, java.util.Optional.of(authority));
     }
 
     public Clock clock() {

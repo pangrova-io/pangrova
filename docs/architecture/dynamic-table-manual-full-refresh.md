@@ -128,7 +128,7 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 state, target lag, and published generation. The maintenance tick is
 leader-gated and runs schedule claims, attempt reconciliation, source-pin
 sweeping, and GC in that order. The ordinary sweeper has no eligible holds
-without positive original authority; the private retained-release lifecycle
+without positive original authority; the original retained-read release lifecycle
 remains distinct and exact. Recovery resumes from the published head rather
 than treating a process timeout as a release receipt.
 A refresh callback can complete after its schedule lease expires or is revoked.
@@ -293,7 +293,7 @@ V199 admission before scheduler write-context publication, canonical task
 owner, and historical replay rejection. Later source and base commits remain
 outside the selected physical read scope. This is control-plane evidence,
 not Native query execution or a public strategy activation.
-The private durable retained-read lifecycle supports two exact member sets.
+The durable retained-read lifecycle supports two exact member sets.
 The single-source Iceberg FULL shape reserves only the original TARGET,
 including its canonical planner relation key; it has no base and does not
 acquire a duplicate ordinary source tag. The affected-key shape reserves
@@ -325,10 +325,19 @@ a lost acknowledgement is re-observed for the same durable intent. All member
 receipts are required to finish. Only a shape with an original base releases
 its corresponding protected generation reader. V225 preserves existing
 three-role records, including unresolved ones, without backfilling receipts.
-The public planner and production CTAS strategy activation remain unchanged.
-Local control-plane and official SDK/PostgreSQL fixtures are not a qualification
-of real Native execution, allocated remote exchange drain or cloud release.
-V226 extends the same private retained lifecycle to an exact single-source
+The original FULL path is selected for a replay-safe, single ordinary
+Iceberg projection/filter with a current positive snapshot, configured FULL
+Dynamic Table (including Continuous Query), no upstream materialization, and
+the connector's explicitly supported original release authority. The first
+cohort is the official JDBC Iceberg catalog with local HadoopFileIO; Hadoop
+catalog and other storage cohorts keep their existing ordinary route.
+The planner does not use the internal exact-token path for incremental or
+Materialized View plans. A retained FULL attempt requires the original
+requesting definer; a scheduled execution carries the same registered query
+authority. The V203/V205 TARGET record, admission and release remain the sole
+retained owner evidence. Independent Native scheduled-refresh, read and release
+qualification remains a merge gate, not a completed production/cloud claim.
+V226 extends the same retained lifecycle to an internal exact single-source
 Iceberg identity-partition replacement. Its original TARGET and BEFORE
 snapshots must remain held while the connector proves the complete changed
 partition membership, and BASE_PHYSICAL must identify the actual earlier

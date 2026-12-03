@@ -22,6 +22,17 @@ import java.util.function.Supplier;
 final class IcebergRetainedReadRelease {
     private IcebergRetainedReadRelease() {}
 
+    /** Read-only eligibility for the same official JDBC CAS and local FileIO used by release. */
+    static boolean supportsOriginalRetention(Catalog catalog, Table table) {
+        if (catalog.getClass() != JdbcCatalog.class || !(table instanceof HasTableOperations operations)
+                || operations.operations().io().getClass() != HadoopFileIO.class
+                || !IcebergRefOperations.isLocalAbsoluteLocation(table.location())) {
+            return false;
+        }
+        var current = operations.operations().current();
+        return current != null && IcebergRefOperations.isLocalAbsoluteLocation(current.metadataFileLocation());
+    }
+
     static RetainedReadRelease.Receipt release(Catalog catalog, Supplier<Table> open,
             RetainedReadRelease.Request request, String tag) {
         // Hadoop's process-local lock and rename are not a cross-Coordinator CAS.

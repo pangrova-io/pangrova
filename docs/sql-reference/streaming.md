@@ -215,7 +215,13 @@ AS SELECT * FROM catalog.schema.orders WHERE status = 'ACTIVE';
 A continuous query is created as a Dynamic Table whose target lag is the
 `REFRESH EVERY` interval. Creation bootstraps a full generation; the durable
 materialization scheduler refreshes it at that interval. The default remains
-`FULL`. To require proven incremental refresh, specify `REFRESH_MODE = INCREMENTAL`
+`FULL`. A single replay-safe current Iceberg projection/filter on an official
+JDBC catalog with local HadoopFileIO can select the original retained FULL
+path; its owner and release follow the same durable materialization lifecycle.
+Other supported ordinary sources retain the existing FULL path. The first
+cohort's independent Native scheduling qualification is required before a
+production support claim. To require proven incremental refresh, specify
+`REFRESH_MODE = INCREMENTAL`
 after the interval and optionally pin `INCREMENTAL_STRATEGY = APPEND_ONLY` or
 `PARTITION_REPLACE`. Both use the same eligibility and publication rules as a
 Dynamic Table; unsupported changes fail rather than trigger a hidden full refresh.
