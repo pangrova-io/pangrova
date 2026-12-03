@@ -10,14 +10,14 @@ import java.nio.file.Path;
 import java.util.List;
 
 /** Actual dedicated SDK provider owners in a JUnit-isolated fixture trust context. */
-public final class S3SdkWireFixture {
+final class S3SdkWireFixture {
     private S3SdkWireFixture() {}
 
-    @FunctionalInterface public interface Exercise {
+    @FunctionalInterface interface Exercise {
         void run(Session fixture) throws Exception;
     }
 
-    public static void exercise(Path directory, String bucket, Exercise exercise) throws Exception {
+    static void exercise(Path directory, String bucket, Exercise exercise) throws Exception {
         try (var wire = new S3VersionedMultipartFixture(directory, bucket, "123456789012")) {
             Path trust = directory.resolve("s3-wire-trust.jks");
             wire.writeTrustStore(trust, "test-fixture".toCharArray());
@@ -38,7 +38,7 @@ public final class S3SdkWireFixture {
         }
     }
 
-    public record Session(S3VersionedMultipartFixture wire) {
+    record Session(S3VersionedMultipartFixture wire) {
         ObjectStoreAccessorProvider provider() {
             return new S3ObjectStoreAccessorProvider(
                     StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")));

@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.feature;
+package org.pangrova.testing.integration.catalog;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.Schema;
@@ -28,6 +28,8 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.iceberg.IcebergConnector;
 import org.pangrova.connector.paimon.PaimonConnectorFactory;
+import org.pangrova.coordinator.feature.DatasetSnapshotReadAssertions;
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
@@ -85,8 +87,6 @@ import org.pangrova.security.mask.ColumnMaskingProcessor;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
 import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
 import org.pangrova.server.coordinator.bootstrap.PaimonAuthoritativeCatalogFactory;
-import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest;
-import org.pangrova.testing.integration.catalog.S3SdkWireFixture;
 import org.pangrova.testing.testkit.constants.TestObservability;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -107,7 +107,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Real SQL Dataset metadata service and durable ordinary read preparation, with no simulated data endpoint. */
 @Isolated
-public class PaimonMixedDatasetServiceIntegrationTest {
+class PaimonMixedDatasetServiceIntegrationTest {
     @TempDir Path directory;
 
     @Test
@@ -117,7 +117,7 @@ public class PaimonMixedDatasetServiceIntegrationTest {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> verify(db, directory, fixture.wire().endpoint()));
     }
 
-    public static void verify(DataSource db, Path directory, String endpoint) throws Exception {
+    static void verify(DataSource db, Path directory, String endpoint) throws Exception {
         var repository = new PostgresCatalogDeploymentRepository(db);
         var paimon = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 Map.of("warehouse", "s3://fixture-bucket/warehouse", "metastore", "pangrova",
@@ -259,13 +259,9 @@ public class PaimonMixedDatasetServiceIntegrationTest {
                 ReadRequest request;
                 try {
                     var manifest = published.readManifestSha256().orElseThrow();
-                    var read = reopened.snapshotRead(key, reader, manifest);
-                    verifyHistoricalFence(reopenedStore, key, read, snapshots);
                     request = ReadRequest.snapshot(key, manifest, "alice", readId, published.definition().columns(),
                             anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(), now.plusSeconds(60));
-                    var lease = reopenedStore.prepareRead(request, read.intent(), now);
-                    assertThat(lease.state()).isEqualTo(TrainingDatasetReadState.PREPARING);
-                    assertThat(reopenedStore.prepareRead(request, read.intent(), now)).isEqualTo(lease);
+                    DatasetSnapshotReadAssertions.requirePreparedRead(reopened, request, reader, snapshots, now);
                     assertThat(reopenedStore.requestClose("tenant", readId, "alice", now).orElseThrow().state())
                             .isEqualTo(TrainingDatasetReadState.CLOSING);
                 } finally {
@@ -292,21 +288,6 @@ public class PaimonMixedDatasetServiceIntegrationTest {
                 authority.cleanupMetadata().requireSuccess();
                 tracker.retireQueryIssuance(queryId);
             }
-        }
-    }
-
-    private static void verifyHistoricalFence(JdbcTrainingDatasetLifecycleStore store, Key key,
-            TrainingDatasetStatementService.SnapshotRead read, Map<String, String> snapshots) {
-        var fence = read.session().snapshotReadFence().orElseThrow();
-        assertThat(fence.sourceCount()).isEqualTo(2);
-        assertThat(read.session().sourceSnapshots()).containsEntry("ice.db.labels", Long.parseLong(
-                snapshots.get("ice.db.labels"))).containsEntry("lake.db.docs", Long.parseLong(
-                snapshots.get("lake.db.docs")));
-        for (var member : store.sourceHolds(key)) {
-            var hold = member.hold();
-            var selection = fence.requireSource(hold.source().id());
-            assertThat(selection.sourceIdentity()).isEqualTo(hold.readIdentity());
-            assertThat(selection.catalogSha256()).isEqualTo(hold.catalogSha256());
         }
     }
 
