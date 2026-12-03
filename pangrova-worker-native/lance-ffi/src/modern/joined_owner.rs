@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{stream, StreamExt};
 use object_store::{path::Path, GetOptions, GetResult, GetResultPayload, ObjectMeta};
-use tokio::sync::Mutex;
+use tokio::{sync::{Mutex, oneshot}, task::JoinHandle};
 
 pub(crate) const JOINED_RANGE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -56,8 +56,9 @@ pub(crate) trait JoinedExactOwner: Debug + Send + Sync {
 pub(crate) struct JoinedReadTask {
     terminal: AtomicBool,
     serial: Mutex<()>,
-    #[cfg(all(test, feature = "native-owner-fixtures"))]
-    pending: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    // At most one entered blocking callback under the serial task admission.
+    // If its async wait is dropped, this owner still joins the real call.
+    pending: std::sync::Mutex<Vec<JoinHandle<()>>>,
 }
 
 struct PendingCall<'a> {
@@ -96,11 +97,84 @@ impl JoinedReadTask {
     pub(crate) async fn close(&self) -> object_store::Result<()> {
         self.terminal.store(true, Ordering::Release);
         let _drained = self.serial.lock().await;
-        #[cfg(all(test, feature = "native-owner-fixtures"))]
         self.drain_blocking().await?;
         Ok(())
     }
 }
+
+// A dropped async wait transfers the handle into the same task. The closure
+// also retains that task/context, so no active host allocation can be freed
+// even if a caller abandons the async future. Explicit close joins every
+// retained handle before reporting a drained SDK owner.
+struct PendingJoin<'a> {
+    task: &'a JoinedReadTask,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for PendingJoin<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.task.pending.lock().unwrap_or_else(|error| error.into_inner()).push(handle);
+        }
+    }
+}
+
+impl PendingJoin<'_> {
+    async fn join(&mut self) -> object_store::Result<()> {
+        let handle = self.handle.as_mut()
+            .ok_or_else(|| denied("Missing owned blocking completion"))?;
+        let result = handle.await;
+        self.handle.take();
+        result.map_err(|_| denied("Native exact blocking call did not join"))
+    }
+}
+
+impl JoinedReadTask {
+    // Private to this owner. All callers enter through call(), which holds
+    // serial admission until the completion or its PendingJoin is retained.
+    async fn blocking_call<T: Send + 'static>(
+        self: &Arc<Self>,
+        call: impl FnOnce() -> object_store::Result<T> + Send + 'static,
+    ) -> object_store::Result<T> {
+        if self.terminal.load(Ordering::Acquire)
+            || !self.pending.lock().unwrap_or_else(|error| error.into_inner()).is_empty()
+        {
+            return Err(denied("Native exact callback task is terminal"));
+        }
+        let task = self.clone();
+        let (send, receive) = oneshot::channel();
+        let handle = tokio::task::spawn_blocking(move || {
+            // This thread is outside the async SDK worker; a host backend can
+            // synchronously use its existing runtime without nested block_on.
+            let result = if task.terminal.load(Ordering::Acquire) {
+                Err(denied("Native exact callback closed before entry"))
+            } else {
+                call()
+            };
+            let _ = send.send(result);
+        });
+        let mut joined = PendingJoin { task: self, handle: Some(handle) };
+        let result = receive.await;
+        joined.join().await?;
+        result.map_err(|_| denied("Native exact callback returned no result"))?
+    }
+
+    async fn drain_blocking(&self) -> object_store::Result<()> {
+        let mut failure = None;
+        loop {
+            // Pop one handle only; cancellation while joining returns that
+            // handle to this same task, never drops unjoined work.
+            let next = self.pending.lock().unwrap_or_else(|error| error.into_inner()).pop();
+            let Some(handle) = next else { break };
+            let mut joined = PendingJoin { task: self, handle: Some(handle) };
+            if let Err(error) = joined.join().await {
+                failure = Some(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
 
 #[cfg(all(test, feature = "native-owner-fixtures"))]
 #[path = "../../sdk-tests/modern-catalog/src/joined_owner/native_callback.rs"]

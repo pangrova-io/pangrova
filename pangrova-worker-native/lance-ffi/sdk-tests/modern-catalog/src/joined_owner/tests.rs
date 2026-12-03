@@ -202,3 +202,51 @@ fn task_close_drains_entered_operation_and_dropped_call_latches_admission() {
         task.close().await.unwrap();
     });
 }
+
+/// Normal cancellation of an async caller must not detach its already
+/// entered synchronous storage owner. No C++ callback or provider is mocked
+/// as drained here; the real blocking completion must return before close.
+#[test]
+fn ordinary_joined_blocking_call_is_retained_until_actual_completion() {
+    runtime().block_on(async {
+        let task = Arc::new(JoinedReadTask::default());
+        let (entered, observed) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        let active = tokio::spawn({
+            let task = task.clone();
+            let completed = completed.clone();
+            async move {
+                task.call(async {
+                    task.blocking_call(move || {
+                        entered.send(()).map_err(|_| denied("Ordinary call observer closed"))?;
+                        wait.recv_timeout(std::time::Duration::from_secs(5))
+                            .map_err(|_| denied("Ordinary call release timed out"))?;
+                        completed.store(true, Ordering::Release);
+                        Ok(())
+                    })
+                    .await
+                })
+                .await
+            }
+        });
+        observed.await.unwrap();
+        // The caller ends its wait, but the owner has not finished the actual
+        // blocking operation yet. Task close must wait for that actual join.
+        active.abort();
+        assert!(active.await.unwrap_err().is_cancelled());
+        let mut closing = tokio::spawn({
+            let task = task.clone();
+            async move { task.close().await }
+        });
+        tokio::select! {
+            result = &mut closing => panic!("Closed before joined operation: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+        assert!(!completed.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        closing.await.unwrap().unwrap();
+        assert!(completed.load(Ordering::Acquire));
+        assert!(task.pending.lock().unwrap().is_empty());
+    });
+}

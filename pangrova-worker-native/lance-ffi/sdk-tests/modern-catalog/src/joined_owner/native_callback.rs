@@ -3,7 +3,6 @@
 //! completion, including an entered operation whose Rust future was dropped.
 use super::*;
 use std::ffi::c_void;
-use tokio::{sync::oneshot, task::JoinHandle};
 
 type StatCall = unsafe extern "C" fn(*mut c_void, *mut NativeObjectStat) -> i32;
 type ReadCall = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i32;
@@ -152,74 +151,6 @@ impl JoinedExactOwner for NativeCallbackOwner {
     }
 }
 
-// A dropped async wait transfers the handle into the same task. The closure
-// also retains that task/context, so no active host allocation can be freed
-// even if a caller abandons the async future. Explicit close joins every
-// retained handle before reporting a drained SDK owner.
-struct PendingJoin<'a> {
-    task: &'a JoinedReadTask,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Drop for PendingJoin<'_> {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            self.task.pending.lock().unwrap_or_else(|error| error.into_inner()).push(handle);
-        }
-    }
-}
-
-impl PendingJoin<'_> {
-    async fn join(&mut self) -> object_store::Result<()> {
-        let result = self.handle.as_mut().expect("owned blocking completion").await;
-        self.handle.take();
-        result.map_err(|_| denied("Native exact blocking call did not join"))
-    }
-}
-
-impl JoinedReadTask {
-    async fn blocking_call<T: Send + 'static>(
-        self: &Arc<Self>,
-        call: impl FnOnce() -> object_store::Result<T> + Send + 'static,
-    ) -> object_store::Result<T> {
-        if self.terminal.load(Ordering::Acquire)
-            || !self.pending.lock().unwrap_or_else(|error| error.into_inner()).is_empty()
-        {
-            return Err(denied("Native exact callback task is terminal"));
-        }
-        let task = self.clone();
-        let (send, receive) = oneshot::channel();
-        let handle = tokio::task::spawn_blocking(move || {
-            // This thread is outside the async SDK worker; a host backend can
-            // synchronously use its existing runtime without nested block_on.
-            let result = if task.terminal.load(Ordering::Acquire) {
-                Err(denied("Native exact callback closed before entry"))
-            } else {
-                call()
-            };
-            let _ = send.send(result);
-        });
-        let mut joined = PendingJoin { task: self, handle: Some(handle) };
-        let result = receive.await;
-        joined.join().await?;
-        result.map_err(|_| denied("Native exact callback returned no result"))?
-    }
-
-    pub(super) async fn drain_blocking(&self) -> object_store::Result<()> {
-        let mut failure = None;
-        loop {
-            // Pop one handle only; cancellation while joining returns that
-            // handle to this same task, never drops unjoined work.
-            let next = self.pending.lock().unwrap_or_else(|error| error.into_inner()).pop();
-            let Some(handle) = next else { break };
-            let mut joined = PendingJoin { task: self, handle: Some(handle) };
-            if let Err(error) = joined.join().await {
-                failure = Some(error);
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
-}
 
 #[cfg(test)]
 mod tests;
