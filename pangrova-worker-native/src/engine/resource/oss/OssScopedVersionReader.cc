@@ -459,21 +459,8 @@ ScopedVersionReadLease openPrivateOssRetainedObjectReader(const pb::ExactObjectR
     const std::string& tenant, std::shared_ptr<StorageReadLease> lease,
     uint64_t taskDeadlineEpochMs, StorageReadLease::Deadline until,
     const std::string& workerCaBundle) {
-  const auto& fingerprint = catalog.configuration_fingerprint();
-  if (!validExactObjectRevisionEnvelope(original) || original.provider() != pb::ExactObjectRevisionRef::PROVIDER_OSS
-      || !boundedExactObjectField(catalog.catalog_name(), 4096)
-      || !boundedExactObjectField(catalog.connector_provider(), 4096)
-      || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
-      || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
-      || fingerprint.algorithm() != pb::Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
-      || !fingerprint.GetReflection()->GetUnknownFields(fingerprint).empty()
-      || (profile != ExactObjectRouteProfile::ArtifactGeneration && profile != ExactObjectRouteProfile::ManagedSource)
-      || root.empty() || root.size() > 8192) {
-    invalidScope();
-  }
-  const auto catalogBytes = catalog.SerializeAsString();
-  auto route = requireExactObjectRoute({original.provider(), uri, original.object_key(),
-      original.scope_sha256(), catalogBytes, root, profile}, storage, tenant);
+  if (original.provider() != pb::ExactObjectRevisionRef::PROVIDER_OSS) invalidScope();
+  auto route = requireRetainedExactObjectRoute(original, uri, catalog, root, profile, storage, tenant);
   return ScopedVersionReadLease::openRetained(original, std::move(lease), taskDeadlineEpochMs, until,
       [&](const auto& receipt) {
         return openOssReader(receipt.object_key(), receipt.version_id(), receipt.size_bytes(),

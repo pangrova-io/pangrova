@@ -59,4 +59,12 @@ std::pair<std::string_view, std::string_view> requireExactObjectLocation(
 ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& original,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
+// Private retained member/artifact route. The supplied original catalog and
+// receipt remain with the trusted existing owner, not a newly created grant.
+ExactObjectRoute requireRetainedExactObjectRoute(
+    const protocol::v2::ExactObjectRevisionRef& original, std::string_view uri,
+    const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
+    ExactObjectRouteProfile profile, const protocol::v2::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant);
+
 }  // namespace pangrova::resource

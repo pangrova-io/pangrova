@@ -34,6 +34,8 @@ class ScopedVersionReadLease final {
   ObservedObjectStat statExact(StorageReadLease::Deadline until) const;
   /** Checkpoint for a caller consuming complete verified private output. */
   void requireActive(StorageReadLease::Deadline until) const;
+  // Request cancellation of the original task, not merely one object reader.
+  void requestTaskCancel() const;
 
  private:
   static ScopedVersionReadLease openOriginal(uint64_t size, std::string version,

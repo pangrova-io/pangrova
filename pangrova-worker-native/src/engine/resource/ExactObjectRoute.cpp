@@ -202,4 +202,24 @@ ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
   return route;
 }
 
+ExactObjectRoute requireRetainedExactObjectRoute(const ExactObjectRevisionRef& original, std::string_view uri,
+    const CatalogExecutionBinding& catalog, std::string_view root, ExactObjectRouteProfile profile,
+    const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  const auto& fingerprint = catalog.configuration_fingerprint();
+  if (!validExactObjectRevisionEnvelope(original)
+      || !boundedExactObjectField(catalog.catalog_name(), 4096)
+      || !boundedExactObjectField(catalog.connector_provider(), 4096)
+      || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
+      || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
+      || fingerprint.algorithm() != Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
+      || !known(fingerprint)
+      || (profile != ExactObjectRouteProfile::ArtifactGeneration && profile != ExactObjectRouteProfile::ManagedSource)
+      || root.empty() || root.size() > 8192) {
+    throw std::invalid_argument("Invalid exact retained object authority");
+  }
+  const auto catalogBytes = catalog.SerializeAsString();
+  return requireExactObjectRoute({original.provider(), uri, original.object_key(),
+      original.scope_sha256(), catalogBytes, root, profile}, storage, tenant);
+}
+
 }  // namespace pangrova::resource

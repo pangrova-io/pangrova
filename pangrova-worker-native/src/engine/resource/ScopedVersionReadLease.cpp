@@ -71,6 +71,10 @@ void ScopedVersionReadLease::requireActive(StorageReadLease::Deadline until) con
   lease_->requireReadActive(*deadline_, until);
 }
 
+void ScopedVersionReadLease::requestTaskCancel() const {
+  lease_->requestTaskCancel();
+}
+
 RangeStatus ScopedVersionReadLease::readAt(uint64_t offset, std::span<uint8_t> destination,
     StorageReadLease::Deadline until) const {
   return lease_->readOriginalRange(*reader_, size_, *deadline_, offset, destination, until);

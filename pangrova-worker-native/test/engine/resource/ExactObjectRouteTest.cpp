@@ -96,6 +96,19 @@ TEST(ExactObjectRouteTest, PreservesTheSharedManagedRootScopeForBothProviders) {
     const auto uri = root + "/data/member.lance";
     const auto route = requireExactObjectRoute({provider, uri, "warehouse/table.lance/data/member.lance",
         scope, catalog, root, ExactObjectRouteProfile::ManagedSource}, storage, "tenant");
+    ExactObjectRevisionRef original;
+    original.set_provider(provider);
+    original.set_scope_sha256(scope);
+    original.set_object_key("warehouse/table.lance/data/member.lance");
+    original.set_version_id("original");
+    original.set_size_bytes(17);
+    const auto retained = requireRetainedExactObjectRoute(original, uri, storage.catalog(), root,
+        ExactObjectRouteProfile::ManagedSource, storage, "tenant");
+    EXPECT_EQ(retained.bucket, route.bucket);
+    EXPECT_EQ(retained.endpoint, route.endpoint);
+    EXPECT_EQ(retained.region, route.region);
+    EXPECT_EQ(retained.addressing, route.addressing);
+    EXPECT_EQ(retained.tls, route.tls);
     EXPECT_EQ(route.bucket, "bucket");
     EXPECT_EQ(route.endpoint, endpoint);
     EXPECT_EQ(route.region, region);

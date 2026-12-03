@@ -211,6 +211,10 @@ class StorageReadLease final : public std::enable_shared_from_this<StorageReadLe
     return reader;
   }
 
+  // A caller cancelling its original task notifies that existing task owner.
+  // Individual reader close still releases only the reader.
+  void requestTaskCancel() const { budget_->requestCancel(); }
+
   void revokeAndDrain() {
     std::unique_lock lock(mutex_);
     revoked_ = true;

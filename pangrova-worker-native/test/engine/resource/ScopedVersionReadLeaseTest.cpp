@@ -62,6 +62,10 @@ TEST(ScopedVersionReadLeaseTest, RetainedMemberUsesOneOriginalTaskOwnerForStatAn
   EXPECT_EQ(observed.returned_bytes, 3);
   EXPECT_EQ(observed.failed_calls, 0);
   EXPECT_EQ(budget->activeReads(), 0);
+  // Explicit ordinary task cancellation uses the exact original owner.
+  reader.requestTaskCancel();
+  EXPECT_TRUE(budget->stopped());
+  EXPECT_EQ(budget->activeReads(), 0);
 }
 
 }  // namespace
