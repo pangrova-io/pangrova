@@ -359,6 +359,73 @@ class TaskAdmissionRegistryTest {
         assertThat(registry.resolveRuntimeFilterAttempt(actual)).isNull();
     }
 
+    @Test
+    void expiredExecutionReplaysActualNativeReleaseUntilTerminalDeliveryIsOver() {
+        var clock = new AdmissionClock(1000);
+        var ticker = new java.util.concurrent.atomic.AtomicLong(100);
+        var registry = new TaskAdmissionRegistry(1, clock, ticker::get);
+        var task = exactDeadlineTask();
+        var seal = sealRequest(task).toBuilder()
+                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()).build();
+        var receipt = deadlineReceipt(task);
+        registry.reserve(task, "local").admitted();
+        clock.time.set(2000);
+        registry.retainDrainReceipt("local", receipt, 2000);
+        registry.removeExpired("task", "local");
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(receipt);
+        assertThat(registry.inFlightTaskCount()).isZero();
+
+        long horizon = org.pangrova.protocol.constants.TerminalReportDeliveryPolicy.ACK_RETENTION.toNanos();
+        ticker.addAndGet(horizon - 1);
+        clock.time.set(1000); // A wall-clock rollback cannot readmit the expired attempt.
+        assertThatThrownBy(() -> registry.reserve(task, "again")).isInstanceOf(TaskAdmissionException.class)
+                .hasMessageContaining("deadline has expired");
+        assertThatThrownBy(() -> registry.reserve(request("fresh", 3000), "new"))
+                .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("identity limit reached");
+        registry.retainDrainReceipt("local", receipt, 2000); // Replay does not extend retention.
+        ticker.incrementAndGet();
+        assertThat(registry.reserve(request("fresh", 3000), "new").first()).isTrue();
+        assertThat(registry.seal(seal, true).expiredAbsent()).isTrue();
+    }
+
+    @Test
+    void exactPhysicalReceiptCannotBeReplacedOrReboundToAnotherDeadline() {
+        var registry = new TaskAdmissionRegistry(1, NOW);
+        var task = exactDeadlineTask();
+        var receipt = deadlineReceipt(task);
+        registry.reserve(task, "local").admitted();
+        assertThatThrownBy(() -> registry.retainDrainReceipt("local", receipt, 2001))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact admitted task");
+        assertThatThrownBy(() -> registry.retainDrainReceipt("other", receipt, 2000))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact admitted task");
+        registry.retainDrainReceipt("local", receipt, 2000);
+        var changed = receipt.toBuilder().setError(receipt.getError().toBuilder().setCode("OTHER")).build();
+        assertThatThrownBy(() -> registry.retainDrainReceipt("local", changed, 2000))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("changed after first acceptance");
+        var seal = sealRequest(task);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(receipt);
+    }
+
+    private static TaskRequest exactDeadlineTask() {
+        var worker = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                "00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000002");
+        return request("task", 2000).toBuilder().setAttempt(TaskAttemptId.newBuilder().setTaskId("task")
+                .setQueryOrJobId("query").setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("instance").setFencingToken(1))
+                .setWorkerExecutionIdentity(worker.toProto())).build();
+    }
+
+    private static TaskReport deadlineReceipt(TaskRequest task) {
+        return TaskReport.newBuilder().setAttempt(task.getAttempt()).setState(TaskState.TASK_STATE_FAILED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
+                .setError(org.pangrova.protocol.v2.ExecutionError.newBuilder()
+                        .setErrorClass(org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_DEADLINE)
+                        .setCode("TASK_DEADLINE_EXCEEDED").setMessage("Task deadline exceeded")
+                        .setFailedComponent("native")).build();
+    }
+
     private static org.pangrova.protocol.v2.TaskAdmissionSealRequest sealRequest(TaskRequest request) {
         return org.pangrova.protocol.v2.TaskAdmissionSealRequest.newBuilder()
                 .setAttempt(request.getAttempt()).setDeadlineEpochMs(request.getDeadlineEpochMs())

@@ -60,8 +60,15 @@ class TaskIdentityRegistryDrainContractTest {
         var request = request();
         tracker.openQueryIssuance("query");
         tracker.registerTaskRequest("task", request);
-        tracker.bindDispatchTarget(request, TestWorkerInfoBuilder.active("worker", "original-host", 9001, 9002));
+        var boundWorker = TestWorkerInfoBuilder.active("worker", "original-host", 9001, 9002);
+        tracker.bindDispatchTarget(request, boundWorker);
+        var resourceGrant = request.taskRequest().getResourceGrant();
+        long bytes = resourceGrant.getNativeMemoryBytes() + resourceGrant.getShuffleBufferBytes();
+        assertThat(tracker.outstandingMemoryGrants(boundWorker))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(bytes, 0));
         tracker.enterTaskDispatch(request);
+        assertThat(tracker.outstandingMemoryGrants(boundWorker))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(0, bytes));
         var ready = new java.util.ArrayList<String>();
         var shuffle = new java.util.ArrayList<String>();
         var workerManager = new WorkerManager(20_000, 60_000,
@@ -98,6 +105,8 @@ class TaskIdentityRegistryDrainContractTest {
                 }
             });
             verifyExactDrainTriggersCleanup(tracker, executionOwner, grant, request, ready, shuffle);
+            assertThat(tracker.outstandingMemoryGrants(boundWorker))
+                    .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(0, 0));
         }
     }
 
@@ -175,6 +184,79 @@ class TaskIdentityRegistryDrainContractTest {
         completeNotification(registry);
         registry.retireQuery("query");
         assertThat(registry.placementLoad(target, 0)).isZero();
+    }
+
+    @Test
+    void outstandingMemoryGrantsAreHeldUntilTheExactAttemptDrains() {
+        var registry = new TaskIdentityRegistry();
+        var worker = TestWorkerInfoBuilder.active("worker", "original-host", 8001, 8002);
+        var target = worker.workerExecutionIdentity();
+        var request = requestWithGrant("task", "query", 96, 32);
+        var other = requestWithGrant("other", "other-query", 48, 16);
+
+        registry.openQuery("query");
+        registry.registerRequest("task", request);
+        registry.bindTarget(request, worker);
+        registry.bindTarget(request, worker);
+        registry.openQuery("other-query");
+        registry.registerRequest("other", other);
+        registry.bindTarget(other, worker);
+        assertThat(registry.outstandingGrants(target))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(192, 0));
+
+        registry.enterDispatch(request);
+        assertThat(registry.outstandingGrants(target))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(64, 128));
+        registry.sealQuery("query");
+        assertThatThrownBy(() -> registry.remove("task"))
+                .hasMessageContaining("without actual drain evidence");
+        assertThat(registry.outstandingGrants(target))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(64, 128));
+
+        var replacement = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                target.admissionDomainId(), java.util.UUID.randomUUID().toString());
+        assertThat(registry.outstandingGrants(replacement))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(0, 0));
+        assertThat(registry.removeRequest("other", other)).isTrue();
+        assertThat(registry.outstandingGrants(target))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(0, 128));
+        registry.recordExecutionDrain(request, receipt(request));
+        registry.recordExecutionDrain(request, receipt(request));
+        completeNotification(registry);
+        registry.retireQuery("query");
+        assertThat(registry.outstandingGrants(target))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(0, 0));
+    }
+
+    @Test
+    void failedGrantAccountingDoesNotPublishAnUnchargedTarget() {
+        var registry = new TaskIdentityRegistry();
+        var worker = TestWorkerInfoBuilder.active("worker", "original-host", 8001, 8002);
+        var target = worker.workerExecutionIdentity();
+        var first = requestWithGrant("first", "query", Long.MAX_VALUE - 1, 1);
+        var overflow = requestWithGrant("overflow", "query", 1, 0);
+        registry.openQuery("query");
+        registry.registerRequest("first", first);
+        registry.bindTarget(first, worker);
+        registry.registerRequest("overflow", overflow);
+
+        assertThatThrownBy(() -> registry.bindTarget(overflow, worker))
+                .isInstanceOf(ArithmeticException.class);
+        assertThat(registry.removeRequest("overflow", overflow)).isTrue();
+        assertThat(registry.outstandingGrants(target))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(Long.MAX_VALUE, 0));
+        assertThat(registry.placementLoad(target, 0)).isOne();
+        registry.remove("first");
+        assertThat(registry.outstandingGrants(target))
+                .isEqualTo(new CoordinatorTaskTracker.OutstandingMemoryGrants(0, 0));
+    }
+
+    private static SubmitTaskRequest requestWithGrant(String taskId, String queryId, long memory, long buffer) {
+        var task = CanonicalTaskRequestTestFixture.request(taskId, queryId, 0, 0,
+                TaskKind.TASK_KIND_READ, new byte[]{1}).taskRequest();
+        return SubmitTaskRequest.from(task.toBuilder()
+                .setResourceGrant(task.getResourceGrant().toBuilder()
+                        .setNativeMemoryBytes(memory).setShuffleBufferBytes(buffer)).build());
     }
 
     @Test

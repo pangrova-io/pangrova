@@ -15,10 +15,12 @@ import java.util.concurrent.RejectedExecutionException;
 /** Dispatches live read preparation without occupying Worker report or HTTP acknowledgement threads. */
 final class DownstreamStageScheduler implements AutoCloseable {
     private static final int QUEUED_QUERIES = 256;
+    private static final long CAPACITY_RECHECK_MILLIS = 20;
     private static final long DRAIN_TIMEOUT_MILLIS = 30_000;
 
     private final CoordinatorTaskTracker tracker;
     private final ExecutorService executor;
+    private final java.util.concurrent.Semaphore deferredCapacity = new java.util.concurrent.Semaphore(QUEUED_QUERIES);
 
     DownstreamStageScheduler(CoordinatorTaskTracker tracker) {
         this(tracker, ManagedExecutorFactory.newBoundedThreadPool("dag-read-preparation",
@@ -46,6 +48,71 @@ final class DownstreamStageScheduler implements AutoCloseable {
             operation.close();
             throw new PangrovaException(PangrovaErrorCode.RUNTIME_RESOURCE_EXHAUSTED,
                     "Downstream read preparation queue is full", failure);
+        }
+    }
+
+    /**
+     * Wait without blocking report/deadline threads or holding query issuance during a timer.
+     * Actual queued work acquires the existing exact query operation and releases it only on exit.
+     */
+    void deferCapacity(DAGExecutionState state, java.util.concurrent.ScheduledExecutorService deadlines,
+            java.util.function.BooleanSupplier current, java.util.function.BooleanSupplier ready, Runnable retry) {
+        if (!active(state) || !current.getAsBoolean()) return;
+        if (!deferredCapacity.tryAcquire()) throw queueFull(null);
+        try {
+            deadlines.schedule(() -> wakeCapacity(state, deadlines, current, ready, retry),
+                    CAPACITY_RECHECK_MILLIS, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException failure) {
+            deferredCapacity.release();
+            throw queueFull(failure);
+        }
+    }
+
+    private void wakeCapacity(DAGExecutionState state, java.util.concurrent.ScheduledExecutorService deadlines,
+            java.util.function.BooleanSupplier current, java.util.function.BooleanSupplier ready, Runnable retry) {
+        deferredCapacity.release();
+        try {
+            if (!active(state) || !current.getAsBoolean()) return;
+            // Inspect only the captured local witnesses on the timer. Do not churn the
+            // bounded preparation queue or retain an issuance operation while still blocked.
+            if (ready.getAsBoolean()) enqueueCapacity(state, retry);
+            else deferCapacity(state, deadlines, current, ready, retry);
+        } catch (RuntimeException | LinkageError failure) {
+            failCapacity(state, failure);
+        }
+    }
+
+    private void enqueueCapacity(DAGExecutionState state, Runnable retry) {
+        try {
+            var operation = tracker.enterQueryOperation(state.queryId());
+            try {
+                executor.execute(() -> ExecutorDrain.runOwned(executor, () -> {
+                    try (operation) {
+                        if (active(state)) retry.run();
+                    } catch (RuntimeException | LinkageError failure) {
+                        failCapacity(state, failure);
+                    }
+                }));
+            } catch (RuntimeException | Error failure) {
+                operation.close();
+                throw failure;
+            }
+        } catch (RejectedExecutionException failure) {
+            failCapacity(state, queueFull(failure));
+        } catch (RuntimeException | LinkageError failure) {
+            failCapacity(state, failure);
+        }
+    }
+
+    private static PangrovaException queueFull(Throwable cause) {
+        return new PangrovaException(PangrovaErrorCode.RUNTIME_RESOURCE_EXHAUSTED,
+                "Downstream capacity preparation queue is full", cause);
+    }
+
+    private static void failCapacity(DAGExecutionState state, Throwable failure) {
+        if (active(state)) {
+            state.cancelled().set(true);
+            state.completion().completeExceptionally(failure);
         }
     }
 

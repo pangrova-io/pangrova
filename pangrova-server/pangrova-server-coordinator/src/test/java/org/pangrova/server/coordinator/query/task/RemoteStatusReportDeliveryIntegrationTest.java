@@ -1,8 +1,6 @@
 package org.pangrova.server.coordinator.query.task;
 
 import org.pangrova.query.api.enums.QueryState;
-
-
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -32,7 +30,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
     @TempDir Path directory;
 
     @Test
-    void finalStateReport_retriesOnNetworkFailure_eventuallyDelivers() throws Exception {
+    void finalStateReportRetriesOnNetworkFailureEventuallyDelivers() throws Exception {
         try (var fixture = scenario("FINISHED", true, 2, 0)) {
             fixture.finish();
             assertActualDrained(fixture.actualReleasedReport("FINISHED"), TaskState.TASK_STATE_FINISHED);
@@ -46,7 +44,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
     }
 
     @Test
-    void finalStateReport_exhaustsRetries_recordsFailureMetric() throws Exception {
+    void finalStateReportExhaustsRetriesRecordsFailureMetric() throws Exception {
         try (var fixture = scenario("FAILED", true, Integer.MAX_VALUE, 0)) {
             fixture.failDuringExecution();
             var report = fixture.actualReleasedReport("FAILED");
@@ -65,7 +63,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
     }
 
     @Test
-    void cancelledReport_retriesOnTransientFailure() throws Exception {
+    void cancelledReportRetriesOnTransientFailure() throws Exception {
         try (var fixture = scenario("CANCELLED", true, 2, 0)) {
             fixture.cancel();
             var actual = fixture.actualReleasedReport("CANCELLED");
@@ -82,7 +80,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
     }
 
     @Test
-    void nonFinalStateReport_doesNotRetry() throws Exception {
+    void pendingProgressReportIsBestEffortWithoutRetry() throws Exception {
         try (var fixture = scenario("PENDING", false, 1, 0)) {
             fixture.finish();
             fixture.actualReleasedReport("FINISHED");
@@ -91,7 +89,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
             var pending = TaskStatusReport.fromAttempt(actual.reportedAttempt(), actual.taskType(), actual.workerId(),
                     "PENDING", actual.supplementalStats(), null, null, actual.reportSequence(), actual.timestampMs(), null);
             fixture.reporter().report(pending);
-            assertThat(fixture.relay().matchingAttempts()).hasSize(1);
+            assertDroppedProgress(fixture, pending);
             assertThat(fixture.failedReports()).isZero();
             fixture.recoverAndDrain();
             assertFortyTwo(fixture);
@@ -99,7 +97,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
     }
 
     @Test
-    void finalStateReport_unreachableHost_exhaustsRetriesAndDoesNotHideFailure() throws Exception {
+    void finalStateReportUnreachableHostExhaustsRetriesAndDoesNotHideFailure() throws Exception {
         try (var fixture = scenario("FINISHED", true, 0, 0)) {
             fixture.finish();
             TaskStatusReport actual = fixture.actualReleasedReport("FINISHED");
@@ -116,7 +114,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
     }
 
     @Test
-    void finalStateReport_retriesPreserveActualReportSequenceAndFullBodyAfterLostAck() throws Exception {
+    void finalStateReportRetriesPreserveActualReportSequenceAndFullBodyAfterLostAck() throws Exception {
         try (var fixture = scenario("FINISHED", true, 0, 2)) {
             fixture.finish();
             TaskStatusReport actual = fixture.actualReleasedReport("FINISHED");
@@ -138,7 +136,7 @@ class RemoteStatusReportDeliveryIntegrationTest {
     }
 
     @Test
-    void finalStateReport_actualUnregisteredWorker409IsUndeliveredAndRetries() throws Exception {
+    void finalStateReportActualUnregisteredWorker409IsUndeliveredAndRetries() throws Exception {
         try (var fixture = scenario("FINISHED", true, 0, 0)) {
             fixture.unregisterBeforeDrain();
             fixture.finish();
@@ -182,14 +180,13 @@ class RemoteStatusReportDeliveryIntegrationTest {
     }
 
     @Test
-    void actualRunningReportUsesItsProductionOneRetryPolicy() throws Exception {
+    void actualRunningReportIsBestEffortWithoutRetry() throws Exception {
         try (var fixture = scenario("RUNNING", false, 1, 0)) {
             fixture.finish();
             fixture.actualReleasedReport("FINISHED");
-            awaitAttempts(fixture, 2);
-            assertThat(fixture.relay().matchingAttempts()).hasSize(2);
-            assertThat(accepted(fixture.relay().matchingAttempts())).isEqualTo(1);
-            assertThat(fixture.actualRunningReport().state()).isEqualTo("RUNNING");
+            var actual = fixture.actualRunningReport();
+            assertThat(actual.state()).isEqualTo("RUNNING");
+            assertDroppedProgress(fixture, actual);
             assertThat(fixture.failedReports()).isZero();
             fixture.recoverAndDrain();
             assertFortyTwo(fixture);
@@ -200,7 +197,12 @@ class RemoteStatusReportDeliveryIntegrationTest {
     void actualProgressWithoutTerminalBytesAcknowledgesOnlyItsUnchangedHttpRetry() throws Exception {
         try (var fixture = scenario("RUNNING", false, 0, 0)) {
             fixture.startWithoutConsumingResult();
+            // Replay a completed publication, not an asynchronous original still reserving its sequence.
+            awaitAttempts(fixture, 1);
             var actual = fixture.actualRunningReport();
+            var initial = fixture.relay().matchingAttempts().get(0);
+            assertThat(initial.body()).containsExactly(TaskStatusWire.encode(actual));
+            assertThat(accepted(List.of(initial))).isEqualTo(1);
             assertThat(actual.canonicalTaskReport()).isNull();
             assertThat(deliverActualProgress(fixture, actual).getDirective()).isEqualTo(TaskStatusAck.Directive.CONTINUE);
             var changed = TaskStatusReport.fromAttempt(actual.reportedAttempt(), actual.taskType(), actual.workerId(),
@@ -306,6 +308,20 @@ class RemoteStatusReportDeliveryIntegrationTest {
             var attempts = fixture.relay().matchingAttempts();
             return attempts.size() >= count && attempts.get(count - 1).response().get() != null;
         });
+    }
+
+    private static void assertDroppedProgress(NativeReportDeliveryFixture fixture, TaskStatusReport actual) {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30))
+                .until(fixture.relay()::firstSelectedDisconnected);
+        byte[] original = TaskStatusWire.encode(actual);
+        // Progress is asynchronous and best-effort. Keep the relay selected until the exact
+        // dropped attempt remains unique beyond the former progress retry backoff.
+        org.awaitility.Awaitility.await().during(TerminalReportDeliveryPolicy.INITIAL_BACKOFF.multipliedBy(2))
+                .atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                        assertThat(fixture.relay().matchingAttempts()).singleElement().satisfies(attempt -> {
+                            assertThat(attempt.body()).containsExactly(original);
+                            assertThat(attempt.response().get()).isNull();
+                        }));
     }
 
     private static long accepted(List<StatusReportHttpRelay.Attempt> attempts) {

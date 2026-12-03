@@ -18,6 +18,7 @@ import org.pangrova.testing.integration.e2e.SharedTestContainers;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
+import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
 import org.testcontainers.images.builder.Transferable;
@@ -43,6 +44,9 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     static final String TENANT = "spec-process-tenant";
     private final String schema = "spec_" + UUID.randomUUID().toString().replace("-", "");
     private final boolean isolatedDatabase;
+    private final boolean isolatedServer;
+    private final Network network;
+    private PostgreSQLContainer<?> ownedPostgres;
     private final String queryPeerKey = newQueryPeerKey();
     private final PGSimpleDataSource dataSource = new PGSimpleDataSource();
     private final LinkedHashSet<String> catalogs = new LinkedHashSet<>(List.of("spec_catalog"));
@@ -55,7 +59,13 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     ProcessSecurityAuthority(Network network, boolean isolatedDatabase) {
+        this(network, isolatedDatabase, false);
+    }
+
+    ProcessSecurityAuthority(Network network, boolean isolatedDatabase, boolean isolatedServer) {
+        this.network = network;
         this.isolatedDatabase = isolatedDatabase;
+        this.isolatedServer = isolatedServer;
         ldap = new GenericContainer<>(DockerImageName.parse("osixia/openldap:1.5.0"))
                 .withNetwork(network).withNetworkAliases("spec-directory").withExposedPorts(389)
                 .withEnv("LDAP_ORGANISATION", "Pangrova")
@@ -73,11 +83,18 @@ final class ProcessSecurityAuthority implements AutoCloseable {
 
     void start() throws Exception {
         try {
+            if (isolatedServer) {
+                ownedPostgres = SharedTestContainers.startIsolatedPostgres(network);
+            }
             initializeDatabase();
             ldap.start();
             verifyDirectory();
         } catch (Exception | Error startupFailure) {
-            try { close(); } catch (Exception cleanupFailure) { startupFailure.addSuppressed(cleanupFailure); }
+            try {
+                close();
+            } catch (Exception cleanupFailure) {
+                startupFailure.addSuppressed(cleanupFailure);
+            }
             throw startupFailure;
         }
     }
@@ -100,19 +117,24 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     String hostLdapUrl() {
         return "ldap://" + ldap.getHost() + ":" + ldap.getMappedPort(389);
     }
+    private PostgreSQLContainer<?> postgres() {
+        return isolatedServer ? java.util.Objects.requireNonNull(ownedPostgres, "Isolated PostgreSQL not started")
+                : SharedTestContainers.POSTGRES;
+    }
+
     String hostJdbcUrl() {
-        String url = SharedTestContainers.POSTGRES.getJdbcUrl();
+        String url = postgres().getJdbcUrl();
         if (isolatedDatabase) return url.replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema);
         return url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
     }
     String processJdbcUrl() {
-        return "jdbc:postgresql://host.testcontainers.internal:" + SharedTestContainers.POSTGRES.getMappedPort(5432)
+        return "jdbc:postgresql://host.testcontainers.internal:" + postgres().getMappedPort(5432)
                 + (isolatedDatabase ? "/" + schema : "/pangrova_meta?currentSchema=" + schema);
     }
-    int postgresPort() { return SharedTestContainers.POSTGRES.getMappedPort(5432); }
+    int postgresPort() { return postgres().getMappedPort(5432); }
 
     private void initializeDatabase() throws Exception {
-        var postgres = SharedTestContainers.POSTGRES;
+        var postgres = postgres();
         try (var connection = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
              var statement = connection.createStatement()) {
             statement.execute((isolatedDatabase ? "CREATE DATABASE " : "CREATE SCHEMA ") + schema);
@@ -160,9 +182,9 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     @Override public void close() throws Exception {
-        try (AutoCloseable directory = ldap::stop) {
-            if (storageCreated) {
-                var postgres = SharedTestContainers.POSTGRES;
+        try (AutoCloseable database = this::stopOwnedPostgres; AutoCloseable directory = ldap::stop) {
+            if (storageCreated && !isolatedServer) {
+                var postgres = postgres();
                 try (var connection = DriverManager.getConnection(
                         postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
                      var statement = connection.createStatement()) {
@@ -171,6 +193,14 @@ final class ProcessSecurityAuthority implements AutoCloseable {
                     storageCreated = false;
                 }
             }
+        }
+    }
+
+    private void stopOwnedPostgres() {
+        if (ownedPostgres != null) {
+            ownedPostgres.stop();
+            ownedPostgres = null;
+            storageCreated = false;
         }
     }
 }
