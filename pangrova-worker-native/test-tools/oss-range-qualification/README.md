@@ -85,6 +85,12 @@ to the pinned SDK's deprecated libcurl calls, not first-party sources.
   Worker performance measurement. Large virtual offsets are covered
   separately, not physical 128 GiB transfer.
 
+The shared scoped-source factory selects the exact original provider before
+DWIO uses any ordinary filesystem path. In the opt-in linked build, the
+Native test also checks that the task-owned OSS read file can open and close
+without issuing a provider request. This does not qualify public dispatch,
+an OSS artifact writer, or a complete distributed DWIO scan.
+
 ## Production gates and dependency compatibility
 
 The TLS fixture opens overlapping readers on separate threads and destroys

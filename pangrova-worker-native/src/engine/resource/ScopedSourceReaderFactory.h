@@ -14,4 +14,10 @@ namespace pangrova::resource {
 using ScopedSourceReaderFactory = std::function<std::unique_ptr<ScopedObjectVersionReader>(
     const protocol::v2::DataSplit&, const protocol::v2::ObjectStoreExecutionBinding&, const std::string&)>;
 
+// Select a provider for an already admitted immutable source. This does not
+// admit a public task, authorize an artifact mutation, or open an ambient filesystem.
+std::unique_ptr<ScopedObjectVersionReader> openScopedSourceReader(
+    const protocol::v2::DataSplit& selected, const protocol::v2::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, const ScopedSourceReaderFactory& ossProvider = {});
+
 }  // namespace pangrova::resource

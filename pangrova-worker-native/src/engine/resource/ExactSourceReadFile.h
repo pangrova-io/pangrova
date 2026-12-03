@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "engine/resource/ScopedArtifactStorage.h"
+#include "engine/resource/ScopedSourceReaderFactory.h"
 #include "engine/resource/ScopedTaskReadDeadline.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/split/ExactSourceIdentity.h"

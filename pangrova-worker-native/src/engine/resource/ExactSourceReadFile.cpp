@@ -39,7 +39,7 @@ std::shared_ptr<ExactSourceReadFile> ExactSourceReadFile::open(const protocol::v
     throw ScopedRangeReadError(RangeStatus::REVOKED);
   }
   if (!deadline->callDeadline()) throw ScopedRangeReadError(RangeStatus::DEADLINE);
-  auto reader = ScopedArtifactStorage::openSourceReader(selected, storage, tenant, ossProvider);
+  auto reader = openScopedSourceReader(selected, storage, tenant, ossProvider);
   auto result = std::shared_ptr<ExactSourceReadFile>(new ExactSourceReadFile(
       std::move(reader), std::move(source.read_name), source.size, std::move(budget), std::move(pool),
       std::move(cancellation), std::move(deadline)));

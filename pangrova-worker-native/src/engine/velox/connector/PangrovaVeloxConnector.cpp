@@ -476,8 +476,10 @@ void PangrovaVeloxDataSource::createReaderPair(
     bool allowPredicatePushdown) {
 #if PANGROVA_HAS_VELOX_DWIO
   const auto& target_type = requestedType ? requestedType : output_type_;
-  auto cleanPath = split::normalizeToS3Uri(
-      split::stripFilePrefix(splitConfig.file_path));
+  // Exact sources are opened exclusively by the scoped provider SPI. The
+  // legacy path converter applies only to the ambient Velox filesystem.
+  const auto cleanPath = splitConfig.exact_source ? splitConfig.file_path
+      : split::normalizeToS3Uri(split::stripFilePrefix(splitConfig.file_path));
   const auto format = resolveFileFormat(splitConfig.file_format);
 
   std::shared_ptr<facebook::velox::ReadFile> readFile;
@@ -873,8 +875,8 @@ void PangrovaVeloxDataSource::openVeloxReader(
   velox_reader_.reset();
   velox_row_reader_.reset();
 
-  auto filePath = split::normalizeToS3Uri(
-      split::stripFilePrefix(split.file_path));
+  const auto filePath = split.exact_source ? split.file_path
+      : split::normalizeToS3Uri(split::stripFilePrefix(split.file_path));
 
   try {
     // Positional deletes use the original file row numbers. The outer
