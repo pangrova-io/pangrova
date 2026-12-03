@@ -757,11 +757,7 @@ class JdbcQueryStateJournalIntegrationTest {
         executeSql("CREATE ROLE " + role + " LOGIN PASSWORD '" + password + "'");
         try {
             seedPurgeQueries();
-            executeSql("GRANT USAGE ON SCHEMA public TO " + role);
-            executeSql("GRANT SELECT, DELETE ON task_state_journal TO " + role);
-            executeSql("GRANT SELECT ON query_state_journal TO " + role);
-            // Retirement reads retention evidence; this fixture must retain only that read privilege.
-            executeSql("GRANT SELECT ON query_evidence_retention TO " + role);
+            grantPurgeReadPrerequisites(dataSource, role);
             var restrictedSource = restrictedSource(POSTGRES.getJdbcUrl(), role, password);
             try (var restricted = new JdbcQueryStateJournal(restrictedSource,
                     new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 50, 20, 24, 50_000))) {
@@ -792,6 +788,22 @@ class JdbcQueryStateJournalIntegrationTest {
         assertThrows(org.pangrova.persistence.query.api.exception.JournalWriteException.class, () -> journal.purgeQuery("q-owned"));
         assertEquals(1, countQueryRows("task_state_journal", "q-owned"));
         assertEquals(1, countQueryRows("query_state_journal", "q-owned"));
+    }
+
+    /** Normal test-only reader prerequisites for the existing journal retirement guards. */
+    static void grantPurgeReadPrerequisites(DataSource source, String role) throws SQLException {
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("GRANT USAGE ON SCHEMA public TO " + role);
+            statement.execute("GRANT SELECT, DELETE ON task_state_journal TO " + role);
+            statement.execute("GRANT SELECT ON query_state_journal TO " + role);
+            // Read-only evidence dependencies of the existing retirement predicates and triggers.
+            statement.execute("GRANT SELECT ON query_evidence_retention TO " + role);
+            statement.execute("GRANT USAGE ON SCHEMA materialization TO " + role);
+            statement.execute("GRANT SELECT (issuance_event_id, drained_at) "
+                    + "ON materialization.retained_execution_tasks TO " + role);
+            statement.execute("GRANT SELECT (issuance_event_id, drained_at) "
+                    + "ON managed_source_task_read_roots TO " + role);
+        }
     }
 
     private void seedPurgeQueries() {
