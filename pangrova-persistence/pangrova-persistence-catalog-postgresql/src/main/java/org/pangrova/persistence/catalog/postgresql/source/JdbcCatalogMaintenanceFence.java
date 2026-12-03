@@ -8,10 +8,10 @@ import java.sql.Connection;
 import java.sql.SQLException;
 
 /** Verifies original admission and locks the run and its current lease for the final catalog decision. */
-final class JdbcIcebergMaintenanceFence {
+final class JdbcCatalogMaintenanceFence {
     private static final int EPOCH_PARAMETER = 11;
 
-    private JdbcIcebergMaintenanceFence() {}
+    private JdbcCatalogMaintenanceFence() {}
 
     static void requireCurrent(Connection c, SourceCatalogDeployment deployment, SourceTableKey key, String principal,
             ConnectorMaintenanceRun run, boolean lockForDecision) throws SQLException {
@@ -38,7 +38,7 @@ final class JdbcIcebergMaintenanceFence {
             lock.setString(10, run.holder());
             lock.setLong(EPOCH_PARAMETER, run.epoch());
             try (var rows = lock.executeQuery()) {
-                if (!rows.next()) throw new SecurityException("Iceberg maintenance run or lease is no longer current");
+                if (!rows.next()) throw new SecurityException("Catalog maintenance run or lease is no longer current");
             }
         }
         // Consult PostgreSQL time after acquiring the row lock. A wait must not extend the lease.
@@ -47,7 +47,7 @@ final class JdbcIcebergMaintenanceFence {
             clock.setString(1, lease);
             try (var rows = clock.executeQuery()) {
                 if (!rows.next() || !rows.getBoolean(1)) {
-                    throw new SecurityException("Iceberg maintenance lease expired");
+                    throw new SecurityException("Catalog maintenance lease expired");
                 }
             }
         }

@@ -6,6 +6,7 @@ import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
 import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
@@ -474,9 +475,17 @@ class PaimonCatalogAuthorityIntegrationTest {
 
     static OriginalIntent originalIntent(DataSource db, SourceCatalogDeployment d,
             PaimonSnapshotCommitPolicy.Head head, String schemaFingerprint, List<String> partitionKeys) {
+        var declaration = new SourceCatalogDeclaration(d, "paimon",
+                Map.of("warehouse", head.tableRoot().substring(0, head.tableRoot().indexOf("/db/"))),
+                Set.of("tenant"));
+        return originalIntent(db, declaration, head, schemaFingerprint, partitionKeys);
+    }
+
+    static OriginalIntent originalIntent(DataSource db, SourceCatalogDeclaration declaration,
+            PaimonSnapshotCommitPolicy.Head head, String schemaFingerprint, List<String> partitionKeys) {
         String id = UUID.randomUUID().toString();
         var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(id, "node", "process", Duration.ofMinutes(10)).orElseThrow();
-        byte[] binding = output(d, head, schemaFingerprint, partitionKeys);
+        byte[] binding = output(declaration, head, schemaFingerprint, partitionKeys);
         var table = new QualifiedTableName("lake", "db", "docs");
         var auth = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
                 List.of(new DeferredAuthorizationScope.TablePermission(table, Set.of(), Privilege.INSERT,
@@ -494,8 +503,8 @@ class PaimonCatalogAuthorityIntegrationTest {
         return new OriginalIntent(anchor, fingerprint);
     }
 
-    private static byte[] output(SourceCatalogDeployment d, PaimonSnapshotCommitPolicy.Head h, String schemaFingerprint,
-            List<String> partitionKeys) {
+    private static byte[] output(SourceCatalogDeclaration declaration, PaimonSnapshotCommitPolicy.Head h,
+            String schemaFingerprint, List<String> partitionKeys) {
         UUID allocation = UUID.randomUUID();
         var handle = new PaimonOutputTableHandle("db", "docs", h.tableRoot(), h.tableId().toString(), schemaFingerprint, "{}",
                 new PaimonOutputTableHandle.Layout(List.of(), partitionKeys),
@@ -504,10 +513,12 @@ class PaimonCatalogAuthorityIntegrationTest {
                                 "chg-pg-" + allocation + "-"), Optional.empty(), Optional.empty()));
         var codec = new PaimonOutputHandleCodec();
         byte[] payload = codec.serialize(handle);
-        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(d.catalog()).setCatalogIncarnationId(d.incarnation())
-                .setCatalogRevision(d.revision()).setConnectorProvider("paimon").setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint.checksum(
-                        new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(d, "paimon", Map.of("warehouse", h.tableRoot().substring(0, h.tableRoot().indexOf("/db/"))),
-                                Set.of("tenant"))));
+        var deployment = declaration.deployment();
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
+                .setCatalogIncarnationId(deployment.incarnation()).setCatalogRevision(deployment.revision())
+                .setConnectorProvider(declaration.provider())
+                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
+                        .checksum(declaration));
         return WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder().setCatalog(catalog)
                 .setOutputHandle(SerializedConnectorOutputHandle.newBuilder().setTypeUrl(codec.typeUrl())
                         .setCodecVersion(codec.codecVersion()).setPayload(ByteString.copyFrom(payload))
