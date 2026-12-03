@@ -11,6 +11,7 @@
 #include "engine/velox/serde/CanonicalArrowSchema.h"
 #include "velox/common/base/Exceptions.h"
 #include "velox/type/Type.h"
+#include "velox/vector/ConstantVector.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace pangrova::velox::test {
@@ -92,6 +93,42 @@ TEST(CanonicalArrowSchemaTest, ZeroColumnSchemaPreservesRealBatchCardinality) {
   const auto rebound = bindCanonicalArrowSchema(batch, schema);
   EXPECT_EQ(rebound->num_rows(), 3);
   EXPECT_EQ(rebound->num_columns(), 0);
+}
+
+TEST(CanonicalArrowSchemaTest, NullExtendedScalarConstantExportsNestedAndFlatColumns) {
+  using namespace facebook::velox;
+  const auto pool = pangrova::test::testLeafPool("canonical-arrow-outer-join-constant");
+  facebook::velox::test::VectorMaker maker(pool.get());
+  auto constant = std::make_shared<ConstantVector<int64_t>>(
+      pool.get(), 3, false, BIGINT(), int64_t{42});
+  auto indices = AlignedBuffer::allocate<vector_size_t>(3, pool.get());
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  rawIndices[0] = 0;
+  rawIndices[1] = 2;
+  rawIndices[2] = 1;
+  auto nulls = AlignedBuffer::allocate<bool>(3, pool.get(), bits::kNotNull);
+  bits::setNull(nulls->asMutable<uint64_t>(), 1, true);
+  const auto dictionary = BaseVector::wrapInDictionary(nulls, indices, 3, constant);
+  ASSERT_EQ(dictionary->encoding(), VectorEncoding::Simple::DICTIONARY);
+  ASSERT_FALSE(dictionary->wrappedVector()->isFlatEncoding());
+
+  auto flat = maker.flatVector<int64_t>({7, 11, 23});
+  auto nested = maker.rowVector({"label"}, {dictionary});
+  auto rows = maker.rowVector({"right_value", "nested", "left_value"}, {dictionary, nested, flat});
+  const auto batch = exportArrowRecordBatch(rows, pool.get());
+  ASSERT_TRUE(batch->ValidateFull().ok());
+  const auto direct = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+  const auto fields = std::static_pointer_cast<arrow::StructArray>(batch->column(1));
+  EXPECT_TRUE(direct->Equals(*fields->field(0)));
+  EXPECT_EQ(direct->Value(0), 42);
+  EXPECT_TRUE(direct->IsNull(1));
+  EXPECT_EQ(direct->Value(2), 42);
+  const auto unchanged = std::static_pointer_cast<arrow::Int64Array>(batch->column(2));
+  EXPECT_EQ(unchanged->raw_values(), flat->rawValues());
+  EXPECT_EQ(rows->childAt(0), dictionary);
+  EXPECT_EQ(rows->childAt(1), nested);
+  EXPECT_EQ(nested->childAt(0), dictionary);
+  EXPECT_EQ(rows->childAt(2), flat);
 }
 
 TEST(CanonicalArrowSchemaTest, NullParentMasksUnrepresentableTimestampBeforeArrowConversion) {

@@ -35,6 +35,7 @@ final class StatusReportHttpRelay implements AutoCloseable {
     private final CopyOnWriteArrayList<Attempt> attempts = new CopyOnWriteArrayList<>();
     private final AtomicInteger matched = new AtomicInteger();
     private volatile boolean stopped;
+    private volatile boolean firstSelectedDisconnected;
     private volatile String selectedState;
     private volatile boolean onlyDrained;
     private volatile int disconnectBefore;
@@ -60,9 +61,11 @@ final class StatusReportHttpRelay implements AutoCloseable {
     }
 
     List<Attempt> matchingAttempts() { return attempts.stream().filter(Attempt::selected).toList(); }
+    boolean firstSelectedDisconnected() { return firstSelectedDisconnected; }
     void beforeFirstSelected(Runnable action) { beforeFirstSelected = java.util.Objects.requireNonNull(action); }
 
     private void forward(HttpExchange exchange) throws IOException {
+        boolean firstDisconnect = false;
         try (exchange) {
             byte[] body = exchange.getRequestBody().readAllBytes();
             TaskStatusReport report = TaskStatusWire.decode(body);
@@ -72,7 +75,10 @@ final class StatusReportHttpRelay implements AutoCloseable {
                     new java.util.concurrent.atomic.AtomicReference<>());
             attempts.add(attempt);
             if (selected && count == 1) beforeFirstSelected.run();
-            if (selected && count <= disconnectBefore) return;
+            if (selected && count <= disconnectBefore) {
+                firstDisconnect = count == 1;
+                return;
+            }
             var request = HttpRequest.newBuilder(coordinator.resolve("/v1/task/status-report"))
                     .timeout(Duration.ofSeconds(10));
             exchange.getRequestHeaders().forEach((name, values) -> {
@@ -91,6 +97,9 @@ final class StatusReportHttpRelay implements AutoCloseable {
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IOException("Actual status-report forwarding interrupted", interrupted);
+        } finally {
+            // Publish the observation only after the actual exchange has been closed without an ACK.
+            if (firstDisconnect) firstSelectedDisconnected = true;
         }
     }
 

@@ -9,11 +9,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
-import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -36,22 +34,20 @@ class PangrovaRestClientSubmitIdempotencyTest {
             new RetryPolicy(3, Duration.ofMillis(10), Duration.ofMillis(50), 2.0);
     private static final Duration SHORT_REQUEST_TIMEOUT = Duration.ofMillis(300);
 
+    private LoopbackHttpServer owner;
     private HttpServer server;
     private int port;
 
     @BeforeEach
     void startServer() throws IOException {
-        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.setExecutor(Executors.newFixedThreadPool(4));
-        server.start();
-        port = server.getAddress().getPort();
+        owner = LoopbackHttpServer.start();
+        server = owner.server();
+        port = owner.port();
     }
 
     @AfterEach
     void stopServer() {
-        if (server != null) {
-            server.stop(0);
-        }
+        LoopbackHttpServer.closeAll(owner);
     }
 
     private PangrovaRestClient client() {

@@ -526,8 +526,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             try {
                 return executor.execute(routing.bind(selected, request));
             } catch (PangrovaConnectionException failure) {
-                if (deadlineLimitedObservationTimeout(failure.errorCode(), remaining,
-                        config.requestTimeout(), config.connectTimeout())) {
+                if (queryDeadlineOwnsTimeout(failure.errorCode(), remaining, config.requestTimeout(),
+                        httpOwner.client().connectTimeout())) {
                     throw statusDeadline(failure);
                 }
                 throw failure;
@@ -585,16 +585,15 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         }
     }
 
-    // The JDK can report a request-deadline timeout during connection setup as
-    // HttpConnectTimeoutException. Preserve a genuinely shorter connect timeout.
-    static boolean deadlineLimitedObservationTimeout(String errorCode, long remaining,
-            Duration requestTimeout, Duration connectTimeout) {
-        if (remaining > requestTimeout.toMillis()) return false;
-        return switch (errorCode) {
-            case "REQUEST_TIMEOUT" -> true;
-            case "CONNECTION_TIMEOUT" -> remaining <= connectTimeout.toMillis();
-            default -> false;
-        };
+    /** A request deadline also bounds establishment of a fresh HTTP connection. */
+    static boolean queryDeadlineOwnsTimeout(String errorCode, long remainingMillis, Duration requestTimeout,
+            java.util.Optional<Duration> connectionTimeout) {
+        if (remainingMillis == Long.MAX_VALUE) return false;
+        Duration remaining = Duration.ofMillis(remainingMillis);
+        if (remaining.compareTo(requestTimeout) > 0) return false;
+        return "REQUEST_TIMEOUT".equals(errorCode)
+                || ("CONNECTION_TIMEOUT".equals(errorCode)
+                    && connectionTimeout.map(limit -> remaining.compareTo(limit) <= 0).orElse(true));
     }
 
     private static boolean canFailOver(PangrovaClientException failure) {
