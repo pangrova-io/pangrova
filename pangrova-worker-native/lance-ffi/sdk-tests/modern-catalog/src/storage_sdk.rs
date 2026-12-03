@@ -5,7 +5,7 @@ use futures::stream::BoxStream;
 use object_store::{GetResult, GetResultPayload};
 
 pub(crate) type ObjectOffset = u64;
-#[cfg(feature = "catalog")]
+#[cfg(all(test, feature = "catalog"))]
 pub(crate) type StageMultipartOptions = object_store::PutMultipartOptions;
 
 /// Wrap an already-selected exact owner using the official SDK constructor.
@@ -31,7 +31,7 @@ pub(crate) fn scoped_lance_store(
 
 // Object Store 0.14 representation only; the private stage allocation,
 // write-before byte ledger and single-writer policy are shared with 0.10.
-#[cfg(feature = "catalog")]
+#[cfg(all(test, feature = "catalog"))]
 mod stage {
     use async_trait::async_trait;
     use futures::{stream::BoxStream, StreamExt};

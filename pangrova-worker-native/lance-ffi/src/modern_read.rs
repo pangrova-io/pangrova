@@ -65,7 +65,7 @@ pub(crate) enum ReadMembership {
         schema_identity: SemanticSchemaIdentityV3,
     },
     /// Official SDK historical compatibility fixture, never public admission.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "schema-fixtures"))]
     SdkFixture(String),
 }
 
@@ -73,7 +73,7 @@ impl ReadMembership {
     fn id(&self) -> &str {
         match self {
             Self::CatalogV1 { id, .. } | Self::CatalogV3 { id, .. } => id,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "schema-fixtures"))]
             Self::SdkFixture(id) => id,
         }
     }
@@ -97,7 +97,7 @@ impl ReadMembership {
                     ));
                 }
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "schema-fixtures"))]
             Self::SdkFixture(id) => {
                 if id.is_empty()
                     || !manifest_path.prefix_matches(&dataset_root.clone().join("_versions"))
@@ -118,7 +118,7 @@ impl ReadMembership {
                     ));
                 }
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "schema-fixtures"))]
             Self::SdkFixture(_) => return Ok(()),
         }
         match self {
@@ -143,7 +143,7 @@ impl ReadMembership {
                     ));
                 }
             }
-            #[cfg(test)]
+            #[cfg(all(test, feature = "schema-fixtures"))]
             Self::SdkFixture(_) => {}
         }
         Ok(())
@@ -181,7 +181,7 @@ impl SnapshotReadSession {
         row_budget: u64,
         metadata_budget: u64,
         decoded_budget: usize,
-    ) -> Result<Self> {
+    ) -> Result<Arc<Self>> {
         if input.version == 0
             || row_budget == 0
             || row_budget > MAX_PARTITION_ROWS
@@ -267,7 +267,7 @@ impl SnapshotReadSession {
         // Admission is exact manifest metadata, not a whole-table row index.
         // Only an explicit stable-ID lookup below lazily builds that separately
         // bounded index. Ordinary Native reads qualify one partition at a time.
-        Ok(Self {
+        Ok(Arc::new(Self {
             manifest,
             manifest_object: input.manifest,
             objects,
@@ -277,20 +277,20 @@ impl SnapshotReadSession {
             manifest_sha256: hash,
             metadata_budget,
             decoded_budget,
-        })
+        }))
     }
 
-    /// Existing ABI14 Dataset read-unit fields. Source membership and storage
+    /// Existing C ABI Dataset read-unit fields. Source membership and storage
     /// catalog scope remain authenticated by the outer Native read admission.
     /// The ordinary C Data path preserves the frozen legacy schema fence; a
     /// semantic Blob schema still needs an explicit future product contract.
     pub(crate) fn partition(
-        &self,
+        self: &Arc<Self>,
         partition_id: u64,
         physical_rows: u64,
         manifest_sha256: [u8; 32],
         schema_sha256: [u8; 32],
-    ) -> Result<PartitionReader<'_>> {
+    ) -> Result<PartitionReader> {
         if matches!(&self.membership, ReadMembership::CatalogV3 { .. }) {
             return Err(invalid(
                 "V3 membership requires a semantic read-unit identity",
@@ -307,15 +307,15 @@ impl SnapshotReadSession {
     }
 
     /// Private modern read unit. An accepted V3 session and its exact typed
-    /// identity must agree before selecting a physical fragment. ABI14 remains
-    /// a separate V1 entry point; it does not acquire a semantic fallback.
+    /// identity must agree before selecting a physical fragment. The existing
+    /// C ABI remains a separate V1 entry point; it acquires no semantic fallback.
     pub(crate) fn partition_v3(
-        &self,
+        self: &Arc<Self>,
         partition_id: u64,
         physical_rows: u64,
         manifest_sha256: [u8; 32],
         schema_identity: SemanticSchemaIdentityV3,
-    ) -> Result<PartitionReader<'_>> {
+    ) -> Result<PartitionReader> {
         match &self.membership {
             ReadMembership::CatalogV3 {
                 schema_identity: accepted,
@@ -331,20 +331,21 @@ impl SnapshotReadSession {
     }
 
     fn partition_for_manifest(
-        &self,
+        self: &Arc<Self>,
         partition_id: u64,
         physical_rows: u64,
         manifest_sha256: [u8; 32],
-    ) -> Result<PartitionReader<'_>> {
+    ) -> Result<PartitionReader> {
         if manifest_sha256 != self.manifest_sha256 {
             return Err(invalid("Read unit differs from the accepted manifest"));
         }
-        let fragment = self
+        let fragment_index = self
             .manifest
             .fragments
             .iter()
-            .find(|fragment| fragment.id == partition_id)
+            .position(|fragment| fragment.id == partition_id)
             .ok_or_else(|| invalid("Read unit partition is absent from its accepted manifest"))?;
+        let fragment = &self.manifest.fragments[fragment_index];
         if fragment.physical_rows.map(|rows| rows as u64) != Some(physical_rows)
             || physical_rows > self.row_budget
         {
@@ -353,8 +354,8 @@ impl SnapshotReadSession {
             ));
         }
         Ok(PartitionReader {
-            session: self,
-            fragment,
+            session: Arc::clone(self),
+            fragment_index,
             next_offset: 0,
             columns: None,
             visibility: None,
@@ -373,10 +374,10 @@ impl SnapshotReadSession {
     /// provider-specific URI opening, listing or whole-object collection.
     /// The earlier unmodified-fragment and external-reference limits remain.
     pub(crate) async fn blob(
-        &self,
+        self: &Arc<Self>,
         stable_row_id: u64,
         column: &str,
-    ) -> Result<Option<BlobRead<'_>>> {
+    ) -> Result<Option<BlobRead>> {
         self.manifest_object.verify().await?;
         let stable_rows = self
             .stable_rows
@@ -454,7 +455,7 @@ impl SnapshotReadSession {
         )
         .map(|blob| {
             Some(BlobRead {
-                session: self,
+                session: Arc::clone(self),
                 blob,
             })
         })
@@ -462,14 +463,14 @@ impl SnapshotReadSession {
 }
 
 /// A resolved range, not an object capability. A consumer cannot widen it or
-/// use the underlying object key for another read. The borrow keeps the
-/// admitted session live until its stream is dropped.
-pub(crate) struct BlobRead<'a> {
-    session: &'a SnapshotReadSession,
+/// use the underlying object key for another read. It owns the admitted
+/// snapshot until the Blob handle closes; an active stream borrows that handle.
+pub(crate) struct BlobRead {
+    session: Arc<SnapshotReadSession>,
     blob: ResolvedBlob,
 }
 
-impl BlobRead<'_> {
+impl BlobRead {
     pub(crate) fn size(&self) -> u64 {
         self.blob.size()
     }
@@ -493,9 +494,11 @@ struct PartitionProjection {
     ordinary: Option<OpenedFragmentProjection>,
 }
 
-pub(crate) struct PartitionReader<'a> {
-    session: &'a SnapshotReadSession,
-    fragment: &'a Fragment,
+pub(crate) struct PartitionReader {
+    // An eventual opaque Native handle can own this cursor without a
+    // self-referential borrow. The immutable manifest owns the fragment.
+    session: Arc<SnapshotReadSession>,
+    fragment_index: usize,
     next_offset: u64,
     columns: Option<Vec<String>>,
     visibility: Option<PartitionVisibility>,
@@ -504,7 +507,13 @@ pub(crate) struct PartitionReader<'a> {
     progress: ReadProgress,
 }
 
-impl PartitionReader<'_> {
+impl PartitionReader {
+    fn fragment(&self) -> &Fragment {
+        // Only the admitted constructor chooses the index against this exact
+        // immutable manifest; no caller can substitute another fragment.
+        &self.session.manifest.fragments[self.fragment_index]
+    }
+
     pub(crate) fn set_projection(&mut self, columns: &[&str]) -> Result<()> {
         if !self.progress.projection_mutable() || columns.is_empty() || columns.len() > MAX_FIELDS {
             return Err(invalid(
@@ -587,7 +596,7 @@ impl PartitionReader<'_> {
                 OpenedFragmentProjection::open(
                     &self.session.manifest,
                     &self.session.objects,
-                    self.fragment,
+                    self.fragment(),
                     &selected,
                     &self.metadata,
                     contract,
@@ -612,7 +621,7 @@ impl PartitionReader<'_> {
                 PartitionVisibility::open(
                     &self.session.manifest,
                     &self.session.objects,
-                    self.fragment,
+                    self.fragment(),
                     self.session.row_budget,
                     &self.metadata,
                 )
@@ -713,6 +722,6 @@ impl PartitionReader<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "schema-fixtures"))]
 #[path = "../sdk-tests/modern-catalog/src/native_reader_tests.rs"]
 mod tests;

@@ -209,7 +209,7 @@ pub(crate) struct ExactReadOnlyStore {
 }
 
 impl ExactReadOnlyStore {
-    #[cfg(feature = "physical-fixtures")]
+    #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
     pub(crate) fn new(object: ExactObject, metadata_budget: u64) -> Self {
         Self::with_budget(object, MetadataReadBudget::new(metadata_budget))
     }

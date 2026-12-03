@@ -56,7 +56,7 @@ pub(crate) trait JoinedExactOwner: Debug + Send + Sync {
 pub(crate) struct JoinedReadTask {
     terminal: AtomicBool,
     serial: Mutex<()>,
-    #[cfg(feature = "native-owner-fixtures")]
+    #[cfg(all(test, feature = "native-owner-fixtures"))]
     pending: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -96,13 +96,13 @@ impl JoinedReadTask {
     pub(crate) async fn close(&self) -> object_store::Result<()> {
         self.terminal.store(true, Ordering::Release);
         let _drained = self.serial.lock().await;
-        #[cfg(feature = "native-owner-fixtures")]
+        #[cfg(all(test, feature = "native-owner-fixtures"))]
         self.drain_blocking().await?;
         Ok(())
     }
 }
 
-#[cfg(feature = "native-owner-fixtures")]
+#[cfg(all(test, feature = "native-owner-fixtures"))]
 mod native_callback;
 
 /// One original selected object under the shared task latch, not a producer

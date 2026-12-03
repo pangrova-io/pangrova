@@ -53,7 +53,7 @@ async fn input(root: &FsPath, fixture: &Value, store: &Arc<dyn ObjectStore>) -> 
         objects: objects.receipts,
     }
 }
-async fn open(input: SnapshotReadInput) -> Result<SnapshotReadSession> {
+async fn open(input: SnapshotReadInput) -> Result<Arc<SnapshotReadSession>> {
     SnapshotReadSession::open(input, 1_048_576, METADATA_BUDGET, METADATA_BUDGET as usize).await
 }
 fn import(pair: ExportedBatch) -> RecordBatch {
@@ -88,6 +88,118 @@ fn scalar(array: &dyn Array, row: usize) -> Value {
             .value(row)),
         other => panic!("Unexpected fixture scalar type {other}"),
     }
+}
+
+/// An opaque Native reader must be able to outlive the admission caller
+/// without a self-referential borrow or cloning the immutable manifest.
+#[test]
+fn owned_partition_retains_exact_snapshot_until_close_and_c_data_lives_on() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT");
+        let doc: Value = serde_json::from_slice(
+            &std::fs::read(root.join("schema-evolution-fixtures.json")).unwrap(),
+        )
+        .unwrap();
+        let fixture = doc["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["label"] == "initial")
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, fixture, &store).await).await.unwrap();
+        let weak = Arc::downgrade(&session);
+        let fragment = &fixture["fragments"][0];
+        let id = number(&fragment["id"]);
+        let rows = fixture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| number(&row["_rowaddr"]) >> 32 == id)
+            .collect::<Vec<_>>();
+        let mut reader = session
+            .partition(
+                id,
+                number(&fragment["rows"]),
+                hash(&fixture["manifest"]["sha256"]),
+                legacy_digest(&session.schema()).unwrap(),
+            )
+            .unwrap();
+        reader.set_projection(&["key", ROW_POSITION]).unwrap();
+        drop(session);
+        assert!(weak.upgrade().is_some());
+        let mut exported = Vec::new();
+        while let Some(pair) = reader.next(2).await.unwrap() {
+            exported.push(pair);
+        }
+        drop(reader);
+        assert!(weak.upgrade().is_none());
+        let mut actual = Vec::new();
+        for pair in exported {
+            let batch = import(pair);
+            for row in 0..batch.num_rows() {
+                actual.push((
+                    scalar(batch.column(0).as_ref(), row),
+                    scalar(batch.column(1).as_ref(), row),
+                ));
+            }
+        }
+        let mut expected = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["key"].clone(),
+                    json!(number(&row["_rowaddr"]) & u64::from(u32::MAX)),
+                )
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by_key(|(_, position)| number(position));
+        assert_eq!(actual, expected);
+    });
+}
+
+#[test]
+fn owned_blob_retains_exact_snapshot_until_range_handle_closes() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(root.join("blob-fixtures.json")).unwrap())
+                .unwrap();
+        let fixture = doc
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["label"] == "managed-before")
+            .unwrap();
+        let row = fixture["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| !r["descriptor"].is_null() && number(&r["descriptor"]["kind"]) == 4)
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, fixture, &store).await).await.unwrap();
+        let weak = Arc::downgrade(&session);
+        let blob = session
+            .blob(number(&row["row_id"]), "payload")
+            .await
+            .unwrap()
+            .unwrap();
+        drop(session);
+        assert!(weak.upgrade().is_some());
+        let mut stream = blob.stream_range(0..blob.size(), 17).await.unwrap();
+        let mut bytes = 0u64;
+        let mut digest = Sha256::new();
+        while let Some(chunk) = stream.try_next().await.unwrap() {
+            bytes += chunk.len() as u64;
+            digest.update(chunk);
+        }
+        assert_eq!(bytes, number(&row["size"]));
+        assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&row["sha256"]));
+        drop(stream);
+        drop(blob);
+        assert!(weak.upgrade().is_none());
+    });
 }
 
 #[test]

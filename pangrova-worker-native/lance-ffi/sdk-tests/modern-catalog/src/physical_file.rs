@@ -4,28 +4,31 @@ use std::{ops::Range, sync::Arc};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 use arrow_schema::SchemaRef;
 use futures::StreamExt;
 use lance_core::{cache::LanceCache, datatypes::Schema, Error, Result};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
+#[cfg(test)]
+use lance_file::writer::{FileWriteSummary, FileWriterOptions};
 use lance_file::{
     reader::{FileReader, FileReaderOptions, ReaderProjection},
     version::ConcreteFileVersion,
     versions,
-    writer::{FileWriteSummary, FileWriterOptions},
 };
+#[cfg(test)]
+use lance_io::object_store::ObjectStore as LanceStore;
 use lance_io::{
-    object_store::ObjectStore as LanceStore,
     scheduler::{ScanScheduler, SchedulerConfig},
     utils::CachedFileSize,
     ReadBatchParams,
 };
-#[cfg(feature = "physical-fixtures")]
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
 use lance_table::format::{DataFile, Manifest};
+#[cfg(test)]
 use object_store::path::Path;
 
-#[cfg(feature = "physical-fixtures")]
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
 use crate::accepted_objects::{physical_field_map, AcceptedObjects};
 use crate::exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget};
 
@@ -84,7 +87,7 @@ pub(crate) async fn open_exact_file(
 /// use the exact accepted manifest's logical field IDs and physical mapping,
 /// following the official dataset fragment reader. Never infer the mapping
 /// from an identifier, a newer manifest, or the flattened file schema.
-#[cfg(feature = "physical-fixtures")]
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
 pub(crate) async fn open_exact_blob_file(
     objects: &AcceptedObjects,
     manifest: &Manifest,
@@ -144,7 +147,7 @@ pub(crate) async fn open_exact_blob_file(
     Ok((reader, field_id))
 }
 
-#[cfg(feature = "physical-fixtures")]
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
 fn blob_projection(mut schema: Schema, file: &DataFile) -> Result<ReaderProjection> {
     // Hidden signed lineage IDs may coexist in the accepted physical file.
     // They must not become user field IDs through a lossy integer cast.
@@ -266,7 +269,7 @@ pub(crate) async fn read_projected(
 
 /// Read only the base projection derived from the accepted manifest. Rebuilding
 /// it from the raw file schema would lose semantic Blob descriptor children.
-#[cfg(feature = "physical-fixtures")]
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
 pub(crate) async fn read_accepted_projection(
     reader: &FileReader,
     interval: Range<u64>,
@@ -296,7 +299,7 @@ pub(crate) async fn read_accepted_projection(
 
 /// Bounded scattered physical selections, already authorized by the exact
 /// stable-row index. The caller supplies strictly ordered unique offsets.
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 pub(crate) async fn read_accepted_indices(
     reader: &FileReader,
     offsets: &[u32],
@@ -335,6 +338,7 @@ pub(crate) async fn read_accepted_indices(
 /// Exact old-format writer selection, not release-policy Stable/Next. In this
 /// proof the destination is an isolated fixture; real publication still needs
 /// the governing task ownership and provider revision receipt.
+#[cfg(test)]
 async fn write_legacy(
     store: &LanceStore,
     path: &Path,

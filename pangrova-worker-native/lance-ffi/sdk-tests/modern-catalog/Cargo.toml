@@ -10,9 +10,12 @@ default = ["transport"]
 transport = ["dep:object_store", "dep:bytes", "dep:futures", "dep:tokio", "dep:uuid"]
 # Small standalone Arrow/C Data gate; no Lance engine or provider transport.
 arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:pangrova-lance-schema-fence", "dep:sha2"]
+# The modern read core must also build without cfg(test), fixture authority,
+# the fixture writer, or the native callback fixture.
+snapshot-reader = ["catalog", "arrow-fence", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
 physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
 lineage-fixtures = ["physical-fixtures"]
-schema-fixtures = ["lineage-fixtures", "arrow-fence"]
+schema-fixtures = ["lineage-fixtures", "snapshot-reader"]
 native-owner-fixtures = ["catalog"]
 transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
 catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]

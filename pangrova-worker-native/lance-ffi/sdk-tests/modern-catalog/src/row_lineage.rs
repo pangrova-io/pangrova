@@ -35,10 +35,10 @@ use crate::{
     row_visibility::read_exact_deletion,
 };
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 use crate::{exact_object::ExactObject, row_visibility::read_exact_deletion_with_receipt};
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 pub(crate) const MAX_PARTITION_ROWS: u64 = 1_048_576;
 const MAX_STABLE_SCOPE_ROWS: u64 = 1_048_576;
 const MAX_FRAGMENTS: usize = 4096;
@@ -157,7 +157,7 @@ pub(crate) fn require_readable_fragments(manifest: &Manifest) -> Result<()> {
 /// A single immutable partition-page capability with one authority owner
 /// and bounded physical offsets. It cannot claim an arbitrary stable ID,
 /// and never clones the accepted path/digest once per visible row.
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 pub(crate) struct PartitionPage {
     authority: SnapshotAuthority,
     partition: u32,
@@ -165,7 +165,7 @@ pub(crate) struct PartitionPage {
     next_offset: u64,
 }
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 impl PartitionPage {
     pub(crate) fn belongs_to(&self, authority: &SnapshotAuthority, partition: u32) -> bool {
         &self.authority == authority && self.partition == partition
@@ -178,7 +178,7 @@ impl PartitionPage {
     }
 }
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 pub(crate) struct PartitionVisibility {
     authority: SnapshotAuthority,
     partition: u32,
@@ -187,7 +187,7 @@ pub(crate) struct PartitionVisibility {
     receipt: Option<ExactObject>,
 }
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 impl PartitionVisibility {
     /// Only the named fragment's exact deletion vector affects ordinary
     /// physical visibility. No row-ID sequence from this or other fragments

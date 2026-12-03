@@ -678,7 +678,7 @@ pub(crate) async fn read_visible_projection(
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "schema-fixtures"))]
 mod fixtures;
 
 #[test]
