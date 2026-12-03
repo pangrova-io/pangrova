@@ -2,7 +2,7 @@ package org.pangrova.client.http;
 
 import org.pangrova.client.http.authentication.ClientAuthentication;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.client.session.RetryPolicy;
 
 import java.time.Duration;

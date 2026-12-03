@@ -1126,12 +1126,6 @@
         <Field name="schema"/>
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
     </Match>
-    <Match>
-        <Class name="org.pangrova.indexing.planner.vector.VectorSearchNode"/>
-        <Method name="~(&lt;init&gt;|retrievalCapability)"/>
-        <Field name="retrievalCapability"/>
-        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
-    </Match>
 
     <!-- QueryPlanOwnershipTest proves each query has an independent cluster. These explicitly
          NotThreadSafe wrappers lend that query's tree to planner consumers; no RelNode cache
@@ -1941,11 +1935,6 @@
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.streaming.writer.mergetree.MergeTreeTableWriter"/>
-        <Field name="scheduler" type="org.pangrova.streaming.maintenance.MaintenanceScheduler"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
         <Class name="org.pangrova.streaming.pipeline.StreamingWriter"/>
         <Field name="tableWriter" type="org.pangrova.connector.api.write.TableWriter"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
@@ -2611,13 +2600,13 @@
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.binding.TaskRequestFactory$LeafTask" />
+        <Class name="org.pangrova.execution.context.TaskRequestFactory$LeafTask" />
         <Method name="resourceGrant" params="" returns="org.pangrova.protocol.v2.StageResourceGrant" />
         <Field name="resourceGrant" type="org.pangrova.protocol.v2.StageResourceGrant" />
         <Bug pattern="EI_EXPOSE_REP" />
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.binding.TaskRequestFactory$DmlWriteTask" />
+        <Class name="org.pangrova.execution.context.TaskRequestFactory$DmlWriteTask" />
         <Method name="resourceGrant" params="" returns="org.pangrova.protocol.v2.StageResourceGrant" />
         <Field name="resourceGrant" type="org.pangrova.protocol.v2.StageResourceGrant" />
         <Bug pattern="EI_EXPOSE_REP" />
@@ -3142,37 +3131,37 @@
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.stage.binding.RerankIntent"/>
+        <Class name="org.pangrova.execution.stage.intent.RerankIntent"/>
         <Method name="modelLimits" params="" returns="org.pangrova.protocol.v2.CapabilityLimits"/>
         <Field name="modelLimits" type="org.pangrova.protocol.v2.CapabilityLimits"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.stage.binding.RerankIntent"/>
+        <Class name="org.pangrova.execution.stage.intent.RerankIntent"/>
         <Method name="&lt;init&gt;" params="int,int,java.lang.String,java.lang.String,byte[],org.pangrova.protocol.v2.LogicalType,org.pangrova.protocol.v2.CapabilityLimits,java.lang.String,java.lang.String" returns="void"/>
         <Field name="modelLimits" type="org.pangrova.protocol.v2.CapabilityLimits"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.stage.binding.RerankIntent"/>
+        <Class name="org.pangrova.execution.stage.intent.RerankIntent"/>
         <Method name="modelOutputType" params="" returns="org.pangrova.protocol.v2.LogicalType"/>
         <Field name="modelOutputType" type="org.pangrova.protocol.v2.LogicalType"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.stage.binding.RerankIntent"/>
+        <Class name="org.pangrova.execution.stage.intent.RerankIntent"/>
         <Method name="&lt;init&gt;" params="int,int,java.lang.String,java.lang.String,byte[],org.pangrova.protocol.v2.LogicalType,org.pangrova.protocol.v2.CapabilityLimits,java.lang.String,java.lang.String" returns="void"/>
         <Field name="modelOutputType" type="org.pangrova.protocol.v2.LogicalType"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.stage.binding.RetrievalGenerationIntent"/>
+        <Class name="org.pangrova.execution.stage.intent.RetrievalGenerationIntent"/>
         <Method name="capability" params="" returns="org.pangrova.protocol.v2.CapabilityRef"/>
         <Field name="capability" type="org.pangrova.protocol.v2.CapabilityRef"/>
         <Bug pattern="EI_EXPOSE_REP"/>
     </Match>
     <Match>
-        <Class name="org.pangrova.execution.stage.binding.RetrievalGenerationIntent"/>
+        <Class name="org.pangrova.execution.stage.intent.RetrievalGenerationIntent"/>
         <Method name="&lt;init&gt;" params="java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,java.lang.String,org.pangrova.protocol.v2.CapabilityRef,java.util.List,int" returns="void"/>
         <Field name="capability" type="org.pangrova.protocol.v2.CapabilityRef"/>
         <Bug pattern="EI_EXPOSE_REP2"/>

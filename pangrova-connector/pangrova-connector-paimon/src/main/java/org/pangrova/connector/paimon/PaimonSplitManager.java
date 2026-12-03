@@ -30,7 +30,6 @@ import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
-import org.pangrova.connector.runtime.scan.FixedSplitSource;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.apache.paimon.Snapshot;
@@ -122,7 +121,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                     throw new IllegalStateException("Paimon branches must be bound before split planning");
                 }
                 budget.check(branches.directories().size());
-                return new FixedSplitSource(branches.directories().stream()
+                return ConnectorSplitSource.fixed(branches.directories().stream()
                         .map(directory -> (ConnectorSplit) new PaimonBranchSystemTableSplit(
                                 branches.tableName(), branches.sourceIdentity(), directory))
                         .toList());
@@ -130,7 +129,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             if (table instanceof PaimonFilesTableHandle files) {
                 if (!files.bound()) throw new IllegalStateException("Paimon files must be bound before split planning");
                 budget.check(files.manifests().size());
-                return new FixedSplitSource(files.manifests().stream().map(source -> (ConnectorSplit)
+                return ConnectorSplitSource.fixed(files.manifests().stream().map(source -> (ConnectorSplit)
                         new PaimonFilesSystemTableSplit(files.tableName(), source)).toList());
             }
             if (table instanceof PaimonSystemTableHandle system) {
@@ -138,7 +137,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                     throw new IllegalStateException("Paimon system table must be bound before split planning");
                 }
                 budget.check(system.objects().size());
-                return new FixedSplitSource(system.objects().stream()
+                return ConnectorSplitSource.fixed(system.objects().stream()
                         .map(object -> (ConnectorSplit) new PaimonSystemTableSplit(
                                 system.tableName(), system.sourceIdentity(), system.kind(), object))
                         .toList());
@@ -195,7 +194,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                 splits.size(), paimonTable.schemaName(), paimonTable.tableName(),
                 changelogProducer, !scanTable.partitionKeys().isEmpty(),
                 paimonTable.snapshotId().orElse(-1L));
-        return new FixedSplitSource(splits);
+        return ConnectorSplitSource.fixed(splits);
     }
 
     private ConnectorSplitSource getActiveIncrementalSplits(ConnectorSession session, FileStoreTable selectedTable,
@@ -205,7 +204,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         long fromSnapshotId = range.fromInclusive();
         long toSnapshotId = range.toInclusive();
         planning.checkSnapshotRange(fromSnapshotId, toSnapshotId);
-        if (fromSnapshotId == toSnapshotId) return new FixedSplitSource(List.of());
+        if (fromSnapshotId == toSnapshotId) return ConnectorSplitSource.fixed(List.of());
         boolean verified = "true".equals(
                 session.getProperties().get(ConnectorSession.INTERNAL_MATERIALIZATION_EXECUTION));
         String tableName = paimonTable.tableName();
@@ -218,7 +217,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         planning.check(splits.size());
         LOG.debug("event=incremental_splits_complete table={}.{} split_count={}",
                 paimonTable.schemaName(), tableName, splits.size());
-        return new FixedSplitSource(splits);
+        return ConnectorSplitSource.fixed(splits);
     }
 
     private static PaimonScanBudget scanBudget(SplitPlanningBudget stage, ConnectorQueryAuthority authority) {

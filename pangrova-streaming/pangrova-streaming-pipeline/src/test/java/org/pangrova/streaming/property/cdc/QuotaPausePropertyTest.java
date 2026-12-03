@@ -9,19 +9,16 @@ import net.jqwik.api.*;
 import net.jqwik.api.constraints.IntRange;
 import net.jqwik.api.constraints.LongRange;
 import org.pangrova.common.concurrency.BackoffStrategy;
-import org.pangrova.connector.api.write.WriteResult;
 import org.pangrova.streaming.api.cdc.*;
 import org.pangrova.streaming.api.checkpoint.*;
 import org.pangrova.streaming.api.source.*;
 import org.pangrova.streaming.api.watermark.*;
 import org.pangrova.streaming.cdc.*;
-import org.pangrova.streaming.maintenance.*;
 import org.pangrova.streaming.watermark.WatermarkTracker;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -187,7 +184,7 @@ class QuotaPausePropertyTest {
                 writeSink,
                 quota,
                 new WatermarkTracker(new InMemoryWatermarkStore()),
-                new StubMaintenanceScheduler(),
+                (tableName, result) -> {},
                 new CdcPipelineRuntimeHooks(new NoOpMetricsProvider(), e -> {}, BackoffStrategy.retry(10, 100), null));
     }
 
@@ -203,23 +200,4 @@ class QuotaPausePropertyTest {
         @Override public Optional<Instant> load(String t) { return Optional.empty(); }
     }
 
-    static class StubMaintenanceScheduler extends MaintenanceScheduler {
-        StubMaintenanceScheduler() { super(new StubSpi(), MaintenanceConfig.defaults()); }
-        @Override public void onWriteComplete(String tableName, WriteResult result) {}
-    }
-
-    static class StubSpi implements TableMaintenance {
-        @Override public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0L));
-        }
-        @Override public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0L));
-        }
-        @Override public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
-        }
-        @Override public MaintenanceStatus getMaintenanceStatus(String t) {
-            return MaintenanceStatus.unavailable(t);
-        }
-    }
 }

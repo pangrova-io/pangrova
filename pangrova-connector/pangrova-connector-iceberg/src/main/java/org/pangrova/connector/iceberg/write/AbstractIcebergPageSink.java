@@ -6,7 +6,7 @@ import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.batch.api.page.NativePage;
-import org.pangrova.connector.runtime.codec.ConnectorBinaryPageCodec;
+import org.pangrova.batch.codec.ConnectorBinaryPageCodec;
 import org.pangrova.batch.api.page.Page;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.PartitionData;

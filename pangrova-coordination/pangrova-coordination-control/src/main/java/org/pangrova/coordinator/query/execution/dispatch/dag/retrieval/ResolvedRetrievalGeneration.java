@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.retrieval;
 
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
+import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
 import java.util.Objects;
 import org.pangrova.protocol.v2.ArtifactBinding;
 

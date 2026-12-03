@@ -13,14 +13,23 @@ SOURCE_SUFFIXES = {".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".inc", ".ipp"}
 # to form between independent components.
 EXISTING_CYCLIC_EDGES = {
     "capabilities": {"engine", "indexing", "vector"},
-    "command": {"capabilities", "engine", "jni", "lance", "udf", "vector"},
+    "command": {"capabilities", "engine", "jni", "lance", "udf"},
     "engine": {"capabilities", "indexing", "jni", "lance", "udf", "vector"},
-    "indexing": {"capabilities", "engine"},
+    "indexing": {"engine"},
     "jni": {"capabilities", "command", "engine", "indexing", "udf"},
-    "lance": {"capabilities", "engine"},
+    "lance": {"engine"},
     "udf": {"engine", "jni"},
-    "vector": {"capabilities", "engine"},
+    "vector": {"engine"},
 }
+# A forbidden owner must not be reachable through an otherwise legal
+# intermediate header (e.g. an engine callback must not expose command handles).
+FORBIDDEN_OWNER_DEPENDENCIES = (
+    ("engine", "command"),
+    ("lance", "command"),
+    ("lance", "jni"),
+    ("lance", "capabilities"),
+    ("udf", "command"),
+)
 # Quoted text shields comment delimiters. Hide multiline raw literals and
 # comments while retaining line numbers for diagnostics.
 TOKENS = re.compile(
@@ -87,6 +96,26 @@ def cyclic_components(components):
     return sorted(groups)
 
 
+def forbidden_include_path(edges, origin, target):
+    """Find one literal file-level include chain, not a component-level approximation."""
+    for start in sorted(file for file in edges if file.parts[0] == origin):
+        previous = {start: None}
+        pending = [start]
+        # Breadth-first traversal gives a short deterministic witness.
+        for current in pending:
+            if current.parts[0] == target:
+                chain = []
+                while current is not None:
+                    chain.append(current)
+                    current = previous[current]
+                return list(reversed(chain))
+            for header in edges[current]:
+                if header not in previous:
+                    previous[header] = current
+                    pending.append(header)
+    return None
+
+
 def check(source, report=False, verify_baseline=False):
     edges, components = collect(source)
     groups = cyclic_components(components)
@@ -106,11 +135,17 @@ def check(source, report=False, verify_baseline=False):
         for file, header in zip(cycle, cycle[1:]):
             print(f"  {file}:{edges[file][header]} includes {header}", file=sys.stderr)
         return 1
-    for origin, target in (("engine", "command"), ("lance", "command"), ("lance", "jni"), ("udf", "command")):
+    for origin, target in FORBIDDEN_OWNER_DEPENDENCIES:
         witness = components.get(origin, {}).get(target)
         if witness:
             file, line, header = witness
             print(f"Forbidden Native dependency {origin} -> {target}: {file}:{line} includes {header}", file=sys.stderr)
+            return 1
+        chain = forbidden_include_path(edges, origin, target)
+        if chain:
+            print(f"Forbidden transitive Native dependency {origin} -> {target}:", file=sys.stderr)
+            for file, header in zip(chain, chain[1:]):
+                print(f"  {file}:{edges[file][header]} includes {header}", file=sys.stderr)
             return 1
     observed = set()
     for group in groups:

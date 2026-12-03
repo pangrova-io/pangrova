@@ -48,7 +48,7 @@ import static org.assertj.core.api.Assertions.*;
 /**
  * Acceptance test: validates the streaming/governance chain from main() to CDC pipeline.
  *
- * <p>Chain under test: LineageEventEmitter → GovernanceContext → StreamingContext →
+ * <p>Chain under test: LineageEventEmitter → GovernanceContext → CDC registration →
  * WatermarkTracker → CDC pipeline governance</p>
  *
  * <p><b>Property 33: Streaming/governance chain from main() to CDC pipeline</b></p>

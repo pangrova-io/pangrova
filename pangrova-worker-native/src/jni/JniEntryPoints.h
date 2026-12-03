@@ -4,7 +4,6 @@
 #include <string>
 
 #include "jni/JniReferenceCache.h"
-#include "command/resource/HandleRegistry.h"
 
 namespace pangrova::jni {
 

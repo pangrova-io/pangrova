@@ -22,11 +22,13 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "indexing/text/bm25/Bm25Analyzer.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
+#include "indexing/text/bm25/Bm25Scoring.h"
 #include "indexing/text/bm25/Bm25Segment.h"
 
 namespace pangrova::text::bm25::test {
@@ -482,6 +484,89 @@ double bm25Oracle(uint64_t documents, uint64_t tokens, uint64_t document_frequen
       (frequency + Precise(k1) * (Precise(1) - Precise(b) +
           Precise(b) * Precise(document_length) / average));
   return score.convert_to<double>();
+}
+
+TEST(Bm25SegmentTest, DenseBatchMatchesSparseScoringAndOmitsAbsentTerms) {
+  const std::vector<std::string> documents{
+      "", "alpha alpha beta gamma", "beta beta gamma", "alpha",
+      "gamma gamma alpha beta", "", "alpha beta gamma", "omega"};
+  Bm25SegmentBuilder builder;
+  std::vector<std::vector<std::string>> tokens;
+  std::vector<int32_t> document_lengths;
+  for (const auto& document : documents) {
+    builder.addDocument(document);
+    tokens.push_back(Bm25Analyzer::tokenize(document));
+    document_lengths.push_back(static_cast<int32_t>(tokens.back().size()));
+  }
+  TestFile segment_file;
+  TestFile statistics_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(statistics_file.path());
+  const auto segment = Bm25Segment::load(segment_file.path(),
+      Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  const auto corpus = Bm25CorpusStats::load(statistics_file.path(),
+      Bm25CorpusStats::residentBytesFromDisk(statistics_file.path()));
+
+  for (const auto& query : std::vector<std::vector<std::string>>{
+           {"alpha"}, {"gamma", "alpha", "beta", "alpha", "absent"}, {"absent"}, {}}) {
+    // The segment deduplicates the query. Supply the matching term-major rows.
+    const std::unordered_set<std::string> terms(query.begin(), query.end());
+    std::vector<double> idfs;
+    std::vector<int32_t> frequencies;
+    for (const auto& term : terms) {
+      const double df = corpus.documentFrequency(term);
+      idfs.push_back(std::log1p((corpus.documentCount() - df + 0.5) / (df + 0.5)));
+      for (const auto& document : tokens) {
+        frequencies.push_back(static_cast<int32_t>(
+            std::count(document.begin(), document.end(), term)));
+      }
+    }
+    for (const double k1 : {std::numeric_limits<double>::denorm_min(),
+             0.25, 1.0, 1.2, 3.0, 1e200, std::numeric_limits<double>::max()}) {
+      for (const double b : {0.0, 0.75, 1.0}) {
+        std::vector<double> dense(documents.size(), 0.0);
+        accumulateDenseBatchScores(idfs, frequencies, document_lengths,
+            k1, b, corpus.averageDocumentLength(), dense);
+        const auto ranked = segment.search(query, documents.size(), k1, b, corpus);
+        std::vector<bool> matched(documents.size(), false);
+        for (const auto& row : ranked) {
+          ASSERT_TRUE(std::isfinite(dense[row.document]));
+          // Dense and sparse arithmetic may round differently. Both evaluate
+          // the same equation, including the stable large-k1 limit.
+          EXPECT_NEAR(dense[row.document], row.score,
+              2e-12 * std::max(1.0, std::abs(row.score)));
+          matched[row.document] = true;
+        }
+        for (size_t document = 0; document < documents.size(); ++document) {
+          if (!matched[document]) EXPECT_EQ(dense[document], 0.0);
+        }
+      }
+    }
+  }
+}
+
+TEST(Bm25SegmentTest, DenseBatchPreservesDirectArithmeticForOrdinaryInputs) {
+  const std::vector<double> idfs{1.5, 0.9};
+  const std::vector<int32_t> frequencies{2, 1, 0, 1, 0, 3};
+  const std::vector<int32_t> lengths{100, 200, 38};
+  constexpr double average_length = 113.25;
+  for (const double k1 : {0.25, 1.2, 10.0}) {
+    for (const double b : {0.0, 0.75, 1.0}) {
+      std::vector<double> scores(lengths.size(), 0.0);
+      accumulateDenseBatchScores(idfs, frequencies, lengths, k1, b, average_length, scores);
+      for (size_t document = 0; document < lengths.size(); ++document) {
+        double expected = 0.0;
+        const double norm = (1.0 - b) + (b / average_length) * lengths[document];
+        for (size_t term = 0; term < idfs.size(); ++term) {
+          const double frequency = frequencies[term * lengths.size() + document];
+          expected += idfs[term] * (frequency * (k1 + 1.0)) /
+              (frequency + k1 * norm);
+        }
+        EXPECT_EQ(std::bit_cast<uint64_t>(expected),
+            std::bit_cast<uint64_t>(scores[document]));
+      }
+    }
+  }
 }
 
 TEST(Bm25SegmentTest, DocumentMergeRetainsAllOverlappingPostingContributionsAndExactTopK) {

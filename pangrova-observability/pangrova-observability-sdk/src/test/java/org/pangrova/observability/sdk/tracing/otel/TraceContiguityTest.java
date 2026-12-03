@@ -21,7 +21,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.observability.sdk.tracing.http.TracingHttpFilter;
-import org.pangrova.observability.sdk.tracing.QueryTracer;
+import org.pangrova.observability.tracing.QueryTracer;
 
 /**
  * Verifies end-to-end trace contiguity across the distributed query path.

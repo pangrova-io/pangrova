@@ -16,7 +16,7 @@
 #include <thread>
 #include <utility>
 
-#include "capabilities/artifact/ParsedArtifactCache.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "vector/VectorDistance.h"
 #include "vector/ann/BinaryIndexIo.h"
 
@@ -622,10 +622,6 @@ std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
         return artifact::ParsedArtifactCache::LoadedArtifact<IvfPqIndex>{
             value, value ? value->memoryBytes() : 0};
       });
-}
-
-bool IvfPqIndexCache::enabled() const {
-  return artifact::ParsedArtifactCache::instance().enabled();
 }
 
 }  // namespace pangrova::vector::ivfpq

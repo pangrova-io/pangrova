@@ -13,11 +13,11 @@ import java.util.Map;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.indexing.planner.vector.VectorSearchNode;
+import org.pangrova.planner.retrieval.vector.VectorSearchNode;
 import java.util.Optional;
-import org.pangrova.execution.stage.binding.RerankIntent;
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
-import org.pangrova.execution.stage.binding.RetrievalMergeIntent;
+import org.pangrova.execution.stage.intent.RerankIntent;
+import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
+import org.pangrova.execution.stage.intent.RetrievalMergeIntent;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
@@ -54,28 +54,31 @@ public final class RetrievalIntentCollector {
             List<SplitSourceDescriptor> selectedSources) {
         Map<String, RetrievalGenerationIntent> intents = new java.util.LinkedHashMap<>();
         vectorSearch.ifPresent(node -> {
-            if (node.indexId() != null && !node.indexId().isBlank()
-                    && node.indexGeneration() >= 0
-                    && !node.indexSnapshot().isBlank()
-                    && (node.serializedPreFilters().isEmpty()
-                        || node.retrievalCapability().getCapabilityId().equals(
-                                BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID))) {
-                var identity = selectedSourceProof(selectedSources, node.tableName(), node.indexSnapshot());
-                if (identity.isEmpty()) return; // The original exact SQL plan remains admissible.
-                int candidateLimit = vectorCandidateLimit(vectorSearch, rerankerPlan, node);
-                String sourceKey = "VECTOR:" + node.vectorColumn();
-                intents.put(sourceKey, new RetrievalGenerationIntent(
-                        tenantId,
-                        sourceKey,
-                        node.indexId(), GenerationOutputTypeIds.VECTOR_INDEX,
-                        Integer.toString(node.indexGeneration()), node.tableName(),
-                        node.indexSnapshot(), identity.orElseThrow(),
-                        node.retrievalCapability(),
-                        vectorInvocationOptions(
-                                node.queryVector(), node.retrievalCapability(),
-                                node.searchBudget(), node.metric()),
-                        candidateLimit));
+            if (node.indexId() == null || node.indexId().isBlank()
+                    || node.indexGeneration() < 0 || node.indexSnapshot().isBlank()) {
+                return;
             }
+            CapabilityRef retrievalCapability = node.retrievalCapability();
+            if (!node.serializedPreFilters().isEmpty()
+                    && !retrievalCapability.getCapabilityId().equals(
+                            BuiltInCapabilityIdentifiers.FILTERED_DISKANN_RETRIEVAL_ID)) {
+                return;
+            }
+            var identity = selectedSourceProof(selectedSources, node.tableName(), node.indexSnapshot());
+            if (identity.isEmpty()) return; // The original exact SQL plan remains admissible.
+            int candidateLimit = vectorCandidateLimit(vectorSearch, rerankerPlan, node);
+            String sourceKey = "VECTOR:" + node.vectorColumn();
+            intents.put(sourceKey, new RetrievalGenerationIntent(
+                    tenantId,
+                    sourceKey,
+                    node.indexId(), GenerationOutputTypeIds.VECTOR_INDEX,
+                    Integer.toString(node.indexGeneration()), node.tableName(),
+                    node.indexSnapshot(), identity.orElseThrow(),
+                    retrievalCapability,
+                    vectorInvocationOptions(
+                            node.queryVector(), retrievalCapability,
+                            node.searchBudget(), node.metric()),
+                    candidateLimit));
         });
         rerankerPlan.ifPresent(plan -> plan.sources().stream()
                 .filter(org.pangrova.planner.rerank.RerankerPlanNode.FullTextSource.class::isInstance)
@@ -339,7 +342,7 @@ public final class RetrievalIntentCollector {
 
     private static int vectorCandidateLimit(
             Optional<VectorSearchNode> vectorSearch, Optional<RerankerPlanNode> rerankerPlan,
-            org.pangrova.indexing.planner.vector.VectorSearchNode node) {
+            VectorSearchNode node) {
         if (rerankerPlan.isEmpty()
                 || !rerankerPlan.orElseThrow().isHybrid()) {
             return node.hybridStrategy().effectiveK();

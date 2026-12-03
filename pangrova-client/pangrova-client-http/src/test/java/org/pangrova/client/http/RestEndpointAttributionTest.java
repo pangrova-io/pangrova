@@ -9,7 +9,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.query.SubmitQueryRequest;
 import org.pangrova.common.client.exception.PangrovaServerException;
-import org.pangrova.common.client.session.ConnectionPoolConfig;
+import org.pangrova.client.http.session.ConnectionPoolConfig;
 import org.pangrova.common.client.session.RetryPolicy;
 
 import java.io.IOException;

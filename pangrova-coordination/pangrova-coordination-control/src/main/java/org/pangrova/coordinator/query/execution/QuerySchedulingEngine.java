@@ -39,7 +39,7 @@ import org.pangrova.coordinator.query.security.SecurityPolicySignatureProvider;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine;
 import org.pangrova.execution.stage.QueryExecutionScope;
-import org.pangrova.execution.stage.binding.RerankIntent;
+import org.pangrova.execution.stage.intent.RerankIntent;
 import org.pangrova.coordinator.query.execution.retrieval.RetrievalIntentCollector;
 import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.coordinator.query.stage.Stage;
