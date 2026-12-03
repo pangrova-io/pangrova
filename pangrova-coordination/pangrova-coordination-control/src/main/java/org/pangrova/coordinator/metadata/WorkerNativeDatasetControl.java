@@ -8,6 +8,8 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceWinnerChecksums;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
@@ -73,7 +75,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
-public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane {
+public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
@@ -168,6 +170,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Dependencies dependencies;
     private final NativeDatasetControlClient client;
     private final SourcePublicationOperations sourceOperations;
+    private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
@@ -175,6 +178,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.sourceOperations = new SourcePublicationOperations(sourceCatalog);
+        this.readReceiptAuthority = sourceCatalog instanceof SourceExactClosureAuthority exact
+                ? Optional.of(exact) : Optional.empty();
         this.client = Objects.requireNonNull(client);
     }
 
@@ -221,6 +226,21 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var response = client.call(endpoint(), command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,
                 request.build()), deadline);
         return NativeDatasetScanPages.decode(response, binding, snapshot, afterPartitionId, pageSize);
+    }
+
+    /** Private metadata port; no Native task or public reader is issued here. */
+    @Override public Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            Requirements requirements) {
+        if (!security(session).getTenantId().equals(snapshot.tenant())) {
+            throw new SecurityException("Read receipt membership tenant differs");
+        }
+        // Reuse the exact same catalog deployment codec as scanPartitions.
+        org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding());
+        var required = requirements.required(snapshot);
+        var selected = readReceiptAuthority.orElseThrow(() ->
+                new IllegalStateException("Original source receipt authority is not available"))
+                .selectAcceptedExactMembers(snapshot, required);
+        return new Hydrated(snapshot, requirements, selected);
     }
 
     @Override public void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation) {

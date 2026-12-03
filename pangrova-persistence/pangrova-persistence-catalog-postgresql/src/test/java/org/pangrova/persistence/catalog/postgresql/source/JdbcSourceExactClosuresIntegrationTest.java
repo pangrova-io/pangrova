@@ -22,6 +22,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
@@ -188,6 +189,18 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertThat(ordered.closure()).isEqualTo(chain.appendSeal());
         assertThat(ordered.receipts()).containsExactly(chain.firstData(), chain.addedData());
         assertThat(ordered.selectedMembershipSha256()).isEqualTo(chain.appendSeal().dataMembershipSha256());
+
+        // The private Native receipt port consumes the original authority result,
+        // rather than reconstructing versions from a current provider observation.
+        var requirements = new NativeDatasetReadReceiptPort.Requirements(
+                SourceRetentionIdentity.from(chain.appended()), 0, 4,
+                List.of(new NativeDatasetReadReceiptPort.ObjectRequirement("data/b-appended.lance", 17),
+                        new NativeDatasetReadReceiptPort.ObjectRequirement("data/a-initial.lance", 13)));
+        var hydrated = new NativeDatasetReadReceiptPort.Hydrated(chain.appended(), requirements,
+                JdbcSourceExactClosures.selectAcceptedMembers(
+                        connection, chain.appended(), requirements.required(chain.appended())));
+        assertThat(hydrated.selected()).isEqualTo(ordered);
+        assertThat(hydrated.requirements().partitionId()).isZero();
 
         var empty = JdbcSourceExactClosures.selectAcceptedMembers(connection, chain.appended(), List.of());
         assertThat(empty.closure()).isEqualTo(chain.appendSeal());
