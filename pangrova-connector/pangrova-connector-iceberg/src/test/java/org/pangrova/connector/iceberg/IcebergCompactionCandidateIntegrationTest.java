@@ -4,6 +4,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.data.GenericRecord;
@@ -115,6 +116,20 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                         base.currentSnapshot().snapshotId(), base.currentSnapshot().sequenceNumber(), digest, original);
                 var admission = new IcebergCompactionAdmission("owner", run, parent);
                 var plan = admission.plan();
+                var originalContents = new ArrayList<String>();
+                var originalVersions = storage.listObjectVersions(r -> r.bucket(BUCKET)).versions();
+                try (var io = IcebergRetainedFileIO.open(ROOT, location,
+                        new S3ObjectStoreAccessorProvider(CREDENTIALS),
+                        IcebergPublicationProof.revisions(plan, original), 256, 4)) {
+                    var verified = IcebergCompactionParent.verifyReadOnly(admission, io,
+                            file -> originalContents.add(file.location()));
+                    assertThat(verified.metadata().metadataFileLocation()).isEqualTo(baseUri);
+                    assertThat(verified.identity()).isEqualTo(IcebergReadSchema.identity(
+                            base, SchemaParser.toJson(base.schema())));
+                    assertThat(verified.identity().formatTableUuid()).isEqualTo(base.uuid());
+                    assertThat(originalContents).hasSize(10);
+                }
+                assertThat(storage.listObjectVersions(r -> r.bucket(BUCKET)).versions()).isEqualTo(originalVersions);
                 for (var file : storage.listObjectsV2(r -> r.bucket(BUCKET)).contents()) {
                     storage.putObject(r -> r.bucket(BUCKET).key(file.key()),
                             RequestBody.fromBytes(new byte[Math.toIntExact(file.size())]));

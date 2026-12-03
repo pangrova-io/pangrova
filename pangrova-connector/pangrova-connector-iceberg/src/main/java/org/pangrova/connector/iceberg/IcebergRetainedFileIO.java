@@ -8,6 +8,8 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 
 import java.io.IOException;
 import java.io.InvalidObjectException;
@@ -70,6 +72,25 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
 
     private synchronized void requireOpen() {
         if (draining) throw new IllegalStateException("Retained Iceberg view is closed or draining");
+    }
+
+    /** Compare only the original admitted provider revisions; neither a HEAD nor a new listing. */
+    synchronized void requireRetainedMembers(CatalogWriteObjectReservation.Plan plan,
+            Map<String, CatalogObjectMembership.Receipt> expected) {
+        requireOpen();
+        if (expected.size() != members.size()) {
+            throw new IllegalArgumentException("Iceberg retained view differs from the original membership");
+        }
+        for (var entry : expected.entrySet()) {
+            var original = members.get(entry.getKey());
+            var receipt = entry.getValue();
+            if (original == null || original.provider() != plan.provider()
+                    || !entry.getKey().equals(receipt.uri())
+                    || !new CatalogObjectMembership.ExactReceipt(receipt.uri(), original, receipt.sha256())
+                            .toMembershipReceipt(plan.scope()).equals(receipt)) {
+                throw new IllegalArgumentException("Iceberg retained view differs from the original receipt");
+            }
+        }
     }
 
     @Override
