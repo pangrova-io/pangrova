@@ -41,7 +41,6 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -63,6 +62,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(JournaledCdcRuntime.class);
     private static final Duration TASK_TIMEOUT = Duration.ofMinutes(5);
     private static final int RANGES_PER_TASK = 8;
+    private static final int STREAM_PARALLELISM = 4;
     private static final long RECONCILE_INTERVAL_SECONDS = 5L;
     private static final long SHUTDOWN_TIMEOUT_MS = 30_000L;
 
@@ -80,7 +80,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
     private final MaintenanceLeadershipBootstrap maintenanceLeadership;
     private final ScheduledExecutorService reconciler;
     private final ExecutorService streams;
-    private final Set<String> activeStreams = ConcurrentHashMap.newKeySet();
+    private final CdcStreamAdmission admission = new CdcStreamAdmission(STREAM_PARALLELISM);
     private final ConcurrentMap<String, IdleCheckpoint> idleCheckpoints = new ConcurrentHashMap<>();
     private final AtomicBoolean leaderActive = new AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicBoolean closed = new AtomicBoolean();
@@ -110,7 +110,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         this.maintenanceLeadership = java.util.Objects.requireNonNull(maintenanceLeadership, "maintenanceLeadership");
         this.reconciler = Executors.newSingleThreadScheduledExecutor(
                 runnable -> new Thread(runnable, "cdc-worker-reconciler"));
-        this.streams = Executors.newFixedThreadPool(4,
+        this.streams = Executors.newFixedThreadPool(STREAM_PARALLELISM,
                 runnable -> new Thread(runnable, "cdc-worker-stream"));
     }
 
@@ -162,28 +162,25 @@ final class JournaledCdcRuntime implements AutoCloseable {
             if (term <= 0) return;
             var running = runningStreams.snapshot();
             idleCheckpoints.keySet().retainAll(running.keySet());
-            for (StreamState state : running.values()) {
+            admission.offer(running, JournaledCdcRuntime::eligible, streams, state -> {
                 try {
-                    if (CdcWriteAuthority.privileges(state).isEmpty()) continue;
-                } catch (RuntimeException invalidStream) {
-                    LOG.warn("event=cdc_stream_authority_rejected stream={} error={}",
-                            state.streamName(), invalidStream.getMessage());
-                    continue;
+                    executeStream(state, term);
+                } catch (RuntimeException | Error failure) {
+                    LOG.error("event=cdc_worker_stream_failed stream={}", state.streamName(), failure);
                 }
-                if (!activeStreams.add(state.streamName())) continue;
-                streams.execute(() -> {
-                    try {
-                        executeStream(state, term);
-                    } catch (RuntimeException | Error failure) {
-                        LOG.error("event=cdc_worker_stream_failed stream={}",
-                                state.streamName(), failure);
-                    } finally {
-                        activeStreams.remove(state.streamName());
-                    }
-                });
-            }
+            });
         } catch (RuntimeException failure) {
             LOG.error("event=cdc_worker_reconcile_failed", failure);
+        }
+    }
+
+    private static boolean eligible(StreamState state) {
+        try {
+            return !CdcWriteAuthority.privileges(state).isEmpty();
+        } catch (RuntimeException invalidStream) {
+            LOG.warn("event=cdc_stream_authority_rejected stream={} error={}",
+                    state.streamName(), invalidStream.getMessage());
+            return false;
         }
     }
 
