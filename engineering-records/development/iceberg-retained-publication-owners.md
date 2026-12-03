@@ -5,7 +5,10 @@ publication membership. SDK snapshot-tag commits belong to ordinary
 non-enrolled tables; they cannot advance the JDBC pointer of an accepted
 publication. Dataset owner acquisition and validation for an enrolled source
 instead reopen the original accepted SDK metadata and record the exact
-membership in the calling catalog's database.
+membership in the calling catalog's database. Only the dedicated metadata-only
+qualification provider may use that authority; ordinary Dataset retention
+still declines the enrolled source. No caller's session property selects
+qualification, and there is no new public route.
 
 V243 stores one canonical Dataset owner per tenant, referencing the original
 publication fingerprint. Acquisition and validation require the current

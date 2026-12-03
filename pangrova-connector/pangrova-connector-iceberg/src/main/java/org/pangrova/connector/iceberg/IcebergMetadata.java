@@ -477,6 +477,12 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+            getRetainedSnapshotQualificationPinProvider(ConnectorSession session) {
+        return Optional.of(indexAccessors.qualificationSnapshotPinProvider(session));
+    }
+
+    @Override
     public List<DataFileStatistics> getFileStatistics(
             String targetCatalogName, String schemaName, String tableName,
             List<String> dataFilePaths) {

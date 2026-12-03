@@ -183,16 +183,26 @@ final class IcebergServingReadFixture {
 
     private static void verifyDatasetOwners(DataSource db, ConnectorMetadata metadata, ConnectorSession session,
             long snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity, String fingerprint) {
-        var pins = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
+        var ordinary = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
+        var pins = metadata.getRetainedSnapshotQualificationPinProvider(session).orElseThrow();
         String token = Long.toString(snapshot);
         var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
         var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
         var uncertain = SnapshotPinOwner.forTrainingDataset("3".repeat(64));
+        assertThatThrownBy(() -> ordinary.pinRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
         pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity);
         pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity); // idempotent retry
         pins.pinRetainedSnapshot("lake", "db", "docs", token, second, identity);
         pins.validateRetainedSnapshot("lake", "db", "docs", token, first, identity);
         pins.validateRetainedSnapshot("lake", "db", "docs", token, second, identity);
+        assertThatThrownBy(() -> ordinary.validateRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+        assertThatThrownBy(() -> ordinary.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+        assertThat(ordinary.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isFalse();
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, first, identity);
         pins.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity);
         pins.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity);
         pins.validateRetainedSnapshot("lake", "db", "docs", token, second, identity);

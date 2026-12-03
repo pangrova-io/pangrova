@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
@@ -204,6 +205,10 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
 
     SnapshotPinProvider retainedSnapshotPinProvider(ConnectorSession session) {
         return new IcebergSnapshotPinProvider(catalog, reads, session);
+    }
+
+    SnapshotPinProvider qualificationSnapshotPinProvider(ConnectorSession session) {
+        return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(session), true);
     }
 
     @Override
