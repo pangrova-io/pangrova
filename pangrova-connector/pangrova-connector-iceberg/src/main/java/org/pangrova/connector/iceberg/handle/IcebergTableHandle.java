@@ -65,6 +65,15 @@ public record IcebergTableHandle(
                     org.pangrova.connector.api.enums.WriterFenceKind
                             .FORMAT_IDENTITY_AND_BASE_VERSION);
 
+    /** The accepted exact-version cohort currently supports data reads, not general mutations or system tables. */
+    public static final org.pangrova.connector.api.metadata.table.TableCapabilities RETAINED_READ_CAPABILITIES =
+            new org.pangrova.connector.api.metadata.table.TableCapabilities(
+                    false, false, false, true, false, true, java.util.Set.of(), java.util.Set.of(),
+                    org.pangrova.connector.api.enums.WriterFenceKind.NONE);
+
+    /** Connector-owned capability marker; never a publication or write authority. */
+    public static final String RETAINED_READ_ONLY_PROPERTY = "pangrova.internal.iceberg-retained-read-only";
+
     /** Connector-owned evidence for an immutable selected read, not a caller's time-travel hint. */
     public static final String SOURCE_IDENTITY_PROPERTY = "pangrova.read.source_identity";
 
@@ -96,7 +105,16 @@ public record IcebergTableHandle(
 
     @Override
     public org.pangrova.connector.api.metadata.table.TableCapabilities capabilities() {
-        return CAPABILITIES;
+        return "true".equals(properties.get(RETAINED_READ_ONLY_PROPERTY))
+                ? RETAINED_READ_CAPABILITIES : CAPABILITIES;
+    }
+
+    /** Retains the read-only capability across immutable snapshot and limit selectors. */
+    public IcebergTableHandle asRetainedReadOnly() {
+        var retained = new java.util.LinkedHashMap<>(properties);
+        retained.put(RETAINED_READ_ONLY_PROPERTY, "true");
+        return new IcebergTableHandle(schemaName, tableName, tableLocation, snapshotId, schemaJson,
+                partitionSpecJson, formatVersion, retained, readMode, fromSnapshotId, toSnapshotId, pushedLimit);
     }
 
     /**

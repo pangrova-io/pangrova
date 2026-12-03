@@ -5,8 +5,8 @@ description: "Directory ownership, script entry points, and maintenance decision
 
 # Repository and Script Guide
 
-Use this guide to locate an owner before adding a file or a new command. The
-[script inventory](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/contributing/script-inventory.md) is a historical engineering maintenance record, not the current public inventory.
+Use this guide to locate an owner before adding a file or a new command.
+Verify the current command and its owner against the actual source.
 The root README is an introduction; development inventories belong here.
 
 ## Repository structure
@@ -67,10 +67,10 @@ fit into the execution path.
 
 The [documentation guide](documentation.md) owns the directory conventions.
 `getting-started`, `sql-reference`, `data-types`, `indexing`, `configuration` and
-`deployment` serve users. `architecture`, `development`, `testing`, `contributing`
+`deployment` serve users. `architecture`, `testing`, `contributing`
 and `operations` serve contributors and operators.
 
-`docs/` contains public guides, approved repository-only engineering records and unlisted migration pages. Preserve exact historical evidence separately from customer documentation. See [Documentation Guide](documentation.md) for publication rules.
+`docs/` contains approved public pages and the single explicitly registered recovery measurement asset. Keep private notes and temporary records out of tracked repository files. See the [Documentation Guide](documentation.md) for publication rules.
 
 Keep lockfiles, patches, protocol descriptors, golden results and test certificates:
 they are reproducibility inputs or test fixtures. A generated-looking file can be

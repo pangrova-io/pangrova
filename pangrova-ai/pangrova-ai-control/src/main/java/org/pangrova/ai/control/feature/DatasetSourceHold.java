@@ -62,7 +62,7 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
         var owners = new HashSet<String>();
         var selectors = new java.util.HashMap<String, String>();
         for (var member : ordered) {
-            if (definition.publicSnapshotVector() && !Set.of("ICEBERG", "LANCE").contains(member.source.format())) {
+            if (definition.publicSnapshotVector() && !publicSnapshotFormat(member.source)) {
                 throw new IllegalArgumentException("Public vector requires a qualified retained source format");
             }
             if (!owners.add(member.owner()) || selectors.put(member.source.id(), member.source.snapshot()) != null) {
@@ -79,6 +79,16 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
             throw new IllegalArgumentException("Dataset member set differs from its immutable catalog definition");
         }
         return List.copyOf(ordered);
+    }
+
+    // The serving Paimon cohort is versioned S3 only; authoritative acceptance and exact
+    // publication ownership are checked independently by the lifecycle store and source authority.
+    private static boolean publicSnapshotFormat(Source source) {
+        return switch (source.format()) {
+            case "ICEBERG", "LANCE" -> true;
+            case "PAIMON" -> source.location().startsWith("s3://");
+            default -> false;
+        };
     }
 
     /** A storage claim is not authorization. Require exact protected SELECT obligations and the actual target ALTER. */

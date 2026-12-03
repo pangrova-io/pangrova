@@ -524,7 +524,7 @@ the future managed Native SDK replacement or public historical Blob reads.
 
 ### Same-revision packaged local service tests
 
-Follow the [independent local process runtime preparation](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/testing/speculative-process-e2e.md)
+Follow the [Native E2E prerequisites](../../contributing/developer-guide.md#appendix-native-e2e-prerequisites)
 with the genuine source-matched Native artifact, launcher jars and runtime
 manifest. Use the existing production regression selectors:
 

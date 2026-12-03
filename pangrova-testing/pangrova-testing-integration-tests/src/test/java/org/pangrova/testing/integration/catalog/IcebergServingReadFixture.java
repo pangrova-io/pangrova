@@ -1,6 +1,18 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.materialization.SourceRef;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.iceberg.IcebergMetadata;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Types;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
@@ -110,6 +122,11 @@ final class IcebergServingReadFixture {
 
     static List<DataSplit> splits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             long snapshot) {
+        return splits(db, first, snapshot, true);
+    }
+
+    static List<DataSplit> splits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            long snapshot, boolean verifyUnqualifiedRewrites) {
         var catalog = first.declaration();
         var host = authority(db, first);
         var context = new ConnectorContext() {
@@ -124,15 +141,32 @@ final class IcebergServingReadFixture {
             var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("reader", "lake",
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "historical-read"));
             var metadata = connector.getMetadata(session);
-            assertThatThrownBy(() -> metadata.executeProcedure(session, "rewrite_manifests", Map.of("arg0", "db.docs")))
-                    .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
-            assertThatThrownBy(() -> metadata.executeProcedure(session, "compact", Map.of("arg0", "db.docs")))
-                    .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+            if (verifyUnqualifiedRewrites) {
+                assertThatThrownBy(() -> metadata.executeProcedure(session, "rewrite_manifests",
+                        Map.of("arg0", "db.docs")))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+                assertThatThrownBy(() -> metadata.executeProcedure(session, "compact", Map.of("arg0", "db.docs")))
+                        .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+            }
             var found = metadata.discoverRead(session, new SchemaTableName("db", "docs"));
+            assertThat(found.handle().capabilities()).isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
+            assertThat(metadata.getTableCapabilities(session, found.handle()))
+                    .isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
             var selector = ((IcebergTableHandle) found.handle()).withSnapshotId(snapshot);
+            assertThat(selector.capabilities()).isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
             var bound = found.binder().bind(session, selector, identity ->
                     assertThat(identity.orElseThrow().formatTableUuid()).isEqualTo(first.plan().tableUuid().toString()));
             metadata.validateReadBinding(session, bound);
+            assertThat(bound.handle().capabilities()).isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
+            var indexing = metadata.getIndexSupport().orElseThrow();
+            assertThat(indexing.selectedScalarFiles(bound)).isEmpty();
+            assertThat(indexing.getSnapshotAwareMetadata("db", "docs")).isEmpty();
+            var materializations = connector.getMaterializationSourceProvider().orElseThrow();
+            assertThat(materializations.capabilities(new SourceRef("iceberg", "lake", "db", "docs"))
+                    .snapshotPin()).isFalse();
+            verifyDatasetOwners(db, metadata, session, snapshot, bound.schemaIdentity().orElseThrow().tableIdentity(),
+                    first.plan().fingerprint());
+            if (!verifyUnqualifiedRewrites) verifyOrdinaryLifecycle(metadata, session, materializations);
             var splits = connector.getSplitManager().getBoundSplits(null, session, metadata, bound, null,
                     Constraint.EMPTY, SplitPlanningBudget.standard());
             try {
@@ -145,5 +179,112 @@ final class IcebergServingReadFixture {
         } finally {
             connector.shutdown();
         }
+    }
+
+    private static void verifyDatasetOwners(DataSource db, ConnectorMetadata metadata, ConnectorSession session,
+            long snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity, String fingerprint) {
+        var ordinary = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
+        var pins = metadata.getRetainedSnapshotQualificationPinProvider(session).orElseThrow();
+        String token = Long.toString(snapshot);
+        var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
+        var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
+        var uncertain = SnapshotPinOwner.forTrainingDataset("3".repeat(64));
+        assertThatThrownBy(() -> ordinary.pinRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+        pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity); // idempotent retry
+        pins.pinRetainedSnapshot("lake", "db", "docs", token, second, identity);
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, second, identity);
+        assertThatThrownBy(() -> ordinary.validateRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+        assertThatThrownBy(() -> ordinary.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
+        assertThat(ordinary.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .isFalse();
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.unpinRetainedSnapshot("lake", "db", "docs", token, first, identity);
+        pins.validateRetainedSnapshot("lake", "db", "docs", token, second, identity);
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, second, identity))
+                .isTrue();
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, second, identity))
+                .isTrue();
+        // The two callers share historical membership but have distinct terminal owner records.
+        assertThatThrownBy(() -> pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity))
+                .hasMessageContaining("terminally revoked");
+        // A possibly lost historical ordinary SDK acquisition is not declared released merely by
+        // the absence of a host owner; the only proven effect is a terminal new-owner tombstone.
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, uncertain, identity))
+                .isFalse();
+        assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, uncertain, identity))
+                .isFalse();
+        assertThatThrownBy(() -> pins.pinRetainedSnapshot("lake", "db", "docs", token, uncertain, identity))
+                .hasMessageContaining("terminally revoked");
+        try (var connection = db.getConnection(); var owners = connection.prepareStatement("""
+                SELECT fingerprint,acquired,revoked_at IS NOT NULL FROM iceberg_retained_publication_owners
+                WHERE tenant_id=? AND owner_id IN (?,?,?) ORDER BY owner_id
+                """)) {
+            owners.setString(1, session.getProperties().get("tenant_id"));
+            owners.setString(2, first.id());
+            owners.setString(3, second.id());
+            owners.setString(4, uncertain.id());
+            try (var rows = owners.executeQuery()) {
+                for (boolean acquired : List.of(true, true, false)) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString(1)).isEqualTo(fingerprint);
+                    assertThat(rows.getBoolean(2)).isEqualTo(acquired);
+                    assertThat(rows.getBoolean(3)).isTrue();
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        } catch (java.sql.SQLException failure) {
+            throw new AssertionError("Cannot verify original Iceberg Dataset owner records", failure);
+        }
+    }
+
+    private static void verifyOrdinaryLifecycle(ConnectorMetadata metadata, ConnectorSession session,
+            org.pangrova.connector.api.materialization.SourceProvider materializations) {
+        var name = new SchemaTableName("db", "ordinary");
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+        var table = ((IcebergMetadata) metadata).catalog().createTable(
+                TableIdentifier.of(name.schema(), name.table()), schema);
+        var row = GenericRecord.create(schema);
+        row.setField("id", 42L);
+        try {
+            var writer = Parquet.writeData(table.io().newOutputFile(table.location() + "/data/ordinary.parquet"))
+                    .schema(schema).withSpec(PartitionSpec.unpartitioned())
+                    .createWriterFunc(GenericParquetWriter::create).build();
+            try (writer) {
+                writer.write(row);
+            }
+            table.newAppend().appendFile(writer.toDataFile()).commit();
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+        var handle = metadata.getTableHandle(session, name);
+        assertThat(handle.capabilities()).isEqualTo(IcebergTableHandle.CAPABILITIES);
+        String snapshot = Long.toString(table.currentSnapshot().snapshotId());
+        var index = metadata.getIndexSupport().orElseThrow();
+        assertThat(index.getSnapshotAwareMetadata(name.schema(), name.table()).orElseThrow()
+                .currentSnapshotFiles().orElseThrow().files()).hasSize(1);
+        var pin = index.getSnapshotPinProvider().orElseThrow();
+        var indexOwner = new SnapshotPinOwner("ordinary-index", 1, "first");
+        pin.pinSnapshot("lake", name.schema(), name.table(), snapshot, indexOwner);
+        pin.validateSnapshotPin("lake", name.schema(), name.table(), snapshot, indexOwner);
+        pin.unpinSnapshot("lake", name.schema(), name.table(), snapshot, indexOwner);
+        var datasetPins = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
+        var datasetOwner = SnapshotPinOwner.forTrainingDataset("a".repeat(64));
+        var identity = metadata.getTableIdentity(session, handle).orElseThrow();
+        datasetPins.pinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
+        datasetPins.validateRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
+        datasetPins.unpinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
+        var source = new SourceRef("iceberg", "lake", name.schema(), name.table());
+        assertThat(materializations.capabilities(source).snapshotPin()).isTrue();
+        var tenant = session.getProperties().get("tenant_id");
+        var described = materializations.describe(source, tenant, snapshot, "ordinary-policy");
+        var held = materializations.pin(source, tenant, described, "ordinary-materialization");
+        materializations.unpin(held);
+        assertThat(metadata.getTableCapabilities(session, handle)).isEqualTo(IcebergTableHandle.CAPABILITIES);
     }
 }

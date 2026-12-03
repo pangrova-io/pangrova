@@ -20,6 +20,23 @@ public record RetainedIcebergSnapshot(SourceCatalogDeclaration catalog, SourceTa
         }
     }
 
+    /** Immutable original publication identity, independent of the current JDBC pointer. */
+    public record Identity(UUID tableUuid, String tableRoot, String metadataUri, long snapshot,
+            long sequence, String membershipDigest) {
+        public Identity {
+            Objects.requireNonNull(tableUuid);
+            Objects.requireNonNull(tableRoot);
+            Objects.requireNonNull(metadataUri);
+            if (snapshot <= 0 || sequence <= 0 || !Sha256Digests.isSha256Hex(membershipDigest)) {
+                throw new IllegalArgumentException("Incomplete Iceberg publication identity");
+            }
+        }
+    }
+
+    public Identity identity() {
+        return new Identity(tableUuid, tableRoot, metadataUri, snapshot, sequence, membershipDigest);
+    }
+
     public RetainedIcebergSnapshot {
         Objects.requireNonNull(key);
         Objects.requireNonNull(tableUuid);
