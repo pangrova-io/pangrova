@@ -60,8 +60,18 @@ class PaimonCompactionManifestClosureTest {
             var originalGroup = List.copyOf(original.dataFiles().values());
             String owner = table.coreOptions().createCommitUser();
             var physicalBudget = new PaimonCompactionGroupBudget(16, 8L * 1024 * 1024, 8, 8L * 1024 * 1024);
-            var stage = new PaimonAppendCompactionStage(table, parent, originalGroup, BinaryRow.EMPTY_ROW,
-                    files, owner, directory.resolve("spill"), physicalBudget);
+            var encodedInputs = PaimonCompactionGroupCodec.encode(
+                    table, parent, originalGroup, BinaryRow.EMPTY_ROW, files);
+            var decodedInputs = PaimonCompactionGroupCodec.decode(
+                    table, parent, originalGroup, encodedInputs.bytes(), encodedInputs.sha256());
+            assertThat(decodedInputs.partition()).isEqualTo(BinaryRow.EMPTY_ROW);
+            assertThat(decodedInputs.files()).extracting(file -> file.fileName())
+                    .containsExactlyElementsOf(files.stream().map(file -> file.fileName()).toList());
+            var reencoded = PaimonCompactionGroupCodec.encode(
+                    table, parent, originalGroup, decodedInputs.partition(), decodedInputs.files());
+            assertThat(reencoded.bytes()).isEqualTo(encodedInputs.bytes());
+            var stage = new PaimonAppendCompactionStage(table, parent, originalGroup, decodedInputs.partition(),
+                    decodedInputs.files(), owner, directory.resolve("spill"), physicalBudget);
             assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
             var checkpoints = new java.util.concurrent.atomic.AtomicInteger();
             PaimonAppendCompactionStage.Result result;

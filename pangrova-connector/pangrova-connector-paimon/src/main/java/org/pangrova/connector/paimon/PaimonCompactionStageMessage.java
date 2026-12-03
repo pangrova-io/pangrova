@@ -31,7 +31,7 @@ import java.util.Set;
  */
 final class PaimonCompactionStageMessage {
     private static final int MIN_FILES = 2;
-    private static final int MAX_FILES = 1024;
+    static final int MAX_FILES = 1024;
 
     private PaimonCompactionStageMessage() {}
 

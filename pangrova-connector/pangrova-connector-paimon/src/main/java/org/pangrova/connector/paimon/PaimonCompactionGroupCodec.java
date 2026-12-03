@@ -1,0 +1,134 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.manifest.FileKind;
+import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.manifest.ManifestEntrySerializer;
+import org.apache.paimon.table.FileStoreTable;
+import org.pangrova.common.crypto.Sha256Digests;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Metadata-only wire of one actual admitted plain Paimon SDK group. The original
+ * plan must independently authenticate exact physical membership and source.
+ * The official manifest serializer retains the SDK layout and file metadata;
+ * this wire never creates a commit message, reserves an output or confers
+ * physical permission.
+ */
+final class PaimonCompactionGroupCodec {
+    private static final int WIRE_VERSION = 1;
+    private static final int MAX_FILE_BYTES = 1024 * 1024;
+    private static final int MAX_WIRE_BYTES = 8 * 1024 * 1024;
+    private static final int HEADER_BYTES = 2 * Integer.BYTES + 2 * Long.BYTES;
+
+    private PaimonCompactionGroupCodec() {}
+
+    record Encoded(byte[] bytes, String sha256) {
+        Encoded {
+            bytes = bytes.clone();
+        }
+
+        @Override public byte[] bytes() { return bytes.clone(); }
+    }
+
+    record Inputs(BinaryRow partition, List<DataFileMeta> files) {
+        Inputs {
+            partition = partition.copy();
+            files = List.copyOf(files);
+        }
+
+        @Override public BinaryRow partition() { return partition.copy(); }
+    }
+
+    static Encoded encode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            BinaryRow partition, List<DataFileMeta> files) throws IOException {
+        PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, 0, -1, files);
+        // Preserve the original official planner's order. The SDK starts the
+        // rewritten sequence from the first file's minSequenceNumber and
+        // consumes the input list in that order; URI ordering belongs only
+        // to the separate physical membership inventory.
+        var input = List.copyOf(files);
+        var serializer = new ManifestEntrySerializer();
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            out.writeInt(WIRE_VERSION);
+            out.writeLong(parent.id());
+            out.writeLong(parent.schemaId());
+            out.writeInt(input.size());
+            for (var file : input) {
+                // Validate and bound actual SDK metadata before handing it to
+                // this codec. The serializer itself materializes one descriptor.
+                byte[] sdk = serializer.serializeToBytes(ManifestEntry.create(
+                        FileKind.ADD, partition, 0, -1, file));
+                if (sdk.length <= 0 || sdk.length > MAX_FILE_BYTES
+                        || sdk.length > MAX_WIRE_BYTES - bytes.size() - Integer.BYTES) {
+                    throw new IOException("Paimon compaction metadata exceeds its immutable wire budget");
+                }
+                out.writeInt(sdk.length);
+                out.write(sdk);
+            }
+        }
+        byte[] wire = bytes.toByteArray();
+        return new Encoded(wire, Sha256Digests.sha256Hex(wire));
+    }
+
+    static Inputs decode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            byte[] wire, String expectedSha256) throws IOException {
+        if (wire.length <= HEADER_BYTES || wire.length > MAX_WIRE_BYTES
+                || !Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(wire))) {
+            throw new IOException("Paimon compaction group differs from its original immutable metadata");
+        }
+        try (var in = new DataInputStream(new ByteArrayInputStream(wire))) {
+            if (in.readInt() != WIRE_VERSION || in.readLong() != parent.id() || in.readLong() != parent.schemaId()) {
+                throw new IOException("Paimon compaction metadata differs from its original snapshot and schema");
+            }
+            int count = in.readInt();
+            if (count <= 0 || count > PaimonCompactionStageMessage.MAX_FILES || count != expected.size()
+                    || count > in.available() / (Integer.BYTES + 1)) {
+                throw new IOException("Paimon compaction metadata differs from its original group count");
+            }
+            var decoded = readInputs(in, count);
+            if (in.available() != 0) throw new IOException("Paimon compaction group has extra metadata");
+            PaimonCompactionStageMessage.requireOriginalInputs(
+                    table, parent, expected, decoded.partition(), 0, -1, decoded.files());
+            return decoded;
+        }
+    }
+
+    private static Inputs readInputs(DataInputStream in, int count) throws IOException {
+        var serializer = new ManifestEntrySerializer();
+        var files = new ArrayList<DataFileMeta>(count);
+        BinaryRow partition = null;
+        for (int i = 0; i < count; i++) {
+            var entry = readFile(in, serializer);
+            if (entry.kind() != FileKind.ADD || entry.bucket() != 0 || entry.totalBuckets() != -1
+                    || (partition != null && !partition.equals(entry.partition()))) {
+                throw new IOException("Paimon compaction group differs from its original plain layout");
+            }
+            if (partition == null) partition = entry.partition().copy();
+            files.add(entry.file());
+        }
+        return new Inputs(java.util.Objects.requireNonNull(partition), files);
+    }
+
+    private static ManifestEntry readFile(DataInputStream in, ManifestEntrySerializer serializer) throws IOException {
+        int length = in.readInt();
+        if (length <= 0 || length > MAX_FILE_BYTES || length > in.available()) {
+            throw new IOException("Paimon compaction SDK file wire exceeds its admitted length");
+        }
+        try {
+            return serializer.deserializeFromBytes(in.readNBytes(length));
+        } catch (RuntimeException failure) {
+            throw new IOException("Cannot decode original Paimon SDK file metadata", failure);
+        }
+    }
+}
