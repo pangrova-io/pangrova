@@ -135,10 +135,16 @@ Protocol sources are generated from `pangrova-protocol`.
 | `engine/observability/` | OpenTelemetry only; no business logic |
 | `engine/compat/` | Build-time platform/ABI adapters; never semantic or execution fallback |
 | `capabilities/` | Velox, Protocol, `engine/velox/`, `indexing/`, `vector/` |
-| `indexing/` | Velox, `engine/{observability,split}/`, `capabilities/artifact/` |
-| `vector/` | Arrow, `engine/{memory,velox}/`, `capabilities/artifact/` |
+| `indexing/` | Velox, `engine/{observability,resource,split}/` |
+| `vector/` | Arrow, `engine/{memory,resource,velox}/` |
 | `udf/` | Velox, `command/resource/` handle registry, `engine/` |
 | `lance/` | Lance C FFI, Arrow, `engine/observability/`, `capabilities/` |
+
+The shared parsed-artifact cache belongs to `engine/resource/`: it owns the
+weighted in-memory quota and retained lease accounting for immutable parsed
+payloads, not the BM25 or ANN implementations or their artifact planning.
+`capabilities/`, `indexing/` and `vector/` may consume that resource without
+the indexing or vector implementations depending on capability-owned headers.
 
 Red lines:
 

@@ -62,6 +62,21 @@ class NativeIncludeGraphTest(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("3 local edges, 0 cycles", result.stdout)
 
+    def test_parsed_artifact_cache_reverse_edges_stay_retired(self):
+        for algorithm in ("indexing", "vector"):
+            with self.subTest(algorithm=algorithm):
+                result = self.scan({
+                    "capabilities/api.h": "",
+                    algorithm + "/api.h": "",
+                    "capabilities/impl.cpp": f'#include "{algorithm}/api.h"\n',
+                    algorithm + "/impl.cpp": '#include "capabilities/api.h"\n',
+                })
+                self.assertEqual(1, result.returncode)
+                self.assertIn(
+                    f"New cyclic Native component edge {algorithm} -> capabilities:",
+                    result.stderr,
+                )
+
     def test_new_edge_inside_existing_component_group(self):
         files = {name + "/api.h": "" for name in ("engine", "jni", "vector")}
         files["engine/run.cpp"] = '#include "jni/api.h"\n#include "vector/api.h"\n'

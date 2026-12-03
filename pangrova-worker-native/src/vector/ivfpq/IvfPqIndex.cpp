@@ -16,7 +16,7 @@
 #include <thread>
 #include <utility>
 
-#include "capabilities/artifact/ParsedArtifactCache.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "vector/VectorDistance.h"
 #include "vector/ann/BinaryIndexIo.h"
 

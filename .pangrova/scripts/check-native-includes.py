@@ -15,11 +15,11 @@ EXISTING_CYCLIC_EDGES = {
     "capabilities": {"engine", "indexing", "vector"},
     "command": {"capabilities", "engine", "jni", "lance", "udf", "vector"},
     "engine": {"capabilities", "indexing", "jni", "lance", "udf", "vector"},
-    "indexing": {"capabilities", "engine"},
+    "indexing": {"engine"},
     "jni": {"capabilities", "command", "engine", "indexing", "udf"},
     "lance": {"capabilities", "engine"},
     "udf": {"engine", "jni"},
-    "vector": {"capabilities", "engine"},
+    "vector": {"engine"},
 }
 # Quoted text shields comment delimiters. Hide multiline raw literals and
 # comments while retaining line numbers for diagnostics.
