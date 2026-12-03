@@ -66,6 +66,31 @@ class DatasetPhysicalSplitPlanTest {
                     org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[]{1})).build();
 
     @Test
+    void stableAcceptedPlanPreservesOriginalTypedMembersInCanonicalOrder() {
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.ICEBERG_REVISION_PROFILE, StorageType.S3,
+                "s3://bucket/table", "https://storage.example.com", "region", Map.of(), Map.of());
+        var first = ExactSourceReadContract.attachIceberg(split("s3", "a.parquet", false),
+                route.exactRevision("a.parquet", "v1", 100), "s3://bucket/table");
+        var second = ExactSourceReadContract.attachIceberg(split("s3", "b.parquet", false),
+                route.exactRevision("b.parquet", "v2", 100), "s3://bucket/table");
+        var hold = new org.pangrova.ai.control.feature.DatasetSourceHold(
+                new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                        "lake.raw.source", "17", "ICEBERG", "table-uuid", "s3://bucket/table", SHA),
+                Sha256Digests.sha256Hex(CATALOG.toByteArray()), "selection-id", "dataset-owner");
+        var context = new DatasetStableScanPlan.Context(SHA, SHA, SHA, hold);
+        var ordered = DatasetStableScanPlan.fromAcceptedSplits(context, List.of(first, second));
+        var reordered = DatasetStableScanPlan.fromAcceptedSplits(context, List.of(second, first));
+        assertThat(ordered.sha256()).isEqualTo(reordered.sha256());
+        assertThat(ordered.members()).isEqualTo(reordered.members());
+        assertThat(ordered.members()).extracting(DatasetStableScanPlan.Member::id).isSorted();
+        assertThat(ordered.members()).extracting(DatasetStableScanPlan.Member::descriptor)
+                .containsExactlyInAnyOrder(first, second);
+        assertThat(DatasetStableScanPlan.fromAcceptedSplits(context, List.of()).members()).isEmpty();
+        assertThatThrownBy(() -> DatasetStableScanPlan.fromAcceptedSplits(context, List.of(first, first)))
+                .hasMessageContaining("repeats");
+    }
+
+    @Test
     void providerScopeAndAllCanonicalSplitBytesDefineStableMembership() {
         for (StorageType provider : List.of(StorageType.S3, StorageType.OSS)) {
             String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);

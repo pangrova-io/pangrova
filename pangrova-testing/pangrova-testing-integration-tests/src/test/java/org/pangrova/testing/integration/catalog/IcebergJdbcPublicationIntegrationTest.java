@@ -22,7 +22,11 @@ import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.iceberg.parquet.Parquet;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.coordinator.feature.DatasetStableScanPlan;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.iceberg.IcebergWriteCandidate;
 import org.pangrova.connector.iceberg.IcebergRetainedFileScan;
@@ -33,7 +37,6 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -311,6 +314,8 @@ public class IcebergJdbcPublicationIntegrationTest {
         var currentMetadata = pointer(db);
         IcebergServingReadFixture.verifyMaintenanceLease(db, first);
         var before = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
+        var stableContext = stableScanContext(retained, history.firstMetadata(), before.get(0));
+        var stable = DatasetStableScanPlan.fromAcceptedSplits(stableContext, before);
         try (var owner = wire.provider()) {
             var store = owner.accessor(first.location().profile());
             for (var row : wire.wire().currentObjects()) {
@@ -325,8 +330,26 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider)).isEqualTo(before);
         var serving = IcebergServingReadFixture.splits(db, first, retained.snapshot());
         assertThat(serving).isEqualTo(before);
+        var reopened = DatasetStableScanPlan.fromAcceptedSplits(stableContext, serving);
+        assertThat(reopened.sha256()).isEqualTo(stable.sha256());
+        assertThat(reopened.members()).isEqualTo(stable.members());
+        assertThat(reopened.members()).extracting(DatasetStableScanPlan.Member::descriptor)
+                .containsExactlyElementsOf(before);
         assertThat(pointer(db)).isEqualTo(currentMetadata);
         assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(3);
+    }
+
+    private static DatasetStableScanPlan.Context stableScanContext(IcebergCatalogPublication.Retained retained,
+            TableMetadata metadata, org.pangrova.protocol.v2.DataSplit first) {
+        var plan = retained.plan();
+        String schema = Sha256Digests.sha256Hex(org.apache.iceberg.SchemaParser.toJson(metadata.schema()));
+        var hold = new DatasetSourceHold(new Source(first.getSourceId(), Long.toString(retained.snapshot()),
+                "ICEBERG", plan.tableUuid().toString(), plan.scope().tableRoot(), schema),
+                Sha256Digests.sha256Hex(first.getCatalog().toByteArray()), retained.digest(),
+                "fixture-stable-scan-owner");
+        // Only the immutable split planner is under test here, not Dataset publication/admission.
+        return new DatasetStableScanPlan.Context(Sha256Digests.sha256Hex("fixture Dataset manifest"), schema,
+                Sha256Digests.sha256Hex("fixture protected scan"), hold);
     }
 
     private record PublicationHistory(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
