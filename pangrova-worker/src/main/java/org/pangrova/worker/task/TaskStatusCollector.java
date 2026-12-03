@@ -153,7 +153,7 @@ final class TaskStatusCollector {
             info.publishTerminalStatus(released,
                     () -> prepareTerminalReport(info, state, error, terminalReport, released), reporter::report);
         } else {
-            reporter.report(buildReport(info, state, error, terminalReport));
+            reporter.reportProgress(buildReport(info, state, error, terminalReport));
         }
     }
 

@@ -50,12 +50,29 @@ public final class LocalShufflePlacement implements WorkerSelector {
             if (owner.original != null) return cluster.requireLocalWorker(tenant, owner.original, bindings);
             var selected = scanWork > 0 ? cluster.selectScanWorker(tenant, paths, bindings, scanWork, windowWork)
                     : cluster.selectForBindings(tenant, paths, bindings);
-            if (selected.workerExecutionIdentity() == null || selected.shuffleDeployment() == null
-                    || !"LOCAL".equals(selected.shuffleDeployment().mode())) {
-                throw new NoAvailableWorkerException("Local shuffle requires a Worker incarnation with Local storage");
-            }
+            requireLocalDeployment(selected);
             owner.original = selected;
             return selected;
+        }
+    }
+
+    @Override
+    public WorkerInfo selectCohortWorker(String tenant, List<String> paths, List<OperatorBinding> bindings,
+            long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assignedTasks) {
+        synchronized (owner) {
+            if (owner.original != null) return cluster.requireLocalWorker(tenant, owner.original, bindings);
+            var selected = cluster.selectCohortWorker(tenant, paths, bindings, work, windowWork, assignedTasks);
+            requireLocalDeployment(selected);
+            owner.original = selected;
+            return selected;
+        }
+    }
+
+    private static void requireLocalDeployment(WorkerInfo selected) {
+        if (selected.workerExecutionIdentity() == null || selected.shuffleDeployment() == null
+                || !"LOCAL".equals(selected.shuffleDeployment().mode())) {
+            throw new NoAvailableWorkerException("Local shuffle requires a Worker incarnation with Local storage");
         }
     }
 
@@ -65,6 +82,12 @@ public final class LocalShufflePlacement implements WorkerSelector {
     @Override
     public StageResourceGrant computeResourceLimit(int parallelism, int concurrentStages, WorkerInfo selected) {
         return cluster.computeResourceLimit(parallelism, concurrentStages, selected);
+    }
+
+    @Override
+    public StageResourceGrant computeCohortResourceLimit(int parallelism, int concurrentStages,
+            WorkerInfo selected, int tasksOnWorker) {
+        return cluster.computeCohortResourceLimit(parallelism, concurrentStages, selected, tasksOnWorker);
     }
 
     @Override

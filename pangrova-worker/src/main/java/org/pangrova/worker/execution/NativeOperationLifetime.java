@@ -1,6 +1,7 @@
 package org.pangrova.worker.execution;
 
 import org.pangrova.common.concurrency.GuardedBy;
+import org.pangrova.worker.exception.NativeOperationRetiredException;
 import org.pangrova.common.concurrency.ThreadSafe;
 
 import java.util.HashMap;
@@ -34,8 +35,11 @@ final class NativeOperationLifetime {
         var lease = new Lease(this, Thread.currentThread());
         var nextExit = new CompletableFuture<Void>();
         synchronized (this) {
-            if (sealed || exclusive != null) {
-                throw new IllegalStateException("Native owner operation admission is sealed");
+            if (sealed) {
+                throw new NativeOperationRetiredException("Native owner operation admission is sealed");
+            }
+            if (exclusive != null) {
+                throw new IllegalStateException("Native owner has an exclusive operation");
             }
             readers.put(lease.thread, Math.addExact(readers.getOrDefault(lease.thread, 0), 1));
             if (entered == 0) {

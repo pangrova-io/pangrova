@@ -179,34 +179,29 @@ class ArrowBatchSerdeE2ETest extends SqlE2ETestBase {
     class SerdeEquivalence {
 
         @Test
-        @DisplayName("Repeated scan produces consistent results")
-        void scanEquivalence() {
+        @DisplayName("Repeated ordered scan matches the committed source rows")
+        void scanEquivalence() throws Exception {
+            // The small TPC-H fixture deliberately reuses customer keys. SQL
+            // does not order distinct projected rows at an unspecified tie.
+            // Order the complete observable tuple, including ties at LIMIT.
             String sql = String.format(
                     "SELECT c_custkey, c_name, c_nationkey FROM %s.%s.customer "
-                    + "ORDER BY c_custkey LIMIT 50",
+                    + "ORDER BY c_custkey, c_nationkey, c_name LIMIT 50",
                     CATALOG, SCHEMA);
 
+            var expected = CustomerScanOracle.readTop(icebergWarehouse(), SCHEMA, 50);
+            assertThat(expected).as("Committed fixture must contain at least 50 rows").hasSize(50);
             List<TypedRow> firstResults = executeWithSessionProperties(sql, Map.of());
             List<TypedRow> secondResults = executeWithSessionProperties(sql, Map.of());
 
-            assertThat(firstResults).hasSameSizeAs(secondResults);
-
-            for (int i = 0; i < firstResults.size(); i++) {
-                TypedRow firstRow = firstResults.get(i);
-                TypedRow secondRow = secondResults.get(i);
-
-                long firstKey = firstRow.getLong("c_custkey");
-                long secondKey = secondRow.getLong("c_custkey");
-                assertThat(firstKey)
-                        .as("Row %d c_custkey should match between runs", i)
-                        .isEqualTo(secondKey);
-
-                long firstNation = firstRow.getLong("c_nationkey");
-                long secondNation = secondRow.getLong("c_nationkey");
-                assertThat(firstNation)
-                        .as("Row %d c_nationkey should match between runs", i)
-                        .isEqualTo(secondNation);
-            }
+            // Compare the Flight result in its returned order. Sorting either
+            // result here would conceal a distributed ORDER BY/LIMIT defect.
+            assertThat(CustomerScanOracle.project(firstResults))
+                    .as("First scan matches the exact committed projection and SQL order")
+                    .containsExactlyElementsOf(expected);
+            assertThat(CustomerScanOracle.project(secondResults))
+                    .as("Repeated scan matches the exact committed projection and SQL order")
+                    .containsExactlyElementsOf(expected);
         }
 
         @Test
