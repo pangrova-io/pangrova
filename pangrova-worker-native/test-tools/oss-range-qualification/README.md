@@ -91,6 +91,15 @@ Native test also checks that the task-owned OSS read file can open and close
 without issuing a provider request. This does not qualify public dispatch,
 an OSS artifact writer, or a complete distributed DWIO scan.
 
+The separate opt-in Linux target `pangrova_oss_dwio_qualification` builds the
+full linked Native runtime. It generates two actual Parquet generations,
+serves original/current fixture versions over loopback TLS, and reads the
+original retained Iceberg and Paimon whole-file shapes with the official OSS
+SDK and Velox DWIO. Wire-byte counts must match the task's joined read
+counters. Configure a test build with `PANGROVA_LINK_OSS_READER=ON` and run
+`cmake --build build --target pangrova_oss_dwio_qualification`. This is a
+qualification target, not public task admission or a real-cloud verdict.
+
 ## Production gates and dependency compatibility
 
 The TLS fixture opens overlapping readers on separate threads and destroys
