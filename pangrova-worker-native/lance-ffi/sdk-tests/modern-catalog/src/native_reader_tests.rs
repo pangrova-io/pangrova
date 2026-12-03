@@ -174,7 +174,138 @@ fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
         assert_eq!(facts.field_ids, expected_map.0);
         assert_eq!(facts.column_indices, expected_map.1);
 
+        // Isolated provider output is frozen by an exact receipt, never a
+        // mutation of the historical dataset fixture or its original store.
+        use object_store::ObjectStoreExt;
         let stage = writer.closed_stage().unwrap();
+        let mut bytes = vec![0; summary.size_bytes as usize];
+        assert_eq!(stage.load(&mut bytes).unwrap(), facts.content_sha256);
+        let allocated_name = "candidate-ordinary-append.lance";
+        let output_path = session.objects.root(None).unwrap().clone()
+            .join("data").join(allocated_name);
+        let output_store: Arc<dyn ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        output_store.put(&output_path, bytes.into()).await.unwrap();
+        let receipt = observe(output_store.as_ref(), &output_path, None).await.unwrap();
+        let output = ExactObject::new(output_store, receipt, 1_048_576).unwrap();
+        let mut candidate = session
+            .prepare_ordinary_append(
+                &writer,
+                &output,
+                allocated_name,
+                &"b".repeat(64),
+                uuid::Uuid::new_v4(),
+                session.manifest.timestamp_nanos + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(candidate.source_manifest_sha256, session.manifest_sha256);
+        assert_eq!(candidate.transaction.read_version, session.manifest.version);
+        assert_eq!(
+            candidate.manifest.next_row_id,
+            session.manifest.next_row_id + original.num_rows() as u64
+        );
+        assert_eq!(
+            candidate.manifest.fragments[..session.manifest.fragments.len()],
+            session.manifest.fragments[..]
+        );
+        let added = candidate.manifest.fragments.last().unwrap();
+        assert_eq!(added.files[0].path, allocated_name);
+        let added_id = added.id;
+
+        // Persist the genuine SDK candidate and transaction to the isolated
+        // fixture, and reopen the exact manifest bytes before deriving the
+        // stable row oracle. This is not a live Dataset commit.
+        let sdk = LanceStore::memory();
+        let manifest_path = Path::from("isolated-append-candidate.manifest");
+        let transaction_path = Path::from(format!(
+            "_transactions/{}",
+            candidate.manifest.transaction_file.as_deref().unwrap()
+        ));
+        sdk.inner.put(&transaction_path, candidate.transaction_bytes.clone().into())
+            .await.unwrap();
+        lance_table::io::commit::write_manifest_file_to_path(
+            &sdk,
+            &mut candidate.manifest,
+            None,
+            &manifest_path,
+            Some(lance_table::format::Transaction::try_from(&candidate.transaction).unwrap()),
+        )
+        .await
+        .unwrap();
+        let receipt = observe(sdk.inner.as_ref(), &manifest_path, None).await.unwrap();
+        let manifest_object = ExactObject::new(
+            sdk.inner.clone(),
+            receipt,
+            METADATA_BUDGET as usize,
+        ).unwrap();
+        let size = manifest_object.size();
+        let mut chunks = manifest_object.stream_range(0..size, 65_536).await.unwrap();
+        let mut digest = Sha256::new();
+        while let Some(chunk) = chunks.try_next().await.unwrap() {
+            digest.update(chunk);
+        }
+        let frozen = crate::storage_sdk::scoped_lance_store(Arc::new(
+            ExactReadOnlyStore::new(manifest_object, METADATA_BUDGET),
+        ));
+        let accepted = read_manifest(&frozen, &manifest_path, Some(size)).await.unwrap();
+        assert_eq!(accepted.fragments, candidate.manifest.fragments);
+        assert_eq!(accepted.next_row_id, candidate.manifest.next_row_id);
+        assert_eq!(accepted.tag, candidate.manifest.tag);
+        let mut closure = session.objects.clone();
+        closure.authority = crate::accepted_objects::SnapshotAuthority::verified(
+            manifest_path,
+            accepted.version,
+            format!("{:x}", digest.finalize()),
+        );
+        closure.receipts.insert((None, output_path), output);
+        let scope = StableRowScope::from_manifest(
+            "ordinary-append-candidate".to_owned(),
+            &accepted,
+            &closure,
+            1_048_576,
+            METADATA_BUDGET,
+        )
+        .await
+        .unwrap();
+        // Official SDK assigns fresh stable IDs; the complete original
+        // stable-row facts and objects remain available in this candidate.
+        let row = scope.resolve(session.manifest.next_row_id).unwrap();
+        assert_eq!(u64::from(row.address().fragment_id()), added_id);
+        assert_eq!(row.address().row_offset(), 0);
+        let selected = crate::schema_projection::read_visible_projection(
+            &accepted,
+            &closure,
+            std::slice::from_ref(&row),
+            &["key", "value"],
+            METADATA_BUDGET,
+            METADATA_BUDGET as usize,
+        )
+        .await
+        .unwrap();
+        for (index, name) in ["key", "value"].iter().enumerate() {
+            let original_index = original.schema().index_of(name).unwrap();
+            assert_eq!(
+                scalar(selected.column(index).as_ref(), 0),
+                scalar(original.column(original_index).as_ref(), 0)
+            );
+        }
+        let old_scope = StableRowScope::from_manifest(
+            "original".to_owned(),
+            &session.manifest,
+            &session.objects,
+            1_048_576,
+            METADATA_BUDGET,
+        )
+        .await
+        .unwrap();
+        let before = old_scope.lineage(0).unwrap();
+        let after = scope.lineage(0).unwrap();
+        assert_eq!(before.row.address(), after.row.address());
+        assert_eq!(
+            (before.created_at, before.last_updated_at),
+            (after.created_at, after.last_updated_at)
+        );
         let observed = observe(store.as_ref(), stage.object(), None).await.unwrap();
         let exact = ExactObject::new(store, observed, 1_048_576).unwrap();
         let physical = crate::physical_file::open_exact_file(

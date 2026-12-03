@@ -183,6 +183,35 @@ pub(crate) struct SnapshotReadSession {
     decoded_budget: usize,
 }
 
+/// A local write stage tied to the exact accepted source manifest. The
+/// surrounding catalog still owns allocation, provider receipts and CAS.
+#[cfg(feature = "staged-writer")]
+pub(crate) struct AcceptedAppendStage {
+    source_manifest_sha256: [u8; 32],
+    writer: crate::modern_staged_writer::ModernStagedWriter,
+}
+
+#[cfg(feature = "staged-writer")]
+impl AcceptedAppendStage {
+    pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.writer.write(batch).await
+    }
+
+    pub(crate) async fn finish(
+        &mut self,
+    ) -> Result<Option<lance_file::writer::FileWriteSummary>> {
+        self.writer.finish().await
+    }
+
+    pub(crate) fn closed_facts(&self) -> Result<&crate::modern_staged_writer::StagedFileFacts> {
+        self.writer.closed_facts()
+    }
+
+    pub(crate) fn closed_stage(&self) -> Result<&crate::physical_stage::FileStage> {
+        self.writer.closed_stage()
+    }
+}
+
 impl SnapshotReadSession {
     pub(crate) async fn open(
         input: SnapshotReadInput,
@@ -386,9 +415,9 @@ impl SnapshotReadSession {
         intent_id: &str,
         transaction_id: uuid::Uuid,
         timestamp_nanos: u128,
-    ) -> Result<crate::modern_schema_project::PreparedSchemaProject> {
+    ) -> Result<crate::modern_snapshot_change::PreparedSnapshotChange> {
         self.manifest_object.verify().await?;
-        crate::modern_schema_project::prepare_reorder(
+        crate::modern_snapshot_change::prepare_reorder(
             &self.manifest,
             self.manifest_sha256,
             order,
@@ -407,18 +436,67 @@ impl SnapshotReadSession {
         parent: &std::path::Path,
         spill_bytes: u64,
         writer_cache_bytes: u64,
-    ) -> Result<crate::modern_staged_writer::ModernStagedWriter> {
+    ) -> Result<AcceptedAppendStage> {
         self.manifest_object.verify().await?;
         if self.manifest.data_storage_format.lance_file_format()
             != lance_file::version::ConcreteFileVersion::V2_0
         {
             return Err(invalid("Ordinary append stage requires the existing V2.0 grammar"));
         }
-        crate::modern_staged_writer::ModernStagedWriter::open_for_accepted_schema(
-            parent,
-            spill_bytes,
-            writer_cache_bytes,
-            &self.manifest.schema,
+        Ok(AcceptedAppendStage {
+            source_manifest_sha256: self.manifest_sha256,
+            writer: crate::modern_staged_writer::ModernStagedWriter::open_for_accepted_schema(
+                parent,
+                spill_bytes,
+                writer_cache_bytes,
+                &self.manifest.schema,
+            )?,
+        })
+    }
+
+    /// Prepare an ordinary append after the caller acquired the original
+    /// exact output receipt through its allocated producer route. Read back
+    /// that same immutable object in bounded ranges, not a latest observation.
+    /// Nothing here grants a new receipt, updates the catalog or publishes.
+    #[cfg(feature = "ordinary-append")]
+    pub(crate) async fn prepare_ordinary_append(
+        &self,
+        stage: &AcceptedAppendStage,
+        output: &ExactObject,
+        allocated_name: &str,
+        intent_id: &str,
+        transaction_id: uuid::Uuid,
+        timestamp_nanos: u128,
+    ) -> Result<crate::modern_snapshot_change::PreparedSnapshotChange> {
+        self.manifest_object.verify().await?;
+        let name = Path::parse(allocated_name)?;
+        let facts = stage.closed_facts()?;
+        if stage.source_manifest_sha256 != self.manifest_sha256
+            || name.as_ref() != allocated_name
+            || name.parts().count() != 1
+            || !allocated_name.ends_with(".lance")
+            || output.location() != &self.objects.root(None)?.clone().join("data").join(allocated_name)
+            || output.size() != facts.summary.size_bytes
+        {
+            return Err(invalid("Append output differs from the original allocated stage"));
+        }
+        let mut stream = output.stream_range(0..output.size(), 64 * 1024).await?;
+        let mut digest = Sha256::new();
+        while let Some(chunk) = stream.try_next().await? {
+            digest.update(chunk);
+        }
+        if <[u8; 32]>::from(digest.finalize()) != facts.content_sha256 {
+            return Err(invalid("Append output bytes differ from the closed SDK stage"));
+        }
+        crate::modern_snapshot_change::prepare_append(
+            &self.manifest,
+            self.manifest_sha256,
+            allocated_name,
+            facts,
+            intent_id,
+            transaction_id,
+            timestamp_nanos,
+            self.metadata_budget,
         )
     }
 

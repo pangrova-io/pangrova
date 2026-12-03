@@ -31,9 +31,9 @@ mod joined_owner;
 #[cfg(feature = "staged-writer")]
 #[path = "../../../src/modern_staged_writer.rs"]
 mod modern_staged_writer;
-#[cfg(feature = "schema-project")]
-#[path = "../../../src/modern_schema_project.rs"]
-mod modern_schema_project;
+#[cfg(any(feature = "schema-project", feature = "ordinary-append"))]
+#[path = "../../../src/modern_snapshot_change.rs"]
+mod modern_snapshot_change;
 #[cfg(feature = "catalog")]
 #[path = "../../../src/modern/physical_file.rs"]
 mod physical_file;

@@ -77,6 +77,7 @@ enum StageState {
 /// location and freeze its provider revision.
 pub(crate) struct StagedFileFacts {
     pub(crate) summary: FileWriteSummary,
+    pub(crate) content_sha256: [u8; 32],
     pub(crate) field_ids: Vec<i32>,
     pub(crate) column_indices: Vec<i32>,
 }
@@ -253,6 +254,7 @@ impl ModernStagedWriter {
         }
         self.facts = Some(StagedFileFacts {
             summary,
+            content_sha256: self.stage.closed_local_digest()?,
             field_ids: std::mem::take(&mut self.field_ids),
             column_indices: std::mem::take(&mut self.column_indices),
         });
@@ -342,6 +344,8 @@ mod tests {
             assert_eq!(facts.column_indices, vec![0, 1]);
 
             let stage = writer.closed_stage().unwrap();
+            let mut actual = vec![0; summary.size_bytes as usize];
+            assert_eq!(stage.load(&mut actual).unwrap(), facts.content_sha256);
             let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
             let observed = crate::control_metadata::observe(store.as_ref(), stage.object(), None)
                 .await

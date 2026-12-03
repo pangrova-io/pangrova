@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -26,6 +26,7 @@ pub(crate) struct FileStage {
     opened: Arc<AtomicBool>,
     object: Path,
     limit: u64,
+    local_digest: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl FileStage {
@@ -62,6 +63,7 @@ impl FileStage {
             opened: Arc::new(AtomicBool::new(false)),
             object,
             limit: spill_bytes,
+            local_digest: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -94,7 +96,18 @@ impl FileStage {
             quota: self.quota.clone(),
             position: 0,
             failed: false,
+            hasher: Sha256::new(),
+            closed_digest: Arc::clone(&self.local_digest),
         })
+    }
+
+    /// One-pass digest of bytes actually completed by the local writer. It is
+    /// not the later provider's exact object receipt or publication evidence.
+    pub(crate) fn closed_local_digest(&self) -> io::Result<[u8; 32]> {
+        let digest = *self.local_digest
+            .lock()
+            .map_err(|_| io::Error::other("Physical local stage digest is unavailable"))?;
+        digest.ok_or_else(|| io::Error::other("Physical local stage has no closed content digest"))
     }
 
     /// Read directly into the caller's real accounted payload allocation, without a file-sized Vec.
@@ -169,6 +182,8 @@ pub(crate) struct LocalStageOutput {
     quota: Arc<Quota>,
     position: u64,
     failed: bool,
+    hasher: Sha256,
+    closed_digest: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl LocalStageOutput {
@@ -193,6 +208,7 @@ impl LocalStageOutput {
         // its conservative allocation, and this terminal sink cannot resume.
         self.quota.reserve(bytes.len()).map_err(io::Error::other)?;
         file.write_all(bytes)?;
+        self.hasher.update(bytes);
         self.position = next;
         self.failed = false;
         Ok(bytes.len())
@@ -221,6 +237,10 @@ impl LocalStageOutput {
                 ));
             }
             self.file.take();
+            let digest: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
+            *self.closed_digest.lock().map_err(|_| {
+                io::Error::other("Physical local stage digest could not be closed")
+            })? = Some(digest);
             self.failed = false;
         }
         Ok(self.position)
