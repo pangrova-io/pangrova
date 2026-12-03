@@ -71,7 +71,7 @@ protected:
     auto node =
         std::make_shared<core::ExchangeNode>("exchange", type, "ArrowBatch");
     const auto serde = std::make_shared<const CanonicalSerdeOptionsFactory>(
-        CanonicalSerdeOptionsFactory::SchemaBindings{{node->id(), std::move(declared)}}, options_.maximum_bytes);
+        CanonicalSerdeOptionsFactory::NodeSchemas{{node->id(), std::move(declared)}}, options_.maximum_bytes);
     auto query = core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
         facebook::velox::core::QueryConfig({{"require_function_registry_snapshot", "true"},
             {"require_vector_serde_options_factory", "true"}},

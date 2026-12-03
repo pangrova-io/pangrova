@@ -6,9 +6,9 @@
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "google/protobuf/descriptor.pb.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
-#include "vector/diskann/DiskAnnIndexCache.h"
 
 namespace pangrova::capability {
 namespace {
@@ -111,12 +111,11 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
       pangrova::capability::generatedValuesArtifactBuildDescriptor();
   *inventory_v2->add_capabilities() =
       pangrova::capability::tabularExportDescriptor();
-  // Retrieval is advertised only when the node-local immutable artifact
-  // substrate is actually ready. The scheduler therefore never routes a
-  // DiskANN task to a Worker that merely contains the software implementation
-  // but cannot satisfy its storage contract.
+  // Parsed artifact retrieval requires both the node-local immutable object
+  // substrate and the shared process-resident quota. Installed algorithm code
+  // alone does not make a Worker eligible for these retrieval tasks.
   if (pangrova::artifact::ImmutableArtifactCache::instance().enabled() &&
-      pangrova::vector::diskann::DiskAnnIndexCache::instance().enabled()) {
+      pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
     *inventory_v2->add_capabilities() =
         pangrova::capability::diskAnnRetrievalDescriptor();
     *inventory_v2->add_capabilities() =
@@ -129,7 +128,7 @@ proto::CapabilityInventory runtimeCapabilityInventory(const facebook::velox::exe
         pangrova::capability::bm25RetrievalDescriptor();
   }
   // The generated-value overlay only needs checksum-verified immutable object
-  // materialization. It must not inherit the independent ANN parsed-cache
+  // materialization. It must not inherit the independent parsed-artifact cache
   // readiness gate.
   const auto& immutable_cache = pangrova::artifact::ImmutableArtifactCache::instance();
   if (immutable_cache.enabled()) {

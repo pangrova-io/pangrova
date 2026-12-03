@@ -80,10 +80,29 @@ artifacts:
       - org.pangrova.ai.api.reranking
     providers:
       {}
+  pangrova-ai-config:
+    path: pangrova-ai/pangrova-ai-config
+    mainPackages:
+      - org.pangrova.ai.config
+    pomDependencies:
+      pangrova-ai-api: compile
+      pangrova-ai-openai: test
+      pangrova-ai-qwen: test
+      pangrova-common: compile
+    imports:
+      main:
+        - pangrova-ai-api
+        - pangrova-common
+      test:
+        - pangrova-ai-api
+        - pangrova-common
+    exportedPackages:
+      - org.pangrova.ai.config
+    providers:
+      {}
   pangrova-ai-control:
     path: pangrova-ai/pangrova-ai-control
     mainPackages:
-      - org.pangrova.ai.control.config
       - org.pangrova.ai.control.embedding
       - org.pangrova.ai.control.enums
       - org.pangrova.ai.control.evaluation
@@ -92,8 +111,6 @@ artifacts:
       - org.pangrova.ai.control.model
     pomDependencies:
       pangrova-ai-api: compile
-      pangrova-ai-openai: test
-      pangrova-ai-qwen: test
       pangrova-common: compile
       pangrova-generation-api: compile
       pangrova-protocol: compile
@@ -111,7 +128,6 @@ artifacts:
         - pangrova-protocol
         - pangrova-security-api
     exportedPackages:
-      - org.pangrova.ai.control.config
       - org.pangrova.ai.control.embedding
       - org.pangrova.ai.control.enums
       - org.pangrova.ai.control.evaluation
@@ -198,7 +214,7 @@ artifacts:
       - org.pangrova.ai.worker.text
     pomDependencies:
       pangrova-ai-api: compile
-      pangrova-ai-control: compile
+      pangrova-ai-config: compile
       pangrova-ai-http: test
       pangrova-ai-openai: test
       pangrova-ai-qwen: test
@@ -218,7 +234,7 @@ artifacts:
     imports:
       main:
         - pangrova-ai-api
-        - pangrova-ai-control
+        - pangrova-ai-config
         - pangrova-common
         - pangrova-filesystem-api
         - pangrova-function-api
@@ -260,6 +276,7 @@ artifacts:
       - org.pangrova.batch.api.page
       - org.pangrova.batch.api.reader
       - org.pangrova.batch.arrow
+      - org.pangrova.batch.codec
     pomDependencies:
       pangrova-common: compile
       pangrova-types: compile
@@ -276,6 +293,7 @@ artifacts:
       - org.pangrova.batch.api.page
       - org.pangrova.batch.api.reader
       - org.pangrova.batch.arrow
+      - org.pangrova.batch.codec
     providers:
       {}
   pangrova-cache-api:
@@ -358,6 +376,7 @@ artifacts:
       - org.pangrova.client.http.enums
       - org.pangrova.client.http.exception
       - org.pangrova.client.http.file
+      - org.pangrova.client.http.session
     pomDependencies:
       pangrova-common: compile
       pangrova-filesystem-api: compile
@@ -378,6 +397,7 @@ artifacts:
       - org.pangrova.client.http.authentication
       - org.pangrova.client.http.enums
       - org.pangrova.client.http.file
+      - org.pangrova.client.http.session
     providers:
       {}
   pangrova-client-jdbc:
@@ -493,8 +513,7 @@ artifacts:
       - org.pangrova.config.enums
       - org.pangrova.config.exception
       - org.pangrova.config.file
-    pomDependencies:
-      pangrova-common: compile
+    pomDependencies: []
     imports:
       main: []
       test: []
@@ -583,7 +602,6 @@ artifacts:
       pangrova-batch: compile
       pangrova-common: compile
       pangrova-connector-api: compile
-      pangrova-connector-runtime: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-oss: compile
       pangrova-filesystem-s3: compile
@@ -599,7 +617,6 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-connector-runtime
         - pangrova-filesystem-api
         - pangrova-filesystem-oss
         - pangrova-filesystem-s3
@@ -612,7 +629,6 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-connector-runtime
         - pangrova-filesystem-api
         - pangrova-filesystem-oss
         - pangrova-filesystem-s3
@@ -706,7 +722,6 @@ artifacts:
       pangrova-batch: compile
       pangrova-common: compile
       pangrova-connector-api: compile
-      pangrova-connector-runtime: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-oss: test
       pangrova-filesystem-s3: test
@@ -720,7 +735,6 @@ artifacts:
         - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-connector-runtime
         - pangrova-filesystem-api
         - pangrova-generation-codec
         - pangrova-persistence-query-api
@@ -755,12 +769,10 @@ artifacts:
     mainPackages:
       - org.pangrova.connector.runtime.cache
       - org.pangrova.connector.runtime.classloader
-      - org.pangrova.connector.runtime.codec
       - org.pangrova.connector.runtime.discovery
       - org.pangrova.connector.runtime.enums
       - org.pangrova.connector.runtime.error
       - org.pangrova.connector.runtime.lifecycle
-      - org.pangrova.connector.runtime.scan
     pomDependencies:
       pangrova-ai-api: test
       pangrova-batch: compile
@@ -779,10 +791,8 @@ artifacts:
       pangrova-types: compile
     imports:
       main:
-        - pangrova-batch
         - pangrova-common
         - pangrova-connector-api
-        - pangrova-types
       test:
         - pangrova-ai-api
         - pangrova-batch
@@ -800,10 +810,8 @@ artifacts:
         - pangrova-streaming-api
         - pangrova-types
     exportedPackages:
-      - org.pangrova.connector.runtime.codec
       - org.pangrova.connector.runtime.discovery
       - org.pangrova.connector.runtime.lifecycle
-      - org.pangrova.connector.runtime.scan
     providers:
       {}
   pangrova-coordination-api:
@@ -907,15 +915,15 @@ artifacts:
       pangrova-ai-control: compile
       pangrova-batch: compile
       pangrova-common: compile
-      pangrova-config: compile
+      pangrova-config: test
       pangrova-connector-api: compile
       pangrova-connector-iceberg: test
-      pangrova-connector-lance: runtime
+      pangrova-connector-lance: test
       pangrova-connector-paimon: test
       pangrova-connector-runtime: compile
       pangrova-coordination-api: compile
       pangrova-execution-api: compile
-      pangrova-execution-binding: compile
+      pangrova-execution-context: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
       pangrova-generation-api: compile
@@ -936,8 +944,7 @@ artifacts:
       pangrova-observability-api: compile
       pangrova-observability-instrumentation: compile
       pangrova-observability-noop: test
-      pangrova-observability-sdk: compile
-      pangrova-operations: compile
+      pangrova-observability-sdk: test
       pangrova-parser: compile
       pangrova-persistence-ai-postgresql: test
       pangrova-persistence-catalog-api: compile
@@ -1007,7 +1014,7 @@ artifacts:
         - pangrova-connector-runtime
         - pangrova-coordination-api
         - pangrova-execution-api
-        - pangrova-execution-binding
+        - pangrova-execution-context
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
@@ -1022,7 +1029,7 @@ artifacts:
         - pangrova-metadata-api
         - pangrova-metadata-catalog
         - pangrova-observability-api
-        - pangrova-observability-sdk
+        - pangrova-observability-instrumentation
         - pangrova-parser
         - pangrova-persistence-catalog-api
         - pangrova-persistence-coordination-api
@@ -1065,7 +1072,7 @@ artifacts:
         - pangrova-connector-runtime
         - pangrova-coordination-api
         - pangrova-execution-api
-        - pangrova-execution-binding
+        - pangrova-execution-context
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-generation-api
@@ -1246,17 +1253,17 @@ artifacts:
       - org.pangrova.execution.api.stage
     providers:
       {}
-  pangrova-execution-binding:
-    path: pangrova-execution/pangrova-execution-binding
+  pangrova-execution-context:
+    path: pangrova-execution/pangrova-execution-context
     mainPackages:
       - org.pangrova.execution.authority
-      - org.pangrova.execution.binding
+      - org.pangrova.execution.context
       - org.pangrova.execution.deadline
       - org.pangrova.execution.identity
       - org.pangrova.execution.split
       - org.pangrova.execution.stage
-      - org.pangrova.execution.stage.binding
       - org.pangrova.execution.stage.enums
+      - org.pangrova.execution.stage.intent
       - org.pangrova.execution.task
       - org.pangrova.execution.write
     pomDependencies:
@@ -1266,7 +1273,6 @@ artifacts:
       pangrova-generation-api: compile
       pangrova-generation-codec: compile
       pangrova-observability-api: compile
-      pangrova-persistence-generation-api: compile
       pangrova-protocol: compile
       pangrova-query: compile
       pangrova-security-api: compile
@@ -1280,7 +1286,6 @@ artifacts:
         - pangrova-generation-api
         - pangrova-generation-codec
         - pangrova-observability-api
-        - pangrova-persistence-generation-api
         - pangrova-protocol
         - pangrova-query
         - pangrova-security-api
@@ -1294,12 +1299,12 @@ artifacts:
         - pangrova-security-api
     exportedPackages:
       - org.pangrova.execution.authority
-      - org.pangrova.execution.binding
+      - org.pangrova.execution.context
       - org.pangrova.execution.deadline
       - org.pangrova.execution.split
       - org.pangrova.execution.stage
-      - org.pangrova.execution.stage.binding
       - org.pangrova.execution.stage.enums
+      - org.pangrova.execution.stage.intent
       - org.pangrova.execution.task
       - org.pangrova.execution.write
     providers:
@@ -1740,11 +1745,11 @@ artifacts:
       - org.pangrova.indexing.api.strategy
       - org.pangrova.indexing.api.vector
     pomDependencies:
-      pangrova-batch: test
+      pangrova-batch: compile
       pangrova-common: compile
       pangrova-connector-api: compile
       pangrova-filesystem-api: test
-      pangrova-types: test
+      pangrova-types: compile
     imports:
       main:
         - pangrova-common
@@ -1802,7 +1807,6 @@ artifacts:
       - org.pangrova.indexing.enums
       - org.pangrova.indexing.evaluation
       - org.pangrova.indexing.evolution
-      - org.pangrova.indexing.planner.vector
       - org.pangrova.indexing.pruning
       - org.pangrova.indexing.storage
       - org.pangrova.indexing.strategy
@@ -1811,7 +1815,6 @@ artifacts:
       pangrova-connector-api: compile
       pangrova-connector-iceberg: test
       pangrova-generation-api: test
-      pangrova-generation-workflow: compile
       pangrova-indexing-api: compile
       pangrova-indexing-codec: compile
       pangrova-indexing-strategies-builtin: test
@@ -1825,14 +1828,13 @@ artifacts:
       pangrova-persistence-security-postgresql: test
       pangrova-persistence-workflow-api: test
       pangrova-persistence-workflow-postgresql: test
-      pangrova-planner: compile
       pangrova-protocol: compile
       pangrova-query: test
       pangrova-security-access: test
       pangrova-security-api: compile
       pangrova-security-policy-builtin: test
       pangrova-testing-kit: test
-      pangrova-types: test
+      pangrova-types: compile
     imports:
       main:
         - pangrova-common
@@ -1841,7 +1843,6 @@ artifacts:
         - pangrova-indexing-codec
         - pangrova-observability-api
         - pangrova-persistence-indexing-api
-        - pangrova-planner
         - pangrova-protocol
         - pangrova-security-api
       test:
@@ -1856,7 +1857,6 @@ artifacts:
         - pangrova-persistence-indexing-api
         - pangrova-persistence-indexing-postgresql
         - pangrova-persistence-security-postgresql
-        - pangrova-planner
         - pangrova-protocol
         - pangrova-security-access
         - pangrova-security-api
@@ -1870,7 +1870,6 @@ artifacts:
       - org.pangrova.indexing.enums
       - org.pangrova.indexing.evaluation
       - org.pangrova.indexing.evolution
-      - org.pangrova.indexing.planner.vector
       - org.pangrova.indexing.pruning
       - org.pangrova.indexing.storage
       - org.pangrova.indexing.strategy
@@ -2099,13 +2098,12 @@ artifacts:
       pangrova-file: test
       pangrova-filesystem-api: test
       pangrova-filesystem-oss: test
-      pangrova-generation-api: compile
-      pangrova-generation-codec: compile
-      pangrova-generation-workflow: compile
+      pangrova-generation-api: test
+      pangrova-generation-codec: test
+      pangrova-generation-workflow: test
       pangrova-governance-api: compile
       pangrova-governance-lineage-openlineage: test
       pangrova-governance-runtime: compile
-      pangrova-indexing-api: compile
       pangrova-metadata-api: compile
       pangrova-metadata-codec: compile
       pangrova-observability-api: compile
@@ -2113,12 +2111,12 @@ artifacts:
       pangrova-persistence-catalog-postgresql: test
       pangrova-persistence-file-api: test
       pangrova-persistence-file-postgresql: test
-      pangrova-persistence-generation-api: compile
+      pangrova-persistence-generation-api: test
       pangrova-persistence-generation-postgresql: test
       pangrova-persistence-governance-postgresql: test
-      pangrova-persistence-jdbc-api: compile
-      pangrova-persistence-jdbc-support: compile
-      pangrova-persistence-query-api: compile
+      pangrova-persistence-jdbc-api: test
+      pangrova-persistence-jdbc-support: test
+      pangrova-persistence-query-api: test
       pangrova-persistence-query-postgresql: test
       pangrova-persistence-security-api: compile
       pangrova-persistence-security-postgresql: test
@@ -2132,7 +2130,7 @@ artifacts:
       pangrova-schema-migrations: runtime
       pangrova-security-access: test
       pangrova-security-api: compile
-      pangrova-security-codec: compile
+      pangrova-security-codec: test
       pangrova-security-secrets: compile
       pangrova-shuffle-api: test
       pangrova-table: compile
@@ -2267,6 +2265,7 @@ artifacts:
     mainPackages:
       - org.pangrova.observability.metrics
       - org.pangrova.observability.profiling
+      - org.pangrova.observability.tracing
     pomDependencies:
       pangrova-common: compile
       pangrova-observability-api: compile
@@ -2279,6 +2278,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.observability.metrics
       - org.pangrova.observability.profiling
+      - org.pangrova.observability.tracing
     providers:
       {}
   pangrova-observability-noop:
@@ -2311,7 +2311,6 @@ artifacts:
       - org.pangrova.observability.sdk.metrics.otel
       - org.pangrova.observability.sdk.metrics.runtime
       - org.pangrova.observability.sdk.profiling
-      - org.pangrova.observability.sdk.tracing
       - org.pangrova.observability.sdk.tracing.grpc
       - org.pangrova.observability.sdk.tracing.http
       - org.pangrova.observability.sdk.tracing.otel
@@ -2338,7 +2337,6 @@ artifacts:
       - org.pangrova.observability.sdk.metrics
       - org.pangrova.observability.sdk.metrics.otel
       - org.pangrova.observability.sdk.metrics.runtime
-      - org.pangrova.observability.sdk.tracing
       - org.pangrova.observability.sdk.tracing.grpc
       - org.pangrova.observability.sdk.tracing.http
       - org.pangrova.observability.sdk.tracing.otel
@@ -3463,25 +3461,31 @@ artifacts:
     path: pangrova-persistence/pangrova-persistence-workflow-api
     mainPackages:
       - org.pangrova.persistence.workflow.api.exception
+      - org.pangrova.persistence.workflow.api.file
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     pomDependencies:
       pangrova-common: compile
+      pangrova-file: compile
       pangrova-metadata-api: compile
       pangrova-persistence-catalog-api: compile
+      pangrova-persistence-file-api: compile
       pangrova-security-api: compile
       pangrova-table: compile
     imports:
       main:
         - pangrova-common
+        - pangrova-file
         - pangrova-metadata-api
         - pangrova-persistence-catalog-api
+        - pangrova-persistence-file-api
         - pangrova-security-api
         - pangrova-table
       test:
         - pangrova-metadata-api
     exportedPackages:
       - org.pangrova.persistence.workflow.api.exception
+      - org.pangrova.persistence.workflow.api.file
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     providers:
@@ -3489,25 +3493,32 @@ artifacts:
   pangrova-persistence-workflow-postgresql:
     path: pangrova-persistence/pangrova-persistence-workflow-postgresql
     mainPackages:
+      - org.pangrova.persistence.workflow.postgresql.file
       - org.pangrova.persistence.workflow.postgresql.generation
       - org.pangrova.persistence.workflow.postgresql.projection
       - org.pangrova.persistence.workflow.postgresql.security
     pomDependencies:
       pangrova-common: compile
+      pangrova-connector-api: compile
+      pangrova-file: compile
+      pangrova-filesystem-api: compile
       pangrova-generation-api: compile
       pangrova-metadata-api: compile
       pangrova-metadata-codec: compile
       pangrova-persistence-catalog-api: compile
       pangrova-persistence-catalog-postgresql: compile
+      pangrova-persistence-file-api: compile
       pangrova-persistence-generation-api: compile
       pangrova-persistence-generation-postgresql: compile
       pangrova-persistence-jdbc-api: compile
       pangrova-persistence-jdbc-support: compile
+      pangrova-persistence-query-api: compile
       pangrova-persistence-query-postgresql: compile
       pangrova-persistence-security-api: compile
       pangrova-persistence-security-postgresql: compile
       pangrova-persistence-table-postgresql: compile
       pangrova-persistence-workflow-api: compile
+      pangrova-protocol: compile
       pangrova-security-access: compile
       pangrova-security-api: compile
       pangrova-table: compile
@@ -3515,20 +3526,26 @@ artifacts:
     imports:
       main:
         - pangrova-common
+        - pangrova-connector-api
+        - pangrova-file
+        - pangrova-filesystem-api
         - pangrova-generation-api
         - pangrova-metadata-api
         - pangrova-metadata-codec
         - pangrova-persistence-catalog-api
         - pangrova-persistence-catalog-postgresql
+        - pangrova-persistence-file-api
         - pangrova-persistence-generation-api
         - pangrova-persistence-generation-postgresql
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-jdbc-support
+        - pangrova-persistence-query-api
         - pangrova-persistence-query-postgresql
         - pangrova-persistence-security-api
         - pangrova-persistence-security-postgresql
         - pangrova-persistence-table-postgresql
         - pangrova-persistence-workflow-api
+        - pangrova-protocol
         - pangrova-security-access
         - pangrova-security-api
         - pangrova-table
@@ -3543,6 +3560,7 @@ artifacts:
         - pangrova-table
         - pangrova-testing-kit
     exportedPackages:
+      - org.pangrova.persistence.workflow.postgresql.file
       - org.pangrova.persistence.workflow.postgresql.generation
       - org.pangrova.persistence.workflow.postgresql.projection
       - org.pangrova.persistence.workflow.postgresql.security
@@ -3586,6 +3604,7 @@ artifacts:
       - org.pangrova.planner.optimization
       - org.pangrova.planner.rerank
       - org.pangrova.planner.retrieval
+      - org.pangrova.planner.retrieval.vector
       - org.pangrova.planner.rewrite
       - org.pangrova.planner.rule
       - org.pangrova.planner.security
@@ -3604,6 +3623,7 @@ artifacts:
       pangrova-function-api: compile
       pangrova-generation-codec: compile
       pangrova-governance-api: compile
+      pangrova-indexing-api: compile
       pangrova-metadata-api: compile
       pangrova-parser: compile
       pangrova-persistence-security-api: test
@@ -3624,6 +3644,7 @@ artifacts:
         - pangrova-function-api
         - pangrova-generation-codec
         - pangrova-governance-api
+        - pangrova-indexing-api
         - pangrova-metadata-api
         - pangrova-parser
         - pangrova-protocol
@@ -3636,6 +3657,7 @@ artifacts:
         - pangrova-connector-api
         - pangrova-generation-codec
         - pangrova-governance-api
+        - pangrova-indexing-api
         - pangrova-parser
         - pangrova-persistence-security-api
         - pangrova-protocol
@@ -3670,6 +3692,7 @@ artifacts:
       - org.pangrova.planner.optimization
       - org.pangrova.planner.rerank
       - org.pangrova.planner.retrieval
+      - org.pangrova.planner.retrieval.vector
       - org.pangrova.planner.rewrite
       - org.pangrova.planner.security
       - org.pangrova.planner.sqlnode
@@ -4593,7 +4616,9 @@ artifacts:
       pangrova-ai-worker: runtime
       pangrova-config: compile
       pangrova-connector-iceberg: runtime
+      pangrova-connector-lance: runtime
       pangrova-connector-paimon: runtime
+      pangrova-filesystem-api: compile
       pangrova-filesystem-local: runtime
       pangrova-filesystem-oss: runtime
       pangrova-filesystem-s3: runtime
@@ -4605,9 +4630,9 @@ artifacts:
       pangrova-shuffle-api: compile
       pangrova-shuffle-pangrova: runtime
       pangrova-streaming-api: compile
-      pangrova-streaming-formats-builtin: compile
+      pangrova-streaming-formats-builtin: runtime
       pangrova-streaming-pipeline: compile
-      pangrova-streaming-source-kafka: compile
+      pangrova-streaming-source-kafka: runtime
       pangrova-streaming-worker: compile
       pangrova-worker: compile
     imports:
@@ -4623,8 +4648,11 @@ artifacts:
         - pangrova-worker
       test:
         - pangrova-config
+        - pangrova-filesystem-api
         - pangrova-protocol
         - pangrova-server-bootstrap
+        - pangrova-streaming-api
+        - pangrova-streaming-pipeline
         - pangrova-worker
     exportedPackages:
       - org.pangrova.server.worker.embedding
@@ -4891,9 +4919,6 @@ artifacts:
       - org.pangrova.streaming.coordinator
       - org.pangrova.streaming.enums
       - org.pangrova.streaming.exception
-      - org.pangrova.streaming.maintenance
-      - org.pangrova.streaming.maintenance.enums
-      - org.pangrova.streaming.pipeline
       - org.pangrova.streaming.watermark
     pomDependencies:
       pangrova-batch: compile
@@ -4920,7 +4945,6 @@ artifacts:
         - pangrova-connector-api
         - pangrova-observability-api
         - pangrova-observability-noop
-        - pangrova-persistence-streaming-memory
         - pangrova-streaming-api
         - pangrova-types
     exportedPackages:
@@ -4929,8 +4953,6 @@ artifacts:
       - org.pangrova.streaming.coordinator
       - org.pangrova.streaming.enums
       - org.pangrova.streaming.exception
-      - org.pangrova.streaming.maintenance
-      - org.pangrova.streaming.maintenance.enums
       - org.pangrova.streaming.watermark
     providers:
       {}
@@ -5000,6 +5022,7 @@ artifacts:
       - org.pangrova.table.config
       - org.pangrova.table.identity
       - org.pangrova.table.maintenance
+      - org.pangrova.table.maintenance.enums
       - org.pangrova.table.observation
       - org.pangrova.table.ownership
       - org.pangrova.table.policy
@@ -5015,7 +5038,9 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-security-api
-      test: []
+      test:
+        - pangrova-common
+        - pangrova-connector-api
     exportedPackages:
       - org.pangrova.table.api.enums
       - org.pangrova.table.api.exception
@@ -5098,7 +5123,7 @@ artifacts:
       pangrova-coordination-api: test
       pangrova-coordination-control: test
       pangrova-execution-api: test
-      pangrova-execution-binding: test
+      pangrova-execution-context: test
       pangrova-file: compile
       pangrova-filesystem-api: test
       pangrova-filesystem-local: test
@@ -5211,7 +5236,7 @@ artifacts:
         - pangrova-coordination-api
         - pangrova-coordination-control
         - pangrova-execution-api
-        - pangrova-execution-binding
+        - pangrova-execution-context
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-filesystem-local
@@ -5387,23 +5412,17 @@ artifacts:
       - org.pangrova.transport.client.exception
       - org.pangrova.transport.client.security
     pomDependencies:
-      pangrova-batch: compile
       pangrova-common: compile
       pangrova-protocol: compile
       pangrova-testing-kit: test
-      pangrova-types: compile
     imports:
       main:
-        - pangrova-batch
         - pangrova-common
         - pangrova-protocol
-        - pangrova-types
       test:
-        - pangrova-batch
         - pangrova-common
         - pangrova-protocol
         - pangrova-testing-kit
-        - pangrova-types
     exportedPackages:
       - org.pangrova.transport.client
       - org.pangrova.transport.client.exception
@@ -5517,28 +5536,27 @@ artifacts:
       - org.pangrova.worker.write
     pomDependencies:
       pangrova-ai-api: compile
-      pangrova-ai-control: test
+      pangrova-ai-config: test
       pangrova-ai-openai: test
       pangrova-ai-qwen: test
       pangrova-batch: compile
       pangrova-common: compile
       pangrova-config: compile
       pangrova-connector-api: compile
-      pangrova-connector-lance: runtime
+      pangrova-connector-lance: test
       pangrova-connector-runtime: compile
       pangrova-execution-api: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-local: test
       pangrova-filesystem-oss: runtime
-      pangrova-filesystem-s3: compile
+      pangrova-filesystem-s3: runtime
       pangrova-function-api: compile
       pangrova-indexing-api: compile
       pangrova-observability-api: compile
       pangrova-observability-instrumentation: compile
       pangrova-observability-noop: compile
       pangrova-observability-sdk: compile
-      pangrova-operations: compile
       pangrova-protocol: compile
       pangrova-security-api: compile
       pangrova-security-secrets: compile
@@ -5575,7 +5593,7 @@ artifacts:
         - pangrova-types
       test:
         - pangrova-ai-api
-        - pangrova-ai-control
+        - pangrova-ai-config
         - pangrova-batch
         - pangrova-common
         - pangrova-config

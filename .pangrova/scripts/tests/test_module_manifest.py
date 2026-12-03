@@ -39,7 +39,7 @@ class ModuleManifestTest(unittest.TestCase):
     def test_rejects_generic_artifact_names_at_any_depth(self):
         directory = self.root / "family" / "nested" / "leaf"
         directory.mkdir(parents=True)
-        for suffix in ("core", "spi", "adapter", "bridge"):
+        for suffix in ("core", "spi", "adapter", "bridge", "binding", "wiring", "wireing"):
             with self.subTest(suffix=suffix):
                 name = "pangrova-scheduling-" + suffix
                 (directory / "pom.xml").write_text(

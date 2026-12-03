@@ -11,8 +11,10 @@
 #
 # Workflow for intentional proto changes:
 #   1. Modify the .proto file.
-#   2. Run .pangrova/scripts/proto-descriptor-diff.sh --update to refresh the golden.
-#   3. Commit both the .proto and the updated golden descriptor in the same PR.
+#   2. Run .pangrova/scripts/proto-descriptor-diff.sh --update to explicitly refresh
+#      the binary golden and its human-reviewable semantic manifest.
+#   3. Review both representations; commit them with the .proto change.
+#      CI never updates a golden. The binary gate remains independent.
 #
 # Why descriptor diff rather than text diff:
 #   protoc descriptors carry resolved type info (field numbers, wire types,
@@ -231,6 +233,28 @@ diff_or_update() {
     echo "OK: ${side}-side proto descriptor matches golden."
 }
 
+semantic_diff_or_update() {
+    local side="$1"
+    local generated="$2"
+    local golden="${GOLDEN_DIR}/${side}.semantic.txt"
+    if [[ "${UPDATE}" == "true" ]]; then
+        cp "${generated}" "${golden}"
+        echo "UPDATED semantic manifest: ${golden#${ROOT_DIR}/}"
+        return 0
+    fi
+    if [[ ! -f "${golden}" ]]; then
+        echo "ERROR: semantic manifest missing: ${golden#${ROOT_DIR}/}" >&2
+        return 1
+    fi
+    if ! cmp -s "${generated}" "${golden}"; then
+        echo "FAIL: ${side}-side semantic descriptor drift detected." >&2
+        diff -u "${golden}" "${generated}" | head -100 >&2 || true
+        echo "Review intentional changes and explicitly regenerate using --update." >&2
+        return 1
+    fi
+    echo "OK: ${side}-side semantic descriptor matches golden."
+}
+
 DESCRIPTOR_TMP_DIR=$(mktemp -d)
 trap 'rm -rf "${DESCRIPTOR_TMP_DIR}"' EXIT
 
@@ -256,7 +280,22 @@ if [[ -d "${JAVA_PROTO_DIR}/${CANONICAL_SUBDIR}" ]]; then
     CANONICAL_OUT="${DESCRIPTOR_TMP_DIR}/canonical-v2.descriptor"
     generate_descriptor "canonical-v2" "${JAVA_PROTO_DIR}" \
         "${CANONICAL_OUT}" "${CANONICAL_SUBDIR}"
-    diff_or_update "canonical-v2" "${CANONICAL_OUT}" || status=1
+    SEMANTIC_OUT="${DESCRIPTOR_TMP_DIR}/canonical-v2.semantic.txt"
+    # Generate the human-reviewable form from the same actual official descriptor.
+    # A failed raw comparison must not suppress the independent semantic comparison.
+    if java --class-path "${PROTOBUF_JAVA_JAR}" \
+            "${ROOT_DIR}/.pangrova/scripts/ProtoDescriptorManifest.java" \
+            "${CANONICAL_OUT}" "${SEMANTIC_OUT}"; then
+        diff_or_update "canonical-v2" "${CANONICAL_OUT}" || status=1
+        semantic_diff_or_update "canonical-v2" "${SEMANTIC_OUT}" || status=1
+    else
+        echo "FAIL: canonical semantic manifest generation failed." >&2
+        # Even if the new gate cannot decode metadata, preserve the independent raw check.
+        if [[ "${UPDATE}" != "true" ]]; then
+            diff_or_update "canonical-v2" "${CANONICAL_OUT}" || status=1
+        fi
+        status=1
+    fi
 else
     echo "ERROR: canonical proto dir missing: ${JAVA_PROTO_DIR}/${CANONICAL_SUBDIR}" >&2
     status=1

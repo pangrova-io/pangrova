@@ -21,7 +21,7 @@
 #include "jni/RuntimeInitializer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "vector/diskann/DiskAnnBuilder.h"
-#include "vector/diskann/DiskAnnIndexCache.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/velox/plan/FilteredArtifactRetrievalOperator.h"
 #include "velox/core/PlanFragment.h"
@@ -61,15 +61,15 @@ class FilteredArtifactRetrievalExecutionTest : public ::testing::Test {
     directory_ = directory;
     artifact::ImmutableArtifactCache::instance().shutdown();
     artifact::ImmutableArtifactCache::instance().configure((directory_ / "cache").string(), 4 * 1024 * 1024);
-    if (vector::diskann::DiskAnnIndexCache::instance().enabled()) {
-      vector::diskann::DiskAnnIndexCache::instance().shutdown();
+    if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
+      pangrova::artifact::ParsedArtifactCache::instance().shutdown();
     }
-    vector::diskann::DiskAnnIndexCache::instance().configure(4 * 1024 * 1024);
+    pangrova::artifact::ParsedArtifactCache::instance().configure(4 * 1024 * 1024);
     writeSource();
     buildGraph();
   }
   void TearDown() override {
-    vector::diskann::DiskAnnIndexCache::instance().shutdown();
+    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
     artifact::ImmutableArtifactCache::instance().shutdown();
     if (!directory_.empty()) {
       std::filesystem::remove_all(directory_);

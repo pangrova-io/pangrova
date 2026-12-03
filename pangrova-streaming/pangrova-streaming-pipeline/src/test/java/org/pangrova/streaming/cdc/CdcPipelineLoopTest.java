@@ -19,20 +19,12 @@ import org.pangrova.streaming.api.cdc.CdcWriteResult;
 import org.pangrova.streaming.api.cdc.CdcWriteSink;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.watermark.WatermarkStore;
-import org.pangrova.streaming.maintenance.CompactionResult;
-import org.pangrova.streaming.maintenance.MaintenanceConfig;
-import org.pangrova.streaming.maintenance.MaintenanceScheduler;
-import org.pangrova.streaming.maintenance.MaintenanceStatus;
-import org.pangrova.streaming.maintenance.OrphanCleanupResult;
-import org.pangrova.streaming.maintenance.SnapshotExpirationResult;
-import org.pangrova.streaming.maintenance.TableMaintenance;
 import org.pangrova.streaming.watermark.WatermarkTracker;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -122,38 +114,12 @@ class CdcPipelineLoopTest {
         public void close() {}
     }
 
-    static class FakeMaintenanceScheduler extends MaintenanceScheduler {
+    static class RecordingWriteCompletionListener implements CdcWriteCompletionListener {
         private final List<String> notifiedTables = new CopyOnWriteArrayList<>();
-
-        FakeMaintenanceScheduler() {
-            super(new StubMaintenanceSpi(), MaintenanceConfig.defaults());
-        }
 
         @Override
         public void onWriteComplete(String tableName, WriteResult result) {
             notifiedTables.add(tableName);
-        }
-    }
-
-    static class StubMaintenanceSpi implements TableMaintenance {
-        @Override
-        public CompletableFuture<CompactionResult> compactAsync(String tableName) {
-            return CompletableFuture.completedFuture(CompactionResult.completed(tableName, 0, 0, 0L));
-        }
-
-        @Override
-        public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(tableName, 0, 0L));
-        }
-
-        @Override
-        public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(tableName, 0));
-        }
-
-        @Override
-        public MaintenanceStatus getMaintenanceStatus(String tableName) {
-            return MaintenanceStatus.unavailable(tableName);
         }
     }
 
@@ -167,7 +133,7 @@ class CdcPipelineLoopTest {
 
     private CdcPipelineLoopContext buildDeps(
             FakeSourceReader reader, CdcWriteSink writeSink,
-            CdcQuotaEnforcer quotaEnforcer, FakeMaintenanceScheduler maintenance,
+            CdcQuotaEnforcer quotaEnforcer, RecordingWriteCompletionListener maintenance,
             CdcPipelineListener listener) {
         return new CdcPipelineLoopContext(
             reader,
@@ -202,13 +168,12 @@ class CdcPipelineLoopTest {
         var reader = new FakeSourceReader() {
             @Override public void close() { events.add("reader"); }
         };
-        try (var maintenance = new FakeMaintenanceScheduler()) {
-            var deps = new CdcPipelineLoopContext(reader, new FakeConverter(), sink,
-                    new CdcQuotaEnforcer(10, 1_000_000), new WatermarkTracker(new FakeWatermarkStore()),
-                    maintenance, new CdcPipelineRuntimeHooks(metrics, e -> fail(e), BackoffStrategy.retry(1, 2), null));
-            assertSame(failure, assertThrows(IllegalStateException.class,
-                    () -> new CdcPipelineLoop(defaultConfig(), deps).run()));
-        }
+        var maintenance = new RecordingWriteCompletionListener();
+        var deps = new CdcPipelineLoopContext(reader, new FakeConverter(), sink,
+                new CdcQuotaEnforcer(10, 1_000_000), new WatermarkTracker(new FakeWatermarkStore()),
+                maintenance, new CdcPipelineRuntimeHooks(metrics, e -> fail(e), BackoffStrategy.retry(1, 2), null));
+        assertSame(failure, assertThrows(IllegalStateException.class,
+                () -> new CdcPipelineLoop(defaultConfig(), deps).run()));
         assertEquals(List.of("uptime", "sink", "reader"), events);
     }
 
@@ -233,12 +198,11 @@ class CdcPipelineLoopTest {
         };
         reader.addBatch(List.of(record("topic", 0, 1)));
         var sink = new FakeWriteSink();
-        try (var maintenance = new FakeMaintenanceScheduler()) {
-            var deps = new CdcPipelineLoopContext(reader, new FakeConverter(), sink,
-                    new CdcQuotaEnforcer(10, 1_000_000), new WatermarkTracker(store), maintenance,
-                    new CdcPipelineRuntimeHooks(new NoOpMetricsProvider(), failure -> {}, BackoffStrategy.retry(1, 2), null));
-            new CdcPipelineLoop(defaultConfig(), deps).run();
-        }
+        var maintenance = new RecordingWriteCompletionListener();
+        var deps = new CdcPipelineLoopContext(reader, new FakeConverter(), sink,
+                new CdcQuotaEnforcer(10, 1_000_000), new WatermarkTracker(store), maintenance,
+                new CdcPipelineRuntimeHooks(new NoOpMetricsProvider(), failure -> {}, BackoffStrategy.retry(1, 2), null));
+        new CdcPipelineLoop(defaultConfig(), deps).run();
         assertEquals(0, advances.get());
         assertEquals(1, sink.writeCount.get());
         assertEquals(1, ((FakeSourceReader) reader).committedOffsets.size());
@@ -287,12 +251,11 @@ class CdcPipelineLoopTest {
         };
         reader.addBatch(List.of(record("topic", 0, 1)));
         var terminal = new ArrayList<Exception>();
-        try (var maintenance = new FakeMaintenanceScheduler()) {
-            var deps = new CdcPipelineLoopContext(reader, new FakeConverter(), new FakeWriteSink(),
-                    new CdcQuotaEnforcer(10, 1_000_000), new WatermarkTracker(new FakeWatermarkStore()),
-                    maintenance, new CdcPipelineRuntimeHooks(metrics, terminal::add, BackoffStrategy.retry(1, 2), null));
-            new CdcPipelineLoop(defaultConfig(), deps).run();
-        }
+        var maintenance = new RecordingWriteCompletionListener();
+        var deps = new CdcPipelineLoopContext(reader, new FakeConverter(), new FakeWriteSink(),
+                new CdcQuotaEnforcer(10, 1_000_000), new WatermarkTracker(new FakeWatermarkStore()),
+                maintenance, new CdcPipelineRuntimeHooks(metrics, terminal::add, BackoffStrategy.retry(1, 2), null));
+        new CdcPipelineLoop(defaultConfig(), deps).run();
         assertEquals(2, acks.get());
         assertEquals(1L, counts.get("pangrova.streaming.cdc.records.consumed"));
         assertEquals(3L, counts.get("pangrova.streaming.cdc.bytes.consumed"));
@@ -310,7 +273,7 @@ class CdcPipelineLoopTest {
         reader.addBatch(List.of(record("t", 0, 0), record("t", 0, 1)));
 
         FakeWriteSink writeSink = new FakeWriteSink();
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
 
         CdcPipelineLoop loop = new CdcPipelineLoop(
@@ -338,7 +301,7 @@ class CdcPipelineLoopTest {
         reader.addBatch(List.of(record("t", 0, 0)));
 
         FakeWriteSink writeSink = new FakeWriteSink();
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         // quota already exceeded
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(1, 100);
         quota.onWriteStart(200);
@@ -366,7 +329,7 @@ class CdcPipelineLoopTest {
 
         FakeWriteSink writeSink = new FakeWriteSink();
         writeSink.failOnWrite = true;
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
 
         AtomicBoolean failedCalled = new AtomicBoolean(false);
@@ -397,7 +360,7 @@ class CdcPipelineLoopTest {
         }
 
         FakeWriteSink writeSink = new FakeWriteSink();
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
 
         CdcPipelineLoop loop = new CdcPipelineLoop(
@@ -419,7 +382,7 @@ class CdcPipelineLoopTest {
         reader.addBatch(List.of(record("t", 0, 0)));
 
         FakeWriteSink writeSink = new FakeWriteSink();
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
 
         CdcPipelineLoop loop = new CdcPipelineLoop(
@@ -445,7 +408,7 @@ class CdcPipelineLoopTest {
 
         FakeWriteSink writeSink = new FakeWriteSink();
         writeSink.failOnWrite = true;
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
 
         CdcPipelineConfig cfg = new CdcPipelineConfig(
@@ -473,7 +436,7 @@ class CdcPipelineLoopTest {
         // No batches added — pollBatch returns empty
 
         FakeWriteSink writeSink = new FakeWriteSink();
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
 
         CdcPipelineLoop loop = new CdcPipelineLoop(
@@ -518,7 +481,7 @@ class CdcPipelineLoopTest {
             public void close() {}
         };
 
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
 
         CdcPipelineLoopContext deps = new CdcPipelineLoopContext(
@@ -566,7 +529,7 @@ class CdcPipelineLoopTest {
             public void close() {}
         };
 
-        FakeMaintenanceScheduler maintenance = new FakeMaintenanceScheduler();
+        RecordingWriteCompletionListener maintenance = new RecordingWriteCompletionListener();
         CdcQuotaEnforcer quota = new CdcQuotaEnforcer(10, 1_000_000);
         AtomicBoolean failedCalled = new AtomicBoolean(false);
 
@@ -605,7 +568,8 @@ class CdcPipelineLoopTest {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
         var executor = Executors.newSingleThreadExecutor();
-        try (var maintenance = new FakeMaintenanceScheduler()) {
+        var maintenance = new RecordingWriteCompletionListener();
+        try {
             var config = new CdcPipelineConfig(STREAM_NAME, new SourceId(STREAM_NAME), TARGET_TABLE,
                     100, Duration.ofMillis(50), 10, 1, 5, Duration.ofSeconds(5));
             var loop = new CdcPipelineLoop(config, buildDeps(reader, new FakeWriteSink(),
@@ -647,13 +611,12 @@ class CdcPipelineLoopTest {
         var sink = new FakeWriteSink() {
             @Override public void close() { sinkCloses.incrementAndGet(); }
         };
-        try (var maintenance = new FakeMaintenanceScheduler()) {
-            var loop = new CdcPipelineLoop(defaultConfig(), buildDeps(reader, sink,
-                    new CdcQuotaEnforcer(10, 1_000_000), maintenance, failure -> { }));
-            loop.stop();
-            assertSame(closeFailure, assertThrows(IllegalStateException.class, loop::run));
-            assertEquals(1, readerCloses.get());
-            assertEquals(1, sinkCloses.get());
-        }
+        var maintenance = new RecordingWriteCompletionListener();
+        var loop = new CdcPipelineLoop(defaultConfig(), buildDeps(reader, sink,
+                new CdcQuotaEnforcer(10, 1_000_000), maintenance, failure -> { }));
+        loop.stop();
+        assertSame(closeFailure, assertThrows(IllegalStateException.class, loop::run));
+        assertEquals(1, readerCloses.get());
+        assertEquals(1, sinkCloses.get());
     }
 }

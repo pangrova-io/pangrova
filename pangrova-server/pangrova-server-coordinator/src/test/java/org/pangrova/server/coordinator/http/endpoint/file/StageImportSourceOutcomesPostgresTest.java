@@ -1,5 +1,8 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
 import org.pangrova.common.enums.StagePublicationMode;
 
@@ -74,7 +77,11 @@ class StageImportSourceOutcomesPostgresTest {
 
     @Test
     void sourcePageUsesCurrentAuthorityAndNeverEntersExecutionOrPayloadRoutes() throws Exception {
-        var db = MigratedPostgres.create();
+        sourcePageUsesCurrentAuthorityAndNeverEntersExecutionOrPayloadRoutes(MigratedPostgres.create());
+    }
+
+    // The same positive contract can be qualified against an independently migrated PostgreSQL test host.
+    void sourcePageUsesCurrentAuthorityAndNeverEntersExecutionOrPayloadRoutes(DataSource db) throws Exception {
         var fixture = new Fixture(db);
         try (var service = fixture.service()) {
             var resource = new StageImportsResource(service, new TenantResolver(fixture.tenants));
@@ -114,7 +121,11 @@ class StageImportSourceOutcomesPostgresTest {
 
     @Test
     void currentAuthorizedStageRedemptionProjectsCanonicalRootAndLiteralSourcePath() throws Exception {
-        var db = MigratedPostgres.create();
+        currentAuthorizedStageRedemptionProjectsCanonicalRootAndLiteralSourcePath(MigratedPostgres.create());
+    }
+
+    // The same positive contract can be qualified against an independently migrated PostgreSQL test host.
+    void currentAuthorizedStageRedemptionProjectsCanonicalRootAndLiteralSourcePath(DataSource db) throws Exception {
         var fixture = new Fixture(db);
         var anchors = new JdbcExecutionAnchorStore(db);
         var owner = anchors.tryAcquire(fixture.submission.executionId(), "next-owner", "incarnation",
@@ -199,12 +210,12 @@ class StageImportSourceOutcomesPostgresTest {
                     spaces, profiles, new JdbcFileSpaceAuthority(db, tenants), access, profileAccess,
                     id -> target.tableId().equals(id) ? Optional.of(target) : Optional.empty(),
                     fixturePort(TableAccessControl.class, "checkCanInsertIntoTable", null)),
-                    db, catalogs(), BACKEND, StagePublicationMode.GOVERNED_CONTENT);
+                    new JdbcStageImportBaseReader(db), catalogs(), BACKEND, StagePublicationMode.GOVERNED_CONTENT);
         }
 
         StageImportJobService service() {
             return new StageImportJobService(new StageImportJobService.Dependencies(jobs,
-                    new JdbcStageImportStore(db, fence, authority),
+                    new JdbcStageImportStore(db, fence, new JdbcStageImportAuthority(authority)),
                     fixturePort(StageImportJobService.Ownership.class, "never", null), authority,
                     (intent, path, actor) -> { throw new AssertionError("Metadata observation entered discovery"); },
                     fixturePort(StageImportJobService.Preparation.class, "never", null),
