@@ -945,12 +945,66 @@ fn selected_partition_requirements_follow_projection_and_original_deletion_recei
             .unwrap();
         reader.set_projection(&["key", ROW_POSITION]).unwrap();
         assert_eq!(reader.required_objects().unwrap(), required);
+        let expected_schema = session.schema();
+        let weak = Arc::downgrade(&session);
+        let mut reader = reader.into_exact_selection().unwrap();
+        drop(session);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(
+            Schema::try_from(&reader.export_schema().unwrap()).unwrap(),
+            expected_schema,
+        );
         let batch = import(reader.next(2).await.unwrap().unwrap());
         let expected = fixture["rows"].as_array().unwrap();
         for (row, expected) in expected.iter().take(batch.num_rows()).enumerate() {
             assert_eq!(scalar(batch.column(0).as_ref(), row), expected["key"]);
             assert_eq!(
                 scalar(batch.column(1).as_ref(), row),
+                json!(number(&expected["_rowaddr"]) & u64::from(u32::MAX))
+            );
+        }
+        drop(reader);
+        assert!(weak.upgrade().is_none());
+    });
+}
+
+#[test]
+fn selected_position_only_cursor_uses_original_deletion_receipt_without_data_carriers() {
+    runtime().block_on(async {
+        let (root, fixtures) = partition_fixtures();
+        let fixture = &fixtures.as_array().unwrap()[0];
+        let fragment = &fixture["fragments"][0];
+        let id = number(&fragment["id"]);
+        let physical_rows = number(&fragment["rows"]);
+        let manifest_sha = hash(&fixture["manifest"]["sha256"]);
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let mut scoped = input(&root, fixture, &store).await;
+        let deletion = Path::from_iter(
+            scoped.dataset_root.parts().chain(
+                Path::parse(fragment["deletion"]["path"].as_str().unwrap())
+                    .unwrap()
+                    .parts(),
+            ),
+        );
+        scoped.objects.retain(|(base, path), _| base.is_none() && *path == deletion);
+        assert_eq!(scoped.objects.len(), 1);
+        let session = open(scoped).await.unwrap();
+        let mut reader = session
+            .partition(id, physical_rows, manifest_sha, legacy_digest(&session.schema()).unwrap())
+            .unwrap();
+        reader.set_projection(&[ROW_POSITION]).unwrap();
+        assert_eq!(
+            reader.required_objects().unwrap(),
+            vec![PartitionObjectRequirement { base: None, path: deletion, expected_bytes: None }]
+        );
+        let mut reader = reader.into_exact_selection().unwrap();
+        let batch = import(reader.next(2).await.unwrap().unwrap());
+        let expected = fixture["rows"].as_array().unwrap();
+        assert_eq!(batch.num_columns(), 1);
+        assert_eq!(batch.num_rows(), 2);
+        for (row, expected) in expected.iter().take(batch.num_rows()).enumerate() {
+            assert_eq!(
+                scalar(batch.column(0).as_ref(), row),
                 json!(number(&expected["_rowaddr"]) & u64::from(u32::MAX))
             );
         }

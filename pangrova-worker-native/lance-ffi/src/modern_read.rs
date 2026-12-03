@@ -728,7 +728,50 @@ pub(crate) struct PartitionReader {
     session: Arc<SnapshotReadSession>,
 }
 
+/// Owned cursor for one exact, projection-fixed partition receipt inventory.
+/// Its caller already holds the original accepted source authority; this
+/// wrapper only confirms the SDK's physical requirements match that inventory.
+/// No new projection, manifest or physical object can be introduced afterward.
+pub(crate) struct SelectedPartitionReader {
+    reader: PartitionReader,
+}
+
+impl SelectedPartitionReader {
+    pub(crate) fn export_schema(&self) -> Result<FFI_ArrowSchema> {
+        self.reader.export_schema()
+    }
+
+    pub(crate) async fn next(&mut self, max_rows: u64) -> Result<Option<ExportedBatch>> {
+        self.reader.next(max_rows).await
+    }
+}
+
 impl PartitionReader {
+    /// Consume a cursor after the caller has selected its projection and
+    /// hydrated only the original accepted receipts required for that read
+    /// unit. Check actual SDK metadata before carrier IO, then freeze it.
+    pub(crate) fn into_exact_selection(self) -> Result<SelectedPartitionReader> {
+        let required = self.required_objects()?;
+        let objects = &self.session.objects;
+        if required.len() != objects.receipts.len() {
+            return Err(invalid(
+                "Partition receipt inventory differs from its exact selected carriers",
+            ));
+        }
+        for object in &required {
+            let receipt = objects.require(object.base, &object.path)?;
+            if object
+                .expected_bytes
+                .is_some_and(|size| size != receipt.size())
+            {
+                return Err(invalid(
+                    "Selected partition receipt size differs from its SDK manifest",
+                ));
+            }
+        }
+        Ok(SelectedPartitionReader { reader: self })
+    }
+
     fn fragment(&self) -> &Fragment {
         // Only the admitted constructor chooses the index against this exact
         // immutable manifest; no caller can substitute another fragment.
