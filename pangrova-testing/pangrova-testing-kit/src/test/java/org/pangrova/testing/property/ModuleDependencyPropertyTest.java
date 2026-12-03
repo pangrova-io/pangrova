@@ -423,6 +423,21 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void canonicalProtocolOwnsContractsWithoutTransportImplementations() {
+        String protocol = "pangrova-protocol";
+        Set<String> transports = Set.of("pangrova-transport-http", "pangrova-transport-flight",
+                "pangrova-transport-client");
+        var policy = MODEL.policies().get(protocol);
+        assertThat(policy.allowedImports()).doesNotContainAnyElementsOf(transports);
+        assertThat(policy.forbiddenImports()).containsAll(transports);
+        assertThat(MODEL.pomDependencies(protocol).keySet()).doesNotContainAnyElementsOf(transports);
+        for (String scope : List.of("main", "test")) {
+            assertThat(MODEL.imports(protocol).get(scope)).doesNotContainAnyElementsOf(transports);
+        }
+        assertProductionClosureExcludes(protocol, transports);
+    }
+
+    @Test
     void transportClientDoesNotDirectlyDependOnEnginePagesOrTypes() {
         String transport = "pangrova-transport-client";
         Set<String> engineArtifacts = Set.of("pangrova-batch", "pangrova-types");

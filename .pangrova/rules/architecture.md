@@ -50,7 +50,7 @@ the family directory.
 | `pangrova-batch` | — | Batch values, ownership contracts and the Arrow codec |
 | `pangrova-config` | — | Immutable YAML configuration |
 | `pangrova-function` | `api` | Scalar, aggregate and table function contracts |
-| `pangrova-execution` | `api`, `binding` | Task stage values; canonical task/split/lease binding |
+| `pangrova-execution` | `api`, `context` | Task stage values; canonical task, split, authority and lease context |
 | `pangrova-protocol` | — | Canonical v2 protobuf execution contracts, Substrait version validation, capability identities |
 | `pangrova-parser` | — | AST, diagnostics, ANTLR parsing, recovery and formatting (`.api` / `.core`) |
 | `pangrova-planner` | — | Calcite planning, optimization, fragmentation, Substrait conversion |

@@ -57,8 +57,8 @@ artifacts:
     moduleName: org.pangrova.protocol
     packageRoots: [org.pangrova.protocol]
     exports: [org.pangrova.protocol]
-    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-transport-http, pangrova-types, pangrova-function-api, pangrova-connector-api, pangrova-indexing-api]
-    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-parser, pangrova-planner, pangrova-metadata-catalog, pangrova-connector-iceberg, pangrova-connector-lance, pangrova-connector-paimon]
+    allowedImports: [pangrova-execution-api, pangrova-common, pangrova-types, pangrova-function-api, pangrova-connector-api, pangrova-indexing-api]
+    forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-parser, pangrova-planner, pangrova-metadata-catalog, pangrova-connector-iceberg, pangrova-connector-lance, pangrova-connector-paimon, pangrova-transport-http, pangrova-transport-flight, pangrova-transport-client]
     providers: {}
 
   pangrova-materialization-api:
