@@ -1011,6 +1011,105 @@ fn selected_position_only_cursor_uses_original_deletion_receipt_without_data_car
     });
 }
 
+// Real official historical Lance files through the existing immutable
+// local fixture object receipts. The label here represents only a local
+// fixture generation, not an S3/OSS historical version or Native lease.
+#[derive(Debug)]
+struct LocalJoinedFixtureOwner(ExactObject);
+
+#[async_trait::async_trait]
+impl crate::joined_owner::JoinedExactOwner for LocalJoinedFixtureOwner {
+    async fn stat(&self) -> object_store::Result<crate::joined_owner::JoinedObjectStat> {
+        let actual = self.0.verify().await?;
+        Ok(crate::joined_owner::JoinedObjectStat {
+            version: "official-local-fixture".to_owned(),
+            size: actual.size,
+            last_modified_epoch_seconds: actual.last_modified.timestamp(),
+            etag: actual.e_tag,
+        })
+    }
+
+    async fn read_at(&self, offset: u64, mut destination: Vec<u8>) -> object_store::Result<Vec<u8>> {
+        let end = offset + destination.len() as u64;
+        let mut stream = self.0.stream_range(offset..end, 65_536).await?;
+        let mut written = 0;
+        while let Some(chunk) = stream.try_next().await? {
+            destination[written..written + chunk.len()].copy_from_slice(&chunk);
+            written += chunk.len();
+        }
+        assert_eq!(written, destination.len());
+        Ok(destination)
+    }
+}
+
+async fn joined_fixture_object(task: &Arc<JoinedReadTask>, original: ExactObject) -> ExactObject {
+    let source = crate::joined_owner::JoinedReadSource::new(
+        task.clone(), Arc::new(LocalJoinedFixtureOwner(original.clone())),
+        original.location().clone(), "official-local-fixture".to_owned(), original.size(),
+    ).unwrap();
+    ExactObject::from_joined(source, crate::joined_owner::JOINED_RANGE_BYTES).await.unwrap()
+}
+
+#[test]
+fn owned_joined_selected_cursors_read_historical_files_until_task_closes() {
+    runtime().block_on(async {
+        let (root, fixtures) = partition_fixtures();
+        let fixture = &fixtures.as_array().unwrap()[0];
+        let fragment = &fixture["fragments"][0];
+        let id = number(&fragment["id"]);
+        let physical_rows = number(&fragment["rows"]);
+        let manifest_sha = hash(&fixture["manifest"]["sha256"]);
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let mut scoped = input(&root, fixture, &store).await;
+        let dataset_root = scoped.dataset_root.clone();
+        let carrier = dataset_root.clone().join("data")
+            .join(fragment["files"][0]["path"].as_str().unwrap());
+        let deletion = Path::from_iter(dataset_root.parts().chain(
+            Path::parse(fragment["deletion"]["path"].as_str().unwrap()).unwrap().parts(),
+        ));
+        scoped.objects.retain(|(base, path), _| base.is_none() && (*path == carrier || *path == deletion));
+        assert_eq!(scoped.objects.len(), 2);
+        let task = Arc::new(JoinedReadTask::default());
+        scoped.manifest = joined_fixture_object(&task, scoped.manifest).await;
+        for object in scoped.objects.values_mut() {
+            *object = joined_fixture_object(&task, object.clone()).await;
+        }
+        let session = open(scoped).await.unwrap();
+        let weak = Arc::downgrade(&session);
+        let expected_schema = session.schema();
+        let schema_sha = legacy_digest(&expected_schema).unwrap();
+        // The same native task may own several cursors; dropping one cursor
+        // must not accidentally terminate the entire shared read owner.
+        let cursor = || {
+            let mut reader = session.partition(id, physical_rows, manifest_sha, schema_sha).unwrap();
+            reader.set_projection(&["key", ROW_POSITION]).unwrap();
+            reader.into_exact_selection().unwrap().with_joined_task(&task).unwrap()
+        };
+        let mut first = cursor();
+        let mut second = cursor();
+        drop(session);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(Schema::try_from(&first.export_schema().unwrap()).unwrap(), expected_schema);
+        let batch = import(first.next(2).await.unwrap().unwrap());
+        assert_eq!(batch.num_rows(), 2);
+        drop(first);
+        assert!(weak.upgrade().is_some());
+        let other = import(second.next(2).await.unwrap().unwrap());
+        assert_eq!(other, batch);
+        for (row, expected) in fixture["rows"].as_array().unwrap().iter().take(2).enumerate() {
+            assert_eq!(scalar(other.column(0).as_ref(), row), expected["key"]);
+            assert_eq!(scalar(other.column(1).as_ref(), row),
+                json!(number(&expected["_rowaddr"]) & u64::from(u32::MAX)));
+        }
+        // Only the actual task owner joins the common task. The cursor
+        // retains its admitted exact session until it is released separately.
+        task.close().await.unwrap();
+        drop(second);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(batch.num_rows(), 2);
+    });
+}
+
 #[test]
 fn accepted_manifest_pages_follow_official_partition_order_without_reading_rows() {
     runtime().block_on(async {

@@ -27,6 +27,7 @@ use crate::{
     accepted_objects::{AcceptedObjects, SnapshotAuthority},
     blob_descriptor::{self, DataFileLocation, ResolvedBlob},
     exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
+    joined_owner::JoinedReadTask,
     physical_file::{legacy_digest, open_exact_blob_file, read_accepted_indices, METADATA_BUDGET},
     reader_output::{ExportedBatch, ReadProgress, ROW_POSITION},
     row_lineage::{
@@ -736,7 +737,36 @@ pub(crate) struct SelectedPartitionReader {
     reader: PartitionReader,
 }
 
+/// One exact partition whose manifest and all selected sources belong to a
+/// single caller-owned joined read task. A task can own multiple cursors:
+/// releasing a cursor is not task retirement and cannot close another cursor.
+/// The outer task owner alone closes and joins its actual SDK latch.
+pub(crate) struct JoinedPartitionReader {
+    reader: SelectedPartitionReader,
+}
+
+impl JoinedPartitionReader {
+    pub(crate) fn export_schema(&self) -> Result<FFI_ArrowSchema> {
+        self.reader.export_schema()
+    }
+
+    pub(crate) async fn next(&mut self, max_rows: u64) -> Result<Option<ExportedBatch>> {
+        self.reader.next(max_rows).await
+    }
+}
+
 impl SelectedPartitionReader {
+    pub(crate) fn with_joined_task(self, task: &Arc<JoinedReadTask>) -> Result<JoinedPartitionReader> {
+        let session = &self.reader.session;
+        if !session.manifest_object.belongs_to_joined_task(task)
+            || session.objects.receipts.values()
+                .any(|object| !object.belongs_to_joined_task(task))
+        {
+            return Err(invalid("Selected partition sources belong to another read owner"));
+        }
+        Ok(JoinedPartitionReader { reader: self })
+    }
+
     pub(crate) fn export_schema(&self) -> Result<FFI_ArrowSchema> {
         self.reader.export_schema()
     }

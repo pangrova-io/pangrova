@@ -20,7 +20,7 @@ use object_store::{
 use crate::control_metadata::{
     expected_range, observe, read_exact_range_observed, ObservedRevision,
 };
-use crate::joined_owner::{JoinedReadSource, JOINED_RANGE_BYTES};
+use crate::joined_owner::{JoinedReadSource, JoinedReadTask, JOINED_RANGE_BYTES};
 
 fn denied(message: &'static str) -> object_store::Error {
     object_store::Error::Generic {
@@ -71,6 +71,13 @@ impl ExactObject {
         }
         let receipt = source.observe(None).await?;
         Ok(Self { source: ExactReadSource::Joined(source), receipt, bound })
+    }
+
+    pub(crate) fn belongs_to_joined_task(&self, task: &Arc<JoinedReadTask>) -> bool {
+        match &self.source {
+            ExactReadSource::Joined(source) => source.belongs_to(task),
+            ExactReadSource::Sdk(_) => false,
+        }
     }
 
     pub(crate) fn location(&self) -> &Path {

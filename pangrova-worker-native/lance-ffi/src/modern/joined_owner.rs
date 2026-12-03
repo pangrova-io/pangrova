@@ -216,6 +216,12 @@ impl JoinedReadSource {
         })
     }
 
+    /// Same caller-owned task lifetime; this does not compare a provider
+    /// namespace or grant a new exact object revision.
+    pub(crate) fn belongs_to(&self, task: &Arc<JoinedReadTask>) -> bool {
+        Arc::ptr_eq(&self.task, task)
+    }
+
     pub(crate) async fn observe(
         &self,
         previous: Option<&ObjectMeta>,
