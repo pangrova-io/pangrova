@@ -40,6 +40,7 @@ import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
@@ -65,7 +66,7 @@ import java.util.function.Function;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
-        org.pangrova.protocol.catalog.PaimonServingCatalog.Provider {
+        org.pangrova.protocol.catalog.PaimonServingCatalog.Provider, IcebergCompactionAdmission.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -114,6 +115,22 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     public Optional<RetainedIcebergSnapshot> retainedIcebergSnapshot(
             SourceTableKey key, OptionalLong snapshot) {
         return transaction(c -> JdbcIcebergRetainedSnapshots.select(c, deployment, key, snapshot));
+    }
+
+    @Override
+    public Optional<IcebergCompactionAdmission> prepareIcebergCompaction(
+            SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        Objects.requireNonNull(key);
+        Objects.requireNonNull(principal);
+        Objects.requireNonNull(run);
+        return transaction(c -> {
+            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            if (!JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) return Optional.empty();
+            var selected = JdbcIcebergRetainedSnapshots.selectRetained(c, deployment, key, OptionalLong.empty())
+                    .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
+            JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+            return Optional.of(new IcebergCompactionAdmission(principal, run, selected.retained()));
+        });
     }
 
     @Override

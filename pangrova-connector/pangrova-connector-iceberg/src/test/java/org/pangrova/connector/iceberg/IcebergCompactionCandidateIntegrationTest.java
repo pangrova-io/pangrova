@@ -22,6 +22,9 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.common.text.Utf8Order;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.MinioContainer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -34,6 +37,7 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -101,16 +105,23 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                 }
                 var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "holder", 3,
                         IcebergReadBinder.currentVersion(base).token());
-                var plan = new CatalogWriteObjectReservation.Plan(run.runId().toString(), "b".repeat(64), deployment,
-                        "tenant", "db", "items", run.tableId(), UUID.fromString(base.uuid()),
-                        base.currentSnapshot().snapshotId(), StorageType.S3, scope);
+                var originalPlan = new CatalogWriteObjectReservation.Plan("original", "b".repeat(64), deployment,
+                        "tenant", "db", "items", run.tableId(), UUID.fromString(base.uuid()), -1, StorageType.S3,
+                        scope);
+                var digest = CatalogObjectMembership.retained(scope, original.values().stream()
+                        .sorted(Comparator.comparing(CatalogObjectMembership.Receipt::uri, Utf8Order::compareUnsigned))
+                        .iterator()).digest(scope);
+                var parent = new IcebergCatalogPublication.Retained(originalPlan, baseUri,
+                        base.currentSnapshot().snapshotId(), base.currentSnapshot().sequenceNumber(), digest, original);
+                var admission = new IcebergCompactionAdmission("owner", run, parent);
+                var plan = admission.plan();
                 for (var file : storage.listObjectsV2(r -> r.bucket(BUCKET)).contents()) {
                     storage.putObject(r -> r.bucket(BUCKET).key(file.key()),
                             RequestBody.fromBytes(new byte[Math.toIntExact(file.size())]));
                 }
                 IcebergCompactionCandidate.Candidate candidate;
                 try (var io = open(plan.executionId(), scope, location, ledger, original)) {
-                    candidate = IcebergCompactionCandidate.stage(run, plan, baseUri, io).orElseThrow();
+                    candidate = IcebergCompactionCandidate.stage(admission, io).orElseThrow();
                 }
                 assertThat(candidate.parentUri()).isEqualTo(baseUri);
                 assertThat(candidate.evidence().snapshotId()).isNotEqualTo(base.currentSnapshot().snapshotId());
@@ -133,9 +144,10 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                 try (var io = open(plan.executionId(), scope, location, ledger, candidate.inventory())) {
                     var wrong = new ConnectorMaintenanceRun(run.tableId(), UUID.randomUUID(), "holder", 3,
                             run.versionBefore());
-                    assertThatThrownBy(() -> IcebergCompactionCandidate.stage(wrong, plan, baseUri, io))
+                    assertThatThrownBy(() -> IcebergCompactionCandidate.stage(
+                            new IcebergCompactionAdmission("owner", wrong, parent), io))
                             .hasMessageContaining("different maintenance run");
-                    assertThat(IcebergCompactionCandidate.stage(run, plan, baseUri, io)).contains(candidate);
+                    assertThat(IcebergCompactionCandidate.stage(admission, io)).contains(candidate);
                     var next = IcebergPublicationMetadata.read(io, candidate.metadataUri());
                     var table = new BaseTable(new StaticTableOperations(next, io), "lake.db.items");
                     try (var tasks = table.newScan().planFiles()) {

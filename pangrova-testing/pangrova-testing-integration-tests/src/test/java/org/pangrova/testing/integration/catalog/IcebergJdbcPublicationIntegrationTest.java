@@ -128,6 +128,42 @@ public class IcebergJdbcPublicationIntegrationTest {
         overwrite(db, history, fixture::provider, spool);
     }
 
+    @Test
+    void officialS3RetainedCompactionAdmission() throws Exception {
+        exerciseCompactionAdmission(MigratedPostgres.create(), directory);
+    }
+
+    /** Actual same-PostgreSQL catalog, original SDK publication and current maintenance lease. */
+    public static void exerciseCompactionAdmission(DataSource db, Path directory) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
+            PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+            var spool = Files.createDirectory(directory.resolve("spool"));
+            var data = draft("s3://fixture-bucket/warehouse/db/docs", spool, 7L);
+            var first = IcebergWriteObjectAuthorityIntegrationTest.prepareInitial(db, StorageType.S3,
+                    fixture.wire().endpoint(), fixture::provider, "none").record(db, List.of(data.fragment()));
+            var base = initialize(db, first, fixture::provider, spool);
+            upload(first, data, base.inventory(), fixture::provider, spool);
+            var published = write(first, base.metadata().metadataFileLocation(), fixture::provider, spool);
+            var version = IcebergServingReadFixture.observeVersion(db, first);
+            var originalPointer = pointer(db);
+            var originalSlots = slots(db, first);
+            var originalPublications = count(db, "iceberg_catalog_publications");
+            var originalObjects = fixture.wire().completedObjects();
+            var originalRequests = fixture.wire().requests().size();
+            var admission = IcebergServingReadFixture.prepareCompactionAdmission(db, first, version);
+            assertThat(admission.parent().snapshot()).isEqualTo(published.publishedVersion());
+            assertThat(admission.parent().metadataUri()).isEqualTo(originalPointer);
+            assertThat(admission.plan().baseSnapshot()).isEqualTo(published.publishedVersion());
+            assertThat(admission.parent().digest()).isEqualTo(java.util.HexFormat.of()
+                    .formatHex(published.manifestSha256()));
+            assertThat(pointer(db)).isEqualTo(originalPointer);
+            assertThat(slots(db, first)).isEqualTo(originalSlots);
+            assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(originalPublications);
+            assertThat(fixture.wire().completedObjects()).isEqualTo(originalObjects);
+            assertThat(fixture.wire().requests()).hasSize(originalRequests);
+        });
+    }
+
     private void fixture(StorageType provider) throws Exception {
         var storage = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(directory.resolve("objects")));
         exercise(MigratedPostgres.create(), provider, "https://storage.example.invalid", storage::provider,

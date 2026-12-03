@@ -21,7 +21,16 @@ import java.util.UUID;
 public final class JdbcIcebergRetainedSnapshots {
     private JdbcIcebergRetainedSnapshots() {}
 
+    record Selection(SourceCatalogDeclaration declaration, IcebergCatalogPublication.Retained retained) {
+        RetainedIcebergSnapshot forRead() { return retained.forRead(declaration); }
+    }
+
     static Optional<RetainedIcebergSnapshot> select(Connection c, SourceCatalogDeployment deployment,
+            SourceTableKey key, OptionalLong selected) throws SQLException {
+        return selectRetained(c, deployment, key, selected).map(Selection::forRead);
+    }
+
+    static Optional<Selection> selectRetained(Connection c, SourceCatalogDeployment deployment,
             SourceTableKey key, OptionalLong selected) throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, deployment);
@@ -75,7 +84,7 @@ public final class JdbcIcebergRetainedSnapshots {
             }
         }
         var result = load(c, declaration, key.tenant(), controlTable, tableUuid, selected.orElse(head));
-        return Optional.of(result.forRead(declaration));
+        return Optional.of(new Selection(declaration, result));
     }
 
     static boolean lockForRewrite(Connection c, SourceCatalogDeployment deployment, SourceTableKey key)

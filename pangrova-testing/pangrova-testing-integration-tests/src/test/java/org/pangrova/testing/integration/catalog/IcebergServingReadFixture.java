@@ -1,6 +1,9 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
@@ -25,6 +28,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -59,13 +64,12 @@ final class IcebergServingReadFixture {
         }
     }
 
-    static void verifyMaintenanceLease(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first)
+    private static ConnectorMaintenanceRun startMaintenanceRun(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, String versionBefore)
             throws java.sql.SQLException {
-        var key = new org.pangrova.connector.api.metadata.SourceTableKey(first.plan().tenant(),
-                new SchemaTableName("db", "docs"));
-        var authority = authority(db, first);
-        var run = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(first.plan().controlTableId(),
-                java.util.UUID.randomUUID(), "coordinator-maintenance", 2, "original-admission");
+        var key = new SourceTableKey(first.plan().tenant(), new SchemaTableName("db", "docs"));
+        var run = new ConnectorMaintenanceRun(first.plan().controlTableId(),
+                UUID.randomUUID(), "coordinator-maintenance", 2, versionBefore);
         var leaseKey = "table-maintenance:" + run.tableId();
         try (var c = db.getConnection();
              var insert = c.prepareStatement("""
@@ -90,7 +94,16 @@ final class IcebergServingReadFixture {
             lease.setLong(3, run.epoch());
             lease.executeUpdate();
         }
-        long head = authority.retainedIcebergSnapshot(key, java.util.OptionalLong.empty()).orElseThrow().snapshot();
+        return run;
+    }
+
+    static void verifyMaintenanceLease(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first)
+            throws java.sql.SQLException {
+        var key = new SourceTableKey(first.plan().tenant(), new SchemaTableName("db", "docs"));
+        var authority = authority(db, first);
+        var run = startMaintenanceRun(db, first, "original-admission");
+        var leaseKey = "table-maintenance:" + run.tableId();
+        long head = authority.retainedIcebergSnapshot(key, OptionalLong.empty()).orElseThrow().snapshot();
         assertThat(authority.runControlledIcebergCompaction(key, "owner", run, () -> 0L,
                 selected -> selected.snapshot())).isEqualTo(head);
         assertThatThrownBy(() -> authority.runControlledIcebergCompaction(key, "different", run, () -> 0L,
@@ -106,6 +119,42 @@ final class IcebergServingReadFixture {
             }
             return selected.snapshot();
         })).isInstanceOf(SecurityException.class).hasMessageContaining("lease expired");
+    }
+
+    static String observeVersion(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
+        var host = authority(db, first);
+        var context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
+            @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
+        };
+        var properties = new HashMap<>(first.declaration().properties());
+        properties.put("native.storage.s3.access-key", "fixture");
+        properties.put("native.storage.s3.secret-key", "fixture");
+        var connector = new IcebergConnectorFactory().create("lake", properties, context);
+        try {
+            var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("owner", "lake",
+                    "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "maintenance-observation"));
+            var metadata = connector.getMetadata(session);
+            var handle = metadata.getTableHandle(session, new SchemaTableName("db", "docs"));
+            return metadata.observeVersion(session, handle).orElseThrow().token();
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    static IcebergCompactionAdmission prepareCompactionAdmission(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, String versionBefore) throws java.sql.SQLException {
+        var run = startMaintenanceRun(db, first, versionBefore);
+        var key = new SourceTableKey(first.plan().tenant(), new SchemaTableName("db", "docs"));
+        IcebergCompactionAdmission.Provider provider = authority(db, first);
+        var admission = provider.prepareIcebergCompaction(key, "owner", run).orElseThrow();
+        assertThat(provider.prepareIcebergCompaction(key, "owner", run)).contains(admission);
+        assertThat(admission.run()).isEqualTo(run);
+        assertThat(admission.plan().executionId()).isEqualTo(run.runId().toString());
+        assertThat(admission.plan().fingerprint()).isNotEqualTo(first.plan().fingerprint());
+        assertThat(admission.plan().controlTableId()).isEqualTo(first.plan().controlTableId());
+        assertThat(admission.plan().scope()).isEqualTo(first.plan().scope());
+        return admission;
     }
 
     static List<DataSplit> splits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
