@@ -49,7 +49,7 @@ public final class JdbcExternalLanceEvidence {
         return enroll(observation, location, byteBudget, true);
     }
 
-    /** Validate original S3 receipts and reconfirm an already active registration before recording them. */
+    /** Validate original provider receipts and reconfirm an already active registration before recording them. */
     public Reference record(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
             throws IOException {
         return enroll(observation, location, byteBudget, false);
@@ -74,7 +74,7 @@ public final class JdbcExternalLanceEvidence {
         return transaction(c -> {
             if (register) {
                 requireCatalog(c, observation);
-                external.register(c, registration);
+                external.registerObserved(c, registration);
             }
             requireActive(c, observation);
             try (var sql = c.prepareStatement("""
@@ -125,11 +125,16 @@ public final class JdbcExternalLanceEvidence {
 
     private static void verifyObjects(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
             throws IOException {
-        if (!observation.objects().get(0).namespaceId().equals(location.revisionScopeSha256())) {
+        StorageType storageType = observation.storageType();
+        if (storageType != location.profile().type()
+                || !observation.objects().get(0).namespaceId().equals(location.revisionScopeSha256())) {
             throw new SecurityException("External Lance verification location differs from its catalog");
         }
+        if (storageType == StorageType.OSS && location.profile().credentials().isEmpty()) {
+            throw new SecurityException("External OSS observation requires a scoped credential profile");
+        }
         var loader = JdbcExternalLanceEvidence.class.getClassLoader();
-        try (var provider = ObjectStoreProviders.open(StorageType.S3, loader)) {
+        try (var provider = ObjectStoreProviders.open(storageType, loader)) {
             observation.verify(location, provider.accessor(location.profile()), byteBudget);
         }
     }
