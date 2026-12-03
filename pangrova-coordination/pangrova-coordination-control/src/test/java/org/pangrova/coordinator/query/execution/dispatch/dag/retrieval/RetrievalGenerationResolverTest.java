@@ -3,7 +3,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.retrieval;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import org.pangrova.planner.api.enums.RetrievalKind;
 import org.pangrova.planner.api.enums.RetrievalScoreDirection;
-import org.pangrova.execution.stage.binding.RetrievalGenerationIntent;
+import org.pangrova.execution.stage.intent.RetrievalGenerationIntent;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;

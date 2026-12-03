@@ -15,14 +15,14 @@
 #include "TestTempDirectory.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "TestMemoryHelper.h"
-#include "capabilities/capability/FunctionPlanBindings.h"
+#include "capabilities/capability/PlanFunctionDeclarations.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"
 #include "google/protobuf/descriptor.pb.h"
 #include "command/NativeCommandDispatcher.h"
 #include "jni/RuntimeInitializer.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
-#include "vector/diskann/DiskAnnIndexCache.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 
@@ -143,6 +143,15 @@ std::vector<uint8_t> buildFinalizeCommand() {
   return serialize(command);
 }
 
+bool isParsedArtifactRetrieval(const proto::CapabilityDescriptor& descriptor) {
+  const auto& ref = descriptor.ref();
+  return pangrova::capability::isDiskAnnRetrieval(ref) ||
+      pangrova::capability::isFilteredDiskAnnRetrieval(ref) ||
+      pangrova::capability::isHnswRetrieval(ref) ||
+      pangrova::capability::isIvfPqRetrieval(ref) ||
+      pangrova::capability::isBm25Retrieval(ref);
+}
+
 class NativeCommandGetCapabilitiesTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -245,7 +254,7 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   pangrova::test::TestTempDirectory directory;
   pangrova::artifact::ImmutableArtifactCache::instance().configure(
       directory.path().string(), 1024 * 1024);
-  pangrova::vector::diskann::DiskAnnIndexCache::instance().configure(
+  pangrova::artifact::ParsedArtifactCache::instance().configure(
       1024 * 1024);
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
@@ -377,15 +386,15 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
       toHex(overlay.ref().signature_sha256()),
       "0233b81f55d5f548c0d483b4da2bc8c7557ae742c16df19ef3ba73684a198ff5");
   pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
-  pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
+  pangrova::artifact::ParsedArtifactCache::instance().shutdown();
 }
 
-TEST_F(NativeCommandGetCapabilitiesTest, OmitsDiskAnnWhenArtifactCacheIsNotReady) {
+TEST_F(NativeCommandGetCapabilitiesTest, OmitsParsedArtifactRetrievalWhenCachesAreNotReady) {
   if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
     pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
   }
-  if (pangrova::vector::diskann::DiskAnnIndexCache::instance().enabled()) {
-    pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
+  if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
+    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
   }
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
@@ -395,22 +404,18 @@ TEST_F(NativeCommandGetCapabilitiesTest, OmitsDiskAnnWhenArtifactCacheIsNotReady
   EXPECT_TRUE(std::none_of(
       inventory.capabilities().begin(), inventory.capabilities().end(),
       [](const proto::CapabilityDescriptor& descriptor) {
-        return pangrova::capability::isDiskAnnRetrieval(descriptor.ref()) ||
-            pangrova::capability::isFilteredDiskAnnRetrieval(descriptor.ref()) ||
-            pangrova::capability::isHnswRetrieval(descriptor.ref()) ||
-            pangrova::capability::isIvfPqRetrieval(descriptor.ref()) ||
-            pangrova::capability::isBm25Retrieval(descriptor.ref()) ||
+        return isParsedArtifactRetrieval(descriptor) ||
             pangrova::capability::isGeneratedValuesOverlay(descriptor.ref());
       }));
 }
 
 TEST_F(NativeCommandGetCapabilitiesTest,
-     AdvertisesOverlayWithoutAnnParsedCache) {
+     AdvertisesOverlayWithoutParsedArtifactCache) {
   pangrova::test::TestTempDirectory directory;
   pangrova::artifact::ImmutableArtifactCache::instance().configure(
       directory.path().string(), 1024 * 1024);
-  if (pangrova::vector::diskann::DiskAnnIndexCache::instance().enabled()) {
-    pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
+  if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
+    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
   }
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
@@ -423,11 +428,25 @@ TEST_F(NativeCommandGetCapabilitiesTest,
       }));
   EXPECT_TRUE(std::none_of(
       inventory.capabilities().begin(), inventory.capabilities().end(),
-      [](const proto::CapabilityDescriptor& descriptor) {
-        return pangrova::capability::isDiskAnnRetrieval(descriptor.ref());
-      }));
+      isParsedArtifactRetrieval));
 
   pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
+}
+
+TEST_F(NativeCommandGetCapabilitiesTest,
+     OmitsArtifactRetrievalWithoutImmutableCache) {
+  pangrova::artifact::ParsedArtifactCache::instance().configure(1024 * 1024);
+  finalizeCatalogue();
+  auto inventory = parseInventory(parseResponse(
+      dispatchCommand(buildGetCapabilitiesCommand())));
+  EXPECT_EQ(inventory.capabilities_size(), 9);
+  EXPECT_EQ(inventory.immutable_artifact_cache_capacity_bytes(), 0u);
+  EXPECT_TRUE(std::none_of(
+      inventory.capabilities().begin(), inventory.capabilities().end(),
+      [](const proto::CapabilityDescriptor& descriptor) {
+        return isParsedArtifactRetrieval(descriptor) ||
+            pangrova::capability::isGeneratedValuesOverlay(descriptor.ref());
+      }));
 }
 
 TEST_F(NativeCommandGetCapabilitiesTest, RejectsWrongProtocolMajor) {

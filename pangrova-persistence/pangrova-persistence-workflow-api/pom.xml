@@ -20,6 +20,8 @@
             <artifactId>pangrova-metadata-api</artifactId>
         </dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-table</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-file</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-file-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-api</artifactId></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

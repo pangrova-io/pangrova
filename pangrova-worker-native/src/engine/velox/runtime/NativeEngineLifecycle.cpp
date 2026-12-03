@@ -19,6 +19,7 @@
 #include "capabilities/capability/FunctionCatalogPublication.h"
 #include "engine/memory/PangrovaArbitrator.h"
 #include "engine/memory/MemoryPressure.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "engine/velox/serde/ArrowBatchVectorSerde.h"
 #include "indexing/text/bm25/TextSearchFunctions.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
@@ -37,7 +38,6 @@
 #include "engine/memory/PangrovaArbitrator.h"
 #include "udf/NativeUdfRegistry.h"
 #include "engine/variant/VariantPathExpression.h"
-#include "vector/diskann/DiskAnnIndexCache.h"
 #include "vector/VectorDistanceFunctions.h"
 
 // Velox connector registry.
@@ -573,7 +573,7 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
     pangrova::artifact::ImmutableArtifactCache::instance().configure(
         config.artifact_cache_path,
         static_cast<uint64_t>(config.artifact_cache_bytes));
-    pangrova::vector::diskann::DiskAnnIndexCache::instance().configure(
+    pangrova::artifact::ParsedArtifactCache::instance().configure(
         static_cast<uint64_t>(config.artifact_index_memory_bytes));
   }
 
@@ -628,7 +628,7 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
 #endif
 
   // A previous shutdown may have fenced admissions without yet draining loads.
-  pangrova::vector::diskann::DiskAnnIndexCache::instance().shutdown();
+  pangrova::artifact::ParsedArtifactCache::instance().shutdown();
   if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
     pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
   }

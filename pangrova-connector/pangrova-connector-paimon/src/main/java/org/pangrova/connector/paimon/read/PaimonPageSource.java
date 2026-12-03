@@ -9,7 +9,7 @@ import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.enums.PageOutputFormat;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.batch.api.page.NativePage;
-import org.pangrova.connector.runtime.codec.ConnectorBinaryPageCodec;
+import org.pangrova.batch.codec.ConnectorBinaryPageCodec;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.types.DataField;

@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "TestTempDirectory.h"
-#include "capabilities/artifact/ParsedArtifactCache.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "indexing/text/bm25/Bm25CorpusStatsCache.h"
 
 namespace pangrova::text::bm25::test {

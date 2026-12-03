@@ -27,7 +27,9 @@ class DomainNamesTest(unittest.TestCase):
 
     def test_files_and_nested_types_include_test_wrappers_and_misspelling(self):
         self.assertEqual(len(self.findings('src/AccessBinding.h', '#pragma once')), 1)
-        for name in ('ReadBinding', 'Wiring', 'StorageWireing', 'StorageBindingIntegrationTest'):
+        self.assertEqual(len(self.findings('src/AccessBindings.h', '#pragma once')), 1)
+        for name in ('ReadBinding', 'Wiring', 'StorageWireing', 'StorageBindingIntegrationTest',
+                     'ReadBindings', 'Wirings', 'StorageWireings', 'StorageBindingsIntegrationTest'):
             with self.subTest(name=name):
                 self.assertEqual(len(self.findings('Outer.java', f'class Outer {{ record {name}() {{}} }}')), 1)
 
@@ -44,6 +46,7 @@ class DomainNamesTest(unittest.TestCase):
 
     def test_aliases_python_and_rust_are_covered(self):
         for path, text in [('source.cpp', 'using ReadBinding = Plan;'),
+                           ('source.cpp', 'using ReadBindings = Plan;'),
                            ('source.h', 'typedef unsigned long ReadBinding;'),
                            ('source.rs', 'pub struct ReadBinding { rows: u64 }'),
                            ('source.py', 'class ReadBinding:\n    pass')]:

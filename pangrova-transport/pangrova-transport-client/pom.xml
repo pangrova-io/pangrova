@@ -18,15 +18,6 @@
     <description>Arrow IPC encoding, result decoding and Flight result transport.</description>
 
     <dependencies>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-batch</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-types</artifactId>
-        </dependency>
-
         <!-- Logical type metadata used by the Arrow decoder -->
         <dependency>
             <groupId>org.pangrova</groupId>

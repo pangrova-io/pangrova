@@ -24,7 +24,7 @@
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
 #include "engine/velox/plan/CanonicalPlanSchema.h"
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 
 #include "indexing/text/bm25/Bm25CorpusStats.h"

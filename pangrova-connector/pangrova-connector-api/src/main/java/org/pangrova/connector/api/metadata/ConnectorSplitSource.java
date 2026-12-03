@@ -15,6 +15,14 @@ import java.util.List;
 public interface ConnectorSplitSource {
 
     /**
+     * Takes an immutable snapshot of the supplied splits and enumerates them in bounded batches.
+     * Closing the source discards any remaining splits.
+     */
+    static ConnectorSplitSource fixed(List<? extends ConnectorSplit> splits) {
+        return new FixedSplitSource(splits);
+    }
+
+    /**
      * Returns the next batch of splits, up to the specified maximum size.
      *
      * @param maxSize the maximum number of splits to return

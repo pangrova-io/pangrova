@@ -19,12 +19,6 @@
     </properties>
 
     <dependencies>
-        <!-- Internal module dependency (version inherited from parent) -->
-        <dependency>
-            <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-common</artifactId>
-        </dependency>
-
         <!-- YAML parsing -->
         <dependency>
             <groupId>org.yaml</groupId>
