@@ -127,7 +127,6 @@ final class IcebergAcceptedReads {
 
     ConnectorReadDiscovery discover(ConnectorMetadata metadata, ConnectorSession session,
             RetainedIcebergSnapshot head) {
-        var name = head.key().table();
         var handle = retainedHandle(head);
         return new ConnectorReadDiscovery(metadata, handle, (caller, selected, check) -> {
             var requested = (IcebergTableHandle) selected;
