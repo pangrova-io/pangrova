@@ -712,12 +712,14 @@ The managed SQL/JNI path remains covered by
 ## External registration evidence
 
 An internal PostgreSQL registration can preserve an observation of a specific external
-Lance version on versioned S3. It requires an active registration under the catalog's
-`external_read_root`, a separate managed warehouse, and an exact catalog deployment.
-For each supplied manifest or data file, the observer verifies the original provider
-version, size and SHA-256 against the S3 body within a caller-supplied byte budget.
-The selected manifest must match the registered version and digest.
-Admission checks the registration again after storage I/O.
+Lance version on versioned S3. It checks the catalog's `external_read_root`, a separate
+managed warehouse, and an exact catalog deployment. For each supplied manifest or data
+file, the observer verifies the original provider version, size and SHA-256 against the
+S3 body within a caller-supplied byte budget. The selected manifest must match the
+registered version and digest. An observed registration can enroll the catalog name and
+immutable evidence in one transaction after storage verification, or attach the same
+evidence to an already active registration. Admission rechecks the catalog and exact
+registration under the final transaction; this remains a private metadata authority.
 
 A Dataset evidence owner can reopen the recorded observation after the SQL name is
 unregistered or reused. Releasing one owner preserves other owners and leaves the

@@ -1,6 +1,8 @@
 package org.pangrova.testing.integration.catalog;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,7 +16,9 @@ import java.util.Set;
 import java.util.UUID;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -46,6 +50,7 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@Isolated
 class ExternalLanceEvidenceIntegrationTest {
     private static final String BUCKET = "lance-external";
     private static final String ROOT = "s3://" + BUCKET + "/external/source.lance";
@@ -70,6 +75,80 @@ class ExternalLanceEvidenceIntegrationTest {
         }
     }
 
+    @Test
+    @Timeout(180)
+    void observedRegistrationAtomicallyEnrollsOriginalEvidence() throws Exception {
+        S3SdkWireFixture.exercise(temporary, BUCKET, fixture ->
+                exerciseObservedRegistration(MigratedPostgres.create(), fixture));
+    }
+
+    static void exerciseObservedRegistration(DataSource db, S3SdkWireFixture.Session fixture) throws Exception {
+        String endpoint = fixture.wire().endpoint();
+        var descriptor = new CatalogDescriptor("external", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                Map.of("warehouse", "s3://" + BUCKET + "/managed", "external_read_root",
+                        "s3://" + BUCKET + "/external", "native.storage.s3.endpoint", endpoint,
+                        "native.storage.s3.region", "us-east-1", "native.storage.s3.path-style-access", "true",
+                        "native.storage.s3.tls-enabled", "true"), "", Set.of(TENANT));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision());
+        var registry = registry(db, deployment);
+        registry.createSchema(TENANT, "db");
+        var location = ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.S3, ROOT,
+                endpoint, "us-east-1", Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
+                Map.of("path-style-access", "true"));
+        var input = loadFixture();
+        var receipts = new HashMap<String, Receipt>();
+        try (var owner = fixture.provider()) {
+            var objects = owner.accessor(location.profile());
+            var files = input.path("files").fields();
+            while (files.hasNext()) {
+                var file = files.next();
+                byte[] bytes = file.getValue().binaryValue();
+                var written = objects.put(location, file.getKey(), new ByteArrayInputStream(bytes),
+                        bytes.length, "application/octet-stream");
+                receipts.put(file.getKey(), new Receipt(location.revisionScopeSha256(),
+                        ROOT + "/" + file.getKey(), written.immutableVersionId(), bytes.length,
+                        Sha256Digests.sha256Hex(bytes)));
+            }
+        }
+        var old = observation(deployment, input, 1, receipts);
+        var next = observation(deployment, input, 2, receipts);
+        var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
+        var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
+        var evidence = registry.externalLanceEvidence();
+        assertThat(registry.loadExternal(old.registration().key())).isEmpty();
+        assertThatThrownBy(() -> evidence.registerObserved(old, location, 1)).hasMessageContaining("budget");
+        assertThat(registry.loadExternal(old.registration().key())).isEmpty();
+        var a = evidence.registerObserved(old, location, BUDGET);
+        assertThat(registry.loadExternal(old.registration().key()).orElseThrow()
+                .sameRegistration(old.registration())).isTrue();
+        assertThat(evidence.registerObserved(old, location, BUDGET)).isEqualTo(a);
+        assertThat(evidence.record(old, location, BUDGET)).isEqualTo(a);
+        evidence.pin(a, first);
+        registry.unregisterExternal(old.registration());
+        assertThat(registry.loadExternal(old.registration().key())).isEmpty();
+        var b = evidence.registerObserved(next, location, BUDGET);
+        assertThat(registry.loadExternal(next.registration().key()).orElseThrow()
+                .sameRegistration(next.registration())).isTrue();
+        evidence.pin(b, second);
+        var reopened = registry(db, deployment).externalLanceEvidence();
+        assertThat(reopened.verifyAvailable(a, first, location, BUDGET).objects()).isEqualTo(old.objects());
+        assertThat(reopened.verifyAvailable(b, second, location, BUDGET).objects()).isEqualTo(next.objects());
+        registry.unregisterExternal(next.registration());
+        reopened.revoke(a, first);
+        reopened.revoke(b, second);
+        assertThat(registry.loadExternal(next.registration().key())).isEmpty();
+        assertThat(fixture.wire().currentObjects()).hasSize(receipts.size());
+    }
+
+    private static JsonNode loadFixture() throws IOException {
+        try (var input = ExternalLanceEvidenceIntegrationTest.class.getResourceAsStream(
+                "/lance/external-observations-14.json")) {
+            return JsonMapperFactory.shared().readTree(input);
+        }
+    }
+
     private void exercise(S3Client s3, URI endpoint) throws Exception {
         var db = MigratedPostgres.create();
         var descriptor = new CatalogDescriptor("external", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE, Map.of(
@@ -86,10 +165,7 @@ class ExternalLanceEvidenceIntegrationTest {
         var location = ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.S3, ROOT,
                 endpoint.toString(), "us-east-1", Map.of("access-key-id", "minioadmin",
                         "secret-access-key", "minioadmin"), Map.of("path-style-access", "true"));
-        JsonNode fixture;
-        try (var input = getClass().getResourceAsStream("/lance/external-observations-14.json")) {
-            fixture = JsonMapperFactory.shared().readTree(input);
-        }
+        JsonNode fixture = loadFixture();
         var receipts = new HashMap<String, Receipt>();
         var files = fixture.path("files").fields();
         while (files.hasNext()) {
