@@ -98,8 +98,10 @@ Arrow Flight after both Iceberg tables advanced. The join returned the historica
 rows. After the query drained and retention elapsed, both source tags were released.
 A Dataset can also publish a single accepted Paimon snapshot on versioned S3 and
 read its historical rows over Flight. Explicit `MATERIALIZED` exports support
-immutable ordinal range reads. Multi-source Paimon Datasets, exact snapshot row
-counts, stable ordering and resumable snapshot cursors remain open. See the
+immutable ordinal range reads. The mixed-format Paimon snapshot-vector path now
+has per-member accepted-publication and retention-owner checks; independent E2E
+acceptance is pending. OSS Paimon Datasets, exact snapshot row counts, stable
+ordering and resumable snapshot cursors remain open. See the
 [Dataset read strategy](../architecture/training-dataset-read-adr.md) and
 [Python reader](clients/python-training.md) for current contracts.
 

@@ -760,6 +760,8 @@ class JdbcQueryStateJournalIntegrationTest {
             executeSql("GRANT USAGE ON SCHEMA public TO " + role);
             executeSql("GRANT SELECT, DELETE ON task_state_journal TO " + role);
             executeSql("GRANT SELECT ON query_state_journal TO " + role);
+            // Retirement reads retention evidence; this fixture must retain only that read privilege.
+            executeSql("GRANT SELECT ON query_evidence_retention TO " + role);
             var restrictedSource = restrictedSource(POSTGRES.getJdbcUrl(), role, password);
             try (var restricted = new JdbcQueryStateJournal(restrictedSource,
                     new StateJournalConfig("JDBC", POSTGRES.getJdbcUrl(), 50, 20, 24, 50_000))) {

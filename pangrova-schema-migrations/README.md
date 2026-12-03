@@ -431,3 +431,8 @@ attempts, and the ordered queue of due versions.
 V241 records verified external Lance registration evidence and independent Dataset
 evidence owners. Existing V161 registrations retain their original metadata.
 Capturing exact provider versions requires an explicit verification after upgrading.
+
+V242 admits accepted versioned-S3 Paimon members into the existing public snapshot
+vector only with original serving-catalog publication evidence and an independent
+active retained owner for each confirmed member. Historical qualification and
+retirement semantics are unchanged.

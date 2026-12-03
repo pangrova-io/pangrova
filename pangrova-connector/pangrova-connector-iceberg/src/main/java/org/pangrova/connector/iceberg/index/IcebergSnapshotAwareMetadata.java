@@ -35,11 +35,26 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
     private final Catalog catalog;
     private final String schemaName;
     private final String tableName;
+    private final Runnable requireOrdinary;
 
     public IcebergSnapshotAwareMetadata(Catalog catalog, String schemaName, String tableName) {
+        this(catalog, schemaName, tableName, () -> {});
+    }
+
+    /**
+     * Creates snapshot metadata scoped to a table and its current ordinary-read admission.
+     *
+     * @param catalog Iceberg catalog
+     * @param schemaName table namespace
+     * @param tableName table name
+     * @param requireOrdinary current table admission check
+     */
+    public IcebergSnapshotAwareMetadata(Catalog catalog, String schemaName, String tableName,
+            Runnable requireOrdinary) {
         this.catalog = catalog;
         this.schemaName = schemaName;
         this.tableName = tableName;
+        this.requireOrdinary = java.util.Objects.requireNonNull(requireOrdinary);
     }
 
     @Override
@@ -185,6 +200,7 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
     }
 
     private Table loadTable() {
+        requireOrdinary.run();
         return catalog.loadTable(TableIdentifier.of(schemaName, tableName));
     }
 }

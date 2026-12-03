@@ -26,6 +26,43 @@ public interface ManagedSourceCatalog {
         return Optional.empty();
     }
 
+    /** Records an exact Dataset owner without mutating SDK metadata or granting object deletion. */
+    default void pinIcebergRetainedOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Iceberg accepted-publication holds are unsupported");
+    }
+
+    /** Checks both the immutable accepted membership and the original active owner. */
+    default void validateIcebergRetainedOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+        throw new UnsupportedOperationException("Iceberg accepted-publication holds are unsupported");
+    }
+
+    /**
+     * Retires the exact original publication owner without consulting a mutable head.
+     * Empty means no accepted publication of this original table; false means release is unproved.
+     * Only an acquired recorded owner can prove retirement; an unrecorded uncertain attempt may be tombstoned
+     * without proving that a historic ordinary SDK tag was absent.
+     */
+    default Optional<Boolean> retireIcebergRetainedOwner(SourceTableKey key, long snapshot,
+            org.pangrova.connector.api.metadata.table.TableIdentity table,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner, boolean uncertain) {
+        return Optional.empty();
+    }
+
+    /**
+     * Connector-internal, table-scoped capability classification. It neither selects a tenant's
+     * data nor grants publication or mutation authority.
+     */
+    default boolean hasReceiptBackedIcebergPublication(SchemaTableName table) {
+        throw new UnsupportedOperationException("Catalog cannot classify an Iceberg table publication");
+    }
+
+    /** Serializes an already-authorized ordinary SDK metadata mutation with receipt-backed enrollment. */
+    default <T> T runOrdinaryIcebergMutation(SchemaTableName table, java.util.function.Supplier<T> mutation) {
+        throw new UnsupportedOperationException("Catalog cannot fence an ordinary Iceberg mutation");
+    }
+
     /** Serializes an SDK rewrite with the first receipt-backed publication of this physical table. */
     default <T> T runIcebergRewrite(SourceTableKey key, java.util.function.Supplier<T> rewrite) {
         return runIcebergRewrite(key, rewrite, snapshot -> {
