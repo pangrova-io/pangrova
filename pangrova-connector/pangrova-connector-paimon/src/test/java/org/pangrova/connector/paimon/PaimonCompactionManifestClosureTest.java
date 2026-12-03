@@ -5,6 +5,7 @@ import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.Path;
@@ -69,6 +70,15 @@ class PaimonCompactionManifestClosureTest {
             assertThat(current.id()).isNotEqualTo(parent.id());
 
             var selected = PaimonManifestClosure.inspectCompactionSelection(table, current, io, budget, () -> {});
+            var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, () -> {});
+            assertThat(delta.removed()).hasSize(3);
+            assertThat(delta.produced()).hasSize(1);
+            assertThat(delta.rows()).isEqualTo(3);
+            assertThat(delta.inputBytes()).isEqualTo(delta.removed().stream()
+                    .mapToLong(PaimonManifestClosure.DataFile::bytes).sum());
+            assertThat(delta.outputBytes()).isEqualTo(delta.produced().get(0).bytes());
+            assertThat(delta.produced().get(0).alignedObjects()).extracting(CatalogObjectMembership.Required::uri)
+                    .anyMatch(path -> path.endsWith(".index"));
             var sdkLive = new HashSet<String>();
             var sdkObjects = new HashSet<String>();
             for (var split : table.newSnapshotReader().withSnapshot(current).read().dataSplits()) {
@@ -101,10 +111,63 @@ class PaimonCompactionManifestClosureTest {
         }
     }
 
+    @Test
+    void partialSdkCompactionConservesTheRewrittenLayoutAndLeavesAnotherPartitionUnchanged() throws Exception {
+        var io = new LocalFileIO();
+        var budget = new PaimonManifestClosure.Budget(16_000_000, 100, 2_000, 2_000, 200_000);
+        try (var catalog = new FileSystemCatalog(io, new Path(directory.resolve("partitioned").toString()))) {
+            catalog.createDatabase("db", true);
+            var id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("region", DataTypes.STRING()).partitionKeys("region")
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("manifest.merge-min-count", "1000")
+                    .option("file-index.bloom-filter.columns", "id")
+                    .option("file-index.in-manifest-threshold", "0 b").build(), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            append(table, GenericRow.of(10L, BinaryString.fromString("east")));
+            append(table, GenericRow.of(20L, BinaryString.fromString("east")));
+            append(table, GenericRow.of(30L, BinaryString.fromString("west")));
+            var parent = table.snapshotManager().latestSnapshot();
+            var original = PaimonManifestClosure.inspectAppendSelection(table, parent, io, budget);
+            var east = table.newReadBuilder().newScan().plan().splits().stream().map(DataSplit.class::cast)
+                    .filter(split -> split.partition().getString(0).toString().equals("east")).toList();
+            var partition = east.get(0).partition().copy();
+            var files = east.stream().flatMap(split -> split.dataFiles().stream()).toList();
+            assertThat(files).hasSize(2);
+            String owner = table.coreOptions().createCommitUser();
+            try (var spill = new IOManagerImpl(directory.resolve("partitioned-spill").toString());
+                 var writer = table.newWrite(owner);
+                 var commit = table.newCommit(owner)) {
+                writer.withIOManager(spill);
+                var task = new AppendCompactTask(partition, files);
+                commit.commit(List.of(task.doCompact(table, (BaseAppendFileStoreWrite) writer.getWrite())));
+            }
+            table.snapshotManager().invalidateCache();
+            var current = table.snapshotManager().latestSnapshot();
+            var selected = PaimonManifestClosure.inspectCompactionSelection(table, current, io, budget, () -> {});
+            var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, () -> {});
+            assertThat(delta.removed()).hasSize(2).allMatch(file -> file.partition().equals(partition));
+            assertThat(delta.produced()).hasSize(1).allMatch(file -> file.partition().equals(partition));
+            assertThat(delta.rows()).isEqualTo(2);
+            var untouched = original.dataFiles().values().stream()
+                    .filter(file -> !file.partition().equals(partition)).findFirst().orElseThrow();
+            assertThat(selected.dataFiles().get(untouched.uri())).isEqualTo(untouched);
+            assertThat(delta.removed()).noneMatch(file -> file.uri().equals(untouched.uri()));
+            assertThat(untouched.alignedObjects()).extracting(CatalogObjectMembership.Required::uri)
+                    .anyMatch(path -> path.endsWith(".index"));
+            assertThat(selected.objects()).containsAll(untouched.alignedObjects());
+        }
+    }
+
     private static void append(FileStoreTable table, long value) throws Exception {
+        append(table, GenericRow.of(value));
+    }
+
+    private static void append(FileStoreTable table, GenericRow row) throws Exception {
         var builder = table.newBatchWriteBuilder();
         try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
-            writer.write(GenericRow.of(value));
+            writer.write(row);
             commit.withOperation(Snapshot.Operation.WRITE);
             commit.commit(writer.prepareCommit());
         }

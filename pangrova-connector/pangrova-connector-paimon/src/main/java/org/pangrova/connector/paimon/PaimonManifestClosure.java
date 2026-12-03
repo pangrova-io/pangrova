@@ -103,7 +103,12 @@ final class PaimonManifestClosure {
     }
 
     /** The primary data-file subset comes from SDK manifest entries, not filename conventions. */
-    record DataFile(String uri, long bytes, long rows, long schemaId, BinaryRow partition) {}
+    record DataFile(String uri, long bytes, long rows, long schemaId, BinaryRow partition,
+            int bucket, int totalBuckets, List<CatalogObjectMembership.Required> alignedObjects) {
+        DataFile {
+            alignedObjects = List.copyOf(alignedObjects);
+        }
+    }
 
     record Selection(List<CatalogObjectMembership.Required> objects, Map<String, DataFile> dataFiles) {
         Selection {
@@ -279,14 +284,17 @@ final class PaimonManifestClosure {
         // The official SDK resolves primary files and aligned sidecars.
         var members = file.collectFiles(layout);
         if (members.isEmpty() || !members.get(0).equals(layout.toPath(file))) throw unsupported();
+        var aligned = new java.util.ArrayList<CatalogObjectMembership.Required>(members.size());
         for (int i = 0; i < members.size(); i++) {
-            if (!add(members.get(i), i == 0 ? file.fileSize() : -1)) {
+            var path = members.get(i);
+            if (!add(path, i == 0 ? file.fileSize() : -1)) {
                 throw new IllegalArgumentException("Repeated Paimon " + kind.label + " file or sidecar");
             }
+            aligned.add(selected.get(path.toString()));
         }
         String primary = members.get(0).toString();
         dataFiles.put(primary, new DataFile(primary, file.fileSize(), file.rowCount(), file.schemaId(),
-                entry.partition().copy()));
+                entry.partition().copy(), entry.bucket(), entry.totalBuckets(), aligned));
     }
 
     private org.apache.paimon.io.DataFilePathFactory requireFile(ManifestEntry entry) {
