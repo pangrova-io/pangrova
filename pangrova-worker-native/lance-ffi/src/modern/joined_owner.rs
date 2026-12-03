@@ -176,9 +176,9 @@ impl JoinedReadTask {
 }
 
 
-#[cfg(all(test, feature = "native-owner-fixtures"))]
-#[path = "../../sdk-tests/modern-catalog/src/joined_owner/native_callback.rs"]
-mod native_callback;
+#[cfg(feature = "snapshot-reader")]
+#[path = "native_owner.rs"]
+pub(crate) mod native_owner;
 
 /// One original selected object under the shared task latch, not a producer
 /// or constructor for a catalog receipt. Only actual HEAD supplies ObjectMeta.
