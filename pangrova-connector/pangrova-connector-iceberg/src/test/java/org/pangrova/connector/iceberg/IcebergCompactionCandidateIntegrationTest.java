@@ -140,6 +140,15 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                 assertThat(candidate.evidence().selected()).extracting(CatalogObjectMembership.Required::uri)
                         .contains(candidate.metadataUri()).doesNotContain(baseUri);
                 assertThat(candidate.evidence().membershipDigest()).matches("[0-9a-f]{64}");
+                var terminal = candidate.terminalEvidence();
+                assertThat(terminal.runId()).isEqualTo(run.runId());
+                assertThat(terminal.fingerprint()).isEqualTo(plan.fingerprint());
+                assertThat(terminal.parentFingerprint()).isEqualTo(admission.parent().plan().fingerprint());
+                assertThat(terminal.snapshotId()).isEqualTo(candidate.evidence().snapshotId());
+                assertThat(terminal.sequence()).isEqualTo(candidate.evidence().sequence());
+                assertThat(terminal.membershipDigest()).isEqualTo(candidate.evidence().membershipDigest());
+                assertThat(terminal.terminalDetails()).containsEntry(
+                        "iceberg_compaction_fingerprint", plan.fingerprint());
                 var versions = storage.listObjectVersions(r -> r.bucket(BUCKET)).versions();
                 try (var io = open(plan.executionId(), scope, location, ledger, candidate.inventory())) {
                     var wrong = new ConnectorMaintenanceRun(run.tableId(), UUID.randomUUID(), "holder", 3,
@@ -149,6 +158,9 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                             .hasMessageContaining("different maintenance run");
                     assertThat(IcebergCompactionCandidate.stage(admission, io)).contains(candidate);
                     var next = IcebergPublicationMetadata.read(io, candidate.metadataUri());
+                    assertThat(terminal.versionAfter()).isEqualTo(IcebergReadBinder.currentVersion(next).token());
+                    assertThat(terminal.terminalDetails()).containsEntry("iceberg_version_after",
+                            IcebergReadBinder.currentVersion(next).token());
                     var table = new BaseTable(new StaticTableOperations(next, io), "lake.db.items");
                     try (var tasks = table.newScan().planFiles()) {
                         assertThat(tasks).hasSize(2).allSatisfy(task -> {

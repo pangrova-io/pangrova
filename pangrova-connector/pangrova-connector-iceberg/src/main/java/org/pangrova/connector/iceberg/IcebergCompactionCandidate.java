@@ -10,6 +10,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
 import org.pangrova.common.crypto.Sha256Digests;
 
@@ -20,7 +21,8 @@ import java.util.Optional;
 /** Stages a private SDK REPLACE using only the original parent and the admitted run's reserved FileIO. */
 final class IcebergCompactionCandidate {
     record Candidate(String parentUri, String metadataUri, IcebergCatalogPublication.Evidence evidence,
-            Map<String, CatalogObjectMembership.Receipt> inventory, CompactionSummary summary) {
+            Map<String, CatalogObjectMembership.Receipt> inventory, CompactionSummary summary,
+            IcebergCompactionTerminalEvidence terminalEvidence) {
         Candidate {
             inventory = Map.copyOf(inventory);
         }
@@ -57,8 +59,10 @@ final class IcebergCompactionCandidate {
             throw new IllegalStateException("Iceberg compaction result differs from exact snapshot accounting");
         }
         var inventory = io.freeze();
-        return Optional.of(new Candidate(parentUri, candidateUri,
-                IcebergPublicationProof.evidence(plan, candidate, selected, inventory), inventory, summary));
+        var evidence = IcebergPublicationProof.evidence(plan, candidate, selected, inventory);
+        var terminalEvidence = IcebergCompactionTerminalEvidence.fromCandidate(admission, evidence,
+                IcebergReadBinder.currentVersion(candidate).token());
+        return Optional.of(new Candidate(parentUri, candidateUri, evidence, inventory, summary, terminalEvidence));
     }
 
     private static TableMetadata verifyOriginal(IcebergCompactionAdmission admission,

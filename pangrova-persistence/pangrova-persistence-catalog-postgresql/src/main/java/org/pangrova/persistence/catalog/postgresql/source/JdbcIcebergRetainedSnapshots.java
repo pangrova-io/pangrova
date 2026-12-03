@@ -156,12 +156,12 @@ public final class JdbcIcebergRetainedSnapshots {
         }
         JdbcWriteCommitObjectAuthority.requireManagedTable(c, plan);
         var accepted = JdbcIcebergCatalogPublication.accepted(c, plan.fingerprint());
-        if (accepted == null || accepted.outcome().publishedVersion() != snapshot) {
+        if (accepted == null || accepted.snapshot() != snapshot) {
             throw new IllegalStateException("Iceberg snapshot has no matching committed publication receipt");
         }
         var inventory = new JdbcIcebergCatalogPublication.Inventory(plan);
         JdbcIcebergCatalogPublication.loadRetained(c, plan, accepted, inventory);
         return new IcebergCatalogPublication.Retained(plan, accepted.uri(), snapshot, accepted.sequence(),
-                java.util.HexFormat.of().formatHex(accepted.outcome().manifestSha256()), inventory.receipts());
+                accepted.membershipDigest(), inventory.receipts());
     }
 }
