@@ -3,7 +3,7 @@ name = "pangrova-lance-modern-catalog-proof"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Independent exact modern Lance 14 catalog authority and Object Store 0.14 adapter qualification"
+description = "Independent exact modern Lance 15 catalog authority and Object Store 0.14 adapter qualification"
 
 [features]
 default = ["transport"]
@@ -14,6 +14,7 @@ physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zs
 lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures", "arrow-fence"]
 native-owner-fixtures = ["catalog"]
+transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
 catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
 
 [dependencies]
@@ -22,22 +23,23 @@ bytes = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
-lance-table = { version = "=14.0.3", optional = true }
-lance-io = { version = "=14.0.3", default-features = false, optional = true }
-lance-core = { version = "=14.0.3", optional = true }
-lance-file = { version = "=14.0.3", optional = true }
-lance-encoding = { version = "=14.0.3", optional = true }
-arrow-array = { version = "=58.4.0", features = ["ffi"], optional = true }
-arrow-schema = { version = "=58.4.0", features = ["ffi"], optional = true }
-arrow-ipc = { version = "=58.4.0", optional = true }
-arrow-select = { version = "=58.4.0", optional = true }
-roaring = { version = "=0.11.4", optional = true }
+lance-table = { version = "=15.0.0", optional = true }
+lance-io = { version = "=15.0.0", default-features = false, optional = true }
+lance-core = { version = "=15.0.0", optional = true }
+lance-file = { version = "=15.0.0", optional = true }
+lance-encoding = { version = "=15.0.0", optional = true }
+arrow-array = { version = "=59.3.3", features = ["ffi"], optional = true }
+arrow-schema = { version = "=59.3.3", features = ["ffi"], optional = true }
+arrow-ipc = { version = "=59.3.3", optional = true }
+arrow-select = { version = "=59.3.3", optional = true }
+roaring = { version = "=0.11.5", optional = true }
 pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 async-trait = { version = "0.1", optional = true }
-url = { version = "=2.5.8", optional = true }
+url = { version = "=2.5.9", optional = true }
 chrono = { version = "=0.4.45", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
+prost = { version = "=0.14.6", optional = true }
 
 [profile.dev]
 debug = 0

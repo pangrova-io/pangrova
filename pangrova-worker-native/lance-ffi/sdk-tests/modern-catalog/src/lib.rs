@@ -41,13 +41,19 @@ mod row_visibility;
 mod schema_projection;
 
 #[cfg(feature = "arrow-fence")]
-#[path = "../../../src/semantic_schema.rs"]
-mod semantic_schema;
+#[path = "../../../src/semantic_schema_digest.rs"]
+mod semantic_schema_digest;
 #[cfg(feature = "arrow-fence")]
-mod arrow_fence_tests;
+#[path = "../../../src/semantic_schema_v3.rs"]
+mod semantic_schema_v3;
+#[cfg(feature = "arrow-fence")]
+mod arrow_fence_v3_tests;
 #[cfg(feature = "arrow-fence")]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;
 #[cfg(feature = "schema-fixtures")]
 #[path = "../../../src/modern_read.rs"]
 mod modern_read;
+
+#[cfg(feature = "transaction-compatibility")]
+mod transaction_compatibility;

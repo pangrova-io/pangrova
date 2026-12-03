@@ -4,6 +4,8 @@ use std::{ops::Range, sync::Arc};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
+#[cfg(feature = "schema-fixtures")]
+use arrow_schema::SchemaRef;
 use futures::StreamExt;
 use lance_core::{cache::LanceCache, datatypes::Schema, Error, Result};
 use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
@@ -298,7 +300,10 @@ pub(crate) async fn read_accepted_projection(
 pub(crate) async fn read_accepted_indices(
     reader: &FileReader,
     offsets: &[u32],
-) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>> {
+) -> Result<(
+    SchemaRef,
+    futures::stream::BoxStream<'static, Result<RecordBatch>>,
+)> {
     if offsets.is_empty()
         || offsets.len() > 4096
         || offsets.windows(2).any(|pair| pair[0] >= pair[1])
@@ -318,9 +323,13 @@ pub(crate) async fn read_accepted_indices(
             FilterExpression::no_filter(),
         )
         .await?;
-    Ok(stream
-        .map(|result| result.map_err(|error| Error::invalid_input(error.to_string())))
-        .boxed())
+    let schema = stream.schema();
+    Ok((
+        schema,
+        stream
+            .map(|result| result.map_err(|error| Error::invalid_input(error.to_string())))
+            .boxed(),
+    ))
 }
 
 /// Exact old-format writer selection, not release-policy Stable/Next. In this

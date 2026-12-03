@@ -11,9 +11,9 @@
 //!
 //! This module is linked by the independent modern SDK cohort. The pinned
 //! production 0.20 SDK does not yet admit V2 identities or semantic Blob reads.
-use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::Schema;
-use sha2::{Digest, Sha256};
+
+use crate::semantic_schema_digest::digest;
 
 // The bytes and encoding are versioned together. Never change them in place.
 const DOMAIN: &[u8] = b"pangrova.lance.semantic-schema.v2\0";
@@ -26,15 +26,7 @@ impl SemanticSchemaIdentity {
     /// Compute the identity of an already validated, bounded Arrow schema.
     /// This is an identity codec, not a format-admission or ownership check.
     pub(crate) fn from_arrow(schema: &Schema) -> Self {
-        let message = IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
-            schema,
-            &mut DictionaryTracker::new(false),
-            &IpcWriteOptions::default(),
-        );
-        let mut digest = Sha256::new();
-        digest.update(DOMAIN);
-        digest.update(&message.ipc_message);
-        Self(digest.finalize().into())
+        Self(digest(schema, DOMAIN))
     }
 
     /// Decode bytes only after the enclosing authority explicitly declares V2.

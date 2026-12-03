@@ -58,8 +58,13 @@ async fn open(input: SnapshotReadInput) -> Result<SnapshotReadSession> {
 }
 fn import(pair: ExportedBatch) -> RecordBatch {
     let (array, schema) = pair;
+    // Import the actual C Data schema before the array representation loses
+    // its root metadata. Field identity remains exact in both representations.
+    let declared = Arc::new(Schema::try_from(&schema).unwrap());
     let data = unsafe { ffi::from_ffi(array, &schema) }.unwrap();
-    RecordBatch::from(StructArray::from(data))
+    let batch = RecordBatch::from(StructArray::from(data));
+    assert_eq!(batch.schema().fields(), declared.fields());
+    batch.with_schema(declared).unwrap()
 }
 fn scalar(array: &dyn Array, row: usize) -> Value {
     if array.is_null(row) {
@@ -440,6 +445,131 @@ fn native_managed_membership_uses_actual_prepared_manifest_path_tag_and_frozen_b
             schema_sha256: legacy_sha,
         };
         assert!(open(wrong).await.is_err());
+    });
+}
+
+#[test]
+fn native_private_semantic_membership_reads_actual_blob_snapshot() {
+    runtime().block_on(async {
+        use lance_table::io::commit::write_manifest_file_to_path;
+        let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
+        let doc: Value =
+            serde_json::from_slice(&std::fs::read(root.join("blob-fixtures.json")).unwrap())
+                .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let fixture = doc
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|fixture| fixture["label"] == "managed-before")
+            .unwrap();
+        let blob_first: Value =
+            serde_json::from_slice(&std::fs::read(root.join("blob-first-fixture.json")).unwrap())
+                .unwrap();
+        for fixture in [fixture, &blob_first] {
+            let (mut actual, _, _) = load_fixture_scope(&root, fixture, &store).await;
+            let identity = SemanticSchemaIdentityV3::from_arrow(&Schema::from(&actual.schema));
+            let id = format!(
+                "{:x}",
+                Sha256::digest(fixture["label"].as_str().unwrap().as_bytes())
+            );
+            let mut accepted = input(&root, fixture, &store).await;
+            let path = accepted
+                .dataset_root
+                .clone()
+                .join("_pangrova")
+                .join("prepared")
+                .join(format!("{id}.manifest"));
+            // Preserve the original SDK schema, fragments, and exact object
+            // inventory; serialize the accepted intent-tagged manifest using the
+            // official SDK in an isolated store, not an external catalog publish.
+            actual.tag = Some(id.clone());
+            let sdk = LanceStore::memory();
+            write_manifest_file_to_path(&sdk, &mut actual, None, &path, None)
+                .await
+                .unwrap();
+            let receipt = observe(sdk.inner.as_ref(), &path, None).await.unwrap();
+            let exact =
+                ExactObject::new(sdk.inner.clone(), receipt, METADATA_BUDGET as usize).unwrap();
+            let mut stream = exact.stream_range(0..exact.size(), 4096).await.unwrap();
+            let mut digest = Sha256::new();
+            while let Some(chunk) = stream.try_next().await.unwrap() {
+                digest.update(chunk);
+            }
+            let sha: [u8; 32] = digest.finalize().into();
+            accepted.manifest_sha256 = sha;
+            accepted.manifest = exact.clone();
+            accepted.membership = ReadMembership::CatalogV3 {
+                id: id.clone(),
+                schema_identity: identity,
+            };
+            let mut mismatched = input(&root, fixture, &store).await;
+            mismatched.manifest_sha256 = sha;
+            mismatched.manifest = exact;
+            mismatched.membership = ReadMembership::CatalogV3 {
+                id,
+                schema_identity: SemanticSchemaIdentityV3::from_digest([0; 32]),
+            };
+            assert!(open(mismatched).await.is_err());
+
+            let session = open(accepted).await.unwrap();
+            assert!(identity.matches(&session.schema()));
+            let fragment = &fixture["files"][0];
+            let partition_id = number(&fragment["fragment"]);
+            let physical_rows = number(&fragment["rows"]);
+            let rows = fixture["rows"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .filter(|row| number(&row["address"]) >> 32 == partition_id)
+                .min_by_key(|row| number(&row["address"]))
+                .unwrap();
+            assert!(session
+                .partition(partition_id, physical_rows, sha, identity.digest())
+                .is_err());
+            let mut reader = session
+                .partition_v3(partition_id, physical_rows, sha, identity)
+                .unwrap();
+            assert!(reader.set_projection(&["payload"]).is_err());
+            reader.set_projection(&["key", ROW_POSITION]).unwrap();
+            let batch = import(reader.next(1).await.unwrap().unwrap());
+            assert!(!session.schema().metadata().is_empty());
+            assert_eq!(batch.schema().metadata(), session.schema().metadata());
+            assert_eq!(
+                batch.schema().field(0),
+                session.schema().field_with_name("key").unwrap()
+            );
+            assert_eq!(scalar(batch.column(0).as_ref(), 0), row["key"]);
+            assert_eq!(
+                scalar(batch.column(1).as_ref(), 0),
+                json!(number(&row["address"]) & u64::from(u32::MAX))
+            );
+
+            let mut owned = 0;
+            for row in rows.iter().filter(|row| {
+                !row["descriptor"].is_null()
+                    && number(&row["descriptor"]["kind"]) != 3
+                    && number(&row["size"]) > 0
+            }) {
+                let blob = session
+                    .blob(number(&row["row_id"]), "payload")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(blob.size(), number(&row["size"]));
+                let mut stream = blob.stream_range(0..blob.size(), 17).await.unwrap();
+                let mut digest = Sha256::new();
+                let mut bytes = 0;
+                while let Some(chunk) = stream.try_next().await.unwrap() {
+                    assert!(chunk.len() <= 17);
+                    bytes += chunk.len() as u64;
+                    digest.update(chunk);
+                }
+                assert_eq!(bytes, blob.size());
+                assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&row["sha256"]));
+                owned += 1;
+            }
+            assert_eq!(owned, 4);
+        }
     });
 }
 

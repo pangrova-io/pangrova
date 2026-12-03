@@ -30,7 +30,8 @@ use crate::{
     row_lineage::{
         require_readable_fragments, PartitionVisibility, StableRowScope, MAX_PARTITION_ROWS,
     },
-    schema_projection::{select_schema, OpenedFragmentProjection},
+    schema_projection::{select_schema, OpenedFragmentProjection, ProjectionSchemaContract},
+    semantic_schema_v3::SemanticSchemaIdentityV3,
 };
 
 const PAGE_ROWS: usize = 4096;
@@ -56,6 +57,13 @@ pub(crate) struct AuthorizedBase {
 pub(crate) enum ReadMembership {
     /// Exact existing Pangrova accepted source membership path and intent tag.
     CatalogV1 { id: String, schema_sha256: [u8; 32] },
+    /// Private official Lance15 semantic schema contract. The caller must already possess the
+    /// accepted manifest and exact object inventory; no public catalog or ABI
+    /// creates this variant yet.
+    CatalogV3 {
+        id: String,
+        schema_identity: SemanticSchemaIdentityV3,
+    },
     /// Official SDK historical compatibility fixture, never public admission.
     #[cfg(test)]
     SdkFixture(String),
@@ -64,7 +72,7 @@ pub(crate) enum ReadMembership {
 impl ReadMembership {
     fn id(&self) -> &str {
         match self {
-            Self::CatalogV1 { id, .. } => id,
+            Self::CatalogV1 { id, .. } | Self::CatalogV3 { id, .. } => id,
             #[cfg(test)]
             Self::SdkFixture(id) => id,
         }
@@ -72,7 +80,7 @@ impl ReadMembership {
 
     fn require_path(&self, dataset_root: &Path, manifest_path: &Path) -> Result<()> {
         match self {
-            Self::CatalogV1 { id, .. } => {
+            Self::CatalogV1 { id, .. } | Self::CatalogV3 { id, .. } => {
                 if id.len() != 64
                     || !id
                         .bytes()
@@ -102,19 +110,41 @@ impl ReadMembership {
     }
 
     fn require_manifest(&self, manifest: &Manifest) -> Result<()> {
-        if let Self::CatalogV1 { id, schema_sha256 } = self {
-            if manifest.tag.as_ref() != Some(id) {
-                return Err(invalid(
-                    "Manifest intent tag differs from accepted membership",
-                ));
+        match self {
+            Self::CatalogV1 { id, .. } | Self::CatalogV3 { id, .. } => {
+                if manifest.tag.as_ref() != Some(id) {
+                    return Err(invalid(
+                        "Manifest intent tag differs from accepted membership",
+                    ));
+                }
             }
-            // Existing V1 catalog membership also freezes the legacy ordinary
-            // schema. The exact manifest hash is not permission to smuggle a
-            // semantic Blob layout through that metadata-blind schema digest.
-            let schema = Schema::from(&manifest.schema);
-            if legacy_digest(&schema)? != *schema_sha256 {
-                return Err(invalid("Accepted membership legacy schema fence differs"));
+            #[cfg(test)]
+            Self::SdkFixture(_) => return Ok(()),
+        }
+        match self {
+            Self::CatalogV1 { schema_sha256, .. } => {
+                // Existing V1 membership freezes the legacy ordinary schema.
+                // Its metadata-free digest is never a semantic Blob identity.
+                let schema = Schema::from(&manifest.schema);
+                if legacy_digest(&schema)? != *schema_sha256 {
+                    return Err(invalid("Accepted membership legacy schema fence differs"));
+                }
             }
+            Self::CatalogV3 {
+                schema_identity, ..
+            } => {
+                // Validate the actual format schema before converting it. The
+                // manifest bytes and accepted base/receipt inventory remain
+                // independently checked by SnapshotReadSession::open.
+                manifest.schema.validate()?;
+                if !schema_identity.matches(&Schema::from(&manifest.schema)) {
+                    return Err(invalid(
+                        "Accepted membership semantic schema identity differs",
+                    ));
+                }
+            }
+            #[cfg(test)]
+            Self::SdkFixture(_) => {}
         }
         Ok(())
     }
@@ -139,7 +169,7 @@ pub(crate) struct SnapshotReadSession {
     objects: AcceptedObjects,
     stable_rows: OnceCell<StableRowScope>,
     row_budget: u64,
-    membership: String,
+    membership: ReadMembership,
     manifest_sha256: [u8; 32],
     metadata_budget: u64,
     decoded_budget: usize,
@@ -243,7 +273,7 @@ impl SnapshotReadSession {
             objects,
             stable_rows: OnceCell::new(),
             row_budget,
-            membership: input.membership.id().to_owned(),
+            membership: input.membership,
             manifest_sha256: hash,
             metadata_budget,
             decoded_budget,
@@ -261,11 +291,53 @@ impl SnapshotReadSession {
         manifest_sha256: [u8; 32],
         schema_sha256: [u8; 32],
     ) -> Result<PartitionReader<'_>> {
-        let schema = self.schema();
-        if manifest_sha256 != self.manifest_sha256 || legacy_digest(&schema)? != schema_sha256 {
+        if matches!(&self.membership, ReadMembership::CatalogV3 { .. }) {
+            return Err(invalid(
+                "V3 membership requires a semantic read-unit identity",
+            ));
+        }
+        if manifest_sha256 != self.manifest_sha256
+            || legacy_digest(&self.schema())? != schema_sha256
+        {
             return Err(invalid(
                 "Read unit differs from the accepted manifest or historical schema fence",
             ));
+        }
+        self.partition_for_manifest(partition_id, physical_rows, manifest_sha256)
+    }
+
+    /// Private modern read unit. An accepted V3 session and its exact typed
+    /// identity must agree before selecting a physical fragment. ABI14 remains
+    /// a separate V1 entry point; it does not acquire a semantic fallback.
+    pub(crate) fn partition_v3(
+        &self,
+        partition_id: u64,
+        physical_rows: u64,
+        manifest_sha256: [u8; 32],
+        schema_identity: SemanticSchemaIdentityV3,
+    ) -> Result<PartitionReader<'_>> {
+        match &self.membership {
+            ReadMembership::CatalogV3 {
+                schema_identity: accepted,
+                ..
+            } if *accepted == schema_identity => {}
+            _ => {
+                return Err(invalid(
+                    "Read unit differs from its accepted semantic identity",
+                ))
+            }
+        }
+        self.partition_for_manifest(partition_id, physical_rows, manifest_sha256)
+    }
+
+    fn partition_for_manifest(
+        &self,
+        partition_id: u64,
+        physical_rows: u64,
+        manifest_sha256: [u8; 32],
+    ) -> Result<PartitionReader<'_>> {
+        if manifest_sha256 != self.manifest_sha256 {
+            return Err(invalid("Read unit differs from the accepted manifest"));
         }
         let fragment = self
             .manifest
@@ -310,7 +382,7 @@ impl SnapshotReadSession {
             .stable_rows
             .get_or_try_init(|| {
                 StableRowScope::from_manifest(
-                    self.membership.clone(),
+                    self.membership.id().to_owned(),
                     &self.manifest,
                     &self.objects,
                     self.row_budget,
@@ -329,7 +401,7 @@ impl SnapshotReadSession {
             self.metadata_budget,
         )
         .await?;
-        let mut batches = read_accepted_indices(&reader, &[address.row_offset()]).await?;
+        let (_, mut batches) = read_accepted_indices(&reader, &[address.row_offset()]).await?;
         let batch = batches
             .try_next()
             .await?
@@ -375,7 +447,7 @@ impl SnapshotReadSession {
         };
         blob_descriptor::resolve_from_file(
             &self.objects,
-            &self.membership,
+            self.membership.id(),
             &row,
             &location,
             &descriptor,
@@ -505,6 +577,12 @@ impl PartitionReader<'_> {
             None
         } else {
             let selected = select_schema(&self.session.manifest, &ordinary)?;
+            let contract = match &self.session.membership {
+                ReadMembership::CatalogV3 {
+                    schema_identity, ..
+                } => ProjectionSchemaContract::SemanticV3(*schema_identity),
+                _ => ProjectionSchemaContract::Ordinary,
+            };
             Some(
                 OpenedFragmentProjection::open(
                     &self.session.manifest,
@@ -512,6 +590,7 @@ impl PartitionReader<'_> {
                     self.fragment,
                     &selected,
                     &self.metadata,
+                    contract,
                 )
                 .await?,
             )
@@ -616,7 +695,19 @@ impl PartitionReader<'_> {
                 "Exact partition output violates row or decoded byte bound",
             ));
         }
-        let exported = self.progress.emit(output).map_err(invalid)?;
+        // The shared emitter builds its C Data array from a StructArray,
+        // whose root has no table-level metadata. Preserve the independently
+        // accepted semantic V3 schema explicitly; do not change the existing
+        // V1 emitter or its array ownership and release behavior.
+        let semantic = if matches!(self.session.membership, ReadMembership::CatalogV3 { .. }) {
+            Some(arrow_schema::ffi::FFI_ArrowSchema::try_from(
+                output.schema().as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let (array, schema) = self.progress.emit(output).map_err(invalid)?;
+        let exported = (array, semantic.unwrap_or(schema));
         self.next_offset = page.next_offset();
         Ok(Some(exported))
     }

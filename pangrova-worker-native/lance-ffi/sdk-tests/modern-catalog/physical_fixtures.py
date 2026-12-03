@@ -141,6 +141,16 @@ def modern(root: Path) -> None:
     (root / "blob-fixtures.json").write_text(json.dumps(snapshots, indent=2) + "\n")
     print(json.dumps({"sdk": version("pylance"), "snapshots": [snapshot["label"] for snapshot in snapshots]}))
 
+    # Keep the existing four-snapshot corpus unchanged. This independent
+    # layout puts the Blob before the ordinary key to prove the official raw
+    # footer descriptor children do not shift physical column selection.
+    blob_first = lance.write_dataset(
+        make_blob_table(values, managed=True).select(["payload", "key"]),
+        root / "managed-blob-first", max_rows_per_file=2, **common,
+    )
+    snapshot("managed-blob-first", blob_first, "managed-blob-first", {})
+    (root / "blob-first-fixture.json").write_text(json.dumps(snapshots[-1], indent=2) + "\n")
+
 
 def verify_reverse(root: Path) -> None:
     assert version("pylance") == "0.20.0" and pa.__version__ == "20.0.0"

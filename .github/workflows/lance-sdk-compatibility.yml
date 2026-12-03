@@ -1,0 +1,42 @@
+name: Lance SDK compatibility
+
+on:
+  pull_request:
+    paths:
+      - 'pangrova-worker-native/lance-ffi/**'
+      - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
+      - '.github/workflows/lance-sdk-compatibility.yml'
+  push:
+    branches: [main, develop]
+    paths:
+      - 'pangrova-worker-native/lance-ffi/**'
+      - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
+      - '.github/workflows/lance-sdk-compatibility.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  official-sdk:
+    name: Official SDK compatibility and historical fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify repository-pinned Rust toolchain
+        working-directory: pangrova-worker-native/lance-ffi
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
+          echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
+      - name: Run genuine released SDK compatibility corpus
+        run: bash pangrova-worker-native/lance-ffi/sdk-tests/run-modern-compatibility.sh "$RUNNER_TEMP/lance-sdk-compatibility"

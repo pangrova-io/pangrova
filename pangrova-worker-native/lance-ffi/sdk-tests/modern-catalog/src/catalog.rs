@@ -86,6 +86,9 @@ impl AcceptedManifest {
             // memory store naturally has a different ETag from the provider.
             e_tag: None,
             identity: Some(self.membership_id.clone()),
+            // The accepted catalog receipt does not claim a provider write
+            // timestamp; never substitute the manifest's logical commit time.
+            last_modified: None,
         }
     }
 
@@ -170,6 +173,16 @@ impl CommitHandler for AcceptedCatalogResolver {
     ) -> Result<bool> {
         self.require_base(base)?;
         Ok(version == self.accepted.version && naming == self.accepted.naming)
+    }
+    async fn is_manifest_path_authoritative(
+        &self,
+        base: &Path,
+        version: u64,
+        path: &Path,
+        _: &dyn ObjectStore,
+    ) -> Result<bool> {
+        self.require_base(base)?;
+        Ok(version == self.accepted.version && path == &self.accepted.manifest_path())
     }
     fn list_detached_manifest_locations<'a>(
         &self,

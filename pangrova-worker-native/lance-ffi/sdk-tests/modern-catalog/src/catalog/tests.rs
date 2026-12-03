@@ -79,6 +79,15 @@ fn catalog_resolver_never_discovers_a_physical_newer_or_detached_manifest() {
             .unwrap();
         let location = handler.resolve_latest_location(base, &sdk).await.unwrap();
         assert_eq!(location.path, reference.manifest_path());
+        assert!(location.last_modified.is_none());
+        assert!(handler
+            .is_manifest_path_authoritative(base, reference.version, &location.path, sdk.inner.as_ref())
+            .await
+            .unwrap());
+        assert!(!handler
+            .is_manifest_path_authoritative(base, reference.version + 1, &future, sdk.inner.as_ref())
+            .await
+            .unwrap());
         assert_eq!(
             location.identity.as_deref(),
             Some(reference.membership_id.as_str())
