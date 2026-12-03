@@ -1,6 +1,6 @@
 # Indexing Module Boundaries
 
-The target design is defined in `engineering-records/architecture/domain-modularization-adr.md`.
+The [architecture rules](../.pangrova/rules/architecture.md) define module ownership and dependency constraints.
 Four real artifacts exist today:
 
 | Artifact | Current ownership |

@@ -2521,9 +2521,8 @@ IDs. Each input binding carries its own allocation epoch, publication proofs,
 and read access. A live retry uses the frozen mapping for that stage. Durable
 replay uses the original persisted partition allocation.
 
-The [execution evidence](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/development/execution-backlog.md#implementation-evidence)
-records the measured partition split, deployed resource limits, and physical
-release for a skewed remote Shuffle query under mixed load.
+Qualification of skewed remote Shuffle under mixed load requires measured
+partition splits, deployed resource limits, and evidence of physical release.
 
 ---
 
