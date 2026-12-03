@@ -102,10 +102,15 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
       staging_uri, object_role + "-" + toHex(object.sha256) + ".bin");
 
   if (object.uri.starts_with("s3://") && !storage_binding.empty()) {
-    resource::ScopedArtifactStorage storage(storage_binding);
+    auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, storage_binding);
     resource::rewindFileContent(input);
-    object.s3_version_id = storage.putVersionedFile(input, object.uri,
+    const auto revision = storage->putVersionedFile(input, object.uri,
         object.size_bytes, object.sha256, task_pool);
+    if (revision.provider() != resource::ArtifactObjectProvider::S3 || revision.uri() != object.uri
+        || revision.size() != object.size_bytes || revision.sha256() != object.sha256) {
+      throw std::logic_error("Existing artifact wire receipt requires the original S3 object identity");
+    }
+    object.s3_version_id = revision.version();
     return object;
   }
   auto fs = facebook::velox::filesystems::getFileSystem(object.uri, nullptr);

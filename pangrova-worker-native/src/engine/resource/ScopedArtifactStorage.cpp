@@ -1,94 +1,16 @@
 #include "engine/resource/ScopedArtifactStorage.h"
-#include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/s3/S3ScopedArtifactStorage.h"
 
-#include <algorithm>
-#include <istream>
 #include <stdexcept>
-#include <utility>
-
-#include "lance/LanceStorageContext.h"
-#include "velox/common/memory/MemoryPool.h"
 
 namespace pangrova::resource {
-namespace {
 
-struct PoolPayload {
-  std::shared_ptr<facebook::velox::memory::MemoryPool> pool;
-  void* data = nullptr;
-  int64_t bytes = 0;
-  ~PoolPayload() noexcept {
-    if (data) {
-      try { pool->free(data, bytes); }
-      catch (...) { std::terminate(); }
-    }
+std::unique_ptr<ScopedArtifactStorage> openScopedArtifactStorage(
+    ArtifactObjectProvider provider, const std::string& binding) {
+  if (provider != ArtifactObjectProvider::S3) {
+    throw std::invalid_argument("Native OSS artifact storage is not qualified");
   }
-  static void release(void* owner) noexcept { delete static_cast<PoolPayload*>(owner); }
-};
-
-struct ReturnedBytes {
-  LanceCBuffer value{};
-  ~ReturnedBytes() { lance_ffi_buffer_free(value); }
-};
-
-const std::string& checkedBinding(const std::string& binding) {
-  if (binding.empty() || lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
-    throw std::runtime_error("Scoped artifact backend requires exact Native ABI and storage authority");
-  }
-  return binding;
-}
-
-}  // namespace
-
-struct ScopedArtifactStorage::Impl {
-  explicit Impl(const std::string& binding) : storage(checkedBinding(binding)) {}
-  lance::LanceStorageContext storage;
-};
-
-ScopedArtifactStorage::ScopedArtifactStorage(const std::string& binding)
-    : impl_(std::make_unique<Impl>(binding)) {}
-
-ScopedArtifactStorage::~ScopedArtifactStorage() = default;
-
-std::string ScopedArtifactStorage::putVersionedFile(
-    std::istream& source, const std::string& uri, uint64_t size,
-    const std::string& sha256, facebook::velox::memory::MemoryPool* pool) {
-  // First version uses one conditional PUT with an actual task-owned payload.
-  // Larger outputs must be repartitioned, not written without version proof.
-  constexpr uint64_t kMaximumVersionedPutBytes = 64ULL * 1024 * 1024;
-  if (!pool || size == 0 || size > kMaximumVersionedPutBytes || sha256.size() != 32) {
-    throw std::runtime_error("Scoped artifact PUT exceeds bounded Native payload");
-  }
-  auto owner = std::make_unique<PoolPayload>();
-  owner->pool = pool->shared_from_this();
-  owner->bytes = static_cast<int64_t>(size);
-  owner->data = pool->allocate(owner->bytes);
-  readExactFileBytes(source, {static_cast<char*>(owner->data), static_cast<size_t>(owner->bytes)});
-  ReturnedBytes receipt;
-  const LanceCNativePayload payload{static_cast<uint8_t*>(owner->data),
-      static_cast<size_t>(owner->bytes), owner.get(), &PoolPayload::release};
-  owner.release(); // FFI owns the exact allocation from entry, including failure.
-  if (lance_ffi_artifact_put_versioned(impl_->storage.get(), uri.c_str(),
-          reinterpret_cast<const uint8_t*>(sha256.data()), payload, &receipt.value) != 0 ||
-      !receipt.value.data || receipt.value.len == 0 || receipt.value.len > 1024) {
-    throw std::runtime_error("Immutable artifact create lacks an authoritative S3 version");
-  }
-  return {reinterpret_cast<const char*>(receipt.value.data), receipt.value.len};
-}
-
-void ScopedArtifactStorage::readVersionRange(
-    const std::string& uri, const std::string& version, uint64_t object_size,
-    uint64_t offset, uint64_t count, char* destination) {
-  if (!destination || count == 0 || count > 8ULL * 1024 * 1024 ||
-      offset > object_size || count > object_size - offset) {
-    throw std::runtime_error("Invalid exact artifact version range");
-  }
-  ReturnedBytes range;
-  if (lance_ffi_artifact_read_version_range(impl_->storage.get(), uri.c_str(),
-          version.c_str(), object_size, offset, count, &range.value) != 0 ||
-      !range.value.data || range.value.len != count) {
-    throw std::runtime_error("Exact artifact version range is unconfirmed");
-  }
-  std::copy_n(range.value.data, count, destination);
+  return openScopedS3ArtifactStorage(binding);
 }
 
 }  // namespace pangrova::resource

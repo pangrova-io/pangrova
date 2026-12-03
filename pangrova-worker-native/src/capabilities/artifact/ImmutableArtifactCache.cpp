@@ -433,8 +433,12 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       } temp_guard{temp_path, temp_path.string(), pending_cleanup};
       std::shared_ptr<facebook::velox::ReadFile> input;
       std::unique_ptr<resource::ScopedArtifactStorage> versioned_storage;
+      std::optional<resource::ArtifactObjectRevision> original_revision;
       if (versioned) {
-        versioned_storage = std::make_unique<resource::ScopedArtifactStorage>(storage_binding);
+        original_revision.emplace(resource::ArtifactObjectProvider::S3,
+            object.opaque_uri(), object.s3_version_id(), object.size_bytes(), expected_digest);
+        versioned_storage = resource::openScopedArtifactStorage(
+            resource::ArtifactObjectProvider::S3, storage_binding);
       } else {
         auto fs = facebook::velox::filesystems::getFileSystem(object.opaque_uri(), nullptr);
         if (!fs) throw std::runtime_error("No registered filesystem for artifact object");
@@ -459,8 +463,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
             auto attempt = task_budget->begin(window.size());
             requireLive();
             attempt.startCall();
-            versioned_storage->readVersionRange(object.opaque_uri(), object.s3_version_id(),
-                object.size_bytes(), offset, window.size(), window.data());
+            versioned_storage->readVersionRange(*original_revision, offset, window.size(), window.data());
             attempt.completeCall(window.size());
             return {window.data(), window.size()};
           },
