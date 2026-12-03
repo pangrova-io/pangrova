@@ -48,7 +48,7 @@ final class SourcePreparationControl implements AutoCloseable {
                 command.getAttempt().getExecutionOwner());
         TaskAdmissionRegistry.Reservation reservation;
         try {
-            reservation = owner.taskAdmissions.reserve(authority, "");
+            reservation = owner.taskAdmissions.reserveSourcePreparation(authority);
         } catch (TaskAdmissionException rejected) {
             // Another exact delivery can finish between the terminal read and reservation.
             // Recheck the same authority; a seal without a real preparation outcome still rejects.
@@ -114,7 +114,7 @@ final class SourcePreparationControl implements AutoCloseable {
         }
     }
 
-    boolean owns(TaskAdmissionSealRequest authority) { return owner.taskAdmissions.isPreparation(authority); }
+    boolean owns(TaskAdmissionSealRequest authority) { return owner.taskAdmissions.isSourcePreparation(authority); }
 
     Optional<TaskReport> seal(TaskAdmissionSealRequest authority) {
         var active = resources.get(authority.getAttempt().getTaskId());
