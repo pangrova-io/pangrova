@@ -14,8 +14,7 @@ use url::Url;
 
 use crate::{exact_range_policy, exact_s3_transport};
 pub(crate) use crate::exact_range_policy::{
-    ExactStatFailure, ExactVersionStat, MAX_RANGE_BYTES, MAX_STAT_ETAG_BYTES,
-    MAX_STAT_VERSION_BYTES,
+    ExactStatFailure, ExactVersionStat, MAX_RANGE_BYTES,
 };
 
 pub(crate) struct ExactVersionReader {
@@ -40,14 +39,19 @@ impl ExactVersionReader {
     }
 
     fn request(&self, method: &str, range: Option<String>) -> Result<HttpRequest, String> {
-        let mut builder = HttpRequest::builder()
-            .method(method).uri(self.url.as_str())
-            .header(header::ACCEPT_ENCODING, "identity");
-        if let Some(range) = range {
-            builder = builder.header(header::RANGE, range);
-        }
-        let mut request = builder.body(HttpRequestBody::empty())
+        // HttpRequest is Request<HttpRequestBody>; http 1.x exposes
+        // builder() only on Request<()>. Populate the concrete request.
+        let mut request = HttpRequest::new(HttpRequestBody::empty());
+        *request.method_mut() = method.parse()
             .map_err(|_| "Cannot construct scoped exact object request")?;
+        *request.uri_mut() = self.url.as_str().parse()
+            .map_err(|_| "Cannot construct scoped exact object request")?;
+        request.headers_mut().insert(header::ACCEPT_ENCODING, header::HeaderValue::from_static("identity"));
+        if let Some(range) = range {
+            let range = range.parse::<header::HeaderValue>()
+                .map_err(|_| "Cannot construct scoped exact object request")?;
+            request.headers_mut().insert(header::RANGE, range);
+        }
         AwsAuthorizer::new(&self.credential, "s3", &self.region)
             .try_authorize(&mut request, None)
             .map_err(|_| "Cannot authorize scoped exact object request")?;
