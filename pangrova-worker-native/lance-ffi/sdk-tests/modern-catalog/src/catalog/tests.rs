@@ -81,11 +81,21 @@ fn catalog_resolver_never_discovers_a_physical_newer_or_detached_manifest() {
         assert_eq!(location.path, reference.manifest_path());
         assert!(location.last_modified.is_none());
         assert!(handler
-            .is_manifest_path_authoritative(base, reference.version, &location.path, sdk.inner.as_ref())
+            .is_manifest_path_authoritative(
+                base,
+                reference.version,
+                &location.path,
+                sdk.inner.as_ref()
+            )
             .await
             .unwrap());
         assert!(!handler
-            .is_manifest_path_authoritative(base, reference.version + 1, &future, sdk.inner.as_ref())
+            .is_manifest_path_authoritative(
+                base,
+                reference.version + 1,
+                &future,
+                sdk.inner.as_ref()
+            )
             .await
             .unwrap());
         assert_eq!(
@@ -346,6 +356,8 @@ fn actual_hidden_modern_fragment_references_are_rejected_even_without_flags() {
             file_type: DeletionFileType::Array,
             num_deleted_rows: Some(1),
             base_id: None,
+            path: None,
+            inline: None,
         });
         modern.fragments = Arc::new(vec![fragment]);
         // Intentionally no new manifest flag: positive fragment inventory is

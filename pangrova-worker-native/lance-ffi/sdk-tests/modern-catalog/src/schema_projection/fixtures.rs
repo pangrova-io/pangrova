@@ -510,17 +510,14 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         };
         validate_operation(Some(&original), &operation).unwrap();
         let transaction = Transaction::new(original.version, operation, None);
-        let config = ManifestBuildConfig {
-            auto_set_feature_flags: true,
-            timestamp_nanos: original.timestamp_nanos + 1,
-            use_stable_row_ids: true,
-            use_legacy_format: None,
-            storage_format: None,
-            disable_transaction_file: true,
-            migration_next_row_id: None,
-            activate_non_reusable_field_ids: false,
-            spilled_row_lineage: Arc::default(),
-        };
+        assert!(original.uses_stable_row_ids());
+        // The official SDK keeps stable-row enablement separate from migration;
+        // this metadata-only Project must retain the existing row-ID authority.
+        let timestamp = original.timestamp_nanos + 1;
+        let config = ManifestBuildConfig::new()
+            .with_timestamp_nanos(timestamp)
+            .with_use_stable_row_ids(true)
+            .with_disable_transaction_file(true);
         let (mut built, indices) = transaction
             .build_manifest(Some(&original), vec![], "", &config)
             .unwrap();
@@ -528,6 +525,9 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         assert_eq!(built.schema.fields, schema.fields);
         assert_eq!(built.fragments, original.fragments);
         assert_eq!(built.next_row_id, original.next_row_id);
+        assert!(built.uses_stable_row_ids());
+        assert_eq!(built.timestamp_nanos, timestamp);
+        assert_eq!(built.data_storage_format, original.data_storage_format);
         // Persist the actual SDK output to an isolated memory object, then
         // freeze and re-open the bytes via the same exact receipt adapter.
         // This does NOT publish a Dataset commit or grant write authority.
@@ -561,6 +561,10 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         assert_eq!(accepted.version, built.version);
         assert_eq!(accepted.schema.fields, schema.fields);
         assert_eq!(accepted.fragments, original.fragments);
+        assert_eq!(accepted.next_row_id, original.next_row_id);
+        assert!(accepted.uses_stable_row_ids());
+        assert_eq!(accepted.timestamp_nanos, timestamp);
+        assert_eq!(accepted.data_storage_format, original.data_storage_format);
         objects.authority =
             SnapshotAuthority::verified(path, accepted.version, format!("{:x}", digest.finalize()));
         let scope = StableRowScope::from_manifest(
