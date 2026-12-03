@@ -14,6 +14,32 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PaimonFileSystemAccessorTest {
     @Test
+    void borrowedLocalFileIoReadsWritesListsAndRemainsAvailableAfterClose(
+            @TempDir java.nio.file.Path root) throws Exception {
+        var io = new LocalFileIO();
+        var path = root.resolve("index.bin").toString();
+        byte[] bytes = {1, 2, 3};
+
+        try (var accessor = new PaimonFileSystemAccessor(io)) {
+            try (var output = accessor.openOutputStream(path)) {
+                output.write(bytes);
+            }
+            Files.createDirectory(root.resolve("nested"));
+            assertThat(accessor.exists(path)).isTrue();
+            assertThat(accessor.fileSize(path)).isEqualTo(bytes.length);
+            assertThat(accessor.listFiles(root.toString())).singleElement()
+                    .asString().endsWith("/index.bin");
+            try (var input = accessor.openInputStream(path)) {
+                assertThat(input.readAllBytes()).containsExactly(bytes);
+            }
+        }
+
+        try (var input = io.newInputStream(new Path(path))) {
+            assertThat(input.readAllBytes()).containsExactly(bytes);
+        }
+    }
+
+    @Test
     void failedDeletionIsObservableAndAbsentFileIsIdempotent(@TempDir java.nio.file.Path root)
             throws IOException {
         var file = Files.write(root.resolve("index"), new byte[] {1});

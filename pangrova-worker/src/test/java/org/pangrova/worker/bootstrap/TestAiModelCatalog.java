@@ -1,6 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
-import org.pangrova.ai.control.config.AiModelConfigParser;
+import org.pangrova.ai.config.AiModelConfigParser;
 import org.pangrova.ai.api.model.AiModelDescriptor;
 import org.pangrova.ai.api.model.AiModelCatalog;
 

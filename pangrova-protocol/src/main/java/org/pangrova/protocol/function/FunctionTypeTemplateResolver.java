@@ -14,11 +14,11 @@ final class FunctionTypeTemplateResolver {
         this.projector = projector;
     }
 
-    Type resolve(FunctionTypeTemplate template, FunctionSignatureBindings bindings) {
+    Type resolve(FunctionTypeTemplate template, FunctionVariableAssignments bindings) {
         return resolve(template, bindings, 0);
     }
 
-    private Type resolve(FunctionTypeTemplate template, FunctionSignatureBindings bindings, int depth) {
+    private Type resolve(FunctionTypeTemplate template, FunctionVariableAssignments bindings, int depth) {
         if (--remaining < 0 || depth > 64 || !template.getUnknownFields().asMap().isEmpty()
                 || template.getSlotsCount() > 256) {
             throw new IllegalArgumentException("Selected result template is unknown or exceeds its bounds");

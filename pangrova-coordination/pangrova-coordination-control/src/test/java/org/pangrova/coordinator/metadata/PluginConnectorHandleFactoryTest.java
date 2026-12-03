@@ -11,7 +11,9 @@ import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.Set;
 
@@ -24,6 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class PluginConnectorHandleFactoryTest {
 
+    @TempDir Path warehouse;
     private PluginConnectorHandleFactory factory;
 
     @Test
@@ -134,11 +137,12 @@ class PluginConnectorHandleFactoryTest {
         factory.shutdown();
     }
 
-    private static CatalogDescriptor connectorDescriptor(String name, String provider) {
-        Map<String, String> properties = "iceberg".equals(provider)
-                ? Map.of("type", "hadoop", "warehouse",
-                        System.getProperty("java.io.tmpdir") + "/pangrova-plugin-" + name)
-                : Map.of();
+    private CatalogDescriptor connectorDescriptor(String name, String provider) {
+        Map<String, String> properties = switch (provider) {
+            case "iceberg" -> Map.of("type", "hadoop", "warehouse", warehouse.resolve(name).toString());
+            case "paimon" -> Map.of("metastore", "filesystem", "warehouse", warehouse.resolve(name).toString());
+            default -> Map.of();
+        };
         return new CatalogDescriptor(
                 name, CatalogType.CONNECTOR, provider,
                 CatalogState.ACTIVE, properties, "", Set.of());

@@ -2,7 +2,7 @@
 #include "engine/velox/plan/VeloxPlanConverter.h"
 
 #include "capabilities/capability/NativeCapabilityCatalog.h"
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "capabilities/capability/EmbeddingVectorContract.h"
 #include "capabilities/capability/GovernedBindingArguments.h"
 #include "capabilities/capability/RegisteredFunctionResolver.h"
 #include "StructuralContractIdentities.h"

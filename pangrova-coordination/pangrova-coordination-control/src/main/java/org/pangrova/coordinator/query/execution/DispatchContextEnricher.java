@@ -16,7 +16,7 @@ package org.pangrova.coordinator.query.execution;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.indexing.IndexAwareSplitFetcher;
-import org.pangrova.indexing.planner.vector.VectorSearchRewriter;
+import org.pangrova.planner.retrieval.vector.VectorSearchRewriter;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;

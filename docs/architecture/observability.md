@@ -206,33 +206,16 @@ before recording can leave a committed retirement uncounted.
 receipt. The captured span context remains the parent of asynchronous query
 execution spans, including work that starts after the receipt is returned.
 
-```java
-public class QueryTracer {
-    public QueryExecution traceQuery(String queryId, String sql,
-                                      Supplier<QueryExecution> execution) {
-        Span span = tracingProvider.startSpan("query.execute", SpanKind.SERVER);
-        try (Scope scope = span.makeCurrent()) {
-            span.setAttribute("query.id", queryId);
-            span.setAttribute("query.sql", truncateSql(sql));
-
-            // Parse phase
-            tracePhase("query.parse", () -> { /* parse logic */ });
-            // Optimize phase
-            tracePhase("query.optimize", () -> { /* optimize logic */ });
-            // Schedule phase
-            tracePhase("query.schedule", () -> { /* schedule logic */ });
-
-            return execution.get();
-        } catch (Exception e) {
-            span.setStatus(StatusCode.ERROR, e.getMessage());
-            span.recordException(e);
-            throw e;
-        } finally {
-            span.end();
-        }
-    }
-}
-```
+The internal `QueryTracer` helper belongs to the provider-neutral
+`pangrova-observability-instrumentation` artifact
+(`org.pangrova.observability.tracing.QueryTracer`). Its existing methods start the
+`query` span, optionally with an explicitly supplied parent context, and
+`query.<phase>` spans from a supplied context. The Coordinator borrows its
+configured `TracingProvider`; query execution owns span completion, including
+asynchronous failure and completion. The helper retains the existing query ID
+and SQL attribute behavior. Server assembly still selects the concrete tracing
+provider. OpenTelemetry-specific context propagation and export stay in the
+SDK, not the Coordinator control domain.
 
 ### 4.2 Cross-Service Tracing
 

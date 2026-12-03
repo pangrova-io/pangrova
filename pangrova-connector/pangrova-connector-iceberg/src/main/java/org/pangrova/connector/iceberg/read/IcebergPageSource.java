@@ -17,7 +17,7 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
-import org.pangrova.connector.runtime.codec.ConnectorBinaryPageCodec;
+import org.pangrova.batch.codec.ConnectorBinaryPageCodec;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.enums.PageOutputFormat;

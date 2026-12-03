@@ -56,13 +56,13 @@ public final class GenerationPartitionBinder {
     }
 
     /** Canonically decoded and validated stage content shared across exact partition claims. */
-    public static final class StageBindings {
+    public static final class ValidatedStageInputs {
         private final StagePlan stage;
         private final List<ModelSnapshot> models;
         private final BoundExecutionPlan templates;
 
         /** Decodes one persisted stage against its captured model declarations. */
-        public StageBindings(StagePlan stage, List<ModelSnapshot> models) {
+        public ValidatedStageInputs(StagePlan stage, List<ModelSnapshot> models) {
             this.stage = stage;
             this.models = List.copyOf(models);
             templates = GenerationStageTemplateCodec.read(stage, this.models);
@@ -86,7 +86,7 @@ public final class GenerationPartitionBinder {
     }
 
     /** Does not borrow a connection, discover a model, resolve a publication, or perform any network I/O. */
-    public static BoundPartition bind(PreparedPartition prepared, StageBindings frozen, Instant now) {
+    public static BoundPartition bind(PreparedPartition prepared, ValidatedStageInputs frozen, Instant now) {
         var lease = prepared.lease();
         var job = prepared.job();
         var spec = prepared.authority().dispatchSpec();
