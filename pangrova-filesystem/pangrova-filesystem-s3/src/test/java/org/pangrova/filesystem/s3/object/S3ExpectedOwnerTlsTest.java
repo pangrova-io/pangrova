@@ -10,6 +10,9 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactMetadataObjectTransfer;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -30,11 +33,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -91,6 +96,67 @@ class S3ExpectedOwnerTlsTest {
             }
             assertThat(transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
             assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "HEAD", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        }
+    }
+
+    @Test
+    void sharedMetadataTransferJoinsEachRealS3OwnerAndKeepsOneOriginal() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var location = fixture.location;
+            String uri = "s3://bucket/root/object";
+            var owners = new AtomicInteger();
+            var closed = new AtomicInteger();
+            var transfer = new ExactMetadataObjectTransfer("s3://bucket/root/", location, () -> {
+                var client = fixture.client();
+                owners.incrementAndGet();
+                return new ObjectStoreAccessorProvider() {
+                    @Override public StorageType storageType() { return StorageType.S3; }
+                    @Override public ObjectStoreAccessor accessor(StorageProfile profile) {
+                        assertThat(profile).isEqualTo(location.profile());
+                        return S3ObjectStoreAccessor.forScopedClient(client, profile);
+                    }
+                    @Override public void close() {
+                        client.close();
+                        closed.incrementAndGet();
+                    }
+                };
+            });
+            var intent = new ReservedObjectTransfer.Intent(location.exactTarget("object", DATA.length),
+                    Sha256Digests.sha256Hex(DATA));
+            transfer.requireTarget(uri, intent.target());
+            assertThat(owners).hasValue(0);
+            var transitions = new ArrayList<String>();
+            var original = new ReservedObjectTransfer.OriginalReservation() {
+                private ExactObjectRevision receipt;
+                @Override public ReservedObjectTransfer.Intent intent() { return intent; }
+                @Override public void requireCurrent() {}
+                @Override public void start() { transitions.add("START"); }
+                @Override public void acknowledge(ExactObjectRevision revision) {
+                    assertThat(fixture.calls).containsExactly("VERSIONING", "PUT");
+                    transitions.add("ACK");
+                    receipt = revision;
+                }
+                @Override public ExactObjectRevision acknowledged() { return receipt; }
+                @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision revision, String digest) {
+                    assertThat(revision).isEqualTo(receipt);
+                    transitions.add("VERIFY");
+                    return new ReservedObjectTransfer.Verified(revision, digest);
+                }
+            };
+            var verified = transfer.submit(uri, DATA, original);
+            assertThat(verified.revision()).isEqualTo(location.exactRevision("object", VERSION, DATA.length));
+            assertThat(closed).hasValue(1);
+            assertThat(transfer.recoverAcknowledged(uri, original)).isEqualTo(verified);
+            assertThat(closed).hasValue(2);
+            assertThat(transfer.read(uri, verified.revision(), verified.sha256(), DATA.length, () -> {}))
+                    .isEqualTo(DATA);
+            assertThat(owners).hasValue(3);
+            assertThat(closed).hasValue(3);
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE",
+                    "HEAD", "RANGE", "HEAD", "RANGE");
             assertThat(fixture.uploads).hasSize(1);
             fixture.verifyOwner();
         }

@@ -2,7 +2,9 @@ package org.pangrova.filesystem.oss.blob;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.ServiceLoader;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
@@ -14,6 +16,8 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactMetadataObjectTransfer;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
@@ -92,6 +96,76 @@ class OssReservedPutCapabilityHttpTest {
             assertThat(http.heads).hasValue(0);
             assertThat(http.exactGetRequests).hasValue(0);
             assertThat(http.deletes).hasValue(0);
+        }
+    }
+
+    @Test
+    void sharedMetadataTransferJoinsEachRealOssOwnerAndKeepsOneOriginal() throws Exception {
+        try (var http = new OssHttpFixture(directory)) {
+            http.versionedMode = true;
+            http.filePlaneMode = true;
+            http.versioning = "Enabled";
+            http.putVersion = "metadata-original";
+            var profile = profile(http, "files");
+            var location = new ObjectLocation(profile, "files");
+            String uri = "oss://test-bucket/files/metadata";
+            var owners = new AtomicInteger();
+            var closed = new AtomicInteger();
+            var trust = http.trustContext();
+            var transfer = new ExactMetadataObjectTransfer("oss://test-bucket/files", location, () -> {
+                var provider = new OssObjectStoreAccessorProvider(
+                        new StaticCredentialsProvider("test-id", "test-secret"), trust);
+                owners.incrementAndGet();
+                return new ObjectStoreAccessorProvider() {
+                    @Override public StorageType storageType() { return StorageType.OSS; }
+                    @Override public ObjectStoreAccessor accessor(StorageProfile selected) {
+                        assertThat(selected).isEqualTo(profile);
+                        return provider.accessor(selected);
+                    }
+                    @Override public void close() {
+                        provider.close();
+                        closed.incrementAndGet();
+                    }
+                };
+            });
+            byte[] payload = {1, 2, 3, 4};
+            var intent = new ReservedObjectTransfer.Intent(location.exactTarget("metadata", payload.length),
+                    Sha256Digests.sha256Hex(payload));
+            transfer.requireTarget(uri, intent.target());
+            assertThat(owners).hasValue(0);
+            var transitions = new ArrayList<String>();
+            var original = new ReservedObjectTransfer.OriginalReservation() {
+                private ExactObjectRevision receipt;
+                @Override public ReservedObjectTransfer.Intent intent() { return intent; }
+                @Override public void requireCurrent() {}
+                @Override public void start() { transitions.add("START"); }
+                @Override public void acknowledge(ExactObjectRevision revision) {
+                    assertThat(http.heads).hasValue(0);
+                    assertThat(http.puts).hasValue(1);
+                    transitions.add("ACK");
+                    receipt = revision;
+                }
+                @Override public ExactObjectRevision acknowledged() { return receipt; }
+                @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision revision, String digest) {
+                    assertThat(revision).isEqualTo(receipt);
+                    transitions.add("VERIFY");
+                    return new ReservedObjectTransfer.Verified(revision, digest);
+                }
+            };
+            var verified = transfer.submit(uri, payload, original);
+            assertThat(verified.revision()).isEqualTo(location.exactRevision("metadata", "metadata-original", payload.length));
+            assertThat(closed).hasValue(1);
+            assertThat(transfer.recoverAcknowledged(uri, original)).isEqualTo(verified);
+            assertThat(closed).hasValue(2);
+            assertThat(transfer.read(uri, verified.revision(), verified.sha256(), payload.length, () -> {}))
+                    .isEqualTo(payload);
+            assertThat(owners).hasValue(3);
+            assertThat(closed).hasValue(3);
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.heads).hasValue(3);
+            assertThat(http.lastHeadVersion).isEqualTo("metadata-original");
+            assertThat(http.exactGetRequests).hasValue(3);
         }
     }
 
