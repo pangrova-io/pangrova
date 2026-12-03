@@ -1,6 +1,11 @@
 package org.pangrova.planner.analysis;
 
 import org.apache.calcite.rel.RelNode;
+import org.apache.calcite.rel.logical.LogicalSort;
+import org.apache.calcite.rel.logical.LogicalValues;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
 
 /**
  * Static plan-shape predicates used by the coordinator to detect special
@@ -41,8 +46,7 @@ final class PlanShapeChecks {
     }
 
     /**
-     * Returns true if the plan is a LIMIT 0 sort (zero rows returned).
-     * Used by the coordinator to skip worker dispatch for empty result sets.
+     * Returns true for an exact literal zero FETCH, without narrowing BIGINT.
      */
     static boolean isZeroFetchSort(RelNode relNode) {
         if (!(relNode instanceof org.apache.calcite.rel.core.Sort sort)) {
@@ -52,10 +56,35 @@ final class PlanShapeChecks {
             return false;
         }
         if (sort.fetch instanceof org.apache.calcite.rex.RexLiteral literal) {
-            Integer fetch = literal.getValueAs(Integer.class);
-            return fetch != null && fetch == 0;
+            BigDecimal fetch = literal.getValueAs(BigDecimal.class);
+            return fetch != null && fetch.signum() == 0;
         }
         return false;
+    }
+
+    /**
+     * Applies the existing serializer's zero-fetch semantics before exchange
+     * edges or scan ownership are computed. Only the zero-fetch subtree is
+     * empty: parent aggregates, joins and other operators remain unchanged.
+     * The caller's validated relational plan and its ordinal types are preserved.
+     */
+    static RelNode pruneZeroFetchSorts(RelNode node) {
+        if (node instanceof LogicalSort && isZeroFetchSort(node)) {
+            return LogicalValues.createEmpty(node.getCluster(), node.getRowType());
+        }
+        var original = node.getInputs();
+        ArrayList<RelNode> inputs = null;
+        for (int index = 0; index < original.size(); index++) {
+            RelNode input = original.get(index);
+            RelNode rewritten = pruneZeroFetchSorts(input);
+            if (rewritten != input) {
+                if (inputs == null) {
+                    inputs = new ArrayList<>(original);
+                }
+                inputs.set(index, rewritten);
+            }
+        }
+        return inputs == null ? node : node.copy(node.getTraitSet(), inputs);
     }
 
     /**

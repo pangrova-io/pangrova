@@ -84,6 +84,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean reportsClosed;
     private boolean securityClosed;
     private boolean tlsClosed;
+    private MetadataStatementCounter statementCounter;
 
     IndependentLocalProcesses() throws Exception {
         this(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT);
@@ -176,8 +177,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         try {
             createdWarehouse = Files.createDirectory(workspace.resolve("warehouse"));
             if (ownsSecurity) {
+                // CDC asserts exact statement counts. PostgreSQL's statistics are server-wide,
+                // so other test schemas can otherwise evict the observations between reads.
                 createdSecurity = new ProcessSecurityAuthority(
-                        SharedTestContainers.NETWORK, shuffleMode == ShuffleMode.REMOTE);
+                        SharedTestContainers.NETWORK, shuffleMode == ShuffleMode.REMOTE, cdcKafkaBootstrap != null);
             }
             createdReports = new ProcessStatusReportRelay();
             if (ownsSecurity) createdTls = new TestTlsAuthority(workspace);
@@ -505,25 +508,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
         awaitHealth("Coordinator with registered Worker and catalog", coordinator, coordinatorPort);
     }
     void enableMetadataStatementCounters() throws java.sql.SQLException {
-        try (var connection = security.dataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("CREATE EXTENSION IF NOT EXISTS pg_stat_statements WITH SCHEMA public");
-        }
+        statementCounter = MetadataStatementCounter.open(security.dataSource(), cdcKafkaBootstrap != null);
     }
 
     long metadataStatementCalls(String pattern) throws java.sql.SQLException {
-        try (var connection = security.dataSource().getConnection();
-                var statement = connection.prepareStatement("""
-                        SELECT COALESCE(SUM(calls), 0) FROM public.pg_stat_statements
-                        WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-                          AND query LIKE ?
-                        """)) {
-            statement.setString(1, pattern);
-            try (var rows = statement.executeQuery()) {
-                if (!rows.next()) throw new java.sql.SQLException("Missing statement count");
-                return rows.getLong(1);
-            }
+        if (statementCounter == null) {
+            throw new java.sql.SQLException("Metadata statement counters have not been enabled");
         }
+        return statementCounter.calls(pattern);
     }
 
     void revokeTenantMembership() {

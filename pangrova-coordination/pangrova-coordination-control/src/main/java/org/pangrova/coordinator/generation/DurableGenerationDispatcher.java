@@ -5,6 +5,9 @@ import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
@@ -18,12 +21,17 @@ import org.slf4j.LoggerFactory;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 
 import static org.pangrova.common.validation.Preconditions.requirePositiveDuration;
@@ -41,6 +49,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             DurableGenerationDispatcher.class);
     private static final Duration SHUTDOWN_DRAIN_TIMEOUT = Duration.ofSeconds(5);
     private static final long DRAIN_CHECK_INTERVAL_MILLIS = 10;
+    private static final Duration SHUTDOWN_SEAL_RPC_LIMIT = Duration.ofSeconds(1);
     private final GenerationPollLifecycle pollLifecycle = new GenerationPollLifecycle();
 
     private final GenerationJobStore store;
@@ -419,11 +428,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             // the issued identity until the same FINISHED fact is durably accepted.
             if (!attempt.acknowledged || !taskTracker.finishedPublicationComplete(receipt)) return;
         }
-        // A direct cancellation can retain physical drain before its dependent
-        // observer commits. Replay only that exact receipt, never cancel a
-        // second time or release the durable page while an observer is pending.
-        if (!taskTracker.retryRetainedExecutionDrain(taskId,
-                receipt.getAttempt().getQueryOrJobId())) {
+        // A direct seal may own an unaccepted observer obligation without a report publication.
+        // Replay its retained fact rather than reissuing another remote cancellation.
+        try {
+            if (!taskTracker.retryRetainedExecutionDrain(taskId, receipt.getAttempt().getQueryOrJobId())) return;
+        } catch (RuntimeException rejected) {
+            LOG.warn("event=artifact_drain_observer_pending taskId={}", taskId, rejected);
             return;
         }
         if (attempt.retryReason != null
@@ -469,18 +479,26 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     }
 
     private void cancelActiveTask(String taskId, ActiveAttempt attempt) {
+        cancelActiveTask(taskId, attempt, issued ->
+                taskDispatcher.cancelTask(issued, attempt.worker.host(), attempt.worker.httpPort()));
+    }
+
+    private SchedulerCancelResult cancelActiveTask(String taskId, ActiveAttempt attempt,
+            Function<SubmitTaskRequest, SchedulerCancelResult> requestSeal) {
         try {
             var issued = taskTracker.getTaskRequest(taskId);
             if (issued == null) throw new IllegalStateException("Cannot seal an unissued artifact attempt: " + taskId);
-            var cancelled = taskDispatcher.cancelTask(issued, attempt.worker.host(), attempt.worker.httpPort());
+            var cancelled = requestSeal.apply(issued);
             if (cancelled.isSuccess()) taskTracker.recordExecutionDrain(issued, cancelled.executionDrainReceipt());
             if (cancelled.status() == org.pangrova.coordinator.enums.SchedulerCancellationStatus.FAILED) {
                 LOG.warn("event=artifact_native_cancel_rejected taskId={} deadline={} reason={}",
                         taskId, attempt.lease.expiresAt(), cancelled.errorMessage());
             }
+            return cancelled;
         } catch (RuntimeException unavailable) {
             LOG.warn("event=artifact_native_cancel_failed taskId={} deadline={}",
                     taskId, attempt.lease.expiresAt(), unavailable);
+            return SchedulerCancelResult.failed(rootMessage(unavailable), true);
         }
     }
 
@@ -512,15 +530,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 failure = appendFailure(failure, cleanup);
             }
         }
-        for (Map.Entry<String, ActiveAttempt> entry : active.entrySet()) {
-            ActiveAttempt attempt = entry.getValue();
-            try {
-                attempt.cancelling = true;
-                cancelActiveTask(entry.getKey(), attempt);
-            } catch (RuntimeException | Error cleanup) {
-                failure = appendFailure(failure, cleanup);
-            }
-        }
+        active.values().forEach(attempt -> attempt.cancelling = true);
         try {
             awaitShutdownDrains();
         } catch (RuntimeException | Error cleanup) {
@@ -544,22 +554,45 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     }
 
     private void awaitShutdownDrains() {
-        long deadline = System.nanoTime() + SHUTDOWN_DRAIN_TIMEOUT.toNanos();
-        while (!active.isEmpty()) {
+        awaitShutdownDrains(active.keySet(), taskTracker,
+                (taskId, receipt) -> retireDrainedAttempt(taskId, active.get(taskId), receipt, clock.instant()),
+                (taskId, timeout) -> {
+                    var attempt = active.get(taskId);
+                    return cancelActiveTask(taskId, attempt, issued ->
+                            taskDispatcher.cancelTask(
+                                    issued, attempt.worker.host(), attempt.worker.httpPort(), timeout));
+                }, SHUTDOWN_DRAIN_TIMEOUT);
+    }
+
+    /** Reconciles physical exit and publication within the remaining shutdown budget. */
+    static void awaitShutdownDrains(Set<String> activeTaskIds, CoordinatorTaskTracker tracker,
+            BiConsumer<String, TaskReport> retire, BiFunction<String, Duration, SchedulerCancelResult> seal,
+            Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        Set<String> completedSeals = new HashSet<>();
+        while (!activeTaskIds.isEmpty()) {
             Throwable failure = null;
-            for (var entry : active.entrySet()) {
+            for (String taskId : activeTaskIds) {
                 try {
-                    String taskId = entry.getKey();
-                    taskTracker.executionDrainReceipt(taskId).ifPresent(
-                            receipt -> retireDrainedAttempt(taskId, entry.getValue(), receipt, clock.instant()));
+                    var receipt = tracker.executionDrainReceipt(taskId);
+                    var remaining = deadline - System.nanoTime();
+                    if (receipt.isEmpty() && remaining > 0 && !completedSeals.contains(taskId)) {
+                        var result = seal.apply(taskId, Duration.ofNanos(
+                                Math.min(remaining, SHUTDOWN_SEAL_RPC_LIMIT.toNanos())));
+                        if (!result.retryable()) completedSeals.add(taskId);
+                        receipt = tracker.executionDrainReceipt(taskId);
+                    }
+                    receipt.ifPresent(drained -> retire.accept(taskId, drained));
                 } catch (RuntimeException | Error cleanup) {
                     failure = appendFailure(failure, cleanup);
                 }
             }
             rethrowCleanupFailure(failure);
-            if (active.isEmpty() || System.nanoTime() - deadline >= 0) return;
+            long remaining = deadline - System.nanoTime();
+            if (activeTaskIds.isEmpty() || remaining <= 0) return;
             try {
-                TimeUnit.MILLISECONDS.sleep(DRAIN_CHECK_INTERVAL_MILLIS);
+                TimeUnit.NANOSECONDS.sleep(Math.min(remaining,
+                        TimeUnit.MILLISECONDS.toNanos(DRAIN_CHECK_INTERVAL_MILLIS)));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException("Interrupted awaiting artifact execution drain receipts", interrupted);

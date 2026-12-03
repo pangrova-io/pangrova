@@ -355,20 +355,22 @@ class QueryManagerAsyncSubmitTest {
     }
 
     @Test
-    @DisplayName("endpoint published before terminal retains one streaming contract")
+    @DisplayName("a RUNNING receipt retains its stream after the query finishes")
     void endpointPublishedBeforeTerminalRetainsStream() throws Exception {
+        CountDownLatch allowTerminal = new CountDownLatch(1);
         CountDownLatch terminalReached = new CountDownLatch(1);
         CountDownLatch allowDispatchResult = new CountDownLatch(1);
+        var endpoint = new ResultEndpoint("localhost", 9090, "ticket-ddl", "grpc");
         QueryDispatcher dispatcher = new SlowQueryDispatcher(
                 new CountDownLatch(1), new CountDownLatch(1)) {
             @Override
             public CompletionStage<DispatchResult> executeAsync(QueryStateMachine sm, String sql,
-                                          QuerySession session) {
-                var endpoint = new ResultEndpoint("localhost", 9090, "ticket-ddl", "grpc");
+                    QuerySession session) {
                 sm.tryTransition(QueryState.PLANNING);
                 sm.tryTransition(QueryState.SCHEDULING);
                 sm.tryTransition(QueryState.RUNNING);
                 sm.setResultEndpoint(endpoint);
+                await(allowTerminal);
                 sm.tryTransition(QueryState.FINISHING);
                 sm.tryTransition(QueryState.FINISHED);
                 terminalReached.countDown();
@@ -384,20 +386,62 @@ class QueryManagerAsyncSubmitTest {
             Future<QuerySubmissionResult> submitted = submitter.submit(() ->
                     manager.submitQuery("ddl-before-dispatch-result", "SHOW TABLES",
                             testSession("ddl-before-dispatch-result")));
-            assertThat(terminalReached.await(5, TimeUnit.SECONDS)).isTrue();
             QuerySubmissionResult response = submitted.get(5, TimeUnit.SECONDS);
-            assertThat(response.state()).isEqualTo(org.pangrova.query.api.enums.QueryState.RUNNING);
+            assertThat(response.state()).isEqualTo(QueryState.RUNNING);
             assertThat(response.resultDisposition()).isEqualTo(ResultDisposition.STREAM);
-            assertThat(response.resultEndpoint().ticket()).isEqualTo("ticket-ddl");
+            assertThat(response.resultEndpoint()).isEqualTo(endpoint);
+            allowTerminal.countDown();
+            assertThat(terminalReached.await(5, TimeUnit.SECONDS)).isTrue();
             allowDispatchResult.countDown();
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(5)).untilAsserted(() -> {
                 assertThat(manager.getQueryState("ddl-before-dispatch-result")).contains(QueryState.FINISHED);
-                assertThat(manager.getResultEndpoint("ddl-before-dispatch-result"))
-                        .contains(response.resultEndpoint());
+                assertThat(manager.getResultEndpoint("ddl-before-dispatch-result")).contains(endpoint);
             });
         } finally {
+            allowTerminal.countDown();
             allowDispatchResult.countDown();
             submitter.shutdownNow();
+        }
+    }
+
+    @Test
+    @DisplayName("a query that finishes before receipt construction still returns its stream")
+    void terminalBeforeReceiptRetainsStream() {
+        var endpoint = new ResultEndpoint("localhost", 9090, "ticket-fast-ddl", "grpc");
+        var completion = new CompletableFuture<DispatchResult>();
+        QueryDispatcher dispatcher = new SlowQueryDispatcher(
+                new CountDownLatch(1), new CountDownLatch(1)) {
+            @Override
+            public CompletionStage<DispatchResult> executeAsync(QueryStateMachine sm, String sql,
+                    QuerySession session) {
+                sm.tryTransition(QueryState.PLANNING);
+                sm.tryTransition(QueryState.SCHEDULING);
+                sm.tryTransition(QueryState.RUNNING);
+                sm.setResultEndpoint(endpoint);
+                sm.tryTransition(QueryState.FINISHING);
+                sm.tryTransition(QueryState.FINISHED);
+                return completion;
+            }
+        };
+        // Run dispatch publication inline, before the readiness observers are attached.
+        // Its result callback is still held by the incomplete completion stage.
+        ExecutorService directExecutor = com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService();
+        String queryId = "ddl-terminal-before-receipt";
+        try {
+            QueryManager manager = new QueryManager(QueryManagerTestContexts.minimalAsync(
+                    dispatcher, TestObservability.TRACING,
+                    AsyncSubmitConfig.defaultEnabled(), directExecutor));
+            QuerySubmissionResult response = manager.submitQuery(queryId, "SHOW TABLES", testSession(queryId));
+            assertThat(completion).isNotDone();
+            assertThat(response.state()).isEqualTo(QueryState.FINISHED);
+            assertThat(response.resultDisposition()).isEqualTo(ResultDisposition.STREAM);
+            assertThat(response.resultEndpoint()).isEqualTo(endpoint);
+            completion.complete(null);
+            assertThat(manager.getQueryState(queryId)).contains(QueryState.FINISHED);
+            assertThat(manager.getResultEndpoint(queryId)).contains(endpoint);
+        } finally {
+            completion.complete(null);
+            directExecutor.shutdownNow();
         }
     }
 
