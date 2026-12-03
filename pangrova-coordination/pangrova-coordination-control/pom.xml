@@ -508,6 +508,7 @@
                             <includes>
                                 <include>org/pangrova/coordinator/metadata/TestMetadataBootstrap.class</include>
                                 <include>org/pangrova/coordinator/testinfra/QueryManagerTestContexts.class</include>
+                                <include>org/pangrova/coordinator/feature/DatasetSnapshotReadAssertions.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>

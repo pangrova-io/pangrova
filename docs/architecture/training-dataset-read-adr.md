@@ -8,8 +8,10 @@ description: "Logical dataset versions, qualified streaming reads, and optional 
 Status: architectural direction and draft implementation, not production
 qualification. The current draft separates explicit materialized reads from
 ordinary reference snapshot SQL reads for retained Iceberg, accepted managed Lance,
-or one accepted Paimon snapshot in a serving Pangrova catalog on versioned S3.
-External Lance registration and multi-source Paimon reads remain unqualified. The reproducible
+or accepted Paimon snapshots in a serving Pangrova catalog on versioned S3.
+The Paimon multi-source path now requires exact accepted publication and retained
+owner evidence for each member. The independent mixed-format Flight test remains
+a qualification gate. External Lance registration remains unqualified. The reproducible
 within-split streaming cursor below remains a target, not an enabled contract.
 This decision supersedes the requirement that every Dataset publication copy
 its projected rows into Arrow IPC.
@@ -121,7 +123,10 @@ and pins the accepted publication while holding the table name and registry lock
 The public read recompiles the historical query, checks current source permission
 and starts an ordinary Native query. Its Flight result uses the original S3 versions.
 Retiring the Dataset releases its own publication owner after retention and reader drain.
-OSS, multi-source Paimon enrollment and physical GC remain outside this public contract.
+The V242 source-vector path extends the same retained serving-S3 contract to each
+Paimon member, without inferring ownership from the vector. Mixed-format Native/
+Flight acceptance remains required; OSS and physical GC remain outside this
+contract.
 
 ### Shared member lifecycle
 
