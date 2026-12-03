@@ -228,9 +228,15 @@ ownership without linking the incompatible legacy Arrow array engine.
 
 The old codec is a compatibility contract, **not** a new Blob-v2 fingerprint.
 Modern semantic schema extensions and new types require an explicit versioned schema
-authority; they must never be stripped and accepted as legacy data. C Data carries
-no IPC dictionary ID. For external C Schema imports the V1 import semantics are
-retained; managed manifest schemas require the exact SDK field conversion semantics.
+authority; they must never be stripped and accepted as legacy data. The independent
+modern Arrow cohort now has a V2 semantic identity codec: SHA-256 over a distinct
+versioned domain followed by the pinned Arrow 58.4.0 IPC schema message. It keeps
+schema and nested field metadata, including extension names and table policies.
+The exact manifest digest still governs Lance field IDs and physical carriers.
+V2 is not interchangeable with V1 and is not yet admitted by the production catalog,
+read splits, or write receipts. C Data carries no IPC dictionary ID. For external
+C Schema imports the V1 import semantics are retained; managed manifest schemas
+require the exact SDK field conversion semantics.
 
 ### Modern cohort migration and acceptance sequence
 

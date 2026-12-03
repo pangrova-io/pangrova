@@ -41,6 +41,9 @@ mod row_visibility;
 mod schema_projection;
 
 #[cfg(feature = "arrow-fence")]
+#[path = "../../../src/semantic_schema.rs"]
+mod semantic_schema;
+#[cfg(feature = "arrow-fence")]
 mod arrow_fence_tests;
 #[cfg(feature = "arrow-fence")]
 #[path = "../../../src/reader_output.rs"]
