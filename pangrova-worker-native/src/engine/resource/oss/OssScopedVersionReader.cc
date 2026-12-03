@@ -1,6 +1,8 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
 
+#include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <alibabacloud/oss/OssClient.h>
@@ -48,7 +50,7 @@ bool hostLabels(std::string_view value) {
 // Signer's actual destination must match the independently admitted HTTPS
 // origin, not a URL supplied in a task. No custom path or userinfo is accepted.
 std::string exactOrigin(std::string_view endpoint, std::string_view bucket,
-    const split::ExactSourceStorageRoute& route) {
+    const ExactObjectRoute& route) {
   if (!clean(endpoint, 4096) || !endpoint.starts_with("https://")) invalidScope();
   endpoint.remove_prefix(8);
   if (endpoint.ends_with('/')) {
@@ -275,11 +277,11 @@ std::chrono::sys_seconds observedLastModified(const StatHeaders& metadata) {
 
 class OssScopedVersionReader final : public ScopedObjectVersionReader {
  public:
-  OssScopedVersionReader(const split::ExactSourceIdentity& source,
-      split::ExactSourceStorageRoute route, const pb::OssExecutionSettings& settings,
+  OssScopedVersionReader(std::string objectKey, std::string version, uint64_t size,
+      ExactObjectRoute route, const pb::OssExecutionSettings& settings,
       std::string workerCaBundle)
-      : bucket_(std::move(route.bucket)), objectKey_(source.object_key),
-        version_(source.provider_version), size_(source.size),
+      : bucket_(std::move(route.bucket)), objectKey_(std::move(objectKey)),
+        version_(std::move(version)), size_(size),
         origin_(exactOrigin(route.endpoint, bucket_, route)),
         workerCaBundle_(std::move(workerCaBundle)) {
     sdk::ClientConfiguration config;
@@ -424,14 +426,9 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
   std::unique_ptr<sdk::OssClient> signer_;
 };
 
-}  // namespace
-
-std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
-    const pb::DataSplit& split, const pb::ObjectStoreExecutionBinding& storage,
-    const std::string& tenant, const std::string& workerCaBundle) {
-  const auto source = pangrova::split::requireExactSourceIdentity(split);
-  if (source.provider != pb::ExactObjectRevisionRef::PROVIDER_OSS) invalidScope();
-  auto route = pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
+std::unique_ptr<ScopedObjectVersionReader> openOssReader(std::string objectKey,
+    std::string version, uint64_t size, ExactObjectRoute route,
+    const pb::ObjectStoreExecutionBinding& storage, const std::string& workerCaBundle) {
   const auto& settings = storage.oss();
   if (!route.tls || route.bucket.size() < 3 || !label(route.bucket)
       || !label(route.region) || !clean(settings.access_key(), 4096)
@@ -440,7 +437,67 @@ std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
       || (!workerCaBundle.empty() && (!clean(workerCaBundle, 4096) || workerCaBundle.front() != '/'))) {
     invalidScope();
   }
-  return std::make_unique<OssScopedVersionReader>(source, std::move(route), settings, workerCaBundle);
+  return std::make_unique<OssScopedVersionReader>(std::move(objectKey), std::move(version), size,
+      std::move(route), settings, workerCaBundle);
+}
+
+}  // namespace
+
+std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
+    const pb::DataSplit& split, const pb::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, const std::string& workerCaBundle) {
+  const auto source = pangrova::split::requireExactSourceIdentity(split);
+  if (source.provider != pb::ExactObjectRevisionRef::PROVIDER_OSS) invalidScope();
+  auto route = pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
+  return openOssReader(source.object_key, source.provider_version, source.size,
+      std::move(route), storage, workerCaBundle);
+}
+
+void readPrivateOssArtifact(const ArtifactObjectRevision& original,
+    const pb::CatalogExecutionBinding& catalog, std::string_view generationRoot,
+    std::string_view scopeSha256, const pb::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, const std::shared_ptr<StorageReadLease>& lease,
+    uint64_t taskDeadlineEpochMs, StorageReadLease::Deadline until,
+    std::span<char> scratch, const std::function<void(std::string_view)>& consume,
+    const std::string& workerCaBundle) {
+  constexpr uint64_t kMaximumVersionedArtifactBytes = 64ULL * 1024 * 1024;
+  const auto& fingerprint = catalog.configuration_fingerprint();
+  if (original.provider() != ArtifactObjectProvider::OSS || original.size() > kMaximumVersionedArtifactBytes
+      || !boundedExactObjectField(original.version(), 1024) || original.version().find(' ') != std::string::npos
+      || !boundedExactObjectField(catalog.catalog_name(), 4096)
+      || !boundedExactObjectField(catalog.connector_provider(), 4096)
+      || !boundedExactObjectField(catalog.catalog_incarnation_id(), 4096)
+      || catalog.catalog_revision() == 0 || catalog.catalog_revision() > INT64_MAX
+      || fingerprint.algorithm() != pb::Checksum::ALGORITHM_SHA256 || fingerprint.digest().size() != 32
+      || !fingerprint.GetReflection()->GetUnknownFields(fingerprint).empty()
+      || generationRoot.empty() || generationRoot.size() > 8192
+      || !lease || !taskDeadlineEpochMs || scratch.empty() || scratch.size() > kExactReadRangeBytes || !consume) {
+    invalidScope();
+  }
+  constexpr auto provider = pb::ExactObjectRevisionRef::PROVIDER_OSS;
+  const auto [bucket, key] = requireExactObjectLocation(provider, original.uri(), false);
+  (void)bucket;
+  const auto catalogBytes = catalog.SerializeAsString();
+  auto route = requireExactObjectRoute({provider, original.uri(), key, scopeSha256, catalogBytes,
+      generationRoot, ExactObjectRouteProfile::ArtifactGeneration}, storage, tenant);
+  auto task = lease->exactReadDeadline(taskDeadlineEpochMs);
+  if (!task) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  const auto taskUntil = task->callDeadline();
+  if (!taskUntil) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+  auto reader = lease->openReader(std::min(until, *taskUntil), [&] {
+    lease->requireReadActive(*task, until);
+    auto opened = openOssReader(std::string(key), original.version(), original.size(),
+        std::move(route), storage, workerCaBundle);
+    lease->requireReadActive(*task, until);
+    return opened;
+  });
+  copyExactFileRanges({original.sha256(), original.size()}, scratch,
+      [&](uint64_t offset, std::span<char> window) -> std::string_view {
+        const auto status = lease->readOriginalRange(*reader, original.size(), *task, offset,
+            {reinterpret_cast<uint8_t*>(window.data()), window.size()}, until);
+        if (status != RangeStatus::OK) throw ScopedRangeReadError(status);
+        return {window.data(), window.size()};
+      }, consume, [&] { lease->requireReadActive(*task, until); });
 }
 
 }  // namespace pangrova::resource

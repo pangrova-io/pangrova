@@ -1,10 +1,8 @@
 #include "engine/resource/ScopedVersionReadLease.h"
 
-#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/split/ExactSourceIdentity.h"
 
-#include <algorithm>
 #include <stdexcept>
 
 namespace pangrova::resource {
@@ -48,38 +46,7 @@ ObservedObjectStat ScopedVersionReadLease::statExact(StorageReadLease::Deadline 
 
 RangeStatus ScopedVersionReadLease::readAt(uint64_t offset, std::span<uint8_t> destination,
     StorageReadLease::Deadline until) const {
-  if (offset > size_ || destination.size() > kExactReadRangeBytes || destination.size() > size_ - offset) {
-    return RangeStatus::INVALID_RANGE;
-  }
-  const auto taskUntil = deadline_->callDeadline();
-  if (!taskUntil) return RangeStatus::DEADLINE;
-  auto reservation = lease_->admit(destination.size(), std::min(until, *taskUntil));
-  const auto currentStatus = [&] {
-    const auto status = reservation.status();
-    if (status != RangeStatus::OK) return status;
-    return deadline_->callDeadline() ? RangeStatus::OK : RangeStatus::DEADLINE;
-  };
-  auto status = currentStatus();
-  if (status != RangeStatus::OK || destination.empty()) return status;
-  ScopedRangeReadContext context;
-  context.deadline = reservation.deadline();
-  context.stopped = [&] { return currentStatus() != RangeStatus::OK; };
-  context.beforeCall = [&] {
-    const auto current = currentStatus();
-    if (current != RangeStatus::OK) throw ScopedRangeReadError(current);
-    reservation.startCall();
-  };
-  try {
-    reader_->readRange(offset, destination.size(), reinterpret_cast<char*>(destination.data()), context);
-    // Count the genuine completed backend bytes before releasing this drain owner.
-    reservation.completeCall(destination.size());
-    status = currentStatus();
-    if (status != RangeStatus::OK) std::fill(destination.begin(), destination.end(), uint8_t{0});
-    return status;
-  } catch (const ScopedRangeReadError& failure) {
-    status = currentStatus();
-    return status == RangeStatus::OK ? failure.status() : status;
-  }
+  return lease_->readOriginalRange(*reader_, size_, *deadline_, offset, destination, until);
 }
 
 }  // namespace pangrova::resource

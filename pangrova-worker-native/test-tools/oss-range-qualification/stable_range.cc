@@ -3,6 +3,7 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
 #include "engine/resource/ScopedVersionReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
 #include <alibabacloud/oss/OssClient.h>
@@ -109,6 +110,44 @@ int main(int argc, char** argv) {
     return fixture(endpoint, true, std::move(name), "version+/=7", kSize);
   };
   const std::string_view operation = argc == 4 ? argv[3] : "";
+  if (operation == "artifact-read") {
+    constexpr uint64_t chunk = 4ULL * 1024 * 1024;
+    constexpr uint64_t total = 2 * chunk + 17;
+    auto task = fixture(endpoint, true, "generation/data", "old", total);
+    auto artifactBudget = std::make_shared<TaskObjectReadBudget>(2 * total);
+    auto artifactLease = std::make_shared<StorageReadLease>(artifactBudget, Clock::now() + 2min, 1, chunk);
+    std::vector<char> scratch(chunk);
+    const auto scope = pangrova::resource::test::oss::framedSha({"pangrova-object-route-v1",
+        "artifact-generation-v2", "OSS", "fixture-bucket", "warehouse/generation", endpoint,
+        "cn-hangzhou", "warehouse/generation", "true", "", ""});
+    for (const auto& version : {std::pair{"old", 'a'}, std::pair{"current", 'b'}}) {
+      std::fill(scratch.begin(), scratch.end(), version.second);
+      FileContentDigest digest;
+      digest.append({scratch.data(), scratch.size()});
+      digest.append({scratch.data(), scratch.size()});
+      digest.append({scratch.data(), 17});
+      const auto expected = digest.finish();
+      const ArtifactObjectRevision original(ArtifactObjectProvider::OSS,
+          "oss://fixture-bucket/warehouse/generation/asset.bin", version.first, total, expected.sha256);
+      uint64_t consumed = 0;
+      readPrivateOssArtifact(original, task.splits(0).catalog(), "oss://fixture-bucket/warehouse/generation",
+          scope, task.worker_local_storage_bindings(0), "tenant", artifactLease, task.deadline_epoch_ms(),
+          Clock::now() + 45s, scratch, [&](std::string_view bytes) {
+            if (!std::all_of(bytes.begin(), bytes.end(), [&](char value) { return value == version.second; })) {
+              throw std::runtime_error("Artifact qualification bytes differ from original revision");
+            }
+            consumed += bytes.size();
+          }, argv[2]);
+      if (consumed != total) return 61;
+    }
+    const auto observed = artifactBudget->snapshot();
+    if (observed.payload_calls != 6 || observed.failed_calls || observed.requested_bytes != 2 * total
+        || observed.returned_bytes != 2 * total || artifactBudget->activeReads() != 0) return 62;
+    artifactLease->revokeAndDrain();
+    artifactBudget->stopAndDrain();
+    std::cout << "OSS_ARTIFACT_RESULT " << observed.payload_calls << " " << observed.returned_bytes << std::endl;
+    return 0;
+  }
   // No provider factory (and therefore no signing) may be entered for
   // an expired task or a revoked credential generation.
   auto openingTask = original("valid");

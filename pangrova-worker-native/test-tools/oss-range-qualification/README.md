@@ -100,6 +100,14 @@ counters. Configure a test build with `PANGROVA_LINK_OSS_READER=ON` and run
 `cmake --build build --target pangrova_oss_dwio_qualification`. This is a
 qualification target, not public task admission or a real-cloud verdict.
 
+The same isolated range qualification also streams two immutable versions of
+one artifact through the shared artifact-generation route and existing task
+and credential owner. The provider uses the official signer, the caller owns
+only 4 MiB of scratch, and the independent fixture checks exact original
+version, every requested byte, complete SHA-256, and final accounted calls.
+Private output is not publishable until the digest and final checkpoint pass;
+this is not admission for public artifact reads, writes, retention or GC.
+
 ## Production gates and dependency compatibility
 
 The TLS fixture opens overlapping readers on separate threads and destroys

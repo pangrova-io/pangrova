@@ -1,0 +1,52 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "pangrova/protocol/v2/task.pb.h"
+
+namespace pangrova::resource {
+
+// Non-secret literal route derived from the retained original receipt. It is
+// not a permission or the provider's transport endpoint validation.
+enum class ObjectAddressingMode { VirtualHosted, PathStyle, Cname };
+
+struct ExactObjectRoute {
+  std::string bucket;
+  std::string endpoint;
+  std::string region;
+  ObjectAddressingMode addressing;
+  bool tls;
+  bool pathStyle() const { return addressing == ObjectAddressingMode::PathStyle; }
+  bool cname() const { return addressing == ObjectAddressingMode::Cname; }
+};
+
+// Fixed vocabulary from the Java filesystem route contracts. Only an ordinary
+// source uses the catalog warehouse itself; other profiles require a child root.
+enum class ExactObjectRouteProfile {
+  OrdinarySource, IcebergWarehouse, PaimonRetainedSource, ArtifactGeneration
+};
+
+struct ExactObjectRouteIdentity {
+  protocol::v2::ExactObjectRevisionRef::Provider provider;
+  std::string_view uri;
+  std::string_view object_key;
+  std::string_view scope_sha256;
+  std::string_view catalog;
+  std::string_view root_uri;
+  ExactObjectRouteProfile profile;
+};
+
+bool boundedExactObjectField(std::string_view value, std::size_t maximum);
+std::string_view exactObjectProviderName(protocol::v2::ExactObjectRevisionRef::Provider provider);
+
+// Views point into the supplied URI, which must outlive their use.
+std::pair<std::string_view, std::string_view> requireExactObjectLocation(
+    protocol::v2::ExactObjectRevisionRef::Provider provider, std::string_view uri, bool root);
+
+ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& original,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
+}  // namespace pangrova::resource
