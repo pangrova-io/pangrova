@@ -418,7 +418,8 @@ class JournalManagedSourceReadRootsTest {
         var issuance = seedIssuance(source);
         var original = event("before-v221", issuance);
         seedHistoricalIssuance(source, original);
-        var migrator = Flyway.configure().dataSource(source).locations("classpath:db/migration").load();
+        // This regression qualifies the exact V220 -> V221 transition, not future migrations.
+        var migrator = Flyway.configure().dataSource(source).locations("classpath:db/migration").target("221").load();
         assertThat(migrator.migrate().migrationsExecuted).isOne();
         assertThat(migrator.validateWithResult().validationSuccessful).isTrue();
         assertThat(migrator.migrate().migrationsExecuted).isZero();
