@@ -15,7 +15,7 @@
 #include "TestTempDirectory.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "TestMemoryHelper.h"
-#include "capabilities/capability/FunctionPlanBindings.h"
+#include "capabilities/capability/PlanFunctionDeclarations.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"
 #include "google/protobuf/descriptor.pb.h"

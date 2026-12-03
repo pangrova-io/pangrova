@@ -1,4 +1,4 @@
-#include "capabilities/capability/FunctionPlanBindings.h"
+#include "capabilities/capability/PlanFunctionDeclarations.h"
 
 #include <stdexcept>
 #include <utility>

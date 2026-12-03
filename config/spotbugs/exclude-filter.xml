@@ -1126,12 +1126,6 @@
         <Field name="schema"/>
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
     </Match>
-    <Match>
-        <Class name="org.pangrova.indexing.planner.vector.VectorSearchNode"/>
-        <Method name="~(&lt;init&gt;|retrievalCapability)"/>
-        <Field name="retrievalCapability"/>
-        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
-    </Match>
 
     <!-- QueryPlanOwnershipTest proves each query has an independent cluster. These explicitly
          NotThreadSafe wrappers lend that query's tree to planner consumers; no RelNode cache
@@ -1938,11 +1932,6 @@
     <Match>
         <Class name="org.pangrova.streaming.writer.incremental.IncrementalWriter"/>
         <Field name="tableWriter" type="org.pangrova.connector.api.write.TableWriter"/>
-        <Bug pattern="EI_EXPOSE_REP2"/>
-    </Match>
-    <Match>
-        <Class name="org.pangrova.streaming.writer.mergetree.MergeTreeTableWriter"/>
-        <Field name="scheduler" type="org.pangrova.streaming.maintenance.MaintenanceScheduler"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
     <Match>

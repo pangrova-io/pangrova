@@ -146,6 +146,7 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-config</artifactId>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>

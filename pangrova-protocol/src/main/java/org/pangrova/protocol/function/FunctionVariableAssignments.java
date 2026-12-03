@@ -11,13 +11,13 @@ import java.util.HashMap;
 import java.util.Map;
 
 /** Per-call registered variable assignment; never shared between overload candidates. */
-final class FunctionSignatureBindings {
+final class FunctionVariableAssignments {
     private final Map<String, FunctionTypeVariable> declarations = new HashMap<>();
     private final Map<String, Type> types = new HashMap<>();
     private final Map<String, Long> integers = new HashMap<>();
     private final FunctionPhysicalTypeProjector projector;
 
-    FunctionSignatureBindings(FunctionSignatureContract signature, FunctionPhysicalTypeProjector projector) {
+    FunctionVariableAssignments(FunctionSignatureContract signature, FunctionPhysicalTypeProjector projector) {
         this.projector = projector;
         if (signature.getVariablesCount() > 256 || !signature.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Registered signature variables exceed their bounds");

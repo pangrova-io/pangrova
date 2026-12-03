@@ -39,12 +39,12 @@ public final class DurablePartitionRequest {
 
     /** Shares the validated template, plan bytes and checksum for one durable stage. */
     public static final class StageRequestPlan {
-        private final GenerationPartitionBinder.StageBindings bindings;
+        private final GenerationPartitionBinder.ValidatedStageInputs bindings;
         private final TaskRequestFactory.FrozenStagePlan plan;
 
         /** Freezes the canonical request plan before taking any partition claim. */
         public StageRequestPlan(StagePlan stage, List<ModelSnapshot> models) {
-            bindings = new GenerationPartitionBinder.StageBindings(stage, models);
+            bindings = new GenerationPartitionBinder.ValidatedStageInputs(stage, models);
             plan = new TaskRequestFactory.FrozenStagePlan(bindings.planBytes());
         }
     }

@@ -64,6 +64,17 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void coordinatorCoreDoesNotCarryProcessConfigurationAtRuntime() {
+        String control = "pangrova-coordination-control";
+        String config = "pangrova-config";
+        assertThat(MODEL.pomDependencies(control)).containsEntry(config, "test");
+        assertThat(MODEL.imports(control).get("main")).doesNotContain(config);
+        assertThat(MODEL.policies().get(control).forbiddenImports()).contains(config);
+        assertProductionClosureExcludes(control, Set.of(config));
+        assertThat(MODEL.pomDependencies("pangrova-server-coordinator")).containsEntry(config, "compile");
+    }
+
+    @Test
     void typedConfigurationHasNoInternalModuleDependencies() {
         String config = "pangrova-config";
         assertThat(MODEL.pomDependencies(config)).isEmpty();
@@ -435,6 +446,24 @@ class ModuleDependencyPropertyTest {
             assertThat(MODEL.imports(protocol).get(scope)).doesNotContainAnyElementsOf(transports);
         }
         assertProductionClosureExcludes(protocol, transports);
+    }
+
+    @Test
+    void clientTransportAndHttpSdkKeepTheirDirectOwnerBoundaries() {
+        Map<String, String> boundaries = Map.of("pangrova-transport-client", "pangrova-transport-http",
+                "pangrova-client-http", "pangrova-protocol");
+        boundaries.forEach((source, target) -> {
+            var policy = MODEL.policies().get(source);
+            assertThat(policy.allowedImports()).doesNotContain(target);
+            assertThat(policy.forbiddenImports()).contains(target);
+            assertThat(MODEL.pomDependencies(source)).doesNotContainKey(target);
+            for (String scope : List.of("main", "test")) {
+                assertThat(MODEL.imports(source).get(scope)).doesNotContain(target);
+            }
+        });
+        // Result decoding still needs the canonical Protocol contracts through Transport Client.
+        assertThat(MODEL.pomDependencies("pangrova-transport-client"))
+                .containsEntry("pangrova-protocol", "compile");
     }
 
     @Test

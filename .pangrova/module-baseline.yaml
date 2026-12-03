@@ -913,7 +913,7 @@ artifacts:
       pangrova-ai-control: compile
       pangrova-batch: compile
       pangrova-common: compile
-      pangrova-config: compile
+      pangrova-config: test
       pangrova-connector-api: compile
       pangrova-connector-iceberg: test
       pangrova-connector-lance: test

@@ -257,7 +257,7 @@ permitted access across modules and the Java/Native boundary; a dependency graph
 sketch is not a substitute for those rules. Coordinator production dependencies
 exclude the Worker JAR and JNI. The shared result address lives in Common.
 Client HTTP owns REST requests and authentication. Transport Client fetches and
-decodes result batches, and Transport Flight serves results. Execution Core
+decodes result batches, and Transport Flight serves results. Execution Context
 retains task dispatch outcomes with their exact Protocol shuffle descriptors. Scheduler-facing Query/Task adapters borrow
 the authoritative registries and are explicitly composed by Server Coordinator.
 

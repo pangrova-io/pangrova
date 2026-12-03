@@ -137,7 +137,7 @@ Protocol sources are generated from `pangrova-protocol`.
 | `capabilities/` | Velox, Protocol, `engine/velox/`, `indexing/`, `vector/` |
 | `indexing/` | Velox, `engine/{observability,resource,split}/` |
 | `vector/` | Arrow, `engine/{memory,resource,velox}/` |
-| `udf/` | Velox, `command/resource/` handle registry, `engine/` |
+| `udf/` | Velox, JNI callback declarations, `engine/` |
 | `lance/` | Lance C FFI, Arrow, `engine/observability/`, `engine/velox/type/`, `engine/columnar/` |
 
 Canonical Substrait-to-Velox physical type projection belongs to
@@ -169,7 +169,7 @@ Red lines:
 - Lance must not depend on command, JNI, or capability-owned headers, including
   through an intermediate header.
 - No local include cycles and no new edges inside a cyclic component group; remove a
-  resolved edge from `check-native-boundaries.sh` in the same change. Inspect edges
+  resolved component edge from `check-native-includes.py` in the same change. Inspect edges
   with `python3 .pangrova/scripts/check-native-includes.py pangrova-worker-native/src --components`.
 - `engine/` reaches `capabilities/artifact/` or `indexing/` only through these seams:
   the `engine/velox/plan/` artifact, retrieval-merge and generated-values operators and
@@ -252,7 +252,7 @@ the source's `allowedImports` and the target's `exports`/`friendExports`.
 - **Query and coordination.** Server or test assembly selects Query and Coordination
   backends. HA binds one execution-anchor backend before startup; task completion
   requires an explicitly selected write journal. In-memory leases provide no
-  inter-process exclusion. Query owns session and stage completion; Execution Core
+  inter-process exclusion. Query owns session and stage completion; Execution Context
   owns `QueryExecutionScope` and binds it at dispatch. Placement shares the
   topology-owned cache-affinity router and never imports Query split lease managers.
 - **AI Control.** The process root supplies the real

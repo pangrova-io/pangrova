@@ -18,11 +18,11 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class DurableStageBindingsTest {
+class ValidatedStageInputsTest {
     @Test
     void equivalentClaimsReuseTheValidatedTemplateAndDifferentAuthorityIsRejected() {
         var original = stage(7);
-        var bindings = new GenerationPartitionBinder.StageBindings(original, List.of());
+        var bindings = new GenerationPartitionBinder.ValidatedStageInputs(original, List.of());
         var first = bindings.requireStage(stage(7), List.of());
         assertThat(bindings.requireStage(stage(7), List.of())).isSameAs(first);
         assertThat(bindings.planBytes()).containsExactly(original.planBytes());

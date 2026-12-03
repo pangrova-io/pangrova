@@ -57,7 +57,7 @@ unimplemented targets must not be written as current state.
   background-task execution ownership, respectively, and belong to Execution API.
   Query publishes lifecycle, audit, and journal point-lookup contracts. Pre-submission
   validation and binding that depend on concrete task requests, generated-column
-  protocols, and Native runtime capability are implemented by Execution Binding.
+  protocols, and Native runtime capability are implemented by Execution Context.
 - Table publishes the operations required by ownership, statistics, maintenance,
   and governance binding. Table Persistence API independently owns backend
   factories and a set of repository instances belonging to the same authority.
@@ -110,7 +110,7 @@ unimplemented targets must not be written as current state.
   drain are recorded separately; one completion flag does not replace them.
 - All query writes share Query API's WriteAuthorityRequest / WriteAuthorityResolver;
   ordinary writes and generated-column writes both validate the real current
-  authority receipt through Execution Binding's WriteAuthorityAdmission before
+  authority receipt through Execution Context's WriteAuthorityAdmission before
   allocation. Server fixes the authority implementation at construction time and
   cannot replace it through a runtime setter; writes are explicitly rejected when
   it is not configured. The generated-column Catalog property codec belongs to
@@ -147,7 +147,7 @@ unimplemented targets must not be written as current state.
   capability wire identity.
 - Query API holds query sessions and DAG terminal notifications; QueryExecutionScope,
   which binds live/durable authority, wire write configuration, and retrieval
-  intent, belongs to Execution Binding and does not depend on the Coordinator
+  intent, belongs to Execution Context and does not depend on the Coordinator
   scheduling entry. Fragment queries receive only the real session, snapshot
   selection, and write mode; serialization receives only column names. Control-plane
   Worker adapters, generated-result reads, and shuffle persistence evidence stay
@@ -252,7 +252,9 @@ Typed configuration owns its option values, YAML loading and validation. The
 standalone Config artifact uses YAML and logging without importing an internal
 domain or acquiring Common's JSON stack. Process roles declare their actual
 domain dependencies; configuration must not become an incidental carrier for
-those dependencies.
+those dependencies. Coordinator Control uses its own resilience option loader
+and no Config artifact in production; its native Worker fixture keeps Config at
+test scope while Server Coordinator owns actual process configuration.
 
 Operational policy and recovery composition belongs to Server Coordinator,
 which constructs the RecoveryPlaybook directly. Coordination Control does not
@@ -300,6 +302,8 @@ Protocol owns canonical execution messages and their schema codecs. Its internal
 compile and runtime contracts do not depend on HTTP, Flight, or Client Transport
 implementations. Protocol tests consume the same contract boundary. Transport and
 process composition select their own adapters without reversing that ownership.
+Transport Client does not import HTTP transport implementation; HTTP Client uses
+Transport Client for results rather than directly importing Protocol.
 
 Format providers depend on Connector API and the applicable shared data contracts,
 not the plugin host. The fixed split factory belongs to Connector API and exposes
