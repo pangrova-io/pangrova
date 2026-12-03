@@ -101,6 +101,24 @@ class ModuleDependencyPropertyTest {
     }
 
     @Test
+    void metadataCatalogProductionClosureExcludesGenerationAndIndexingFixtureDependencies() {
+        String catalog = "pangrova-metadata-catalog";
+        Set<String> fixtureDependencies = Set.of("pangrova-security-codec", "pangrova-generation-api",
+                "pangrova-persistence-jdbc-api", "pangrova-persistence-query-api", "pangrova-generation-codec",
+                "pangrova-persistence-jdbc-support", "pangrova-persistence-generation-api", "pangrova-generation-workflow");
+        for (String fixture : fixtureDependencies) {
+            assertThat(MODEL.pomDependencies(catalog)).containsEntry(fixture, "test");
+        }
+        assertThat(MODEL.pomDependencies(catalog)).doesNotContainKey("pangrova-indexing-api")
+                .containsEntry("pangrova-schema-migrations", "runtime");
+        // Query persistence remains reachable through Governance Runtime; it is not a direct catalog contract.
+        assertProductionClosureExcludes(catalog, Set.of("pangrova-function-api", "pangrova-generation-api",
+                "pangrova-generation-codec", "pangrova-generation-workflow", "pangrova-indexing-api",
+                "pangrova-persistence-generation-api", "pangrova-persistence-jdbc-api", "pangrova-persistence-jdbc-support",
+                "pangrova-protocol", "pangrova-security-codec", "pangrova-shuffle-api"));
+    }
+
+    @Test
     void executionContextProductionClosureExcludesGenerationAndQueryPersistencePorts() {
         assertProductionClosureExcludes("pangrova-execution-context",
                 Set.of("pangrova-persistence-generation-api", "pangrova-persistence-query-api"));

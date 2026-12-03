@@ -2099,13 +2099,12 @@ artifacts:
       pangrova-file: test
       pangrova-filesystem-api: test
       pangrova-filesystem-oss: test
-      pangrova-generation-api: compile
-      pangrova-generation-codec: compile
-      pangrova-generation-workflow: compile
+      pangrova-generation-api: test
+      pangrova-generation-codec: test
+      pangrova-generation-workflow: test
       pangrova-governance-api: compile
       pangrova-governance-lineage-openlineage: test
       pangrova-governance-runtime: compile
-      pangrova-indexing-api: compile
       pangrova-metadata-api: compile
       pangrova-metadata-codec: compile
       pangrova-observability-api: compile
@@ -2113,12 +2112,12 @@ artifacts:
       pangrova-persistence-catalog-postgresql: test
       pangrova-persistence-file-api: test
       pangrova-persistence-file-postgresql: test
-      pangrova-persistence-generation-api: compile
+      pangrova-persistence-generation-api: test
       pangrova-persistence-generation-postgresql: test
       pangrova-persistence-governance-postgresql: test
-      pangrova-persistence-jdbc-api: compile
-      pangrova-persistence-jdbc-support: compile
-      pangrova-persistence-query-api: compile
+      pangrova-persistence-jdbc-api: test
+      pangrova-persistence-jdbc-support: test
+      pangrova-persistence-query-api: test
       pangrova-persistence-query-postgresql: test
       pangrova-persistence-security-api: compile
       pangrova-persistence-security-postgresql: test
@@ -2132,7 +2131,7 @@ artifacts:
       pangrova-schema-migrations: runtime
       pangrova-security-access: test
       pangrova-security-api: compile
-      pangrova-security-codec: compile
+      pangrova-security-codec: test
       pangrova-security-secrets: compile
       pangrova-shuffle-api: test
       pangrova-table: compile
