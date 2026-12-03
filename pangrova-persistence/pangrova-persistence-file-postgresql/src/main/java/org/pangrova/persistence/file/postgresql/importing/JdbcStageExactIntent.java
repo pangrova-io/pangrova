@@ -1,5 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -27,7 +28,7 @@ final class JdbcStageExactIntent {
 
     static FrozenExactIntent freeze(Connection connection, StageImportStore.State state,
             List<StageImportManifest.JoinedExactCopy> copies, FrozenExactIntent intent,
-            UserIdentity identity, JdbcStageImportStore.CurrentAuthority authority) throws SQLException {
+            UserIdentity identity, StageImportTransactionAuthority authority) throws SQLException {
         UUID id = state.manifest().importId();
         var prior = read(connection, state);
         if (prior.isPresent()) {
@@ -47,7 +48,7 @@ final class JdbcStageExactIntent {
 
     static FrozenExactIntent requireFrozen(Connection connection, StageImportStore.State state,
             List<StageImportManifest.JoinedExactCopy> copies, UserIdentity identity,
-            JdbcStageImportStore.CurrentAuthority authority) throws SQLException {
+            StageImportTransactionAuthority authority) throws SQLException {
         var intent = read(connection, state).orElseThrow(JdbcStageImportStore::denied);
         authority.requireExactIntent(connection, state, intent, copies, identity, false);
         return intent;

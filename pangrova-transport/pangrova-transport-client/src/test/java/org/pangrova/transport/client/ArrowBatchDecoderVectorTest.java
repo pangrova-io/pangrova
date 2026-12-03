@@ -5,6 +5,8 @@ import org.pangrova.transport.client.exception.TransportException;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
+import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.FixedSizeListVector;
@@ -23,6 +25,7 @@ import org.pangrova.protocol.type.VectorLogicalType;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.channels.Channels;
+import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.util.List;
 import java.util.Map;
@@ -179,6 +182,94 @@ class ArrowBatchDecoderVectorTest {
     private static final Field FLOAT_CHILD = new Field(
             "item", FieldType.notNullable(new ArrowType.FloatingPoint(
                     FloatingPointPrecision.SINGLE)), null);
+
+    @Test
+    void fixedVectorTwoRowsDecodeFromOfficialArrowStream() throws Exception {
+        try (RootAllocator allocator = new RootAllocator();
+             VectorSchemaRoot root = VectorSchemaRoot.create(
+                     new Schema(List.of(fixedFloatVectorField("embedding", 3))), allocator)) {
+            root.allocateNew();
+            var vector = (FixedSizeListVector) root.getVector(0);
+            setFixedFloatRow(vector, 0, 0.1f, 0.2f, 0.3f);
+            setFixedFloatRow(vector, 1, 0.4f, 0.5f, 0.6f);
+            root.setRowCount(2);
+
+            ResultBatch result = ArrowBatchDecoder.decode(writeRoot(root));
+            assertThat(result.columns().get(0).typeName()).isEqualTo("VECTOR(3)");
+            assertThat(result.rows()).hasSize(2);
+            assertThat((float[]) result.rows().get(0)[0]).containsExactly(0.1f, 0.2f, 0.3f);
+            assertThat((float[]) result.rows().get(1)[0]).containsExactly(0.4f, 0.5f, 0.6f);
+        }
+    }
+
+    @Test
+    void fixedVectorPreservesNullableParentFromOfficialArrowStream() throws Exception {
+        try (RootAllocator allocator = new RootAllocator();
+             VectorSchemaRoot root = VectorSchemaRoot.create(
+                     new Schema(List.of(fixedFloatVectorField("v", 2))), allocator)) {
+            root.allocateNew();
+            var vector = (FixedSizeListVector) root.getVector(0);
+            setFixedFloatRow(vector, 0, 1.0f, 2.0f);
+            vector.setNull(1);
+            root.setRowCount(2);
+
+            ResultBatch result = ArrowBatchDecoder.decode(writeRoot(root));
+            assertThat(result.columns().get(0).allowsNull()).isTrue();
+            assertThat(result.rows()).hasSize(2);
+            assertThat((float[]) result.rows().get(0)[0]).containsExactly(1.0f, 2.0f);
+            assertThat(result.rows().get(1)[0]).isNull();
+        }
+    }
+
+    @Test
+    void scalarDescriptorCarriesNoVectorDeclaration() throws Exception {
+        var scalar = new Field("col", FieldType.nullable(new ArrowType.Utf8()), null);
+        ResultBatch result = ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(scalar))));
+        var descriptor = result.columns().get(0);
+        assertThat(descriptor.name()).isEqualTo("col");
+        assertThat(descriptor.sqlType()).isEqualTo(Types.VARCHAR);
+        assertThat(descriptor.logicalType()).isEmpty();
+        assertThat(descriptor.vectorArrayClass()).isEmpty();
+        assertThat(result.rows()).isEmpty();
+    }
+
+    @Test
+    void mixedScalarsAndFixedVectorRetainColumnOrderFromOfficialArrowStream() throws Exception {
+        var fields = List.of(new Field("id", FieldType.nullable(new ArrowType.Int(32, true)), null),
+                fixedFloatVectorField("emb", 3),
+                new Field("name", FieldType.nullable(new ArrowType.Utf8()), null));
+        try (RootAllocator allocator = new RootAllocator();
+             VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(fields), allocator)) {
+            root.allocateNew();
+            ((IntVector) root.getVector(0)).setSafe(0, 42);
+            setFixedFloatRow((FixedSizeListVector) root.getVector(1), 0, 0.5f, 0.6f, 0.7f);
+            ((VarCharVector) root.getVector(2)).setSafe(0, "test".getBytes(StandardCharsets.UTF_8));
+            root.setRowCount(1);
+
+            ResultBatch result = ArrowBatchDecoder.decode(writeRoot(root));
+            assertThat(result.columns()).extracting(ColumnDescriptor::name).containsExactly("id", "emb", "name");
+            assertThat(result.rows()).hasSize(1);
+            Object[] row = result.rows().get(0);
+            assertThat(row[0]).isEqualTo(42);
+            assertThat((float[]) row[1]).containsExactly(0.5f, 0.6f, 0.7f);
+            assertThat(row[2]).isEqualTo("test");
+        }
+    }
+
+    private static Field fixedFloatVectorField(String name, int dimension) {
+        return new Field(name, new FieldType(true, new ArrowType.FixedSizeList(dimension), null,
+                Map.of("ARROW:extension:name", "pangrova.vector",
+                        "ARROW:extension:metadata", Integer.toString(dimension))), List.of(FLOAT_CHILD));
+    }
+
+    private static void setFixedFloatRow(FixedSizeListVector vector, int row, float... values) {
+        vector.setNotNull(row);
+        var coordinates = (Float4Vector) vector.getDataVector();
+        int offset = row * values.length;
+        for (int index = 0; index < values.length; index++) {
+            coordinates.setSafe(offset + index, values[index]);
+        }
+    }
 
     @Test
     void annotatedVectorRoundTripsWithoutConvertingOrdinaryFloatArray() throws Exception {

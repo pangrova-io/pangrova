@@ -17,6 +17,7 @@ import org.pangrova.filesystem.api.blob.ManagedFileRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.security.api.exception.AccessDeniedException;
@@ -40,49 +41,18 @@ public final class JdbcStageImportStore implements StageImportStore {
     static final String HOLD_KIND = "STAGE_IMPORT";
     private final JdbcConnectionSource connections;
     private final ExecutionTransactionFence executions;
-    private final CurrentAuthority authority;
+    private final StageImportTransactionAuthority authority;
     private final Optional<ObjectLocation> exactDestination;
     private final SecureRandom random = new SecureRandom();
 
-    /** Mandatory actual authority ports; neither caller booleans nor a one-time login prove current access. */
-    public interface CurrentAuthority {
-        void requireCurrent(Connection connection, StageImportManifest manifest, UserIdentity identity)
-                throws SQLException;
-        void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt)
-                throws SQLException;
-        /** Exact pre-I/O scheduled issuance; old/private fixtures without it never enroll late receipt custody. */
-        default Optional<StageImportAccess.OriginalIssuance> originalIssuance(Connection connection,
-                StageImportManifest manifest, StageImportAccess.Attempt attempt) throws SQLException {
-            return Optional.empty();
-        }
-        void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
-                StageImportManifest.VerifiedCopy receipt) throws SQLException;
-        Optional<StageImportAccess.JoinedExactPublication> requireJoined(Connection connection,
-                StageImportManifest manifest, StageImportAccess.Attempt attempt, String sourceSha256,
-                byte[] canonicalResult, boolean succeeded) throws SQLException;
-        void requirePredecessorDrained(Connection connection, StageImportManifest manifest,
-                StageImportAccess.Attempt predecessor, byte[] canonicalDrain) throws SQLException;
-        /** Private composition may verify an actual frozen locator using its retained storage key registry. */
-        default void requireExactIntent(Connection connection, State state, FrozenExactIntent intent,
-                java.util.List<StageImportManifest.JoinedExactCopy> joined, UserIdentity identity,
-                boolean initial) throws SQLException {
-            throw denied();
-        }
-        void requireBinding(Connection connection, State state, StageWriteIntent binding, UserIdentity identity)
-                throws SQLException;
-        void requireCommitted(Connection connection, State state, SnapshotPublication publication,
-                UserIdentity identity) throws SQLException;
-        void requireAborted(Connection connection, State state, UserIdentity identity) throws SQLException;
-    }
-
     public JdbcStageImportStore(DataSource source, ExecutionTransactionFence executions,
-            CurrentAuthority authority) {
+            StageImportTransactionAuthority authority) {
         this(source, executions, authority, Optional.empty());
     }
 
     /** Explicit private producer assembly; the ordinary Stage runtime never selects this constructor. */
     public JdbcStageImportStore(DataSource source, ExecutionTransactionFence executions,
-            CurrentAuthority authority, ObjectLocation exactDestination) {
+            StageImportTransactionAuthority authority, ObjectLocation exactDestination) {
         this(source, executions, authority, Optional.of(exactDestination));
         if (exactDestination.baseKey().isEmpty() || !exactDestination.profile().credentials().isEmpty()) {
             throw new IllegalArgumentException("Stage publication requires a dedicated credential-free managed root");
@@ -91,7 +61,7 @@ public final class JdbcStageImportStore implements StageImportStore {
     }
 
     private JdbcStageImportStore(DataSource source, ExecutionTransactionFence executions,
-            CurrentAuthority authority, Optional<ObjectLocation> exactDestination) {
+            StageImportTransactionAuthority authority, Optional<ObjectLocation> exactDestination) {
         this.connections = Objects.requireNonNull(source)::getConnection;
         this.executions = Objects.requireNonNull(executions);
         this.authority = Objects.requireNonNull(authority);

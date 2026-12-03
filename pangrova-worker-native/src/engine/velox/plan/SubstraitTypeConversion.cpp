@@ -1,7 +1,7 @@
 // Canonical Substrait type and expression structure conversion.
 // Literals and scalar binding live in their own conversion units.
 #include "engine/velox/plan/VeloxPlanConverter.h"
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 
 #include "velox/core/Expressions.h"
 #include "velox/type/Type.h"

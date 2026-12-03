@@ -28,7 +28,7 @@ import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.streaming.api.cdc.CdcLifecycleManager;
 import org.pangrova.streaming.api.cdc.CdcRegistrationStore;
 import org.pangrova.streaming.cdc.CdcRegistrationHandler;
-import org.pangrova.streaming.maintenance.MaintenanceScheduler;
+import org.pangrova.table.maintenance.MaintenanceScheduler;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,7 +49,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     // Streaming
     private CdcRegistrationHandler cdcRegistrationHandler;
     private MaintenanceScheduler maintenanceScheduler;
-    private org.pangrova.streaming.maintenance.MaintenanceTableSource maintenanceTableSource;
+    private org.pangrova.table.api.maintenance.MaintenanceTableSource maintenanceTableSource;
 
     // Governance
     private GovernanceContext governanceModule;
@@ -512,8 +512,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         }
         org.pangrova.table.maintenance.TableControlMaintenanceService policies =
                 catalogs.tableMaintenance();
-        org.pangrova.streaming.maintenance.MaintenanceConfig maintenanceConfig =
-                org.pangrova.streaming.maintenance.MaintenanceConfig.defaults();
+        org.pangrova.table.maintenance.MaintenanceConfig maintenanceConfig =
+                org.pangrova.table.maintenance.MaintenanceConfig.defaults();
         var executor = new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
                 catalogs, policies, distributedLease, config.coordinatorId(), new OtelExecutionTraceContextFactory());
         this.maintenanceTableSource =

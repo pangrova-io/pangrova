@@ -13,6 +13,7 @@
 
 #include "TestTempDirectory.h"
 #include "vector/diskann/DiskAnnBuilder.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 
 namespace pangrova::vector::diskann::test {
@@ -76,14 +77,14 @@ TEST(VamanaConnectivityTest, HistoricalReachableGraphRemainsReadableDisconnected
   VamanaIndex rejected(config, disconnected.string());
   EXPECT_FALSE(rejected.loadFromDisk(disconnected.string(), *rejectedReserve));
 
-  if (DiskAnnIndexCache::instance().enabled()) {
-    DiskAnnIndexCache::instance().shutdown();
+  if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
+    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
   }
-  DiskAnnIndexCache::instance().configure(*rejectedReserve);
+  pangrova::artifact::ParsedArtifactCache::instance().configure(*rejectedReserve);
   EXPECT_EQ(DiskAnnIndexCache::instance().getOrLoad(disconnected.string(), 2), nullptr);
-  EXPECT_EQ(DiskAnnIndexCache::instance().reservedBytes(), 0);
-  EXPECT_EQ(DiskAnnIndexCache::instance().usedBytes(), 0);
-  DiskAnnIndexCache::instance().shutdown();
+  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().reservedBytes(), 0);
+  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().usedBytes(), 0);
+  pangrova::artifact::ParsedArtifactCache::instance().shutdown();
 }
 
 TEST(VamanaConnectivityTest, FullBudgetCanReachEverySourceRowEvenAtDegreeOne) {

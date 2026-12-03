@@ -7,9 +7,11 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.api.capability.AiCapabilityDescriptor;
 import org.pangrova.ai.api.exception.AiInvocationException;
 import org.pangrova.ai.api.invocation.GenerationParameters;
+import org.pangrova.ai.api.model.AiModelCatalog;
 
 import java.util.List;
 import java.util.Map;
+import java.util.ServiceLoader;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -22,6 +24,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.pangrova.ai.worker.provider.AiProviderTestConfigurations.inferenceModelConfig;
 
 class ConfiguredAiProviderRegistryTest {
+
+    @Test
+    void installedWorkerCatalogAndRegistryUseTheSameConfiguredDescriptors() {
+        var catalog = ServiceLoader.load(AiModelCatalog.class).findFirst().orElseThrow();
+        assertThat(catalog).isInstanceOf(WorkerAiModelCatalog.class);
+        var config = inferenceModelConfig();
+        try (var registry = new ConfiguredAiProviderRegistry(config, reference -> {
+            throw new AssertionError("Descriptor-only model discovery must not resolve credentials");
+        })) {
+            assertThat(catalog.describeModels(config)).hasSize(1)
+                    .containsExactlyInAnyOrderElementsOf(registry.models());
+        }
+    }
 
     @Test
     void parsesMultipleVersionedModelsAndResolvesSecretsLazily() {

@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "capabilities/capability/FunctionTypeFormulaOps.h"
 #include "google/protobuf/descriptor.h"
 #include "velox/type/Type.h"

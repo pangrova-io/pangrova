@@ -37,7 +37,7 @@ import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
-import org.pangrova.observability.sdk.tracing.QueryTracer;
+import org.pangrova.observability.tracing.QueryTracer;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;

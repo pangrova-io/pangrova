@@ -31,11 +31,47 @@ class NativeIncludeGraphTest(unittest.TestCase):
         self.assertEqual(1, result.returncode)
         self.assertIn("engine -> command: engine/runner.cpp:1 includes command/resource/HandleRegistry.h", result.stderr)
 
+    def test_forbidden_owner_cannot_leak_through_an_intermediate_header(self):
+        for origin, target, bridge in (
+                ("engine", "command", "jni"), ("udf", "command", "jni"),
+                ("lance", "command", "storage"), ("lance", "jni", "engine"),
+                ("lance", "capabilities", "engine")):
+            with self.subTest(origin=origin, target=target):
+                entry = f"{origin}/runner.cpp"
+                intermediate = f"{bridge}/callback.h"
+                forbidden = f"{target}/owner.h"
+                result = self.scan({
+                    entry: f'#include "{intermediate}"\n',
+                    intermediate: f'#include "{forbidden}"\n',
+                    forbidden: "",
+                })
+                self.assertEqual(1, result.returncode)
+                self.assertIn(f"Forbidden transitive Native dependency {origin} -> {target}:", result.stderr)
+                self.assertIn(f"{entry}:1 includes {intermediate}", result.stderr)
+                self.assertIn(f"{intermediate}:1 includes {forbidden}", result.stderr)
+
+    def test_jni_implementation_can_assemble_without_exposing_command_headers(self):
+        result = self.scan({
+            "engine/runner.cpp": '#include "jni/callback.h"\n',
+            "udf/impl.cpp": '#include "jni/callback.h"\n',
+            "jni/callback.h": "",
+            "jni/entry.cpp": '#include "jni/callback.h"\n#include "command/owner.h"\n',
+            "command/owner.h": "",
+        })
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("4 local edges, 0 cycles", result.stdout)
+
     def test_lance_cannot_load_command_headers_for_storage_authorization(self):
         result = self.scan({"command/task/Storage.h": "",
                             "lance/control.cpp": '#include <command/task/Storage.h>\n'})
         self.assertEqual(1, result.returncode)
         self.assertIn("lance -> command: lance/control.cpp:1 includes command/task/Storage.h", result.stderr)
+
+    def test_lance_uses_engine_owned_generic_type_contracts(self):
+        result = self.scan({"capabilities/type.h": "",
+                            "lance/types.cpp": '#include <capabilities/type.h>\n'})
+        self.assertEqual(1, result.returncode)
+        self.assertIn("lance -> capabilities: lance/types.cpp:1 includes capabilities/type.h", result.stderr)
 
     def test_jni_assembles_lance_memory_and_udf_error_reporting(self):
         for origin, target in (("lance", "jni"), ("udf", "command")):
@@ -61,6 +97,21 @@ class NativeIncludeGraphTest(unittest.TestCase):
                             "engine/run.cpp": '#include "jni/api.h"\n#include "isolated/api.h"\n'})
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn("3 local edges, 0 cycles", result.stdout)
+
+    def test_parsed_artifact_cache_reverse_edges_stay_retired(self):
+        for algorithm in ("indexing", "vector"):
+            with self.subTest(algorithm=algorithm):
+                result = self.scan({
+                    "capabilities/api.h": "",
+                    algorithm + "/api.h": "",
+                    "capabilities/impl.cpp": f'#include "{algorithm}/api.h"\n',
+                    algorithm + "/impl.cpp": '#include "capabilities/api.h"\n',
+                })
+                self.assertEqual(1, result.returncode)
+                self.assertIn(
+                    f"New cyclic Native component edge {algorithm} -> capabilities:",
+                    result.stderr,
+                )
 
     def test_new_edge_inside_existing_component_group(self):
         files = {name + "/api.h": "" for name in ("engine", "jni", "vector")}

@@ -1,0 +1,45 @@
+package org.pangrova.persistence.file.api.importing;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.file.api.importing.StageImportAccess;
+import org.pangrova.file.api.importing.StageImportManifest;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.List;
+import java.util.Optional;
+
+/** Borrows the store's already authorized transaction; implementations must not commit or close its connection. */
+@Internal
+public interface StageImportTransactionAuthority {
+    void requireCurrent(Connection connection, StageImportManifest manifest, UserIdentity identity)
+            throws SQLException;
+    void requireAttempt(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt)
+            throws SQLException;
+    /** Exact pre-I/O scheduled issuance; old/private fixtures without it never enroll late receipt custody. */
+    default Optional<StageImportAccess.OriginalIssuance> originalIssuance(Connection connection,
+            StageImportManifest manifest, StageImportAccess.Attempt attempt) throws SQLException {
+        return Optional.empty();
+    }
+    void requireVerified(Connection connection, StageImportManifest manifest, StageImportAccess.Attempt attempt,
+            StageImportManifest.VerifiedCopy receipt) throws SQLException;
+    Optional<StageImportAccess.JoinedExactPublication> requireJoined(Connection connection,
+            StageImportManifest manifest, StageImportAccess.Attempt attempt, String sourceSha256,
+            byte[] canonicalResult, boolean succeeded) throws SQLException;
+    void requirePredecessorDrained(Connection connection, StageImportManifest manifest,
+            StageImportAccess.Attempt predecessor, byte[] canonicalDrain) throws SQLException;
+    /** Private composition may verify an actual frozen locator using its retained storage key registry. */
+    default void requireExactIntent(Connection connection, StageImportStore.State state,
+            StageImportStore.FrozenExactIntent intent, List<StageImportManifest.JoinedExactCopy> joined,
+            UserIdentity identity,
+            boolean initial) throws SQLException {
+        throw new AccessDeniedException("Stage import exact source, ownership or authority is not established");
+    }
+    void requireBinding(Connection connection, StageImportStore.State state,
+            StageImportStore.StageWriteIntent binding, UserIdentity identity) throws SQLException;
+    void requireCommitted(Connection connection, StageImportStore.State state,
+            StageImportStore.SnapshotPublication publication, UserIdentity identity) throws SQLException;
+    void requireAborted(Connection connection, StageImportStore.State state, UserIdentity identity) throws SQLException;
+}

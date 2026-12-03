@@ -68,7 +68,10 @@ def needs_runtime(paths):
                 ".pangrova/scripts/setup-macos-native-test-docker.",
                 ".pangrova/scripts/macos-native-stage.",
                 ".pangrova/scripts/linux-asan-stage.sh",
-                ".pangrova/scripts/proto-descriptors/")):
+                ".pangrova/scripts/proto-descriptors/",
+                ".pangrova/scripts/proto-descriptor-diff.sh",
+                ".pangrova/scripts/ProtoDescriptorManifest.java",
+                ".pangrova/scripts/tests/proto-descriptor-semantic-test.sh")):
             continue
         if name.startswith("config/checkstyle/") or name.startswith("config/spotbugs/"):
             return True
@@ -141,7 +144,8 @@ def needs_python_sdk(paths):
     return needs_runtime(paths) or any(
         name.startswith(("pangrova-client/pangrova-client-python/",
                          "examples/python/", "docs/getting-started/clients/python"))
-        or name == ".pangrova/scripts/test-python-sdk.sh"
+        or name in {".pangrova/scripts/test-python-sdk.sh",
+                    ".pangrova/scripts/run_python_sdk_contracts.py"}
         for name in paths)
 
 

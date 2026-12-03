@@ -8,7 +8,7 @@ Four real artifacts exist today:
 | `pangrova-indexing-api` | Calling model, strategies, and payload-serializer extension contracts; production dependencies are only Common and Connector API |
 | `pangrova-indexing-codec` | Predicate encoding, public index file framing, CRC, type-encoding helpers, and the serializer registry |
 | `pangrova-indexing-strategies-builtin` | The nine existing Java strategies plus payload serializers, value normalization, and the Bloom pre-parse representation |
-| `pangrova-indexing-lifecycle` | Build, evaluation, caching, and lifecycle; depends on independent Persistence ports; Calcite vector recognition and Native retrieval planning binding live in `core.planner.vector` |
+| `pangrova-indexing-lifecycle` | Build, evaluation, caching, and lifecycle; depends on independent Persistence ports. Planner owns Calcite vector recognition and retrieval-plan selection and consumes only Indexing API contracts. |
 
 Server discovers the strategies actually loaded through `IndexEngineRegistry` and
 populates `TypeSerializerRegistry` with those instances. Each strategy supplies a

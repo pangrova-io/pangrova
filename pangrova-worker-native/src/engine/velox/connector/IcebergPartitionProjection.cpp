@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "velox/functions/prestosql/types/UuidType.h"
 #include "velox/type/DecimalUtil.h"
 #include "velox/type/Timestamp.h"
