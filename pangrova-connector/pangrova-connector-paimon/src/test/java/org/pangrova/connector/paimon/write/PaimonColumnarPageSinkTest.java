@@ -256,6 +256,7 @@ class PaimonColumnarPageSinkTest {
 
     private void commit(Table table, byte[] metadata, PaimonOutputTableHandle output, String operation)
             throws Exception {
+        requireCurrentSdkVersion(metadata, output);
         var decoded = PaimonSdkWriteFragment.decode(metadata, output);
         assertThat(decoded.eventType().name()).isEqualTo(operation);
         var builder = table.newBatchWriteBuilder();
@@ -278,6 +279,27 @@ class PaimonColumnarPageSinkTest {
         }
         rows.sort(Comparator.comparingLong(row -> row.getLong(0)));
         return rows;
+    }
+
+    private static void requireCurrentSdkVersion(byte[] fragment, PaimonOutputTableHandle output) throws Exception {
+        var serializer = new org.apache.paimon.table.sink.CommitMessageSerializer();
+        assertThat(serializer.getVersion()).isEqualTo(14);
+        int versionOffset;
+        try (var in = new java.io.DataInputStream(new java.io.ByteArrayInputStream(fragment))) {
+            assertThat(in.readInt()).isEqualTo(4);
+            in.readLong();
+            in.readLong();
+            for (int field = 0; field < 4; field++) in.readUTF();
+            versionOffset = fragment.length - in.available();
+            assertThat(in.readInt()).isEqualTo(serializer.getVersion());
+        }
+        for (int unsupported : new int[]{11, 13, 15}) {
+            var wrongVersion = fragment.clone();
+            java.nio.ByteBuffer.wrap(wrongVersion).putInt(versionOffset, unsupported);
+            assertThatThrownBy(() -> PaimonSdkWriteFragment.decode(wrongVersion, output))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Unsupported Paimon SDK commit message serializer version");
+        }
     }
 
     private void assertNestedRow(InternalRow row) {

@@ -18,6 +18,7 @@ import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
 import org.pangrova.testing.integration.e2e.E2ETestFramework;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
+import org.pangrova.testing.integration.e2e.fixture.BlockingSqlClients;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -107,36 +108,38 @@ class AiConcurrentLoadE2ETest extends PangrovaE2ETestBase {
                     + "(embedding) USING VECTOR WITH ('algorithm'='HNSW', 'metric'='L2')");
 
             int concurrency = 5;
-            List<CompletableFuture<Void>> futures = new ArrayList<>();
+            try (var clients = new BlockingSqlClients(concurrency)) {
+                List<CompletableFuture<Void>> futures = new ArrayList<>();
 
-            for (int q = 0; q < concurrency; q++) {
-                final int queryIdx = q;
-                futures.add(CompletableFuture.runAsync(() -> {
-                    StringBuilder queryVec = new StringBuilder("ARRAY[");
-                    for (int d = 0; d < 4; d++) {
-                        if (d > 0) {
-                            queryVec.append(",");
+                for (int q = 0; q < concurrency; q++) {
+                    final int queryIdx = q;
+                    futures.add(CompletableFuture.runAsync(() -> {
+                        StringBuilder queryVec = new StringBuilder("ARRAY[");
+                        for (int d = 0; d < 4; d++) {
+                            if (d > 0) {
+                                queryVec.append(",");
+                            }
+                            queryVec.append(String.format("%.6f",
+                                    Math.sin(queryIdx * 0.3 + d * 0.5)));
                         }
-                        queryVec.append(String.format("%.6f",
-                                Math.sin(queryIdx * 0.3 + d * 0.5)));
-                    }
-                    queryVec.append("]");
+                        queryVec.append("]");
 
-                    String sql = "SELECT id, l2_distance(embedding, " + queryVec
-                            + ") AS dist FROM " + fqn()
-                            + " ORDER BY l2_distance(embedding, " + queryVec
-                            + ") ASC LIMIT 5";
-                    E2ETestFramework.QueryResult result = framework.executeQuery(sql);
-                    assertThat(result.success())
-                            .as("Concurrent vector query %s failed: %s", queryIdx,
-                                    result.errorMessage())
-                            .isTrue();
-                    assertThat(result.rows()).hasSize(5);
-                }));
+                        String sql = "SELECT id, l2_distance(embedding, " + queryVec
+                                + ") AS dist FROM " + fqn()
+                                + " ORDER BY l2_distance(embedding, " + queryVec
+                                + ") ASC LIMIT 5";
+                        E2ETestFramework.QueryResult result = framework.executeQuery(sql);
+                        assertThat(result.success())
+                                .as("Concurrent vector query %s failed: %s", queryIdx,
+                                        result.errorMessage())
+                                .isTrue();
+                        assertThat(result.rows()).hasSize(5);
+                    }, clients));
+                }
+
+                CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
+                        .get(120, TimeUnit.SECONDS);
             }
-
-            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
-                    .get(120, TimeUnit.SECONDS);
 
             executeDdl("DROP INDEX idx_conc ON " + fqn());
             executeDdl("DROP TABLE " + fqn());
@@ -154,36 +157,38 @@ class AiConcurrentLoadE2ETest extends PangrovaE2ETestBase {
                     + " (2, ARRAY[0.0, 1.0, 0.0, 0.0]),"
                     + " (3, ARRAY[0.0, 0.0, 1.0, 0.0])");
 
-            // Writer thread: insert additional rows sequentially
-            CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> {
-                for (int i = 4; i <= 8; i++) {
-                    executeDml("INSERT INTO " + fqn() + " VALUES ("
-                            + i + ", ARRAY["
-                            + String.format("%.1f", i * 0.1)
-                            + ", "
-                            + String.format("%.1f", i * 0.05)
-                            + ", "
-                            + String.format("%.1f", i * 0.025)
-                            + ", 0.0])");
+            try (var clients = new BlockingSqlClients(4)) {
+                // Writer thread: insert additional rows sequentially
+                CompletableFuture<Void> writer = CompletableFuture.runAsync(() -> {
+                    for (int i = 4; i <= 8; i++) {
+                        executeDml("INSERT INTO " + fqn() + " VALUES ("
+                                + i + ", ARRAY["
+                                + String.format("%.1f", i * 0.1)
+                                + ", "
+                                + String.format("%.1f", i * 0.05)
+                                + ", "
+                                + String.format("%.1f", i * 0.025)
+                                + ", 0.0])");
+                    }
+                }, clients);
+
+                List<CompletableFuture<Void>> readers = new ArrayList<>();
+                for (int q = 0; q < 3; q++) {
+                    readers.add(CompletableFuture.runAsync(() -> {
+                        E2ETestFramework.QueryResult result = framework.executeQuery(
+                                "SELECT id FROM " + fqn());
+                        assertThat(result.success())
+                                .as("Concurrent read failed: %s", result.errorMessage())
+                                .isTrue();
+                        assertThat(result.rows()).isNotEmpty();
+                    }, clients));
                 }
-            });
 
-            List<CompletableFuture<Void>> readers = new ArrayList<>();
-            for (int q = 0; q < 3; q++) {
-                readers.add(CompletableFuture.runAsync(() -> {
-                    E2ETestFramework.QueryResult result = framework.executeQuery(
-                            "SELECT id FROM " + fqn());
-                    assertThat(result.success())
-                            .as("Concurrent read failed: %s", result.errorMessage())
-                            .isTrue();
-                    assertThat(result.rows()).isNotEmpty();
-                }));
+                List<CompletableFuture<Void>> operations = new ArrayList<>(readers);
+                operations.add(writer);
+                CompletableFuture.allOf(operations.toArray(CompletableFuture[]::new))
+                        .get(120, TimeUnit.SECONDS);
             }
-
-            List<CompletableFuture<Void>> operations = new ArrayList<>(readers);
-            operations.add(writer);
-            CompletableFuture.allOf(operations.toArray(CompletableFuture[]::new))
-                    .get(120, TimeUnit.SECONDS);
 
             executeDdl("DROP TABLE " + fqn());
         }
@@ -215,24 +220,26 @@ class AiConcurrentLoadE2ETest extends PangrovaE2ETestBase {
                     + "(embedding) USING VECTOR WITH ('algorithm'='HNSW', 'metric'='L2')");
 
             int concurrency = 5;
-            List<CompletableFuture<Void>> futures = new ArrayList<>();
+            try (var clients = new BlockingSqlClients(concurrency)) {
+                List<CompletableFuture<Void>> futures = new ArrayList<>();
 
-            for (int q = 0; q < concurrency; q++) {
-                futures.add(CompletableFuture.runAsync(() -> {
-                    E2ETestFramework.QueryResult result = framework.executeQuery(
-                            "SELECT id, l2_distance(embedding, ARRAY[0.5, 0.5, 0.5, 0.5]) AS dist"
-                                    + " FROM " + fqn()
-                                    + " ORDER BY l2_distance(embedding, ARRAY[0.5, 0.5, 0.5, 0.5]) ASC"
-                                    + " LIMIT 5");
-                    assertThat(result.success())
-                            .as("Concurrent indexed query failed: %s", result.errorMessage())
-                            .isTrue();
-                    assertThat(result.rows()).hasSize(5);
-                }));
+                for (int q = 0; q < concurrency; q++) {
+                    futures.add(CompletableFuture.runAsync(() -> {
+                        E2ETestFramework.QueryResult result = framework.executeQuery(
+                                "SELECT id, l2_distance(embedding, ARRAY[0.5, 0.5, 0.5, 0.5]) AS dist"
+                                        + " FROM " + fqn()
+                                        + " ORDER BY l2_distance(embedding, ARRAY[0.5, 0.5, 0.5, 0.5]) ASC"
+                                        + " LIMIT 5");
+                        assertThat(result.success())
+                                .as("Concurrent indexed query failed: %s", result.errorMessage())
+                                .isTrue();
+                        assertThat(result.rows()).hasSize(5);
+                    }, clients));
+                }
+
+                CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
+                        .get(120, TimeUnit.SECONDS);
             }
-
-            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new))
-                    .get(120, TimeUnit.SECONDS);
 
             executeDdl("DROP INDEX idx_conc_ops ON " + fqn());
             executeDdl("DROP TABLE " + fqn());

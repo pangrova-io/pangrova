@@ -5,6 +5,7 @@ import java.util.Map;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.StageResourceGrant;
 
 /**
@@ -69,6 +70,20 @@ public interface WorkerSelector {
     /** Computes a task grant that fits the exact selected Worker. */
     StageResourceGrant computeResourceLimit(
             int parallelism, int concurrentStages, WorkerInfo selectedWorker);
+
+    /** Computes one shared grant for every task assigned to an exact Worker in a complete cohort. */
+    default StageResourceGrant computeCohortResourceLimit(int parallelism, int concurrentStages,
+            WorkerInfo selectedWorker, int tasksOnWorker) {
+        return computeResourceLimit(parallelism, concurrentStages, selectedWorker);
+    }
+
+    /** Places a task while accounting for the count already assigned by this complete cohort. */
+    default WorkerInfo selectCohortWorker(String tenantId, List<String> paths, List<OperatorBinding> bindings,
+            long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assignedTasks) {
+        return work > 0 ? selectScanWorker(tenantId, paths, bindings, work, windowWork)
+                : selectForBindings(tenantId, paths, bindings);
+    }
 
     /**
      * Selects a Worker with cache affinity preference for the given split files.

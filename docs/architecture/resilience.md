@@ -634,6 +634,13 @@ queue for exact-attempt seals. The task timeout sweep retries the queue even
 when its timeout set is empty. An independently received and validated exit
 receipt retires the corresponding retry after request compaction.
 
+Execution deadlines do not expire terminal delivery. After an execution task physically
+drains, the Worker retains its first compact receipt for the terminal ACK retention
+window (525 seconds, measured monotonically), and at least until its execution deadline.
+Seal and callback replay must agree on the exact exit and error classification. Replays
+do not extend retention or grant execution rights. If the bounded admission registry
+is full, it refuses new admissions rather than evicting an unexpired receipt.
+
 An OUTPUT task can report FINISHED before its result memory is released.
 If its query has retired, the Coordinator may already hold the actual Native
 release receipt from a concurrent seal. For that exact read-result attempt,

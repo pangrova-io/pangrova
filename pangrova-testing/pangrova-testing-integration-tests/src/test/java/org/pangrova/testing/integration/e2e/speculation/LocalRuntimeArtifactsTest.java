@@ -111,6 +111,27 @@ class LocalRuntimeArtifactsTest {
     }
 
     @Test
+    void admitsSeparateShuffleOnlyWhenIncludedInFrozenManifest() throws Exception {
+        Path shuffle = Files.createDirectory(directory.resolve("shuffle"))
+                .resolve("pangrova-shuffle-service-0.1.0-SNAPSHOT-exec.jar");
+        writeJar(shuffle, Map.of("shuffle.txt", new byte[] {1}));
+        assertThatThrownBy(LocalRuntimeArtifacts::fromRequiredProperties)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Runtime JARs differ from the frozen SHA-256 manifest");
+
+        refreshManifest();
+        var artifacts = LocalRuntimeArtifacts.fromRequiredProperties();
+        assertThat(artifacts.shuffleExecutable()).contains(shuffle);
+        assertThat(artifacts.coordinatorClasspath()).doesNotContain(shuffle.toString());
+        assertThat(artifacts.workerClasspath()).doesNotContain(shuffle.toString());
+
+        writeJar(shuffle, Map.of("changed.txt", new byte[] {2}));
+        assertThatThrownBy(LocalRuntimeArtifacts::fromRequiredProperties)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Runtime JARs differ from the frozen SHA-256 manifest");
+    }
+
+    @Test
     void refusesEachMissingRequiredPath() {
         for (String property : List.of(LIB_DIR, NATIVE_LIB, JAR_MANIFEST)) {
             String configured = System.getProperty(property);
@@ -232,6 +253,15 @@ class LocalRuntimeArtifactsTest {
             lines.add(hash(classpath) + "  " + directory.relativize(classpath));
             try (var paths = Files.list(roleDir)) {
                 for (Path jar : paths.filter(path -> path.getFileName().toString().endsWith(".jar")).sorted().toList()) {
+                    lines.add(hash(jar) + "  " + directory.relativize(jar));
+                }
+            }
+        }
+        Path shuffle = directory.resolve("shuffle");
+        if (Files.exists(shuffle)) {
+            try (var paths = Files.list(shuffle)) {
+                for (Path jar : paths.filter(path -> path.getFileName().toString().endsWith(".jar"))
+                        .sorted().toList()) {
                     lines.add(hash(jar) + "  " + directory.relativize(jar));
                 }
             }

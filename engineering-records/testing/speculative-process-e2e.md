@@ -125,9 +125,29 @@ properties from CI when using image staging).
 | --- | --- |
 | Independent startup, registration, cancellation and bounded transport | `IndependentLocalProcessesE2ETest`, `WorkerBootstrapE2ETest`, `WorkerMembershipAdmissionE2ETest`, `IndependentClientCancellationE2ETest`, `NativeExchangeTransportExternalIntegrationTest`. |
 | Query/write recovery, actual process loss and durable original owner | `IndependentSpeculativeExecutionE2ETest`, `IndependentRelationalWriteRecoveryE2ETest`, `IndependentClusteringE2ETest`, `IndependentCdcProcessesE2ETest`, `PersistentTenantOverloadE2ETest`. |
-| Historical Dataset, governed FILE and local owned S3 | `IndependentDatasetSnapshotE2ETest`, `IndependentStageStoragePilotE2ETest`, `LocalGovernedFileSqlE2ETest`, `CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes`. |
+| Historical Dataset, governed FILE and local owned S3 | `IndependentDatasetSnapshotE2ETest`, `IndependentPaimonDatasetSnapshotE2ETest#mixedPaimonAndIcebergDatasetReadsBothHistoricalSnapshotsAndRetiresBothOwners`, `IndependentStageStoragePilotE2ETest`, `LocalGovernedFileSqlE2ETest`, `CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes`. |
 | Local private format/provider receipt qualification (SDK and PostgreSQL) | `IcebergJdbcPublicationIntegrationTest#officialOssWholeTableOverwritePublication`, `IcebergIssuedWorkerIntegrationTest#issuedWorkerWholeOverwriteOssWire`, `PaimonOssSdkWireTest`, `S3FormatSdkWireIntegrationTest`. These are distinct from public packaged Native paths. |
 | Exact cleanup of test-owned objects and retained generations | `S3ExactVersionReclaimTest`, `OssExactReclaimOwnerHttpTest`, `GcGenerationFencingE2ETest`, `IndexGcConsistencyE2ETest`, as applicable in their owning test modules. |
+
+For the mixed Paimon/Iceberg Dataset, run its exact method in a separate JVM after
+staging the matching current-source Native runtime and installing the reactor:
+
+```bash
+mvn -B -Pnative-runtime,full-regression \
+  -pl pangrova-testing/pangrova-testing-integration-tests \
+  -Dtest=IndependentPaimonDatasetSnapshotE2ETest#mixedPaimonAndIcebergDatasetReadsBothHistoricalSnapshotsAndRetiresBothOwners \
+  -DfailIfNoTests=true -Dpangrova.e2e.excludedGroups=none \
+  -Dpangrova.e2e.local.lib-dir="$runtime_dir/lib" \
+  -Dpangrova.e2e.local.jar-manifest="$runtime_dir/runtime.sha256" \
+  -Dpangrova.e2e.local.native-lib="$release_library" test
+```
+
+For a same-run production image also supply the image ID, image provenance and
+source-commit properties from the production-regression CI stage. Docker (real
+PostgreSQL/MinIO containers), JDK 17, UTF-8 native encoding and both independently
+registered Workers are required. Keep the exact Surefire XML: the mixed method
+must execute without a skip; a passing SDK-only or metadata-preparation check
+does not qualify historical Native/Flight rows or execution drain.
 
 The current CI isolated Native runtime-owner loop and whole regression run
 remain required. Use the same test-owned inputs to check actual row/byte
