@@ -184,6 +184,20 @@ class ExactObjectRangeTransferTest {
     }
 
     @Test
+    void originalReservedReadbackChecksTheLiveOwnerThroughoutItsJoinedWindows() throws IOException {
+        int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+        var fixture = new Readback(new byte[window + 3]);
+        List<Integer> closedWindows = new ArrayList<>();
+        String observed = ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location, fixture.receipt,
+                "file", fixture.bytes.length, () -> closedWindows.add(fixture.closes));
+        assertThat(observed).isEqualTo(Sha256Digests.sha256Hex(fixture.bytes));
+        assertThat(fixture.offsets).containsExactly(0L, (long) window);
+        assertThat(closedWindows).contains(0, 1, 2);
+        assertThat(closedWindows.get(closedWindows.size() - 1)).isEqualTo(2);
+        assertThat(fixture.closes).isEqualTo(2);
+    }
+
+    @Test
     void reservedReadbackRejectsIdentityDriftBeforeAnyPayloadAndDoesNotReadLatest() {
         var fixture = new Readback(new byte[] {1, 2, 3});
         assertThatThrownBy(() -> ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location,

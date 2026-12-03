@@ -70,12 +70,22 @@ public final class ExactObjectRangeTransfer {
      */
     public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
             ExactObjectRevision revision, String expectedPath, long expectedSize) throws IOException {
+        return digestReservedRevision(accessor, location, revision, expectedPath, expectedSize, () -> {});
+    }
+
+    /** Same original readback, with the calling domain's live owner/deadline checkpoint. */
+    public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedPath, long expectedSize, Runnable checkpoint)
+            throws IOException {
         Objects.requireNonNull(expectedPath);
+        Objects.requireNonNull(checkpoint);
         if (!expectedPath.equals(location.requireRevisionPath(accessor.storageType(), revision))
                 || expectedSize != revision.sizeBytes()) {
             throw new IOException("Reserved object receipt differs from its admitted identity");
         }
+        checkpoint.run();
         var stat = accessor.statReservedRevision(location, revision);
+        checkpoint.run();
         if (!expectedPath.equals(stat.path()) || stat.size() != expectedSize
                 || !revision.versionId().equals(stat.immutableVersionId())) {
             throw new IOException("Provider did not verify exact submission identity");
@@ -84,19 +94,24 @@ public final class ExactObjectRangeTransfer {
         byte[] buffer = new byte[BUFFER_BYTES];
         for (long offset = 0; offset < expectedSize;) {
             long range = Math.min(MAX_RANGE_BYTES, expectedSize - offset);
+            checkpoint.run();
             try (var input = accessor.openRevisionRange(location, revision, offset, range)) {
                 long remaining = range;
                 while (remaining > 0) {
+                    checkpoint.run();
                     int limit = (int) Math.min(remaining, buffer.length);
                     int count = input.read(buffer, 0, limit);
                     if (count <= 0 || count > limit) throw new IOException("Incomplete exact reserved object range");
                     digest.update(buffer, 0, count);
                     remaining -= count;
                 }
+                checkpoint.run();
                 if (input.read() != -1) throw new IOException("Exact reserved object range exceeded its admitted size");
             }
+            checkpoint.run();
             offset += range;
         }
+        checkpoint.run();
         return HexFormat.of().formatHex(digest.digest());
     }
 

@@ -8,11 +8,14 @@ import java.util.ServiceLoader;
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.blob.BlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -88,6 +91,65 @@ class OssReservedPutCapabilityHttpTest {
             assertThat(http.heads).hasValue(0);
             assertThat(http.exactGetRequests).hasValue(0);
             assertThat(http.deletes).hasValue(0);
+        }
+    }
+
+    @Test
+    void sharedTransferRetainsOriginalOssAckAcrossIndependentVerification() throws Exception {
+        try (var http = new OssHttpFixture(directory);
+                var provider = new OssObjectStoreAccessorProvider(
+                        new StaticCredentialsProvider("test-id", "test-secret"), http.trustContext())) {
+            http.versionedMode = true;
+            http.filePlaneMode = true;
+            http.versioning = "Enabled";
+            http.putVersion = "artifact-original";
+            var profile = profile(http, "files");
+            var location = new ObjectLocation(profile, "files");
+            var accessor = provider.accessor(profile);
+            byte[] payload = {1, 2, 3, 4};
+            var intent = ReservedObjectTransfer.preflight(accessor, location, "artifact", payload.length,
+                    Sha256Digests.sha256Hex(payload));
+            assertThat(http.puts).hasValue(0);
+            assertThat(http.heads).hasValue(0);
+            var transitions = new java.util.ArrayList<String>();
+            // Test-only owner oracle; no production durable reservation is activated here.
+            var reservation = new ReservedObjectTransfer.OriginalReservation() {
+                private ExactObjectRevision original;
+                @Override public ReservedObjectTransfer.Intent intent() { return intent; }
+                @Override public void requireCurrent() {}
+                @Override public void start() {
+                    assertThat(transitions).isEmpty();
+                    transitions.add("START");
+                }
+                @Override public void acknowledge(ExactObjectRevision revision) {
+                    assertThat(http.heads).hasValue(0);
+                    assertThat(transitions).containsExactly("START");
+                    original = revision;
+                    transitions.add("ACK");
+                }
+                @Override public ExactObjectRevision acknowledged() { return original; }
+                @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision revision, String digest) {
+                    assertThat(revision).isEqualTo(original);
+                    transitions.add("VERIFY");
+                    return new ReservedObjectTransfer.Verified(revision, digest);
+                }
+            };
+            http.headErrorStatus = 503;
+            assertThatThrownBy(() -> ReservedObjectTransfer.submit(accessor, location, "artifact", reservation,
+                    new ByteArrayInputStream(payload), "application/octet-stream"))
+                    .isInstanceOf(PangrovaException.class);
+            assertThat(transitions).containsExactly("START", "ACK");
+            assertThat(reservation.acknowledged()).isEqualTo(
+                    location.exactRevision("artifact", "artifact-original", payload.length));
+            assertThat(http.puts).hasValue(1);
+            http.headErrorStatus = 0;
+            var verified = ReservedObjectTransfer.recoverAcknowledged(accessor, location, "artifact", reservation);
+            assertThat(verified).isEqualTo(new ReservedObjectTransfer.Verified(
+                    reservation.acknowledged(), intent.sha256()));
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY");
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.lastHeadVersion).isEqualTo("artifact-original");
+            assertThat(http.exactGetRequests).hasValue(1);
         }
     }
 

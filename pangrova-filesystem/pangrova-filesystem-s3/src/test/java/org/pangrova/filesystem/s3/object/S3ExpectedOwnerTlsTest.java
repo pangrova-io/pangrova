@@ -8,7 +8,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -44,6 +46,54 @@ class S3ExpectedOwnerTlsTest {
     private static final String MODIFIED = "Mon, 01 Jan 2024 00:00:00 GMT";
 
     @TempDir Path directory;
+
+    @Test
+    void sharedTransferPreservesTheOriginalS3AckAndVersionedReadback() throws Exception {
+        try (var fixture = new Fixture(directory); var writer = fixture.client()) {
+            var location = fixture.location;
+            var storage = S3ObjectStoreAccessor.forScopedClient(writer, location.profile());
+            var intent = ReservedObjectTransfer.preflight(storage, location, "object", DATA.length,
+                    Sha256Digests.sha256Hex(DATA));
+            assertThat(fixture.calls).isEmpty();
+            var transitions = new java.util.ArrayList<String>();
+            // Test-only owner oracle; actual provider TLS observes the original version, not latest.
+            var reservation = new ReservedObjectTransfer.OriginalReservation() {
+                private ExactObjectRevision original;
+                @Override public ReservedObjectTransfer.Intent intent() { return intent; }
+                @Override public void requireCurrent() {}
+                @Override public void start() {
+                    assertThat(transitions).isEmpty();
+                    transitions.add("START");
+                }
+                @Override public void acknowledge(ExactObjectRevision revision) {
+                    assertThat(fixture.calls).containsExactly("VERSIONING", "PUT");
+                    assertThat(transitions).containsExactly("START");
+                    original = revision;
+                    transitions.add("ACK");
+                }
+                @Override public ExactObjectRevision acknowledged() { return original; }
+                @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision revision, String digest) {
+                    assertThat(revision).isEqualTo(original);
+                    transitions.add("VERIFY");
+                    return new ReservedObjectTransfer.Verified(revision, digest);
+                }
+            };
+            var verified = ReservedObjectTransfer.submit(storage, location, "object", reservation,
+                    input(), "application/octet-stream");
+            assertThat(verified).isEqualTo(new ReservedObjectTransfer.Verified(
+                    location.exactRevision("object", VERSION, DATA.length), intent.sha256()));
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY");
+            try (var recoveredClient = fixture.client()) {
+                var recovered = S3ObjectStoreAccessor.forScopedClient(recoveredClient, location.profile());
+                assertThat(ReservedObjectTransfer.recoverAcknowledged(recovered, location, "object", reservation))
+                        .isEqualTo(verified);
+            }
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "HEAD", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        }
+    }
 
     @Test
     void normalObjectOperationsPreserveTheDeclaredBucketOwner() throws Exception {
@@ -194,12 +244,7 @@ class S3ExpectedOwnerTlsTest {
                                 java.util.Base64.getEncoder().encodeToString(Sha256Digests.sha256().digest(DATA)));
                         exchange.sendResponseHeaders(200, -1);
                     }
-                    case "RANGE" -> {
-                        metadata(exchange);
-                        exchange.getResponseHeaders().set("Content-Range", "bytes 1-3/" + DATA.length);
-                        exchange.sendResponseHeaders(206, 3);
-                        exchange.getResponseBody().write(DATA, 1, 3);
-                    }
+                    case "RANGE" -> range(exchange);
                     case "GET" -> get(exchange);
                     case "VERSIONING" -> xml(exchange, "<VersioningConfiguration><Status>Enabled</Status>"
                             + "</VersioningConfiguration>");
@@ -237,6 +282,26 @@ class S3ExpectedOwnerTlsTest {
                     default -> throw new IOException("Unexpected object operation");
                 }
             }
+        }
+
+        private static void range(HttpExchange exchange) throws IOException {
+            String requested = exchange.getRequestHeaders().getFirst("Range");
+            if (!contains(exchange.getRequestURI().getRawQuery(), "versionId=" + VERSION)
+                    || requested == null || !requested.startsWith("bytes=")) {
+                throw new IOException("Fixture range requires its exact original object version");
+            }
+            String[] interval = requested.substring("bytes=".length()).split("-");
+            if (interval.length != 2) throw new IOException("Invalid fixture range");
+            int first = Integer.parseInt(interval[0]);
+            int last = Integer.parseInt(interval[1]);
+            if (first < 0 || last < first || last >= DATA.length) {
+                throw new IOException("Fixture range is outside its original data");
+            }
+            int count = last - first + 1;
+            metadata(exchange);
+            exchange.getResponseHeaders().set("Content-Range", "bytes " + first + "-" + last + "/" + DATA.length);
+            exchange.sendResponseHeaders(206, count);
+            exchange.getResponseBody().write(DATA, first, count);
         }
 
         private void get(HttpExchange exchange) throws IOException {
