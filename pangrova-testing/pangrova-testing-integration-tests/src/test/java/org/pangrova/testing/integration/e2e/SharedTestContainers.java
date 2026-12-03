@@ -53,7 +53,24 @@ public final class SharedTestContainers {
         POSTGRES = pg;
     }
 
+    /** Own a fresh server when a test needs a PostgreSQL-wide statistics boundary. */
+    public static PostgreSQLContainer<?> startIsolatedPostgres(Network network) throws Exception {
+        PostgreSQLContainer<?> postgres = createPostgres(network, 20_000);
+        try {
+            postgres.start();
+            probeJdbcReady(postgres, Duration.ofSeconds(30));
+            return postgres;
+        } catch (Exception | Error failure) {
+            cleanupFailedStartup(postgres, null, failure);
+            throw failure;
+        }
+    }
+
     private static PostgreSQLContainer<?> createPostgres(Network network) {
+        return createPostgres(network, 5_000);
+    }
+
+    private static PostgreSQLContainer<?> createPostgres(Network network, int statementLimit) {
         // The first ready log occurs during initdb, before the final listening server.
         return new PostgreSQLContainer<>("postgres:16-alpine")
                 .withNetwork(network)
@@ -62,6 +79,7 @@ public final class SharedTestContainers {
                 .withPassword("pangrova_test")
                 .withCommand("postgres",
                         "-c", "shared_preload_libraries=pg_stat_statements",
+                        "-c", "pg_stat_statements.max=" + statementLimit,
                         "-c", "max_connections=200",
                         "-c", "shared_buffers=256MB",
                         "-c", "work_mem=8MB",

@@ -41,9 +41,13 @@ public final class LanceManagedSourceFixtureBroker {
             LanceCatalogTestDatabase.prepareImage();
             return;
         }
-        if (args.length != 2) throw new IllegalArgumentException("Expected socket path and readiness file");
+        if (args.length != 3) {
+            throw new IllegalArgumentException("Expected socket path, readiness file, and database ready file");
+        }
         var postgres = LanceCatalogTestDatabase.instance();
         Runtime.getRuntime().addShutdownHook(new Thread(postgres::stop, "lance-sdk-fixture-postgres-cleanup"));
+        // This marker means the real container is ready, not that its schema is initialized.
+        Files.createFile(Path.of(args[2]));
         run(args);
     }
 

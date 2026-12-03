@@ -3,6 +3,7 @@ package org.pangrova.worker.task;
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.protocol.constants.TerminalReportDeliveryPolicy;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -18,6 +19,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -31,17 +33,23 @@ final class TaskAdmissionRegistry {
     private final Map<String, Entry> entries = new HashMap<>();
     private final int capacity;
     private final Clock clock;
+    private final LongSupplier nanoTime;
     private final AtomicInteger inFlightTaskCount = new AtomicInteger();
     // Advanced under entries before forgetting a drained admission or proving expired absence.
     private volatile long closedThroughDeadline;
     private boolean closed;
 
     TaskAdmissionRegistry(int capacity, Clock clock) {
+        this(capacity, clock, System::nanoTime);
+    }
+
+    TaskAdmissionRegistry(int capacity, Clock clock, LongSupplier nanoTime) {
         if (capacity <= 0) {
             throw new IllegalArgumentException("Admission capacity must be positive");
         }
         this.capacity = capacity;
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
+        this.nanoTime = java.util.Objects.requireNonNull(nanoTime, "nanoTime");
     }
 
     Reservation reserve(TaskRequest request, String workerTaskId) {
@@ -199,12 +207,20 @@ final class TaskAdmissionRegistry {
             }
             if (entry == null
                     || !entry.workerTaskId.equals(workerTaskId)
+                    || entry.deadline != deadline || entry.preparation
                     || !entry.attempt.equals(compact.getAttempt())) {
                 throw new IllegalStateException(
                         "Drain receipt does not own its exact admitted task");
             }
+            if (entry.drainReceipt != null) {
+                if (!entry.drainReceipt.equals(compact)) {
+                    throw new IllegalStateException("Exact execution drain evidence changed after first acceptance");
+                }
+                return;
+            }
             closeOwnership(entry);
             entry.drainReceipt = compact;
+            entry.drainRecordedNanos = nanoTime.getAsLong();
         }
     }
 
@@ -236,7 +252,11 @@ final class TaskAdmissionRegistry {
             return false;
         }
         closeThrough(entry.deadline);
-        return true;
+        // Expiry forbids execution. The exact physical exit must still be replayable while the
+        // terminal reporter can retry. Duplicate observations never restart this bounded window.
+        return entry.preparation || entry.drainReceipt == null
+                || nanoTime.getAsLong() - entry.drainRecordedNanos
+                        >= TerminalReportDeliveryPolicy.ACK_RETENTION.toNanos();
     }
 
     private void closeThrough(long deadline) {
@@ -478,6 +498,7 @@ final class TaskAdmissionRegistry {
         private boolean noOwnerExited;
         private boolean handedOff;
         private TaskReport drainReceipt;
+        private long drainRecordedNanos;
         private PreparationTerminal preparationTerminal;
 
         private Entry(byte[] digest, String workerTaskId, long deadline, TaskAttemptId attempt, boolean preparation) {
