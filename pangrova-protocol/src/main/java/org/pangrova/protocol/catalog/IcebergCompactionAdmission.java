@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
@@ -74,10 +75,22 @@ public record IcebergCompactionAdmission(String principal, ConnectorMaintenanceR
         digest.update(bytes);
     }
 
-    /** The catalog host's read-only preparation port; no provider or durable write slots are opened here. */
+    /** The exact original input that was durably recorded; still not authority to issue object writes. */
+    public record Recorded(IcebergCompactionAdmission admission, Instant admittedAt) {
+        /** A recorded admission always identifies an original input and its durable catalog timestamp. */
+        public Recorded {
+            Objects.requireNonNull(admission);
+            Objects.requireNonNull(admittedAt);
+        }
+    }
+
+    /** The catalog host's maintenance input port; neither method opens a provider or physical write slot. */
     public interface Provider {
-        /** An empty result means the table is not enrolled in this retained publication cohort. */
+        /** Read-only preview; an empty result means the table is not enrolled in the retained cohort. */
         Optional<IcebergCompactionAdmission> prepareIcebergCompaction(
                 SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
+        /** Record the same original input once under the current lease and accepted catalog parent. */
+        Optional<Recorded> admitIcebergCompaction(SourceTableKey key, String principal, ConnectorMaintenanceRun run);
     }
 }

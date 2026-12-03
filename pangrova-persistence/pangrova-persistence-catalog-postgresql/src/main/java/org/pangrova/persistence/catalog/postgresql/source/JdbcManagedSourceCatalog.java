@@ -120,17 +120,30 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public Optional<IcebergCompactionAdmission> prepareIcebergCompaction(
             SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        return transaction(c -> prepareCompaction(c, key, principal, run));
+    }
+
+    @Override
+    public Optional<IcebergCompactionAdmission.Recorded> admitIcebergCompaction(
+            SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        return transaction(c -> {
+            var original = prepareCompaction(c, key, principal, run);
+            if (original.isEmpty()) return Optional.empty();
+            return Optional.of(JdbcIcebergCompactionAdmissions.record(c, original.orElseThrow()));
+        });
+    }
+
+    private Optional<IcebergCompactionAdmission> prepareCompaction(Connection c, SourceTableKey key,
+            String principal, ConnectorMaintenanceRun run) throws SQLException {
         Objects.requireNonNull(key);
         Objects.requireNonNull(principal);
         Objects.requireNonNull(run);
-        return transaction(c -> {
-            c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-            if (!JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) return Optional.empty();
-            var selected = JdbcIcebergRetainedSnapshots.selectRetained(c, deployment, key, OptionalLong.empty())
-                    .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
-            JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
-            return Optional.of(new IcebergCompactionAdmission(principal, run, selected.retained()));
-        });
+        c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+        if (!JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) return Optional.empty();
+        var selected = JdbcIcebergRetainedSnapshots.selectRetained(c, deployment, key, OptionalLong.empty())
+                .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
+        JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+        return Optional.of(new IcebergCompactionAdmission(principal, run, selected.retained()));
     }
 
     @Override

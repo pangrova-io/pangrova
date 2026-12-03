@@ -157,6 +157,16 @@ final class IcebergServingReadFixture {
         return admission;
     }
 
+    static IcebergCompactionAdmission.Recorded admitCompactionAdmission(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, IcebergCompactionAdmission original) {
+        var key = new SourceTableKey(first.plan().tenant(), new SchemaTableName("db", "docs"));
+        IcebergCompactionAdmission.Provider provider = authority(db, first);
+        var recorded = provider.admitIcebergCompaction(key, original.principal(), original.run()).orElseThrow();
+        assertThat(recorded.admission()).isEqualTo(original);
+        assertThat(provider.admitIcebergCompaction(key, original.principal(), original.run())).contains(recorded);
+        return recorded;
+    }
+
     static List<DataSplit> splits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             long snapshot) {
         var catalog = first.declaration();

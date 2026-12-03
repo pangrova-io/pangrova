@@ -431,3 +431,11 @@ attempts, and the ordered queue of due versions.
 V241 records verified external Lance registration evidence and independent Dataset
 evidence owners. Existing V161 registrations retain their original metadata.
 Capturing exact provider versions requires an explicit verification after upgrading.
+
+V244 records the immutable original retained Iceberg parent and admitted
+table-maintenance run identity before private compaction staging. The current
+lease and exact same-PostgreSQL catalog pointer are checked in the admission
+transaction. This is not a normal write receipt, does not create physical
+object slots or publish a snapshot, and grants no cleanup authority. The
+physical maintenance owner, publication transition and durable outcome must
+be qualified independently before a public rewrite is admitted.
