@@ -37,9 +37,11 @@ public interface NativeDatasetReadReceiptPort {
      */
     record Requirements(SourceRetentionIdentity publication, long partitionId, long physicalRows,
             List<ObjectRequirement> objects) {
+        private static final long PARTITION_ID_LIMIT = Integer.toUnsignedLong(-1);
+
         public Requirements {
             Objects.requireNonNull(publication);
-            if (partitionId < 0 || partitionId >= 0xffff_ffffL || physicalRows < 0
+            if (partitionId < 0 || partitionId >= PARTITION_ID_LIMIT || physicalRows < 0
                     || physicalRows > MAX_PARTITION_ROWS
                     || objects.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
                 throw new IllegalArgumentException("Invalid bounded Native partition receipt requirements");
