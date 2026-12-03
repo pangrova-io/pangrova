@@ -69,6 +69,15 @@ mod modern_read;
 #[cfg(feature = "native-read-abi")]
 #[path = "../../../src/modern_read_ffi.rs"]
 mod modern_read_ffi;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/exact_range_policy.rs"]
+mod exact_range_policy;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/exact_s3_transport.rs"]
+mod exact_s3_transport;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/modern/exact_version_range.rs"]
+mod exact_version_range;
 #[cfg(feature = "arrow-fence")]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;

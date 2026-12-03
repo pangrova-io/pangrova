@@ -23,12 +23,14 @@ lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append"]
 native-owner-fixtures = ["snapshot-reader"]
 # Real private standalone C ABI, not linked into the old production SDK.
-native-read-abi = ["snapshot-reader"]
+native-read-abi = ["snapshot-reader", "dep:reqwest"]
 transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
 catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
 
 [dependencies]
 object_store = { version = "=0.14.2", features = ["aws"], optional = true }
+# Same official SDK-resolved reqwest transport (not an additional version).
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"], optional = true }
 bytes = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }

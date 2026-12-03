@@ -84,6 +84,8 @@ macro_rules! ffi_guard {
 
 mod physical_payload;
 mod artifact_storage_ffi;
+mod exact_range_policy;
+mod exact_s3_transport;
 mod exact_version_range;
 mod physical_stage;
 mod physical_stage_legacy;

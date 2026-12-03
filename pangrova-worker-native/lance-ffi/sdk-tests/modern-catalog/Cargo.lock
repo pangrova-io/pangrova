@@ -2259,6 +2259,7 @@ dependencies = [
  "object_store",
  "pangrova-lance-schema-fence",
  "prost",
+ "reqwest 0.13.5",
  "roaring",
  "serde_json",
  "sha2",

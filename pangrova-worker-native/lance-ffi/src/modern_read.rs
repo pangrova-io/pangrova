@@ -844,6 +844,9 @@ impl PartitionReader {
             ));
         }
         for object in &required {
+            if !object.path.prefix_matches(self.session.objects.root(object.base)?) {
+                return Err(invalid("Accepted object lies outside its authorized base"));
+            }
             let receipt = receipts.get(&(object.base, object.path.clone()))
                 .filter(|receipt| receipt.location() == &object.path)
                 .ok_or_else(|| invalid("Missing original selected object receipt"))?;
