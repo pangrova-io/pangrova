@@ -4,6 +4,7 @@ import org.pangrova.types.value.TypedRow;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.pangrova.testing.integration.e2e.fixture.catalog.TestConnectorFactory;
+import org.pangrova.testing.integration.e2e.fixture.BlockingSqlClients;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -45,7 +46,11 @@ class NativeResultE2ETest extends SqlE2ETestBase {
     @DisplayName("Scenario 1 — Full native result path: INSERT + SELECT returns all rows")
     void fullNativeResultPath() {
         String table = CATALOG + "." + SCHEMA + ".result_e2e_full";
-        try { sqlRunner.execute("DROP TABLE IF EXISTS " + table); } catch (Exception ignored) {}
+        try {
+            sqlRunner.execute("DROP TABLE IF EXISTS " + table);
+        } catch (Exception ignored) {
+            // The CREATE below establishes the actual fixture state.
+        }
         sqlRunner.execute("CREATE TABLE " + table + " (id INT, name VARCHAR(50), amount DOUBLE)");
         StringBuilder sb = new StringBuilder("INSERT INTO " + table + " VALUES ");
         for (int i = 0; i < 1000; i++) {
@@ -84,16 +89,18 @@ class NativeResultE2ETest extends SqlE2ETestBase {
     @Test
     @DisplayName("Scenario 4 — Multiple concurrent queries return correct results")
     void concurrentQueries() {
-        @SuppressWarnings("unchecked")
-        CompletableFuture<List<TypedRow>>[] futures = IntStream.range(0, 5)
-                .mapToObj(i -> CompletableFuture.supplyAsync(() ->
-                        sqlRunner.execute("SELECT COUNT(*) AS cnt FROM orders")))
-                .toArray(CompletableFuture[]::new);
-        CompletableFuture.allOf(futures).join();
-        for (CompletableFuture<List<TypedRow>> f : futures) {
-            List<TypedRow> rows = f.join();
-            assertThat(rows).hasSize(1);
-            assertThat(rows.get(0).getLong("cnt")).isGreaterThan(0);
+        int concurrency = 5;
+        try (var clients = new BlockingSqlClients(concurrency)) {
+            List<CompletableFuture<List<TypedRow>>> futures = IntStream.range(0, concurrency)
+                    .mapToObj(i -> CompletableFuture.supplyAsync(() ->
+                            sqlRunner.execute("SELECT COUNT(*) AS cnt FROM orders"), clients))
+                    .toList();
+            CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
+            for (CompletableFuture<List<TypedRow>> f : futures) {
+                List<TypedRow> rows = f.join();
+                assertThat(rows).hasSize(1);
+                assertThat(rows.get(0).getLong("cnt")).isGreaterThan(0);
+            }
         }
     }
 }

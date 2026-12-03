@@ -579,6 +579,26 @@ public class CoordinatorTaskTracker {
         return taskIdentityStore.placementLoad(worker.workerExecutionIdentity(), worker.inFlightTaskCount());
     }
 
+    /**
+     * Exact locally retained memory grants; the heartbeat's available memory remains a separate
+     * observation and may already reflect entered grants.
+     */
+    public OutstandingMemoryGrants outstandingMemoryGrants(WorkerInfo worker) {
+        return taskIdentityStore.outstandingGrants(worker.workerExecutionIdentity());
+    }
+
+    /** The same immutable local grant observation supplies both bytes and the original prepared attempts. */
+    public org.pangrova.coordinator.worker.PreparedWorkerGrants preparedWorkerGrants(WorkerInfo worker) {
+        return taskIdentityStore.preparedGrants(worker.workerExecutionIdentity());
+    }
+
+    /** Original exact attempt still owns capacity, including after transport entry until actual drain. */
+    public boolean retainsWorkerGrant(org.pangrova.coordinator.worker.PreparedWorkerGrants.Attempt witness) {
+        return taskIdentityStore.retainsGrant(witness);
+    }
+
+    public record OutstandingMemoryGrants(long preparedBytes, long enteredBytes) {}
+
     /** Finds only issued direct result streams whose Worker domain has an exclusive successor. */
     public Set<UnavailableOutput> pendingOutputsOnSupersededWorkers(List<WorkerInfo> currentWorkers) {
         return taskIdentityStore.pendingOutputsOnSupersededWorkers(currentWorkers);

@@ -37,8 +37,12 @@ final class TaskAdmissionControl {
         if (source != null && source.owns(request)) return source.seal(request);
         TaskInfo info = owner.tasks.get(sealed.workerTaskId());
         if (info == null) return Optional.empty();
-        if (isTerminal(info.getState())) owner.releaseTaskExecutor(info.taskId());
-        else owner.cancelTask(info.taskId());
+        if (isTerminal(info.getState())) {
+            if (info.releasingResources()) return captureReceipt(info);
+            owner.releaseTaskExecutor(info.taskId());
+        } else {
+            owner.cancelForAdmissionSeal(info.taskId());
+        }
         return captureReceipt(info);
     }
 

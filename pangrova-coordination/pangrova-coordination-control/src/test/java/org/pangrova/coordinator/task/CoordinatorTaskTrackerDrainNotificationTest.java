@@ -59,6 +59,140 @@ class CoordinatorTaskTrackerDrainNotificationTest {
     }
 
     @Test
+    void compactSealFirstRequiresTheSameAcceptedTerminalPublication() {
+        var tracker = new CoordinatorTaskTracker();
+        var request = issue(tracker);
+        var compact = receipt(request);
+        var full = compact.toBuilder().setCoverage(
+                org.pangrova.protocol.v2.CoverageReport.newBuilder().setExpectedWorkUnits(1)).build();
+        var report = projection(request, full);
+        var reject = new AtomicBoolean(true);
+        tracker.addExecutionDrainListener(delivered -> {
+            assertThat(delivered).isEqualTo(compact);
+            if (reject.get()) {
+                throw new IllegalStateException("terminal publication observer failed");
+            }
+        });
+        assertThatThrownBy(() -> tracker.recordExecutionDrain(request, compact))
+                .hasMessageContaining("terminal publication observer failed");
+        assertThat(tracker.finishedPublicationComplete(compact)).isFalse();
+
+        var publication = tracker.enterReportPublication(request, report, false);
+        tracker.recordExecutionDrain(request, full);
+        publication.accepted();
+        assertThat(tracker.finishedPublicationComplete(compact)).isFalse();
+        assertThatThrownBy(publication::close).hasMessageContaining("terminal publication observer failed");
+        assertThat(tracker.finishedPublicationComplete(compact)).isFalse();
+        assertThat(tracker.acknowledgesExecutionDrain(report)).isFalse();
+
+        reject.set(false);
+        try (var retry = tracker.enterReportPublication(request, report, false)) {
+            assertThat(retry.publicationCompleted()).isTrue();
+        }
+        assertThat(tracker.executionDrainReceipt("task")).contains(compact);
+        assertThat(tracker.finishedPublicationComplete(compact)).isTrue();
+        assertThat(tracker.finishedPublicationComplete(full)).isFalse();
+        assertThat(tracker.acknowledgesExecutionDrain(report)).isTrue();
+        assertThat(tracker.acknowledgesExecutionDrain(projection(request, full.toBuilder()
+                .clearCoverage().build()))).isFalse();
+        tracker.requireQueryExecutionDrained("query");
+    }
+
+    @Test
+    void successfulCompactSealDoesNotReplayItsCompletedObserverWhenFullReportArrives() {
+        var tracker = new CoordinatorTaskTracker();
+        var request = issue(tracker);
+        var compact = receipt(request);
+        var full = compact.toBuilder().setCoverage(
+                org.pangrova.protocol.v2.CoverageReport.newBuilder().setExpectedWorkUnits(1)).build();
+        var report = projection(request, full);
+        var calls = new AtomicInteger();
+        tracker.addExecutionDrainListener(delivered -> {
+            assertThat(delivered).isEqualTo(compact);
+            calls.incrementAndGet();
+        });
+        tracker.recordExecutionDrain(request, compact);
+        assertThat(tracker.finishedPublicationComplete(compact)).isFalse();
+        assertThat(calls).hasValue(1);
+        try (var publication = tracker.enterReportPublication(request, report, false)) {
+            tracker.recordExecutionDrain(request, full);
+            publication.accepted();
+        }
+        assertThat(tracker.finishedPublicationComplete(compact)).isTrue();
+        assertThat(tracker.acknowledgesExecutionDrain(report)).isTrue();
+        assertThat(calls).hasValue(1);
+    }
+
+    @Test
+    void rejectedDirectObserverRetainsCleanupUntilTheExactFactIsAccepted() {
+        var tracker = new CoordinatorTaskTracker();
+        var request = issue(tracker);
+        var receipt = receipt(request);
+        var calls = new AtomicInteger();
+        tracker.addExecutionDrainListener(delivered -> {
+            assertThat(delivered).isEqualTo(receipt);
+            if (calls.incrementAndGet() == 1) throw new IllegalStateException("observer pending");
+        });
+        assertThatThrownBy(() -> tracker.recordExecutionDrain(request, receipt))
+                .hasMessageContaining("observer pending");
+        assertThat(tracker.executionDrainReceipt("task")).contains(receipt);
+        assertThatThrownBy(() -> tracker.requireQueryExecutionDrained("query"))
+                .hasMessageContaining("publication");
+        assertThat(tracker.retryRetainedExecutionDrain("task", "unrelated")).isFalse();
+        assertThat(tracker.retryRetainedExecutionDrain("task", "query")).isTrue();
+        assertThat(tracker.retryRetainedExecutionDrain("task", "query")).isTrue();
+        assertThat(calls).hasValue(2);
+        tracker.requireQueryExecutionDrained("query");
+    }
+
+    @Test
+    void fullPublicationBindsTheSemanticDrainAcrossValidProtobufWireOrder() throws Exception {
+        var tracker = new CoordinatorTaskTracker();
+        var request = issue(tracker);
+        var full = receipt(request).toBuilder().setCoverage(
+                org.pangrova.protocol.v2.CoverageReport.newBuilder().setExpectedWorkUnits(1)).build();
+        // Protobuf permits fields in any order. Native's original bytes are retained
+        // for exact HTTP replay, but the Java message's serialization can differ.
+        var bytes = new java.io.ByteArrayOutputStream();
+        var wire = com.google.protobuf.CodedOutputStream.newInstance(bytes);
+        wire.writeMessage(TaskReport.COVERAGE_FIELD_NUMBER, full.getCoverage());
+        wire.writeEnum(TaskReport.EXECUTION_DRAIN_STATE_FIELD_NUMBER, full.getExecutionDrainStateValue());
+        wire.writeEnum(TaskReport.REPORT_ORIGIN_FIELD_NUMBER, full.getReportOriginValue());
+        wire.writeEnum(TaskReport.STATE_FIELD_NUMBER, full.getStateValue());
+        wire.writeMessage(TaskReport.ATTEMPT_FIELD_NUMBER, full.getAttempt());
+        wire.flush();
+        byte[] original = bytes.toByteArray();
+        assertThat(TaskReport.parseFrom(original)).isEqualTo(full);
+        assertThat(original).isNotEqualTo(full.toByteArray());
+        var report = new TaskStatusReport("task", "query", 0, 0, "READ", "worker", "FINISHED",
+                null, null, null, 1L, 1000L, null, null,
+                TaskAttemptDescriptor.from(request.taskRequest().getAttempt()), original);
+
+        try (var publication = tracker.enterReportPublication(request, report, false)) {
+            tracker.recordExecutionDrain(request, report.canonicalStatus());
+            publication.accepted();
+        }
+        assertThat(tracker.finishedPublicationComplete(full)).isTrue();
+        assertThat(tracker.acknowledgesReportPublication(report)).isTrue();
+        assertThat(tracker.acknowledgesReportPublication(projection(request, full))).isFalse();
+        assertThat(tracker.acknowledgesExecutionDrain(report)).isTrue();
+    }
+
+    @Test
+    void resourceOnlyCompletionIsNotAWinningFinishedPublication() {
+        var tracker = new CoordinatorTaskTracker();
+        var request = issue(tracker);
+        var receipt = receipt(request);
+        var report = projection(request, receipt);
+        try (var publication = tracker.enterReportPublication(request, report, true)) {
+            tracker.recordExecutionDrain(request, receipt);
+            publication.accepted();
+        }
+        assertThat(tracker.finishedPublicationComplete(receipt)).isFalse();
+        assertThat(tracker.acknowledgesExecutionDrain(report)).isTrue();
+    }
+
+    @Test
     void rejectedListenerRetainsTheFactAndRetriesTheWholeIdempotentFanout() {
         var tracker = new CoordinatorTaskTracker();
         var request = issue(tracker);

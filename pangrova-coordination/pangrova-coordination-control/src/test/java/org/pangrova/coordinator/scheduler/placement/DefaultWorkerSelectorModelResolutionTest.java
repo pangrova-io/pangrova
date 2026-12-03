@@ -2,7 +2,6 @@ package org.pangrova.coordinator.scheduler.placement;
 
 import org.pangrova.scheduler.api.resource.SpillBudget;
 
-
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.exception.PangrovaException;
@@ -25,6 +24,8 @@ import org.pangrova.protocol.v2.ExecutionMode;
 import org.pangrova.protocol.v2.ExecutionPlacement;
 import org.pangrova.protocol.v2.LogicalType;
 import org.pangrova.protocol.v2.ModelAvailability;
+import org.pangrova.protocol.v2.ModelBinding;
+import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.ModelCapabilityContract;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.protocol.v2.VersionedRef;
@@ -37,6 +38,7 @@ import org.pangrova.security.api.identity.UserIdentity;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -167,6 +169,26 @@ class DefaultWorkerSelectorModelResolutionTest {
                 .resolveExactModel("catalog.embed", required, admin))
                 .isInstanceOf(PangrovaException.class)
                 .hasMessageContaining("does not match catalog");
+    }
+
+    @Test
+    void zeroWorkCohortCannotTradeAnExactModelForMemoryCapacity() {
+        var capability = BuiltInCapabilityCatalog.aiTextGenerationPlanRef().toBuilder()
+                .setImplementationBuildId("native-build-a").build();
+        var advertised = model("catalog.chat", "v7", signature(1), capability, validLimits());
+        var different = model("catalog.chat", "v8", signature(2), capability, validLimits());
+        var manager = workerManager();
+        manager.registerWorker(worker("exact", advertised));
+        manager.registerWorker(worker("different", different));
+        var binding = OperatorBinding.newBuilder().setCapability(capability)
+                .setModel(ModelBinding.newBuilder().setModel(advertised.getModel())
+                        .setOutputType(advertised.getCapabilityContracts(0).getOutputType()))
+                .build();
+        var selector = selector(manager).bindStagePlacement("tenant");
+        var selected = selector.selectCohortWorker("tenant", List.of(), List.of(binding), 0, Map.of(), Map.of());
+        assertThat(selected.workerId()).isEqualTo("exact");
+        assertThatThrownBy(() -> selector.selectCohortWorker("tenant", List.of(), List.of(binding), 0, Map.of(),
+                Map.of(selected.workerExecutionIdentity(), 16))).isInstanceOf(NoAvailableWorkerException.class);
     }
 
     private static DefaultWorkerSelector selector(WorkerManager workers) {
