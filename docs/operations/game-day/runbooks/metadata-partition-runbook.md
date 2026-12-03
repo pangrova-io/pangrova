@@ -11,7 +11,7 @@ failures. Cached metadata does not replace live authorization or durable state.
 
 **Risk and recovery contract:** New authorization, admission and publication that require live authority fail closed; already admitted execution is assessed separately. Cached metadata is not an alternative authority.
 
-[Repository qualification scenario](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/operations/game-day/scenarios/gd-003-metadata-partition.md). It is a staging exercise, not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
+A staging exercise is not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
 
 ## Step 1: Confirm the partition
 

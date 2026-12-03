@@ -140,6 +140,9 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
 
     @Override
     public ConnectorReadDiscovery discoverRelation(ConnectorSession session, String schema, RelationName relation) {
+        if (relation.metadataKind().isPresent() && supportsNativeMetadata(relation.metadataKind().orElseThrow())) {
+            acceptedReads.requireOrdinarySystemTable(session, new SchemaTableName(schema, relation.base()));
+        }
         if (relation.metadataKind().isEmpty() || !usesManifestSnapshot(relation.metadataKind().orElseThrow())) {
             return ConnectorMetadata.super.discoverRelation(session, schema, relation);
         }
@@ -155,11 +158,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         return new ConnectorReadDiscovery(this, base, (bindingSession, selector, check) -> {
             var selected = (IcebergTableHandle) selector;
             requireSameTable(base, selected);
-            if (selected.snapshotId().isPresent() && acceptedReads.lookup(bindingSession,
-                    new SchemaTableName(schema, relation.base()), OptionalLong.empty()).isPresent()) {
-                throw new UnsupportedOperationException(
-                        "Historical Iceberg metadata requires original manifest versions for receipt-backed tables");
-            }
+            acceptedReads.requireOrdinarySystemTable(bindingSession, new SchemaTableName(schema, relation.base()));
             if (selected.incrementalRange().isPresent()) {
                 throw new UnsupportedOperationException("Iceberg metadata reads require a single snapshot");
             }
@@ -230,9 +229,12 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     @Override
     public org.pangrova.connector.api.metadata.table.TableCapabilities getTableCapabilities(
             ConnectorSession session, ConnectorTableHandle table) {
-        return table instanceof IcebergTableHandle
-                ? IcebergTableHandle.CAPABILITIES
-                : org.pangrova.connector.api.metadata.table.TableCapabilities.UNSUPPORTED;
+        if (!(table instanceof IcebergTableHandle handle)) {
+            return org.pangrova.connector.api.metadata.table.TableCapabilities.UNSUPPORTED;
+        }
+        return acceptedReads.lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
+                OptionalLong.empty()).isPresent()
+                ? IcebergTableHandle.RETAINED_READ_CAPABILITIES : handle.capabilities();
     }
 
     private static org.apache.iceberg.TableMetadata currentMetadata(Table table) {
@@ -248,8 +250,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
                     kind.orElseThrow());
         }
         var accepted = acceptedReads.lookup(session, tableName, OptionalLong.empty());
-        if (accepted.isPresent()) return acceptedReads.withTable(accepted.get(), table ->
-                IcebergTableHandleFactory.fromTable(tableName.schema(), tableName.table(), table));
+        if (accepted.isPresent()) return acceptedReads.retainedHandle(accepted.get());
         return catalogTables.getTableHandle(tableName);
     }
 
@@ -261,8 +262,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
             return ConnectorMetadata.super.getPhysicalTableHandle(session, tableName);
         }
         var accepted = acceptedReads.lookup(session, tableName, OptionalLong.empty());
-        if (accepted.isPresent()) return acceptedReads.withTable(accepted.get(), table ->
-                IcebergTableHandleFactory.fromTable(tableName.schema(), tableName.table(), table));
+        if (accepted.isPresent()) return acceptedReads.retainedHandle(accepted.get());
         return catalogTables.getTableHandle(tableName);
     }
 
@@ -272,6 +272,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         if (baseName.table().indexOf('$') >= 0 || !supportsNativeMetadata(kind)) {
             return ConnectorMetadata.super.getMetadataTableHandle(session, baseName, kind);
         }
+        acceptedReads.requireOrdinarySystemTable(session, baseName);
         final Table table;
         try {
             table = IcebergCatalogTables.resolveTable(catalog,
@@ -472,6 +473,7 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     public Optional<ConnectorSystemTable> getSystemTable(
             ConnectorSession session, ConnectorTableHandle table, String systemTableName) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        acceptedReads.requireOrdinarySystemTable(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
         return IcebergSystemTables.resolve(catalogTables.resolveTable(handle), systemTableName);
     }
 

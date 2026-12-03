@@ -53,7 +53,12 @@ The original accepted expiry fixes a seven-day receipt replay horizon.
 Existing pre-policy receipts retain their previous unbounded replay contract.
 The policy does not physically delete historical identities or receipts, and an
 elapsed horizon returns `SQL_SESSION_RECEIPT_EXPIRED` (HTTP 410) without
-reissuing an open key or session ID. The receipt horizon is a logical service
+reissuing an open key or session ID. After the deadline, the session store
+checks expiry before comparing an accepted open key or SET operation with
+its original parameters. Before the deadline, changed parameters still
+return a conflict. This does not change the separate [query submission
+idempotency contract](../getting-started/clients/rest-api.md).
+The receipt horizon is a logical service
 deadline, not a claim of physical storage reclamation.
 
 Local qualification starts two actual Coordinators with signed OIDC,

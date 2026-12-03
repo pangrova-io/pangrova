@@ -55,6 +55,7 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     private volatile boolean acknowledgeChecksum = true;
     private volatile boolean omitPutVersion;
     private volatile boolean omitCurrentHeadVersion;
+    private volatile String ordinaryCurrentReadPrefix;
     private volatile boolean acknowledgeVersion = true;
     private volatile boolean encryptionAvailable = true;
     private volatile long largestRange;
@@ -131,6 +132,14 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     /** Test-only positive current metadata response without an immutable version header. */
     public void omitCurrentHeadVersion(boolean value) { omitCurrentHeadVersion = value; }
 
+    /** Allows ordinary current-object GET only under the explicitly selected test-table object prefix. */
+    public void allowOrdinaryCurrentReads(String prefix) {
+        if (prefix == null || prefix.isBlank() || prefix.startsWith("/") || !prefix.endsWith("/")) {
+            throw new IllegalArgumentException("Ordinary fixture reads require a table object prefix");
+        }
+        ordinaryCurrentReadPrefix = prefix;
+    }
+
     public record Request(String method, String path, String query, String authorization, long rangeBytes) {}
 
     public record CurrentObject(String key, String version, long bytes) {}
@@ -173,7 +182,9 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
             signed.add(authorization != null && authorization.contains("SignedHeaders=")
                     && authorization.contains("x-amz-expected-bucket-owner"));
             var range = headers.getFirst("Range");
-            long rangeBytes = range == null ? 0 : rangeBytes(range);
+            boolean ordinaryOpenRange = range != null && range.endsWith("-")
+                    && ordinaryCurrentRead(key(exchange), query);
+            long rangeBytes = range == null || ordinaryOpenRange ? 0 : rangeBytes(range);
             requests.add(new Request(exchange.getRequestMethod(), exchange.getRequestURI().getPath(),
                     query, authorization, rangeBytes));
             if (query != null && query.startsWith("versioning")) {
@@ -319,16 +330,29 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
         }
         metadata(exchange, object);
         String range = exchange.getRequestHeaders().getFirst("Range");
-        if (range == null) throw new IOException("Fixture requires an exact bounded range");
+        boolean ordinary = ordinaryCurrentRead(key, query);
+        if (range == null) {
+            if (!ordinary) throw new IOException("Fixture requires an exact bounded range");
+            exchange.sendResponseHeaders(200, object.size());
+            stream(exchange, object, 0, object.size());
+            return;
+        }
         String window = range.substring("bytes=".length());
-        String[] values = window.split("-");
+        String[] values = window.split("-", -1);
+        if (values.length != 2) throw new IOException("Invalid fixture range");
         long offset = Long.parseLong(values[0]);
-        long last = Long.parseLong(values[1]);
+        long last = values[1].isEmpty() && ordinary ? object.size() - 1 : Long.parseLong(values[1]);
+        if (ordinary) last = Math.min(last, object.size() - 1);
         long remaining = last - offset + 1;
         if (offset < 0 || last >= object.size() || remaining <= 0) throw new IOException("Invalid fixture range");
         largestRange = Math.max(largestRange, remaining);
-        exchange.getResponseHeaders().set("Content-Range", "bytes " + window + "/" + object.size());
+        exchange.getResponseHeaders().set("Content-Range", "bytes " + offset + "-" + last + "/" + object.size());
         exchange.sendResponseHeaders(206, remaining);
+        stream(exchange, object, offset, remaining);
+    }
+
+    private static void stream(HttpExchange exchange, Stored object, long offset, long remaining)
+            throws IOException {
         try (var input = Files.newInputStream(object.file())) {
             input.skipNBytes(offset);
             byte[] buffer = new byte[COPY_WINDOW];
@@ -339,6 +363,11 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
                 remaining -= read;
             }
         }
+    }
+
+    private boolean ordinaryCurrentRead(String key, String query) {
+        String prefix = ordinaryCurrentReadPrefix;
+        return prefix != null && key.startsWith(prefix) && value(query, "versionId") == null;
     }
 
     private Stored object(String key, String query) {
