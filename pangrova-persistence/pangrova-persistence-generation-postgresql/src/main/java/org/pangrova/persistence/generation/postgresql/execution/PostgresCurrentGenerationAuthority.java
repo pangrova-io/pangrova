@@ -2,7 +2,7 @@ package org.pangrova.persistence.generation.postgresql.execution;
 
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
 import org.pangrova.persistence.jdbc.api.generation.GenerationExecutionTransactionFence;
-import org.pangrova.persistence.generation.api.execution.CurrentGenerationAuthority;
+import org.pangrova.generation.api.execution.CurrentGenerationAuthority;
 
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;

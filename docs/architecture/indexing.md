@@ -131,8 +131,10 @@ Index state and index orchestration have separate owners:
   Coordinator looks up READY descriptors for the bound tenant and matching columns.
   Indexing evaluates predicate compatibility and applies pruning.
 - `org.pangrova.coordinator.indexing` handles SQL entry, split dispatch and
-  lifecycle integration. Vector search passes the compiled query to the indexing
-  rewriter, which inspects the Calcite plan inside the indexing module.
+  lifecycle integration. Vector search recognition and retrieval-plan selection
+  belong to Planner; the Coordinator supplies the authorized index descriptors
+  through the existing lookup. Indexing Lifecycle owns index build, publication
+  and maintenance and does not need Planner or Calcite.
 - Index generation has exactly one owner: the indexing store allocates and
   fences generations, and the coordinator adapter may only advance them through
   that store.

@@ -85,6 +85,13 @@ def tag_version(tag):
     return tag[1:]
 
 
+def validate_release_version(tag, maven_version, candidate=False):
+    release_version = tag_version(tag)
+    if not candidate and (release_version != maven_version or maven_version.upper().endswith("-SNAPSHOT")):
+        fail("Publishing requires a tag exactly matching the non-SNAPSHOT Maven project version")
+    return release_version
+
+
 def check_file(path):
     if not path.is_file() or path.is_symlink():
         fail(f"Missing or non-regular release file: {path}")
@@ -273,9 +280,10 @@ def empty_output(directory):
         fail(f"Release output directory must be empty: {directory}")
 
 
-def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, run_id, run_attempt):
+def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, run_id, run_attempt, candidate=False):
     epoch = source_identity(project, source)
-    release_version, maven_version = tag_version(tag), version(project)
+    maven_version = version(project)
+    release_version = validate_release_version(tag, maven_version, candidate)
     empty_output(output)
     raw = exact_file(native_dir, native_name(classifier))
     bundle = exact_file(bundle_dir, f"pangrova-native-bundle-{maven_version}-{classifier}.jar")
@@ -283,6 +291,7 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
     root_name = f"pangrova-{release_version}-{classifier}"
     metadata = {
         "sourceCommit": source, "releaseTag": tag, "mavenVersion": maven_version,
+        "releaseMode": "candidate" if candidate else "publish",
         "classifier": classifier, "ciRunId": run_id, "ciRunAttempt": run_attempt,
         "nativeOrigin": "same-run-ci-native" if classifier.startswith("osx-")
         else "same-source-linux-production-build",
@@ -318,8 +327,8 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
     (output / (root_name + ".json")).write_text(json.dumps(metadata, sort_keys=True, indent=2) + "\n")
 
 
-def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_version):
-    release_version = tag_version(tag)
+def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_version, candidate=False):
+    release_version = validate_release_version(tag, maven_version, candidate)
     empty_output(output)
     expected_dirs = {f"release-dist-{platform}" for platform in PLATFORMS}
     if {path.name for path in artifact_root.iterdir()} != expected_dirs:
@@ -332,6 +341,7 @@ def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_versi
         metadata = json.loads(descriptor.read_text())
         expected = {
             "sourceCommit": source, "releaseTag": tag, "mavenVersion": maven_version,
+            "releaseMode": "candidate" if candidate else "publish",
             "classifier": classifier, "ciRunId": run_id, "ciRunAttempt": run_attempt,
             "nativeOrigin": "same-run-ci-native" if classifier.startswith("osx-")
             else "same-source-linux-production-build",
@@ -377,6 +387,10 @@ def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_versi
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    preflight = commands.add_parser("version-check")
+    preflight.add_argument("--project", type=Path, required=True)
+    preflight.add_argument("--tag", required=True)
+    preflight.add_argument("--candidate", action="store_true")
     assembly = commands.add_parser("assemble")
     assembly.add_argument("--project", type=Path, required=True)
     assembly.add_argument("--classifier", choices=PLATFORMS, required=True)
@@ -387,21 +401,25 @@ def main():
     aggregate.add_argument("--artifact-root", type=Path, required=True)
     for subparser in (assembly, aggregate):
         subparser.add_argument("--tag", required=True)
+        subparser.add_argument("--candidate", action="store_true")
         subparser.add_argument("--source", required=True)
         subparser.add_argument("--run-id", type=int, required=True)
         subparser.add_argument("--run-attempt", type=int, required=True)
         subparser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    project = args.project.resolve()
+    if args.command == "version-check":
+        validate_release_version(args.tag, version(project), args.candidate)
+        return
     if args.run_id <= 0 or args.run_attempt <= 0:
         parser.error("Run ID and attempt must be positive")
-    project = args.project.resolve()
     if args.command == "assemble":
         assemble(project, args.tag, args.source, args.classifier, args.native_dir,
-                 args.bundle_dir, args.output, args.run_id, args.run_attempt)
+                 args.bundle_dir, args.output, args.run_id, args.run_attempt, args.candidate)
     else:
         source_identity(project, args.source)
         collect(args.artifact_root, args.output, args.tag, args.source,
-                args.run_id, args.run_attempt, version(project))
+                args.run_id, args.run_attempt, version(project), args.candidate)
 
 
 if __name__ == "__main__":

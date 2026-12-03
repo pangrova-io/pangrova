@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.POST;

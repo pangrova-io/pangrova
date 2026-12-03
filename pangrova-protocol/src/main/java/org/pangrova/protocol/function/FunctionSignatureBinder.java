@@ -57,7 +57,7 @@ public final class FunctionSignatureBinder {
         int actual = arguments.getStruct().getTypesCount();
         validateArity(signature, formal, actual);
         if (signature.getVariableArity() ? actual < formal - 1 : actual != formal) return Optional.empty();
-        var variables = new FunctionSignatureBindings(signature, projector);
+        var variables = new FunctionVariableAssignments(signature, projector);
         var matcher = new FunctionTypeTemplateMatcher(projector);
         for (int index = 0; index < actual; index++) {
             int ordinal = index;

@@ -28,7 +28,7 @@
 
         <dependency>
             <groupId>org.pangrova</groupId>
-            <artifactId>pangrova-ai-control</artifactId>
+            <artifactId>pangrova-ai-config</artifactId>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

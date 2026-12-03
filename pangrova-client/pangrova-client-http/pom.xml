@@ -47,21 +47,22 @@
             <artifactId>jackson-databind</artifactId>
         </dependency>
 
-        <!-- Actual Flight protocol fixtures; production metadata remains transport-neutral. -->
+        <!-- Transport Client owns Arrow execution; these concrete dependencies must remain
+             available at runtime. Test scope would shadow its production transitive dependencies. -->
         <dependency>
             <groupId>org.apache.arrow</groupId>
             <artifactId>flight-core</artifactId>
-            <scope>test</scope>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.arrow</groupId>
             <artifactId>arrow-vector</artifactId>
-            <scope>test</scope>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.arrow</groupId>
             <artifactId>arrow-memory-core</artifactId>
-            <scope>test</scope>
+            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>

@@ -4,7 +4,7 @@
 #include <stdexcept>
 
 #include "StructuralContractIdentities.h"
-#include "capabilities/capability/CanonicalPhysicalTypes.h"
+#include "engine/velox/type/CanonicalPhysicalTypes.h"
 
 namespace pangrova::velox::schema {
 namespace {

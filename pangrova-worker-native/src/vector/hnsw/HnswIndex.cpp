@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
-#include "capabilities/artifact/ParsedArtifactCache.h"
+#include "engine/resource/ParsedArtifactCache.h"
 #include "vector/VectorDistance.h"
 #include "vector/ann/BinaryIndexIo.h"
 
@@ -517,10 +517,6 @@ std::shared_ptr<HnswIndex> HnswIndexCache::getOrLoad(
         return artifact::ParsedArtifactCache::LoadedArtifact<HnswIndex>{
             value, value ? value->memoryBytes() : 0};
       });
-}
-
-bool HnswIndexCache::enabled() const {
-  return artifact::ParsedArtifactCache::instance().enabled();
 }
 
 }  // namespace pangrova::vector::hnsw
