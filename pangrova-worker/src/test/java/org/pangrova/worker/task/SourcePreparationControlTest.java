@@ -20,12 +20,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.HexFormat;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,6 +52,38 @@ class SourcePreparationControlTest {
             assertThat(fixture.manager.sealAdmission(request.admissionSeal())).isPresent();
             assertThatThrownBy(() -> fixture.control.execute(request)).isInstanceOf(TaskAdmissionException.class);
             assertThat(calls).hasValue(0);
+            fixture.assertReleased();
+        }
+    }
+
+    @Test
+    void sealingDuringLeaseAdmissionLeavesCapacityForTheNextPreparation() throws Exception {
+        var onAdmission = new AtomicReference<Runnable>();
+        var clock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return Clock.system(zone); }
+            @Override public Instant instant() {
+                var seal = onAdmission.getAndSet(null);
+                if (seal != null) seal.run();
+                return Instant.now();
+            }
+        };
+        var reads = new AtomicInteger();
+        try (var fixture = new Fixture((nonce, scope, budget) -> {
+            reads.incrementAndGet();
+            return PROOF;
+        }, (nonce, scope, proof) -> proof, clock)) {
+            // Seal after the Worker reserved the request, while the stage lease is being admitted.
+            for (int index = 0; index < 8; index++) {
+                var request = request("sealed-during-admission-" + index, fixture.manager);
+                onAdmission.set(() -> fixture.manager.sealAdmission(request.admissionSeal()));
+                assertThatThrownBy(() -> fixture.control.execute(request))
+                        .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("sealed");
+                fixture.assertReleased();
+            }
+            assertThat(reads).hasValue(0);
+            assertThat(fixture.control.execute(request("next-preparation", fixture.manager)).hasSource()).isTrue();
+            assertThat(reads).hasValue(1);
             fixture.assertReleased();
         }
     }
@@ -320,8 +356,11 @@ class SourcePreparationControlTest {
 
         private Fixture(CopyStageLeases.Stager stager) { this(stager, (nonce, scope, proof) -> PROOF); }
         private Fixture(CopyStageLeases.Stager stager, CopyStageLeases.ProofValidator validator) {
+            this(stager, validator, Clock.systemUTC());
+        }
+        private Fixture(CopyStageLeases.Stager stager, CopyStageLeases.ProofValidator validator, Clock clock) {
             manager.setQuotaEnforcer(quota);
-            control = new SourcePreparationControl(manager, new CopyStageLeases(stager, validator, Clock.systemUTC(), null), node);
+            control = new SourcePreparationControl(manager, new CopyStageLeases(stager, validator, clock, null), node);
         }
         private void assertReleased() {
             assertThat(node.getUsedBytes()).isZero();
@@ -330,7 +369,11 @@ class SourcePreparationControlTest {
             assertThat(quota.getTenantMemoryUsage("tenant")).isZero();
         }
         @Override public void close() throws Exception {
-            try { control.close(); } finally { manager.close(); }
+            try {
+                control.close();
+            } finally {
+                manager.close();
+            }
         }
     }
 }

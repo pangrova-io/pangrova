@@ -70,12 +70,13 @@ final class SourcePreparationControl implements AutoCloseable {
                 reservation.admitted();
             } catch (RuntimeException | Error failure) {
                 acquired.rollbackFailure = failure;
+                // A seal or deadline may have won after the stage lease was published.
+                // Keep the exact owner reachable until both the lease and quotas are released.
+                resources.putIfAbsent(authority.getAttempt().getTaskId(), acquired);
                 try {
-                    acquired.release();
-                    reservation.rejectedBeforeOwnership(failure);
+                    finish(authority, acquired);
                 } catch (RuntimeException | Error cleanup) {
                     if (cleanup != failure) failure.addSuppressed(cleanup);
-                    resources.put(authority.getAttempt().getTaskId(), acquired);
                 }
                 throw failure;
             }
@@ -127,12 +128,12 @@ final class SourcePreparationControl implements AutoCloseable {
 
     private void finish(TaskAdmissionSealRequest authority, Resources active) {
         if (active.rollbackFailure != null) {
-            active.release();
-            active.reservation.rejectedBeforeOwnership(active.rollbackFailure);
             if (active.admission != null) {
                 active.admission.cancel();
                 active.admission.retire();
             }
+            active.release();
+            active.reservation.rejectedBeforeOwnership(active.rollbackFailure);
             resources.remove(authority.getAttempt().getTaskId(), active);
             return;
         }
@@ -176,7 +177,7 @@ final class SourcePreparationControl implements AutoCloseable {
         private final TenantExecutionQuotaEnforcer quota;
         private CopyStageLeases.Admission admission;
         private TaskAdmissionRegistry.Reservation reservation;
-        private Throwable rollbackFailure;
+        private volatile Throwable rollbackFailure;
         private long memory;
         private boolean tenant;
 
