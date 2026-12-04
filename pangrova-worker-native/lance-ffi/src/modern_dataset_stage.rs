@@ -133,7 +133,7 @@ impl DatasetOverwriteStage {
     /// successful stage facts. No provider operation beyond the original
     /// readback is performed, and there is no CAS here.
     pub(crate) async fn prepare_initial(
-        &self,
+        &mut self,
         output: Option<(&str, &ExactObject)>,
         intent_id: &str,
         transaction_id: Uuid,
@@ -141,22 +141,23 @@ impl DatasetOverwriteStage {
         metadata_budget: u64,
     ) -> Result<PreparedInitialSnapshot> {
         let file = self.verified_file(output).await?;
-        Self::prepare_initial_many(&[file], intent_id, transaction_id, timestamp_nanos, metadata_budget)
+        let prepared = Self::prepare_initial_many(
+            &[file], intent_id, transaction_id, timestamp_nanos, metadata_budget,
+        )?;
+        self.writer.close_completed_stage()?;
+        Ok(prepared)
     }
 
-    /// After this returns, the caller can release its already completed local
-    /// stage owner. Only the original verified file descriptor is needed for
-    /// assembly, so no file payload or spill survives in the metadata result.
-    pub(crate) async fn verified_file(
-        &self,
+    /// After successful SDK finish and exact output verification, release the
+    /// private spill before handing off metadata. A readback error leaves the
+    /// sealed file available to the owner for retry.
+    pub(crate) async fn complete_file(
+        &mut self,
         output: Option<(&str, &ExactObject)>,
     ) -> Result<CompletedOverwriteFile> {
-        Ok(CompletedOverwriteFile {
-            origin: self.origin,
-            schema: self.schema.clone(),
-            root: self.root.clone(),
-            output: self.closed_fragment(output).await?,
-        })
+        let file = self.verified_file(output).await?;
+        self.writer.close_completed_stage()?;
+        Ok(file)
     }
 
     /// Assemble the official initial manifest from bounded, verified ordinary
@@ -310,19 +311,24 @@ impl DatasetOverwriteStage {
         Ok(prepared)
     }
 
-    async fn closed_fragment(
+    async fn verified_file(
         &self,
         output: Option<(&str, &ExactObject)>,
-    ) -> Result<Option<VerifiedStagedFile>> {
-        match (self.writer.completed_facts()?, output) {
-            (None, None) => Ok(None),
-            (Some(facts), Some((allocated_name, object))) => facts
+    ) -> Result<CompletedOverwriteFile> {
+        let output = match (self.writer.completed_facts()?, output) {
+            (None, None) => None,
+            (Some(facts), Some((allocated_name, object))) => Some(facts
                 .verify_data_file(&self.schema, ConcreteFileVersion::V2_2, &self.root, allocated_name, object)
-                .await.map(Some),
-            _ => Err(Error::invalid_input("Dataset stage and allocated output disagree")),
-        }
+                .await?),
+            _ => return Err(Error::invalid_input("Dataset stage and allocated output disagree")),
+        };
+        Ok(CompletedOverwriteFile {
+            origin: self.origin,
+            schema: self.schema.clone(),
+            root: self.root.clone(),
+            output,
+        })
     }
-
 }
 
 struct CompletedDatasetOutput {
@@ -478,14 +484,17 @@ mod tests {
                 ]));
                 let root = Path::from("multipart-initial");
                 let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let spill = std::env::temp_dir().join(format!("dataset-stages-{}", Uuid::new_v4()));
+                std::fs::create_dir(&spill).unwrap();
                 let files = ["first.lance", "empty.lance", "last.lance"];
                 let values = [vec![10, 20, 30], vec![], vec![40, 50]];
                 let mut completed = Vec::new();
                 let mut outputs = Vec::new();
                 for (name, values) in files.iter().zip(&values) {
                     let mut stage = DatasetOverwriteStage::open_initial(
-                        root.clone(), &std::env::temp_dir(), 1_048_576, 65_536, schema.clone(),
+                        root.clone(), &spill, 1_048_576, 65_536, schema.clone(),
                     ).unwrap();
+                    assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 1);
                     let batch = RecordBatch::try_new(
                         schema.clone(), vec![Arc::new(Int32Array::from(values.clone()))],
                     ).unwrap();
@@ -499,12 +508,12 @@ mod tests {
                         let receipt = observe(store.as_ref(), &path, None).await.unwrap();
                         Some(ExactObject::new(store.clone(), receipt, 1_048_576).unwrap())
                     } else { None };
-                    completed.push(stage.verified_file(output.as_ref().map(|object| (*name, object))).await.unwrap());
-                    // The original completed private stage leaves scope here;
-                    // assembly never owns its payload or encoder.
-                    drop(stage);
+                    completed.push(stage.complete_file(output.as_ref().map(|object| (*name, object))).await.unwrap());
+                    // Metadata is ready for assembly while the caller still owns the stage.
+                    assert!(std::fs::read_dir(&spill).unwrap().next().is_none());
                     outputs.push(output);
                 }
+                std::fs::remove_dir(&spill).unwrap();
                 let mut prepared = DatasetOverwriteStage::prepare_initial_many(
                     &completed, &"d".repeat(64), Uuid::new_v4(), 1_765_000_000_000_000_000, METADATA_BUDGET,
                 ).unwrap();
@@ -633,7 +642,7 @@ mod tests {
                     stage.write(&batch).await.unwrap();
                     let name = format!("replacement-{index}.lance");
                     let output = transfer(&mut stage, &store, &root, &name).await.unwrap();
-                    completed.push(stage.verified_file(Some((&name, &output))).await.unwrap());
+                    completed.push(stage.complete_file(Some((&name, &output))).await.unwrap());
                     drop(stage);
                     outputs.push(output);
                 }
@@ -686,7 +695,7 @@ mod tests {
                     &std::env::temp_dir(), 1_048_576, 65_536, new_schema.clone(),
                 ).await.unwrap();
                 assert!(empty.finish().await.unwrap().is_none());
-                let empty_file = empty.verified_file(None).await.unwrap();
+                let empty_file = empty.complete_file(None).await.unwrap();
                 let prepared_empty = session.prepare_ordinary_replacement_many(
                     &[empty_file], &"c".repeat(64), Uuid::new_v4(), next_time,
                 ).await.unwrap();
@@ -704,6 +713,47 @@ mod tests {
                     .await.unwrap();
                 assert_eq!(original.try_next().await.unwrap().unwrap(), initial_rows);
             });
+    }
+
+    #[test]
+    fn retries_initial_preparation_from_the_same_sealed_file_and_receipt() {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let schema = Arc::new(ArrowSchema::new(vec![Field::new("id", DataType::Int32, false)]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![7, 9]))]).unwrap();
+            let root = Path::from("initial-retry");
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let spill = std::env::temp_dir().join(format!("dataset-stages-{}", Uuid::new_v4()));
+            std::fs::create_dir(&spill).unwrap();
+            let mut stage = DatasetOverwriteStage::open_initial(
+                root.clone(), &spill, 1_048_576, 65_536, schema,
+            ).unwrap();
+            stage.write(&batch).await.unwrap();
+            let name = "rows.lance";
+            let output = transfer(&mut stage, &store, &root, name).await.unwrap();
+            let allocated = Some((name, &output));
+            let intent = "e".repeat(64);
+            let transaction = Uuid::new_v4();
+            let timestamp = 1_765_000_000_000_000_000;
+
+            let err = stage.prepare_initial(allocated, &intent, transaction, timestamp, 1)
+                .await.err().expect("one byte cannot hold the SDK transaction");
+            assert!(err.to_string().contains("Initial transaction exceeds its metadata budget"));
+            let mut retried_bytes = Vec::new();
+            stage.transfer_into(&mut retried_bytes, &mut [0; 257]).unwrap();
+            let original_bytes = store.get(output.location()).await.unwrap().bytes().await.unwrap();
+            assert_eq!(retried_bytes.as_slice(), original_bytes.as_ref());
+
+            let candidate = stage.prepare_initial(allocated, &intent, transaction, timestamp, METADATA_BUDGET)
+                .await.unwrap();
+            std::fs::remove_dir(&spill).unwrap();
+            let replay = stage.prepare_initial(allocated, &intent, transaction, timestamp, METADATA_BUDGET)
+                .await.unwrap();
+            assert_eq!(candidate.transaction_bytes, replay.transaction_bytes);
+            assert_eq!(candidate.manifest.fragments, replay.manifest.fragments);
+            assert_eq!(replay.manifest.next_row_id, 2);
+            assert_eq!(replay.files[0].receipt(), output.original_metadata());
+            assert_eq!(replay.files[0].content_sha256(), <[u8; 32]>::from(sha2::Sha256::digest(&original_bytes)));
+        });
     }
 
     async fn transfer(

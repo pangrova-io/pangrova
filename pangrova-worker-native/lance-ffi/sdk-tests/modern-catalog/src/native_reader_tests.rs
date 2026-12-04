@@ -205,6 +205,38 @@ fn ordinary_append_stage_encodes_a_real_accepted_v22_snapshot_schema() {
 }
 
 #[test]
+fn empty_ordinary_append_finishes_without_a_spill_or_dataset_object() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let document: Value = serde_json::from_slice(
+            &std::fs::read(root.join("lineage-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = document.as_array().unwrap().iter()
+            .find(|entry| entry["label"] == "2.2-inline").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, fixture, &store).await).await.unwrap();
+        let dataset = session.objects.root(None).unwrap();
+        let inventory = || async {
+            let mut objects = store.list(Some(dataset)).try_collect::<Vec<_>>().await.unwrap();
+            objects.sort_by(|left, right| left.location.cmp(&right.location));
+            objects
+        };
+        let original = inventory().await;
+        assert!(original.iter().any(|object| object.location == *session.manifest_object.location()));
+
+        let empty = RecordBatch::new_empty(Arc::new(session.schema()));
+        let spill = append_spill_directory();
+        let mut stage = session.stage_ordinary_append(&spill, 1_048_576, 65_536).await.unwrap();
+        assert_eq!(std::fs::read_dir(&spill).unwrap().count(), 1);
+        stage.write(&empty).await.unwrap();
+        assert!(stage.finish().await.unwrap().is_none());
+        std::fs::remove_dir(&spill).unwrap();
+        assert!(stage.finish().await.unwrap().is_none());
+        assert_eq!(inventory().await, original);
+    });
+}
+
+#[test]
 fn assembles_ordinary_append_from_multiple_verified_files_on_exact_parent() {
     runtime().block_on(async {
         use lance_table::{format::RowIdMeta, rowids::read_row_ids};
@@ -228,10 +260,9 @@ fn assembles_ordinary_append_from_multiple_verified_files_on_exact_parent() {
         let output_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let mut files = Vec::new();
         let mut outputs = Vec::new();
+        let spill = append_spill_directory();
         for (index, name) in ["ordinary-first.lance", "ordinary-second.lance"].into_iter().enumerate() {
-            let mut stage = session.stage_ordinary_append(
-                &std::env::temp_dir(), 1_048_576, 65_536,
-            ).await.unwrap();
+            let mut stage = session.stage_ordinary_append(&spill, 1_048_576, 65_536).await.unwrap();
             stage.write(&original.slice(index, 1)).await.unwrap();
             let summary = stage.finish().await.unwrap().unwrap();
             let mut bytes = Vec::new();
@@ -241,11 +272,11 @@ fn assembles_ordinary_append_from_multiple_verified_files_on_exact_parent() {
             output_store.put(&path, bytes.into()).await.unwrap();
             let receipt = observe(output_store.as_ref(), &path, None).await.unwrap();
             let output = ExactObject::new(output_store.clone(), receipt, 1_048_576).unwrap();
-            files.push(session.verify_ordinary_append_file(&stage, &output, name).await.unwrap());
-            // Only exact metadata remains after each successful local encoder.
-            drop(stage);
+            files.push(session.complete_ordinary_append_file(&mut stage, &output, name).await.unwrap());
+            assert!(std::fs::read_dir(&spill).unwrap().next().is_none());
             outputs.push(output);
         }
+        std::fs::remove_dir(&spill).unwrap();
         let mut candidate = session.prepare_ordinary_append_many(
             &files, &"e".repeat(64), uuid::Uuid::new_v4(), session.manifest.timestamp_nanos + 1,
         ).await.unwrap();
@@ -285,6 +316,12 @@ fn assembles_ordinary_append_from_multiple_verified_files_on_exact_parent() {
     });
 }
 
+fn append_spill_directory() -> PathBuf {
+    let path = std::env::temp_dir().join(format!("append-spill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
 fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFileVersion) {
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
@@ -314,8 +351,9 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
             )
             .unwrap();
         let original = import(partition.next(2).await.unwrap().unwrap());
+        let spill = append_spill_directory();
         let mut writer = session
-            .stage_ordinary_append(&std::env::temp_dir(), 1_048_576, 65_536)
+            .stage_ordinary_append(&spill, 1_048_576, 65_536)
             .await
             .unwrap();
         assert_eq!(original.schema().as_ref(), &expected_schema);
@@ -343,17 +381,49 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
         output_store.put(&output_path, bytes.into()).await.unwrap();
         let receipt = observe(output_store.as_ref(), &output_path, None).await.unwrap();
         let output = ExactObject::new(output_store, receipt, 1_048_576).unwrap();
-        let mut candidate = session
-            .prepare_ordinary_append(
-                &writer,
-                &output,
-                allocated_name,
-                &"b".repeat(64),
-                uuid::Uuid::new_v4(),
-                session.manifest.timestamp_nanos + 1,
-            )
-            .await
-            .unwrap();
+        // Read the actual private file while its owner still holds the spill.
+        let observed = observe(store.as_ref(), writer.closed_stage().unwrap().object(), None).await.unwrap();
+        let exact = ExactObject::new(store, observed, 1_048_576).unwrap();
+        let physical = crate::physical_file::open_exact_file(
+            exact,
+            format,
+            original.num_rows() as u64,
+            (format == lance_file::version::ConcreteFileVersion::V2_0)
+                .then(|| legacy_digest(&expected_schema).unwrap()),
+            METADATA_BUDGET,
+        )
+        .await
+        .unwrap();
+        let reopened_schema = Schema::from(physical.schema().as_ref());
+        assert!(facts.semantic_schema.matches(&reopened_schema));
+        let names = expected_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        let mut decoded = crate::physical_file::read_projected(
+            &physical,
+            &names,
+            0..original.num_rows() as u64,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(decoded.try_next().await.unwrap().unwrap(), original);
+        assert!(decoded.try_next().await.unwrap().is_none());
+
+        let transaction_id = uuid::Uuid::new_v4();
+        let intent = "b".repeat(64);
+        let timestamp = session.manifest.timestamp_nanos + 1;
+        let mut candidate = session.prepare_ordinary_append(
+            &mut writer, &output, allocated_name, &intent, transaction_id, timestamp,
+        ).await.unwrap();
+        std::fs::remove_dir(&spill).unwrap();
+        let replay = session.prepare_ordinary_append(
+            &mut writer, &output, allocated_name, &intent, transaction_id, timestamp,
+        ).await.unwrap();
+        assert_eq!(candidate.transaction_bytes, replay.transaction_bytes);
+        assert_eq!(candidate.manifest.fragments, replay.manifest.fragments);
         assert_eq!(candidate.source_manifest_sha256, session.manifest_sha256);
         assert_eq!(candidate.transaction.read_version, session.manifest.version);
         assert_eq!(
@@ -462,35 +532,6 @@ fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFile
             (before.created_at, before.last_updated_at),
             (after.created_at, after.last_updated_at)
         );
-        let observed = observe(store.as_ref(), writer.closed_stage().unwrap().object(), None).await.unwrap();
-        let exact = ExactObject::new(store, observed, 1_048_576).unwrap();
-        let physical = crate::physical_file::open_exact_file(
-            exact,
-            format,
-            original.num_rows() as u64,
-            (format == lance_file::version::ConcreteFileVersion::V2_0)
-                .then(|| legacy_digest(&expected_schema).unwrap()),
-            METADATA_BUDGET,
-        )
-        .await
-        .unwrap();
-        let reopened_schema = Schema::from(physical.schema().as_ref());
-        assert!(facts.semantic_schema.matches(&reopened_schema));
-        let names = expected_schema
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>();
-        let mut decoded = crate::physical_file::read_projected(
-            &physical,
-            &names,
-            0..original.num_rows() as u64,
-            2,
-        )
-        .await
-        .unwrap();
-        assert_eq!(decoded.try_next().await.unwrap().unwrap(), original);
-        assert!(decoded.try_next().await.unwrap().is_none());
     });
 }
 

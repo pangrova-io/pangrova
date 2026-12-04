@@ -256,7 +256,12 @@ impl AcceptedAppendStage {
     pub(crate) async fn finish(
         &mut self,
     ) -> Result<Option<lance_file::writer::FileWriteSummary>> {
-        self.writer.finish().await
+        let summary = self.writer.finish().await?;
+        if summary.is_none() {
+            // An empty append has no output to transfer or prepare.
+            self.writer.close_completed_stage()?;
+        }
+        Ok(summary)
     }
 
     pub(crate) fn closed_facts(&self) -> Result<&crate::modern_staged_writer::StagedFileFacts> {
@@ -599,7 +604,7 @@ impl SnapshotReadSession {
     #[cfg(feature = "ordinary-append")]
     pub(crate) async fn prepare_ordinary_append(
         &self,
-        stage: &AcceptedAppendStage,
+        stage: &mut AcceptedAppendStage,
         output: &ExactObject,
         allocated_name: &str,
         intent_id: &str,
@@ -607,13 +612,27 @@ impl SnapshotReadSession {
         timestamp_nanos: u128,
     ) -> Result<crate::modern_snapshot_change::PreparedSnapshotChange> {
         let file = self.verify_ordinary_append_file(stage, output, allocated_name).await?;
-        self.prepare_ordinary_append_many(&[file], intent_id, transaction_id, timestamp_nanos).await
+        let prepared = self.prepare_ordinary_append_many(&[file], intent_id, transaction_id, timestamp_nanos).await?;
+        stage.writer.close_completed_stage()?;
+        Ok(prepared)
     }
 
-    /// Materialize only the original closed file's verified metadata. The
-    /// caller may release its completed encoder/stage before assembly.
+    /// Complete one member of a multi-file append. The caller gets the
+    /// verified descriptor once the stage has released its private spill.
     #[cfg(feature = "ordinary-append")]
-    pub(crate) async fn verify_ordinary_append_file(
+    pub(crate) async fn complete_ordinary_append_file(
+        &self,
+        stage: &mut AcceptedAppendStage,
+        output: &ExactObject,
+        allocated_name: &str,
+    ) -> Result<VerifiedAppendFile> {
+        let file = self.verify_ordinary_append_file(stage, output, allocated_name).await?;
+        stage.writer.close_completed_stage()?;
+        Ok(file)
+    }
+
+    #[cfg(feature = "ordinary-append")]
+    async fn verify_ordinary_append_file(
         &self,
         stage: &AcceptedAppendStage,
         output: &ExactObject,
