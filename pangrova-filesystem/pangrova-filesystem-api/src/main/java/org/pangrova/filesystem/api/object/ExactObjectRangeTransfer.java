@@ -9,11 +9,14 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 /** Shared synchronous exact range body transfer; callers own authorization, budget and provider lifetime. */
 @Internal
 public final class ExactObjectRangeTransfer {
     public static final int MAX_RANGE_BYTES = 8 * 1024 * 1024;
+    // A streamed verification range does not allocate its full transport window.
+    private static final long MAX_STREAMED_RANGE_BYTES = 64L * 1024 * 1024;
     private static final int BUFFER_BYTES = 64 * 1024;
 
     private ExactObjectRangeTransfer() {}
@@ -114,10 +117,28 @@ public final class ExactObjectRangeTransfer {
     public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
             ExactObjectRevision revision, String expectedPath, long expectedSize, Runnable checkpoint)
             throws IOException {
+        if (expectedSize != revision.sizeBytes()) {
+            throw new IOException("Reserved object receipt differs from its admitted size");
+        }
+        return digestReservedRevision(accessor, location, revision, expectedPath, MAX_RANGE_BYTES,
+                ignored -> {}, checkpoint);
+    }
+
+    /**
+     * Verifies the complete original revision using the caller's transport window and read budget.
+     * Each nonempty window is charged exactly once before opening the provider response. A range
+     * can be larger than a materialized buffer: only one 64 KiB scratch array is needed per scan.
+     */
+    public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedPath, long windowBytes,
+            LongConsumer reserveRead, Runnable checkpoint) throws IOException {
+        Objects.requireNonNull(reserveRead);
+        if (windowBytes <= 0 || windowBytes > MAX_STREAMED_RANGE_BYTES) {
+            throw new IllegalArgumentException("Invalid verification range window");
+        }
         Objects.requireNonNull(expectedPath);
         Objects.requireNonNull(checkpoint);
-        if (!expectedPath.equals(location.requireRevisionPath(accessor.storageType(), revision))
-                || expectedSize != revision.sizeBytes()) {
+        if (!expectedPath.equals(location.requireRevisionPath(accessor.storageType(), revision))) {
             throw new IOException("Reserved object receipt differs from its admitted identity");
         }
         checkpoint.run();
@@ -127,9 +148,13 @@ public final class ExactObjectRangeTransfer {
             throw new IOException("Provider did not verify exact submission identity");
         }
         var digest = Sha256Digests.sha256();
-        byte[] buffer = new byte[BUFFER_BYTES];
+        long expectedSize = revision.sizeBytes();
+        int bufferSize = (int) Math.min(BUFFER_BYTES, Math.min(expectedSize, windowBytes));
+        byte[] buffer = new byte[bufferSize];
         for (long offset = 0; offset < expectedSize;) {
-            long range = Math.min(MAX_RANGE_BYTES, expectedSize - offset);
+            long range = Math.min(windowBytes, expectedSize - offset);
+            checkpoint.run();
+            reserveRead.accept(range);
             checkpoint.run();
             try (var input = accessor.openRevisionRange(location, revision, offset, range)) {
                 long remaining = range;
@@ -137,12 +162,14 @@ public final class ExactObjectRangeTransfer {
                     checkpoint.run();
                     int limit = (int) Math.min(remaining, buffer.length);
                     int count = input.read(buffer, 0, limit);
+                    checkpoint.run();
                     if (count <= 0 || count > limit) throw new IOException("Incomplete exact reserved object range");
                     digest.update(buffer, 0, count);
                     remaining -= count;
                 }
                 checkpoint.run();
                 if (input.read() != -1) throw new IOException("Exact reserved object range exceeded its admitted size");
+                checkpoint.run();
             }
             checkpoint.run();
             offset += range;
@@ -168,7 +195,8 @@ public final class ExactObjectRangeTransfer {
     }
 
     /**
-     * Copies one already admitted and charged range with bounded scratch. Closes the exact response
+     * Copies one already admitted and charged range in at most 64 KiB transport reads. Heap buffers
+     * use their backing array directly; other buffers use bounded scratch. Closes the exact response
      * before returning the candidate position; the caller commits it only after its own final checkpoint.
      */
     public static int copy(ObjectStoreAccessor accessor, ObjectLocation location, ExactObjectRevision revision,
@@ -177,16 +205,23 @@ public final class ExactObjectRangeTransfer {
         Objects.requireNonNull(checkpoint);
         checkpoint.run();
         ByteBuffer target = destination.duplicate();
-        byte[] buffer = new byte[Math.min(BUFFER_BYTES, length)];
+        boolean heapBacked = target.hasArray();
+        byte[] buffer = heapBacked ? target.array() : new byte[Math.min(BUFFER_BYTES, length)];
         int remaining = length;
         try (var input = accessor.openRevisionRange(location, revision, offset, length)) {
             while (remaining > 0) {
                 checkpoint.run();
-                int read = input.read(buffer, 0, Math.min(buffer.length, remaining));
+                int start = heapBacked ? target.arrayOffset() + target.position() : 0;
+                int limit = Math.min(BUFFER_BYTES, remaining);
+                int read = input.read(buffer, start, limit);
                 if (read <= 0 || read > remaining) {
                     throw new IOException("Exact object range body is truncated or invalid");
                 }
-                target.put(buffer, 0, read);
+                if (heapBacked) {
+                    target.position(target.position() + read);
+                } else {
+                    target.put(buffer, 0, read);
+                }
                 remaining -= read;
             }
             if (input.read() != -1) {

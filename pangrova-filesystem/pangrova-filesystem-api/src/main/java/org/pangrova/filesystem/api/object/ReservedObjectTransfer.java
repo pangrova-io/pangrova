@@ -6,6 +6,10 @@ import org.pangrova.common.file.ExactObjectRevision;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
+import java.nio.channels.FileChannel;
+import java.util.HexFormat;
 import java.util.Objects;
 
 /**
@@ -16,6 +20,8 @@ import java.util.Objects;
  */
 @Internal
 public final class ReservedObjectTransfer {
+    private static final int PREPARED_FILE_BUFFER_BYTES = 64 * 1024;
+
     private ReservedObjectTransfer() {}
 
     /** Pure expected target and content digest, not proof that a reservation exists. */
@@ -73,13 +79,21 @@ public final class ReservedObjectTransfer {
      */
     public static Verified submit(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
             OriginalReservation reservation, InputStream input, String contentType) throws IOException {
-        Objects.requireNonNull(input, "input");
         var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
+        return submitOriginal(accessor, location, relativePath, reservation, input, contentType, intent);
+    }
+
+    private static Verified submitOriginal(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
+            OriginalReservation reservation, InputStream input, String contentType, Intent intent) throws IOException {
+        Objects.requireNonNull(input, "input");
         var target = intent.target();
         if (!intent.equals(preflight(accessor, location, relativePath, target.sizeBytes(), intent.sha256()))) {
             throw new IllegalArgumentException("Durable reservation differs from its intended object");
         }
         reservation.requireCurrent();
+        if (!intent.equals(reservation.intent())) {
+            throw new IOException("Host changed the original reservation before submission");
+        }
         reservation.start();
         var original = accessor.putReservedRevision(location, relativePath, input, target.sizeBytes(), contentType);
         requireOriginal(intent, original);
@@ -90,6 +104,52 @@ public final class ReservedObjectTransfer {
             throw new IOException("Host did not retain the original acknowledged revision");
         }
         return verify(accessor, location, relativePath, reservation, intent, recorded);
+    }
+
+    /**
+     * Streams an already opened private spool through the original reservation. The local identity
+     * is checked with bounded scratch before START, and the same channel is rewound for PUT.
+     * The caller retains the file/channel lifetime; neither inspection nor submission reopens it.
+     * The provider ACK and independent versioned readback remain the only completion evidence.
+     */
+    public static Verified submitPrepared(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
+            OriginalReservation reservation, FileChannel source, String contentType) throws IOException {
+        Objects.requireNonNull(source, "prepared source");
+        var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
+        reservation.requireCurrent();
+        requirePreparedContent(source, intent, reservation::requireCurrent);
+        // The original submit path still performs its own route preflight, durable START and ACK.
+        return submitOriginal(accessor, location, relativePath, reservation,
+                Channels.newInputStream(source), contentType, intent);
+    }
+
+    private static void requirePreparedContent(FileChannel source, Intent intent, Runnable checkpoint)
+            throws IOException {
+        long expected = intent.target().sizeBytes();
+        if (source.size() != expected) {
+            throw new IOException("Prepared source length differs from the original reserved object");
+        }
+        var buffer = ByteBuffer.allocate((int) Math.min(expected, PREPARED_FILE_BUFFER_BYTES));
+        var digest = Sha256Digests.sha256();
+        source.position(0);
+        long observed = 0;
+        while (observed < expected) {
+            checkpoint.run();
+            buffer.clear();
+            buffer.limit((int) Math.min(buffer.capacity(), expected - observed));
+            int count = source.read(buffer);
+            if (count <= 0) {
+                throw new IOException("Prepared source ended before its original reserved length");
+            }
+            observed = Math.addExact(observed, count);
+            buffer.flip();
+            digest.update(buffer);
+        }
+        if (source.size() != expected
+                || !Sha256Digests.equalSha256(intent.sha256(), HexFormat.of().formatHex(digest.digest()))) {
+            throw new IOException("Prepared source differs from the original reserved content");
+        }
+        source.position(0);
     }
 
     /** Reverify an existing durable ACK after a restart. No write preflight or PUT is performed. */

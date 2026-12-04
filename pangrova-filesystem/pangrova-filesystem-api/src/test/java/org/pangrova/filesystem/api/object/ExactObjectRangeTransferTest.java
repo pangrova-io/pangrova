@@ -1,6 +1,8 @@
 package org.pangrova.filesystem.api.object;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -185,6 +187,46 @@ class ExactObjectRangeTransferTest {
         assertThat(empty.closes).isZero();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void boundedRangeCopiesIntoSlicedHeapAndDirectBuffersWithoutAdvancingTheCaller(boolean direct) throws IOException {
+        int length = 2 * 64 * 1024 + 137;
+        byte[] payload = new byte[length + 41];
+        for (int i = 0; i < payload.length; i++) payload[i] = (byte) (i % 251);
+        var fixture = new Readback(payload);
+
+        int sliceStart = 11;
+        int prefix = 7;
+        int suffix = 19;
+        int first = sliceStart + prefix;
+        ByteBuffer backing = direct ? ByteBuffer.allocateDirect(first + length + suffix)
+                : ByteBuffer.allocate(first + length + suffix);
+        for (int i = 0; i < backing.capacity(); i++) backing.put(i, (byte) 127);
+        ByteBuffer slice = backing.duplicate().position(sliceStart).slice();
+        slice.position(prefix).limit(prefix + length);
+        int candidate = ExactObjectRangeTransfer.copy(fixture, fixture.location, fixture.receipt, 41, length, slice,
+                () -> {});
+
+        assertThat(candidate).isEqualTo(prefix + length);
+        assertThat(slice.position()).isEqualTo(prefix);
+        assertThat(slice.limit()).isEqualTo(prefix + length);
+        assertThat(backing.position()).isZero();
+        byte[] actual = new byte[backing.capacity()];
+        backing.duplicate().get(actual);
+        byte[] expected = new byte[actual.length];
+        Arrays.fill(expected, (byte) 127);
+        System.arraycopy(payload, 41, expected, first, length);
+        assertThat(actual).isEqualTo(expected);
+        assertThat(fixture.offsets).containsExactly(41L);
+        assertThat(fixture.largestRead).isEqualTo(64 * 1024);
+        assertThat(fixture.closes).isOne();
+        if (direct) {
+            assertThat(fixture.lastReadBuffer).hasSize(64 * 1024);
+        } else {
+            assertThat(fixture.lastReadBuffer).isSameAs(backing.array());
+        }
+    }
+
     @Test
     void reservedReadbackHashesOnlyTheAcknowledgedVersionWithBoundedJoinedWindows() throws IOException {
         int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
@@ -192,6 +234,28 @@ class ExactObjectRangeTransferTest {
         Arrays.fill(bytes, (byte) 73);
         assertReadback(new Readback(bytes), bytes.length, Sha256Digests.sha256Hex(bytes), List.of(0L, (long) window));
         assertReadback(new Readback(new byte[0]), 0, Sha256Digests.sha256Hex(new byte[0]), List.of());
+        var small = new Readback(new byte[137]);
+        assertReadback(small, small.bytes.length, Sha256Digests.sha256Hex(small.bytes), List.of(0L));
+        assertThat(small.lastReadBuffer.length).isEqualTo(small.bytes.length);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4096, 96 * 1024})
+    void chargesEachStreamedWindowBeforeOpeningAndAfterJoiningThePreviousOne(int window) throws IOException {
+        var fixture = new Readback(new byte[2 * window + 17]);
+        var sizes = new ArrayList<Long>();
+        String digest = ExactObjectRangeTransfer.digestReservedRevision(fixture, fixture.location, fixture.receipt,
+                "file", window, length -> {
+                    assertThat(fixture.stats).isOne();
+                    assertThat(fixture.offsets).hasSize(sizes.size());
+                    assertThat(fixture.closes).isEqualTo(sizes.size());
+                    sizes.add(length);
+                }, () -> {});
+        assertThat(digest).isEqualTo(Sha256Digests.sha256Hex(fixture.bytes));
+        assertThat(sizes).containsExactly((long) window, (long) window, 17L);
+        assertThat(fixture.closes).isEqualTo(3);
+        assertThat(fixture.lastReadBuffer.length).isEqualTo(Math.min(window, 64 * 1024));
+        assertThat(fixture.largestRead).isEqualTo(Math.min(window, 64 * 1024));
     }
 
     private static void assertReadback(Readback fixture, long size, String digest, List<Long> offsets) throws IOException {
@@ -257,6 +321,7 @@ class ExactObjectRangeTransferTest {
         private int stats;
         private int closes;
         private int largestRead;
+        private byte[] lastReadBuffer;
         private boolean shortBody;
         private boolean closeFails;
 
@@ -287,6 +352,7 @@ class ExactObjectRangeTransferTest {
             return new ByteArrayInputStream(bytes, Math.toIntExact(offset), count) {
                 @Override public synchronized int read(byte[] buffer, int start, int length) {
                     largestRead = Math.max(largestRead, length);
+                    lastReadBuffer = buffer;
                     return super.read(buffer, start, length);
                 }
                 @Override public void close() throws IOException {

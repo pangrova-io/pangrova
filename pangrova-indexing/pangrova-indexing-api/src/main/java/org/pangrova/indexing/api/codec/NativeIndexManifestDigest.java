@@ -57,9 +57,8 @@ public final class NativeIndexManifestDigest {
         } else {
             var ordered = sorted.toList();
             ordered.forEach(member -> updateMember(digest, member));
-            ArtifactStorageReceiptDigest.appendOrdered(digest, ordered.stream().map(member ->
-                    new ArtifactStorageReceiptDigest.Member(
-                            member.objectId(), member.s3VersionId(), member.exactRevision())).toList());
+            ArtifactStorageReceiptDigest.appendOrdered(digest, ordered, Member::objectId,
+                    Member::s3VersionId, Member::exactRevision);
         }
         return HexFormat.of().formatHex(digest.digest());
     }

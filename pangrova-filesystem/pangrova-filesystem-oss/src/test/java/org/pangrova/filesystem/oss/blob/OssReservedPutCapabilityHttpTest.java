@@ -1,9 +1,14 @@
 package org.pangrova.filesystem.oss.blob;
 
 import java.io.ByteArrayInputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.ServiceLoader;
 
@@ -170,6 +175,91 @@ class OssReservedPutCapabilityHttpTest {
     }
 
     @Test
+    void preparedSpoolStreamsThroughOneOriginalOssPublicationAndFreshProviderReadback() throws Exception {
+        try (var http = new OssHttpFixture(directory);
+                var spool = FileChannel.open(directory.resolve("prepared.bin"), StandardOpenOption.CREATE_NEW,
+                        StandardOpenOption.READ, StandardOpenOption.WRITE)) {
+            http.versionedMode = true;
+            http.filePlaneMode = true;
+            http.versioning = "Enabled";
+            http.putVersion = "prepared-original";
+            var profile = profile(http, "files");
+            var location = new ObjectLocation(profile, "files");
+            int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+            long size = (long) window + 137;
+            String digest = writePreparedSpool(spool, size);
+            var intent = new ReservedObjectTransfer.Intent(location.exactTarget("artifact", size), digest);
+            var reservation = new PreparedReservation(intent, http);
+            var trust = http.trustContext();
+            ReservedObjectTransfer.Verified original;
+            try (var owner = new OssObjectStoreAccessorProvider(
+                    new StaticCredentialsProvider("test-id", "test-secret"), trust)) {
+                original = ReservedObjectTransfer.submitPrepared(owner.accessor(profile), location, "artifact",
+                        reservation, spool, "application/octet-stream");
+            }
+            assertThat(spool.isOpen()).isTrue();
+            assertThat(original.revision()).isEqualTo(location.exactRevision("artifact", "prepared-original", size));
+            assertThat(original.sha256()).isEqualTo(digest);
+            try (var restored = new OssObjectStoreAccessorProvider(
+                    new StaticCredentialsProvider("test-id", "test-secret"), trust)) {
+                assertThat(ReservedObjectTransfer.recoverAcknowledged(restored.accessor(profile),
+                        location, "artifact", reservation)).isEqualTo(original);
+            }
+            assertThat(reservation.transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.heads).hasValue(2);
+            var first = new OssHttpFixture.ExactGet("prepared-original", "bytes=0-" + (window - 1));
+            var tail = new OssHttpFixture.ExactGet("prepared-original", "bytes=" + window + "-" + (size - 1));
+            assertThat(http.exactGets).containsExactly(first, tail, first, tail);
+            assertThat(http.lastHeadVersion).isEqualTo("prepared-original");
+        }
+    }
+
+    private static String writePreparedSpool(FileChannel spool, long size) throws java.io.IOException {
+        var hash = Sha256Digests.sha256();
+        byte[] bytes = new byte[64 * 1024];
+        var pattern = new Random(37);
+        for (long remaining = size; remaining > 0;) {
+            pattern.nextBytes(bytes);
+            int count = (int) Math.min(bytes.length, remaining);
+            var window = ByteBuffer.wrap(bytes, 0, count);
+            while (window.hasRemaining()) spool.write(window);
+            hash.update(bytes, 0, count);
+            remaining -= count;
+        }
+        return HexFormat.of().formatHex(hash.digest());
+    }
+
+    /** Test owner only; durable production transitions are not replaced or activated by this fixture. */
+    private static final class PreparedReservation implements ReservedObjectTransfer.OriginalReservation {
+        private final ReservedObjectTransfer.Intent intent;
+        private final OssHttpFixture http;
+        private final ArrayList<String> transitions = new ArrayList<>();
+        private ExactObjectRevision receipt;
+
+        private PreparedReservation(ReservedObjectTransfer.Intent intent, OssHttpFixture http) {
+            this.intent = intent;
+            this.http = http;
+        }
+
+        @Override public ReservedObjectTransfer.Intent intent() { return intent; }
+        @Override public void requireCurrent() {}
+        @Override public void start() { transitions.add("START"); }
+        @Override public void acknowledge(ExactObjectRevision revision) {
+            assertThat(http.heads).hasValue(0);
+            assertThat(http.puts).hasValue(1);
+            transitions.add("ACK");
+            receipt = revision;
+        }
+        @Override public ExactObjectRevision acknowledged() { return receipt; }
+        @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision revision, String digest) {
+            assertThat(revision).isEqualTo(receipt);
+            transitions.add("VERIFY");
+            return new ReservedObjectTransfer.Verified(revision, digest);
+        }
+    }
+
+    @Test
     void boundedVerifiedMetadataReadsTheOriginalOssOwnerReceipt() throws Exception {
         try (var http = new OssHttpFixture(directory);
                 var provider = new OssObjectStoreAccessorProvider(
@@ -187,10 +277,16 @@ class OssReservedPutCapabilityHttpTest {
             assertThat(original).isEqualTo(location.exactRevision("metadata", "metadata-original", payload.length));
             assertThat(ExactObjectRangeTransfer.readVerified(accessor, location, original,
                     Sha256Digests.sha256Hex(payload), payload.length, () -> {})).isEqualTo(payload);
+            var target = ByteBuffer.allocateDirect(6).position(2).limit(4);
+            int candidate = ExactObjectRangeTransfer.copy(accessor, location, original, 1, 2, target, () -> {});
+            assertThat(candidate).isEqualTo(4);
+            assertThat(target.position()).isEqualTo(2);
+            assertThat(target.get(2)).isEqualTo((byte) 2);
+            assertThat(target.get(3)).isEqualTo((byte) 3);
             assertThat(http.puts).hasValue(1);
             assertThat(http.heads).hasValue(1);
             assertThat(http.lastHeadVersion).isEqualTo("metadata-original");
-            assertThat(http.exactGetRequests).hasValue(1);
+            assertThat(http.exactGetRequests).hasValue(2);
         }
     }
 

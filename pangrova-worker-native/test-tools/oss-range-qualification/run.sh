@@ -70,6 +70,7 @@ export PYTHONDONTWRITEBYTECODE=1
 "$cache/oss-range-probe" 1 /dev/null deadline-context
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" deadline-narrow
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
+python3 "$here/stable_fixture.py" "$cache/oss-range-probe" reopen-source
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" lifecycle
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" task-cancel
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-lifecycle

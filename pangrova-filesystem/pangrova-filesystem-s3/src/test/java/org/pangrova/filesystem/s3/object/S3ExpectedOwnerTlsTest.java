@@ -6,6 +6,8 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -28,6 +30,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,8 +57,9 @@ class S3ExpectedOwnerTlsTest {
 
     @TempDir Path directory;
 
-    @Test
-    void sharedTransferPreservesTheOriginalS3AckAndVersionedReadback() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sharedTransferPreservesTheOriginalS3AckAndVersionedReadback(boolean prepared) throws Exception {
         try (var fixture = new Fixture(directory); var writer = fixture.client()) {
             var location = fixture.location;
             var storage = S3ObjectStoreAccessor.forScopedClient(writer, location.profile());
@@ -84,8 +89,18 @@ class S3ExpectedOwnerTlsTest {
                     return new ReservedObjectTransfer.Verified(revision, digest);
                 }
             };
-            var verified = ReservedObjectTransfer.submit(storage, location, "object", reservation,
-                    input(), "application/octet-stream");
+            ReservedObjectTransfer.Verified verified;
+            if (prepared) {
+                var spool = Files.write(directory.resolve("prepared-spool.bin"), DATA);
+                try (var source = FileChannel.open(spool)) {
+                    verified = ReservedObjectTransfer.submitPrepared(storage, location, "object", reservation,
+                            source, "application/octet-stream");
+                    assertThat(source.isOpen()).isTrue();
+                }
+            } else {
+                verified = ReservedObjectTransfer.submit(storage, location, "object", reservation,
+                        input(), "application/octet-stream");
+            }
             assertThat(verified).isEqualTo(new ReservedObjectTransfer.Verified(
                     location.exactRevision("object", VERSION, DATA.length), intent.sha256()));
             assertThat(transitions).containsExactly("START", "ACK", "VERIFY");
@@ -172,7 +187,13 @@ class S3ExpectedOwnerTlsTest {
             assertThat(original).isEqualTo(location.exactRevision("object", VERSION, DATA.length));
             assertThat(ExactObjectRangeTransfer.readVerified(storage, location, original,
                     Sha256Digests.sha256Hex(DATA), DATA.length, () -> {})).isEqualTo(DATA);
-            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE");
+            var target = ByteBuffer.allocateDirect(6).position(2).limit(4);
+            int candidate = ExactObjectRangeTransfer.copy(storage, location, original, 1, 2, target, () -> {});
+            assertThat(candidate).isEqualTo(4);
+            assertThat(target.position()).isEqualTo(2);
+            assertThat(target.get(2)).isEqualTo(DATA[1]);
+            assertThat(target.get(3)).isEqualTo(DATA[2]);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "RANGE");
             assertThat(fixture.uploads).hasSize(1);
             fixture.verifyOwner();
         }

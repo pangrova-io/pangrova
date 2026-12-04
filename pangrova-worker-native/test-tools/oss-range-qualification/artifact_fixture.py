@@ -1,6 +1,5 @@
 """Positive private exact OSS artifact stream, original versions and joined accounting."""
 
-import collections
 import http.server
 import subprocess
 import sys
@@ -11,8 +10,9 @@ from signature_oracle import verify
 
 
 def run(probe):
-    size = 8 * 1024 * 1024 + 17
-    seen = collections.defaultdict(lambda: [0, 0])
+    window = 4 * 1024 * 1024
+    size = 2 * window + 17
+    reads = []
     versions = {"old": b"a", "current": b"b"}
     key = "warehouse/generation/asset.bin"
 
@@ -35,9 +35,8 @@ def run(probe):
             first, last = map(int, byte_range.removeprefix("bytes=").split("-"))
             assert 0 <= first <= last < size
             count = last - first + 1
-            assert count <= 4 * 1024 * 1024
-            seen[version][0] += 1
-            seen[version][1] += count
+            assert count <= window
+            reads.append((version, first, last))
             self.send_response(206)
             self.send_header("Content-Length", str(count))
             self.send_header("Content-Range", f"bytes {first}-{last}/{size}")
@@ -52,9 +51,11 @@ def run(probe):
     with server(Service) as (port, ca):
         result = subprocess.run([probe, port, ca, "artifact-read"], check=True,
                                 capture_output=True, text=True, timeout=90)
-    assert dict(seen) == {"old": [3, size], "current": [3, size]}
+    ranges = [(0, window - 1), (window, 2 * window - 1), (2 * window, size - 1)]
+    expected = [(version, first, last) for version in ("old", "current") for first, last in ranges]
+    assert reads == expected, reads
     assert result.stdout.strip() == f"OSS_ARTIFACT_RESULT 6 {2 * size}"
-    print("Private OSS artifact 2 immutable versions, full SHA-256 and exact wire accounting PASS")
+    print("Private OSS artifact 2 immutable versions, full SHA-256 and ordered ranges on signed GETs PASS")
 
 
 if __name__ == "__main__":

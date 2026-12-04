@@ -1,12 +1,15 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
+#include "TestTempDirectory.h"
 #include "engine/resource/ArtifactObjectDraft.h"
 #include "engine/resource/ScopedArtifactStorage.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -71,11 +74,21 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
 TEST(ArtifactObjectDraftTest, TransfersOnePreparedIdentityThroughTheCommonScopedSpi) {
   const std::string bytes = "ordinary prepared spool contents";
   for (const auto provider : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
-    std::istringstream source(bytes);
+    pangrova::test::TestTempDirectory directory;
+    const auto spool = directory.path() / "prepared.bin";
+    const auto replacement = directory.path() / "next.bin";
+    ASSERT_TRUE(std::ofstream(spool, std::ios::binary).write(bytes.data(), bytes.size()));
+    const std::string next = "next ordinary spool";
+    ASSERT_TRUE(std::ofstream(replacement, std::ios::binary).write(next.data(), next.size()));
+    std::ifstream source(spool, std::ios::binary);
+    ASSERT_TRUE(source.is_open());
     const auto root = provider == ArtifactObjectProvider::S3 ?
         "s3://warehouse/generation" : "oss://warehouse/generation";
     std::array<char, 4> window{};
     const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window);
+    // Rotating the spool path between inspection and transfer keeps the original open file intact.
+    std::filesystem::rename(replacement, spool);
+    ASSERT_EQ(std::filesystem::file_size(spool), next.size());
     rewindFileContent(source);
     RecordingArtifactStorage storage(provider);
     const auto original = storage.putVersionedFile(source, draft, nullptr);

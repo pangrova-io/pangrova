@@ -110,6 +110,26 @@ int main(int argc, char** argv) {
     return fixture(endpoint, true, std::move(name), "version+/=7", kSize);
   };
   const std::string_view operation = argc == 4 ? argv[3] : "";
+  if (operation == "reopen-source") {
+    const auto task = fixture(endpoint, true, "historical", "old", 4);
+    for (uint64_t completed = 1; completed <= 2; ++completed) {
+      {
+        auto reader = make(task, lease);
+        std::array<uint8_t, 4> bytes{};
+        if (reader.readAt(0, bytes, deadline()) != RangeStatus::OK
+            || bytes != std::array<uint8_t, 4>{'o', 'l', 'd', '!'}) {
+          throw std::runtime_error("Reopened source differs from its original version");
+        }
+      }
+      const auto counts = budget->snapshot();
+      if (AlibabaCloud::OSS::IsSdkInitialized() || budget->activeReads() != 0
+          || counts.payload_calls != completed || counts.failed_calls != 0
+          || counts.requested_bytes != 4 * completed || counts.returned_bytes != 4 * completed) {
+        throw std::runtime_error("Closed source reader left its signer or read budget unsettled");
+      }
+    }
+    return 0;
+  }
   if (operation == "artifact-read") {
     constexpr uint64_t chunk = 4ULL * 1024 * 1024;
     constexpr uint64_t total = 2 * chunk + 17;
