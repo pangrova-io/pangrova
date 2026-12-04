@@ -109,7 +109,7 @@ class CoordinatorInvalidationProgressTest {
                     catalog, "schema", "marker", List.of(), null, null, null, null, null));
         }
         try (var reader = CoordinatorInvalidationProgress.createPoller(
-                source, cache, registry, CoordinatorDeploymentRole.QUERY, "query")) {
+                source, cache, registry, CoordinatorDeploymentRole.QUERY, "query", null)) {
             reader.start();
             await().atMost(Duration.ofSeconds(5)).untilAsserted(() ->
                     assertThat(registry.getCoordinator("query").orElseThrow().lastProcessedInvalidationId()).isEqualTo(2));
@@ -126,7 +126,7 @@ class CoordinatorInvalidationProgressTest {
         registry.register(coordinator("query", System.currentTimeMillis(), -1));
         var lease = new JdbcDistributedLease(source);
         try (var poller = CoordinatorInvalidationProgress.createPoller(
-                source, new TieredMetadataCache(), registry, CoordinatorDeploymentRole.MAINTENANCE, "maintenance")) {
+                source, new TieredMetadataCache(), registry, CoordinatorDeploymentRole.MAINTENANCE, "maintenance", null)) {
             poller.start();
             await().atMost(Duration.ofSeconds(5)).until(() -> poller.getLastProcessedId() == 2);
             assertThat(registry.getCoordinator("maintenance")).isEmpty();

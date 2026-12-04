@@ -372,6 +372,17 @@ All error responses use a consistent format:
 | 422 | `API_VERSION_UNSUPPORTED` | Invalid or unsupported API version on a version-checked endpoint |
 | 500 | `INTERNAL_ERROR` | Server-side failure |
 
+The Java HTTP SDK maps each body to a typed exception. A flat `ErrorDetail` body
+raises `PangrovaClientException` for 4xx and `PangrovaServerException` for 5xx,
+carrying `error_code` as `errorCode()`. An Iceberg REST catalog error body
+(`{"error":{"message","type","code"}}`) raises `PangrovaClientException` whose
+`errorCode()` is the published `type`, such as `NoSuchTableException` or
+`NotAuthorizedException`, so a caller classifies on the catalog contract instead
+of the status alone. A catalog body missing `type` or `message` is malformed and
+raises `PangrovaProtocolException` with `HTTP_<status>`. An expired per-request
+deadline is always reported as the operation's `*_REQUEST_TIMEOUT` code, never
+as the generic `*_REQUEST_FAILED`.
+
 ### Authentication Headers
 
 | Header | Description |

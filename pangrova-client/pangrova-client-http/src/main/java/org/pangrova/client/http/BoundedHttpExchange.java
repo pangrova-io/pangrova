@@ -86,6 +86,11 @@ final class BoundedHttpExchange {
             if (containsLimitFailure(failed)) {
                 throw purpose.invalid(purpose.label() + " control response exceeds its byte limit", -1);
             }
+            // The JDK client enforces the same per-request deadline, so an expired deadline can
+            // surface as a completed failure instead of the local wait timing out.
+            if (containsTimeout(failed)) {
+                throw purpose.connection("TIMEOUT", "deadline expired");
+            }
             throw purpose.connection("FAILED", "could not complete");
         }
     }
@@ -108,6 +113,13 @@ final class BoundedHttpExchange {
     static boolean containsLimitFailure(Throwable failure) {
         for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
             if (cause instanceof HttpBodyLimitExceededException) return true;
+        }
+        return false;
+    }
+
+    private static boolean containsTimeout(Throwable failure) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.net.http.HttpTimeoutException) return true;
         }
         return false;
     }

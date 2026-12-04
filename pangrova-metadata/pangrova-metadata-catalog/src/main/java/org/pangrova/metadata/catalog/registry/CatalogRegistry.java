@@ -618,9 +618,49 @@ public class CatalogRegistry implements CatalogReadAccess {
         return report;
     }
 
+    /**
+     * Reconciles exactly one catalog against storage, without leadership.
+     *
+     * <p>Peer coordinators only reconcile on the leader-gated periodic sync, so a catalog
+     * altered or dropped by another coordinator would otherwise leave this JVM serving a
+     * stale handle until a failover. This scoped variant converges the single named catalog
+     * on the cross-coordinator invalidation signal, using the same read, replacement and
+     * retirement path as {@link #reconcileFromStore()} so a peer converges identically.</p>
+     *
+     * @param name the catalog name carried by the invalidation entry
+     * @return a report describing what was loaded, removed, and what failed
+     * @throws IllegalArgumentException when the name is blank
+     */
+    public DivergenceReport reconcileCatalog(String name) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("Catalog name must not be blank");
+        }
+        retirements.retryPending();
+        List<String> loaded = new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        List<String> loadFailed = new ArrayList<>();
+        List<CatalogHandle> replaced = new ArrayList<>();
+        synchronized (this) {
+            Map<String, CatalogDescriptor> storeByName = new HashMap<>();
+            store.getCatalogDescriptor(name).ifPresent(descriptor -> storeByName.put(name, descriptor));
+            loadChangedCatalogs(storeByName, loaded, loadFailed, replaced);
+            removeObsoleteCatalogs(storeByName.keySet(), Set.of(name), removed, replaced);
+        }
+        replaced.forEach(retirements::tryClose);
+
+        DivergenceReport report = new DivergenceReport(loaded, removed, loadFailed);
+
+        if (!report.isEmpty()) {
+            LOG.info("event=catalog_invalidation_reconciled catalog={} loaded={} removed={} loadFailed={}",
+                    name, loaded.size(), removed.size(), loadFailed.size());
+        }
+
+        return report;
+    }
+
     /** Indexes all store descriptors by catalog name. */
     private Map<String, CatalogDescriptor> indexStoreDescriptors() {
-        Map<String, CatalogDescriptor> storeByName = new java.util.HashMap<>();
+        Map<String, CatalogDescriptor> storeByName = new HashMap<>();
         for (CatalogDescriptor d : store.listAllCatalogDescriptors()) {
             storeByName.put(d.name(), d);
         }

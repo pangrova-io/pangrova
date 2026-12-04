@@ -428,10 +428,12 @@ public final class CoordinatorBootstrap {
         if (metadataBootstrap != null) {
             moduleBootstrap.catalogMaintenance().setVersionObserver(metadataBootstrap.versionObserver());
         }
-        // Wire invalidation poller for leader-gated TTL cleanup (Task 1.9)
+        // Wire invalidation poller for leader-gated TTL cleanup (Task 1.9) and for
+        // converging this coordinator's catalog registry on peer catalog mutations.
         if (metadataDataSource != null && metadataBootstrap != null) {
             var invalidationPoller = CoordinatorInvalidationProgress.createPoller(metadataDataSource,
-                    metadataBootstrap.metadataCache(), coordinatorRegistry, config.role(), config.coordinatorId());
+                    metadataBootstrap.metadataCache(), coordinatorRegistry, config.role(), config.coordinatorId(),
+                    metadataBootstrap.catalogRegistry()::reconcileCatalog);
             moduleBootstrap.catalogMaintenance().setInvalidationPoller(invalidationPoller);
             invalidationPoller.validateSchema();
             if (!config.role().isQuery()) {

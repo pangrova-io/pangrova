@@ -2,6 +2,7 @@ package org.pangrova.client.http;
 
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.exception.PangrovaClientException;
@@ -95,10 +96,27 @@ final class RestResponseHandler {
     }
 
     private ErrorDetail readError(String body) throws JsonProcessingException {
-        ErrorDetail error = objectMapper.readValue(body, ErrorDetail.class);
+        JsonNode node = objectMapper.readTree(body);
+        if (node != null && node.path("error").isObject()) {
+            return readCatalogError(node.get("error"));
+        }
+        ErrorDetail error = objectMapper.treeToValue(node, ErrorDetail.class);
         if (error == null || error.errorCode() == null || error.errorCode().isBlank() || error.message() == null) {
             throw new IllegalArgumentException("Error response must contain an error code and message");
         }
         return error;
+    }
+
+    /**
+     * Reads the Iceberg REST catalog error body, whose {@code type} is the exception name the
+     * catalog contract publishes and therefore the only code a caller can classify on.
+     */
+    private ErrorDetail readCatalogError(JsonNode error) {
+        String type = error.path("type").textValue();
+        String message = error.path("message").textValue();
+        if (type == null || type.isBlank() || message == null) {
+            throw new IllegalArgumentException("Catalog error response must contain a type and message");
+        }
+        return new ErrorDetail(type, type, message);
     }
 }

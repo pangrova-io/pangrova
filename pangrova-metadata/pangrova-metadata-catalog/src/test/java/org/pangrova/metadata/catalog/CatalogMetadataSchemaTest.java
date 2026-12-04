@@ -81,7 +81,7 @@ class CatalogMetadataSchemaTest {
         service.createSchema(session(), "cat", "analytics", Map.of("owner", "alice", "retention", "30d"));
 
         assertThat(connectorMetadata.lastDeclaredProperties)
-                .containsExactly(Map.entry("owner", "alice"), Map.entry("retention", "30d"));
+                .isEqualTo(Map.of("owner", "alice", "retention", "30d"));
         assertThat(service.listSchemas(session(), "cat")).contains("analytics");
         assertThat(service.schemaProperties(session(), "cat", "analytics"))
                 .contains(Map.of("owner", "alice", "retention", "30d"));
@@ -187,7 +187,7 @@ class CatalogMetadataSchemaTest {
         SchemaPropertyMutation mutation = service.alterSchemaProperties(
                 session(), "cat", "analytics", updates, List.of("retention", "absent"));
 
-        assertThat(connectorMetadata.lastUpdates).containsExactlyEntriesOf(updates);
+        assertThat(connectorMetadata.lastUpdates).isEqualTo(updates);
         assertThat(connectorMetadata.lastRemovals).containsExactly("retention", "absent");
         assertThat(mutation.updated()).containsExactly("owner", "location");
         assertThat(mutation.removed()).containsExactly("retention");
