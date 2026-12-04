@@ -116,6 +116,21 @@ impl ModernStagedWriter {
         )
     }
 
+    /// Encode the admitted ordinary physical plan selected by the Connector,
+    /// without creating an object or publishing any provider receipt.
+    #[cfg(feature = "native-read-abi")]
+    pub(crate) fn open_for_plan(
+        parent: &Path,
+        plan: &crate::physical_write_plan::PhysicalWritePlan,
+    ) -> Result<Self> {
+        Self::open(
+            parent,
+            plan.stage_capacity,
+            plan.cache_bytes,
+            plan.schema.clone(),
+        )
+    }
+
     /// Append must encode the original accepted field IDs, not mint new IDs
     /// from Arrow positions. The supplied Lance schema is owned by the
     /// caller's original snapshot; this method has no catalog admission.
@@ -343,6 +358,110 @@ mod tests {
     use futures::TryStreamExt;
     use object_store::{local::LocalFileSystem, ObjectStore};
     use std::sync::Arc;
+
+    #[cfg(feature = "native-read-abi")]
+    #[test]
+    fn canonical_physical_plan_stages_with_the_official_sdk() {
+        use crate::canonical::pangrova::protocol::v2::{
+            CatalogExecutionBinding, ExecutionOwnerIdentity, FileFormat, LogicalType,
+            PhysicalFileAllocation, PhysicalFileWriteBinding, PhysicalWriteColumn,
+            PhysicalWritePolicy, TaskAttemptId,
+        };
+        use crate::physical_write_plan::{checksum, PhysicalWritePlan};
+        use crate::write_identity::hex_digest;
+        use crate::storage::StorageContext;
+        use prost::Message;
+        use sha2::{Digest, Sha256};
+        use std::collections::HashMap;
+
+        let parent = std::env::temp_dir().join(format!("pangrova-physical-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&parent).unwrap();
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+        let _cleanup = Temp(parent.clone());
+        let attempt = TaskAttemptId {
+            query_or_job_id: "ordinary-query".into(), task_id: "ordinary-task".into(),
+            plan_epoch: 1, fencing_token: 1, control_epoch: 1,
+            execution_owner: Some(ExecutionOwnerIdentity {
+                owner_id: "leader".into(), owner_incarnation: "incarnation".into(), fencing_token: 1,
+            }),
+            ..Default::default()
+        };
+        let suffix = format!("attempt-{}", hex_digest(&Sha256::digest(attempt.encode_to_vec())));
+        let file_name = format!("part.{suffix}.lance");
+        let prefix = parent.to_str().unwrap().to_string();
+        let uri = format!("{prefix}/{file_name}");
+        let storage = StorageContext::test_local(&uri);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false).with_metadata(
+                HashMap::from([("PARQUET:field_id".into(), "17".into())])),
+        ]));
+        let mut ipc = Vec::new();
+        {
+            let mut stream = arrow_ipc::writer::StreamWriter::try_new(&mut ipc, schema.as_ref()).unwrap();
+            stream.finish().unwrap();
+        }
+        let allocation = PhysicalFileAllocation {
+            opaque_location: uri.clone(), file_name, restored_max_sequence: -1,
+            task_attempt: Some(attempt.clone()), file_source: "APPEND".into(),
+            ..Default::default()
+        };
+        let policy = PhysicalWritePolicy {
+            write_mode: "INSERT".into(), bucket_count: 1, writer_buffer_hint_bytes: 64 << 10,
+            options: [("file.format".into(), "lance".into())].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut binding = PhysicalFileWriteBinding {
+            catalog: Some(CatalogExecutionBinding::default()),
+            write_id: "ordinary-write".into(), generation: "ordinary-generation".into(),
+            base_snapshot_id: 1, schema_id: 1, file_format: FileFormat::Lance as i32,
+            physical_schema_checksum: Some(checksum(&Sha256::digest(&ipc))), physical_schema: ipc,
+            columns: vec![PhysicalWriteColumn {
+                field_id: 17, name: "id".into(), logical_type: Some(LogicalType {
+                    canonical_sql: "BIGINT".into(), ..Default::default()
+                }), nullable: false,
+            }],
+            files: vec![allocation], policy: Some(policy), allocation_prefix: prefix.clone(),
+            attempt_prefix: format!("{prefix}/{suffix}"), ..Default::default()
+        };
+        let policy = binding.policy.as_mut().unwrap();
+        policy.declaration_checksum = Some(checksum(&Sha256::digest(policy.encode_to_vec())));
+        let allocation = &mut binding.files[0];
+        allocation.allocation_checksum = Some(checksum(&Sha256::digest(allocation.encode_to_vec())));
+        let plan = PhysicalWritePlan::decode(
+            &storage, &binding.encode_to_vec(), attempt.clone(), "tenant", 2 << 20, 1 << 20,
+        ).unwrap();
+        assert_eq!(plan.binding, binding);
+        assert_eq!(plan.attempt, attempt);
+        assert_eq!(plan.schema, schema);
+        assert_eq!(plan.stage_capacity, 1 << 20);
+
+        storage.runtime().block_on(async {
+            let mut writer = ModernStagedWriter::open_for_plan(&parent, &plan).unwrap();
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![10, 20, 30]))]).unwrap();
+            writer.write(&batch).await.unwrap();
+            let closed = writer.finish().await.unwrap().unwrap();
+            assert_eq!(closed.num_rows, 3);
+            assert_eq!(writer.closed_facts().unwrap().metrics.null_counts, [0]);
+            assert!(!std::path::Path::new(&uri).exists(), "encoding is not object publication");
+            let stage = writer.closed_stage().unwrap();
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let observed = crate::control_metadata::observe(store.as_ref(), stage.object(), None)
+                .await.unwrap();
+            let exact = crate::exact_object::ExactObject::new(store, observed, 1 << 20).unwrap();
+            let reader = crate::physical_file::open_exact_file(
+                exact, ConcreteFileVersion::V2_0, 3,
+                Some(crate::physical_file::legacy_digest(plan.schema.as_ref()).unwrap()),
+                crate::physical_file::METADATA_BUDGET,
+            ).await.unwrap();
+            let batches = crate::physical_file::read_projected(&reader, &["id"], 0..3, 2)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let values = batches.iter().flat_map(|batch| {
+                batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()
+            }).collect::<Vec<_>>();
+            assert_eq!(values, [10, 20, 30]);
+        });
+    }
 
     #[test]
     fn official_staged_writer_keeps_nonpositional_dataset_field_ids() {

@@ -1,0 +1,162 @@
+//! Original ordinary physical task and immutable-file allocation contract.
+//! The SDK only encodes data. Connector-owned task identity, schema and
+//! storage admission are evaluated here before either implementation stages it.
+use std::io::Cursor;
+use arrow_ipc::reader::StreamReader;
+use arrow_schema::SchemaRef;
+use prost::Message;
+use sha2::{Digest, Sha256};
+
+use crate::canonical::pangrova::protocol::v2::{
+    checksum::Algorithm as ChecksumAlgorithm, Checksum, FileFormat, PhysicalFileWriteBinding,
+    TaskAttemptId,
+};
+use crate::storage::{AtomicCommitStore, StorageContext};
+use crate::write_identity::hex_digest;
+
+pub(crate) struct PhysicalWritePlan {
+    pub(crate) binding: PhysicalFileWriteBinding,
+    pub(crate) attempt: TaskAttemptId,
+    pub(crate) schema: SchemaRef,
+    pub(crate) cache_bytes: u64,
+    pub(crate) stage_capacity: u64,
+}
+
+impl PhysicalWritePlan {
+    pub(crate) fn decode(
+        storage: &StorageContext,
+        bytes: &[u8],
+        attempt: TaskAttemptId,
+        tenant: &str,
+        spill_bytes: u64,
+        object_write_bytes: u64,
+    ) -> Result<Self, String> {
+        let binding = PhysicalFileWriteBinding::decode(bytes).map_err(|error| error.to_string())?;
+        validate_binding(&binding, &attempt)?;
+        storage.require_binding(
+            binding.catalog.as_ref().ok_or("Physical catalog is missing")?,
+            tenant,
+        )?;
+        storage.require_uri(&binding.files[0].opaque_location, Some(tenant))?;
+        AtomicCommitStore::for_uri(&binding.files[0].opaque_location)?;
+        let cache_bytes = binding.policy.as_ref().ok_or("Physical policy is missing")?
+            .writer_buffer_hint_bytes;
+        if cache_bytes == 0 || cache_bytes > i64::MAX as u64 || object_write_bytes == 0 {
+            return Err(
+                "Physical writer requires an explicit cache configuration and object-write grant"
+                    .into(),
+            );
+        }
+        let reader = StreamReader::try_new(Cursor::new(&binding.physical_schema), None)
+            .map_err(|error| format!("Physical schema metadata is invalid: {error}"))?;
+        let schema = reader.schema();
+        crate::blob_contract::require_physical_file_schema(schema.as_ref())?;
+        validate_schema(&binding, &schema)?;
+        Ok(Self { binding, attempt, schema, cache_bytes, stage_capacity: spill_bytes.min(object_write_bytes) })
+    }
+}
+
+pub(crate) fn checksum(bytes: &[u8]) -> Checksum {
+    Checksum {
+        algorithm: ChecksumAlgorithm::Sha256 as i32,
+        digest: bytes.to_vec(),
+    }
+}
+
+fn require_checksum(value: Option<&Checksum>, bytes: &[u8]) -> Result<(), String> {
+    if value != Some(&checksum(&Sha256::digest(bytes))) {
+        return Err("Physical metadata checksum differs".into());
+    }
+    Ok(())
+}
+
+fn validate_binding(
+    binding: &PhysicalFileWriteBinding,
+    attempt: &TaskAttemptId,
+) -> Result<(), String> {
+    attempt.validate()?;
+    if binding.file_format != FileFormat::Lance as i32
+        || binding.write_id.trim().is_empty()
+        || binding.generation.trim().is_empty()
+        || binding.schema_id > i64::MAX as u64
+        || binding.base_snapshot_id < -1
+        || binding.files.len() != 1
+        || binding.physical_schema.is_empty()
+        || binding.physical_schema.len() > 16 * 1024 * 1024
+    {
+        return Err("Physical writer requires a bounded exact append allocation".into());
+    }
+    require_checksum(
+        binding.physical_schema_checksum.as_ref(),
+        &binding.physical_schema,
+    )?;
+    let policy = binding
+        .policy
+        .as_ref()
+        .ok_or("Physical policy is missing")?;
+    if policy.write_mode != "INSERT"
+        || policy.bucket_count != 1
+        || !policy.partition_field_ids.is_empty()
+        || !policy.primary_key_field_ids.is_empty()
+        || policy.options.get("file.format").map(String::as_str) != Some("lance")
+    {
+        return Err(
+            "Physical writer requires the allocated unpartitioned one-bucket append policy".into(),
+        );
+    }
+    let mut declared = policy.clone();
+    declared.declaration_checksum = None;
+    require_checksum(
+        policy.declaration_checksum.as_ref(),
+        &declared.encode_to_vec(),
+    )?;
+    let file = &binding.files[0];
+    let mut allocation = file.clone();
+    allocation.allocation_checksum = None;
+    require_checksum(
+        file.allocation_checksum.as_ref(),
+        &allocation.encode_to_vec(),
+    )?;
+    let suffix = format!(
+        "attempt-{}",
+        hex_digest(&Sha256::digest(attempt.encode_to_vec()))
+    );
+    if file.task_attempt.as_ref() != Some(attempt)
+        || file.bucket_id != 0
+        || file.file_ordinal != 0
+        || !file.partition.is_empty()
+        || file.restored_max_sequence < -1
+        || file.file_source != "APPEND"
+        || binding.attempt_prefix != format!("{}/{}", binding.allocation_prefix, suffix)
+        || !file.file_name.ends_with(&format!(".{suffix}.lance"))
+        || file.file_name.contains(['/', '\\'])
+        || file.opaque_location != format!("{}/{}", binding.allocation_prefix, file.file_name)
+    {
+        return Err(
+            "Physical file path/provenance differs from its complete fenced task attempt".into(),
+        );
+    }
+    Ok(())
+}
+
+fn validate_schema(binding: &PhysicalFileWriteBinding, schema: &SchemaRef) -> Result<(), String> {
+    if schema.fields().is_empty()
+        || schema.fields().len() != binding.columns.len()
+        || schema.fields().len() > 4096
+    {
+        return Err("Physical schema has no matching bounded ordered columns".into());
+    }
+    for (field, column) in schema.fields().iter().zip(&binding.columns) {
+        if field.name() != &column.name
+            || field.is_nullable() != column.nullable
+            || column.logical_type.is_none()
+            || field.metadata().get("PARQUET:field_id") != Some(&column.field_id.to_string())
+        {
+            return Err(
+                "Physical schema field identity/nullability differs from its canonical column"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}

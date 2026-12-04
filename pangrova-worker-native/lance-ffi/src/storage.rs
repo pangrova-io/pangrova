@@ -26,6 +26,38 @@ impl PublishedFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicCommitStore {
+    Local,
+    S3ConditionalPut,
+}
+
+impl AtomicCommitStore {
+    pub(crate) fn for_uri(uri: &str) -> Result<Self, String> {
+        if !uri.contains("://") || uri.starts_with("file://") {
+            return Ok(Self::Local);
+        }
+        if uri.starts_with("s3://") {
+            return Ok(Self::S3ConditionalPut);
+        }
+        Err(format!(
+            "Lance atomic manifest commit is not configured for URI scheme: {uri}"
+        ))
+    }
+
+    #[cfg(not(pangrova_sdk_modern_storage))]
+    pub(crate) fn store_params(self) -> ObjectStoreParams {
+        let mut params = ObjectStoreParams::default();
+        if self == Self::S3ConditionalPut {
+            params.storage_options = Some(HashMap::from([(
+                "aws_conditional_put".to_owned(),
+                "etag".to_owned(),
+            )]));
+        }
+        params
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StorageContext {
     catalog: CatalogExecutionBinding,

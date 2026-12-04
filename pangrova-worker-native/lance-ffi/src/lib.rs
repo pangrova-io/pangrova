@@ -43,6 +43,10 @@ mod cleanup;
 mod physical;
 mod physical_schema;
 mod physical_write_metrics;
+mod physical_write_plan;
+mod write_identity;
+use storage::AtomicCommitStore;
+use write_identity::hex_digest;
 mod scan;
 mod fragment_page;
 mod scan_identity;
@@ -104,39 +108,6 @@ macro_rules! require_storage {
             }
         }
     };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AtomicCommitStore {
-    Local,
-    S3ConditionalPut,
-}
-
-impl AtomicCommitStore {
-    fn for_uri(uri: &str) -> Result<Self, String> {
-        if !uri.contains("://") || uri.starts_with("file://") {
-            return Ok(Self::Local);
-        }
-        if uri.starts_with("s3://") {
-            return Ok(Self::S3ConditionalPut);
-        }
-        Err(format!(
-            "Lance atomic manifest commit is not configured for URI scheme: {uri}"
-        ))
-    }
-
-    fn store_params(self) -> ObjectStoreParams {
-        let mut params = ObjectStoreParams::default();
-        if self == Self::S3ConditionalPut {
-            params.storage_options = Some(HashMap::from([(
-                "aws_conditional_put".to_owned(),
-                "etag".to_owned(),
-            )]));
-        }
-        params
-    }
-
-
 }
 
 async fn verify_conditional_create(
@@ -219,29 +190,6 @@ impl LanceWriteOperation {
             Self::Overwrite => WriteMode::Overwrite,
             Self::Unspecified => unreachable!("validated before use"),
         }
-    }
-}
-
-impl CanonicalTaskAttemptId {
-    fn validate(&self) -> Result<(), String> {
-        let owner = self
-            .execution_owner
-            .as_ref()
-            .ok_or_else(|| "task_attempt.execution_owner must be present".to_owned())?;
-        if self.query_or_job_id.trim().is_empty()
-            || self.task_id.trim().is_empty()
-            || self.stage_id < 0
-            || self.partition_id < 0
-            || self.plan_epoch == 0
-            || self.fencing_token == 0
-            || self.control_epoch == 0
-            || owner.owner_id.trim().is_empty()
-            || owner.owner_incarnation.trim().is_empty()
-            || owner.fencing_token == 0
-        {
-            return Err("task_attempt is incomplete or unfenced".to_owned());
-        }
-        Ok(())
     }
 }
 
@@ -755,16 +703,6 @@ fn decode_transaction(bytes: &[u8]) -> Result<Transaction, String> {
     let message = lance_pb::Transaction::decode(bytes)
         .map_err(|error| format!("invalid Lance transaction protobuf: {error}"))?;
     Transaction::try_from(message).map_err(|error| format!("invalid Lance transaction: {error}"))
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
 }
 
 fn operation_fragments(operation: &Operation) -> Result<&[lance_table::format::Fragment], String> {

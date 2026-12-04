@@ -34,6 +34,12 @@ mod physical_schema;
 #[cfg(feature = "staged-writer")]
 #[path = "../../../src/physical_write_metrics.rs"]
 mod physical_write_metrics;
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[path = "../../../src/physical_write_plan.rs"]
+mod physical_write_plan;
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[path = "../../../src/write_identity.rs"]
+mod write_identity;
 #[cfg(feature = "staged-writer")]
 #[path = "../../../src/modern_staged_writer.rs"]
 mod modern_staged_writer;
