@@ -326,9 +326,11 @@ class DatasetClientTest(unittest.TestCase):
                     delivered.update(value)
                 checkpoint = checkpoint.advance(0, batch.num_rows)
                 previous = ref(batch)
+                page_frame = session.batches.gi_frame
                 del batch
-            # Keep the public session object deliberately. Its page iterator
+            # Keep the public session and suspended frame deliberately. Its page iterator
             # must be closed by context exit, not by eventual garbage collection.
+            self.assertIsNotNone(page_frame)
             self.assertTrue(previous() is None, "closed range session still retains the consumed batch")
             self.assertIsNone(next(session.batches, None))
             self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
@@ -493,7 +495,12 @@ class DatasetClientTest(unittest.TestCase):
             with iter_dataset_range(self.rest.client, request) as stream:
                 start, stop, batch = next(stream)
                 consume(start, stop, batch)
+                iterator_frame = stream.gi_frame
                 del batch
+            # Frame retention can occur under CPython 3.10 or a debugger.
+            # The exited iterator must drop its buffers independently of GC.
+            self.assertIsNotNone(iterator_frame)
+            self.assertTrue(previous() is None, "closed range iterator still retains the consumed batch")
             checkpoint = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict())))
             with iter_dataset_range(self.rest.client, checkpoint.remaining_request(request)) as stream:
                 for start, stop, batch in stream:

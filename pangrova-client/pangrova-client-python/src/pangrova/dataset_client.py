@@ -291,11 +291,13 @@ def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeReques
             else:
                 raise DatasetReadError("dataset stream contains extra rows after the requested range")
             _check_expiry(expires)
-        yield batch
+        try:
+            yield batch
+        finally:
+            # GeneratorExit or an application exception can unwind a yield.
+            # Clear the batch even when a closed frame remains referenced.
+            del batch
         position = end
-        # After the caller resumes the generator, the transport must not
-        # allocate another batch while this reader pins its consumed buffers.
-        del batch
 
 
 @contextmanager
@@ -383,9 +385,11 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
             with reader(replace(request, start=position)) as session:
                 for batch in session.batches:
                     end = position + batch.num_rows
-                    yield position, end, batch
+                    try:
+                        yield position, end, batch
+                    finally:
+                        del batch
                     position = end
-                    del batch
                 if position != session.request.stop:
                     raise DatasetReadError("dataset page did not cover its exact range")
 
