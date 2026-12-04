@@ -16,10 +16,12 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.paimon.PaimonCatalogAppendSession;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables;
 import org.pangrova.connector.paimon.PaimonRetainedFileScan;
+import org.pangrova.connector.paimon.PaimonSdkCatalogFormat;
 import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
@@ -49,6 +51,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.enums.OwnershipMode;
@@ -61,7 +64,11 @@ import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.DataSplit;
 
+import org.pangrova.types.enums.PangrovaType;
+
 import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -204,7 +211,12 @@ final class PaimonSdkSessionTests {
                 uri, "https://fixture.invalid", "region",
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));
-        var schema = schema(scratch);
+        var definition = new ConnectorTableMetadata(new SchemaTableName("db", "docs"), List.of("id", "region"),
+                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
+                        new ConnectorTableMetadata.Column("region", PangrovaType.VARCHAR)),
+                Map.of("partition-by", "region", "manifest.merge-min-count", "1000"));
+        var seed = new PaimonSdkCatalogFormat().initialSchema(definition, uri);
+        var schema = TableSchema.fromJson(seed.json());
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 Map.of("warehouse", warehouse, "metastore", "pangrova"), "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
@@ -216,7 +228,7 @@ final class PaimonSdkSessionTests {
                 PaimonTableIdentity.schemaFingerprint(schema));
         var parent = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri, root.scope().namespaceId(),
                 UUID.randomUUID(), 0);
-        installHead(db, root, parent.revision());
+        installServingHead(db, root, parent.revision(), seed);
         var security = new JdbcPaimonCatalogAuthority.Security(new JdbcExecutionTransactionFence(),
                 new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()),
@@ -236,7 +248,7 @@ final class PaimonSdkSessionTests {
                 .isEqualTo(WriteCommitState.COMMITTED);
         var publicationRevision = currentRevision(db, root.tableUuid());
         var retained = new JdbcPaimonRetainedPublications(db).observe(root, publicationRevision, 1);
-        inspectCompaction(db, declaration, retained, objects);
+        inspectCompaction(db, declaration, retained, objects, seed);
     }
 
     private static UUID currentRevision(DataSource db, UUID tableId) throws Exception {
@@ -251,7 +263,7 @@ final class PaimonSdkSessionTests {
     }
 
     private static void inspectCompaction(DataSource db, SourceCatalogDeclaration declaration,
-            PaimonRetainedPublication retained, PaimonSdkStorageProbe objects) throws Exception {
+            PaimonRetainedPublication retained, PaimonSdkStorageProbe objects, PaimonInitialSchema seed) throws Exception {
         var root = retained.root();
         var version = PaimonCompactionAuthority.version(retained).token();
         var now = Instant.now();
@@ -284,7 +296,7 @@ final class PaimonSdkSessionTests {
             int ranges = objects.ranges();
             var admission = new JdbcPaimonCompactionAuthority(db, root.deployment()).inspect(key, "alice", context);
             assertThat(admission.publication()).isEqualTo(retained).isEqualTo(selected.publication());
-            assertThat(admission.seed()).isEqualTo(selected.seed());
+            assertThat(admission.seed()).isEqualTo(selected.seed()).isEqualTo(seed);
             assertThat(admission.declaration()).isEqualTo(declaration);
             assertThat(admission.run()).isEqualTo(context);
             assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(selected);
@@ -311,7 +323,37 @@ final class PaimonSdkSessionTests {
 
     private static void installHead(DataSource db, PaimonRetainedPublication.Root root, UUID revision)
             throws Exception {
-        try (var c = db.getConnection(); var insert = c.prepareStatement("""
+        try (var c = db.getConnection()) {
+            insertHead(c, root, revision);
+        }
+    }
+
+    /** Model the empty enrolled table, including the immutable SDK declaration, before its first append. */
+    private static void installServingHead(DataSource db, PaimonRetainedPublication.Root root, UUID revision,
+            PaimonInitialSchema seed) throws SQLException {
+        try (var c = db.getConnection()) {
+            c.setAutoCommit(false);
+            insertHead(c, root, revision);
+            try (var insert = c.prepareStatement("""
+                    INSERT INTO paimon_catalog_initial_schemas(table_uuid,branch,schema_id,schema_fingerprint,
+                        schema_uri,schema_wire,schema_sha256) VALUES(?,?,?,?,?,?,?)
+                    """)) {
+                insert.setObject(1, root.tableUuid());
+                insert.setString(2, root.branch());
+                insert.setLong(3, root.schemaId());
+                insert.setString(4, seed.fingerprint());
+                insert.setString(5, seed.objectUri());
+                insert.setBytes(6, seed.wire());
+                insert.setBytes(7, java.util.HexFormat.of().parseHex(seed.sha256()));
+                insert.executeUpdate();
+            }
+            c.commit();
+        }
+    }
+
+    private static void insertHead(Connection c, PaimonRetainedPublication.Root root, UUID revision)
+            throws SQLException {
+        try (var insert = c.prepareStatement("""
                 INSERT INTO paimon_catalog_heads(table_uuid,branch,catalog_name,catalog_incarnation,catalog_revision,
                     tenant_id,schema_name,table_name,storage_namespace,table_root,schema_id,schema_fingerprint,
                     reference_revision) VALUES(?,'main','lake',?,1,'tenant','db','docs',?,?,?,?,?)
