@@ -26,6 +26,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -254,6 +255,55 @@ class QueryStatusResourceTest {
         // QueryFailure fields: errorCode and errorMessage come from the QueryDetail record
         assertThat(body.get("errorCode")).isEqualTo("INTERNAL_ERROR");
         assertThat(body.get("errorMessage")).isEqualTo("Something went wrong");
+    }
+
+    @Test
+    void listQueriesPagesEveryRegisteredQueryExactlyOnce() throws Exception {
+        for (int i = 0; i < 7; i++) {
+            QueryStateMachine sm = new QueryStateMachine();
+            sm.tryTransition(QueryState.PLANNING);
+            queryManager.registerStateMachine("status-walk-" + i, sm);
+        }
+
+        try {
+            List<String> walked = new ArrayList<>();
+            int totalCount = -1;
+            String pageToken = "0";
+            while (pageToken != null) {
+                HttpResponse<String> response = sendGet(
+                        "/v1/query-status?pageSize=2&pageToken=" + pageToken);
+                assertThat(response.statusCode()).isEqualTo(200);
+
+                Map<String, Object> body = MAPPER.readValue(response.body(), new TypeReference<>() {});
+                totalCount = (int) body.get("totalCount");
+                List<Map<String, Object>> queries = (List<Map<String, Object>>) body.get("queries");
+                assertThat(queries.size()).isLessThanOrEqualTo(2);
+                if (body.get("nextPageToken") != null) {
+                    assertThat(queries).isNotEmpty();
+                }
+                queries.forEach(query -> walked.add((String) query.get("queryId")));
+                pageToken = (String) body.get("nextPageToken");
+            }
+
+            assertThat(walked).doesNotHaveDuplicates();
+            assertThat(walked).hasSize(totalCount);
+            for (int i = 0; i < 7; i++) {
+                assertThat(walked).contains("status-walk-" + i);
+            }
+        } finally {
+            for (int i = 0; i < 7; i++) {
+                QueryStateMachine sm = queryManager.getStateMachine("status-walk-" + i);
+                if (sm != null) {
+                    sm.tryTransition(QueryState.FAILED);
+                }
+            }
+        }
+    }
+
+    @Test
+    void listQueriesRejectsPageTokensOutsideTheBoundedProjection() throws Exception {
+        assertThat(sendGet("/v1/query-status?pageToken=-1").statusCode()).isEqualTo(400);
+        assertThat(sendGet("/v1/query-status?pageToken=10001").statusCode()).isEqualTo(400);
     }
 
     @Test

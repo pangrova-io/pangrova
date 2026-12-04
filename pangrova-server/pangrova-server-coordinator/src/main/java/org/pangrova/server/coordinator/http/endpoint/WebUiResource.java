@@ -16,10 +16,12 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.lifecycle.QueryRegistry;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
 import org.pangrova.query.profiling.QueryProfileService;
+import org.pangrova.common.client.error.ErrorDetail;
 
 import java.time.Instant;
 import java.util.List;
@@ -40,6 +42,8 @@ import java.util.Map;
 @Produces(MediaType.APPLICATION_JSON)
 public final class WebUiResource {
 
+    private static final int MAX_PAGE_SIZE = 200;
+
     private final QueryManager queryManager;
     private final WorkerManager workerManager;
     private final QueryProfileService queryProfileService;
@@ -54,17 +58,32 @@ public final class WebUiResource {
         this.queries = queries;
     }
 
-    /** Lists active queries submitted by the caller. */
+    /** Lists active queries submitted by the caller, newest first, as a bounded page. */
     @GET
     @Path("/queries")
-    public Response listQueries(@Context ContainerRequestContext requestContext) {
+    public Response listQueries(
+            @QueryParam("pageToken") @DefaultValue("0") int pageToken,
+            @QueryParam("pageSize") @DefaultValue("50") int pageSize,
+            @Context ContainerRequestContext requestContext) {
+        if (pageToken < 0 || pageToken > QueryRegistry.MAX_PAGE_OFFSET) {
+            return Response.status(Response.Status.BAD_REQUEST)
+                    .entity(new ErrorDetail("BAD_REQUEST", null,
+                            "pageToken must be between 0 and " + QueryRegistry.MAX_PAGE_OFFSET))
+                    .build();
+        }
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
-        Map<String, QueryStateMachine> machines = queryManager.getStateMachines();
-        List<QuerySummary> summaries = machines.entrySet().stream()
-                .filter(entry -> entry.getValue().isOwnedBy(principal))
+        int effectivePageSize = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
+        var page = queryManager.pageStateMachines(
+                state -> state.isOwnedBy(principal), pageToken, effectivePageSize);
+        List<QuerySummary> summaries = page.entries().stream()
                 .map(entry -> toQuerySummary(entry.getKey(), entry.getValue()))
                 .toList();
-        return Response.ok(summaries).build();
+        int nextOffset = pageToken + summaries.size();
+        var response = Response.ok(summaries).header("X-Total-Count", page.totalMatches());
+        if (nextOffset < page.totalMatches()) {
+            response.header("X-Next-Page-Token", nextOffset);
+        }
+        return response.build();
     }
 
     /** Returns the stored profile for a query, or an error when unavailable. */

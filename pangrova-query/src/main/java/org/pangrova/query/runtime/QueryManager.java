@@ -823,6 +823,11 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return queries.snapshot();
     }
 
+    /** Returns a bounded newest-first page of local query membership without copying the registry. */
+    public QueryRegistry.QueryPage pageStateMachines(Predicate<QueryStateMachine> filter, int offset, int limit) {
+        return queries.page(filter, offset, limit);
+    }
+
     public int cleanupTerminalQueries(Duration retention) {
         return cleanupScheduler.cleanupTerminalQueries(retention);
     }

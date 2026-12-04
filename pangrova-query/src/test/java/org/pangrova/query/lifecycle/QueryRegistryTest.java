@@ -1,11 +1,15 @@
 package org.pangrova.query.lifecycle;
 
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.exception.QueryRegistrationPendingException;
@@ -171,5 +175,69 @@ class QueryRegistryTest {
             finish.countDown();
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void pageWalksEveryQueryExactlyOnceInNewestFirstOrder() {
+        var registry = new QueryRegistry();
+        var ids = new ArrayList<String>();
+        for (int i = 0; i < 25; i++) {
+            var id = String.format("q-%02d", i);
+            registry.register(id, new QueryStateMachine(), () -> {});
+            ids.add(id);
+        }
+        List<String> expected = ids.stream()
+                .sorted(Comparator.<String, Instant>comparing(id -> registry.get(id).getCreatedAt())
+                        .reversed()
+                        .thenComparing(id -> id))
+                .toList();
+
+        var walked = new ArrayList<String>();
+        int totalMatches = -1;
+        for (int offset = 0; offset < ids.size(); offset += 4) {
+            var page = registry.page(state -> true, offset, 4);
+            totalMatches = page.totalMatches();
+            assertThat(page.entries()).hasSizeLessThanOrEqualTo(4);
+            page.entries().forEach(entry -> walked.add(entry.getKey()));
+        }
+
+        assertThat(totalMatches).isEqualTo(25);
+        assertThat(walked).containsExactlyElementsOf(expected);
+    }
+
+    @Test
+    void pageCountsOnlyMatchingStatesAndRepeatsTheSameProjection() {
+        var registry = new QueryRegistry();
+        for (int i = 0; i < 10; i++) {
+            var state = new QueryStateMachine();
+            if (i % 2 == 0) {
+                state.tryTransition(QueryState.PLANNING);
+                state.tryTransition(QueryState.SCHEDULING);
+                state.tryTransition(QueryState.RUNNING);
+            }
+            registry.register("q-" + i, state, () -> {});
+        }
+        Predicate<QueryStateMachine> filter = state -> state.getState() == QueryState.RUNNING;
+
+        var first = registry.page(filter, 0, 3);
+        var repeated = registry.page(filter, 0, 3);
+        assertThat(first.totalMatches()).isEqualTo(5);
+        assertThat(first.entries().stream().map(Map.Entry::getKey).toList())
+                .isEqualTo(repeated.entries().stream().map(Map.Entry::getKey).toList());
+        assertThat(registry.page(filter, 4, 3).entries()).hasSize(1);
+        var beyond = registry.page(filter, 5, 3);
+        assertThat(beyond.entries()).isEmpty();
+        assertThat(beyond.totalMatches()).isEqualTo(5);
+    }
+
+    @Test
+    void pageRejectsOffsetsAndLimitsOutsideItsBound() {
+        var registry = new QueryRegistry();
+        assertThatThrownBy(() -> registry.page(state -> true, -1, 10))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> registry.page(state -> true, QueryRegistry.MAX_PAGE_OFFSET + 1, 10))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> registry.page(state -> true, 0, 0))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }
