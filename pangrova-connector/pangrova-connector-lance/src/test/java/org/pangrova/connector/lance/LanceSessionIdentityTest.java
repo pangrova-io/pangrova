@@ -25,7 +25,7 @@ class LanceSessionIdentityTest {
                 Map.of("warehouse", "s3://warehouse"), Optional::empty);
         var session = session(Map.of("pangrova.tenant_id", "spoofed"));
         var metadata = connector.getMetadata(session);
-        assertThatThrownBy(() -> metadata.createSchema(session, "db")).isInstanceOf(SecurityException.class);
+        assertThatThrownBy(() -> metadata.createSchema(session, "db", Map.of())).isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> metadata.listSchemaNames(session)).isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> metadata.listTables(session, Optional.empty())).isInstanceOf(SecurityException.class);
         assertThatThrownBy(() -> metadata.getTableHandle(session,

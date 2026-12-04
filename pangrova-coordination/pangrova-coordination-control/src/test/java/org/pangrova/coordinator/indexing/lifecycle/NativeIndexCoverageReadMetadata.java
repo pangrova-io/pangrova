@@ -3,6 +3,7 @@ package org.pangrova.coordinator.indexing.lifecycle;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
@@ -89,6 +90,16 @@ final class NativeIndexCoverageReadMetadata implements ConnectorMetadata {
     @Override
     public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
         return List.of();
+    }
+
+    @Override
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        throw new UnsupportedOperationException("createSchema not supported");
+    }
+
+    @Override
+    public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        throw new SchemaNotFoundException(schemaName);
     }
 
     @Override

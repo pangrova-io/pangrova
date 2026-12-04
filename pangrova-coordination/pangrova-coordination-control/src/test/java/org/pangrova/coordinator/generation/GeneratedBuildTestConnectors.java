@@ -7,6 +7,7 @@ import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
@@ -176,6 +177,21 @@ public final class GeneratedBuildTestConnectors {
         public List<SchemaTableName> listTables(
                 ConnectorSession session, Optional<String> schemaName) {
             return List.of(new SchemaTableName("sales", "documents"));
+        }
+
+        @Override
+        public void createSchema(
+                ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
     }
 

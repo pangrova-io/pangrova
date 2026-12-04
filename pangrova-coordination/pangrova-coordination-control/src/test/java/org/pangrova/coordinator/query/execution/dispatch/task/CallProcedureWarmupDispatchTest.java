@@ -37,6 +37,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.DynamicFilter;
@@ -167,6 +168,17 @@ class CallProcedureWarmupDispatchTest {
         @Override public List<String> listSchemaNames(ConnectorSession s) { return List.of("default"); }
         @Override public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of(new SchemaTableName("default", "orders"));
+        }
+        @Override public void createSchema(
+                ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession s, String schemaName) {
+            if (!listSchemaNames(s).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession s, SchemaTableName name) {
             return ("default".equals(name.schema()) && "orders".equals(name.table()))

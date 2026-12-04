@@ -13,6 +13,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import org.pangrova.connector.api.enums.WriterFenceKind;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
@@ -89,6 +90,26 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 || schema.orElseThrow().equals(table.schema())).toList();
     }
     @Override public boolean supportsExactTableNameLookup() { return true; }
+
+    /**
+     * This serving view owns no namespace lifecycle: it only observes retained publications.
+     * Creation is explicitly unsupported instead of reporting a success that created nothing.
+     */
+    @Override public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        throw new UnsupportedOperationException("Paimon serving reads cannot create schemas");
+    }
+
+    /**
+     * This serving view publishes no schema properties at all, so it never answers an option map.
+     * The enrolled publication set is the only existence evidence it has: a name the host does not
+     * serve is reported as absent rather than assumed to exist with no properties.
+     */
+    @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        if (listSchemaNames(session).stream().noneMatch(schemaName::equals)) {
+            throw new SchemaNotFoundException(schemaName);
+        }
+        return Optional.empty();
+    }
 
     private Handle handle(Selected selected) {
         var schema = format.metadataSelection(selected.publication(), selected.seed());

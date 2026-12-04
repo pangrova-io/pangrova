@@ -151,11 +151,12 @@ public final class CatalogMetadata implements MetadataService {
     }
 
     @Override
-    public void createSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+    public void createSchema(MetadataSessionContext session, String catalogName, String schemaName,
+            Map<String, String> properties) {
         CatalogHandle handle = catalogRegistry.getCatalog(catalogName);
         ConnectorSession connSession = DefaultConnectorSession.fromSessionContext(session, catalogName, schemaName);
         ConnectorMetadata metadata = handle.getMetadata(connSession);
-        metadata.createSchema(connSession, schemaName);
+        metadata.createSchema(connSession, schemaName, properties);
         invalidateCatalogCaches(catalogName);
         // A connector may accept the request without creating anything, so success is only reported
         // once the schema is observable through the same listing callers read it back from.
@@ -163,6 +164,39 @@ public final class CatalogMetadata implements MetadataService {
             throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                     "Schema creation could not be confirmed: " + catalogName + "." + schemaName);
         }
+    }
+
+    @Override
+    public void dropSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+        CatalogHandle handle = catalogRegistry.getCatalog(catalogName);
+        ConnectorSession connSession = DefaultConnectorSession.fromSessionContext(session, catalogName, schemaName);
+        ConnectorMetadata metadata = handle.getMetadata(connSession);
+        metadata.dropSchema(connSession, schemaName);
+        invalidateCatalogCaches(catalogName);
+        if (metadata.listSchemaNames(connSession).contains(schemaName)) {
+            throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
+                    "Schema drop could not be confirmed: " + catalogName + "." + schemaName);
+        }
+    }
+
+    @Override
+    public java.util.Optional<Map<String, String>> schemaProperties(
+            MetadataSessionContext session, String catalogName, String schemaName) {
+        CatalogHandle handle = catalogRegistry.getCatalog(catalogName);
+        ConnectorSession connSession = DefaultConnectorSession.fromSessionContext(session, catalogName, schemaName);
+        return handle.getMetadata(connSession).schemaProperties(connSession, schemaName);
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.SchemaPropertyMutation alterSchemaProperties(
+            MetadataSessionContext session, String catalogName, String schemaName,
+            Map<String, String> updates, List<String> removals) {
+        CatalogHandle handle = catalogRegistry.getCatalog(catalogName);
+        ConnectorSession connSession = DefaultConnectorSession.fromSessionContext(session, catalogName, schemaName);
+        var mutation = handle.getMetadata(connSession)
+                .alterSchemaProperties(connSession, schemaName, updates, removals);
+        invalidateCatalogCaches(catalogName);
+        return mutation;
     }
 
     @Override

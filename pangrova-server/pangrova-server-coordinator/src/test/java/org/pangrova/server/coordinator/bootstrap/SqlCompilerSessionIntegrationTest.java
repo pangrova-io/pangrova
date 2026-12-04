@@ -101,10 +101,10 @@ class SqlCompilerSessionIntegrationTest {
         var alphaCatalog = alphaRoot.getSubSchema("scoped_lance", false);
         var betaCatalog = betaRoot.getSubSchema("scoped_lance", false);
         assertThat(alphaCatalog.getSubSchemaMap()).isEmpty();
-        handle.getMetadata(alpha).createSchema(alpha, "alpha_only");
+        handle.getMetadata(alpha).createSchema(alpha, "alpha_only", java.util.Map.of());
         assertThat(alphaCatalog.getSubSchemaMap()).containsOnlyKeys("alpha_only");
         assertThat(betaCatalog.getSubSchemaMap()).isEmpty();
-        handle.getMetadata(beta).createSchema(beta, "beta_only");
+        handle.getMetadata(beta).createSchema(beta, "beta_only", java.util.Map.of());
         assertThat(betaCatalog.getSubSchemaMap()).containsOnlyKeys("beta_only");
         assertThat(alphaCatalog.getSubSchemaMap()).containsOnlyKeys("alpha_only");
         var alphaCompiler = template.forSession(alpha);

@@ -78,6 +78,15 @@ CREATE SCHEMA IF NOT EXISTS prod.analytics;
 CREATE SCHEMA lakehouse.reporting;
 ```
 
+An existing schema is a conflict: without `IF NOT EXISTS` the statement fails with the
+connector's typed "schema already exists" error, and with `IF NOT EXISTS` it is a no-op.
+Only that typed conflict is absorbed — a connector failure whose outcome could not be
+established still fails the statement even with `IF NOT EXISTS`.
+
+Schema creation is delegated to the catalog's connector, so the format decides what a
+schema means. A connector that cannot persist schema properties rejects a non-empty
+declaration instead of dropping it silently.
+
 ### SHOW SCHEMAS
 
 ```sql

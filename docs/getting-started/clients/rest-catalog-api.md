@@ -92,6 +92,12 @@ namespace creates that schema through the catalog's connector and returns `409` 
 the schema already exists. A successful create is durable: the namespace is readable
 after a Coordinator restart and from a second Coordinator instance.
 
+The create response reports the properties the connector actually published for the
+new namespace, never the request echo. A provider that persists no schema properties
+reports `properties: null`, which is different from an empty published set. A
+provider that has no schema creation capability returns `501` with an explicit
+message rather than a false success.
+
 **Examples:**
 
 ```bash
@@ -126,9 +132,11 @@ curl -X DELETE -H "Authorization: Bearer $PANGROVA_TOKEN" \
 
 ### Namespace properties
 
-Property updates and removals are applied by the catalog owner in the same revision,
-not read-modify-written by the HTTP layer. The response reports which requested keys
-were actually replaced, removed, or absent:
+Property updates and removals are applied by the owner of the namespace in the same
+revision, not read-modify-written by the HTTP layer. For a catalog namespace the
+owner is the catalog deployment authority; for a schema namespace it is the
+catalog's connector. The response reports which requested keys were actually
+replaced, removed, or absent:
 
 ```bash
 curl -X POST https://coordinator.example.com:8080/v1/namespaces/warehouse/properties \
@@ -141,12 +149,19 @@ curl -X POST https://coordinator.example.com:8080/v1/namespaces/warehouse/proper
 {"updated": ["owner"], "removed": ["legacy_key"], "missing": []}
 ```
 
-### Unsupported namespace operations
+`GET /v1/namespaces/{namespace}` returns the properties that owner published for an
+existing namespace. `properties` is `null` when the owner publishes no property set
+at all, and an empty object when it publishes an empty set; a namespace that does not
+exist returns `404` rather than an empty property set.
 
-Dropping a **schema** namespace and updating **schema** namespace properties are not
-backed by any connector metadata capability. They return `501` with an explicit
-message rather than a false success. Drop the schema's tables and the catalog
-instead, or manage schemas through SQL.
+### Schema namespace removal
+
+`DELETE /v1/namespaces/{namespace}` on a two-level namespace removes that schema
+through the catalog's connector. A schema that still owns tables is rejected with
+`409`, and an absent schema returns `404`. A provider that has no schema removal or
+schema property capability returns `501` with an explicit message rather than a false
+success; in that case drop the schema's tables and the catalog instead, or manage
+schemas through SQL.
 
 ## Tables
 
@@ -236,9 +251,9 @@ Errors follow the REST catalog error model: a JSON body with `error.message`,
 | `401` | Missing or invalid token |
 | `403` | No active tenant membership, or the caller lacks the required privilege |
 | `404` | Namespace or table not found (`NoSuchNamespaceException`, `NoSuchTableException`) |
-| `409` | The schema namespace already exists |
+| `409` | The schema namespace already exists, or the schema still owns tables |
 | `500` | A metadata lookup or mutation outcome could not be confirmed |
-| `501` | The operation is not backed by any connector metadata capability |
+| `501` | The catalog provider has no capability for the requested schema operation |
 
 Table load, existence and drop return `404` only for a confirmed missing table or
 catalog. Authorization failures remain `403`; connector and metadata failures must

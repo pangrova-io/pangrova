@@ -9,6 +9,10 @@ import org.junit.jupiter.api.TestInstance;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
+import org.pangrova.connector.api.exception.SchemaNotEmptyException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
+import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
@@ -96,6 +100,9 @@ class CatalogRestResourceTest {
     private static final String CAROL = "carol";
     private static final String RATE_LIMIT_PROPERTY = "pangrova.http.max-requests-per-minute";
     private static final String UNIT_SEPARATOR = "%1F";
+    private static final String UNPUBLISHED_SCHEMA = "unpublished_schema";
+    private static final String CAPABILITY_LESS_CATALOG = "legacy_catalog";
+    private static final String CAPABILITY_LESS_SCHEMA = "legacy_schema";
 
     private static final String ORDERS_UUID = "6f1b0f2a-0c1e-4f2b-9f7a-2b1c3d4e5f60";
     private static final String ORDERS_LOCATION = "s3://bucket/warehouse/test_catalog/default/orders";
@@ -276,20 +283,37 @@ class CatalogRestResourceTest {
     }
 
     @Test
-    void schemaNamespaceCreationIsPersistedAndDuplicatesConflict() throws Exception {
+    void schemaNamespaceCreationReportsPersistedPropertiesAndRejectsDuplicates() throws Exception {
         var created = post("/v1/namespaces", """
-                {"namespace":["test_catalog","created_schema"],"properties":{}}""", aliceToken);
+                {"namespace":["test_catalog","created_schema"],"properties":{"owner":"analytics"}}""", aliceToken);
         assertThat(created.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(created.body()).get("properties").get("owner").asText())
+                .isEqualTo("analytics");
         assertThat(metadata.schemaNames("test_catalog")).contains("created_schema");
 
         var duplicate = post("/v1/namespaces", """
-                {"namespace":["test_catalog","created_schema"],"properties":{}}""", aliceToken);
+                {"namespace":["test_catalog","created_schema"],"properties":{"owner":"analytics"}}""", aliceToken);
         assertThat(duplicate.statusCode()).isEqualTo(409);
 
-        assertThat(get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "created_schema", aliceToken).statusCode())
-                .isEqualTo(200);
+        var loaded = get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "created_schema", aliceToken);
+        assertThat(loaded.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(loaded.body()).get("properties").get("owner").asText())
+                .isEqualTo("analytics");
         assertThat(head("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "created_schema", aliceToken).statusCode())
                 .isEqualTo(204);
+    }
+
+    @Test
+    void schemaNamespaceWithoutPublishedPropertiesReportsNone() throws Exception {
+        var created = post("/v1/namespaces", """
+                {"namespace":["test_catalog","%s"],"properties":{"owner":"analytics"}}"""
+                .formatted(UNPUBLISHED_SCHEMA), aliceToken);
+        assertThat(created.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(created.body()).hasNonNull("properties")).isFalse();
+
+        var loaded = get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + UNPUBLISHED_SCHEMA, aliceToken);
+        assertThat(loaded.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(loaded.body()).hasNonNull("properties")).isFalse();
     }
 
     @Test
@@ -302,14 +326,56 @@ class CatalogRestResourceTest {
     }
 
     @Test
-    void schemaNamespaceDropAndPropertiesAreExplicitlyUnsupported() throws Exception {
-        var dropped = delete("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default", aliceToken);
-        assertThat(dropped.statusCode()).isEqualTo(501);
+    void schemaNamespacePropertiesAreMutatedByTheOwningConnector() throws Exception {
+        var updated = post("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default/properties", """
+                {"updates":{"owner":"analytics"},"removals":["absent_key"]}""", aliceToken);
+        assertThat(updated.statusCode()).isEqualTo(200);
+        var body = mapper.readTree(updated.body());
+        assertThat(texts(body.get("updated"))).containsExactly("owner");
+        assertThat(texts(body.get("removed"))).isEmpty();
+        assertThat(texts(body.get("missing"))).containsExactly("absent_key");
+
+        var properties = mapper.readTree(
+                get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default", aliceToken).body()).get("properties");
+        assertThat(properties.get("owner").asText()).isEqualTo("analytics");
+    }
+
+    @Test
+    void schemaNamespaceDropRejectsNonEmptyAndRemovesEmptySchemas() throws Exception {
+        var nonEmpty = delete("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default", aliceToken);
+        assertThat(nonEmpty.statusCode()).isEqualTo(409);
         assertThat(metadata.schemaNames("test_catalog")).contains("default");
 
-        var properties = post("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default/properties", """
-                {"updates":{"owner":"analytics"},"removals":[]}""", aliceToken);
-        assertThat(properties.statusCode()).isEqualTo(501);
+        assertThat(delete("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "empty_schema", aliceToken).statusCode())
+                .isEqualTo(204);
+        assertThat(metadata.schemaNames("test_catalog")).doesNotContain("empty_schema");
+        assertThat(get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "empty_schema", aliceToken).statusCode())
+                .isEqualTo(404);
+        assertThat(delete("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "empty_schema", aliceToken).statusCode())
+                .isEqualTo(404);
+    }
+
+    @Test
+    void schemaNamespaceWithoutProviderCapabilityStaysUnsupported() throws Exception {
+        String path = "/v1/namespaces/" + CAPABILITY_LESS_CATALOG + UNIT_SEPARATOR + CAPABILITY_LESS_SCHEMA;
+        assertThat(post("/v1/namespaces", """
+                {"namespace":["%s","%s"],"properties":{}}"""
+                .formatted(CAPABILITY_LESS_CATALOG, CAPABILITY_LESS_SCHEMA), aliceToken).statusCode())
+                .isEqualTo(501);
+        assertThat(delete(path, aliceToken).statusCode()).isEqualTo(501);
+        assertThat(post(path + "/properties", """
+                {"updates":{"owner":"analytics"},"removals":[]}""", aliceToken).statusCode()).isEqualTo(501);
+        assertThat(metadata.schemaNames(CAPABILITY_LESS_CATALOG)).contains(CAPABILITY_LESS_SCHEMA);
+    }
+
+    @Test
+    void absentSchemaNamespaceIsReportedOnlyForTypedAbsence() throws Exception {
+        String path = "/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "no_such_schema";
+        assertThat(get(path, aliceToken).statusCode()).isEqualTo(404);
+        assertThat(head(path, aliceToken).statusCode()).isEqualTo(404);
+        assertThat(delete(path, aliceToken).statusCode()).isEqualTo(404);
+        assertThat(post(path + "/properties", """
+                {"updates":{"owner":"analytics"},"removals":[]}""", aliceToken).statusCode()).isEqualTo(404);
     }
 
     @Test
@@ -489,6 +555,9 @@ class CatalogRestResourceTest {
                 "format-version", "2"));
         metadata.seedSchema("test_catalog", "default");
         metadata.seedSchema("test_catalog", "analytics");
+        metadata.seedSchema("test_catalog", "empty_schema");
+        metadata.seedCatalogWithoutSchemaCapability(CAPABILITY_LESS_CATALOG, Map.of("connector", "iceberg"));
+        metadata.seedSchema(CAPABILITY_LESS_CATALOG, CAPABILITY_LESS_SCHEMA);
         metadata.seedTable("test_catalog", "default", "orders",
                 List.of(new Column("id", PangrovaType.BIGINT, OptionalInt.of(1)),
                         new Column("name", PangrovaType.VARCHAR, OptionalInt.of(2))),
@@ -615,6 +684,9 @@ class CatalogRestResourceTest {
     private static final class RecordingMetadataService implements MetadataService {
         private final Map<String, CatalogDescriptor> catalogs = new LinkedHashMap<>();
         private final Map<String, LinkedHashSet<String>> schemas = new LinkedHashMap<>();
+        private final Map<String, Map<String, String>> schemaProperties = new LinkedHashMap<>();
+        private final Set<String> schemasWithoutPublishedProperties = new LinkedHashSet<>();
+        private final Set<String> catalogsWithoutSchemaCapability = new LinkedHashSet<>();
         private final Map<String, ResolvedTable> tables = new LinkedHashMap<>();
         private final List<Observation> observations = Collections.synchronizedList(new ArrayList<>());
 
@@ -626,6 +698,13 @@ class CatalogRestResourceTest {
 
         void seedSchema(String catalog, String schema) {
             schemas.get(catalog).add(schema);
+            schemaProperties.put(schemaKey(catalog, schema), new LinkedHashMap<>());
+        }
+
+        /** Seeds a catalog whose provider has no schema creation, removal or property capability. */
+        void seedCatalogWithoutSchemaCapability(String name, Map<String, String> properties) {
+            seedCatalog(name, properties);
+            catalogsWithoutSchemaCapability.add(name);
         }
 
         void seedTable(String catalog, String schema, String table, List<Column> columns,
@@ -690,6 +769,9 @@ class CatalogRestResourceTest {
                 throw new CatalogNotFoundException("Catalog not found: " + catalogName);
             }
             schemas.remove(catalogName);
+            schemaProperties.keySet().removeIf(key -> key.startsWith(catalogName + "\u0000"));
+            schemasWithoutPublishedProperties.removeIf(key -> key.startsWith(catalogName + "\u0000"));
+            catalogsWithoutSchemaCapability.remove(catalogName);
             tables.keySet().removeIf(key -> key.startsWith(catalogName + "\u0000"));
         }
 
@@ -736,10 +818,85 @@ class CatalogRestResourceTest {
         }
 
         @Override
-        public void createSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+        public void createSchema(MetadataSessionContext session, String catalogName, String schemaName,
+                Map<String, String> properties) {
             observe(session, catalogName, schemaName);
             requireCatalog(catalogName);
-            schemas.get(catalogName).add(schemaName);
+            if (catalogsWithoutSchemaCapability.contains(catalogName)) {
+                throw new UnsupportedOperationException("createSchema not supported");
+            }
+            if (!schemas.get(catalogName).add(schemaName)) {
+                throw new SchemaAlreadyExistsException(schemaName);
+            }
+            if (UNPUBLISHED_SCHEMA.equals(schemaName)) {
+                schemasWithoutPublishedProperties.add(schemaKey(catalogName, schemaName));
+                return;
+            }
+            schemaProperties.put(schemaKey(catalogName, schemaName), new LinkedHashMap<>(properties));
+        }
+
+        @Override
+        public void dropSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+            observe(session, catalogName, schemaName);
+            requireCatalog(catalogName);
+            if (catalogsWithoutSchemaCapability.contains(catalogName)) {
+                throw new UnsupportedOperationException("dropSchema not supported");
+            }
+            if (!schemas.get(catalogName).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            String prefix = schemaKey(catalogName, schemaName) + "\u0000";
+            if (tables.keySet().stream().anyMatch(key -> key.startsWith(prefix))) {
+                throw new SchemaNotEmptyException(schemaName);
+            }
+            schemas.get(catalogName).remove(schemaName);
+            schemaProperties.remove(schemaKey(catalogName, schemaName));
+            schemasWithoutPublishedProperties.remove(schemaKey(catalogName, schemaName));
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(
+                MetadataSessionContext session, String catalogName, String schemaName) {
+            observe(session, catalogName, schemaName);
+            requireCatalog(catalogName);
+            if (!schemas.get(catalogName).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            if (schemasWithoutPublishedProperties.contains(schemaKey(catalogName, schemaName))) {
+                return Optional.empty();
+            }
+            return Optional.of(Map.copyOf(
+                    schemaProperties.getOrDefault(schemaKey(catalogName, schemaName), Map.of())));
+        }
+
+        @Override
+        public SchemaPropertyMutation alterSchemaProperties(MetadataSessionContext session, String catalogName,
+                String schemaName, Map<String, String> updates, List<String> removals) {
+            observe(session, catalogName, schemaName);
+            requireCatalog(catalogName);
+            if (catalogsWithoutSchemaCapability.contains(catalogName)) {
+                throw new UnsupportedOperationException("alterSchemaProperties not supported");
+            }
+            if (!schemas.get(catalogName).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            Map<String, String> properties = schemaProperties.computeIfAbsent(
+                    schemaKey(catalogName, schemaName), ignored -> new LinkedHashMap<>());
+            List<String> updated = new ArrayList<>();
+            updates.forEach((key, value) -> {
+                properties.put(key, value);
+                updated.add(key);
+            });
+            List<String> removed = new ArrayList<>();
+            List<String> missing = new ArrayList<>();
+            removals.forEach(key -> {
+                if (properties.remove(key) == null) {
+                    missing.add(key);
+                } else {
+                    removed.add(key);
+                }
+            });
+            return new SchemaPropertyMutation(updated, removed, missing);
         }
 
         @Override
@@ -848,6 +1005,10 @@ class CatalogRestResourceTest {
 
         private static String key(String catalog, String schema, String table) {
             return catalog + "\u0000" + schema + "\u0000" + table;
+        }
+
+        private static String schemaKey(String catalog, String schema) {
+            return catalog + "\u0000" + schema;
         }
 
         private static PangrovaType toPangrovaType(String baseType) {

@@ -5,6 +5,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 import jakarta.ws.rs.WebApplicationException;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
@@ -63,7 +64,6 @@ public final class CatalogRestOperations {
     public static final String DEFAULT_SCHEMA = "default";
 
     private static final int HTTP_STATUS_NOT_IMPLEMENTED = 501;
-    private static final int HTTP_STATUS_CONFLICT = 409;
 
     private final MetadataService metadataService;
     private final AccessControl accessControl;
@@ -162,24 +162,28 @@ public final class CatalogRestOperations {
             }
             metadataService.createCatalog(session(actor, catalog, null), new CatalogDescriptor(
                     catalog, CatalogType.CONNECTOR, provider, CatalogState.ACTIVE, declared, "", java.util.Set.of()));
-            if (metadataService.getCatalogDescriptor(catalog).isEmpty()) {
+            var registered = metadataService.getCatalogDescriptor(catalog);
+            if (registered.isEmpty()) {
                 throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                         "Catalog registration could not be confirmed: " + catalog);
             }
             LOG.info("event=rest_catalog_created catalog={} provider={}", catalog, provider);
-            return new CreateNamespaceResponse(namespace, declared);
+            return new CreateNamespaceResponse(namespace, registered.get().properties());
         }
         String catalog = namespace.get(0);
         String schema = namespace.get(1);
         requireCatalogAccess(actor, catalog);
         accessControl.checkCanCreateSchema(actor.user(), catalog, schema);
-        if (listSchemas(actor, catalog).contains(schema)) {
-            throw new WebApplicationException("Namespace already exists: " + catalog + "." + schema,
-                    HTTP_STATUS_CONFLICT);
+        try {
+            metadataService.createSchema(session(actor, catalog, schema), catalog, schema, declared);
+        } catch (UnsupportedOperationException noCapability) {
+            throw unsupported("Creating a schema namespace is not supported by this catalog provider");
         }
-        metadataService.createSchema(session(actor, catalog, schema), catalog, schema);
-        LOG.info("event=rest_schema_created catalog={} schema={}", catalog, schema);
-        return new CreateNamespaceResponse(namespace, declared);
+        // Report what the connector actually persisted, never the request echo.
+        Map<String, String> persisted = schemaProperties(actor, catalog, schema);
+        LOG.info("event=rest_schema_created catalog={} schema={} published_properties={}",
+                catalog, schema, persisted == null ? "none" : persisted.size());
+        return new CreateNamespaceResponse(namespace, persisted);
     }
 
     /** Gets namespace metadata. Returns null when the namespace does not exist. */
@@ -192,9 +196,11 @@ public final class CatalogRestOperations {
                     .orElse(null);
         }
         accessControl.checkCanAccessSchema(actor.user(), ref.catalog(), ref.schema());
-        return listSchemas(actor, ref.catalog()).contains(ref.schema())
-                ? new GetNamespaceResponse(ref.levels(), Map.of())
-                : null;
+        try {
+            return new GetNamespaceResponse(ref.levels(), schemaProperties(actor, ref.catalog(), ref.schema()));
+        } catch (SchemaNotFoundException absent) {
+            return null;
+        }
     }
 
     /** Checks if a namespace exists. */
@@ -203,14 +209,24 @@ public final class CatalogRestOperations {
     }
 
     /**
-     * Drops a namespace. A single-level namespace drops the catalog; a schema namespace cannot be
-     * dropped because no connector SPI owns schema removal.
+     * Drops a namespace. A single-level namespace drops the catalog; a schema namespace is removed
+     * by the connector that owns it, which rejects a schema that still owns tables.
      */
     public boolean dropNamespace(Actor actor, String namespace) {
         NamespaceRef ref = namespace(namespace);
         if (!ref.catalogLevel()) {
-            accessControl.checkCanAlterCatalog(actor.user(), ref.catalog());
-            throw unsupported("Dropping a schema namespace is not supported; drop its tables first");
+            requireCatalogAccess(actor, ref.catalog());
+            accessControl.checkCanDropSchema(actor.user(), ref.catalog(), ref.schema());
+            try {
+                metadataService.dropSchema(session(actor, ref.catalog(), ref.schema()), ref.catalog(), ref.schema());
+                LOG.info("event=rest_schema_dropped catalog={} schema={}", ref.catalog(), ref.schema());
+                return true;
+            } catch (SchemaNotFoundException absent) {
+                LOG.debug("event=rest_schema_drop_absent catalog={} schema={}", ref.catalog(), ref.schema());
+                return false;
+            } catch (UnsupportedOperationException noCapability) {
+                throw unsupported("Dropping a schema namespace is not supported by this catalog provider");
+            }
         }
         requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanDropCatalog(actor.user(), ref.catalog());
@@ -229,7 +245,20 @@ public final class CatalogRestOperations {
         NamespaceRef ref = namespace(namespace);
         requireCatalogAccess(actor, ref.catalog());
         if (!ref.catalogLevel()) {
-            throw unsupported("Schema namespace properties are not supported by the connector metadata SPI");
+            accessControl.checkCanAlterSchema(actor.user(), ref.catalog(), ref.schema());
+            try {
+                var mutation = metadataService.alterSchemaProperties(
+                        session(actor, ref.catalog(), ref.schema()), ref.catalog(), ref.schema(),
+                        updates == null ? Map.of() : updates, removals == null ? List.of() : removals);
+                LOG.info("event=rest_schema_properties_updated catalog={} schema={} updated={} removed={} missing={}",
+                        ref.catalog(), ref.schema(),
+                        mutation.updated().size(), mutation.removed().size(), mutation.missing().size());
+                return new UpdatePropertiesResponse(mutation.updated(), mutation.removed(), mutation.missing());
+            } catch (SchemaNotFoundException absent) {
+                return null;
+            } catch (UnsupportedOperationException noCapability) {
+                throw unsupported("Schema namespace properties are not supported by this catalog provider");
+            }
         }
         accessControl.checkCanAlterCatalog(actor.user(), ref.catalog());
         if (metadataService.getCatalogDescriptor(ref.catalog()).isEmpty()) {
@@ -342,8 +371,12 @@ public final class CatalogRestOperations {
         }
     }
 
-    private List<String> listSchemas(Actor actor, String catalog) {
-        return metadataService.listSchemas(session(actor, catalog, null), catalog);
+    /**
+     * Reads the properties the connector itself published for one schema. Null means the connector
+     * publishes no schema properties at all; an absent schema is a typed failure.
+     */
+    private Map<String, String> schemaProperties(Actor actor, String catalog, String schema) {
+        return metadataService.schemaProperties(session(actor, catalog, schema), catalog, schema).orElse(null);
     }
 
     private boolean catalogExists(String catalog) {

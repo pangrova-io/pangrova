@@ -30,6 +30,7 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
@@ -397,6 +398,14 @@ class IndexCommitHandlerLeaderGateTest {
         @Override public org.pangrova.connector.api.metadata.table.TableStatistics getTableStatistics(
                 ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) {
             return org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN;
+        }
+        @Override public void createSchema(
+                ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession s, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

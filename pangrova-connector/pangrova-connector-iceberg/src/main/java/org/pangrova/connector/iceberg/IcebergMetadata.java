@@ -21,6 +21,7 @@ import org.pangrova.connector.api.metadata.DeleteFilter;
 import org.pangrova.connector.api.enums.DeletionMode;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
+import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -342,8 +343,25 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public void createSchema(ConnectorSession session, String schemaName) {
-        IcebergDdlOperations.createSchema(catalog, schemaName);
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        IcebergDdlOperations.createSchema(catalog, schemaName, properties);
+    }
+
+    @Override
+    public void dropSchema(ConnectorSession session, String schemaName) {
+        IcebergDdlOperations.dropSchema(catalog, schemaName);
+    }
+
+    @Override
+    public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        return IcebergDdlOperations.schemaProperties(catalog, schemaName);
+    }
+
+    @Override
+    public SchemaPropertyMutation alterSchemaProperties(
+            ConnectorSession session, String schemaName,
+            Map<String, String> updates, List<String> removals) {
+        return IcebergDdlOperations.alterSchemaProperties(catalog, schemaName, updates, removals);
     }
 
     @Override
