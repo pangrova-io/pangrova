@@ -544,6 +544,32 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
+    void explicitFileSizeTargetControlsRewritePlanningAndOutput() throws IOException {
+        Table table = createV3Table("planning_file_size");
+        for (int i = 0; i < 6; i++) {
+            writeDataFile(table, 8);
+        }
+        long target;
+        try (var tasks = table.newScan().planFiles()) {
+            target = tasks.iterator().next().file().fileSizeInBytes();
+        }
+        long original = table.currentSnapshot().snapshotId();
+        var unchanged = IcebergCompactionExecutor.compact(table, target);
+        assertThat(unchanged.filesCompacted()).isZero();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(original);
+
+        table.updateProperties().set(org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                Long.toString(target)).commit();
+        assertThat(IcebergCompactionExecutor.requiresRewrite(table)).isFalse();
+        assertThat(IcebergCompactionExecutor.compact(table).filesCompacted()).isZero();
+
+        var combined = IcebergCompactionExecutor.compact(table, 32 * target);
+        assertThat(combined.filesCompacted()).isEqualTo(6);
+        assertThat(combined.filesProduced()).isOne();
+        assertThat(readAllRows(table)).hasSize(48);
+    }
+
+    @Test
     void compactReadsOnlyTheDeletionVectorForEachFileInASharedPuffin() throws IOException {
         Table table = createV3Table("shared_puffin_compact");
         writeDataFile(table, 4);

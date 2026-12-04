@@ -15,6 +15,8 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.util.JsonUtil;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
 import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
@@ -62,7 +64,7 @@ public final class IcebergCompactionExecutor {
             Types.NestedField.required(2147483545, "pos", Types.LongType.get()));
 
     /** Default target size for merged data files. */
-    public static final long DEFAULT_TARGET_FILE_SIZE_BYTES = 512L * 1024 * 1024;
+    public static final long DEFAULT_TARGET_FILE_SIZE_BYTES = TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT;
 
     private static final long MAX_RECLUSTER_BYTES = 64L * 1024 * 1024;
     private static final long MAX_RECLUSTER_ROWS = 100_000L;
@@ -222,7 +224,7 @@ public final class IcebergCompactionExecutor {
      * @return summary with file counts and bytes rewritten
      */
     public static CompactionSummary compact(Table table) {
-        return compact(table, DEFAULT_TARGET_FILE_SIZE_BYTES);
+        return compactAtCurrentHead(table, null, null);
     }
 
     /**
@@ -240,58 +242,62 @@ public final class IcebergCompactionExecutor {
         return compact(table, targetFileSizeBytes, null);
     }
 
+    /** Uses the immutable input table's configured target for an admitted run. */
+    public static CompactionSummary compact(Table table, UUID runId) {
+        return compactAtCurrentHead(table, null, runId);
+    }
+
     /** Records the original admitted maintenance run in the SDK's REPLACE snapshot when supplied. */
     public static CompactionSummary compact(Table table, long targetFileSizeBytes, UUID runId) {
+        return compactAtCurrentHead(table, targetFileSizeBytes, runId);
+    }
+
+    private static CompactionSummary compactAtCurrentHead(Table table, Long requestedTarget, UUID runId) {
+        table.refresh();
+        long targetFileSizeBytes = requestedTarget == null ? configuredTarget(table) : requestedTarget;
         if (targetFileSizeBytes <= 0) {
             throw new IllegalArgumentException("targetFileSizeBytes must be positive");
         }
-        table.refresh();
         var baseSnapshot = table.currentSnapshot();
         if (baseSnapshot == null) {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
-
-        List<RewriteFileGroup> groups = new ArrayList<>();
-        try (CloseableIterable<RewriteFileGroup> planned = rewriteGroups(table, baseSnapshot.snapshotId())) {
-            for (RewriteFileGroup group : planned) {
-                groups.add(group);
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to plan compaction groups", e);
-        }
-        if (groups.isEmpty()) {
-            LOG.info("event=compact_skip table={} reason=no_rewrite_groups", table.name());
-            return new CompactionSummary(0, 0, 0L, 0L, 0);
-        }
-
-        LOG.info("event=compact_start table={} groups={} targetFileSizeBytes={}",
-                table.name(), groups.size(), targetFileSizeBytes);
 
         Set<DataFile> oldDataFiles = new HashSet<>();
         Set<DeleteFile> oldDeleteFiles = new HashSet<>();
         Set<DataFile> newDataFiles = new HashSet<>();
         long totalBytesRewritten = 0L;
 
-        for (RewriteFileGroup group : groups) {
-            boolean mergeable = isMergeableGroup(table, group);
-            if (mergeable) {
-                rewriteGroup(table, group, targetFileSizeBytes,
-                        oldDataFiles, oldDeleteFiles, newDataFiles);
-            } else {
-                // Mixed partition specs cannot share one output file without the
-                // per-row PartitionKey rewrite; keep the strict per-file path.
-                for (FileScanTask task : group.fileScanTasks()) {
-                    DataFile newFile = rewriteTask(table, task);
-                    oldDataFiles.add(task.file());
-                    task.deletes().forEach(oldDeleteFiles::add);
-                    if (newFile != null) {
-                        newDataFiles.add(newFile);
+        long groupCount = 0;
+        try (var groups = rewriteGroups(table, baseSnapshot.snapshotId(), targetFileSizeBytes)) {
+            for (RewriteFileGroup group : groups) {
+                groupCount++;
+                boolean mergeable = isMergeableGroup(table, group);
+                if (mergeable) {
+                    rewriteGroup(table, group, targetFileSizeBytes,
+                            oldDataFiles, oldDeleteFiles, newDataFiles);
+                } else {
+                    // Mixed partition specs cannot share one output file without the
+                    // per-row PartitionKey rewrite; keep the strict per-file path.
+                    for (FileScanTask task : group.fileScanTasks()) {
+                        DataFile newFile = rewriteTask(table, task);
+                        oldDataFiles.add(task.file());
+                        task.deletes().forEach(oldDeleteFiles::add);
+                        if (newFile != null) {
+                            newDataFiles.add(newFile);
+                        }
                     }
                 }
+                for (FileScanTask task : group.fileScanTasks()) {
+                    totalBytesRewritten += task.file().fileSizeInBytes();
+                }
             }
-            for (FileScanTask task : group.fileScanTasks()) {
-                totalBytesRewritten += task.file().fileSizeInBytes();
-            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to close compaction groups", e);
+        }
+        if (groupCount == 0) {
+            LOG.info("event=compact_skip table={} reason=no_rewrite_groups", table.name());
+            return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
 
         commitRewrite(table, baseSnapshot, oldDataFiles, oldDeleteFiles, newDataFiles, runId);
@@ -301,9 +307,9 @@ public final class IcebergCompactionExecutor {
                 .sum();
         long bytesSaved = totalBytesRewritten - totalBytesProduced;
 
-        LOG.info("event=compact_done table={} filesCompacted={} filesProduced={} "
+        LOG.info("event=compact_done table={} groups={} targetFileSizeBytes={} filesCompacted={} filesProduced={} "
                         + "bytesRewritten={} bytesSaved={} deleteFilesRemoved={}",
-                table.name(), oldDataFiles.size(), newDataFiles.size(),
+                table.name(), groupCount, targetFileSizeBytes, oldDataFiles.size(), newDataFiles.size(),
                 totalBytesRewritten, bytesSaved, oldDeleteFiles.size());
 
         return new CompactionSummary(
@@ -315,18 +321,25 @@ public final class IcebergCompactionExecutor {
     public static boolean requiresRewrite(Table table) {
         var snapshot = table.currentSnapshot();
         if (snapshot == null) return false;
-        try (var groups = rewriteGroups(table, snapshot.snapshotId())) {
+        try (var groups = rewriteGroups(table, snapshot.snapshotId(), configuredTarget(table))) {
             return groups.iterator().hasNext();
         } catch (IOException e) {
             throw new UncheckedIOException("Failed to plan compaction groups", e);
         }
     }
 
-    private static CloseableIterable<RewriteFileGroup> rewriteGroups(Table table, long snapshot) {
+    /** Same Iceberg table setting and fallback used by the official BinPack planner. */
+    private static long configuredTarget(Table table) {
+        return PropertyUtil.propertyAsLong(table.properties(),
+                TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, DEFAULT_TARGET_FILE_SIZE_BYTES);
+    }
+
+    private static CloseableIterable<RewriteFileGroup> rewriteGroups(Table table, long snapshot, long targetBytes) {
         var planner = new BinPackRewriteFilePlanner(table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
                 snapshot, false);
         planner.init(Map.of(
-                BinPackRewriteFilePlanner.DELETE_FILE_THRESHOLD, "1"));
+                BinPackRewriteFilePlanner.DELETE_FILE_THRESHOLD, "1",
+                BinPackRewriteFilePlanner.TARGET_FILE_SIZE_BYTES, Long.toString(targetBytes)));
         return planner.plan().groups();
     }
 

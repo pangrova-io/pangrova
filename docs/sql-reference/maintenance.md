@@ -95,7 +95,10 @@ For ordinary Iceberg tables, COMPACT streams surviving rows from unsorted,
 same-partition, whole Parquet files into rolling output files. Position deletes
 are applied per input file; when several Iceberg v3 deletion vectors share a
 Puffin object, only the byte range for that input file is read. This path does
-not buffer all surviving rows in the rewrite group. Sorted rewrites and
+not buffer all surviving rows in the rewrite group. The Iceberg table property
+`write.target-file-size-bytes` (default 512 MiB) sets the target for both
+file selection and output rolling; it is not a hard Parquet file-size limit.
+Sorted rewrites and
 receipt-backed catalog publication have separate limits.
 
 ### OPTIMIZE TABLE

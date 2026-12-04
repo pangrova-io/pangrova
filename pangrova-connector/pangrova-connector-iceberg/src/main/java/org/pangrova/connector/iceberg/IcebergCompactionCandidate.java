@@ -40,8 +40,7 @@ final class IcebergCompactionCandidate {
         if (!io.hasVerified(candidateUri)) {
             var table = new BaseTable(new IcebergWriteCandidate.CandidateOperations(io, base, candidateUri),
                     plan.qualifiedTable());
-            fresh = IcebergCompactionExecutor.compact(table,
-                    IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES, run.runId());
+            fresh = IcebergCompactionExecutor.compact(table, run.runId());
             if (fresh.filesCompacted() == 0) {
                 io.freeze();
                 return Optional.empty();
