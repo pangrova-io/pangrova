@@ -5,6 +5,7 @@ import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 
 import java.util.List;
 import java.util.Objects;
@@ -17,6 +18,7 @@ import java.util.Optional;
  */
 @Experimental
 public final class CompactionPageExecution {
+    private static final int MAX_PAGES_PER_BATCH = 64;
     private final CompactionMaintenance connector;
     private final CompactionPageAuthority authority;
     private final StageExecutor stages;
@@ -53,6 +55,57 @@ public final class CompactionPageExecution {
         }
         requireAuthority.run();
         return settled;
+    }
+
+    /**
+     * Advances at most the requested number of metadata pages, retaining no previous page inventories.
+     * This is only a caller-driven scheduling quantum; it creates no additional owner or task service.
+     * The next cursor is derived from the original durable settlements, not from stage acknowledgements.
+     *
+     * <p>Recovery can call this again with the same starting cursor. Existing page outcomes are replayed
+     * through the original authority, so the reported measurements cover the same logical batch and
+     * should replace, not be added to, an earlier report of that batch.</p>
+     */
+    public BatchProgress advanceBatch(CompactionPlanPage.Cursor requested, int pageLimit,
+            Runnable requireAuthority) {
+        if (pageLimit <= 0 || pageLimit > MAX_PAGES_PER_BATCH) {
+            throw new IllegalArgumentException("Compaction batch must request between 1 and "
+                    + MAX_PAGES_PER_BATCH + " pages");
+        }
+        var next = Optional.of(Objects.requireNonNull(requested, "requested cursor"));
+        Objects.requireNonNull(requireAuthority, "authority fence");
+        var statistics = Optional.of(CompactionWorkStatistics.empty());
+        int completed = 0;
+        while (completed < pageLimit && next.isPresent()) {
+            var state = advance(next.orElseThrow(), requireAuthority);
+            statistics = accumulateStatistics(statistics, state);
+            next = state.issued().page().next();
+            completed++;
+        }
+        return new BatchProgress(next, completed, statistics);
+    }
+
+    private static Optional<CompactionWorkStatistics> accumulateStatistics(
+            Optional<CompactionWorkStatistics> previous, CompactionPageAuthority.State state) {
+        try {
+            return previous.map(total -> total.plus(state.workStatistics().orElseThrow()));
+        } catch (ArithmeticException overflow) {
+            // An unrepresentable aggregate is unknown, not zero. A measurement must never prevent
+            // continuation from work that the independent authority has already durably settled.
+            return Optional.empty();
+        }
+    }
+
+    /** Read-only continuation and staging measurements, never publication or reclamation evidence. */
+    public record BatchProgress(Optional<CompactionPlanPage.Cursor> next, int completedPages,
+            Optional<CompactionWorkStatistics> statistics) {
+        public BatchProgress {
+            Objects.requireNonNull(next, "next cursor");
+            Objects.requireNonNull(statistics, "work statistics");
+            if (completedPages <= 0 || completedPages > MAX_PAGES_PER_BATCH) {
+                throw new IllegalArgumentException("Invalid number of completed compaction pages");
+            }
+        }
     }
 
     private CompactionPageAuthority.State issue(CompactionPlanPage.Cursor requested, Runnable requireAuthority) {

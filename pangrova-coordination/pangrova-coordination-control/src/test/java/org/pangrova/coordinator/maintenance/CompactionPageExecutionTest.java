@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -50,6 +51,74 @@ class CompactionPageExecutionTest {
                 "issue:2", "stage:2", "settle:2");
         assertThat(fixture.planReads).isEqualTo(2);
         assertThat(fixture.actualStages).isEqualTo(3);
+    }
+
+    @Test
+    void advancesBoundedBatchesAndResumesThroughFreshExecutionWithoutRepeatingWorkerWork() {
+        var fixture = new Fixture();
+        var third = new CompactionPlanPage.Cursor(PLAN, 3, Optional.of("continuation-2"));
+        fixture.pages.put(SECOND, new CompactionPlanPage(SECOND, List.of(group(2)), Optional.of(third)));
+        fixture.pages.put(third, new CompactionPlanPage(third, List.of(group(3)), Optional.empty()));
+
+        var firstBatch = fixture.execution().advanceBatch(FIRST, 2, fixture::requireAuthority);
+        assertThat(firstBatch.next()).contains(third);
+        assertThat(firstBatch.completedPages()).isEqualTo(2);
+        assertThat(firstBatch.statistics()).contains(new CompactionWorkStatistics(2, 3, 6, 1500, 64, 3, 768));
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0",
+                "issue:2", "stage:2", "settle:2");
+        assertThat(fixture.planReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(3);
+
+        // A new execution reads exactly the same durable batch after an ordinary caller retry.
+        var replay = fixture.execution().advanceBatch(FIRST, 2, fixture::requireAuthority);
+        assertThat(replay).isEqualTo(firstBatch);
+        assertThat(fixture.planReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(3);
+
+        var completed = fixture.execution().advanceBatch(firstBatch.next().orElseThrow(), 2, fixture::requireAuthority);
+        assertThat(completed.next()).isEmpty();
+        assertThat(completed.completedPages()).isEqualTo(1);
+        assertThat(firstBatch.statistics().orElseThrow().plus(completed.statistics().orElseThrow()))
+                .isEqualTo(new CompactionWorkStatistics(3, 4, 8, 2000, 64, 4, 1024));
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0",
+                "issue:2", "stage:2", "settle:2", "issue:3", "stage:3", "settle:3");
+        assertThat(fixture.planReads).isEqualTo(3);
+        assertThat(fixture.actualStages).isEqualTo(4);
+    }
+
+    @Test
+    void emptyBatchStopsAfterTheSingleDurablySettledNoWorkPage() {
+        var fixture = new Fixture();
+        fixture.pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(), Optional.empty()));
+        var progress = fixture.execution().advanceBatch(FIRST, 4, fixture::requireAuthority);
+        assertThat(progress.next()).isEmpty();
+        assertThat(progress.completedPages()).isEqualTo(1);
+        assertThat(progress.statistics()).contains(new CompactionWorkStatistics(1, 0, 0, 0, 0, 0, 0));
+        assertThat(fixture.events).containsExactly("issue:0", "settle:0");
+        assertThat(fixture.actualStages).isZero();
+    }
+
+    @Test
+    void preservesSettledContinuationForVeryLargeValidInputEstimates() {
+        var largePlan = new CompactionPlan(PLAN.run(), PLAN.table(), PLAN.source(), PLAN.fingerprint(),
+                new CompactionPlan.Budget(2, 256, 4, Long.MAX_VALUE, 128, 4, 2048));
+        var start = CompactionPlanPage.Cursor.start(largePlan);
+        var next = new CompactionPlanPage.Cursor(largePlan, 2, Optional.of("large-continuation"));
+        var first = new CompactionPlan.Group(0, group(0).scope(), hash("large-input-0"), "large-input-0",
+                2, Long.MAX_VALUE / 2 + 1, 64);
+        var second = new CompactionPlan.Group(1, group(1).scope(), hash("large-input-1"), "large-input-1",
+                2, Long.MAX_VALUE / 2 + 1, 64);
+        var fixture = new Fixture();
+        fixture.pages.put(start, new CompactionPlanPage(start, List.of(first, second), Optional.of(next)));
+
+        // These are valid individual metadata estimates, but the aggregate exceeds a signed long.
+        // The settled cursor remains usable without reporting a wrapped or zero measurement.
+        var progress = fixture.execution().advanceBatch(start, 1, fixture::requireAuthority);
+        assertThat(progress.next()).contains(next);
+        assertThat(progress.completedPages()).isEqualTo(1);
+        assertThat(progress.statistics()).isEmpty();
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0");
+        assertThat(fixture.actualStages).isEqualTo(2);
     }
 
     @Test
@@ -224,7 +293,7 @@ class CompactionPageExecutionTest {
                 throw new IllegalStateException("predecessor has not settled");
             }
             var newState = new State(new Issued(page, page.groups().stream()
-                    .map(group -> new CompactionStage.Attempt(PLAN, group, id("attempt-" + group.ordinal())))
+                    .map(group -> new CompactionStage.Attempt(page.cursor().plan(), group, id("attempt-" + group.ordinal())))
                     .toList()), Optional.empty());
             records.put(page.cursor(), newState);
             events.add("issue:" + page.cursor().ordinal());
