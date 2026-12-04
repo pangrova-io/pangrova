@@ -6,6 +6,7 @@ import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.InternalNamespace;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
+import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.port.DefinitionPlanner;
 import org.pangrova.materialization.api.port.PlannedDefinition;
@@ -24,17 +25,17 @@ final class MaterializationDefinitionPlanner {
     }
 
     PlannedDefinition plan(CreateMaterialization command, long revision) {
-        return planner.plan(new PlanningRequest(command.object(), command.kind(),
+        return planner.plan(new PlanningRequest(command.object(), command.kind(), command.refreshMode(),
                 command.definitionSql(), command.definer(), command.definerGroups(), revision,
                 command.sessionProperties()));
     }
 
     PlannedDefinition planAndValidate(MaterializationId object, MaterializationKind kind,
-            DefinitionRevision definition, org.pangrova.materialization.api.domain.Principal definer,
+            RefreshMode mode, DefinitionRevision definition, org.pangrova.materialization.api.domain.Principal definer,
             java.util.Set<String> definerGroups,
             java.util.Map<String, String> sessionProperties) {
         PlannedDefinition planned = planner.plan(new PlanningRequest(
-                object, kind, definition.sql(), definer, definerGroups, definition.revision(),
+                object, kind, mode, definition.sql(), definer, definerGroups, definition.revision(),
                 sessionProperties));
         boolean generatedSources = hasGeneratedSources(planned.sources())
                 || hasGeneratedSources(definition.sources());

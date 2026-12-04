@@ -138,8 +138,10 @@ final class JdbcMaterializationScheduling {
                             result.getLong("claim_object_revision"));
                 }
             }
-            JdbcMaterializationWrites.updateSchedule(connection, claim.schedule(), claim.schedule().version() - 1);
-            Schedule issued = lockSchedule(connection, claim.object()).orElseThrow();
+            // RETURNING reports the persisted database timestamp precision and version without a second
+            // SELECT or a second acquisition of the schedule row already locked by the due scan.
+            Schedule issued = JdbcMaterializationWrites.updateAndReadSchedule(
+                    connection, claim.schedule(), claim.schedule().version() - 1);
             if (issued.lease().orElseThrow().isExpiredAt(now)) {
                 throw MaterializationException.requestRejected("schedule lease is too short for the durable clock");
             }

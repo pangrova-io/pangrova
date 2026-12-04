@@ -4,6 +4,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Optional;
 import java.util.UUID;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Dependency;
@@ -298,6 +299,17 @@ final class JdbcMaterializationWrites {
     }
 
     static void updateSchedule(Connection connection, Schedule schedule, long expectedVersion) throws SQLException {
+        updateSchedule(connection, schedule, expectedVersion, false);
+    }
+
+    /** Returns the actual stored row, including database timestamp precision, from this same update. */
+    static Schedule updateAndReadSchedule(Connection connection, Schedule schedule, long expectedVersion)
+            throws SQLException {
+        return updateSchedule(connection, schedule, expectedVersion, true).orElseThrow();
+    }
+
+    private static Optional<Schedule> updateSchedule(Connection connection, Schedule schedule, long expectedVersion,
+            boolean returnSaved) throws SQLException {
         if (schedule.version() != expectedVersion + 1) {
             throw MaterializationException.requestRejected(
                     "an updated schedule must advance exactly one version");
@@ -306,7 +318,8 @@ final class JdbcMaterializationWrites {
                      "UPDATE materialization.schedules SET target_lag_ms=?, next_due_at=?, "
                              + "last_success_at=?, consecutive_failures=?, state=?, lease_owner=?, "
                              + "lease_expires_at=?, version=? WHERE tenant_id=? AND object_name=? "
-                             + "AND version=?")) {
+                             + "AND version=?" + (returnSaved
+                                     ? " RETURNING " + JdbcMaterializationRows.SCHEDULE_COLUMNS : ""))) {
             if (schedule.targetLag().isPresent()) {
                 statement.setLong(1, schedule.targetLag().orElseThrow().value().toMillis());
             } else {
@@ -326,11 +339,19 @@ final class JdbcMaterializationWrites {
             statement.setLong(8, schedule.version());
             JdbcMaterializationRows.bindObjectId(statement, 9, schedule.object());
             statement.setLong(11, expectedVersion);
-            if (statement.executeUpdate() != 1) {
-                throw MaterializationException.concurrentPublication(
-                        "schedule for " + schedule.object().canonicalName()
-                                + " is no longer at version " + expectedVersion);
+            if (returnSaved) {
+                try (ResultSet result = statement.executeQuery()) {
+                    if (result.next()) {
+                        Schedule saved = JdbcMaterializationRows.mapSchedule(result);
+                        if (!result.next()) return Optional.of(saved);
+                    }
+                }
+            } else if (statement.executeUpdate() == 1) {
+                return Optional.empty();
             }
+            throw MaterializationException.concurrentPublication(
+                    "schedule for " + schedule.object().canonicalName()
+                            + " is no longer at version " + expectedVersion);
         }
     }
 

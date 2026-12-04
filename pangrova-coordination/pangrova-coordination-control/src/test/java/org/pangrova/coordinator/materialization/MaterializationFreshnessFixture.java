@@ -33,7 +33,7 @@ final class MaterializationFreshnessFixture {
         try (var query = new Read(fixture, fixture.actor().userIdentity().principal(), access)) {
             var actor = query.session();
             var principal = new Principal(actor.userIdentity().principal());
-            var planned = query.planner().plan(new PlanningRequest(object, kind, sql, principal,
+            var planned = query.planner().plan(new PlanningRequest(object, kind, org.pangrova.materialization.api.enums.RefreshMode.FULL, sql, principal,
                     actor.userIdentity().groups(), 1, actor.sessionProperties()));
             return new DefinitionRevision(object, 1, sql, planned.binding(), planned.outputSchema(),
                     planned.sourceVector().snapshots().keySet(), planned.dependencies(), planned.policySnapshot(),
