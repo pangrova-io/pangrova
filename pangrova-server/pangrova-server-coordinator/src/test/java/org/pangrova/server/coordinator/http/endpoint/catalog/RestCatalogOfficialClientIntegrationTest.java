@@ -9,6 +9,11 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.AlreadyExistsException;
+import org.apache.iceberg.exceptions.NamespaceNotEmptyException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
+import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
@@ -176,6 +181,43 @@ class RestCatalogOfficialClientIntegrationTest extends ContainerTestBase {
             assertThatThrownBy(() -> table.updateProperties().set("owner", "data-team").commit())
                     .isInstanceOf(UnsupportedOperationException.class)
                     .hasMessageContaining("Server does not support endpoint");
+        }
+
+        assertOfficialClientClassifiesFailures(coordinator, warehouse, issuer.token(AUDIENCE, true));
+    }
+
+    /**
+     * Every failure the official client can meet on a served route must be reconstructed from the
+     * specification error body; a flat coordinator body would degrade all of these into RESTException.
+     */
+    private static void assertOfficialClientClassifiesFailures(CoordinatorBootstrap coordinator, String warehouse,
+            String token) throws Exception {
+        String uri = "http://127.0.0.1:" + coordinator.getHttpPort();
+        try (RESTCatalog unauthorized = new RESTCatalog()) {
+            // The authentication filter renders the catalog contract for this route as well.
+            assertThatThrownBy(() -> unauthorized.initialize(CATALOG, Map.of(
+                    CatalogProperties.URI, uri,
+                    CatalogProperties.WAREHOUSE_LOCATION, warehouse,
+                    "token", "not-a-valid-token",
+                    "rest.token-refresh-enabled", "false")))
+                    .isInstanceOf(NotAuthorizedException.class);
+        }
+
+        try (RESTCatalog catalog = new RESTCatalog()) {
+            catalog.initialize(CATALOG, Map.of(
+                    CatalogProperties.URI, uri,
+                    CatalogProperties.WAREHOUSE_LOCATION, warehouse,
+                    "token", token,
+                    "rest.token-refresh-enabled", "false"));
+
+            assertThatThrownBy(() -> catalog.loadTable(TableIdentifier.of(CATALOG, SCHEMA, "absent_table")))
+                    .isInstanceOf(NoSuchTableException.class);
+            assertThatThrownBy(() -> catalog.loadNamespaceMetadata(Namespace.of("absent_catalog")))
+                    .isInstanceOf(NoSuchNamespaceException.class);
+            assertThatThrownBy(() -> catalog.createNamespace(Namespace.of(CATALOG, SCHEMA)))
+                    .isInstanceOf(AlreadyExistsException.class);
+            assertThatThrownBy(() -> catalog.dropNamespace(Namespace.of(CATALOG, SCHEMA)))
+                    .isInstanceOf(NamespaceNotEmptyException.class);
         }
     }
 

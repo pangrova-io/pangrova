@@ -314,22 +314,47 @@ empty list and a missing namespace returns `404`.
 
 ## Error Handling
 
-Errors follow the REST catalog error model: a JSON body with `error.message`,
-`error.type`, and `error.code`. Common status codes:
+Every failure on a catalog route — including failures rejected before the resource runs
+(authentication, tenant isolation, rate limiting, payload size, API version) — returns the
+Iceberg REST error body and nothing else:
 
-| Code | Meaning |
-|------|---------|
-| `400` | Invalid identifier, namespace level count, or request body (`BadRequestException`) |
-| `401` | Missing or invalid token |
-| `403` | No active tenant membership, or the caller lacks the required privilege |
-| `404` | Namespace or table not found (`NoSuchNamespaceException`, `NoSuchTableException`) |
-| `409` | The schema namespace already exists, or the schema still owns tables |
-| `500` | A metadata lookup or mutation outcome could not be confirmed |
-| `501` | The catalog provider has no capability for the requested schema operation |
+```json
+{"error": {"message": "...", "type": "...", "code": 404}}
+```
+
+`type` is always the Iceberg exception name an official client reconstructs, never an
+internal Pangrova class name. The `type` values per status:
+
+| Code | `type` | Raised for |
+|------|--------|------------|
+| `400` | `IllegalArgumentException` | Invalid identifier, namespace level count or other illegal argument |
+| `400` | `BadRequestException` | Malformed or incomplete request body |
+| `400` | `ValidationException` | Path or parser validation failure |
+| `401` | `NotAuthorizedException` | Missing or invalid token |
+| `403` | `ForbiddenException` | No active tenant membership, or the caller lacks the required privilege |
+| `404` | `NoSuchNamespaceException` | Catalog or schema namespace not found |
+| `404` | `NoSuchTableException` | Table not found |
+| `404` | `NotFoundException` | Any other confirmed absence |
+| `405` | `RESTException` | Method not served on an existing catalog route |
+| `409` | `AlreadyExistsException` | The schema namespace already exists |
+| `409` | `NamespaceNotEmptyException` | The schema namespace still owns tables |
+| `413` | `RESTException` | Request payload exceeds the accepted size |
+| `422` | `RESTException` | Unsupported API version header |
+| `429` | `RESTException` | Rate limit or brute-force block |
+| `500` | `ServiceFailureException` | A metadata lookup or mutation outcome could not be confirmed |
+| `501` | `UnsupportedOperationException` | The catalog provider has no capability for the requested operation |
+| `503` | `ServiceUnavailableException` | Storage backend unavailable or not configured |
+
+A rejection that carries protocol headers — for example `405` with `Allow` — keeps those
+headers and still uses this body.
 
 Table load, existence and drop return `404` only for a confirmed missing table or
 catalog. Authorization failures remain `403`; connector and metadata failures must
 not be interpreted as absence or as permission to create a replacement.
+
+Routes outside the catalog surface (`/v1/query/...`, `/v1/oauth/tokens`, and the rest of
+the v1 API) keep the flat coordinator body with `error_code`, `error_type` and `message`,
+so a client can distinguish the two contracts by route rather than by parsing.
 
 **See Also:** [REST API](rest-api.md) for query submission,
 [Catalog Management](../catalogs/catalog-management.md) for SQL-based catalog registration.

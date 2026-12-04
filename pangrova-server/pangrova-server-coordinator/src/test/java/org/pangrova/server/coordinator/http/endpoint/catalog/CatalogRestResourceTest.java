@@ -7,6 +7,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
@@ -582,6 +583,70 @@ class CatalogRestResourceTest {
         var existing = mapper.readTree(get("/v1/namespaces/test_catalog/views", aliceToken).body());
         assertThat(existing.get("identifiers")).isEmpty();
         assertThat(get("/v1/namespaces/no_such_catalog/views", aliceToken).statusCode()).isEqualTo(404);
+    }
+
+    // ── Error contract ──────────────────────────────────────────────────────────
+
+    @Test
+    void everyCatalogFailureUsesTheIcebergErrorBody() throws Exception {
+        assertIcebergError(get("/v1/namespaces", null), 401, "NotAuthorizedException");
+        assertIcebergError(get("/v1/namespaces/test_catalog", bobToken), 403, "ForbiddenException");
+        assertIcebergError(get("/v1/namespaces/test_catalog/tables/denied", aliceToken), 403, "ForbiddenException");
+        assertIcebergError(get("/v1/namespaces/bad$name", aliceToken), 400, "IllegalArgumentException");
+        assertIcebergError(post("/v1/namespaces", """
+                {"namespace":[],"properties":{}}""", aliceToken), 400, "BadRequestException");
+        assertIcebergError(get("/v1/namespaces/no_such_catalog", aliceToken), 404, "NoSuchNamespaceException");
+        assertIcebergError(get("/v1/namespaces/test_catalog/tables/missing", aliceToken),
+                404, "NoSuchTableException");
+        assertIcebergError(post("/v1/namespaces", """
+                {"namespace":["test_catalog","default"],"properties":{}}""", aliceToken),
+                409, "AlreadyExistsException");
+        assertIcebergError(delete("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default", aliceToken),
+                409, "NamespaceNotEmptyException");
+        assertIcebergError(delete("/v1/namespaces/" + CAPABILITY_LESS_CATALOG + UNIT_SEPARATOR
+                + CAPABILITY_LESS_SCHEMA, aliceToken), 501, "UnsupportedOperationException");
+        assertIcebergError(post("/v1/namespaces", """
+                {"namespace":["unconfirmed_catalog"],"properties":{"connector":"iceberg"}}""", aliceToken),
+                500, "ServiceFailureException");
+    }
+
+    @Test
+    void unservedCatalogMethodKeepsItsProtocolHeadersAndUsesTheIcebergErrorBody() throws Exception {
+        var response = post("/v1/namespaces/test_catalog/tables/orders", "{}", aliceToken);
+        assertIcebergError(response, 405, "RESTException");
+        assertThat(response.headers().firstValue("Allow")).isPresent();
+    }
+
+    @Test
+    void rejectedApiVersionOnACatalogRouteUsesTheIcebergErrorBody() throws Exception {
+        var request = HttpRequest.newBuilder(URI.create(baseUrl + "/v1/namespaces"))
+                .header("Accept", "application/json")
+                .header(ApiVersion.HEADER_NAME, String.valueOf(ApiVersion.CURRENT + 1))
+                .header("Authorization", "Bearer " + aliceToken)
+                .GET()
+                .build();
+        assertIcebergError(httpClient.send(request, HttpResponse.BodyHandlers.ofString()), 422, "RESTException");
+    }
+
+    @Test
+    void nonCatalogFailuresKeepTheFlatCoordinatorBody() throws Exception {
+        var response = postForm("/v1/oauth/tokens", "grant_type=client_credentials", null);
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(401);
+        var body = mapper.readTree(response.body());
+        assertThat(body.has("error")).isFalse();
+        assertThat(body.get("error_code").asText()).isEqualTo("UNAUTHORIZED");
+        assertThat(body.get("error_type").asText()).isEqualTo("UNAUTHORIZED");
+    }
+
+    private void assertIcebergError(HttpResponse<String> response, int status, String type) throws Exception {
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(status);
+        var body = mapper.readTree(response.body());
+        assertThat(body.size()).as("the body carries exactly the specification error object").isEqualTo(1);
+        var error = body.get("error");
+        assertThat(error).isNotNull();
+        assertThat(error.get("code").asInt()).isEqualTo(status);
+        assertThat(error.get("type").asText()).isEqualTo(type);
+        assertThat(error.get("message").asText()).isNotBlank();
     }
 
     // ── Fixtures ────────────────────────────────────────────────────────────────

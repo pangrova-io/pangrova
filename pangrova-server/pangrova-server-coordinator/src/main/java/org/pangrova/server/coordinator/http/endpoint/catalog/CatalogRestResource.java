@@ -21,8 +21,6 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ErrorBody;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ErrorResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ConfigResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ListNamespacesResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ListTablesResponse;
@@ -325,7 +323,6 @@ public final class CatalogRestResource {
     // ─── Helpers ─────────────────────────────────────────────────────────────────
 
     private static Response errorResponse(int status, String type, String message) {
-        ErrorResponse error = new ErrorResponse(new ErrorBody(message, type, status));
-        return Response.status(status).entity(error).build();
+        return CatalogRestErrors.error(status, type, message);
     }
 }
