@@ -15,8 +15,8 @@ import java.util.Map;
  * Private whole-candidate manifest proof for one bounded plain append-only
  * compaction. Conserves rows in every original physical partition/bucket
  * layout, not just the grand total. Each changed file carries its SDK-aligned
- * object requirements; exact provider receipts, stage evidence, and catalog
- * commit authority remain separate requirements.
+ * object requirements and must match a decoded SDK stage effect exactly once.
+ * Provider durability and the catalog commit remain separate requirements.
  */
 final class PaimonCompactionDelta {
     private static final Comparator<PaimonManifestClosure.DataFile> ORDER = (a, b) -> Arrays.compareUnsigned(
@@ -36,16 +36,10 @@ final class PaimonCompactionDelta {
     private record Layout(BinaryRow partition, int bucket, int totalBuckets) {}
 
     static Delta inspect(Snapshot originalSnapshot, PaimonManifestClosure.Selection original,
-            Snapshot candidateSnapshot, PaimonManifestClosure.Selection candidate, Runnable checkpoint) {
+            Snapshot candidateSnapshot, PaimonManifestClosure.Selection candidate,
+            Iterable<PaimonCompactionStageMessage.Encoded> stages, Runnable checkpoint) {
         checkpoint.run();
-        // The first admitted retained parent remains APPEND-only; the original
-        // SDK base UUID and run identity must also be checked by the caller.
-        if (originalSnapshot.commitKind() != Snapshot.CommitKind.APPEND
-                || candidateSnapshot.commitKind() != Snapshot.CommitKind.COMPACT
-                || originalSnapshot.id() == Long.MAX_VALUE || candidateSnapshot.id() != originalSnapshot.id() + 1
-                || candidateSnapshot.schemaId() != originalSnapshot.schemaId()) {
-            throw new IllegalArgumentException("Unsupported Paimon compaction candidate snapshot transition");
-        }
+        requireSuccessor(originalSnapshot, candidateSnapshot);
         var removed = new ArrayList<PaimonManifestClosure.DataFile>();
         var produced = new ArrayList<PaimonManifestClosure.DataFile>();
         var remaining = new HashMap<Layout, Long>();
@@ -88,10 +82,52 @@ final class PaimonCompactionDelta {
             throw new IllegalArgumentException(
                     "Paimon compaction did not conserve the original file and row inventory");
         }
+        reconcileStages(removed, produced, stages, checkpoint);
         removed.sort(ORDER);
         produced.sort(ORDER);
         checkpoint.run();
         return new Delta(removed, produced, rewrittenRows, inputBytes, outputBytes);
+    }
+
+    private static void requireSuccessor(Snapshot originalSnapshot, Snapshot candidateSnapshot) {
+        // The first admitted retained parent remains APPEND-only; the original
+        // SDK base UUID and run identity must also be checked by the caller.
+        if (originalSnapshot.commitKind() != Snapshot.CommitKind.APPEND
+                || candidateSnapshot.commitKind() != Snapshot.CommitKind.COMPACT
+                || originalSnapshot.id() == Long.MAX_VALUE || candidateSnapshot.id() != originalSnapshot.id() + 1
+                || candidateSnapshot.schemaId() != originalSnapshot.schemaId()) {
+            throw new IllegalArgumentException("Unsupported Paimon compaction candidate snapshot transition");
+        }
+    }
+
+    /** The manifests and the restored SDK messages are independent observations of the same rewrite. */
+    private static void reconcileStages(List<PaimonManifestClosure.DataFile> removed,
+            List<PaimonManifestClosure.DataFile> produced, Iterable<PaimonCompactionStageMessage.Encoded> stages,
+            Runnable checkpoint) {
+        // Index the bounded manifest difference, not unbounded Worker input. Matching a stage consumes
+        // each exact descriptor once, including original physical layout, file fingerprint and sidecars.
+        var inputs = new HashMap<String, PaimonManifestClosure.DataFile>();
+        var outputs = new HashMap<String, PaimonManifestClosure.DataFile>();
+        removed.forEach(file -> inputs.put(file.uri(), file));
+        produced.forEach(file -> outputs.put(file.uri(), file));
+        for (var stage : stages) {
+            checkpoint.run();
+            matchFiles(inputs, stage.removed(), checkpoint);
+            matchFiles(outputs, stage.produced(), checkpoint);
+        }
+        if (!inputs.isEmpty() || !outputs.isEmpty()) {
+            throw new IllegalArgumentException("Paimon compaction stage messages do not cover the manifest delta");
+        }
+    }
+
+    private static void matchFiles(Map<String, PaimonManifestClosure.DataFile> remaining,
+            List<PaimonManifestClosure.DataFile> files, Runnable checkpoint) {
+        for (var file : files) {
+            checkpoint.run();
+            if (!remaining.remove(file.uri(), file)) {
+                throw new IllegalArgumentException("Paimon compaction stage differs from the manifest file effect");
+            }
+        }
     }
 
     private static Layout layout(PaimonManifestClosure.DataFile file) {
