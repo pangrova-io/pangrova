@@ -42,6 +42,7 @@ mod preparation;
 mod cleanup;
 mod physical;
 mod physical_schema;
+mod physical_write_metrics;
 mod scan;
 mod fragment_page;
 mod scan_identity;

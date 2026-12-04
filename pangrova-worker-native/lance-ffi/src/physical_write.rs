@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, RecordBatch};
+use arrow::array::RecordBatch;
 use arrow::ipc::reader::StreamReader;
 use arrow_schema::SchemaRef;
 use lance_encoding::version::LanceFileVersion;
@@ -20,6 +20,7 @@ use crate::canonical::pangrova::protocol::v2::{
 };
 use crate::physical_payload::OwnedPayload;
 use crate::physical_schema::adapt_batch;
+use crate::physical_write_metrics::WriteMetrics;
 use crate::physical_stage::FileStage;
 use crate::storage::StorageContext;
 use crate::{AtomicCommitStore, ChecksumAlgorithm};
@@ -37,10 +38,7 @@ pub(crate) struct PhysicalWriter {
     schema: SchemaRef,
     stage: FileStage,
     writer: Option<FileWriter>,
-    rows: u64,
-    input_bytes: u64,
-    resource_usage: ResourceUsage,
-    null_counts: Vec<u64>,
+    metrics: WriteMetrics,
     closed: bool,
     published: bool,
     failed: bool,
@@ -105,15 +103,12 @@ impl PhysicalWriter {
         );
         Ok(Self {
             storage,
-            null_counts: vec![0; schema.fields().len()],
+            metrics: WriteMetrics::new(schema.fields().len()),
             schema,
             binding,
             attempt,
             stage,
             writer: Some(writer),
-            rows: 0,
-            input_bytes: 0,
-            resource_usage: ResourceUsage::default(),
             closed: false,
             published: false,
             failed: false,
@@ -132,7 +127,7 @@ impl PhysicalWriter {
         let adapted = adapt_batch(
             &batch,
             self.schema.clone(),
-            &mut self.resource_usage.columnar_conversion_copied_bytes,
+            &mut self.metrics.columnar_conversion_copied_bytes,
         )
         .map_err(|error| error.to_string())?;
         self.writer
@@ -141,19 +136,7 @@ impl PhysicalWriter {
             .write_batch(&adapted)
             .await
             .map_err(|error| error.to_string())?;
-        self.rows = self
-            .rows
-            .checked_add(adapted.num_rows() as u64)
-            .ok_or("Physical row count overflow")?;
-        self.input_bytes = self
-            .input_bytes
-            .checked_add(input_bytes)
-            .ok_or("Physical input buffer bytes overflow")?;
-        for (count, column) in self.null_counts.iter_mut().zip(adapted.columns()) {
-            *count = count
-                .checked_add(column.null_count() as u64)
-                .ok_or("Physical null count overflow")?;
-        }
+        self.metrics.record(&adapted, input_bytes)?;
         self.failed = false;
         Ok(())
     }
@@ -167,7 +150,7 @@ impl PhysicalWriter {
             self.closed = true;
             self.failed = true;
             let writer = self.writer.as_mut().ok_or("Physical writer is missing")?;
-            if self.rows == 0 {
+            if self.metrics.rows == 0 {
                 let outcome = writer.abort().await;
                 self.drained = true;
                 self.staging_publication = Some(outcome.publication);
@@ -178,7 +161,7 @@ impl PhysicalWriter {
                 return Ok(0);
             }
             let rows = writer.finish().await.map_err(|error| error.to_string())?;
-            if rows != self.rows {
+            if rows != self.metrics.rows {
                 return Err("Closed physical file rows differ from actual writer input".into());
             }
             self.stage.size()?;
@@ -187,7 +170,7 @@ impl PhysicalWriter {
             }
             self.failed = false;
         }
-        if self.rows == 0 {
+        if self.metrics.rows == 0 {
             return Ok(0);
         }
         if self.stage.version()? != (0, 3) {
@@ -197,7 +180,7 @@ impl PhysicalWriter {
     }
 
     pub(crate) fn empty_fragment(&mut self) -> Result<Vec<u8>, String> {
-        if !self.closed || self.rows != 0 || self.published || self.failed {
+        if !self.closed || self.metrics.rows != 0 || self.published || self.failed {
             return Err(
                 "Only a closed, genuinely empty physical writer has an empty receipt".into(),
             );
@@ -207,7 +190,7 @@ impl PhysicalWriter {
     }
 
     pub(crate) async fn publish(&mut self, mut payload: OwnedPayload) -> Result<Vec<u8>, String> {
-        if !self.closed || self.rows == 0 || self.published || self.failed {
+        if !self.closed || self.metrics.rows == 0 || self.published || self.failed {
             return Err(
                 "Physical publication requires one successfully closed nonempty file".into(),
             );
@@ -221,7 +204,7 @@ impl PhysicalWriter {
             .checked_add(1)
             .ok_or("Sequence overflow")?;
         let maximum = minimum
-            .checked_add(i64::try_from(self.rows - 1).map_err(|_| "Sequence overflow")?)
+            .checked_add(i64::try_from(self.metrics.rows - 1).map_err(|_| "Sequence overflow")?)
             .ok_or("Sequence overflow")?;
         let uri = &self.binding.files[0].opaque_location;
         let backend = AtomicCommitStore::for_uri(uri)?;
@@ -251,7 +234,7 @@ impl PhysicalWriter {
             .binding
             .columns
             .iter()
-            .zip(&self.null_counts)
+            .zip(&self.metrics.null_counts)
             .map(|(column, count)| PhysicalColumnStatistics {
                 field_id: column.field_id,
                 column_name: column.name.clone(),
@@ -263,7 +246,7 @@ impl PhysicalWriter {
         let receipt = PhysicalFileReceipt {
             allocation: Some(self.binding.files[0].clone()),
             size_bytes: size,
-            physical_rows: self.rows,
+            physical_rows: self.metrics.rows,
             schema_id: self.binding.schema_id,
             file_format: self.binding.file_format,
             encoding_major: major as u32,
@@ -285,13 +268,16 @@ impl PhysicalWriter {
             task_attempt: Some(self.attempt.clone()),
             physical_schema_checksum: self.binding.physical_schema_checksum.clone(),
             files,
-            input_rows: self.rows,
-            input_bytes: self.input_bytes,
+            input_rows: self.metrics.rows,
+            input_bytes: self.metrics.input_bytes,
         }
     }
 
-    pub(crate) fn resource_usage(&self) -> &ResourceUsage {
-        &self.resource_usage
+    pub(crate) fn resource_usage(&self) -> ResourceUsage {
+        ResourceUsage {
+            columnar_conversion_copied_bytes: self.metrics.columnar_conversion_copied_bytes,
+            ..Default::default()
+        }
     }
 
     pub(crate) async fn drain(&mut self) -> Result<(), String> {

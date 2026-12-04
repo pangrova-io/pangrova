@@ -32,6 +32,9 @@ mod joined_owner;
 #[path = "../../../src/physical_schema.rs"]
 mod physical_schema;
 #[cfg(feature = "staged-writer")]
+#[path = "../../../src/physical_write_metrics.rs"]
+mod physical_write_metrics;
+#[cfg(feature = "staged-writer")]
 #[path = "../../../src/modern_staged_writer.rs"]
 mod modern_staged_writer;
 #[cfg(any(feature = "schema-project", feature = "ordinary-append", feature = "ordinary-row-delete"))]

@@ -250,7 +250,7 @@ pub extern "C" fn lance_ffi_physical_writer_resource_usage(
         }
         // A failed append/publish is still observable; this is not a success receipt.
         let writer = unsafe { &*writer };
-        let bytes = prost::Message::encode_to_vec(writer.inner.resource_usage());
+        let bytes = prost::Message::encode_to_vec(&writer.inner.resource_usage());
         unsafe {
             *output = into_c_buffer(bytes);
         }

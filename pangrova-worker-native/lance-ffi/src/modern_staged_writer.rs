@@ -23,6 +23,7 @@ use lance_io::{object_writer::WriteResult, traits::Writer};
 use tokio::io::AsyncWrite;
 
 use crate::physical_stage::{FileStage, LocalStageOutput};
+use crate::physical_write_metrics::WriteMetrics;
 
 /// The caller is the staging thread; every local write is synchronously
 /// completed before returning Ready. The SDK never owns a remote multipart
@@ -80,6 +81,7 @@ pub(crate) struct StagedFileFacts {
     pub(crate) content_sha256: [u8; 32],
     pub(crate) field_ids: Vec<i32>,
     pub(crate) column_indices: Vec<i32>,
+    pub(crate) metrics: WriteMetrics,
 }
 
 /// A private physical stage for the original ordinary V2.0 file grammar.
@@ -93,8 +95,7 @@ pub(crate) struct ModernStagedWriter {
     field_ids: Vec<i32>,
     column_indices: Vec<i32>,
     facts: Option<StagedFileFacts>,
-    rows: u64,
-    conversion_copied_bytes: u64,
+    metrics: WriteMetrics,
     state: StageState,
 }
 
@@ -173,12 +174,11 @@ impl ModernStagedWriter {
         Ok(Self {
             writer: Some(writer),
             stage,
+            metrics: WriteMetrics::new(schema.fields().len()),
             schema,
             field_ids,
             column_indices,
             facts: None,
-            rows: 0,
-            conversion_copied_bytes: 0,
             state: StageState::Open,
         })
     }
@@ -205,18 +205,23 @@ impl ModernStagedWriter {
             .map_err(Error::invalid_input)?;
         crate::blob_contract::require_physical_file_schema(batch.schema().as_ref())
             .map_err(Error::invalid_input)?;
+        let input_bytes = batch.get_array_memory_size() as u64;
         let adapted = crate::physical_schema::adapt_batch(
-            &batch, self.schema.clone(), &mut self.conversion_copied_bytes,
+            &batch, self.schema.clone(), &mut self.metrics.columnar_conversion_copied_bytes,
         )?;
         self.state = StageState::Open;
-        self.write(&adapted).await
+        self.write_observed(&adapted, input_bytes).await
     }
 
     pub(crate) fn conversion_copied_bytes(&self) -> u64 {
-        self.conversion_copied_bytes
+        self.metrics.columnar_conversion_copied_bytes
     }
 
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.write_observed(batch, batch.get_array_memory_size() as u64).await
+    }
+
+    async fn write_observed(&mut self, batch: &RecordBatch, input_bytes: u64) -> Result<()> {
         if self.state != StageState::Open {
             return Err(Error::invalid_input(
                 "Modern physical stage is closed or failed",
@@ -228,10 +233,6 @@ impl ModernStagedWriter {
                 "Modern physical batch differs from the selected schema",
             ));
         }
-        let rows = self
-            .rows
-            .checked_add(batch.num_rows() as u64)
-            .ok_or_else(|| Error::invalid_input("Modern physical stage row count overflow"))?;
         if batch.num_rows() != 0 {
             self.writer
                 .as_mut()
@@ -239,7 +240,7 @@ impl ModernStagedWriter {
                 .write_batch(batch)
                 .await?;
         }
-        self.rows = rows;
+        self.metrics.record(batch, input_bytes).map_err(Error::invalid_input)?;
         self.state = StageState::Open;
         Ok(())
     }
@@ -260,7 +261,7 @@ impl ModernStagedWriter {
             .writer
             .take()
             .ok_or_else(|| Error::invalid_input("Modern physical stage writer is missing"))?;
-        if self.rows == 0 {
+        if self.metrics.rows == 0 {
             // This writer never entered encoding or wrote a payload. No
             // physical file receipt is created for a logical empty result.
             drop(writer);
@@ -279,7 +280,7 @@ impl ModernStagedWriter {
             ));
         }
         drop(writer);
-        if summary.num_rows != self.rows
+        if summary.num_rows != self.metrics.rows
             || summary.size_bytes != self.stage.size().map_err(Error::invalid_input)?
             || self.stage.version().map_err(Error::invalid_input)? != (0, 3)
         {
@@ -292,6 +293,7 @@ impl ModernStagedWriter {
             content_sha256: self.stage.closed_local_digest()?,
             field_ids: std::mem::take(&mut self.field_ids),
             column_indices: std::mem::take(&mut self.column_indices),
+            metrics: self.metrics.clone(),
         });
         self.state = StageState::Closed(Some(summary));
         Ok(Some(summary))
@@ -442,6 +444,11 @@ mod tests {
             assert!(writer.conversion_copied_bytes() >= 4096 * dim as u64 * 8);
             let facts = writer.finish().await.unwrap().unwrap();
             assert_eq!(facts.num_rows, 4096);
+            let metrics = &writer.closed_facts().unwrap().metrics;
+            assert_eq!(metrics.rows, 4096);
+            assert!(metrics.input_bytes >= 2048 * dim as u64 * 8);
+            assert_eq!(metrics.null_counts, [2048]);
+            assert_eq!(metrics.columnar_conversion_copied_bytes, writer.conversion_copied_bytes());
             let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
             let meta = crate::control_metadata::observe(store.as_ref(), writer.closed_stage().unwrap().object(), None).await.unwrap();
             let exact = crate::exact_object::ExactObject::new(store, meta, 1 << 20).unwrap();
