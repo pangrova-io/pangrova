@@ -117,25 +117,55 @@ public class IcebergJdbcPublicationIntegrationTest {
     }
 
     static void verifyRetainedBatches(DataSource db, Path spool, S3SdkWireFixture.Session wire) throws Exception {
+        verifyRetainedBatches(db, spool, wire, 2);
+    }
+
+    @Test
+    void exactMembershipExceedsOneJdbcFetchPage() throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", wire ->
+                verifyRetainedBatches(MigratedPostgres.create(),
+                        Files.createDirectory(directory.resolve("spool")), wire, 257));
+    }
+
+    static void verifyRetainedBatches(DataSource db, Path spool, S3SdkWireFixture.Session wire,
+            int fileCount) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         String root = "s3://fixture-bucket/warehouse/db/docs";
-        var drafts = List.of(draft(root, spool, 7L), draft(root, spool, 9L));
+        var drafts = new ArrayList<Draft>(fileCount);
+        var values = new Long[fileCount];
+        for (int i = 0; i < fileCount; i++) {
+            values[i] = 7L + i * 2;
+            drafts.add(draft(root, spool, values[i]));
+        }
         var first = IcebergWriteObjectAuthorityIntegrationTest.prepareInitial(db, StorageType.S3,
                 wire.wire().endpoint(), wire::provider, "none")
                 .record(db, drafts.stream().map(Draft::fragment).toList());
         var base = initialize(db, first, wire::provider, spool);
-        for (var file : drafts) upload(first, file, base.inventory(), wire::provider, spool);
+        try (var io = fileIo(first, wire::provider, spool, base.inventory())) {
+            for (var file : drafts) {
+                try (var input = Files.newInputStream(file.path());
+                     var output = io.newOutputFile(file.file().location()).create()) {
+                    input.transferTo(output);
+                }
+            }
+            io.freeze();
+        }
         var published = write(first, base.metadata().metadataFileLocation(), wire::provider, spool);
         var plan = first.plan();
         IcebergCatalogPublication.Retained retained;
+        var allocation = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+        long beforeLoad = allocation.getCurrentThreadAllocatedBytes();
+        long loadStart = System.nanoTime();
         try (var connection = db.getConnection()) {
             connection.setAutoCommit(false);
             retained = JdbcIcebergRetainedSnapshots.load(connection, first.declaration(), plan.tenant(),
                     plan.controlTableId(), plan.tableUuid(), published.publishedVersion());
             connection.commit();
         }
+        long loadAllocated = allocation.getCurrentThreadAllocatedBytes() - beforeLoad;
+        long loadMillis = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - loadStart);
         var expected = IcebergRetainedFileScan.plan(retained, first.declaration(), wire::provider);
-        assertThat(expected).hasSize(2);
+        assertThat(expected).hasSize(fileCount);
         var originalPointer = pointer(db);
         int start = wire.wire().requests().size();
         assertThat(IcebergServingReadFixture.streamRetainedBatches(db, first, retained.snapshot()))
@@ -147,9 +177,11 @@ public class IcebergJdbcPublicationIntegrationTest {
                 .filter(r -> "GET".equals(r.method()) || "HEAD".equals(r.method())).toList();
         assertThat(reads).isNotEmpty().allSatisfy(r ->
                 assertThat(r.query()).startsWith("versionId=original-version"));
-        historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), 7L, 9L);
-        System.out.printf("Retained connector reopen: descriptors=%d originalRevisionRequests=%d verifiedRows=2%n",
-                expected.size(), reads.size());
+        historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
+        System.out.printf("Retained connector reopen: inventory=%d descriptors=%d "
+                        + "originalRevisionRequests=%d verifiedRows=%d jdbcLoadMillis=%d "
+                        + "jdbcLoadThreadAllocatedBytes=%d%n",
+                retained.members().size(), expected.size(), reads.size(), values.length, loadMillis, loadAllocated);
     }
 
     @Test

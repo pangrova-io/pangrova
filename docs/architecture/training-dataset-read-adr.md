@@ -218,10 +218,12 @@ checkpoint or row order is promised.
 The retained Iceberg connector converts official SDK file-plan batches on
 demand, keeping the exact original file view alive until enumeration ends.
 It does not prebuild every execution descriptor before serving the first
-batch. The accepted membership and the stable Dataset plan still have
-independent inventory bounds; scalable durable inventory paging is separate
-from the row cursor and must not be inferred from the connector's bounded
-batch API.
+batch. PostgreSQL streams the original membership rows in canonical byte
+order into the existing membership seal and inventory instead of buffering
+a second complete receipt list. The accepted membership and the stable Dataset
+plan still have independent inventory bounds; scalable durable inventory
+paging is separate from the row cursor and must not be inferred from the
+connector's bounded batch API.
 
 This is not yet a public Dataset stable-split route. Normal Native data and
 manifest readers must enforce the exact object revisions, provide unique
