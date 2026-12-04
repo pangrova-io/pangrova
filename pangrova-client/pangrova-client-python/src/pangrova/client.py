@@ -1021,9 +1021,8 @@ class Query:
             raise PangrovaError("Recovered query result stream is unavailable")
         self._opened = True
         if status.disposition == "NONE":
-            terminal = self._wait_deadline("TERMINAL", deadline)
-            _require_success(terminal)
-            self._batch_stream = QueryBatchStream(self, None, deadline, terminal)
+            # RESULT_OR_TERMINAL returns a resultless query only once it is terminal.
+            self._batch_stream = QueryBatchStream(self, None, deadline, status)
             return self._batch_stream
         if status.endpoint is None:
             raise ProtocolError("Readable query result has no endpoint")
