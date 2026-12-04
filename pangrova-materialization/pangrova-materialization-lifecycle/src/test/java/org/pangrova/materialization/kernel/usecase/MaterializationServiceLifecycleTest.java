@@ -312,6 +312,7 @@ class MaterializationServiceLifecycleTest {
         assertThat(outcome.object().refreshMode()).isEqualTo(RefreshMode.INCREMENTAL);
         assertThat(outcome.object().incrementalStrategy()).contains(StrategyId.APPEND_ONLY);
         assertThat(created.object().refreshMode()).isEqualTo(RefreshMode.FULL);
+        assertThat(planner.modes).containsExactly(RefreshMode.FULL, RefreshMode.INCREMENTAL);
         assertThat(outcome.object().revision()).isEqualTo(created.object().revision() + 1);
         assertThat(repository.findAttemptCommand(OBJECT.tenant(), new CommandId("mode-1")).orElseThrow()
                 .publication().orElseThrow().modeConfigurationApplied()).isTrue();
@@ -435,6 +436,7 @@ class MaterializationServiceLifecycleTest {
         assertThat(replayed.newlyPublished()).isFalse();
         assertThat(replayed.generation().id()).isEqualTo(result.generation().id());
         assertThat(execution.requests).hasSize(2);
+        assertThat(planner.modes).containsExactly(RefreshMode.FULL, RefreshMode.FULL);
         assertThat(repository.settleScheduleClaim(claim, new ScheduleSettlement.Success())).isTrue();
         assertThat(repository.findSchedule(OBJECT).orElseThrow().lastSuccessAt())
                 .isEqualTo(result.generation().publishedAt());
@@ -566,6 +568,7 @@ class MaterializationServiceLifecycleTest {
 
         private SourceVector vector;
         private Set<RefreshKind> kinds;
+        private final List<RefreshMode> modes = new ArrayList<>();
 
         private MutablePlanner(SourceVector vector, Set<RefreshKind> kinds) {
             this.vector = vector;
@@ -574,6 +577,7 @@ class MaterializationServiceLifecycleTest {
 
         @Override
         public PlannedDefinition plan(PlanningRequest request) {
+            modes.add(request.refreshMode());
             return new PlannedDefinition(
                     MaterializationTestFixtures.binding(request.definitionSql()),
                     MaterializationTestFixtures.outputSchema(),

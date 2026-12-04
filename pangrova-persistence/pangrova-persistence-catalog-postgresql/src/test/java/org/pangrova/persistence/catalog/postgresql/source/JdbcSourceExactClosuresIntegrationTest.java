@@ -22,6 +22,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
@@ -163,6 +164,54 @@ class JdbcSourceExactClosuresIntegrationTest {
             overwrite(connection, chain);
             connection.commit();
         }
+    }
+
+    @Test
+    void selectedFragmentReceiptsPreserveAcceptedAppendAndInheritedIdentity() throws Exception {
+        try (var connection = MigratedPostgres.create().getConnection()) {
+            connection.setAutoCommit(false);
+            assertSelectedFragmentReceipts(connection);
+            connection.commit();
+        }
+    }
+
+    static void assertSelectedFragmentReceipts(Connection connection) throws Exception {
+        var chain = createAppend(connection);
+
+        var inherited = JdbcSourceExactClosures.selectAcceptedMembers(
+                connection, chain.appended(), required(List.of(chain.firstData())));
+        assertThat(inherited.closure()).isEqualTo(chain.appendSeal());
+        assertThat(inherited.receipts()).containsExactly(chain.firstData());
+        assertThat(inherited.selectedMembershipSha256()).isEqualTo(membership(List.of(chain.firstData())));
+
+        var ordered = JdbcSourceExactClosures.selectAcceptedMembers(connection, chain.appended(),
+                required(List.of(chain.addedData(), chain.firstData())));
+        assertThat(ordered.closure()).isEqualTo(chain.appendSeal());
+        assertThat(ordered.receipts()).containsExactly(chain.firstData(), chain.addedData());
+        assertThat(ordered.selectedMembershipSha256()).isEqualTo(chain.appendSeal().dataMembershipSha256());
+
+        // The private Native receipt port consumes the original authority result,
+        // rather than reconstructing versions from a current provider observation.
+        var requirements = new NativeDatasetReadReceiptPort.Requirements(
+                SourceRetentionIdentity.from(chain.appended()), 0, 4,
+                List.of(new NativeDatasetReadReceiptPort.ObjectRequirement("data/b-appended.lance", 17),
+                        new NativeDatasetReadReceiptPort.ObjectRequirement("data/a-initial.lance", 13)));
+        var hydrated = new NativeDatasetReadReceiptPort.Hydrated(chain.appended(), requirements,
+                JdbcSourceExactClosures.selectAcceptedMembers(
+                        connection, chain.appended(), requirements.required(chain.appended())));
+        assertThat(hydrated.selected()).isEqualTo(ordered);
+        assertThat(hydrated.requirements().partitionId()).isZero();
+
+        var empty = JdbcSourceExactClosures.selectAcceptedMembers(connection, chain.appended(), List.of());
+        assertThat(empty.closure()).isEqualTo(chain.appendSeal());
+        assertThat(empty.receipts()).isEmpty();
+        assertThat(empty.selectedMembershipSha256()).isEqualTo(membership(List.of()));
+
+        var original = JdbcSourceExactClosures.selectAcceptedMembers(
+                connection, chain.initial(), required(List.of(chain.firstData())));
+        assertThat(original.closure()).isEqualTo(chain.firstSeal());
+        assertThat(original.receipts()).containsExactly(chain.firstData());
+        assertThat(original.selectedMembershipSha256()).isEqualTo(inherited.selectedMembershipSha256());
     }
 
     @Test

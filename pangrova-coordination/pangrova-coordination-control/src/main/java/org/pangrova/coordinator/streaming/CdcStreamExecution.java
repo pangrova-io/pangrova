@@ -13,12 +13,14 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
@@ -34,6 +36,7 @@ public final class CdcStreamExecution {
     private final CdcWriteCommitCoordinator.OffsetAcker offsetAcker;
     private final Duration taskTimeout;
     private final Optional<CdcWatermarkPolicy> enrollment;
+    private final LongSupplier currentMillis;
 
     /** Creates one bounded execution with explicit publish and offset-ack ports. */
     public CdcStreamExecution(
@@ -43,6 +46,14 @@ public final class CdcStreamExecution {
             CdcWriteCommitCoordinator.Publisher publisher,
             CdcWriteCommitCoordinator.OffsetAcker offsetAcker,
             Duration taskTimeout, Optional<CdcWatermarkPolicy> enrollment) {
+        this(dispatcher, completions, journal, publisher, offsetAcker, taskTimeout, enrollment,
+                System::currentTimeMillis);
+    }
+
+    CdcStreamExecution(CdcTaskDispatchPort dispatcher, CdcTaskCompletionRegistry completions,
+            WriteCommitJournal journal, CdcWriteCommitCoordinator.Publisher publisher,
+            CdcWriteCommitCoordinator.OffsetAcker offsetAcker, Duration taskTimeout,
+            Optional<CdcWatermarkPolicy> enrollment, LongSupplier currentMillis) {
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
         this.completions = Objects.requireNonNull(completions, "completions");
         this.journal = Objects.requireNonNull(journal, "journal");
@@ -53,6 +64,7 @@ public final class CdcStreamExecution {
         }
         this.taskTimeout = taskTimeout;
         this.enrollment = Objects.requireNonNull(enrollment, "watermark enrollment");
+        this.currentMillis = Objects.requireNonNull(currentMillis, "current time");
     }
 
     /** Executes every planned task and commits exactly one durable CDC intent. */
@@ -76,9 +88,14 @@ public final class CdcStreamExecution {
         for (TaskRequest task : plan.tasks()) {
             CdcTaskCompletionRegistry.CompletedTask completed;
             String taskId = task.getAttempt().getTaskId();
+            // Every TaskRequest carries the original publication deadline.
+            // Do not start a later stage with a fresh per-task wait budget.
+            if (remainingWait(task).isZero()) {
+                throw new IllegalStateException("CDC publication deadline exhausted before dispatch: task=" + taskId);
+            }
             try (var waiter = completions.registerWaiter(taskId)) {
                 dispatcher.dispatch(task);
-                completed = await(waiter, taskId);
+                completed = await(waiter, task);
                 completed.requirePlannedTask(task);
                 waiter.retireCompletedTask(completed);
             }
@@ -115,10 +132,27 @@ public final class CdcStreamExecution {
         return intent;
     }
 
+    private Duration remainingWait(TaskRequest task) {
+        return remainingWait(currentMillis.getAsLong(), task.getDeadlineEpochMs(), taskTimeout);
+    }
+
+    static Duration remainingWait(long currentMillis, long deadlineMillis, Duration taskTimeout) {
+        Instant now = Instant.ofEpochMilli(currentMillis);
+        Instant deadline = Instant.ofEpochMilli(deadlineMillis);
+        if (!now.isBefore(deadline)) {
+            return Duration.ZERO;
+        }
+        Duration remaining = Duration.between(now, deadline);
+        return remaining.compareTo(taskTimeout) < 0 ? remaining : taskTimeout;
+    }
+
     private CdcTaskCompletionRegistry.CompletedTask await(
-            CdcTaskCompletionRegistry.Waiter waiter, String taskId) {
+            CdcTaskCompletionRegistry.Waiter waiter, TaskRequest task) {
+        String taskId = task.getAttempt().getTaskId();
         try {
-            return waiter.await(taskTimeout);
+            // Zero remaining budget may still consume an already available exact
+            // terminal report; it must not wait or imply that an issued task drained.
+            return waiter.await(remainingWait(task));
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while awaiting CDC task " + taskId, interrupted);

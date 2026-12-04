@@ -48,7 +48,7 @@ final class SourcePreparationControl implements AutoCloseable {
                 command.getAttempt().getExecutionOwner());
         TaskAdmissionRegistry.Reservation reservation;
         try {
-            reservation = owner.taskAdmissions.reserve(authority, "");
+            reservation = owner.taskAdmissions.reserveSourcePreparation(authority);
         } catch (TaskAdmissionException rejected) {
             // Another exact delivery can finish between the terminal read and reservation.
             // Recheck the same authority; a seal without a real preparation outcome still rejects.
@@ -59,23 +59,20 @@ final class SourcePreparationControl implements AutoCloseable {
             throw rejected;
         }
         if (reservation.first()) {
-            Resources acquired = new Resources(request, owner.quotaEnforcer);
-            acquired.reservation = reservation;
+            Resources acquired = new Resources(request, owner.quotaEnforcer, reservation);
+            // The first reservation owns this identity through setup and rollback. Register its
+            // cleanup owner before acquiring anything, including a partial quota reservation.
+            resources.put(authority.getAttempt().getTaskId(), acquired);
             try {
                 acquired.reserve();
-                reservation.publish(() -> {
-                    acquired.admission = leases.admit(request);
-                    resources.put(authority.getAttempt().getTaskId(), acquired);
-                });
+                reservation.publish(() -> acquired.admission = leases.admit(request));
                 reservation.admitted();
             } catch (RuntimeException | Error failure) {
                 acquired.rollbackFailure = failure;
                 try {
-                    acquired.release();
-                    reservation.rejectedBeforeOwnership(failure);
+                    finish(authority, acquired);
                 } catch (RuntimeException | Error cleanup) {
                     if (cleanup != failure) failure.addSuppressed(cleanup);
-                    resources.put(authority.getAttempt().getTaskId(), acquired);
                 }
                 throw failure;
             }
@@ -114,7 +111,7 @@ final class SourcePreparationControl implements AutoCloseable {
         }
     }
 
-    boolean owns(TaskAdmissionSealRequest authority) { return owner.taskAdmissions.isPreparation(authority); }
+    boolean owns(TaskAdmissionSealRequest authority) { return owner.taskAdmissions.isSourcePreparation(authority); }
 
     Optional<TaskReport> seal(TaskAdmissionSealRequest authority) {
         var active = resources.get(authority.getAttempt().getTaskId());
@@ -127,12 +124,12 @@ final class SourcePreparationControl implements AutoCloseable {
 
     private void finish(TaskAdmissionSealRequest authority, Resources active) {
         if (active.rollbackFailure != null) {
-            active.release();
-            active.reservation.rejectedBeforeOwnership(active.rollbackFailure);
             if (active.admission != null) {
                 active.admission.cancel();
                 active.admission.retire();
             }
+            active.release();
+            active.reservation.rejectedBeforeOwnership(active.rollbackFailure);
             resources.remove(authority.getAttempt().getTaskId(), active);
             return;
         }
@@ -174,15 +171,17 @@ final class SourcePreparationControl implements AutoCloseable {
     private final class Resources {
         private final SourcePreparationEnvelope request;
         private final TenantExecutionQuotaEnforcer quota;
-        private CopyStageLeases.Admission admission;
-        private TaskAdmissionRegistry.Reservation reservation;
-        private Throwable rollbackFailure;
+        private final TaskAdmissionRegistry.Reservation reservation;
+        private volatile CopyStageLeases.Admission admission;
+        private volatile Throwable rollbackFailure;
         private long memory;
         private boolean tenant;
 
-        private Resources(SourcePreparationEnvelope request, TenantExecutionQuotaEnforcer quota) {
+        private Resources(SourcePreparationEnvelope request, TenantExecutionQuotaEnforcer quota,
+                          TaskAdmissionRegistry.Reservation reservation) {
             this.request = request;
             this.quota = quota;
+            this.reservation = reservation;
         }
 
         private synchronized void reserve() {

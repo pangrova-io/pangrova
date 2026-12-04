@@ -4,6 +4,7 @@ import java.util.Map;
 import java.util.Set;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
+import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.domain.Principal;
 
 /**
@@ -14,6 +15,7 @@ import org.pangrova.materialization.api.domain.Principal;
  *
  * @param object object being planned
  * @param kind object kind
+ * @param refreshMode configured refresh mode for this definition or mode transition
  * @param definitionSql definition SQL
  * @param definer principal the definition runs as
  * @param definerGroups identity groups bound to the definer
@@ -23,6 +25,7 @@ import org.pangrova.materialization.api.domain.Principal;
 public record PlanningRequest(
         MaterializationId object,
         MaterializationKind kind,
+        RefreshMode refreshMode,
         String definitionSql,
         Principal definer,
         Set<String> definerGroups,
@@ -30,14 +33,14 @@ public record PlanningRequest(
         Map<String, String> sessionProperties) {
 
     /** Creates a request whose definer carries no group identity. */
-    public PlanningRequest(MaterializationId object, MaterializationKind kind, String definitionSql,
-            Principal definer, long definitionRevision, Map<String, String> sessionProperties) {
-        this(object, kind, definitionSql, definer, Set.of(), definitionRevision, sessionProperties);
+    public PlanningRequest(MaterializationId object, MaterializationKind kind, RefreshMode refreshMode,
+            String definitionSql, Principal definer, long definitionRevision, Map<String, String> sessionProperties) {
+        this(object, kind, refreshMode, definitionSql, definer, Set.of(), definitionRevision, sessionProperties);
     }
 
     public PlanningRequest {
-        if (object == null || kind == null || definer == null) {
-            throw new IllegalArgumentException("object, kind, and definer must not be null");
+        if (object == null || kind == null || refreshMode == null || definer == null) {
+            throw new IllegalArgumentException("object, kind, refresh mode and definer must not be null");
         }
         if (definitionSql == null || definitionSql.isBlank()) {
             throw new IllegalArgumentException("definitionSql must not be blank");

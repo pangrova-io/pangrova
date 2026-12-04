@@ -1,42 +1,32 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.index.statistics.FileColumnStatistics;
+import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
-import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.data.Record;
-import org.apache.iceberg.data.parquet.GenericParquetReaders;
-import org.apache.iceberg.deletes.PositionDeleteIndex;
-import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.parquet.Parquet;
-import org.apache.iceberg.puffin.Puffin;
-import org.apache.iceberg.puffin.PuffinReader;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Builds per-file column statistics for L0 partition pruning, sourcing values
  * from the connector's native (Iceberg) metadata rather than a JDBC sidecar.
  *
  * <ul>
- *   <li>min/max/nullCount come from {@link DataFile#lowerBounds()} / {@code upperBounds()} /
- *       {@code nullValueCounts()} (manifest stats).</li>
+ *   <li>Min/max bounds come from the physical manifest and conservatively cover surviving rows.
+ *       A live null count is reported only when {@link DataFile#nullValueCounts()} and the
+ *       live row count prove it; missing or ambiguous null counts must not prove a complete match.</li>
  *   <li>NDV is read from the table's Puffin {@link org.apache.iceberg.StatisticsFile}
  *       (Apache DataSketches Theta v1) when present — the Iceberg-standard format
  *       written by Spark/Trino {@code ANALYZE}. See {@link IcebergStatisticsCollector}
@@ -73,8 +63,8 @@ final class IcebergFileStatisticsReader {
      * @param schema      table schema (for column ordering and bound decoding)
      * @param puffinNdv   field-ID → NDV from the snapshot's Puffin stats files;
      *                    pass an empty map if no Puffin stats are present
-     * @return column statistics list, possibly empty if the data file has no
-     *         lower/upper bounds in its manifest
+     * @return available column evidence, possibly empty if the file has no
+     *         manifest or supplied NDV evidence
      */
     static List<FileColumnStatistics> buildFileColumnStatistics(
             Table table, FileScanTask task, Schema schema, Map<Integer, Long> puffinNdv) {
@@ -89,6 +79,7 @@ final class IcebergFileStatisticsReader {
      * a small row count.
      */
     static final long UNKNOWN_ROW_COUNT = -1L;
+    private static final long UNKNOWN_NULL_COUNT = -1L;
 
     /**
      * Returns {@code dataFile.recordCount()} minus the count of unique deleted
@@ -112,8 +103,7 @@ final class IcebergFileStatisticsReader {
             return UNKNOWN_ROW_COUNT;
         }
         try {
-            Set<Long> deleted = collectDeletedPositions(table, task);
-            long live = total - deleted.size();
+            long live = total - IcebergPositionDeletes.load(table, task).cardinality();
             return Math.max(live, 0L);
         } catch (RuntimeException e) {
             LOG.debug("event=live_row_count_unknown reason=delete_read_failed file={} error={}",
@@ -131,87 +121,7 @@ final class IcebergFileStatisticsReader {
         return false;
     }
 
-    /**
-     * Aggregates unique deleted row positions across all delete files associated
-     * with the given scan task, including v3 Puffin deletion vectors and v2
-     * positional delete Parquet files.
-     *
-     * <p>Callers must screen equality deletes first: they reference values, not
-     * positions, so they cannot be represented in this position set.</p>
-     */
-    private static Set<Long> collectDeletedPositions(Table table, FileScanTask task) {
-        Set<Long> positions = new HashSet<>();
-        String dataFilePath = task.file().path().toString();
-        for (DeleteFile deleteFile : task.deletes()) {
-            if (deleteFile.format() == FileFormat.PUFFIN) {
-                readDvPositions(table, deleteFile, positions);
-            } else if (deleteFile.content() == FileContent.POSITION_DELETES) {
-                readPositionDeletePositions(table, deleteFile, dataFilePath, positions);
-            } else {
-                throw new IllegalStateException(
-                        "Unsupported delete content " + deleteFile.content()
-                                + " for row-count statistics: " + deleteFile.path());
-            }
-        }
-        return positions;
-    }
-
-    private static void readDvPositions(
-            Table table, DeleteFile dvFile, Set<Long> positions) {
-        try (PuffinReader reader = Puffin
-                .read(table.io().newInputFile(dvFile.path().toString()))
-                .build()) {
-            var blobs = reader.fileMetadata().blobs();
-            if (blobs.isEmpty()) {
-                return;
-            }
-            for (var blobMeta : blobs) {
-                for (var pair : reader.readAll(List.of(blobMeta))) {
-                    ByteBuffer blobData = pair.second();
-                    byte[] bytes = toByteArray(blobData);
-                    PositionDeleteIndex index =
-                            PositionDeleteIndex.deserialize(bytes, dvFile);
-                    index.forEach(positions::add);
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read deletion vector for stats: " + dvFile.path(), e);
-        }
-    }
-
-    private static byte[] toByteArray(ByteBuffer buffer) {
-        byte[] bytes = new byte[buffer.remaining()];
-        buffer.get(bytes);
-        return bytes;
-    }
-
-    private static final Schema POS_DELETE_SCHEMA = new Schema(
-            Types.NestedField.required(2147483546, "file_path", Types.StringType.get()),
-            Types.NestedField.required(2147483545, "pos", Types.LongType.get()));
-
-    private static void readPositionDeletePositions(
-            Table table, DeleteFile deleteFile, String dataFilePath, Set<Long> positions) {
-        try (CloseableIterable<Record> reader = Parquet
-                .read(table.io().newInputFile(deleteFile.path().toString()))
-                .project(POS_DELETE_SCHEMA)
-                .createReaderFunc(fs -> GenericParquetReaders.buildReader(POS_DELETE_SCHEMA, fs))
-                .build()) {
-            for (Record record : reader) {
-                Object pathObj = record.get(0, Object.class);
-                Object posObj = record.get(1, Object.class);
-                if (pathObj != null && posObj != null
-                        && pathObj.toString().equals(dataFilePath)) {
-                    positions.add(((Number) posObj).longValue());
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read position delete file for stats: " + deleteFile.path(), e);
-        }
-    }
-
-    private static List<FileColumnStatistics> extractColumnStatistics(
+    static List<FileColumnStatistics> extractColumnStatistics(
             DataFile dataFile, Schema schema,
             Map<Integer, Long> puffinNdv, long liveRowCount) {
         Map<Integer, ByteBuffer> lowerBounds = dataFile.lowerBounds();
@@ -220,8 +130,12 @@ final class IcebergFileStatisticsReader {
         List<FileColumnStatistics> stats = new ArrayList<>();
 
         for (Types.NestedField field : schema.columns()) {
-            stats.add(buildColumnStatistics(
-                    field, lowerBounds, upperBounds, nullCounts, puffinNdv, liveRowCount));
+            var column = buildColumnStatistics(field, lowerBounds, upperBounds, nullCounts, puffinNdv,
+                    dataFile.recordCount(), liveRowCount);
+            if (column.minValue() != null || column.maxValue() != null
+                    || column.nullCount() >= 0 || column.approximateNdv() >= 0) {
+                stats.add(column);
+            }
         }
         return stats;
     }
@@ -232,7 +146,7 @@ final class IcebergFileStatisticsReader {
             Map<Integer, ByteBuffer> upperBounds,
             Map<Integer, Long> nullCounts,
             Map<Integer, Long> puffinNdv,
-            long liveRowCount) {
+            long physicalRowCount, long liveRowCount) {
         int fieldId = field.fieldId();
         Comparable<?> minVal = null;
         Comparable<?> maxVal = null;
@@ -244,16 +158,30 @@ final class IcebergFileStatisticsReader {
                 maxVal = convertBound(field.type(), upperBuf);
             }
         }
-        long nullCount = resolveNullCount(nullCounts, fieldId);
+        long nullCount = resolveNullCount(nullCounts, fieldId, physicalRowCount, liveRowCount);
         long ndv = capNdv(puffinNdv, fieldId, liveRowCount);
         return new FileColumnStatistics(
                 field.name(), minVal, maxVal, nullCount,
                 liveRowCount, ndv, 0L);
     }
 
-    private static long resolveNullCount(Map<Integer, Long> nullCounts, int fieldId) {
-        return nullCounts != null && nullCounts.containsKey(fieldId)
-                ? nullCounts.get(fieldId) : 0L;
+    private static long resolveNullCount(Map<Integer, Long> nullCounts, int fieldId,
+            long physicalRowCount, long liveRowCount) {
+        if (liveRowCount == 0) {
+            return 0L;
+        }
+        Long physical = nullCounts == null ? null : nullCounts.get(fieldId);
+        if (physical == null || physical < 0 || physical > physicalRowCount) {
+            return UNKNOWN_NULL_COUNT;
+        }
+        if (physical == 0 || liveRowCount == physicalRowCount) {
+            return physical;
+        }
+        if (physical == physicalRowCount && liveRowCount >= 0) {
+            return liveRowCount;
+        }
+        // Deleting some rows from a mixed-null file does not reveal which values were deleted.
+        return UNKNOWN_NULL_COUNT;
     }
 
     private static long capNdv(Map<Integer, Long> puffinNdv, int fieldId, long liveRowCount) {
@@ -266,8 +194,11 @@ final class IcebergFileStatisticsReader {
 
     private static Comparable<?> convertBound(Type type, ByteBuffer buffer) {
         try {
-            return (Comparable<?>) org.apache.iceberg.types.Conversions
-                    .fromByteBuffer(type, buffer);
+            Object value = org.apache.iceberg.types.Conversions.fromByteBuffer(type, buffer.duplicate());
+            if (value instanceof CharSequence text) {
+                return text.toString();
+            }
+            return value instanceof Comparable<?> bound ? bound : null;
         } catch (Exception e) {
             return null;
         }

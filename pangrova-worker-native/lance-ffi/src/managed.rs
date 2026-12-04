@@ -12,30 +12,10 @@ use lance_table::format::{Index, Manifest};
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter};
 use object_store::{path::Path, ObjectStore as PhysicalStore, PutMode, PutOptions, PutPayload};
 
-use crate::canonical::pangrova::protocol::v2::{checksum::Algorithm, AcceptedSourceSnapshotRef};
+use crate::canonical::pangrova::protocol::v2::AcceptedSourceSnapshotRef;
 use crate::{sha256, AtomicCommitStore, StorageContext, MAX_MANIFEST_BYTES};
 
-pub(crate) fn validate(reference: &AcceptedSourceSnapshotRef, uri: &str, version: u64) -> Result<(), String> {
-    if reference.dataset_uri != uri || reference.version != version || version == 0
-        || reference.table_id.is_empty() || reference.table_generation == 0 || reference.tenant_id.is_empty()
-        || reference.catalog.is_none() || reference.accepted_origin_catalog_revision == 0
-        || reference.catalog.as_ref().is_some_and(|catalog| reference.accepted_origin_catalog_revision > catalog.catalog_revision)
-        || (!reference.exact_revision_scope_sha256.is_empty()
-            && (!reference.dataset_uri.starts_with("s3://") || reference.exact_revision_scope_sha256.len() != 32))
-        || reference.size_bytes == 0 || reference.size_bytes > MAX_MANIFEST_BYTES as u64
-        || !matches!(reference.naming_scheme.as_str(), "V1" | "V2")
-        || reference.membership_id.len() != 64
-        || !reference.membership_id.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        || !reference.manifest_relative_path.starts_with("_pangrova/prepared/")
-        || reference.manifest_relative_path != format!("_pangrova/prepared/{}.manifest", reference.membership_id)
-        || [&reference.manifest_sha256, &reference.physical_schema_sha256].iter().any(|value| {
-            !value.as_ref().is_some_and(|checksum| checksum.algorithm == Algorithm::Sha256 as i32 && checksum.digest.len() == 32)
-        })
-    {
-        return Err("Managed Dataset requires its exact accepted manifest membership".into());
-    }
-    Ok(())
-}
+pub(crate) use crate::managed_reference::validate;
 
 #[derive(Debug)]
 pub(crate) struct CatalogCommitHandler {

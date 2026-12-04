@@ -35,6 +35,31 @@ public final class CdcTaskPlanner {
 
     private CdcTaskPlanner() {}
 
+    /**
+     * Bounds one publication's staged task metadata independently of the per-partition offset policy.
+     * Each task keeps its existing resource grant and per-task range limit. Eight tasks is a
+     * conservative maximum for one commit; it is not an asserted throughput optimum.
+     */
+    public record BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter) {
+        private static final int MAX_TASKS_PER_PUBLICATION = 8;
+
+        public BatchWindow {
+            if (maxTasks <= 0 || maxTasks > MAX_TASKS_PER_PUBLICATION) {
+                throw new IllegalArgumentException("CDC publication task budget must be between 1 and 8");
+            }
+            Objects.requireNonNull(startAfter, "CDC publication continuation");
+        }
+
+        /**
+         * The standard bounded window, optionally starting after the last successfully published partition.
+         * @param startAfter local fairness hint
+         * @return bounded window
+         */
+        public static BatchWindow startingAfter(Optional<TopicPartitionOffset> startAfter) {
+            return new BatchWindow(MAX_TASKS_PER_PUBLICATION, startAfter);
+        }
+    }
+
     /** Builds tasks for one stream without committing offsets or publishing data. */
     public static CdcTaskPlan plan(
             StreamState stream,
@@ -44,6 +69,27 @@ public final class CdcTaskPlanner {
             long maxRecordsPerRange,
             long maxOffsetsPerPartitionPerBatch,
             int rangesPerTask,
+            TaskAttemptId baseAttempt,
+            SecurityContext security,
+            StageResourceGrant baseGrant,
+            long deadlineEpochMs,
+            String targetTableUuid,
+            long baseSnapshotId) {
+        return plan(stream, source, writePlan, committedOffsets, maxRecordsPerRange,
+                maxOffsetsPerPartitionPerBatch, rangesPerTask, BatchWindow.startingAfter(Optional.empty()),
+                baseAttempt, security, baseGrant, deadlineEpochMs, targetTableUuid, baseSnapshotId);
+    }
+
+    /** Builds one bounded publication from the original complete checkpoint and a local fairness hint. */
+    public static CdcTaskPlan plan(
+            StreamState stream,
+            SourceOffsets source,
+            CdcWriteAuthority.CdcWritePlan writePlan,
+            Map<TopicPartitionOffset, Long> committedOffsets,
+            long maxRecordsPerRange,
+            long maxOffsetsPerPartitionPerBatch,
+            int rangesPerTask,
+            BatchWindow window,
             TaskAttemptId baseAttempt,
             SecurityContext security,
             StageResourceGrant baseGrant,
@@ -60,30 +106,23 @@ public final class CdcTaskPlanner {
         Objects.requireNonNull(writePlan, "writePlan");
         Objects.requireNonNull(baseAttempt, "baseAttempt");
         Objects.requireNonNull(security, "security");
-        if (maxOffsetsPerPartitionPerBatch <= 0) {
-            throw new IllegalArgumentException("CDC batch offset bound must be positive");
+        Objects.requireNonNull(window, "window");
+        if (maxOffsetsPerPartitionPerBatch <= 0 || maxRecordsPerRange <= 0 || rangesPerTask <= 0) {
+            throw new IllegalArgumentException("CDC batch offset and range bounds must be positive");
         }
-        var observedEnds = source.endOffsets();
+        int remainingRanges = Math.multiplyExact(window.maxTasks(), rangesPerTask);
+        var partitions = inventory.partitions();
         long batchLimit = Math.min(maxOffsetsPerPartitionPerBatch, stream.batchOffsetsPerPartition());
         if (writePlan.outputHandle().requiresSingleCdcRange()) {
-            if (observedEnds.size() != 1) {
+            if (partitions.size() != 1) {
                 throw new UnsupportedOperationException("CDC mutation target requires a single source partition");
             }
             batchLimit = Math.min(maxRecordsPerRange, batchLimit);
         }
         source.requireCompleteCheckpoint(committedOffsets);
-        Map<TopicPartitionOffset, Long> starts = new HashMap<>();
-        Map<TopicPartitionOffset, Long> admittedEnds = new HashMap<>();
-        for (var observed : observedEnds.entrySet()) {
-            TopicPartitionOffset partition = observed.getKey();
-            long start = committedOffsets.get(partition);
-            long logEnd = observed.getValue();
-            if (logEnd > start) {
-                starts.put(partition, start);
-                admittedEnds.put(partition, start + Math.min(logEnd - start, batchLimit));
-            }
-        }
-        CdcRangeAllocator allocator = new CdcRangeAllocator(starts, admittedEnds, maxRecordsPerRange);
+        var admitted = selectWindow(partitions, committedOffsets, batchLimit, maxRecordsPerRange,
+                remainingRanges, window.startAfter());
+        CdcRangeAllocator allocator = new CdcRangeAllocator(admitted.starts(), admitted.ends(), maxRecordsPerRange);
         List<List<CdcTaskRange>> grouped = allocator.tasks(rangesPerTask);
         List<TaskRequest> tasks = new ArrayList<>(grouped.size());
         for (int index = 0; index < grouped.size(); index++) {
@@ -98,7 +137,73 @@ public final class CdcTaskPlanner {
                     deadlineEpochMs, stream, physicalSource, writePlan, grouped.get(index),
                     targetTableUuid, baseSnapshotId));
         }
-        return new CdcTaskPlan(stream, tasks, starts, admittedEnds, inventory);
+        if (tasks.size() > window.maxTasks()) {
+            throw new IllegalStateException("CDC plan exceeded its admitted task window");
+        }
+        return new CdcTaskPlan(stream, tasks, admitted.starts(), admitted.ends(), inventory, admitted.lastSelected());
+    }
+
+    private record AdmittedWindow(Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> ends,
+            Optional<TopicPartitionOffset> lastSelected) {
+        AdmittedWindow {
+            starts = Map.copyOf(starts);
+            ends = Map.copyOf(ends);
+        }
+    }
+
+    private static AdmittedWindow selectWindow(List<CdcSourceInventory.PartitionExtent> partitions,
+            Map<TopicPartitionOffset, Long> committedOffsets, long batchLimit, long maxRecordsPerRange,
+            int remainingRanges, Optional<TopicPartitionOffset> startAfter) {
+        Map<TopicPartitionOffset, Long> starts = new HashMap<>();
+        Map<TopicPartitionOffset, Long> admittedEnds = new HashMap<>();
+        Optional<TopicPartitionOffset> lastSelected = Optional.empty();
+        int partitionIndex = firstAfter(partitions, startAfter);
+        for (int visited = 0; visited < partitions.size() && remainingRanges > 0; visited++) {
+            var extent = partitions.get(partitionIndex);
+            partitionIndex = partitionIndex + 1 == partitions.size() ? 0 : partitionIndex + 1;
+            var partition = new TopicPartitionOffset(extent.topic(), extent.partition());
+            long start = committedOffsets.get(partition);
+            long width = Math.min(extent.endOffset() - start, batchLimit);
+            if (width == 0) {
+                continue;
+            }
+            // Count actual contiguous range descriptors, not a proxy for records or partitions.
+            // A partial final partition still begins at its original durable offset.
+            long ranges = 1L + (width - 1L) / maxRecordsPerRange;
+            if (ranges > remainingRanges) {
+                // The product is strictly below width in this branch.
+                width = Math.multiplyExact(maxRecordsPerRange, (long) remainingRanges);
+                ranges = remainingRanges;
+            }
+            starts.put(partition, start);
+            admittedEnds.put(partition, start + width);
+            remainingRanges -= Math.toIntExact(ranges);
+            lastSelected = Optional.of(partition);
+        }
+        return new AdmittedWindow(starts, admittedEnds, lastSelected);
+    }
+
+    private static int firstAfter(List<CdcSourceInventory.PartitionExtent> partitions,
+            Optional<TopicPartitionOffset> startAfter) {
+        if (startAfter.isEmpty()) {
+            return 0;
+        }
+        var cursor = startAfter.orElseThrow();
+        int low = 0;
+        int high = partitions.size();
+        // Same canonical topic/partition order as CdcSourceInventory and CdcRangeAllocator.
+        while (low < high) {
+            int middle = low + (high - low) / 2;
+            var extent = partitions.get(middle);
+            int topic = extent.topic().compareTo(cursor.topic());
+            boolean beforeOrEqual = topic < 0 || (topic == 0 && extent.partition() <= cursor.partition());
+            if (beforeOrEqual) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low == partitions.size() ? 0 : low;
     }
 
     /** One positive immutable provider observation; numeric ends are derived, never a second authority. */
@@ -171,22 +276,27 @@ public final class CdcTaskPlanner {
         private final long streamEpoch;
         private final CdcSourceCommitIdentity source;
         private final CdcSourceInventory exactInventory;
+        private final Optional<TopicPartitionOffset> nextStartAfter;
 
         private CdcTaskPlan(StreamState stream, List<TaskRequest> tasks,
                 Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> admittedEnds,
-                CdcSourceInventory exactInventory) {
+                CdcSourceInventory exactInventory, Optional<TopicPartitionOffset> nextStartAfter) {
+            this.nextStartAfter = Objects.requireNonNull(nextStartAfter, "window continuation");
             this.tasks = List.copyOf(tasks);
             this.tenantId = stream.tenantId();
             this.sourceFormat = stream.sourceFormat();
             this.exactInventory = Objects.requireNonNull(exactInventory, "exactInventory");
             this.streamEpoch = stream.epoch();
             if (tasks.isEmpty()) {
-                if (!starts.isEmpty() || !admittedEnds.isEmpty()) {
+                if (!starts.isEmpty() || !admittedEnds.isEmpty() || nextStartAfter.isPresent()) {
                     throw new IllegalStateException("Empty CDC plan does not cover its admitted intervals");
                 }
                 this.source = null;
                 this.endOffsets = Map.of();
             } else {
+                if (nextStartAfter.filter(starts::containsKey).isEmpty()) {
+                    throw new IllegalStateException("CDC window continuation has no admitted partition");
+                }
                 this.source = sourceFromTasks(stream, this.tasks, exactInventory.physicalSource());
                 this.endOffsets = Map.copyOf(exactCoverage(source, starts, admittedEnds));
             }
@@ -194,6 +304,12 @@ public final class CdcTaskPlanner {
 
         public List<TaskRequest> tasks() { return tasks; }
         public Map<TopicPartitionOffset, Long> endOffsets() { return endOffsets; }
+
+        /**
+         * Local fairness hint, retained only after the original publication and acknowledgement succeed.
+         * @return last admitted partition in the rotation, or empty for an idle plan
+         */
+        public Optional<TopicPartitionOffset> nextStartAfter() { return nextStartAfter; }
 
         /** The checkpoint ID is stable across maintenance-owner revisions; neither is inferred from the other. */
         public CdcSourceCommitIdentity sourceIdentity(StreamState stream) {

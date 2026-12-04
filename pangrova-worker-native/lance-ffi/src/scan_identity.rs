@@ -76,5 +76,5 @@ pub(crate) fn materialize(
     Ok(result)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(pangrova_sdk_modern_storage)))]
 mod tests;

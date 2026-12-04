@@ -5,7 +5,6 @@
 //! runtime knowledge. All Arrow data crosses the boundary as ArrowArray +
 //! ArrowSchema structs (zero-copy when possible).
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
@@ -14,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::error::ArrowError;
@@ -34,14 +32,24 @@ use object_store::{path::Path, Error as ObjectStoreError, PutMode, PutOptions, P
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
+#[macro_use]
+mod ffi_guard;
 mod managed;
+mod managed_reference;
+use managed_reference::{remaining_commit_time, MAX_MANIFEST_BYTES};
 mod control_metadata;
 mod blob_contract;
 mod preparation;
 mod cleanup;
 mod physical;
 mod physical_schema;
+mod physical_write_metrics;
+mod physical_write_plan;
+mod write_identity;
+use storage::AtomicCommitStore;
+use write_identity::{hex_digest, parse_required_string, parse_task_attempt};
 mod scan;
+mod fragment_page;
 mod scan_identity;
 mod reader_output;
 mod storage;
@@ -67,22 +75,13 @@ const SHA256_DIGEST_SIZE: usize = 32;
 const MAX_TRANSACTION_SIDECAR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INLINE_FRAGMENT_BYTES: usize = 64 * 1024;
 const MAX_AGGREGATE_TRANSACTION_BYTES: usize = 256 * 1024 * 1024;
-const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 
-macro_rules! ffi_guard {
-    ($operation:literal, $failure_value:expr, $body:block) => {{
-        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)) {
-            Ok(value) => value,
-            Err(payload) => {
-                $crate::set_last_error(&$crate::panic_message($operation, payload));
-                $failure_value
-            }
-        }
-    }};
-}
 
 mod physical_payload;
 mod artifact_storage_ffi;
+mod source_version_ffi;
+mod exact_range_policy;
+mod exact_s3_transport;
 mod exact_version_range;
 mod physical_stage;
 mod physical_stage_legacy;
@@ -100,39 +99,6 @@ macro_rules! require_storage {
             }
         }
     };
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AtomicCommitStore {
-    Local,
-    S3ConditionalPut,
-}
-
-impl AtomicCommitStore {
-    fn for_uri(uri: &str) -> Result<Self, String> {
-        if !uri.contains("://") || uri.starts_with("file://") {
-            return Ok(Self::Local);
-        }
-        if uri.starts_with("s3://") {
-            return Ok(Self::S3ConditionalPut);
-        }
-        Err(format!(
-            "Lance atomic manifest commit is not configured for URI scheme: {uri}"
-        ))
-    }
-
-    fn store_params(self) -> ObjectStoreParams {
-        let mut params = ObjectStoreParams::default();
-        if self == Self::S3ConditionalPut {
-            params.storage_options = Some(HashMap::from([(
-                "aws_conditional_put".to_owned(),
-                "etag".to_owned(),
-            )]));
-        }
-        params
-    }
-
-
 }
 
 async fn verify_conditional_create(
@@ -218,29 +184,6 @@ impl LanceWriteOperation {
     }
 }
 
-impl CanonicalTaskAttemptId {
-    fn validate(&self) -> Result<(), String> {
-        let owner = self
-            .execution_owner
-            .as_ref()
-            .ok_or_else(|| "task_attempt.execution_owner must be present".to_owned())?;
-        if self.query_or_job_id.trim().is_empty()
-            || self.task_id.trim().is_empty()
-            || self.stage_id < 0
-            || self.partition_id < 0
-            || self.plan_epoch == 0
-            || self.fencing_token == 0
-            || self.control_epoch == 0
-            || owner.owner_id.trim().is_empty()
-            || owner.owner_incarnation.trim().is_empty()
-            || owner.fencing_token == 0
-        {
-            return Err("task_attempt is incomplete or unfenced".to_owned());
-        }
-        Ok(())
-    }
-}
-
 /// Owned byte buffer crossing the C ABI. Release with lance_ffi_buffer_free.
 #[repr(C)]
 pub struct LanceCBuffer {
@@ -252,6 +195,10 @@ pub struct LanceCBuffer {
 /// Immutable scoped storage authority decoded from the canonical Worker-local contract.
 pub struct LanceCStorage {
     context: StorageContext,
+}
+
+impl LanceCStorage {
+    pub(crate) fn context(&self) -> &StorageContext { &self.context }
 }
 
 #[no_mangle]
@@ -684,25 +631,6 @@ fn join_writer(writer: &mut LanceCWriter) -> Result<Option<Transaction>, String>
     }
 }
 
-fn parse_required_string(
-    value: *const c_char,
-    name: &str,
-    max_len: usize,
-) -> Result<String, String> {
-    if value.is_null() {
-        return Err(format!("{name} must not be NULL"));
-    }
-    let value = unsafe { CStr::from_ptr(value) }
-        .to_str()
-        .map_err(|error| format!("invalid UTF-8 in {name}: {error}"))?;
-    if value.trim().is_empty() {
-        return Err(format!("{name} must not be blank"));
-    }
-    if value.len() > max_len {
-        return Err(format!("{name} exceeds {max_len} bytes"));
-    }
-    Ok(value.to_owned())
-}
 
 fn parse_sha256(
     value: *const u8,
@@ -719,15 +647,6 @@ fn parse_sha256(
     Ok(digest)
 }
 
-fn parse_task_attempt(value: *const u8, len: usize) -> Result<CanonicalTaskAttemptId, String> {
-    if value.is_null() || len == 0 || len > 64 * 1024 {
-        return Err("task_attempt must contain 1..65536 protobuf bytes".to_owned());
-    }
-    let attempt = CanonicalTaskAttemptId::decode(unsafe { slice::from_raw_parts(value, len) })
-        .map_err(|error| format!("invalid canonical TaskAttemptId protobuf: {error}"))?;
-    attempt.validate()?;
-    Ok(attempt)
-}
 
 fn sha256(value: &[u8]) -> Vec<u8> {
     Sha256::digest(value).to_vec()
@@ -753,16 +672,6 @@ fn decode_transaction(bytes: &[u8]) -> Result<Transaction, String> {
     Transaction::try_from(message).map_err(|error| format!("invalid Lance transaction: {error}"))
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
-}
-
 fn operation_fragments(operation: &Operation) -> Result<&[lance_table::format::Fragment], String> {
     match operation {
         Operation::Append { fragments } | Operation::Overwrite { fragments, .. } => Ok(fragments),
@@ -785,19 +694,6 @@ fn transaction_row_count(transaction: &Transaction) -> Result<u64, String> {
         })
 }
 
-fn remaining_commit_time(deadline_epoch_ms: u64) -> Result<Duration, String> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("invalid system clock: {error}"))?
-        .as_millis();
-    let remaining = u128::from(deadline_epoch_ms)
-        .checked_sub(now)
-        .filter(|value| *value > 0)
-        .ok_or_else(|| "Lance publication deadline expired".to_owned())?;
-    Ok(Duration::from_millis(u64::try_from(remaining).map_err(
-        |_| "Lance publication deadline exceeds supported range",
-    )?))
-}
 
 struct ValidatedFragmentReference {
     fragment: LanceWriteFragment,
@@ -906,16 +802,6 @@ fn set_last_error(msg: &str) {
     });
 }
 
-fn panic_message(operation: &str, payload: Box<dyn std::any::Any + Send>) -> String {
-    let detail = if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic".to_owned()
-    };
-    format!("Lance C FFI {operation} panicked: {detail}")
-}
 
 /// Retrieve the last error message. Returns NULL if no error.
 /// The returned pointer is valid until the next FFI call on the same thread.
@@ -952,6 +838,10 @@ fn new_runtime() -> Arc<Runtime> {
             .build()
             .expect("failed to create tokio runtime for Lance C FFI"),
     )
+}
+
+fn physical_writer_runtime() -> Result<Arc<Runtime>, String> {
+    Ok(get_or_create_runtime())
 }
 
 fn get_or_create_runtime() -> Arc<Runtime> {
@@ -1063,6 +953,10 @@ pub extern "C" fn lance_ffi_reader_open(
                 }
             }
             Some(ReadUnit::ScanPartition(partition)) => {
+                if partition.exact_read_receipts.is_some() {
+                    set_last_error("Modern exact read receipts require the qualified modern reader");
+                    return ptr::null_mut();
+                }
                 if physical_file_size != 0 {
                     set_last_error("Dataset manifest partition is not a physical file byte range");
                     return ptr::null_mut();
@@ -1951,6 +1845,7 @@ mod tests {
         GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOpts,
         PutResult,
     };
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     struct TempDataset(PathBuf);

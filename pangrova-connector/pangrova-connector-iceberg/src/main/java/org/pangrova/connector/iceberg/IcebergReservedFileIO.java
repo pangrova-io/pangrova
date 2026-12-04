@@ -52,6 +52,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     private final transient IcebergExactObjectScope objects;
     private final transient IcebergOriginalObjectTransfer.Upload writer;
     private final transient CatalogObjectMembership.Scope scope;
+    private final transient CatalogWriteObjectReservation.Plan boundPlan;
     private final transient Path spool;
     private final transient long fileLimit;
     private final transient long spoolLimit;
@@ -109,7 +110,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
         }
-        return open(plan.executionId(), plan.scope(), location, owner, ledger, spool, limits, admitted);
+        return open(plan.executionId(), plan.scope(), location, owner, ledger, spool, limits, admitted, plan);
     }
 
     /** Reverify a durable original ACK after restart; the dedicated provider is always closed. No physical PUT. */
@@ -132,11 +133,18 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
     static IcebergReservedFileIO open(String execution, CatalogObjectMembership.Scope scope, ObjectLocation location,
             ObjectStoreAccessorProvider owner, IcebergReservedObjectWriter.Ledger ledger, Path spool, Limits limits,
             Map<String, CatalogObjectMembership.Receipt> admitted) {
+        return open(execution, scope, location, owner, ledger, spool, limits, admitted, null);
+    }
+
+    private static IcebergReservedFileIO open(String execution, CatalogObjectMembership.Scope scope,
+            ObjectLocation location, ObjectStoreAccessorProvider owner, IcebergReservedObjectWriter.Ledger ledger,
+            Path spool, Limits limits, Map<String, CatalogObjectMembership.Receipt> admitted,
+            CatalogWriteObjectReservation.Plan boundPlan) {
         Objects.requireNonNull(owner);
         try {
             return new IcebergReservedFileIO(scope, location, owner,
                     (objects, accessor) -> new IcebergReservedObjectWriter(
-                            execution, scope, objects, location, accessor, ledger), spool, limits, admitted);
+                            execution, scope, objects, location, accessor, ledger), spool, limits, admitted, boundPlan);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -155,7 +163,7 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
             return new IcebergReservedFileIO(allocation.scope(), location, owner,
                     (objects, accessor) -> new IcebergIssuedObjectWriter(allocation,
                             new IcebergOriginalObjectTransfer(allocation.scope(), objects, location, accessor)),
-                    spool, limits, Map.of());
+                    spool, limits, Map.of(), null);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -169,8 +177,9 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
 
     private IcebergReservedFileIO(CatalogObjectMembership.Scope scope,
             ObjectLocation location, ObjectStoreAccessorProvider owner, OutputWriter storage, Path spool, Limits limits,
-            Map<String, CatalogObjectMembership.Receipt> admitted) {
+            Map<String, CatalogObjectMembership.Receipt> admitted, CatalogWriteObjectReservation.Plan boundPlan) {
         this.scope = Objects.requireNonNull(scope);
+        this.boundPlan = boundPlan;
         this.location = Objects.requireNonNull(location);
         this.owner = owner;
         objects = new IcebergExactObjectScope(scope.tableRoot(), location, owner);
@@ -373,12 +382,21 @@ public final class IcebergReservedFileIO implements IcebergOriginalFileIO, Icebe
 
     synchronized boolean belongsTo(CatalogWriteObjectReservation.Plan plan) {
         requireOpen();
-        return writer instanceof IcebergReservedObjectWriter reserved && reserved.belongsTo(plan);
+        return writer instanceof IcebergReservedObjectWriter reserved && reserved.belongsTo(plan)
+                && (boundPlan == null || boundPlan.equals(plan));
     }
 
     synchronized boolean hasVerified(String uri) {
         requireOpen();
         return members.containsKey(uri);
+    }
+
+    /** Original accepted receipts must be present verbatim; a replay may also contain its own stage receipts. */
+    synchronized void requireRetainedMembers(Map<String, CatalogObjectMembership.Receipt> original) {
+        requireOpen();
+        if (!members.entrySet().containsAll(original.entrySet())) {
+            throw new IllegalArgumentException("Iceberg stage differs from the original retained receipts");
+        }
     }
 
     /** A verified inventory, not an accepted catalog pointer or format closure. */

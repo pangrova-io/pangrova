@@ -624,7 +624,8 @@ public final class TrainingDatasetStatementService {
     }
 
     /** Server-authored ordinary snapshot read, not an ordered split/range cursor. */
-    record SnapshotRead(Version version, QuerySession session, String sql, Intent intent) {}
+    record SnapshotRead(Version version, QuerySession session, String sql, Intent intent, AuthorizedRelation relation,
+            List<SourceHoldStatus> members, Consumer<DatasetSourceHold> validateOwner) {}
 
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
         var candidate = requireOwner(key, caller);
@@ -649,10 +650,11 @@ public final class TrainingDatasetStatementService {
                                 : snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
+        var validateOwner = retention.ownerValidator(version, members);
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
-                retention.ownerValidator(version, members));
+                validateOwner);
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
-                compiled.definition().query(), intent);
+                compiled.definition().query(), intent, compiled.relation(), members, validateOwner);
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

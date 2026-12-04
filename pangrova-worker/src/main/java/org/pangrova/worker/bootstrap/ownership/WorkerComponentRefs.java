@@ -344,6 +344,15 @@ public final class WorkerComponentRefs {
     // Task 148: shared MemoryArbitrator so NativeMemoryCoordinator and
     // WorkerResourceBootstrap use a single unified memory budget.
     private org.pangrova.worker.resource.memory.MemoryArbitrator memoryArbitrator;
+    private org.pangrova.worker.memory.AllocationListener nativeAllocationListener;
+
+    public org.pangrova.worker.memory.AllocationListener nativeAllocationListener() {
+        return nativeAllocationListener;
+    }
+
+    public void setNativeAllocationListener(org.pangrova.worker.memory.AllocationListener listener) {
+        this.nativeAllocationListener = listener;
+    }
 
     public org.pangrova.worker.resource.memory.MemoryArbitrator memoryArbitrator() {
         return memoryArbitrator;

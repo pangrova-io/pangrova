@@ -302,8 +302,8 @@ public final class MaterializationService {
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
-        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), definition,
-                header.definer(), definition.definerGroups(), definition.sessionProperties());
+        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), command.mode(),
+                definition, header.definer(), definition.definerGroups(), definition.sessionProperties());
         resolutionPolicy.requireConfiguration(command.mode(), strategy, planned.supportedRefreshKinds());
         return attemptExecutor.execute(header, definition, planned,
                 command.requester(), definition.sessionProperties(), command.commandId(), intent,
@@ -378,8 +378,8 @@ public final class MaterializationService {
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
-        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), definition,
-                definition.definer(), definition.definerGroups(), definition.sessionProperties());
+        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), header.refreshMode(),
+                definition, definition.definer(), definition.definerGroups(), definition.sessionProperties());
         ports.authorizer().requireManage(command.object(), command.requester(),
                 MaterializationAction.ALTER);
         ports.authorizer().requireCreate(
@@ -420,8 +420,8 @@ public final class MaterializationService {
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
-        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), definition,
-                header.definer(), definition.definerGroups(), definition.sessionProperties());
+        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), header.refreshMode(),
+                definition, header.definer(), definition.definerGroups(), definition.sessionProperties());
         RefreshResolution resolution = resolutionPolicy.resolve(header, planned, published);
         return attemptExecutor.execute(header, definition, planned, command.requester(),
                 definition.sessionProperties(), command.commandId(), intent, command.trigger(),
@@ -453,7 +453,7 @@ public final class MaterializationService {
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
         PlannedDefinition planned = ports.planner().plan(new PlanningRequest(
-                command.object(), header.kind(), command.definitionSql(), header.definer(),
+                command.object(), header.kind(), header.refreshMode(), command.definitionSql(), header.definer(),
                 current.definerGroups(), nextRevision, command.sessionProperties()));
         Instant now = ports.clock().now();
         DefinitionRevision definition = new DefinitionRevision(
@@ -526,8 +526,8 @@ public final class MaterializationService {
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
-        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), definition,
-                definition.definer(), definition.definerGroups(), definition.sessionProperties());
+        PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), header.refreshMode(),
+                definition, definition.definer(), definition.definerGroups(), definition.sessionProperties());
         ports.authorizer().requireCreate(
                 command.object(), header.kind(), command.requester(), planned.sources());
         return attemptExecutor.execute(header, definition, planned, command.requester(),

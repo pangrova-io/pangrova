@@ -160,6 +160,17 @@ public interface SourceProvider {
                 "Connector cannot describe an exact materialization endpoint");
     }
 
+    /**
+     * Describes an original retained FULL endpoint only when this selected table supports both
+     * exact acquisition and its corresponding durable release. Empty means the connector has
+     * not qualified this cohort; the existing ordinary materialization path remains separate.
+     * A failure to describe an admitted endpoint is not an invitation to downgrade it.
+     */
+    default java.util.Optional<SourceSnapshotRef> describeOriginalRetainedFull(SourceRef source, String tenant,
+            ConnectorReadSelection selected, String policyFingerprint) {
+        return java.util.Optional.empty();
+    }
+
     /** Recognizes an exact retained read token without interpreting or reopening legacy numeric tokens. */
     default boolean recognizesExactReadToken(SourceSnapshotRef snapshot) { return false; }
 

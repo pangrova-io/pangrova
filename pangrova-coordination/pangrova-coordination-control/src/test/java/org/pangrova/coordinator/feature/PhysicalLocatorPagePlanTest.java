@@ -28,7 +28,7 @@ class PhysicalLocatorPagePlanTest {
         while (!cursor.hasRead()) cursor = cursor.hasProject() ? cursor.getProject().getInput()
                 : cursor.getFilter().getInput();
         source.addAll(cursor.getRead().getNamedTable().getNamesList());
-        var page = Plan.parseFrom(PhysicalLocatorPagePlan.create(original.toByteArray(), source, 17, 3));
+        var page = Plan.parseFrom(new PhysicalLocatorPagePlan(original.toByteArray(), source).page(17, 3));
         var root = page.getRelations(0).getRoot();
         assertThat(root.getNamesList()).containsExactly(BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN,
                 "body");
@@ -53,9 +53,9 @@ class PhysicalLocatorPagePlanTest {
         var layout = SubstraitRelationLayout.describe(root.getInput()).outputSchema();
         assertThat(layout.getStruct().getTypes(0).hasI64()).isTrue();
         assertThat(layout.getNamesCount()).isEqualTo(2);
-        assertThatThrownBy(() -> PhysicalLocatorPagePlan.create(original.toByteArray(), source, -2, 3))
+        assertThatThrownBy(() -> new PhysicalLocatorPagePlan(original.toByteArray(), source).page(-2, 3))
                 .hasMessageContaining("bounds");
-        assertThatThrownBy(() -> PhysicalLocatorPagePlan.create(original.toByteArray(), source, -1, 65_536))
+        assertThatThrownBy(() -> new PhysicalLocatorPagePlan(original.toByteArray(), source).page(-1, 65_536))
                 .hasMessageContaining("bounds");
     }
 

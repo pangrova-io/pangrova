@@ -390,6 +390,12 @@
             <classifier>tests</classifier>
             <scope>test</scope>
         </dependency>
+        <!-- Official row, file path and position oracle for retained snapshot paging. -->
+        <dependency>
+            <groupId>org.apache.iceberg</groupId>
+            <artifactId>iceberg-data</artifactId>
+            <scope>test</scope>
+        </dependency>
         <!-- Independent official Lance SDK oracle for historical cross-format metadata planning (matches connector tests). -->
         <dependency><groupId>com.lancedb</groupId><artifactId>lance-core</artifactId><version>0.39.0</version><scope>test</scope></dependency>
         <!-- Actual JNI lifecycle fixtures have a separate, non-production package owner. -->

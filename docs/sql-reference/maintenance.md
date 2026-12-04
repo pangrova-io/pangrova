@@ -91,6 +91,24 @@ writer that commits in between aborts the run.
 COMPACT prod.analytics.events;
 ```
 
+For ordinary Iceberg tables, COMPACT streams surviving rows from unsorted,
+same-partition, whole Parquet files into rolling output files. Position deletes
+are applied per input file; when several Iceberg v3 deletion vectors share a
+Puffin object, only the byte range for that input file is read. This path does
+not buffer all surviving rows in the rewrite group. If a table has evolved
+its partition specification, files from different specifications are streamed
+separately and written under their original partition specification. Output
+uses the Iceberg table's Parquet writer properties. Ordinary COMPACT allocates
+replacement files through the table's Iceberg location provider, which applies
+the configured data location (`write.data.path`) and the output file's partition
+specification.
+The Iceberg table property
+`write.target-file-size-bytes` (default 512 MiB) sets the target for both
+file selection and output rolling; it is not a hard Parquet file-size limit.
+Sorted ordinary rewrites use Iceberg's declared transformations, null ordering,
+and sort-order metadata. Sorting currently retains a rewrite group's rows in
+memory; receipt-backed catalog publication has separate limits.
+
 For ordinary Paimon SDK tables, a controlled compaction reports the snapshot
 created by its own commit, not the table's latest snapshot. A busy table may
 advance before the result is observed. Pangrova checks at most 64 recent

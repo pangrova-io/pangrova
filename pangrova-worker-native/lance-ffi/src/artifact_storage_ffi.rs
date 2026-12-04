@@ -5,25 +5,23 @@ use super::{get_or_create_runtime, into_c_buffer, scoped_storage, set_last_error
 use crate::physical_payload::{NativePayload, OwnedPayload};
 use object_store::{ObjectStore, PutMode, PutOptions};
 use sha2::{Digest, Sha256};
-use std::{ffi::CStr, os::raw::c_char, ptr, sync::Arc};
+use std::{os::raw::c_char, ptr, sync::Arc};
 use tokio::runtime::Runtime;
 
 const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
 use crate::exact_version_range::{ExactStatFailure, ExactVersionReader, MAX_RANGE_BYTES,
     MAX_STAT_ETAG_BYTES, MAX_STAT_VERSION_BYTES};
+use crate::source_version_ffi::{text, valid_version};
+#[cfg(test)]
 use crate::canonical::pangrova::protocol::v2::{CatalogExecutionBinding, checksum::Algorithm};
+#[cfg(test)]
 use prost::Message;
+#[cfg(test)]
 use crate::storage::PublishedFormat;
+#[cfg(test)]
+use crate::source_version_ffi::{lance_ffi_source_version_reader_open,
+    lance_ffi_iceberg_source_version_reader_open, lance_ffi_paimon_source_version_reader_open};
 
-fn valid_version(version: &str) -> bool {
-    !version.trim().is_empty() && version != "null" && version.len() <= 1024 && !version.chars().any(char::is_control)
-}
-
-// C strings are borrowed only for this synchronous, joined operation.
-unsafe fn text<'a>(value: *const c_char) -> Result<&'a str, String> {
-    if value.is_null() { return Err("Missing scoped artifact I/O parameter".into()); }
-    CStr::from_ptr(value).to_str().map_err(|_| "Invalid artifact I/O UTF-8".into())
-}
 
 #[no_mangle]
 pub extern "C" fn lance_ffi_artifact_put_versioned(
@@ -104,79 +102,12 @@ pub struct LanceCVersionReader {
     reader: ExactVersionReader,
     runtime: Arc<Runtime>,
 }
-
-#[no_mangle]
-pub extern "C" fn lance_ffi_source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char,
-) -> *mut LanceCVersionReader {
-    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant, None)
+impl LanceCVersionReader {
+    pub(crate) fn from_exact(reader: ExactVersionReader, runtime: Arc<Runtime>) -> Self {
+        Self { reader, runtime }
+    }
 }
 
-#[no_mangle]
-pub extern "C" fn lance_ffi_iceberg_source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char, table_root: *const c_char,
-) -> *mut LanceCVersionReader {
-    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant,
-        Some((PublishedFormat::Iceberg, table_root)))
-}
-
-#[no_mangle]
-pub extern "C" fn lance_ffi_paimon_source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char, table_root: *const c_char,
-) -> *mut LanceCVersionReader {
-    source_version_reader_open(storage, uri, version, object_size, scope, catalog, catalog_len, tenant,
-        Some((PublishedFormat::Paimon, table_root)))
-}
-
-fn source_version_reader_open(
-    storage: *const LanceCStorage, uri: *const c_char, version: *const c_char,
-    object_size: u64, scope: *const u8, catalog: *const u8, catalog_len: usize,
-    tenant: *const c_char, publication: Option<(PublishedFormat, *const c_char)>,
-) -> *mut LanceCVersionReader {
-    ffi_guard!("source_version_reader_open", ptr::null_mut(), {
-        let result = (|| -> Result<LanceCVersionReader, String> {
-            if scope.is_null() || catalog.is_null() || catalog_len == 0 || catalog_len > 64 * 1024
-                || object_size == 0 || object_size > i64::MAX as u64 {
-                return Err("Missing exact source object authority".into());
-            }
-            let uri = unsafe { text(uri)? };
-            let version = unsafe { text(version)? };
-            let tenant = unsafe { text(tenant)? };
-            let catalog = CatalogExecutionBinding::decode(unsafe {
-                std::slice::from_raw_parts(catalog, catalog_len)
-            }).map_err(|_| "Malformed original source deployment")?;
-            let connector = publication.map_or("iceberg", |(format, _)| format.connector());
-            if catalog.connector_provider != connector || catalog.catalog_name.trim().is_empty()
-                || catalog.catalog_incarnation_id.trim().is_empty() || catalog.catalog_revision == 0
-                || catalog.catalog_revision > i64::MAX as u64
-                || catalog.configuration_fingerprint.as_ref().is_none_or(|fingerprint|
-                    fingerprint.algorithm != Algorithm::Sha256 as i32 || fingerprint.digest.len() != 32) {
-                return Err("Exact source requires its original catalog deployment".into());
-            }
-            let scoped = scoped_storage(storage, uri, Some(tenant))?;
-            scoped.require_binding(&catalog, tenant)?;
-            let table_root = publication.map(|(format, ptr)| unsafe { text(ptr) }.map(|root| (format, root))).transpose()?;
-            scoped.require_file_revision_scope(uri, unsafe { std::slice::from_raw_parts(scope, 32) }, table_root)?;
-            if !valid_version(version) || version.contains(' ') {
-                return Err("Ordinary source lacks its exact original version".into());
-            }
-            // SDK route/credential resolution only; no HEAD or network read.
-            let runtime = get_or_create_runtime();
-            let reader = runtime.block_on(scoped.open_exact_version_reader(uri, version, object_size))?;
-            Ok(LanceCVersionReader { reader, runtime })
-        })();
-        match result {
-            Ok(reader) => Box::into_raw(Box::new(reader)),
-            Err(error) => { set_last_error(&error); ptr::null_mut() }
-        }
-    })
-}
 
 #[no_mangle]
 pub extern "C" fn lance_ffi_version_reader_read(

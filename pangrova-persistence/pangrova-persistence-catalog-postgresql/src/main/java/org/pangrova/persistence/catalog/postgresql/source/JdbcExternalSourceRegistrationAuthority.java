@@ -22,6 +22,18 @@ final class JdbcExternalSourceRegistrationAuthority {
     }
 
     void register(Connection connection, ExternalSourceRegistration registration) throws SQLException {
+        if (registration.datasetUri().startsWith("oss://")) {
+            throw new UnsupportedOperationException("External OSS registration requires verified original evidence");
+        }
+        registerScoped(connection, registration);
+    }
+
+    /** OSS is admitted only by the atomic evidence owner after bounded original-version verification. */
+    void registerObserved(Connection connection, ExternalSourceRegistration registration) throws SQLException {
+        registerScoped(connection, registration);
+    }
+
+    private void registerScoped(Connection connection, ExternalSourceRegistration registration) throws SQLException {
         JdbcSourceNamespace.requireCurrentExternal(connection, deployment, registration.datasetUri());
         if (lockExternalRegistrationId(connection, registration, false)) {
             throw new IllegalStateException("External registration ID has already been released");

@@ -175,6 +175,7 @@ class EmptyMaterializationSourceSdkIntegrationTest {
 
     private static PlanningRequest request(MaterializationKind kind) {
         return new PlanningRequest(new MaterializationId(TENANT, QualifiedName.parse("lake.db.derived")), kind,
+                org.pangrova.materialization.api.enums.RefreshMode.FULL,
                 SQL, new Principal(READER.principal()), 1, PROPERTIES);
     }
 

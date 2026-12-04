@@ -22,7 +22,16 @@ import java.util.UUID;
 public final class JdbcIcebergRetainedSnapshots {
     private JdbcIcebergRetainedSnapshots() {}
 
+    record Selection(SourceCatalogDeclaration declaration, IcebergCatalogPublication.Retained retained) {
+        RetainedIcebergSnapshot forRead() { return retained.forRead(declaration); }
+    }
+
     static Optional<RetainedIcebergSnapshot> select(Connection c, SourceCatalogDeployment deployment,
+            SourceTableKey key, OptionalLong selected) throws SQLException {
+        return selectRetained(c, deployment, key, selected).map(Selection::forRead);
+    }
+
+    static Optional<Selection> selectRetained(Connection c, SourceCatalogDeployment deployment,
             SourceTableKey key, OptionalLong selected) throws SQLException {
         JdbcCatalogWriteGuard.requireCatalog(c, key.tenant(), deployment);
         var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, deployment);
@@ -76,7 +85,7 @@ public final class JdbcIcebergRetainedSnapshots {
             }
         }
         var result = load(c, declaration, key.tenant(), controlTable, tableUuid, selected.orElse(head));
-        return Optional.of(result.forRead(declaration));
+        return Optional.of(new Selection(declaration, result));
     }
 
     static boolean lockForRewrite(Connection c, SourceCatalogDeployment deployment, SourceTableKey key)
@@ -170,12 +179,12 @@ public final class JdbcIcebergRetainedSnapshots {
         }
         JdbcWriteCommitObjectAuthority.requireManagedTable(c, plan);
         var accepted = JdbcIcebergCatalogPublication.accepted(c, plan.fingerprint());
-        if (accepted == null || accepted.outcome().publishedVersion() != snapshot) {
+        if (accepted == null || accepted.snapshot() != snapshot) {
             throw new IllegalStateException("Iceberg snapshot has no matching committed publication receipt");
         }
         var inventory = new JdbcIcebergCatalogPublication.Inventory(plan);
         JdbcIcebergCatalogPublication.loadRetained(c, plan, accepted, inventory);
         return new IcebergCatalogPublication.Retained(plan, accepted.uri(), snapshot, accepted.sequence(),
-                java.util.HexFormat.of().formatHex(accepted.outcome().manifestSha256()), inventory.receipts());
+                accepted.membershipDigest(), inventory.receipts());
     }
 }

@@ -31,13 +31,9 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.types.Conversions;
-import org.apache.iceberg.types.Type;
-import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -268,7 +264,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
                 }
                 long liveRowCount = IcebergFileStatisticsReader.liveRowCount(table, task);
                 List<FileColumnStatistics> colStats =
-                        extractColumnStatistics(dataFile, schema, liveRowCount);
+                        IcebergFileStatisticsReader.extractColumnStatistics(dataFile, schema, Map.of(), liveRowCount);
                 result.add(new DataFileStatistics(
                         filePath,
                         String.valueOf(snapshot.snapshotId()),
@@ -280,56 +276,4 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
         return result;
     }
 
-    private static List<FileColumnStatistics> extractColumnStatistics(
-            DataFile dataFile, Schema schema, long liveRowCount) {
-        Map<Integer, ByteBuffer> lowerBounds = dataFile.lowerBounds();
-        Map<Integer, ByteBuffer> upperBounds = dataFile.upperBounds();
-        Map<Integer, Long> nullCounts = dataFile.nullValueCounts();
-        List<FileColumnStatistics> stats = new ArrayList<>();
-
-        if (lowerBounds == null || upperBounds == null) {
-            return stats;
-        }
-
-        for (Types.NestedField field : schema.columns()) {
-            FileColumnStatistics columnStats = buildColumnStatistics(
-                    field, lowerBounds, upperBounds, nullCounts, liveRowCount);
-            if (columnStats != null) {
-                stats.add(columnStats);
-            }
-        }
-        return stats;
-    }
-
-    private static FileColumnStatistics buildColumnStatistics(
-            Types.NestedField field,
-            Map<Integer, ByteBuffer> lowerBounds,
-            Map<Integer, ByteBuffer> upperBounds,
-            Map<Integer, Long> nullCounts,
-            long liveRowCount) {
-        int fieldId = field.fieldId();
-        ByteBuffer lowerBuf = lowerBounds.get(fieldId);
-        ByteBuffer upperBuf = upperBounds.get(fieldId);
-        if (lowerBuf == null || upperBuf == null) {
-            return null;
-        }
-        Comparable<?> minVal = convertBound(field.type(), lowerBuf);
-        Comparable<?> maxVal = convertBound(field.type(), upperBuf);
-        if (minVal == null || maxVal == null) {
-            return null;
-        }
-        long nullCount = nullCounts != null && nullCounts.containsKey(fieldId)
-                ? nullCounts.get(fieldId) : 0L;
-        return new FileColumnStatistics(
-                field.name(), minVal, maxVal, nullCount,
-                liveRowCount, 0L, 0L);
-    }
-
-    private static Comparable<?> convertBound(Type type, ByteBuffer buffer) {
-        try {
-            return (Comparable<?>) Conversions.fromByteBuffer(type, buffer);
-        } catch (Exception e) {
-            return null;
-        }
-    }
 }

@@ -207,6 +207,24 @@ before returning a candidate checkpoint (memory is at most one bounded page
 plus a bounded incoming Flight batch); the application still owns committing
 that checkpoint. A crash before consumer commit safely replays the page.
 
+The internal page planner consumes the original retained file descriptor. Its
+in-process position is the split plan digest, a member index in the committed
+order, and the last confirmed physical row position within that member. For
+example, a full page ending at position 17 resumes on the same file with
+`position > 17`; a successful short or empty page starts the next member.
+Preparing a page does not dispatch it or persist progress. No public snapshot
+checkpoint or row order is promised.
+
+The retained Iceberg connector converts official SDK file-plan batches on
+demand, keeping the exact original file view alive until enumeration ends.
+It does not prebuild every execution descriptor before serving the first
+batch. PostgreSQL streams the original membership rows in canonical byte
+order into the existing membership seal and inventory instead of buffering
+a second complete receipt list. The accepted membership and the stable Dataset
+plan still have independent inventory bounds; scalable durable inventory
+paging is separate from the row cursor and must not be inferred from the
+connector's bounded batch API.
+
 This is not yet a public Dataset stable-split route. Normal Native data and
 manifest readers must enforce the exact object revisions, provide unique
 locator scope and qualify the ordered execution before enabling admission.

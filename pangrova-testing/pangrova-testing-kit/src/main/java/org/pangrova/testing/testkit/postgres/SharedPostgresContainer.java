@@ -13,6 +13,8 @@ import java.sql.SQLException;
  */
 public final class SharedPostgresContainer {
 
+    // Multiple isolated metadata databases share PostgreSQL's dynamic shared-memory mount.
+    private static final long SHARED_MEMORY_BYTES = 512L * 1024 * 1024;
     private static final PostgreSQLContainer<?> POSTGRES = startPostgres();
 
     private SharedPostgresContainer() {}
@@ -43,6 +45,7 @@ public final class SharedPostgresContainer {
 
     private static PostgreSQLContainer<?> startPostgres() {
         PostgreSQLContainer<?> container = new PostgreSQLContainer<>("postgres:16-alpine")
+                .withSharedMemorySize(SHARED_MEMORY_BYTES)
                 .withDatabaseName("pangrova_metadata_test")
                 .withUsername("pangrova")
                 .withPassword("pangrova");

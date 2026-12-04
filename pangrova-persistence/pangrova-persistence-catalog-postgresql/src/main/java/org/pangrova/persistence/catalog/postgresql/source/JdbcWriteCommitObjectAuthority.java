@@ -208,7 +208,7 @@ public final class JdbcWriteCommitObjectAuthority {
         var input = authorizedContext(owner, plan, null, false, (c, intent, declaration) ->
                 new WriteInvocation(intent, declaration,
                         JdbcIcebergCatalogPublication.originalWrite(c, intent, declaration, plan, baseUri)));
-        if (input.original().accepted() != null) return input.original().accepted().outcome();
+        if (input.original().accepted() != null) return input.original().accepted().writeOutcome();
         var candidate = sdk.prepare(input.intent(), input.declaration(), bind(owner, plan),
                 baseUri, input.original().receipts());
         if (!baseUri.equals(candidate.baseMetadataUri())) {

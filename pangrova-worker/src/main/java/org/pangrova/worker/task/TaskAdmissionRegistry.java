@@ -1,5 +1,6 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.worker.enums.TaskAdmissionOwnerKind;
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
 import org.pangrova.common.concurrency.ThreadSafe;
@@ -54,17 +55,18 @@ final class TaskAdmissionRegistry {
 
     Reservation reserve(TaskRequest request, String workerTaskId) {
         return reserve(request.getAttempt(), request.getDeadlineEpochMs(),
-                CanonicalTaskAdmissionSeals.digest(request), workerTaskId, false);
+                CanonicalTaskAdmissionSeals.digest(request), workerTaskId, TaskAdmissionOwnerKind.NATIVE_EXECUTION);
     }
 
-    Reservation reserve(TaskAdmissionSealRequest authority, String workerTaskId) {
+    Reservation reserveSourcePreparation(TaskAdmissionSealRequest authority) {
         CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
         return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
-                authority.getCanonicalRequestChecksum().getDigest().toByteArray(), workerTaskId, true);
+                authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
+                TaskAdmissionOwnerKind.SOURCE_PREPARATION);
     }
 
     private Reservation reserve(TaskAttemptId attempt, long deadline, byte[] digest, String workerTaskId,
-                                boolean preparation) {
+                                TaskAdmissionOwnerKind ownerKind) {
         requireUnexpired(deadline);
         String taskId = attempt.getTaskId();
         if (taskId.isBlank()) throw new IllegalArgumentException("Canonical task identity is required");
@@ -85,6 +87,10 @@ final class TaskAdmissionRegistry {
                             TaskAdmissionReason.SEALED,
                             "Exact task admission is sealed: " + taskId);
                 }
+                if (current.ownerKind != ownerKind) {
+                    throw new TaskAdmissionException(TaskAdmissionReason.IDENTITY_CONFLICT,
+                            "Canonical task identity was reused for a different execution owner kind: " + taskId);
+                }
                 return new Reservation(taskId, current, false);
             }
             ensureCapacity(now);
@@ -93,7 +99,7 @@ final class TaskAdmissionRegistry {
                             digest,
                             workerTaskId,
                             deadline,
-                            attempt, preparation);
+                            attempt, ownerKind);
             Reservation reservation = new Reservation(taskId, added, true);
             entries.put(taskId, added);
             inFlightTaskCount.incrementAndGet();
@@ -104,16 +110,16 @@ final class TaskAdmissionRegistry {
     Optional<PreparationTerminal> preparationTerminal(TaskAdmissionSealRequest authority) {
         synchronized (entries) {
             Entry entry = entries.get(authority.getAttempt().getTaskId());
-            if (entry == null || !entry.preparation) return Optional.empty();
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.SOURCE_PREPARATION) return Optional.empty();
             requireSealMatch(entry, authority);
             return Optional.ofNullable(entry.preparationTerminal);
         }
     }
 
-    boolean isPreparation(TaskAdmissionSealRequest authority) {
+    boolean isSourcePreparation(TaskAdmissionSealRequest authority) {
         synchronized (entries) {
             Entry entry = entries.get(authority.getAttempt().getTaskId());
-            if (entry == null || !entry.preparation) return false;
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.SOURCE_PREPARATION) return false;
             requireSealMatch(entry, authority);
             return true;
         }
@@ -124,7 +130,9 @@ final class TaskAdmissionRegistry {
         TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(receipt);
         synchronized (entries) {
             Entry entry = entries.get(authority.getAttempt().getTaskId());
-            if (entry == null || !entry.preparation) throw new IllegalStateException("Preparation admission is absent");
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.SOURCE_PREPARATION) {
+                throw new IllegalStateException("Preparation admission is absent");
+            }
             requireSealMatch(entry, authority);
             entry.sealed = true;
             closeOwnership(entry);
@@ -168,7 +176,8 @@ final class TaskAdmissionRegistry {
                             "Exact admission is absent and its deadline has not expired: " + taskId);
                 }
                 ensureCapacity(now);
-                entry = new Entry(digest, "", deadline, request.getAttempt(), false);
+                entry = new Entry(digest, "", deadline, request.getAttempt(),
+                        TaskAdmissionOwnerKind.SEALED_WITHOUT_OWNER);
                 entry.sealed = true;
                 entry.noOwnerExited = true;
                 entry.admitted.complete("");
@@ -207,7 +216,7 @@ final class TaskAdmissionRegistry {
             }
             if (entry == null
                     || !entry.workerTaskId.equals(workerTaskId)
-                    || entry.deadline != deadline || entry.preparation
+                    || entry.deadline != deadline || entry.ownerKind != TaskAdmissionOwnerKind.NATIVE_EXECUTION
                     || !entry.attempt.equals(compact.getAttempt())) {
                 throw new IllegalStateException(
                         "Drain receipt does not own its exact admitted task");
@@ -254,7 +263,7 @@ final class TaskAdmissionRegistry {
         closeThrough(entry.deadline);
         // Expiry forbids execution. The exact physical exit must still be replayable while the
         // terminal reporter can retry. Duplicate observations never restart this bounded window.
-        return entry.preparation || entry.drainReceipt == null
+        return entry.ownerKind == TaskAdmissionOwnerKind.SOURCE_PREPARATION || entry.drainReceipt == null
                 || nanoTime.getAsLong() - entry.drainRecordedNanos
                         >= TerminalReportDeliveryPolicy.ACK_RETENTION.toNanos();
     }
@@ -286,6 +295,7 @@ final class TaskAdmissionRegistry {
         synchronized (entries) {
             Entry entry = entries.get(canonicalTaskId);
             return entry == null
+                            || entry.ownerKind != TaskAdmissionOwnerKind.NATIVE_EXECUTION
                             || entry.workerTaskId.isEmpty()
                             || !entry.handedOff
                     ? null
@@ -297,7 +307,8 @@ final class TaskAdmissionRegistry {
         synchronized (entries) {
             Entry entry = entries.get(attempt.getTaskId());
             if (entry == null || entry.sealed || entry.drainReceipt != null || !entry.handedOff
-                    || entry.preparation || !entry.attempt.equals(attempt) || entry.deadline <= admissionTime()) {
+                    || entry.ownerKind != TaskAdmissionOwnerKind.NATIVE_EXECUTION || !entry.attempt.equals(attempt)
+                    || entry.deadline <= admissionTime()) {
                 return null;
             }
             return entry.workerTaskId;
@@ -492,7 +503,7 @@ final class TaskAdmissionRegistry {
         private final String workerTaskId;
         private final long deadline;
         private final TaskAttemptId attempt;
-        private final boolean preparation;
+        private final TaskAdmissionOwnerKind ownerKind;
         private final CompletableFuture<String> admitted = new CompletableFuture<>();
         private boolean sealed;
         private boolean noOwnerExited;
@@ -501,12 +512,13 @@ final class TaskAdmissionRegistry {
         private long drainRecordedNanos;
         private PreparationTerminal preparationTerminal;
 
-        private Entry(byte[] digest, String workerTaskId, long deadline, TaskAttemptId attempt, boolean preparation) {
+        private Entry(byte[] digest, String workerTaskId, long deadline, TaskAttemptId attempt,
+                TaskAdmissionOwnerKind ownerKind) {
             this.digest = digest;
             this.workerTaskId = java.util.Objects.requireNonNull(workerTaskId, "workerTaskId");
             this.deadline = deadline;
             this.attempt = attempt;
-            this.preparation = preparation;
+            this.ownerKind = java.util.Objects.requireNonNull(ownerKind, "ownerKind");
         }
     }
 }

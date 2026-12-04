@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -19,9 +20,18 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ExternalLanceObservationTest {
     @Test
     void retainsOneImmutableOriginalObjectInventory() {
+        verifyInventory("s3", StorageType.S3);
+    }
+
+    @Test
+    void retainsOriginalOssInventoryWithoutTranslatingProvider() {
+        verifyInventory("oss", StorageType.OSS);
+    }
+
+    private static void verifyInventory(String scheme, StorageType provider) {
         var deployment = new SourceCatalogDeployment("lake", "incarnation", 1);
         var key = new SourceTableKey("tenant", new SchemaTableName("raw", "events"));
-        String root = "s3://lake-bucket/events";
+        String root = scheme + "://lake-bucket/events";
         byte[] schema = "schema".getBytes(StandardCharsets.UTF_8);
         byte[] manifest = "manifest".getBytes(StandardCharsets.UTF_8);
         String digest = Sha256Digests.sha256Hex(manifest);
@@ -32,6 +42,7 @@ class ExternalLanceObservationTest {
                 schema, deployment.revision());
         var original = new ArrayList<>(List.of(receipt));
         var observation = new ExternalLanceObservation(deployment, registration, uri, original);
+        assertThat(observation.storageType()).isEqualTo(provider);
         original.clear();
         assertThat(observation.objects()).containsExactly(receipt);
         assertThatThrownBy(() -> observation.objects().clear()).isInstanceOf(UnsupportedOperationException.class);
