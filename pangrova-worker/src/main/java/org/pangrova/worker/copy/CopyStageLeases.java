@@ -184,22 +184,22 @@ public final class CopyStageLeases implements AutoCloseable {
     }
 
     private SourcePreparationResult execute(SourcePreparationEnvelope request, Lease candidate) throws IOException {
-        if (request.preparation().getDeadlineEpochMs() <= clock.millis()) {
-            throw new IllegalArgumentException("COPY staging deadline expired");
-        }
         if (!candidate.matches(request)) throw new IllegalArgumentException("COPY staging attempt identity conflict");
         boolean producer;
         synchronized (lifecycle) {
+            if (candidate.deadline <= clock.millis()) {
+                // Only an unstarted lease has no producer to finish and release its reservations.
+                if (!candidate.started) {
+                    candidate.rejectBeforeStart(ErrorClass.ERROR_CLASS_DEADLINE, "COPY_SOURCE_DEADLINE",
+                            "Source preparation deadline expired before I/O");
+                }
+                throw new IllegalArgumentException("COPY staging deadline expired");
+            }
             if (closed) throw new IllegalStateException("COPY staging is closed");
             if (activeStages >= MAX_ACTIVE_STAGES) {
                 if (!candidate.started) {
-                    candidate.started = true;
-                    var refused = candidate.receipt().setError(ExecutionError.newBuilder()
-                            .setErrorClass(ErrorClass.ERROR_CLASS_ADMISSION).setCode("COPY_SOURCE_CAPACITY")
-                            .setMessage("Source preparation capacity is unavailable")
-                            .setFailedComponent("worker-copy-source").setRetryable(false)).build();
-                    candidate.result.complete(refused);
-                    return refused;
+                    return candidate.rejectBeforeStart(ErrorClass.ERROR_CLASS_ADMISSION, "COPY_SOURCE_CAPACITY",
+                            "Source preparation capacity is unavailable");
                 }
                 return candidate.receipt().setIoJoined(false).setError(ExecutionError.newBuilder()
                         .setErrorClass(ErrorClass.ERROR_CLASS_ADMISSION).setCode("COPY_SOURCE_WAITING_CAPACITY")
@@ -408,11 +408,8 @@ public final class CopyStageLeases implements AutoCloseable {
             synchronized (lifecycle) {
                 lease.budget.cancel();
                 if (!lease.started) {
-                    lease.started = true;
-                    lease.result.complete(lease.receipt().setError(ExecutionError.newBuilder()
-                            .setErrorClass(ErrorClass.ERROR_CLASS_CANCELLED).setCode("COPY_PREPARATION_SEALED")
-                            .setMessage("Source preparation admission is closed")
-                            .setFailedComponent("worker-copy-source")).build());
+                    lease.rejectBeforeStart(ErrorClass.ERROR_CLASS_CANCELLED, "COPY_PREPARATION_SEALED",
+                            "Source preparation admission is closed");
                 }
             }
         }
@@ -459,6 +456,16 @@ public final class CopyStageLeases implements AutoCloseable {
             this.deadline = request.preparation().getDeadlineEpochMs();
             this.budget = new CopyPreparation(request.preparation().getResourceGrant(), deadline, clock);
             this.authority = request.admissionSeal();
+        }
+
+        // Called under lifecycle before any producer has acquired this lease.
+        private SourcePreparationResult rejectBeforeStart(ErrorClass category, String code, String message) {
+            started = true;
+            var refused = receipt().setError(ExecutionError.newBuilder()
+                    .setErrorClass(category).setCode(code).setMessage(message)
+                    .setFailedComponent("worker-copy-source")).build();
+            result.complete(refused);
+            return refused;
         }
 
         private SourcePreparationResult.Builder receipt() {

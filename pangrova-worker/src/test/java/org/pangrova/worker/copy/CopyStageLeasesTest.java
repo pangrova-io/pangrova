@@ -72,6 +72,45 @@ class CopyStageLeasesTest {
     }
 
     @Test
+    void expiredDuplicateCannotSettleAnActiveProducer() throws Exception {
+        var clock = new MutableClock(1_000);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var executor = Executors.newSingleThreadExecutor();
+        try (var leases = new CopyStageLeases((nonce, scope, budget) -> {
+            budget.reserveRead(5);
+            entered.countDown();
+            try {
+                if (!release.await(5, TimeUnit.SECONDS)) throw new IOException("producer release timed out");
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IOException(failure);
+            }
+            return PROOF;
+        }, (nonce, scope, proof) -> proof, clock, null)) {
+            var task = task(2_000, "n".repeat(43));
+            var admission = leases.admit(task);
+            var producer = executor.submit(() -> admission.execute(task));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                clock.set(2_000);
+                assertThatThrownBy(() -> admission.execute(task))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("deadline expired");
+                assertThat(admission.drain()).isEmpty();
+            } finally {
+                release.countDown();
+            }
+            var result = producer.get(5, TimeUnit.SECONDS);
+            assertThat(result.getError().getErrorClass())
+                    .isEqualTo(org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_DEADLINE);
+            assertThat(result.getUsage().getObjectStoreReadBytes()).isEqualTo(5);
+            assertThat(admission.drain()).contains(result);
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     void closeWaitsForInFlightStageAndClosesOwnedResource() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);

@@ -89,6 +89,34 @@ class SourcePreparationControlTest {
     }
 
     @Test
+    void deadlineAtStageEntryReleasesTheHandedOffPreparationAndRetainsItsFailure() throws Exception {
+        long deadline = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1);
+        var stageClock = Clock.fixed(Instant.ofEpochMilli(deadline), ZoneOffset.UTC);
+        var reads = new AtomicInteger();
+        try (var fixture = new Fixture((nonce, scope, budget) -> {
+            reads.incrementAndGet();
+            budget.reserveRead(5);
+            return PROOF;
+        }, (nonce, scope, proof) -> proof, stageClock)) {
+            var expired = request("deadline-at-stage-entry", fixture.manager, deadline);
+            assertThatThrownBy(() -> fixture.control.execute(expired))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("deadline expired");
+            fixture.assertReleased();
+            assertThat(fixture.manager.getInFlightTaskCount()).isZero();
+            var replay = fixture.control.execute(expired);
+            assertThat(replay.getError().getErrorClass()).isEqualTo(ErrorClass.ERROR_CLASS_DEADLINE);
+            assertThat(replay.getIoJoined()).isTrue();
+            assertThat(replay.getUsage().getObjectStoreReadBytes()).isZero();
+            assertThat(reads).hasValue(0);
+
+            var next = request("fresh-after-deadline", fixture.manager, deadline + TimeUnit.HOURS.toMillis(1));
+            assertThat(fixture.control.execute(next).hasSource()).isTrue();
+            assertThat(reads).hasValue(1);
+            fixture.assertReleased();
+        }
+    }
+
+    @Test
     void inFlightSealRetainsResourcesUntilActualProducerExit() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
@@ -326,7 +354,10 @@ class SourcePreparationControlTest {
     }
 
     private static PrepareCopySourceRequest request(String taskId, TaskManager manager) {
-        long deadline = System.currentTimeMillis() + 60_000;
+        return request(taskId, manager, System.currentTimeMillis() + 60_000);
+    }
+
+    private static PrepareCopySourceRequest request(String taskId, TaskManager manager, long deadline) {
         var scope = new CopySourceReadHttp.Scope("tenant", "user", "incoming",
                 "f92e704f-2443-4d3a-a496-cd6507dd97db", 1, "s3://incoming/file.parquet",
                 "s3://managed/copy", "a".repeat(64), "query", taskId, "coordinator", "test", 1, 1, deadline);
