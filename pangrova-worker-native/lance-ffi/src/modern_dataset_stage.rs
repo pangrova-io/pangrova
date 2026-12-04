@@ -1,7 +1,7 @@
 //! Ordinary initial Dataset staging against the pinned official Lance SDK.
 //! The caller owns the original allocated output root and any storage write.
 //! This module returns SDK candidate metadata, never a catalog publication.
-use std::path::Path as FsPath;
+use std::{collections::HashSet, path::Path as FsPath};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -11,7 +11,7 @@ use lance_table::{
     format::{pb, DataFile, DataStorageFormat, Fragment, Manifest, ManifestBuildConfig},
     transaction::{validate_operation, Operation, Transaction, TransactionBuilder},
 };
-use object_store::path::Path;
+use object_store::{path::Path, ObjectMeta};
 use prost::Message;
 use uuid::Uuid;
 
@@ -21,6 +21,15 @@ pub(crate) struct PreparedInitialSnapshot {
     pub(crate) transaction: Transaction,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) manifest: Manifest,
+    pub(crate) files: Vec<CompletedInitialObject>,
+}
+
+/// The same provider-selected metadata and closed-byte digest travel with
+/// the generated fragment; assembly never rediscover its object version.
+#[derive(Clone)]
+pub(crate) struct CompletedInitialObject {
+    pub(crate) receipt: ObjectMeta,
+    pub(crate) content_sha256: [u8; 32],
 }
 
 /// One ordinary bounded, allocated file (or an empty, declared-schema
@@ -31,6 +40,16 @@ pub(crate) struct InitialDatasetStage {
     writer: ModernStagedWriter,
 }
 
+/// Private metadata produced only after successful SDK finish and exact
+/// output readback. It owns no local spill or Arrow payload.
+pub(crate) struct CompletedInitialFile {
+    schema: Schema,
+    root: Path,
+    output: Option<(Fragment, CompletedInitialObject)>,
+}
+
+const MAX_INITIAL_STAGES: usize = 4096;
+
 impl InitialDatasetStage {
     pub(crate) fn open(
         root: Path,
@@ -39,6 +58,8 @@ impl InitialDatasetStage {
         writer_cache_bytes: u64,
         arrow_schema: SchemaRef,
     ) -> Result<Self> {
+        crate::blob_contract::require_managed_dataset_schema(arrow_schema.as_ref())
+            .map_err(Error::invalid_input)?;
         let mut schema = Schema::try_from(arrow_schema.as_ref())?;
         // New datasets use the SDK's own non-reusable field-ID allocation.
         schema.try_assign_new_table_field_ids()?;
@@ -76,41 +97,66 @@ impl InitialDatasetStage {
         timestamp_nanos: u128,
         metadata_budget: u64,
     ) -> Result<PreparedInitialSnapshot> {
+        let file = self.verified_file(output).await?;
+        Self::prepare_many(&[file], intent_id, transaction_id, timestamp_nanos, metadata_budget)
+    }
+
+    /// After this returns, the caller can release its already completed local
+    /// stage owner. Only the original verified file descriptor is needed for
+    /// assembly, so no file payload or spill survives in the metadata result.
+    pub(crate) async fn verified_file(
+        &self,
+        output: Option<(&str, &ExactObject)>,
+    ) -> Result<CompletedInitialFile> {
+        Ok(CompletedInitialFile {
+            schema: self.schema.clone(),
+            root: self.root.clone(),
+            output: self.closed_fragment(output).await?,
+        })
+    }
+
+    /// Assemble the official initial manifest from bounded, verified ordinary
+    /// file descriptors in the caller's existing attempt order. No file
+    /// payload, provider query or staging owner is retained in this operation.
+    pub(crate) fn prepare_many(
+        stages: &[CompletedInitialFile],
+        intent_id: &str,
+        transaction_id: Uuid,
+        timestamp_nanos: u128,
+        metadata_budget: u64,
+    ) -> Result<PreparedInitialSnapshot> {
         if transaction_id.is_nil() || timestamp_nanos == 0
             || intent_id.len() != 64
             || !intent_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || stages.is_empty() || stages.len() > MAX_INITIAL_STAGES
         {
-            return Err(Error::invalid_input("Initial Dataset requires its durable intent"));
+            return Err(Error::invalid_input("Initial Dataset requires its bounded durable intent"));
         }
+        let first = &stages[0];
         let format = ConcreteFileVersion::V2_2;
-        let mut fragments = Vec::new();
-        let rows = match (self.writer.completed_facts()?, output) {
-            (None, None) => 0,
-            (Some(facts), Some((allocated_name, object))) => {
-                facts.verify_allocated_output(&self.root, allocated_name, object).await?;
-                if facts.format != format
-                    || !facts.semantic_schema.matches(&arrow_schema::Schema::from(&self.schema))
-                {
-                    return Err(Error::invalid_input("Initial Dataset schema differs from its closed stage"));
-                }
-                let (fields, columns) = versions::data_file_columns(format, &self.schema);
-                if fields != facts.field_ids || columns != facts.column_indices {
-                    return Err(Error::invalid_input("Initial Dataset physical field map differs from its schema"));
-                }
-                let rows = usize::try_from(facts.summary.num_rows)
-                    .map_err(|_| Error::invalid_input("Initial Dataset row count exceeds the SDK domain"))?;
-                let bytes = std::num::NonZeroU64::new(facts.summary.size_bytes)
-                    .ok_or_else(|| Error::invalid_input("Initial Dataset has no physical bytes"))?;
-                let mut fragment = Fragment::new(0).with_physical_rows(rows);
-                fragment.files.push(DataFile::new(allocated_name, fields, columns, format, Some(bytes), None));
-                fragments.push(fragment);
-                rows
+        let mut fragments = Vec::with_capacity(stages.len());
+        let mut files = Vec::with_capacity(stages.len());
+        let mut paths = HashSet::new();
+        let mut rows = 0u64;
+        for stage in stages {
+            if stage.root != first.root || stage.schema != first.schema {
+                return Err(Error::invalid_input("Initial file stages differ in allocated root or declared schema"));
             }
-            _ => return Err(Error::invalid_input("Initial Dataset stage and allocated output disagree")),
-        };
+            if let Some((fragment, file)) = stage.output.as_ref() {
+                if !paths.insert(fragment.files[0].path.clone()) {
+                    return Err(Error::invalid_input("Initial Dataset file allocations repeat"));
+                }
+                let count = fragment.physical_rows
+                    .ok_or_else(|| Error::invalid_input("Initial Dataset stage has no row count"))?;
+                rows = rows.checked_add(count as u64)
+                    .ok_or_else(|| Error::invalid_input("Initial Dataset row count overflow"))?;
+                fragments.push(fragment.clone());
+                files.push(file.clone());
+            }
+        }
         let operation = Operation::Overwrite {
             fragments: fragments.clone(),
-            schema: self.schema.clone(),
+            schema: first.schema.clone(),
             config_upsert_values: None,
             initial_bases: None,
         };
@@ -130,17 +176,17 @@ impl InitialDatasetStage {
             || manifest.version != 1
             || !manifest.uses_stable_row_ids()
             || !manifest.uses_non_reusable_field_ids()
-            || manifest.next_row_id != rows as u64
-            || manifest.schema.fields != self.schema.fields
-            || manifest.schema.metadata != self.schema.metadata
+            || manifest.next_row_id != rows
+            || manifest.schema.fields != first.schema.fields
+            || manifest.schema.metadata != first.schema.metadata
             || manifest.data_storage_format.lance_file_format() != format
             || manifest.timestamp_nanos != timestamp_nanos
             || manifest.tag.as_deref() != Some(intent_id)
             || manifest.transaction_file.as_deref() != Some(transaction_file.as_str())
             || manifest.fragments.len() != fragments.len()
-            || !manifest.fragments.iter().zip(&fragments).all(|(actual, staged)| {
-                actual.id == 0 && actual.files == staged.files
-                    && actual.physical_rows == Some(rows)
+            || !manifest.fragments.iter().zip(&fragments).enumerate().all(|(index, (actual, staged))| {
+                actual.id == index as u64 && actual.files == staged.files
+                    && actual.physical_rows == staged.physical_rows
                     && actual.row_id_meta.is_some()
                     && actual.created_at_version_meta.is_some()
                     && actual.last_updated_at_version_meta.is_some()
@@ -153,8 +199,41 @@ impl InitialDatasetStage {
         if transaction_bytes.is_empty() || transaction_bytes.len() as u64 > metadata_budget {
             return Err(Error::invalid_input("Initial transaction exceeds its metadata budget"));
         }
-        Ok(PreparedInitialSnapshot { transaction, transaction_bytes, manifest })
+        Ok(PreparedInitialSnapshot { transaction, transaction_bytes, manifest, files })
     }
+    async fn closed_fragment(
+        &self,
+        output: Option<(&str, &ExactObject)>,
+    ) -> Result<Option<(Fragment, CompletedInitialObject)>> {
+        let format = ConcreteFileVersion::V2_2;
+        match (self.writer.completed_facts()?, output) {
+            (None, None) => Ok(None),
+            (Some(facts), Some((allocated_name, object))) => {
+                facts.verify_allocated_output(&self.root, allocated_name, object).await?;
+                if facts.format != format
+                    || !facts.semantic_schema.matches(&arrow_schema::Schema::from(&self.schema))
+                {
+                    return Err(Error::invalid_input("Initial Dataset schema differs from its closed stage"));
+                }
+                let (fields, columns) = versions::data_file_columns(format, &self.schema);
+                if fields != facts.field_ids || columns != facts.column_indices {
+                    return Err(Error::invalid_input("Initial Dataset physical field map differs from its schema"));
+                }
+                let rows = usize::try_from(facts.summary.num_rows)
+                    .map_err(|_| Error::invalid_input("Initial Dataset row count exceeds the SDK domain"))?;
+                let bytes = std::num::NonZeroU64::new(facts.summary.size_bytes)
+                    .ok_or_else(|| Error::invalid_input("Initial Dataset has no physical bytes"))?;
+                let mut fragment = Fragment::new(0).with_physical_rows(rows);
+                fragment.files.push(DataFile::new(allocated_name, fields, columns, format, Some(bytes), None));
+                Ok(Some((fragment, CompletedInitialObject {
+                    receipt: object.original_metadata().clone(),
+                    content_sha256: facts.content_sha256,
+                })))
+            }
+            _ => Err(Error::invalid_input("Initial Dataset stage and allocated output disagree")),
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -162,6 +241,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use futures::TryStreamExt;
+    use sha2::Digest;
     use arrow_array::{Int32Array, StringArray};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use lance_io::object_store::ObjectStore as LanceStore;
@@ -205,6 +285,11 @@ mod tests {
                 assert_eq!(prepared.manifest.version, 1);
                 assert_eq!(prepared.manifest.next_row_id, if empty { 0 } else { 3 });
                 assert_eq!(prepared.manifest.fragments.len(), usize::from(!empty));
+                assert_eq!(prepared.files.len(), usize::from(!empty));
+                if let Some(object) = &output {
+                    assert_eq!(&prepared.files[0].receipt, object.original_metadata());
+                    assert_ne!(prepared.files[0].content_sha256, [0; 32]);
+                }
                 assert!(prepared.manifest.uses_stable_row_ids());
                 assert!(prepared.manifest.uses_non_reusable_field_ids());
                 let decoded_txn = Transaction::try_from(pb::Transaction::decode(prepared.transaction_bytes.as_slice()).unwrap()).unwrap();
@@ -235,4 +320,96 @@ mod tests {
             }
         });
     }
+    #[test]
+    fn assembles_multiple_closed_files_in_attempt_order_without_row_materialization() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2).enable_all().build().unwrap().block_on(async {
+                use lance_table::{format::RowIdMeta, rowids::read_row_ids};
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                ]));
+                let root = Path::from("multipart-initial");
+                let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+                let files = ["first.lance", "empty.lance", "last.lance"];
+                let values = [vec![10, 20, 30], vec![], vec![40, 50]];
+                let mut completed = Vec::new();
+                let mut outputs = Vec::new();
+                for (name, values) in files.iter().zip(&values) {
+                    let mut stage = InitialDatasetStage::open(
+                        root.clone(), &std::env::temp_dir(), 1_048_576, 65_536, schema.clone(),
+                    ).unwrap();
+                    let batch = RecordBatch::try_new(
+                        schema.clone(), vec![Arc::new(Int32Array::from(values.clone()))],
+                    ).unwrap();
+                    stage.write(&batch).await.unwrap();
+                    let output = if let Some(summary) = stage.finish().await.unwrap() {
+                        let mut bytes = Vec::new();
+                        stage.transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+                        assert_eq!(bytes.len() as u64, summary.size_bytes);
+                        let path = root.clone().join("data").join(*name);
+                        store.put(&path, bytes.into()).await.unwrap();
+                        let receipt = observe(store.as_ref(), &path, None).await.unwrap();
+                        Some(ExactObject::new(store.clone(), receipt, 1_048_576).unwrap())
+                    } else { None };
+                    completed.push(stage.verified_file(output.as_ref().map(|object| (*name, object))).await.unwrap());
+                    // The original completed private stage leaves scope here;
+                    // assembly never owns its payload or encoder.
+                    drop(stage);
+                    outputs.push(output);
+                }
+                let mut prepared = InitialDatasetStage::prepare_many(
+                    &completed, &"d".repeat(64), Uuid::new_v4(), 1_765_000_000_000_000_000, METADATA_BUDGET,
+                ).unwrap();
+                assert_eq!(prepared.manifest.version, 1);
+                assert_eq!(prepared.manifest.next_row_id, 5);
+                assert_eq!(prepared.manifest.fragments.len(), 2);
+                assert_eq!(prepared.files.len(), 2);
+                for (file, source_index) in prepared.files.iter().zip([0, 2]) {
+                    let original = outputs[source_index].as_ref().unwrap();
+                    assert_eq!(&file.receipt, original.original_metadata());
+                    let mut digest = sha2::Sha256::new();
+                    let mut bytes = original.stream_range(0..original.size(), 65_536).await.unwrap();
+                    while let Some(chunk) = bytes.try_next().await.unwrap() {
+                        sha2::Digest::update(&mut digest, chunk);
+                    }
+                    assert_eq!(<[u8; 32]>::from(sha2::Digest::finalize(digest)), file.content_sha256);
+                }
+                let sdk = LanceStore::memory();
+                let location = Path::from("multifile-candidate.manifest");
+                let transaction = lance_table::format::Transaction::try_from(&prepared.transaction).unwrap();
+                let written = lance_table::io::commit::write_manifest_file_to_path(
+                    &sdk, &mut prepared.manifest, None, &location, Some(transaction),
+                ).await.unwrap();
+                let opened = lance_table::io::manifest::read_manifest(
+                    &sdk, &location, Some(written.size as u64),
+                ).await.unwrap();
+                assert_eq!(opened.fragments, prepared.manifest.fragments);
+                assert_eq!(opened.next_row_id, 5);
+                for (fragment, source_index, expected_ids) in [
+                    (&opened.fragments[0], 0, vec![0, 1, 2]),
+                    (&opened.fragments[1], 2, vec![3, 4]),
+                ] {
+                    assert_eq!(fragment.files[0].path, files[source_index]);
+                    assert_eq!(fragment.physical_rows.unwrap(), values[source_index].len());
+                    let Some(RowIdMeta::Inline(bytes)) = fragment.row_id_meta.as_ref() else {
+                        panic!("small ordinary SDK fragments have inline stable row IDs");
+                    };
+                    assert_eq!(read_row_ids(bytes).unwrap().iter().collect::<Vec<_>>(), expected_ids);
+                    let file = physical_file::open_exact_file(
+                        outputs[source_index].as_ref().unwrap().clone(),
+                        ConcreteFileVersion::V2_2, values[source_index].len() as u64, None, METADATA_BUDGET,
+                    ).await.unwrap();
+                    let mut batch = physical_file::read_projected(
+                        &file, &["id"], 0..values[source_index].len() as u64, 2,
+                    ).await.unwrap();
+                    let mut actual = Vec::new();
+                    while let Some(next) = batch.try_next().await.unwrap() {
+                        assert!(next.num_rows() <= 2);
+                        actual.extend(next.column(0).as_any().downcast_ref::<Int32Array>().unwrap().values().iter().copied());
+                    }
+                    assert_eq!(actual, values[source_index]);
+                }
+            });
+    }
+
 }

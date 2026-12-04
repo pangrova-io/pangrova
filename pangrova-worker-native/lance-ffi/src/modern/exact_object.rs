@@ -87,6 +87,11 @@ impl ExactObject {
         self.receipt.size
     }
 
+    #[cfg(feature = "ordinary-create")]
+    pub(crate) fn original_metadata(&self) -> &ObjectMeta {
+        &self.receipt
+    }
+
     pub(crate) async fn verify(&self) -> object_store::Result<ObjectMeta> {
         match &self.source {
             ExactReadSource::Sdk(store) => {
