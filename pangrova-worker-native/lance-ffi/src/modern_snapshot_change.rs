@@ -188,7 +188,7 @@ pub(crate) fn build_ordinary_change(
     })
 }
 
-/// Only one ordinary allocated V2.0 data file, on an unindexed stable
+/// Only one ordinary allocated data file of the exact accepted format, on an unindexed stable
 /// dataset. The caller has verified that the exact original provider object
 /// contains precisely the successful staged output. No current-object
 /// lookup or physical commit is made here.
@@ -205,7 +205,10 @@ pub(crate) fn prepare_append(
 ) -> Result<PreparedSnapshotChange> {
     use lance_file::{version::ConcreteFileVersion, versions};
     use lance_table::format::{DataFile, Fragment};
-    if original.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_0
+    let format = original.data_storage_format.lance_file_format();
+    if !matches!(format, ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_2)
+        || facts.format != format
+        || !facts.semantic_schema.matches(&arrow_schema::Schema::from(&original.schema))
         || !original.base_paths.is_empty()
         || original.fragments.is_empty()
         || original.fragments.iter().any(|fragment| {
@@ -219,8 +222,7 @@ pub(crate) fn prepare_append(
     {
         return Err(invalid("Unqualified ordinary append base or data file"));
     }
-    let (fields, columns) =
-        versions::data_file_columns(ConcreteFileVersion::V2_0, &original.schema);
+    let (fields, columns) = versions::data_file_columns(format, &original.schema);
     if fields != facts.field_ids || columns != facts.column_indices {
         return Err(invalid(
             "Closed append stage differs from original durable schema",
@@ -245,7 +247,7 @@ pub(crate) fn prepare_append(
         allocated_name,
         fields,
         columns,
-        ConcreteFileVersion::V2_0,
+        format,
         Some(bytes),
         None,
     );

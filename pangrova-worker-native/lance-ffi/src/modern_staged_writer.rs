@@ -24,6 +24,7 @@ use tokio::io::AsyncWrite;
 
 use crate::physical_stage::{FileStage, LocalStageOutput};
 use crate::physical_write_metrics::WriteMetrics;
+use crate::semantic_schema_v3::SemanticSchemaIdentityV3;
 
 /// The caller is the staging thread; every local write is synchronously
 /// completed before returning Ready. The SDK never owns a remote multipart
@@ -78,19 +79,22 @@ enum StageState {
 /// location and freeze its provider revision.
 pub(crate) struct StagedFileFacts {
     pub(crate) summary: FileWriteSummary,
+    pub(crate) format: ConcreteFileVersion,
+    pub(crate) semantic_schema: SemanticSchemaIdentityV3,
     pub(crate) content_sha256: [u8; 32],
     pub(crate) field_ids: Vec<i32>,
     pub(crate) column_indices: Vec<i32>,
     pub(crate) metrics: WriteMetrics,
 }
 
-/// A private physical stage for the original ordinary V2.0 file grammar.
+/// A private ordinary physical stage; the caller's exact format selects the SDK encoder.
 /// Future provider publication and failure joins are independent gates;
 /// successful SDK file closure alone cannot establish either.
 pub(crate) struct ModernStagedWriter {
     // Drop the SDK writer and its local sink before the temporary stage.
     writer: Option<FileWriter>,
     stage: FileStage,
+    format: ConcreteFileVersion,
     schema: SchemaRef,
     field_ids: Vec<i32>,
     column_indices: Vec<i32>,
@@ -111,6 +115,7 @@ impl ModernStagedWriter {
             parent,
             spill_bytes,
             writer_cache_bytes,
+            ConcreteFileVersion::V2_0,
             schema,
             lance_schema,
         )
@@ -138,6 +143,7 @@ impl ModernStagedWriter {
         parent: &Path,
         spill_bytes: u64,
         writer_cache_bytes: u64,
+        format: ConcreteFileVersion,
         lance_schema: &Schema,
     ) -> Result<Self> {
         let schema = std::sync::Arc::new(arrow_schema::Schema::from(lance_schema));
@@ -145,6 +151,7 @@ impl ModernStagedWriter {
             parent,
             spill_bytes,
             writer_cache_bytes,
+            format,
             schema,
             lance_schema.clone(),
         )
@@ -154,6 +161,7 @@ impl ModernStagedWriter {
         parent: &Path,
         spill_bytes: u64,
         writer_cache_bytes: u64,
+        format: ConcreteFileVersion,
         schema: SchemaRef,
         lance_schema: Schema,
     ) -> Result<Self> {
@@ -162,12 +170,18 @@ impl ModernStagedWriter {
                 "Modern physical writer requires an explicit cache bound",
             ));
         }
-        // This ordinary physical cohort deliberately preserves the historical
-        // wire grammar and V1 schema fence. It is not a Blob writer.
-        crate::physical_file::legacy_digest(schema.as_ref())?;
+        // The current ordinary physical route uses its existing V1 schema
+        // identity. A new accepted V3 Dataset uses the stable 2.2 grammar;
+        // the same SDK writer owns both formats, not custom encoders.
+        crate::blob_contract::require_physical_file_schema(schema.as_ref())
+            .map_err(Error::invalid_input)?;
+        match format {
+            ConcreteFileVersion::V2_0 => { crate::physical_file::legacy_digest(schema.as_ref())?; }
+            ConcreteFileVersion::V2_2 => {}
+            _ => return Err(Error::invalid_input("Unsupported ordinary stage format")),
+        }
         lance_schema.validate()?;
-        let (field_ids, column_indices) =
-            versions::data_file_columns(ConcreteFileVersion::V2_0, &lance_schema);
+        let (field_ids, column_indices) = versions::data_file_columns(format, &lance_schema);
         let declared = ordinary_column_map(&field_ids, &column_indices)?;
         if declared.is_empty() {
             return Err(Error::invalid_input(
@@ -177,7 +191,7 @@ impl ModernStagedWriter {
         let stage = FileStage::new(parent, spill_bytes).map_err(Error::invalid_input)?;
         let sink = OfficialStageSink(stage.open_local_output()?);
         let writer = versions::create_writer(
-            ConcreteFileVersion::V2_0,
+            format,
             Box::new(sink),
             lance_schema,
             FileWriterOptions {
@@ -189,6 +203,7 @@ impl ModernStagedWriter {
         Ok(Self {
             writer: Some(writer),
             stage,
+            format,
             metrics: WriteMetrics::new(schema.fields().len()),
             schema,
             field_ids,
@@ -297,7 +312,7 @@ impl ModernStagedWriter {
         drop(writer);
         if summary.num_rows != self.metrics.rows
             || summary.size_bytes != self.stage.size().map_err(Error::invalid_input)?
-            || self.stage.version().map_err(Error::invalid_input)? != (0, 3)
+            || self.stage.version().map_err(Error::invalid_input)? != self.format.to_standard_footer_numbers()
         {
             return Err(Error::invalid_input(
                 "Official closed stage differs from the actual write summary",
@@ -305,6 +320,8 @@ impl ModernStagedWriter {
         }
         self.facts = Some(StagedFileFacts {
             summary,
+            format: self.format,
+            semantic_schema: SemanticSchemaIdentityV3::from_arrow(self.schema.as_ref()),
             content_sha256: self.stage.closed_local_digest()?,
             field_ids: std::mem::take(&mut self.field_ids),
             column_indices: std::mem::take(&mut self.column_indices),
@@ -489,6 +506,7 @@ mod tests {
                 &std::env::temp_dir(),
                 1_048_576,
                 65_536,
+                ConcreteFileVersion::V2_0,
                 &durable,
             )
             .unwrap();

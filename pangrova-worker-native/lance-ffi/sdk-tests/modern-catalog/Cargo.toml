@@ -14,7 +14,7 @@ arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:pang
 # the fixture writer, or the native callback fixture.
 snapshot-reader = ["catalog", "arrow-fence", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
 # Ordinary staged write adapter against the official Writer SPI; no provider publish.
-staged-writer = ["catalog", "dep:arrow-select", "dep:arrow-data"]
+staged-writer = ["catalog", "arrow-fence", "dep:arrow-select", "dep:arrow-data"]
 # Ordinary metadata-only project preparation on the exact accepted parent.
 schema-project = ["snapshot-reader", "dep:prost"]
 ordinary-append = ["snapshot-reader", "staged-writer", "dep:prost"]

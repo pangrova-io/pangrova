@@ -196,6 +196,15 @@ fn official_row_delete_preserves_parent_and_reopens_inline_visibility() {
 
 #[test]
 fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
+    verify_ordinary_append("2.0-inline", lance_file::version::ConcreteFileVersion::V2_0);
+}
+
+#[test]
+fn ordinary_append_stage_encodes_a_real_accepted_v22_snapshot_schema() {
+    verify_ordinary_append("2.2-inline", lance_file::version::ConcreteFileVersion::V2_2);
+}
+
+fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFileVersion) {
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
         let document: Value =
@@ -205,14 +214,14 @@ fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|entry| entry["label"] == "2.0-inline")
+            .find(|entry| entry["label"] == label)
             .unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
         let session = open(input(&root, fixture, &store).await).await.unwrap();
         let fragment = &fixture["fragments"][0];
         let expected_schema = session.schema();
         let expected_map = lance_file::versions::data_file_columns(
-            lance_file::version::ConcreteFileVersion::V2_0,
+            format,
             &session.manifest.schema,
         );
         let mut partition = session
@@ -233,6 +242,8 @@ fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
         let summary = writer.finish().await.unwrap().unwrap();
         assert_eq!(summary.num_rows, original.num_rows() as u64);
         let facts = writer.closed_facts().unwrap();
+        assert_eq!(facts.format, format);
+        assert!(facts.semantic_schema.matches(&expected_schema));
         assert_eq!(facts.field_ids, expected_map.0);
         assert_eq!(facts.column_indices, expected_map.1);
 
@@ -274,6 +285,7 @@ fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
         );
         let added = candidate.manifest.fragments.last().unwrap();
         assert_eq!(added.files[0].path, allocated_name);
+        assert_eq!(added.files[0].file_version().unwrap(), format);
         let added_id = added.id;
 
         // Persist the genuine SDK candidate and transaction to the isolated
@@ -373,13 +385,16 @@ fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
         let exact = ExactObject::new(store, observed, 1_048_576).unwrap();
         let physical = crate::physical_file::open_exact_file(
             exact,
-            lance_file::version::ConcreteFileVersion::V2_0,
+            format,
             original.num_rows() as u64,
-            Some(legacy_digest(&expected_schema).unwrap()),
+            (format == lance_file::version::ConcreteFileVersion::V2_0)
+                .then(|| legacy_digest(&expected_schema).unwrap()),
             METADATA_BUDGET,
         )
         .await
         .unwrap();
+        let reopened_schema = Schema::from(physical.schema().as_ref());
+        assert!(facts.semantic_schema.matches(&reopened_schema));
         let names = expected_schema
             .fields()
             .iter()

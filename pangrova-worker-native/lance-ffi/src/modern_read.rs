@@ -559,10 +559,18 @@ impl SnapshotReadSession {
         writer_cache_bytes: u64,
     ) -> Result<AcceptedAppendStage> {
         self.manifest_object.verify().await?;
-        if self.manifest.data_storage_format.lance_file_format()
-            != lance_file::version::ConcreteFileVersion::V2_0
+        use lance_file::version::ConcreteFileVersion;
+        let format = self.manifest.data_storage_format.lance_file_format();
+        let modern = match &self.membership {
+            ReadMembership::CatalogV3 { .. } => true,
+            #[cfg(all(test, feature = "schema-fixtures"))]
+            ReadMembership::SdkFixture(_) => true,
+            _ => false,
+        };
+        if format != ConcreteFileVersion::V2_0
+            && !(format == ConcreteFileVersion::V2_2 && modern)
         {
-            return Err(invalid("Ordinary append stage requires the existing V2.0 grammar"));
+            return Err(invalid("Ordinary append stage requires its admitted file grammar"));
         }
         Ok(AcceptedAppendStage {
             source_manifest_sha256: self.manifest_sha256,
@@ -570,6 +578,7 @@ impl SnapshotReadSession {
                 parent,
                 spill_bytes,
                 writer_cache_bytes,
+                format,
                 &self.manifest.schema,
             )?,
         })
