@@ -181,6 +181,10 @@ Ordinary bound split planning passes the verified snapshot to a query-local
 SDK scan view. Historical scans take their schema ID from that object.
 The Coordinator reads the source snapshot object again before publishing
 the plan, so expiry or replacement during planning rejects the scan.
+The planner uses Paimon column statistics when the SDK identifies the selected
+snapshot as the sample or publishes ANALYZE immediately after sampling it.
+After an intervening write, column estimates stay unknown until a fresh ANALYZE.
+The snapshot's physical record-count estimate remains available.
 
 Each physical file carries its own immutable field-ID mapping and source types.
 Renamed fields remain bound to their original IDs; a new field reusing an old

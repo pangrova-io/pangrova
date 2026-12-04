@@ -30,7 +30,7 @@ class PaimonTableStatisticsReaderTest {
     void readsOriginalAnalyzeStatisticsByStableFieldIdAcrossOrdinaryRename() throws Exception {
         try (var catalog = new FileSystemCatalog(new LocalFileIO(), new Path(directory.toString()))) {
             var original = createTable(catalog);
-            write(original);
+            write(original, 7L, 9L);
             original = reload(catalog);
             var source = original.latestSnapshot().orElseThrow();
             try (var commit = original.newCommit("ordinary-analyze")) {
@@ -77,13 +77,65 @@ class PaimonTableStatisticsReaderTest {
     void preservesSnapshotRecordEstimateWhenOptionalAnalyzeStatisticsAreUnavailable() throws Exception {
         try (var catalog = new FileSystemCatalog(new LocalFileIO(), new Path(directory.toString()))) {
             var table = createTable(catalog);
-            write(table);
+            write(table, 7L, 9L);
             table = reload(catalog);
             var snapshot = table.latestSnapshot().orElseThrow();
             var observed = PaimonTableStatisticsReader.build(table, snapshot, table.rowType());
             assertThat(observed.rowCount()).isEqualTo(2);
             assertThat(observed.columnStats()).containsEntry("id", TableStatistics.ColumnStatistics.UNKNOWN)
                     .containsEntry("score", TableStatistics.ColumnStatistics.UNKNOWN);
+        }
+    }
+
+    @Test
+    void reportsColumnBoundsOnlyForTheAnalyzedDataSnapshot() throws Exception {
+        try (var catalog = new FileSystemCatalog(new LocalFileIO(), new Path(directory.toString()))) {
+            var table = createTable(catalog);
+            write(table, 7L, 9L);
+            table = reload(catalog);
+            var original = table.latestSnapshot().orElseThrow();
+            var collected = new Statistics(original.id(), table.schema().id(), 2L, 32L,
+                    Map.of("score", ColStats.<Long>newColStats(0, 2L, 7L, 9L, 0L, 8L, 8L)));
+            try (var commit = table.newCommit("initial-analyze")) {
+                commit.updateStatistics(collected);
+            }
+            table = reload(catalog);
+            var analyzed = table.latestSnapshot().orElseThrow();
+
+            write(table, 99L);
+            table = reload(catalog);
+            var appended = table.latestSnapshot().orElseThrow();
+            assertThat(appended.statistics()).isNotNull().isEqualTo(analyzed.statistics());
+            var reader = table.newReadBuilder().withProjection(new int[]{1});
+            var scores = new ArrayList<Long>();
+            try (var rows = reader.newRead().createReader(reader.newScan().plan()).toCloseableIterator()) {
+                while (rows.hasNext()) scores.add(rows.next().getLong(0));
+            }
+            assertThat(scores).containsExactlyInAnyOrder(7L, 9L, 99L);
+            var current = PaimonTableStatisticsReader.build(table, appended, table.rowType());
+            assertThat(current.rowCount()).isEqualTo(3);
+            assertThat(current.columnStats()).containsEntry("score", TableStatistics.ColumnStatistics.UNKNOWN);
+            var historical = PaimonTableStatisticsReader.build(table, analyzed, table.rowType());
+            assertThat(historical.columnStats()).containsEntry("score",
+                    new TableStatistics.ColumnStatistics(0L, 2L, 7L, 9L, 8.0));
+
+            // A delayed ANALYZE can commit a file collected before the intervening append.
+            try (var commit = table.newCommit("delayed-analyze")) {
+                commit.updateStatistics(collected);
+            }
+            table = reload(catalog);
+            var delayed = table.latestSnapshot().orElseThrow();
+            assertThat(PaimonTableStatisticsReader.build(table, delayed, table.rowType()).columnStats())
+                    .containsEntry("score", TableStatistics.ColumnStatistics.UNKNOWN);
+
+            try (var commit = table.newCommit("fresh-analyze")) {
+                commit.updateStatistics(new Statistics(delayed.id(), table.schema().id(), 3L, 48L,
+                        Map.of("score", ColStats.<Long>newColStats(0, 3L, 7L, 99L, 0L, 8L, 8L))));
+            }
+            table = reload(catalog);
+            var fresh = table.latestSnapshot().orElseThrow();
+            assertThat(PaimonTableStatisticsReader.build(table, fresh, table.rowType()).columnStats())
+                    .containsEntry("score", new TableStatistics.ColumnStatistics(0L, 3L, 7L, 99L, 8.0));
         }
     }
 
@@ -100,11 +152,12 @@ class PaimonTableStatisticsReaderTest {
         return (FileStoreTable) catalog.getTable(TABLE);
     }
 
-    private static void write(FileStoreTable table) throws Exception {
+    private static void write(FileStoreTable table, long... scores) throws Exception {
         var builder = table.newBatchWriteBuilder();
         try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
-            writer.write(GenericRow.of(1L, 7L));
-            writer.write(GenericRow.of(2L, 9L));
+            for (long score : scores) {
+                writer.write(GenericRow.of(score, score));
+            }
             commit.commit(writer.prepareCommit());
         }
     }

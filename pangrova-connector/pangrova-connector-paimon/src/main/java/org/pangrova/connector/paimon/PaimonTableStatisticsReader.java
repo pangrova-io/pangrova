@@ -54,6 +54,13 @@ final class PaimonTableStatisticsReader {
         try {
             var statistics = table.store().newStatsFileHandler().readStats(snapshot).orElse(null);
             if (statistics == null || statistics.colStats() == null) return Map.of();
+            // Paimon inherits the stats file across data commits. Only an ANALYZE
+            // immediately following its sampled snapshot proves that the rows are still the same.
+            boolean analyzedParent = snapshot.commitKind() == Snapshot.CommitKind.ANALYZE
+                    && statistics.snapshotId() == snapshot.id() - 1;
+            if (statistics.snapshotId() != snapshot.id() && !analyzedParent) {
+                return Map.of();
+            }
             var source = statistics.schemaId() == table.schema().id()
                     ? table.schema() : table.schemaManager().schema(statistics.schemaId());
             var result = new LinkedHashMap<Integer, TypedStatistics>();
