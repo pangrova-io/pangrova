@@ -126,6 +126,35 @@ class PaimonProcedureEffectsTest {
     }
 
     @Test
+    void recoversOriginalCompactionReceiptAfterLaterCommitsAdvanceTheHead() throws Exception {
+        write(1, "before");
+        write(2, "retained");
+        write(1, "after");
+        var table = freshTable();
+        var parent = table.latestSnapshot().orElseThrow();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+        var acknowledged = metadata.executeCompaction(null, Map.of("arg0", TABLE_NAME), run).get(0);
+        long originalId = acknowledged.getLong("committed_snapshot_id");
+        assertThat(originalId).isEqualTo(parent.id() + 1);
+
+        // Real, distinct SDK commits advance beyond the recent observation window.
+        for (long id = 10; id < 75; id++) write(id, "next");
+        long headBeforeObservation = snapshotId();
+        assertThat(headBeforeObservation - originalId).isGreaterThanOrEqualTo(65);
+        var observed = PaimonCompaction.observeAcknowledged(freshTable(), parent,
+                acknowledged.getString("commit_user"), 1, false);
+        var receipt = observed.receipt().orElseThrow();
+        assertThat(receipt.snapshotId()).isEqualTo(originalId);
+        assertThat(receipt.snapshotUuid()).isEqualTo(acknowledged.getString("committed_snapshot_uuid"));
+        assertThat(receipt.commitUser()).isEqualTo(acknowledged.getString("commit_user"));
+        assertThat(observed.metrics().orElseThrow().bytesRewritten())
+                .isEqualTo(acknowledged.getLong("bytes_rewritten"));
+        assertThat(snapshotId()).isEqualTo(headBeforeObservation);
+        assertThat(rows()).hasSize(67).containsEntry(1L, "after");
+    }
+
+    @Test
     void emptyControlledCompactionReportsNoWorkAndNoCommit() throws Exception {
         var table = freshTable();
         var version = PaimonReadBinder.version(table, null).token();

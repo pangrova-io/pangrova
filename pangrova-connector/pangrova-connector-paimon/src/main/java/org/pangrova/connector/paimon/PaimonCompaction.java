@@ -103,7 +103,7 @@ final class PaimonCompaction {
         // an opposite write outcome and must not turn a committed rewrite into
         // a failed procedure. Read only the uniquely owned snapshot, never a
         // concurrent writer's latest snapshot.
-        return observe(compactTable, before, commitUser, planned.size(), noDataChange);
+        return observeAcknowledged(compactTable, before, commitUser, planned.size(), noDataChange);
     }
 
     private static void requireOriginal(FileStoreTable table, Snapshot snapshot, ConnectorMaintenanceRun run) {
@@ -118,7 +118,8 @@ final class PaimonCompaction {
                 : table;
     }
 
-    private static Result observe(FileStoreTable table, Snapshot before, String commitUser,
+    /** Observe an already acknowledged SDK operation without opening a writer or replaying a commit. */
+    static Result observeAcknowledged(FileStoreTable table, Snapshot before, String commitUser,
             int plannedBuckets, boolean noDataChange) {
         try {
             var manager = table.snapshotManager();
@@ -128,6 +129,11 @@ final class PaimonCompaction {
             if (latest != null && latest >= minimum) {
                 long lower = Math.max(minimum, latest - MAX_RECEIPT_SNAPSHOTS + 1);
                 Optional<Snapshot> selected = manager.latestSnapshotOfUser(commitUser, latest, lower);
+                if (selected.isEmpty() && minimum < lower) {
+                    // Under heavy concurrent writes our own immediate successor can already be outside
+                    // the recent window. Inspect exactly that snapshot, not the intervening history.
+                    selected = manager.latestSnapshotOfUser(commitUser, minimum, minimum);
+                }
                 if (selected.isPresent()) {
                     Snapshot own = selected.orElseThrow();
                     if (own.commitIdentifier() == BatchWriteBuilder.COMMIT_IDENTIFIER

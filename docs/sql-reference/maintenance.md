@@ -91,6 +91,14 @@ writer that commits in between aborts the run.
 COMPACT prod.analytics.events;
 ```
 
+For ordinary Paimon SDK tables, a controlled compaction reports the snapshot
+created by its own commit, not the table's latest snapshot. A busy table may
+advance before the result is observed. Pangrova checks at most 64 recent
+snapshots and, if outside that window, the immediate successor of the original
+snapshot. If the exact commit cannot be identified, its snapshot and file
+metrics remain unknown; the observation never reissues the write. This does
+not qualify atomic publication for retained Paimon tables.
+
 ### OPTIMIZE TABLE
 
 Registered as `MaintenanceOperation.OPTIMIZE` under the same ownership, policy,
