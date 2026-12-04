@@ -13,7 +13,7 @@ crate-type = ["staticlib"]
 pangrova-lance-schema-fence = { path = "schema-fence" }
 lance = "0.20"
 lance-io = "0.20"
-lance-core = "0.20"
+lance-core = "0.28"
 lance-table = "0.20"
 lance-file = "0.20"
 lance-encoding = "0.20"
