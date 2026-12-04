@@ -50,26 +50,6 @@ class MetricAttributesOverloadTest {
     }
 
     @Test
-    void coordinatorGettersRetainRegisteredInstrumentIdentityAndExportUpdates() {
-        var metrics = new CoordinatorMetrics(metricsProvider, () -> 1.0);
-        assertThat(metrics.getQueriesSubmitted()).isSameAs(metrics.getQueriesSubmitted());
-        assertThat(metrics.getQueriesCompleted()).isSameAs(metrics.getQueriesCompleted());
-        assertThat(metrics.getQueriesFailed()).isSameAs(metrics.getQueriesFailed());
-        assertThat(metrics.getTasksScheduled()).isSameAs(metrics.getTasksScheduled());
-        assertThat(metrics.getQueriesRunning()).isSameAs(metrics.getQueriesRunning());
-        metrics.getQueriesSubmitted().add(2);
-        metrics.getQueriesCompleted().add(2);
-        metrics.getQueriesFailed().add(2);
-        metrics.getTasksScheduled().add(2);
-        metrics.getQueriesRunning().add(3);
-        metrics.getQueriesRunning().add(-1);
-        for (String name : List.of("queries.submitted", "queries.completed", "queries.failed",
-                "tasks.scheduled", "queries.running")) {
-            assertExportedSum("pangrova.coordinator." + name, 2);
-        }
-    }
-
-    @Test
     void workerGettersRetainRegisteredInstrumentIdentityAndExportUpdates() {
         var metrics = new WorkerMetrics(metricsProvider, () -> 1.0, () -> 2.0);
         assertThat(metrics.getTasksReceived()).isSameAs(metrics.getTasksReceived());

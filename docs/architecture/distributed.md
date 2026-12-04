@@ -716,12 +716,11 @@ The following metrics from [14 §3](./observability.md) are emitted by the distr
 | Metric | Source Component | Description |
 |--------|-----------------|-------------|
 | `pangrova.coordinator.workers.active` | WorkerManager | Active Worker count |
-| `pangrova.coordinator.scheduling.latency` | TaskScheduler | Task scheduling latency |
-| `pangrova.coordinator.tasks.scheduled` | TaskScheduler | Total tasks scheduled |
-| `pangrova.worker.tasks.received` | TaskManager | Tasks received by Worker |
-| `pangrova.worker.tasks.completed` | TaskManager | Tasks completed |
-| `pangrova.worker.tasks.failed` | TaskManager | Tasks failed |
 | `pangrova.worker.memory.used` | ResourceMonitor | Current memory usage |
+
+`WorkerMetrics` also registers `pangrova.worker.tasks.received`, `.completed`, `.failed`,
+`.running`, `pangrova.worker.task.duration` and the `pangrova.worker.io.*` counters, but no
+production path records them yet, so they are not emitted.
 
 ### 7.2 Tracing Spans
 

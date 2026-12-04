@@ -113,7 +113,6 @@ final class QueryBootstrap {
             artifactBuildDispatcher;
     private org.pangrova.coordinator.materialization.MaterializationMaintenance
             materializationMaintenance;
-    private org.pangrova.observability.sdk.metrics.CoordinatorMetrics coordinatorMetrics;
     private QueryDispatcher queryDispatcher;
     private org.pangrova.persistence.query.api.state.QueryStateJournal stateJournal;
     private SqlSessionStore sqlSessions;
@@ -715,7 +714,7 @@ final class QueryBootstrap {
         if (metricsProvider == null) {
             return;
         }
-        coordinatorMetrics = new org.pangrova.observability.sdk.metrics.CoordinatorMetrics(
+        new org.pangrova.observability.sdk.metrics.CoordinatorMetrics(
                 metricsProvider, () -> (double) workerManager.getActiveWorkers().size());
         LOG.info("event=coordinator_metrics_initialized");
     }
@@ -759,7 +758,6 @@ final class QueryBootstrap {
 
     QueryManager queryManager() { return queryManager; }
     QueryAuditServices queryAuditServices() { return queryAuditServices; }
-    org.pangrova.observability.sdk.metrics.CoordinatorMetrics coordinatorMetrics() { return coordinatorMetrics; }
     TaskStatusReceiver taskStatusReceiver() { return taskStatusReceiver; }
     CoordinatorTaskTracker taskTracker() { return taskTracker; }
     CircuitBreakerPolicy circuitBreaker() { return circuitBreaker; }

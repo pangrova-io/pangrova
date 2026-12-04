@@ -53,19 +53,6 @@ class MetricNamingConventionTest {
     }
 
     @Test
-    void coordinatorHistogramsUseDurationNotLatency() {
-        var recorder = new MetricNameRecorder();
-        new CoordinatorMetrics(recorder, () -> 0.0);
-
-        for (String name : recorder.histogramNames) {
-            assertThat(name)
-                    .as("Histogram '%s' must use 'duration' not 'latency'", name)
-                    .contains("duration")
-                    .doesNotContain("latency");
-        }
-    }
-
-    @Test
     void workerHistogramsUseDurationNotLatency() {
         var recorder = new MetricNameRecorder();
         new WorkerMetrics(recorder, () -> 0.0, () -> 0.0);
@@ -88,20 +75,6 @@ class MetricNamingConventionTest {
                     .as("Histogram '%s' must use 'duration' not 'latency'", name)
                     .contains("duration")
                     .doesNotContain("latency");
-        }
-    }
-
-    @Test
-    void coordinatorDurationHistogramsUseSecondsUnit() {
-        var recorder = new MetricNameRecorder();
-        new CoordinatorMetrics(recorder, () -> 0.0);
-
-        for (int i = 0; i < recorder.histogramNames.size(); i++) {
-            String name = recorder.histogramNames.get(i);
-            String unit = recorder.histogramUnits.get(i);
-            assertThat(unit)
-                    .as("Histogram '%s' must use 's' (seconds) unit, not 'ms'", name)
-                    .isEqualTo("s");
         }
     }
 

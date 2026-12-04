@@ -856,46 +856,6 @@
 
     <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
     <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesSubmitted"/>
-        <Field name="queriesSubmitted"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesCompleted"/>
-        <Field name="queriesCompleted"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesFailed"/>
-        <Field name="queriesFailed"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesRunning"/>
-        <Field name="queriesRunning"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getTasksScheduled"/>
-        <Field name="tasksScheduled"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
         <Class name="org.pangrova.observability.sdk.metrics.WorkerMetrics"/>
         <Method name="getTasksReceived"/>
         <Field name="tasksReceived"/>

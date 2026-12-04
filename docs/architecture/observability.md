@@ -152,17 +152,13 @@ public class OpenTelemetryConfig {
 | `pangrova.coordinator.queries.submitted` | Counter | Total queries submitted |
 | `pangrova.coordinator.queries.completed` | Counter | Total queries completed successfully |
 | `pangrova.coordinator.queries.failed` | Counter | Total queries failed |
-| `pangrova.coordinator.queries.running` | UpDownCounter | Currently running queries |
 | `pangrova.coordinator.queries.admission.rejections` | Counter | Rejections by admission or by the dispatch executor, grouped by `reason` |
 | `pangrova.coordinator.queries.dispatch.queue_ms` | Histogram | Time from dispatch enqueue attempt until its executor callback starts |
 | `pangrova.coordinator.stage.dispatch.latency_ms` | Histogram | Actual dispatch phase duration, by phase and success or failure |
 | `pangrova.coordinator.stage.preparation.queue_ms` | Histogram | Downstream preparation submission to start, by final outcome |
 | `pangrova.coordinator.stage.preparation.run_ms` | Histogram | Downstream preparation start to finish, by final outcome |
 | `pangrova.coordinator.stage.preparation.outcomes` | Counter | Completed, skipped, failed or rejected preparations |
-| `pangrova.coordinator.query.latency` | Histogram | Query execution latency |
-| `pangrova.coordinator.tasks.scheduled` | Counter | Total tasks scheduled |
-| `pangrova.coordinator.scheduling.latency` | Histogram | Task scheduling latency |
-| `pangrova.coordinator.workers.active` | UpDownCounter | Active Worker count |
+| `pangrova.coordinator.workers.active` | Gauge | Active Worker count |
 | `pangrova.coordinator.queries.timed_out` | Counter | Queries for which timeout won the terminal transition |
 | `pangrova.coordinator.queries.terminal_cleanup.local_release_ms` | Histogram | Terminal cleanup entry to local ownership release, including retry and wait time |
 | `pangrova.coordinator.queries.terminal_cleanup.durable_retirements` | Counter | Acknowledged durable query retirements by `path` (`local` or `recovery`) |
@@ -958,15 +954,19 @@ All Pangrova metrics use the `pangrova_` prefix (Prometheus) or `pangrova.` pref
 | Use Case | Instrument | Example |
 |----------|-----------|---------|
 | Monotonic count | Counter | `pangrova.coordinator.queries.submitted` |
-| Request latency | Histogram | `pangrova.coordinator.query.duration` |
-| Current value | Gauge | `pangrova.worker.memory.used_bytes` |
-| Non-monotonic count | UpDownCounter | `pangrova.worker.tasks.active` |
+| Request latency | Histogram | `pangrova.coordinator.stage.preparation.run_ms` |
+| Current value | Gauge | `pangrova.worker.memory.used` |
+| Non-monotonic count | UpDownCounter | `pangrova.worker.tasks.running` |
 
 ### Component Metrics
 
-**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `queries.running`, `query.duration`, `planning.duration`, `scheduling.duration`
+**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `workers.active`
 
-**Worker**: `tasks.submitted`, `tasks.completed`, `tasks.failed`, `memory.used_bytes`, `memory.peak_bytes`, `io.read_bytes`, `io.read_rows`, `shuffle.write_bytes`
+**Worker**: `memory.used`, `memory.reserved`
+
+`WorkerMetrics` also registers `tasks.received`, `tasks.completed`, `tasks.failed`,
+`tasks.running`, `task.duration` and the `io.bytes.*` / `io.rows.*` counters, but no
+production path records them yet, so they are not emitted.
 
 **Native**: `velox.pipeline.duration`, `velox.operator.duration`, `velox.memory.current_bytes`, `velox.spill.bytes`
 
