@@ -130,7 +130,7 @@ jobs:
       - uses: ./.github/actions/setup-native-build
       - uses: ./.github/actions/setup-macos-native-cache
       - name: Download same-run prerequisite outputs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-core-${{ fromJSON(inputs.platform).name }}
           path: ${{ runner.temp }}/macos-core
