@@ -37,20 +37,25 @@ final class CdcStreamAdmission {
         Objects.requireNonNull(eligible);
         Objects.requireNonNull(executor);
         Objects.requireNonNull(run);
-        if (running.isEmpty() || !hasCapacity()) return;
+        // Slots released by fast batches become available to the next pass.
+        int remaining = parallelism - activeCount();
+        if (running.isEmpty() || remaining == 0) return;
 
         // Only names are sorted, and only when a slot is available. Do not retain queued source
         // readers or old StreamState values for all the running streams across reconciler polls.
         var names = new ArrayList<>(running.keySet());
         names.sort(String::compareTo);
         int index = startAfterLast(names);
-        for (int visited = 0; visited < names.size() && hasCapacity(); visited++) {
+        for (int visited = 0; visited < names.size() && remaining > 0; visited++) {
             String name = names.get(index);
             index = index + 1 == names.size() ? 0 : index + 1;
             var state = running.get(name);
             if (!available(name) || !eligible.test(state)) continue;
             var slot = reserve(name);
-            if (slot != null) submit(executor, slot, state, run);
+            if (slot != null) {
+                submit(executor, slot, state, run);
+                remaining--;
+            }
         }
     }
 
@@ -76,10 +81,6 @@ final class CdcStreamAdmission {
         int found = Collections.binarySearch(names, lastOffered);
         int start = found < 0 ? -found - 1 : found + 1;
         return start == names.size() ? 0 : start;
-    }
-
-    private synchronized boolean hasCapacity() {
-        return active.size() < parallelism;
     }
 
     private synchronized boolean available(String name) {

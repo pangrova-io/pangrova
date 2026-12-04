@@ -42,6 +42,25 @@ class CdcStreamAdmissionTest {
     }
 
     @Test
+    void fastCompletionsDoNotRefillTheCurrentPass() {
+        var admission = new CdcStreamAdmission(2);
+        var queue = new ArrayDeque<Runnable>();
+        var completed = new ArrayList<String>();
+        var a = stream("a");
+        var running = Map.of("a", a, "b", stream("b"), "c", stream("c"), "d", stream("d"));
+
+        offer(admission, Map.of("a", a), queue, completed);
+        admission.offer(running, value -> true, Runnable::run, state -> completed.add(state.streamName()));
+        assertThat(completed).containsExactly("b");
+        assertThat(admission.activeCount()).isOne();
+
+        queue.removeFirst().run();
+        admission.offer(running, value -> true, Runnable::run, state -> completed.add(state.streamName()));
+        assertThat(completed).containsExactly("b", "a", "c", "d");
+        assertThat(admission.activeCount()).isZero();
+    }
+
+    @Test
     void skipsOccupiedAndIneligibleDefinitionsAndResumesAfterAChangedSnapshot() {
         var admission = new CdcStreamAdmission(2);
         var queue = new ArrayDeque<Runnable>();

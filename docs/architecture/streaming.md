@@ -329,6 +329,9 @@ catalog publication, and acknowledgement after snapshot visibility. See
 [distributed writes](distributed-writes.md#worker-cdc-publication-and-recovery).
 
 The elected Coordinator reconciles running stream definitions every five seconds.
+Each pass can submit one batch per free slot in its four-thread stream pool.
+The next pass starts after the last admitted stream in name order. Slots freed
+during a pass become available on the next pass.
 CREATE writes a complete running definition in one insert. ALTER and DROP advance
 the durable stream epoch. A batch from a superseded epoch fails its next authoritative
 boundary check. DDL opens no source reader or connector sink.
