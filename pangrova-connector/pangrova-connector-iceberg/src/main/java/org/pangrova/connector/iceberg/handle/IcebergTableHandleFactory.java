@@ -7,6 +7,7 @@ import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.PartitionSpecParser;
 
 import java.util.Map;
@@ -73,7 +74,8 @@ public final class IcebergTableHandleFactory {
                 0L,
                 0L,
                 IcebergTableHandle.NO_LIMIT,
-                extractMetadataFileLocation(table));
+                extractMetadataFileLocation(table),
+                extractFormatMetadataJson(table));
     }
 
     /**
@@ -225,6 +227,14 @@ public final class IcebergTableHandleFactory {
         if (table instanceof HasTableOperations sdkTable) {
             String location = sdkTable.operations().current().metadataFileLocation();
             return location == null ? "" : location;
+        }
+        return "";
+    }
+
+    /** The format's own document of the exact metadata this handle captured; never a later metadata file. */
+    private static String extractFormatMetadataJson(Table table) {
+        if (table instanceof HasTableOperations sdkTable) {
+            return TableMetadataParser.toJson(sdkTable.operations().current());
         }
         return "";
     }

@@ -57,6 +57,9 @@ public final class CatalogRestOperations {
 
     private static final Logger LOG = LoggerFactory.getLogger(CatalogRestOperations.class);
 
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
     /** Separator used by the REST catalog specification for multi-level namespace path segments. */
     public static final String NAMESPACE_SEPARATOR = "\u001F";
 
@@ -456,6 +459,23 @@ public final class CatalogRestOperations {
                 partitionSpecs,
                 specId,
                 properties);
-        return new LoadTableResponse(handle.declaredMetadataLocation().orElse(null), payload);
+        return new LoadTableResponse(handle.declaredMetadataLocation().orElse(null),
+                formatMetadata(handle), payload);
+    }
+
+    /**
+     * Reads the connector's own format document. A document the connector published but that cannot be
+     * parsed is a failure, never a silently absent metadata field.
+     */
+    private static com.fasterxml.jackson.databind.JsonNode formatMetadata(
+            org.pangrova.connector.api.metadata.table.ConnectorTableHandle handle) {
+        return handle.declaredFormatMetadataJson().map(document -> {
+            try {
+                return JSON.readTree(document);
+            } catch (com.fasterxml.jackson.core.JsonProcessingException unreadable) {
+                throw new IllegalStateException(
+                        "Connector published an unreadable format metadata document", unreadable);
+            }
+        }).orElse(null);
     }
 }

@@ -273,10 +273,8 @@ public final class CoordinatorHttpServer {
     }
 
     private static void registerCatalogRestResources(ResourceConfig config, CoordinatorHttpServerContext deps) {
+        config.register(new OAuth2TokenResource());
         if (deps.metadataService() != null) {
-            if (deps.authenticationManager() != null) {
-                config.register(new OAuth2TokenResource(deps.authenticationManager()));
-            }
             // The catalog endpoints act on the caller's identity and tenant, so they are only exposed
             // when authentication, tenant resolution and authorization are all wired. Without them the
             // endpoints are absent rather than anonymous, and the rest of the coordinator still starts.

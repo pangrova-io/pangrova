@@ -39,6 +39,33 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
     @Override public Map<String, String> properties() { return Map.copyOf(properties); }
     @Override public byte[] schemaFence() { return schemaFence.clone(); }
 
+    /**
+     * Value equality over the whole durable state, including the schema fence bytes.
+     *
+     * <p>The generated record equality compares the fence array by reference, and the defensive copies
+     * above guarantee that no two handles ever share an array instance, so two views of one table would
+     * never compare equal.</p>
+     */
+    @Override public boolean equals(Object other) {
+        return this == other || (other instanceof LanceTableHandle that
+                && catalog.equals(that.catalog)
+                && tenantId.equals(that.tenantId)
+                && table.equals(that.table)
+                && tableId.equals(that.tableId)
+                && datasetUri.equals(that.datasetUri)
+                && columns.equals(that.columns)
+                && properties.equals(that.properties)
+                && java.util.Arrays.equals(schemaFence, that.schemaFence)
+                && version == that.version
+                && revision == that.revision
+                && rowCount == that.rowCount);
+    }
+
+    @Override public int hashCode() {
+        return java.util.Objects.hash(catalog, tenantId, table, tableId, datasetUri, columns, properties,
+                java.util.Arrays.hashCode(schemaFence), version, revision, rowCount);
+    }
+
     /** Selects an exact version; metadata and split access resolve its persisted publication evidence. */
     @Override public ConnectorTableHandle withTimeTravelSnapshot(String snapshotToken) {
         long snapshotId;

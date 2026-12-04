@@ -169,6 +169,7 @@ class IcebergDdlOperationsDefaultValueTest {
 
     private IcebergTableHandle buildHandle(String schema, String table) {
         Table icebergTable = catalog.loadTable(TableIdentifier.of(schema, table));
+        var captured = ((org.apache.iceberg.HasTableOperations) icebergTable).operations().current();
         return new IcebergTableHandle(
                 schema, table,
                 icebergTable.location(),
@@ -179,6 +180,7 @@ class IcebergDdlOperationsDefaultValueTest {
                 icebergTable.properties(),
                 IcebergTableHandle.READ_MODE_FULL,
                 0L, 0L, IcebergTableHandle.NO_LIMIT,
-                ((org.apache.iceberg.HasTableOperations) icebergTable).operations().current().metadataFileLocation());
+                captured.metadataFileLocation(),
+                org.apache.iceberg.TableMetadataParser.toJson(captured));
     }
 }

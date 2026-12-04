@@ -183,13 +183,24 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
         assertThat(payload.get("partitionSpecs").get(0).get("fields")).as("partition fields").isEmpty();
 
         // The published metadata location must be the format's own current metadata file, never the table root.
-        JsonNode publishedLocation = tableResponse(coordinator, issuer).get("metadataLocation");
+        JsonNode tableDocument = tableResponse(coordinator, issuer);
+        JsonNode publishedLocation = tableDocument.get("metadata-location");
         assertThat(publishedLocation != null && publishedLocation.isTextual() && !publishedLocation.asText().isBlank())
-                .as("metadataLocation is published").isTrue();
-        assertThat(publishedLocation.asText()).as("metadataLocation is not the table root")
+                .as("metadata-location is published").isTrue();
+        assertThat(publishedLocation.asText()).as("metadata-location is not the table root")
                 .isNotEqualTo(payload.get("location").asText());
-        assertThat(publishedLocation.asText()).as("metadataLocation")
+        assertThat(publishedLocation.asText()).as("metadata-location")
                 .endsWith(originalMetadataFile(warehouse).getFileName().toString());
+
+        // The Iceberg-shaped document is the format's own serialization, so an official REST client
+        // can parse it with its own parser; Pangrova's projection stays under its vendor key.
+        JsonNode formatDocument = tableDocument.get("metadata");
+        assertThat(formatDocument.get("format-version").asInt()).as("format-version").isEqualTo(2);
+        assertThat(formatDocument.get("table-uuid").asText()).as("table-uuid")
+                .isEqualTo(originalTableMetadata(warehouse).get("table-uuid").asText());
+        assertThat(formatDocument.get("current-schema-id")).as("current-schema-id")
+                .isEqualTo(originalTableMetadata(warehouse).get("current-schema-id"));
+        assertThat(formatDocument.get("schemas").get(0).get("type").asText()).as("schema type").isEqualTo("struct");
         return payload;
     }
 
@@ -235,7 +246,7 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
 
     private static JsonNode tablePayload(CoordinatorBootstrap coordinator, SignedOidcIssuer issuer)
             throws Exception {
-        return tableResponse(coordinator, issuer).get("metadata");
+        return tableResponse(coordinator, issuer).get("pangrova-metadata");
     }
 
     private static JsonNode tableResponse(CoordinatorBootstrap coordinator, SignedOidcIssuer issuer)

@@ -102,7 +102,7 @@ class LanceCatalogStoreTest extends ContainerTestBase {
         assertThat(historical.manifestDigest()[0]).isEqualTo(originalByte);
         assertThat(first.version()).isEqualTo(1);
         assertThatThrownBy(() -> restarted.loadSnapshot((LanceTableHandle) current.withTimeTravelSnapshot("3")))
-                .hasMessageContaining("Exact accepted source membership is absent");
+                .hasMessageContaining("Selected source version is not visible");
         assertThatThrownBy(() -> current.withTimeTravelSnapshot("0")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> current.withTimeTravelSnapshot("-1")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new LanceSnapshotResolver(() -> restarted, Optional.empty(), catalog, warehouse.toString())

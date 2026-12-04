@@ -42,8 +42,9 @@ final class CatalogMetadataParser {
         return List.copyOf(tables);
     }
 
+    /** Reads Pangrova's own projection; the format document under {@code metadata} is never parsed here. */
     static List<MetadataColumnInfo> parseColumns(JsonNode root) {
-        JsonNode metadata = object(root).get("metadata");
+        JsonNode metadata = object(root).get("pangrova-metadata");
         if (metadata == null || !metadata.isObject()) throw invalid("Missing table metadata");
         Integer current = optionalInteger(metadata, "currentSchemaId");
         var schemas = array(metadata, "schemas");

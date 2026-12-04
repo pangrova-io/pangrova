@@ -52,7 +52,8 @@ public record IcebergTableHandle(
         long fromSnapshotId,
         long toSnapshotId,
         long pushedLimit,
-        String metadataFileLocation) implements ConnectorTableHandle {
+        String metadataFileLocation,
+        String formatMetadataJson) implements ConnectorTableHandle {
 
     /** No limit pushed down. */
     public static final long NO_LIMIT = 0L;
@@ -103,6 +104,7 @@ public record IcebergTableHandle(
         properties = properties == null ? Map.of() : Map.copyOf(properties);
         readMode = readMode == null ? READ_MODE_FULL : readMode;
         metadataFileLocation = metadataFileLocation == null ? "" : metadataFileLocation;
+        formatMetadataJson = formatMetadataJson == null ? "" : formatMetadataJson;
     }
 
     /** Returns the scan range target captured with the table declaration. */
@@ -124,6 +126,11 @@ public record IcebergTableHandle(
     @Override
     public Optional<String> declaredMetadataLocation() {
         return metadataFileLocation.isBlank() ? Optional.empty() : Optional.of(metadataFileLocation);
+    }
+
+    @Override
+    public Optional<String> declaredFormatMetadataJson() {
+        return formatMetadataJson.isBlank() ? Optional.empty() : Optional.of(formatMetadataJson);
     }
 
     @Override
@@ -162,7 +169,7 @@ public record IcebergTableHandle(
         retained.put(RETAINED_READ_ONLY_PROPERTY, "true");
         return new IcebergTableHandle(schemaName, tableName, tableLocation, snapshotId, schemaJson,
                 partitionSpecJson, formatVersion, retained, readMode, fromSnapshotId, toSnapshotId, pushedLimit,
-                metadataFileLocation);
+                metadataFileLocation, formatMetadataJson);
     }
 
     /**
@@ -176,7 +183,7 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 Optional.of(targetSnapshotId), schemaJson, partitionSpecJson,
                 formatVersion, selectorProperties(),
-                READ_MODE_TIME_TRAVEL, 0L, 0L, pushedLimit, metadataFileLocation);
+                READ_MODE_TIME_TRAVEL, 0L, 0L, pushedLimit, metadataFileLocation, formatMetadataJson);
     }
 
     /**
@@ -189,7 +196,7 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 Optional.empty(), schemaJson, partitionSpecJson,
                 formatVersion, selectorProperties(),
-                READ_MODE_FULL, 0L, 0L, pushedLimit, metadataFileLocation);
+                READ_MODE_FULL, 0L, 0L, pushedLimit, metadataFileLocation, formatMetadataJson);
     }
 
     /**
@@ -204,7 +211,8 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 Optional.of(endSnapshotId), schemaJson, partitionSpecJson,
                 formatVersion, selectorProperties(),
-                READ_MODE_INCREMENTAL, startSnapshotId, endSnapshotId, pushedLimit, metadataFileLocation);
+                READ_MODE_INCREMENTAL, startSnapshotId, endSnapshotId, pushedLimit,
+                metadataFileLocation, formatMetadataJson);
     }
 
     private Map<String, String> selectorProperties() {
@@ -224,7 +232,7 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 snapshotId, schemaJson, partitionSpecJson,
                 formatVersion, properties,
-                readMode, fromSnapshotId, toSnapshotId, limit, metadataFileLocation);
+                readMode, fromSnapshotId, toSnapshotId, limit, metadataFileLocation, formatMetadataJson);
     }
 
     /**

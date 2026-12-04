@@ -58,6 +58,28 @@ public final class CatalogRestResource {
     private static final int HTTP_STATUS_BAD_REQUEST = 400;
     private static final int HTTP_STATUS_NOT_FOUND = 404;
 
+    /**
+     * Every route this resource really serves, in the REST catalog endpoint notation.
+     *
+     * <p>An official client replaces its own defaults with this list as soon as it is non-empty, so a
+     * route that is not implemented must stay absent: committing a table is not served and is therefore
+     * not advertised. The literal {@code {prefix}} segment is part of the notation and is compared
+     * against the client's own endpoint constants, never against a request path.</p>
+     */
+    private static final List<String> ADVERTISED_ENDPOINTS = List.of(
+            "GET /v1/{prefix}/namespaces",
+            "POST /v1/{prefix}/namespaces",
+            "GET /v1/{prefix}/namespaces/{namespace}",
+            "HEAD /v1/{prefix}/namespaces/{namespace}",
+            "DELETE /v1/{prefix}/namespaces/{namespace}",
+            "POST /v1/{prefix}/namespaces/{namespace}/properties",
+            "GET /v1/{prefix}/namespaces/{namespace}/tables",
+            "POST /v1/{prefix}/namespaces/{namespace}/tables",
+            "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+            "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+            "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+            "GET /v1/{prefix}/namespaces/{namespace}/views");
+
     private final CatalogRestOperations operations;
     private final TenantResolver tenants;
 
@@ -112,7 +134,7 @@ public final class CatalogRestResource {
     @GET
     @Path("/config")
     public Response getConfig() {
-        ConfigResponse config = new ConfigResponse(Map.of(), Map.of());
+        ConfigResponse config = new ConfigResponse(Map.of(), Map.of(), ADVERTISED_ENDPOINTS);
         return Response.ok(config).build();
     }
 

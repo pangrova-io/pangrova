@@ -120,6 +120,17 @@ public interface ConnectorTableHandle {
         return java.util.Optional.empty();
     }
 
+    /**
+     * Returns the format's own metadata document for the exact metadata this handle captured.
+     *
+     * <p>The document is the format's native serialization, not a Pangrova projection: a consumer that
+     * speaks the format's protocol must be able to parse it with the format's own parser. Empty means
+     * the connector cannot publish one; callers must never synthesize a document for such a table.</p>
+     */
+    default java.util.Optional<String> declaredFormatMetadataJson() {
+        return java.util.Optional.empty();
+    }
+
     /** Returns capabilities declared by the handle; undeclared means unsupported. */
     default TableCapabilities capabilities() {
         return TableCapabilities.UNSUPPORTED;

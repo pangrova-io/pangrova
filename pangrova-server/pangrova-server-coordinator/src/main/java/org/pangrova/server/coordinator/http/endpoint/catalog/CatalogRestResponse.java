@@ -1,5 +1,9 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.JsonNode;
+
 import java.util.List;
 import java.util.Map;
 
@@ -14,10 +18,12 @@ public final class CatalogRestResponse {
     /** GET /v1/config response. */
     public record ConfigResponse(
             Map<String, String> overrides,
-            Map<String, String> defaults) {
+            Map<String, String> defaults,
+            List<String> endpoints) {
         public ConfigResponse {
             overrides = Map.copyOf(overrides);
             defaults = Map.copyOf(defaults);
+            endpoints = List.copyOf(endpoints);
         }
     }
 
@@ -77,13 +83,19 @@ public final class CatalogRestResponse {
     /**
      * GET /v1/namespaces/{ns}/tables/{table} response.
      *
-     * @param metadataLocation the connector-published metadata file, or null when the format does
-     *                         not publish one
-     * @param metadata         the connector's own table projection
+     * <p>{@code metadata-location} and {@code metadata} are the table format's own document and are
+     * emitted only when the connector publishes one, so an Iceberg REST client can parse them with its
+     * own parser. {@code pangrova-metadata} is Pangrova's format-agnostic projection of the same table
+     * for Pangrova clients; it never replaces or imitates the format document.</p>
+     *
+     * @param metadataLocation  the connector-published metadata file, or absent when the format publishes none
+     * @param metadata          the format's own metadata document, or absent when the connector publishes none
+     * @param pangrovaMetadata  Pangrova's typed projection of the connector declaration
      */
     public record LoadTableResponse(
-            String metadataLocation,
-            TableMetadataPayload metadata) {}
+            @JsonProperty("metadata-location") @JsonInclude(JsonInclude.Include.NON_NULL) String metadataLocation,
+            @JsonInclude(JsonInclude.Include.NON_NULL) JsonNode metadata,
+            @JsonProperty("pangrova-metadata") TableMetadataPayload pangrovaMetadata) {}
 
     /**
      * Table metadata projected from the connector declaration. Every optional value stays null

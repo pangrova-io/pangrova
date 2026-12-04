@@ -237,6 +237,41 @@ class CatalogRestResourceTest {
     }
 
     @Test
+    void configAdvertisesExactlyTheServedRoutes() throws Exception {
+        var body = mapper.readTree(get("/v1/config", aliceToken).body());
+        assertThat(body.get("overrides")).isEmpty();
+        assertThat(body.get("defaults")).isEmpty();
+
+        List<String> advertised = new ArrayList<>();
+        body.get("endpoints").forEach(endpoint -> advertised.add(endpoint.asText()));
+        // Committing a table is not served, so it must stay absent: an official client replaces its
+        // own defaults with this list and would otherwise believe the route exists.
+        assertThat(advertised).containsExactlyInAnyOrder(
+                "GET /v1/{prefix}/namespaces",
+                "POST /v1/{prefix}/namespaces",
+                "GET /v1/{prefix}/namespaces/{namespace}",
+                "HEAD /v1/{prefix}/namespaces/{namespace}",
+                "DELETE /v1/{prefix}/namespaces/{namespace}",
+                "POST /v1/{prefix}/namespaces/{namespace}/properties",
+                "GET /v1/{prefix}/namespaces/{namespace}/tables",
+                "POST /v1/{prefix}/namespaces/{namespace}/tables",
+                "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+                "GET /v1/{prefix}/namespaces/{namespace}/views");
+    }
+
+    @Test
+    void tokenEndpointRejectsEveryGrantInsteadOfIssuingAnUnusableToken() throws Exception {
+        var response = postForm("/v1/oauth/tokens",
+                "grant_type=client_credentials&client_id=alice&client_secret=secret", aliceToken);
+        assertThat(response.statusCode()).as(response.body()).isEqualTo(501);
+        var body = mapper.readTree(response.body());
+        assertThat(body.get("error").asText()).isEqualTo("unsupported_grant_type");
+        assertThat(body.get("error_description").asText()).contains("does not mint catalog access tokens");
+    }
+
+    @Test
     void rootListingReturnsCatalogsAndParentListingReturnsSchemas() throws Exception {
         var root = mapper.readTree(get("/v1/namespaces", aliceToken).body());
         assertThat(names(root.get("namespaces"))).contains(List.of("test_catalog"));
@@ -430,9 +465,11 @@ class CatalogRestResourceTest {
         var body = mapper.readTree(response.body());
         // No connector capability publishes the metadata file, so the projection reports none
         // even though the connector's own properties carry a metadata-location key.
-        assertThat(body.hasNonNull("metadataLocation")).isFalse();
+        assertThat(body.hasNonNull("metadata-location")).isFalse();
+        // This connector publishes no format document, so the Iceberg-shaped field stays absent.
+        assertThat(body.hasNonNull("metadata")).isFalse();
 
-        var declared = body.get("metadata");
+        var declared = body.get("pangrova-metadata");
         assertThat(declared.get("formatVersion").asInt()).isEqualTo(2);
         assertThat(declared.get("tableUuid").asText()).isEqualTo(ORDERS_UUID);
         assertThat(declared.get("location").asText()).isEqualTo(ORDERS_LOCATION);
@@ -470,8 +507,9 @@ class CatalogRestResourceTest {
         assertThat(created.statusCode()).isEqualTo(200);
 
         var body = mapper.readTree(created.body());
-        assertThat(body.hasNonNull("metadataLocation")).isFalse();
-        var declared = body.get("metadata");
+        assertThat(body.hasNonNull("metadata-location")).isFalse();
+        assertThat(body.hasNonNull("metadata")).isFalse();
+        var declared = body.get("pangrova-metadata");
         assertThat(declared.hasNonNull("formatVersion")).isFalse();
         assertThat(declared.hasNonNull("tableUuid")).isFalse();
         assertThat(declared.hasNonNull("location")).isFalse();
@@ -614,6 +652,17 @@ class CatalogRestResourceTest {
 
     private HttpResponse<String> post(String path, String body, String token) throws Exception {
         return send("POST", path, body, token);
+    }
+
+    private HttpResponse<String> postForm(String path, String form, String token) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .method("POST", HttpRequest.BodyPublishers.ofString(form))
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/x-www-form-urlencoded");
+        if (token != null) {
+            builder.header("Authorization", "Bearer " + token);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> send(String method, String path, String body, String token) throws Exception {

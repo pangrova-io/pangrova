@@ -13,16 +13,22 @@ isolated development only; they are not production deployment instructions.
 All endpoints produce and consume `application/json`. Identifier characters are
 restricted to alphanumerics, underscore, dot, and dash.
 
-:::note Not an Iceberg REST client endpoint
-This API exposes Pangrova's own catalog and schema model. Table metadata is
-projected from what the connector owner actually publishes: `formatVersion`,
-`tableUuid` and `location` come from the connector's table handle and published
-table identity, per-field `id` from the format's field identifiers, and
-`metadataLocation` from the metadata file of the exact metadata the connector
-captured, which stays `null` when the connector cannot prove it.
-Pangrova never synthesizes an Iceberg identity for a table that does not
-have one. Do not point an external Iceberg REST client at this endpoint expecting
-Iceberg catalog semantics.
+:::note Iceberg REST client compatibility
+A table whose connector publishes an Iceberg metadata document is served in the Iceberg
+REST catalog shape: `metadata-location` and `metadata` carry the format's own document,
+so the official `org.apache.iceberg.rest.RESTCatalog` can load the table with its own
+parser and read that metadata file with its own file IO. `GET /v1/config` advertises
+exactly the routes this API serves, so an official client discovers them instead of
+assuming its own defaults.
+
+Pangrova's own format-agnostic projection of the same table is served under the vendor
+key `pangrova-metadata`; it never replaces or imitates the format document. A connector
+that publishes no Iceberg document — Paimon or Lance, for example — is still browsable
+through this API, but it is not an Iceberg catalog and must not be read as one.
+
+Table commits are not served. Because the advertised endpoint list replaces an official
+client's defaults, committing a table is refused by the client itself instead of
+reaching an unimplemented route.
 :::
 
 ## Namespace model
@@ -52,6 +58,11 @@ current RBAC grants — catalog access, `SHOW_SCHEMAS`, `SHOW_TABLES`, `SHOW_COL
 `CREATE_CATALOG` / `ALTER_CATALOG` / `DROP_CATALOG` privileges. Authentication
 success alone never grants catalog access.
 
+`POST /v1/oauth/tokens` is rejected with `501`: the Coordinator verifies tokens issued by
+the configured identity provider and holds no signing authority, so it cannot mint a
+token this API would accept. Configure clients with a bearer token from your identity
+provider instead of a client credential.
+
 Base URL:
 
 ```
@@ -69,6 +80,37 @@ authenticated caller like the rest of `/v1`.
 curl -H "Authorization: Bearer $PANGROVA_TOKEN" \
   https://coordinator.example.com:8080/v1/config
 ```
+
+`overrides` and `defaults` are empty: Pangrova configures catalogs per catalog
+deployment, not through client-supplied defaults. `endpoints` lists every route this
+API really serves, in the REST catalog endpoint notation. The `{prefix}` segment is
+part of that notation and is never a request path.
+
+```json
+{
+  "overrides": {},
+  "defaults": {},
+  "endpoints": [
+    "GET /v1/{prefix}/namespaces",
+    "POST /v1/{prefix}/namespaces",
+    "GET /v1/{prefix}/namespaces/{namespace}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}",
+    "POST /v1/{prefix}/namespaces/{namespace}/properties",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables",
+    "POST /v1/{prefix}/namespaces/{namespace}/tables",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "GET /v1/{prefix}/namespaces/{namespace}/views"
+  ]
+}
+```
+
+An official Iceberg REST client replaces its own default endpoint set with this list as
+soon as it is non-empty, so the list stays honest: a route that is not served — table
+commits, table renames, table registration, metrics reporting, credential vending,
+scan planning — is absent, and the client refuses those operations itself.
 
 ## Namespaces
 
@@ -191,12 +233,34 @@ curl -X DELETE -H "Authorization: Bearer $PANGROVA_TOKEN" \
 
 ### Table metadata projection
 
-`GET .../tables/{table}` returns the connector's own declaration:
+`GET .../tables/{table}` returns the table's own metadata document plus Pangrova's
+projection of it:
 
 ```json
 {
-  "metadataLocation": "s3://bucket/wh/warehouse/analytics/events/metadata/00001-6f1b0f2a.metadata.json",
+  "metadata-location": "s3://bucket/wh/warehouse/analytics/events/metadata/00001-6f1b0f2a.metadata.json",
   "metadata": {
+    "format-version": 2,
+    "table-uuid": "6f1b0f2a-0c1e-4f2b-9f7a-2b1c3d4e5f60",
+    "location": "s3://bucket/wh/warehouse/analytics/events",
+    "last-sequence-number": 1,
+    "last-updated-ms": 1764902400000,
+    "last-column-id": 2,
+    "current-schema-id": 0,
+    "schemas": [
+      {"type": "struct", "schema-id": 0, "fields": [
+        {"id": 1, "name": "id", "required": true, "type": "long"},
+        {"id": 2, "name": "name", "required": false, "type": "string"}
+      ]}
+    ],
+    "default-spec-id": 0,
+    "partition-specs": [{"spec-id": 0, "fields": []}],
+    "last-partition-id": 999,
+    "default-sort-order-id": 0,
+    "sort-orders": [{"order-id": 0, "fields": []}],
+    "properties": {"write.format.default": "parquet"}
+  },
+  "pangrova-metadata": {
     "formatVersion": 2,
     "tableUuid": "6f1b0f2a-0c1e-4f2b-9f7a-2b1c3d4e5f60",
     "location": "s3://bucket/wh/warehouse/analytics/events",
@@ -214,16 +278,24 @@ curl -X DELETE -H "Authorization: Bearer $PANGROVA_TOKEN" \
 }
 ```
 
-`formatVersion` comes from the connector's table handle, and `tableUuid` and
-`location` come from the connector-published table identity. All three are `null`
-when the connector cannot prove them, and Pangrova never substitutes a default.
-Field identifiers are reported only when the format assigns them.
+`metadata-location` and `metadata` are the format's own document — the exact metadata
+the connector captured for this declaration, so they always describe the same schema,
+partition spec and identity. The example above abbreviates that document; the served
+value is the format's complete metadata JSON, parseable by the format's own parser.
+Both fields are emitted only when the connector publishes such a document. A connector
+that publishes none — Paimon or Lance, for example — omits both, and Pangrova never
+synthesizes an Iceberg document for a table that does not have one.
 
-`metadataLocation` is the metadata file of the exact metadata the connector
-captured for this declaration, so it always describes the same schema, partition
-spec and identity reported in `metadata`. It is `null` when the connector cannot
-prove which metadata file its declaration came from; Pangrova then reports none
-rather than substituting the table root or re-reading a newer metadata file.
+`metadata-location` is the metadata file of that document. It is absent when the
+connector cannot prove which metadata file its declaration came from; Pangrova then
+reports none rather than substituting the table root or re-reading a newer metadata
+file.
+
+`pangrova-metadata` is Pangrova's format-agnostic projection of the same declaration,
+for Pangrova clients. `formatVersion` comes from the connector's table handle, and
+`tableUuid` and `location` come from the connector-published table identity. All three
+are `null` when the connector cannot prove them, and Pangrova never substitutes a
+default. Field identifiers are reported only when the format assigns them.
 `schemaId`, `currentSchemaId`, `specId` and `defaultSpecId` are the format's own
 identifiers, taken from the connector's table declaration; they are `null` when the
 connector publishes none, and `partitionSpecs` is empty when the connector declares no
