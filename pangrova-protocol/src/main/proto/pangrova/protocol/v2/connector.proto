@@ -261,6 +261,30 @@ message ScanPartitionDetail {
   uint64 physical_rows = 2;
   Checksum manifest_sha256 = 3;
   Checksum physical_schema_sha256 = 4;
+  // Private exact modern read contract; legacy ABI readers must reject it.
+  LancePartitionReadReceipts exact_read_receipts = 6;
+}
+
+// Source-relative path is supplied by the format-selected partition. The
+// shared filesystem receipt gives its original immutable object revision;
+// the content digest is independently acknowledged by the catalog.
+message LanceReadObjectReceipt {
+  string relative_path = 1;
+  ExactObjectRevisionRef revision = 2;
+  Checksum content_sha256 = 3;
+}
+
+message LancePartitionReadReceipts {
+  LanceReadObjectReceipt manifest = 1;
+  repeated LanceReadObjectReceipt objects = 2;
+  Checksum selected_membership_sha256 = 3;
+  // Original complete seal is distinct from this bounded selected subset.
+  uint64 complete_data_objects = 4;
+  Checksum complete_membership_sha256 = 5;
+  // Final physical scan projection in exact ordinal order. The metadata-only
+  // original manifest request has none; a dispatched selected reader must
+  // carry the projection echoed by the SDK and resolved from its bound ReadRel.
+  repeated string physical_projection = 6;
 }
 
 message PhysicalFileScanDetail {

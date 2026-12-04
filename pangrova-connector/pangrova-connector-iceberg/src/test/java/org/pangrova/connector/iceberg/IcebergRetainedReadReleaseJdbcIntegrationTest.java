@@ -11,6 +11,13 @@ class IcebergRetainedReadReleaseJdbcIntegrationTest extends ContainerTestBase {
     @TempDir Path warehouse;
 
     @Test
+    void originalFullEligibilityRequiresTheActualJdbcReleaseCohort() throws Exception {
+        var postgres = IcebergJdbcTestDatabase.instance();
+        IcebergRetainedReadReleaseTest.verifyPublicOriginalFullEligibility(
+                postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword(), warehouse);
+    }
+
+    @Test
     void reobservesOriginalTagAbsenceAfterSnapshotExpiry() throws Exception {
         var postgres = IcebergJdbcTestDatabase.instance();
         IcebergRetainedReadReleaseTest.verifyJdbcReplay(

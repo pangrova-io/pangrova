@@ -100,6 +100,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_RECOVER_EXECUTOR_CREATION = 21;
   RUNTIME_COMMAND_TYPE_FINALIZE_FUNCTION_CATALOG = 22;
   RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS = 23;
+  RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ = 24;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -185,6 +186,31 @@ message DatasetScanPartitionsResult {
   bool has_more = 6;
   uint64 next_partition_id = 7;
   AcceptedSourceSnapshotRef accepted_snapshot = 8;
+}
+
+// Private modern read planning. The original selected envelope contains ONLY
+// the admitted immutable manifest receipt; the complete seal remains original.
+// No data carriers, provider credentials, or row payload cross this command.
+message DatasetPlanPartitionReadRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  ScanPartitionDetail manifest_partition = 3;
+  repeated string physical_projection = 4;
+  uint64 deadline_epoch_ms = 5;
+  // Caller-selected maximum; Worker must reserve it under its actual control owner.
+  uint64 metadata_budget_bytes = 6;
+}
+message LancePartitionObjectRequirement {
+  string relative_path = 1;
+  // Absent when the accepted SDK manifest does not record a physical size.
+  optional uint64 expected_size_bytes = 2;
+}
+message DatasetPlanPartitionReadResult {
+  ScanPartitionDetail manifest_partition = 1;
+  repeated string physical_projection = 2;
+  repeated LancePartitionObjectRequirement objects = 3;
+  // The synchronous metadata owner has joined all entered SDK operations.
+  bool sdk_joined = 4;
 }
 
 // Metadata only. The standard NamedStruct is the same physical schema consumed

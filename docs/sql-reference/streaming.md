@@ -74,11 +74,13 @@ alone never completes a range. A completed range with no decoded rows still
 finishes its original connector INSERT or MERGE sink and publishes a real
 fingerprint-bearing catalog commit before acknowledging offsets. No
 processing time or event counts are inferred from invisible offsets.
-MAINTENANCE records the actual range observation with the original write
-intent and compact commit receipt. This retains exact source format,
-record/control/row counts and observed source times through recovery.
-COMBINED Worker receipts currently retain offsets without event-time
-observations; missing event time remains unknown, not the processing clock.
+In COMBINED mode, each successful Worker reports the counts of consumed records,
+control records, decoded envelopes and missing event times for each staged range.
+It also reports the earliest and latest source event times when available.
+The Coordinator validates these observations against the issued task and its
+source ranges before publication. Both COMBINED and MAINTENANCE retain the
+range observations in the write intent and compact commit receipt. An event
+with no source time keeps its timestamp unknown.
 Both roles recover offsets from the exact committed journal receipt under the
 current stream checkpoint. A missing prior interval blocks advancement; replay
 of an already acknowledged receipt is idempotent.
@@ -214,8 +216,16 @@ AS SELECT * FROM catalog.schema.orders WHERE status = 'ACTIVE';
 
 A continuous query is created as a Dynamic Table whose target lag is the
 `REFRESH EVERY` interval. Creation bootstraps a full generation; the durable
-materialization scheduler refreshes it at that interval. The default remains
-`FULL`. To require proven incremental refresh, specify `REFRESH_MODE = INCREMENTAL`
+materialization scheduler claims it when due. After a successful scheduled
+refresh, the next deadline is its durable publication time plus the interval.
+This is a scheduling target, not a guaranteed execution interval. The default
+remains `FULL`. A single replay-safe current Iceberg projection/filter on an official
+JDBC catalog with local HadoopFileIO can select the original retained FULL
+path; its owner and release follow the same durable materialization lifecycle.
+Other supported ordinary sources retain the existing FULL path. The first
+cohort's independent Native scheduling qualification is required before a
+production support claim. To require proven incremental refresh, specify
+`REFRESH_MODE = INCREMENTAL`
 after the interval and optionally pin `INCREMENTAL_STRATEGY = APPEND_ONLY` or
 `PARTITION_REPLACE`. Both use the same eligibility and publication rules as a
 Dynamic Table; unsupported changes fail rather than trigger a hidden full refresh.
@@ -661,7 +671,10 @@ attempt exists, its fields are null. The published refresh kind and definition
 revision describe only the committed generation currently referenced by the
 head. The first or repair refresh can be `FULL` while the requested mode
 is `INCREMENTAL`. The publication timestamp and schedule deadline do not
-by themselves establish that source snapshots are current.
+by themselves establish that source snapshots are current. Schedule
+`last_success_at` records the last successfully settled scheduled publication;
+`published_at` records the current generation's publication, which can also
+come from creation or a manual refresh.
 
 Listings do not open every source: they report `NOT_OBSERVED` with a null
 observation time. An explicit `DESCRIBE DYNAMIC TABLE` or

@@ -3,6 +3,9 @@ package org.pangrova.worker.task;
 import org.pangrova.worker.exception.TaskAdmissionException;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.SourcePreparationResult;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TaskAttemptId;
@@ -342,6 +345,39 @@ class TaskAdmissionRegistryTest {
         assertThatThrownBy(() -> registry.seal(seal.toBuilder().setDeadlineEpochMs(3000).build(), true))
                 .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("issued task");
         assertThat(registry.reserve(task, "duplicate").first()).isFalse();
+    }
+
+    @Test
+    void nativeExecutionAndSourcePreparationKeepTheirOwnHandlesAndTerminalOutcomes() {
+        var registry = new TaskAdmissionRegistry(4, NOW);
+        var task = exactDeadlineTask();
+        var nativeOwner = registry.reserve(task, "worker-task");
+        nativeOwner.admitted();
+        var protocol = CanonicalProtocolIdentity.current();
+        var sourceTask = task.toBuilder().setAttempt(
+                task.getAttempt().toBuilder().setTaskId("source-preparation")).setProtocol(protocol).build();
+        var authority = sealRequest(sourceTask).toBuilder().setProtocol(protocol).build();
+        var preparation = registry.reserveSourcePreparation(authority);
+        preparation.admitted();
+        assertThat(registry.isSourcePreparation(authority)).isTrue();
+        assertThat(registry.isSourcePreparation(sealRequest(task))).isFalse();
+        assertThat(registry.resolve(task.getAttempt().getTaskId())).isEqualTo("worker-task");
+        assertThat(registry.resolveRuntimeFilterAttempt(task.getAttempt())).isEqualTo("worker-task");
+        assertThat(registry.resolve(sourceTask.getAttempt().getTaskId())).isNull();
+        assertThat(registry.resolveRuntimeFilterAttempt(sourceTask.getAttempt())).isNull();
+        assertThat(registry.inFlightTaskCount()).isEqualTo(2);
+
+        // Model the preparation owner joining and releasing its actual resources. Its exit
+        // evidence is independent from the still-live Native execution.
+        var exit = CanonicalTaskAdmissionSeals.closedWithoutOwner(authority);
+        var result = SourcePreparationResult.newBuilder().setAttempt(authority.getAttempt())
+                .setError(exit.getError()).setIoJoined(true).build();
+        registry.preparationFinished(authority, exit, result);
+        assertThat(registry.preparationTerminal(authority)).isPresent();
+        assertThat(registry.seal(authority, true).exitReceipt(authority))
+                .contains(CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(exit));
+        assertThat(registry.inFlightTaskCount()).isOne();
+        assertThat(registry.resolveRuntimeFilterAttempt(task.getAttempt())).isEqualTo("worker-task");
     }
 
     @Test

@@ -38,11 +38,13 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class CdcStreamExecutionTest {
+    private static final long TEST_DEADLINE = 4_102_444_800_000L;
 
     @Test
     void dispatchesCollectsPublishesAndThenAcknowledgesOffsets() {
@@ -88,6 +90,114 @@ class CdcStreamExecutionTest {
             assertThat(range.consumedRecords()).isEqualTo(10);
             assertThat(range.earliest()).contains(Instant.ofEpochSecond(-1L, 12345));
         });
+    }
+
+    @Test
+    void remainingWaitUsesTheEarlierOfTheOriginalDeadlineAndLocalTaskTimeout() {
+        var taskTimeout = Duration.ofSeconds(2);
+        assertThat(CdcStreamExecution.remainingWait(TEST_DEADLINE - 3_000L, TEST_DEADLINE, taskTimeout))
+                .isEqualTo(taskTimeout);
+        assertThat(CdcStreamExecution.remainingWait(TEST_DEADLINE - 250L, TEST_DEADLINE, taskTimeout))
+                .isEqualTo(Duration.ofMillis(250));
+        assertThat(CdcStreamExecution.remainingWait(TEST_DEADLINE, TEST_DEADLINE, taskTimeout)).isZero();
+    }
+
+    @Test
+    void completedFirstTaskDoesNotIssueAnotherAfterTheSharedPublicationDeadline() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var clock = new AtomicLong(TEST_DEADLINE - 1_000L);
+        var plan = deadlinePlan(5L, TEST_DEADLINE);
+        assertThat(plan.tasks()).hasSize(2);
+        var dispatched = new java.util.ArrayList<String>();
+        var execution = new CdcStreamExecution(task -> {
+            dispatched.add(task.getAttempt().getTaskId());
+            completeTask(tracker, completions, task);
+            clock.set(TEST_DEADLINE);
+        }, completions, journal, intent -> { throw new AssertionError("Incomplete publication"); },
+                (source, fingerprint) -> { throw new AssertionError("Incomplete checkpoint"); },
+                Duration.ofSeconds(2), Optional.empty(), clock::get);
+        assertThatThrownBy(() -> execution.execute(plan, writePlan(), stream(), new Session(),
+                42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("deadline exhausted before dispatch");
+        assertThat(dispatched).containsExactly(plan.tasks().get(0).getAttempt().getTaskId());
+        assertThat(tracker.getTaskRequest(plan.tasks().get(1).getAttempt().getTaskId())).isNull();
+        assertThat(journal.getEntry("query")).isEmpty();
+        assertThat(completions.activeWaiterCount()).isZero();
+    }
+
+    @Test
+    void exactTerminalAlreadyAvailableAtDeadlineCanStillCommitItsCompletePublication() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var clock = new AtomicLong(TEST_DEADLINE - 1_000L);
+        var plan = deadlinePlan(10L, TEST_DEADLINE);
+        var published = new java.util.ArrayList<WriteCommitEntry>();
+        var acknowledged = new java.util.ArrayList<CdcSourceCommitIdentity>();
+        var execution = new CdcStreamExecution(task -> {
+            completeTask(tracker, completions, task);
+            clock.set(TEST_DEADLINE);
+        }, completions, journal, published::add, (source, fingerprint) -> acknowledged.add(source),
+                Duration.ofSeconds(2), Optional.empty(), clock::get);
+        var intent = execution.execute(plan, writePlan(), stream(), new Session(),
+                42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory);
+        assertThat(published).containsExactly(intent);
+        assertThat(acknowledged).containsExactly(intent.cdcSource());
+        assertThat(journal.isCommitted("query")).isTrue();
+        assertThat(completions.activeWaiterCount()).isZero();
+    }
+
+    @Test
+    void slowDispatchConsumesItsOriginalWaitBudgetButRetainsIssuedDrainAuthority() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var clock = new AtomicLong(TEST_DEADLINE - 1_000L);
+        var plan = deadlinePlan(10L, TEST_DEADLINE);
+        var task = plan.tasks().get(0);
+        var submitted = SubmitTaskRequest.from(task);
+        var taskId = task.getAttempt().getTaskId();
+        var queryId = task.getAttempt().getQueryOrJobId();
+        var execution = new CdcStreamExecution(request -> {
+            tracker.registerTask(queryId, taskId);
+            tracker.registerTaskRequest(taskId, submitted);
+            tracker.bindDispatchTarget(submitted, org.pangrova.coordinator.worker.TestWorkerInfoBuilder
+                    .active("worker-1", "worker-host", 8080, 9090));
+            tracker.enterTaskDispatch(submitted);
+            tracker.markScheduled(queryId, taskId);
+            clock.set(TEST_DEADLINE);
+        }, completions, journal, intent -> { throw new AssertionError("Incomplete publication"); },
+                (source, fingerprint) -> { throw new AssertionError("Incomplete checkpoint"); },
+                Duration.ofSeconds(2), Optional.empty(), clock::get);
+        assertThatThrownBy(() -> execution.execute(plan, writePlan(), stream(), new Session(),
+                42L, 1_000L, "coordinator", "process", 7L, CdcStreamExecutionTest::inventory))
+                .isInstanceOf(IllegalStateException.class)
+                .hasCauseInstanceOf(java.util.concurrent.TimeoutException.class);
+        assertThat(completions.activeWaiterCount()).isZero();
+        assertThat(tracker.getTaskRequest(taskId)).isEqualTo(submitted);
+        assertThat(tracker.executionDrainReceipt(taskId)).isEmpty();
+        assertThat(completions.accept(submitted, report(task), canonical(task))).isTrue();
+        assertThat(tracker.executionDrainReceipt(taskId)).contains(canonical(task));
+        assertThat(journal.getEntry(queryId)).isEmpty();
+    }
+
+    private static CdcTaskPlanner.CdcTaskPlan deadlinePlan(long rangeSize, long deadline) {
+        return CdcTaskPlanner.plan(stream(), new CdcTaskPlanner.SourceOffsets(inventory()), writePlan(),
+                Map.of(new TopicPartitionOffset("orders", 0), 0L), rangeSize, 10L, 1,
+                attempt(), security(), grant(), deadline, "uuid", 42L);
+    }
+
+    private static void completeTask(CoordinatorTaskTracker tracker, CdcTaskCompletionRegistry completions,
+            org.pangrova.protocol.v2.TaskRequest task) {
+        String queryId = task.getAttempt().getQueryOrJobId();
+        String taskId = task.getAttempt().getTaskId();
+        tracker.registerTask(queryId, taskId);
+        tracker.markScheduled(queryId, taskId);
+        var submitted = SubmitTaskRequest.from(task);
+        tracker.registerTaskRequest(taskId, submitted);
+        assertThat(completions.accept(submitted, report(task), canonical(task))).isTrue();
     }
 
     @ParameterizedTest

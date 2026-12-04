@@ -2,6 +2,12 @@
 use lance_io::object_store::ObjectStoreParams;
 use prost::Message;
 use std::collections::HashMap;
+#[cfg(pangrova_sdk_modern_storage)]
+use std::sync::{Arc, Mutex};
+#[cfg(pangrova_sdk_modern_storage)]
+use lance_io::object_store::{ObjectStoreRegistry, storage_options::StorageOptionsAccessor};
+#[cfg(pangrova_sdk_modern_storage)]
+use object_store::{aws::AmazonS3, client::HttpClient};
 
 use crate::canonical::pangrova::protocol::v2::{
     CatalogExecutionBinding, ObjectStoreExecutionBinding as Binding,
@@ -20,12 +26,52 @@ impl PublishedFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtomicCommitStore {
+    Local,
+    S3ConditionalPut,
+}
+
+impl AtomicCommitStore {
+    pub(crate) fn for_uri(uri: &str) -> Result<Self, String> {
+        if !uri.contains("://") || uri.starts_with("file://") {
+            return Ok(Self::Local);
+        }
+        if uri.starts_with("s3://") {
+            return Ok(Self::S3ConditionalPut);
+        }
+        Err(format!(
+            "Lance atomic manifest commit is not configured for URI scheme: {uri}"
+        ))
+    }
+
+    #[cfg(not(pangrova_sdk_modern_storage))]
+    pub(crate) fn store_params(self) -> ObjectStoreParams {
+        let mut params = ObjectStoreParams::default();
+        if self == Self::S3ConditionalPut {
+            params.storage_options = Some(HashMap::from([(
+                "aws_conditional_put".to_owned(),
+                "etag".to_owned(),
+            )]));
+        }
+        params
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct StorageContext {
     catalog: CatalogExecutionBinding,
     warehouse: String,
     tenant: String,
     options: HashMap<String, String>,
+    // The same decoded immutable owner survives each scoped call. No
+    // shared provider client across catalog deployments/tenants/tasks.
+    #[cfg(pangrova_sdk_modern_storage)]
+    registry: Arc<ObjectStoreRegistry>,
+    #[cfg(pangrova_sdk_modern_storage)]
+    artifact_client: Arc<Mutex<Option<(AmazonS3, HttpClient)>>>,
+    #[cfg(pangrova_sdk_modern_storage)]
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl StorageContext {
@@ -41,6 +87,12 @@ impl StorageContext {
             warehouse,
             tenant: "tenant".into(),
             options: HashMap::new(),
+            #[cfg(pangrova_sdk_modern_storage)]
+            registry: Arc::new(ObjectStoreRegistry::default()),
+            #[cfg(pangrova_sdk_modern_storage)]
+            artifact_client: Arc::new(Mutex::new(None)),
+            #[cfg(pangrova_sdk_modern_storage)]
+            runtime: crate::modern_read_ffi::runtime().expect("local test runtime"),
         }
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -102,6 +154,12 @@ impl StorageContext {
             warehouse: binding.warehouse_uri,
             tenant: binding.tenant_id,
             options,
+            #[cfg(pangrova_sdk_modern_storage)]
+            registry: Arc::new(ObjectStoreRegistry::default()),
+            #[cfg(pangrova_sdk_modern_storage)]
+            artifact_client: Arc::new(Mutex::new(None)),
+            #[cfg(pangrova_sdk_modern_storage)]
+            runtime: crate::modern_read_ffi::runtime()?,
         })
     }
 
@@ -183,9 +241,20 @@ impl StorageContext {
 
     pub(crate) async fn open_exact_version_reader(&self, uri: &str, version: &str, size: u64)
             -> Result<crate::exact_version_range::ExactVersionReader, String> {
-        let (store, path) = self.artifact_s3(uri)?;
-        let region = self.options.get("aws_region").ok_or("Missing exact object region")?;
-        crate::exact_version_range::ExactVersionReader::s3(&store, &path, region, version, size).await
+        #[cfg(not(pangrova_sdk_modern_storage))]
+        {
+            let (store, path) = self.artifact_s3(uri)?;
+            let region = self.options.get("aws_region").ok_or("Missing exact object region")?;
+            crate::exact_version_range::ExactVersionReader::s3(&store, &path, region, version, size).await
+        }
+        #[cfg(pangrova_sdk_modern_storage)]
+        {
+            let (store, client, path) = self.artifact_transport(uri)?;
+            let region = self.options.get("aws_region").ok_or("Missing exact object region")?;
+            let tls = self.options.get("aws_allow_http").map(String::as_str) == Some("false");
+            crate::exact_version_range::ExactVersionReader::in_session(
+                &store, &client, &path, region, version, size, tls).await
+        }
     }
 
     pub(crate) fn versioned_s3(&self, dataset_uri: &str, tenant: &str)
@@ -196,7 +265,35 @@ impl StorageContext {
     // A task's bounded admission must not silently fund SDK payload retries.
     pub(crate) fn artifact_s3(&self, uri: &str)
             -> Result<(object_store::aws::AmazonS3, object_store::path::Path), String> {
-        self.s3_backend(uri, &self.tenant, true)
+        #[cfg(not(pangrova_sdk_modern_storage))]
+        { self.s3_backend(uri, &self.tenant, true) }
+        #[cfg(pangrova_sdk_modern_storage)]
+        {
+            let (store, _, path) = self.artifact_transport(uri)?;
+            Ok((store, path))
+        }
+    }
+
+    #[cfg(pangrova_sdk_modern_storage)]
+    fn artifact_transport(&self, uri: &str)
+            -> Result<(AmazonS3, HttpClient, object_store::path::Path), String> {
+        self.require_uri(uri, Some(&self.tenant))?;
+        let location = url::Url::parse(uri).map_err(|_| "Invalid versioned S3 object URI")?;
+        if location.scheme() != "s3" { return Err("Storage generations require the bound S3 backend".into()); }
+        let (_, path) = object_store::ObjectStoreScheme::parse(&location)
+            .map_err(|_| "Invalid scoped S3 object path")?;
+        let mut active = self.artifact_client.lock().unwrap_or_else(|failure| failure.into_inner());
+        if active.is_none() {
+            // Building an explicitly configured SDK client is local. No
+            // provider or credential network wait under the owner mutex.
+            let (store, _) = self.s3_backend(uri, &self.tenant, true)?;
+            let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact S3 endpoint")?;
+            let origin = url::Url::parse(endpoint).map_err(|_| "Invalid scoped S3 endpoint")?;
+            let client = HttpClient::new(crate::exact_s3_transport::client(&origin)?);
+            *active = Some((store, client));
+        }
+        let (store, client) = active.as_ref().ok_or("Scoped S3 client initialization failed")?;
+        Ok((store.clone(), client.clone(), path))
     }
 
     fn s3_backend(&self, dataset_uri: &str, tenant: &str, artifact: bool)
@@ -217,12 +314,58 @@ impl StorageContext {
         Ok((builder.build().map_err(|e| e.to_string())?, base))
     }
 
+    #[cfg(not(pangrova_sdk_modern_storage))]
     pub(crate) fn params(&self, mut params: ObjectStoreParams) -> ObjectStoreParams {
         params
             .storage_options
             .get_or_insert_with(HashMap::new)
             .extend(self.options.clone());
         params
+    }
+
+    #[cfg(pangrova_sdk_modern_storage)]
+    fn static_params(&self) -> ObjectStoreParams {
+        // The official Lance 15 accessor retains the supplied immutable
+        // Worker-owned settings. No ambient provider or implicit refresh.
+        ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                StorageOptionsAccessor::with_static_options(self.options.clone()))),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(pangrova_sdk_modern_storage)]
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
+        &self.runtime
+    }
+
+    /// Original ordinary physical-file authority, not a retained revision.
+    /// One configured provider owner remains scoped to this StorageContext.
+    #[cfg(pangrova_sdk_modern_storage)]
+    pub(crate) async fn ordinary_object_store(&self, uri: &str)
+            -> Result<(Arc<dyn object_store::ObjectStore>, object_store::path::Path), String> {
+        self.require_uri(uri, None)?;
+        if uri.starts_with("s3://") {
+            let (store, path) = self.artifact_s3(uri)?;
+            Ok((Arc::new(store), path))
+        } else {
+            let (store, path) = lance_io::object_store::ObjectStore::from_uri_and_params(
+                self.registry.clone(), uri, &self.static_params()).await
+                .map_err(|_| "Cannot open scoped ordinary storage object")?;
+            Ok((store.inner.clone(), path))
+        }
+    }
+
+    #[cfg(pangrova_sdk_modern_storage)]
+    pub(crate) async fn ordinary_range(&self, uri: &str, offset: u64, end: u64)
+            -> Result<bytes::Bytes, String> {
+        use object_store::ObjectStoreExt;
+        let (store, path) = self.ordinary_object_store(uri).await?;
+        if end > store.head(&path).await.map_err(|_| "Object size unavailable")?.size {
+            return Err("Object range exceeds its immutable object".into());
+        }
+        store.get_range(&path, offset..end).await
+            .map_err(|_| "Object range was not acknowledged".into())
     }
 }
 
@@ -395,8 +538,14 @@ mod tests {
             security_token: String::new(),
         });
         let storage = StorageContext::decode(&value.encode_to_vec()).unwrap();
+        #[cfg(not(pangrova_sdk_modern_storage))]
         let params = storage.params(ObjectStoreParams::default());
+        #[cfg(not(pangrova_sdk_modern_storage))]
         let options = params.storage_options.unwrap();
+        #[cfg(pangrova_sdk_modern_storage)]
+        let params = storage.static_params();
+        #[cfg(pangrova_sdk_modern_storage)]
+        let options = params.storage_options().unwrap();
         assert_eq!(
             options.get("aws_endpoint").unwrap(),
             "http://minio.example.invalid:9000"

@@ -17,7 +17,7 @@ fn membership() -> AcceptedManifest {
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let c_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(&schema).unwrap();
     let legacy = unsafe {
-        pangrova_lance_schema_fence::import_c_schema(std::ptr::from_ref(&c_schema).cast())
+        crate::physical_schema_identity::import_c_schema(std::ptr::from_ref(&c_schema).cast())
     }
     .unwrap();
     AcceptedManifest {
@@ -26,7 +26,7 @@ fn membership() -> AcceptedManifest {
         membership_id: "a".repeat(64),
         size: 1,
         digest: [0; 32],
-        schema_digest: pangrova_lance_schema_fence::fingerprint(&legacy),
+        schema_digest: crate::physical_schema_identity::fingerprint(&legacy),
         storage_version: None,
         naming: ManifestNamingScheme::V2,
     }
@@ -79,6 +79,25 @@ fn catalog_resolver_never_discovers_a_physical_newer_or_detached_manifest() {
             .unwrap();
         let location = handler.resolve_latest_location(base, &sdk).await.unwrap();
         assert_eq!(location.path, reference.manifest_path());
+        assert!(location.last_modified.is_none());
+        assert!(handler
+            .is_manifest_path_authoritative(
+                base,
+                reference.version,
+                &location.path,
+                sdk.inner.as_ref()
+            )
+            .await
+            .unwrap());
+        assert!(!handler
+            .is_manifest_path_authoritative(
+                base,
+                reference.version + 1,
+                &future,
+                sdk.inner.as_ref()
+            )
+            .await
+            .unwrap());
         assert_eq!(
             location.identity.as_deref(),
             Some(reference.membership_id.as_str())
@@ -337,6 +356,8 @@ fn actual_hidden_modern_fragment_references_are_rejected_even_without_flags() {
             file_type: DeletionFileType::Array,
             num_deleted_rows: Some(1),
             base_id: None,
+            path: None,
+            inline: None,
         });
         modern.fragments = Arc::new(vec![fragment]);
         // Intentionally no new manifest flag: positive fragment inventory is

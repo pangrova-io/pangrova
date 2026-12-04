@@ -20,6 +20,7 @@ import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.jdbc.JdbcCatalog;
 import org.apache.iceberg.parquet.Parquet;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
@@ -39,6 +40,7 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJour
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -246,6 +248,119 @@ public class IcebergJdbcPublicationIntegrationTest {
         var spool = Files.createDirectory(directory.resolve("spool"));
         var history = exercise(db, StorageType.S3, "https://storage.example.invalid", fixture::provider, spool, "none");
         overwrite(db, history, fixture::provider, spool);
+    }
+
+    @Test
+    void officialS3RetainedCompactionAdmission() throws Exception {
+        var db = MigratedPostgres.create();
+        exerciseCompactionAdmission(db, directory);
+        assertObjectOwners(db);
+    }
+
+    @Test
+    void compactionObjectOwnerRegistryBackfillsActualPriorReceipts() throws Exception {
+        var db = SharedPostgres.isolatedDataSource();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("244").load().migrate();
+        // Create the original ordinary SDK publication and recorded maintenance admission before V245.
+        exerciseCompactionAdmission(db, directory);
+        var originalPointer = pointer(db);
+        var originalSlots = count(db, "write_commit_reserved_objects");
+        var originalReceipts = count(db, "write_commit_receipts");
+        var originalPublications = count(db, "iceberg_catalog_publications");
+        var originalMembers = count(db, "iceberg_catalog_publication_members");
+        var originalAdmissions = count(db, "iceberg_compaction_admissions");
+
+        var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("245").load();
+        assertThat(upgraded.migrate().migrationsExecuted).isOne();
+        upgraded.validate();
+        assertObjectOwners(db);
+        assertThat(pointer(db)).isEqualTo(originalPointer);
+        assertThat(count(db, "write_commit_reserved_objects")).isEqualTo(originalSlots);
+        assertThat(count(db, "write_commit_receipts")).isEqualTo(originalReceipts);
+        assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(originalPublications);
+        assertThat(count(db, "iceberg_catalog_publication_members")).isEqualTo(originalMembers);
+        assertThat(count(db, "iceberg_compaction_admissions")).isEqualTo(originalAdmissions);
+        assertThat(upgraded.migrate().migrationsExecuted).isZero();
+    }
+
+    private static void assertObjectOwners(DataSource db) throws SQLException {
+        assertThat(count(db, "iceberg_object_owners")).isEqualTo(2L);
+        try (var connection = db.getConnection();
+             var statement = connection.createStatement();
+             var rows = statement.executeQuery("""
+                     SELECT NOT EXISTS (
+                         SELECT 1 FROM write_commit_reserved_objects s
+                         LEFT JOIN iceberg_object_owners o ON o.fingerprint=s.fingerprint
+                         WHERE o.write_fingerprint IS DISTINCT FROM s.fingerprint
+                            OR o.compaction_fingerprint IS NOT NULL
+                     ), NOT EXISTS (
+                         SELECT 1 FROM iceberg_compaction_admissions a
+                         LEFT JOIN iceberg_object_owners o ON o.fingerprint=a.fingerprint
+                         WHERE o.compaction_fingerprint IS DISTINCT FROM a.fingerprint
+                            OR o.write_fingerprint IS NOT NULL
+                     )
+                     """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getBoolean(1)).isTrue();
+            assertThat(rows.getBoolean(2)).isTrue();
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
+    /** Actual same-PostgreSQL catalog, original SDK publication and current maintenance lease. */
+    public static void exerciseCompactionAdmission(DataSource db, Path directory) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
+            PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+            var spool = Files.createDirectory(directory.resolve("spool"));
+            var data = draft("s3://fixture-bucket/warehouse/db/docs", spool, 7L);
+            var first = IcebergWriteObjectAuthorityIntegrationTest.prepareInitial(db, StorageType.S3,
+                    fixture.wire().endpoint(), fixture::provider, "none").record(db, List.of(data.fragment()));
+            var base = initialize(db, first, fixture::provider, spool);
+            upload(first, data, base.inventory(), fixture::provider, spool);
+            var published = write(first, base.metadata().metadataFileLocation(), fixture::provider, spool);
+            var version = IcebergServingReadFixture.observeVersion(db, first);
+            var originalPointer = pointer(db);
+            var originalSlots = slots(db, first);
+            var originalPublications = count(db, "iceberg_catalog_publications");
+            var originalAdmissions = count(db, "iceberg_compaction_admissions");
+            var originalObjects = fixture.wire().completedObjects();
+            var originalRequests = fixture.wire().requests().size();
+            var admission = IcebergServingReadFixture.prepareCompactionAdmission(db, first, version);
+            assertThat(admission.parent().snapshot()).isEqualTo(published.publishedVersion());
+            assertThat(admission.parent().metadataUri()).isEqualTo(originalPointer);
+            assertThat(admission.plan().baseSnapshot()).isEqualTo(published.publishedVersion());
+            assertThat(admission.parent().digest()).isEqualTo(java.util.HexFormat.of()
+                    .formatHex(published.manifestSha256()));
+            // A read-only preview does not record a maintenance admission. Durable preparation records it once,
+            // using the same original input and persisted timestamp, and never changes the catalog head.
+            assertThat(count(db, "iceberg_compaction_admissions")).isEqualTo(originalAdmissions);
+            var recorded = IcebergServingReadFixture.admitCompactionAdmission(db, first, admission);
+            assertThat(count(db, "iceberg_compaction_admissions")).isEqualTo(originalAdmissions + 1);
+            try (var c = db.getConnection();
+                 var read = c.prepareStatement("""
+                         SELECT run_id,parent_fingerprint,actor,lease_holder,lease_epoch,version_before,admitted_at
+                         FROM iceberg_compaction_admissions WHERE fingerprint=?
+                         """)) {
+                read.setString(1, admission.plan().fingerprint());
+                try (var rows = read.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getObject(1, UUID.class)).isEqualTo(admission.run().runId());
+                    assertThat(rows.getString(2)).isEqualTo(admission.parent().plan().fingerprint());
+                    assertThat(rows.getString(3)).isEqualTo(admission.principal());
+                    assertThat(rows.getString(4)).isEqualTo(admission.run().holder());
+                    assertThat(rows.getLong(5)).isEqualTo(admission.run().epoch());
+                    assertThat(rows.getString(6)).isEqualTo(admission.run().versionBefore());
+                    assertThat(rows.getObject(7, java.time.OffsetDateTime.class).toInstant())
+                            .isEqualTo(recorded.admittedAt());
+                    assertThat(rows.next()).isFalse();
+                }
+            }
+            assertThat(pointer(db)).isEqualTo(originalPointer);
+            assertThat(slots(db, first)).isEqualTo(originalSlots);
+            assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(originalPublications);
+            assertThat(fixture.wire().completedObjects()).isEqualTo(originalObjects);
+            assertThat(fixture.wire().requests()).hasSize(originalRequests);
+        });
     }
 
     private void fixture(StorageType provider) throws Exception {

@@ -26,6 +26,7 @@ pub(crate) async fn partition(dataset: &Dataset, id: u64) -> scan::Partition {
         physical_schema_sha256: Some(checksum(canonical_schema_fingerprint(&schema).to_vec())),
         manifest_sha256: Some(checksum(manifest_digest(dataset).await)),
         accepted_snapshot: None,
+        exact_read_receipts: None,
     }
 }
 

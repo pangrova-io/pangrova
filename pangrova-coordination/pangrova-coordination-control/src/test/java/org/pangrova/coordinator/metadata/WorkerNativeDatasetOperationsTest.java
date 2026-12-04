@@ -10,6 +10,13 @@ import org.pangrova.connector.api.metadata.SourceCleanupBatch;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -21,6 +28,7 @@ import org.pangrova.metadata.api.enums.CatalogType;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -121,6 +129,58 @@ class WorkerNativeDatasetOperationsTest {
             control.cleanupSourceObjects(session("tenant"), reservation);
             assertThat(calls).containsExactly("reserveCleanup");
         }
+    }
+
+    @Test
+    void privateReadReceiptsUseTheOriginalLiveAuthorityWithoutIssuingAWorkerTask() {
+        String root = "s3://bucket/warehouse/example.lance";
+        String scope = "b".repeat(64);
+        String fingerprint = "a".repeat(64);
+        String manifest = "_pangrova/prepared/" + fingerprint + ".manifest";
+        String manifestSha = "c".repeat(64);
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "catalog-incarnation", 1),
+                "tenant", "table-identity", 1, root, 1, manifest, HexFormat.of().parseHex(manifestSha),
+                new byte[32], 7, "V2", fingerprint, 1, scope);
+        var identity = SourceRetentionIdentity.from(snapshot);
+        var requirements = new NativeDatasetReadReceiptPort.Requirements(identity, 3, 4,
+                List.of(new NativeDatasetReadReceiptPort.ObjectRequirement("data/example.lance", 10)));
+        // These are test-only values for forwarding semantics; the actual PostgreSQL receipt
+        // selection integration verifies the original durable accepted closure separately.
+        var manifestReceipt = new CatalogObjectMembership.ExactReceipt(root + "/" + manifest,
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/example.lance/" + manifest, "m1", 7),
+                manifestSha);
+        var dataReceipt = new CatalogObjectMembership.ExactReceipt(root + "/data/example.lance",
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/example.lance/data/example.lance", "d1", 10),
+                "d".repeat(64));
+        var exactScope = new CatalogObjectMembership.Scope(scope, root);
+        String digest = CatalogObjectMembership.verifyExact(exactScope, requirements.required(snapshot).iterator(),
+                List.of(dataReceipt).iterator()).digest(exactScope);
+        var selected = new SourceExactClosureAuthority.SelectedMembers(
+                new AcceptedSourceClosure(identity, manifestReceipt, 1, digest), List.of(dataReceipt), digest);
+        var calls = new ArrayList<String>();
+        var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
+                new Class<?>[] {ManagedSourceCatalog.class, SourceExactClosureAuthority.class},
+                (proxy, method, arguments) -> {
+                    calls.add(method.getName());
+                    assertThat(method.getName()).isEqualTo("selectAcceptedExactMembers");
+                    assertThat(arguments[0]).isSameAs(snapshot);
+                    assertThat(arguments[1]).isEqualTo(requirements.required(snapshot));
+                    return selected;
+                });
+        var catalog = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                Map.of(), "", Set.of("tenant"), "catalog-incarnation", 1);
+        var dependencies = new WorkerNativeDatasetControl.Dependencies(
+                () -> { throw new AssertionError("No worker discovery needed"); },
+                () -> { throw new AssertionError("No journal needed"); },
+                () -> { throw new AssertionError("No owner lookup needed"); },
+                () -> { throw new AssertionError("No epoch needed"); });
+        try (var client = new NativeDatasetControlClient("unused-test-credential")) {
+            var control = new WorkerNativeDatasetControl(catalog, dependencies, client, authority);
+            var actual = control.hydrateReadReceipts(session("tenant"), snapshot, requirements);
+            assertThat(actual.selected()).isSameAs(selected);
+            assertThat(actual.requirements()).isSameAs(requirements);
+        }
+        assertThat(calls).containsExactly("selectAcceptedExactMembers");
     }
 
     private static ManagedSourceCatalog catalog(BiFunction<String, Object[], Object> operation) {

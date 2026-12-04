@@ -338,7 +338,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
                     object.tenant().value(), java.util.Optional.empty(), traceContexts.capture());
             state = queryManager.registerInternalExecution(session, definition.sql());
             StatementExecutionContext context = new StatementExecutionContext(
-                    state, queryId, session);
+                    state, queryId, session.withQueryAuthority(state.connectorAuthority()));
             kernels.service(context).refresh(new RefreshMaterialization(
                     object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim)));
             // Nothing else owns this query: no StatementDispatcher will publish an

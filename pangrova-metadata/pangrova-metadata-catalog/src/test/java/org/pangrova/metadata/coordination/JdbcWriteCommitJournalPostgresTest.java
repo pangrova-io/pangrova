@@ -378,8 +378,17 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
                 preserved = rows.getString(1);
             }
         }
+        var eventTimeMigration = org.flywaydb.core.Flyway.configure().dataSource(database)
+                .locations(location).target("218").load();
+        assertThat(eventTimeMigration.migrate().migrationsExecuted).isOne();
+
+        // Exercise the specific historical boundary, then verify every remaining migration
+        // before opening the current-generation journal.
         var flyway = org.flywaydb.core.Flyway.configure().dataSource(database).locations(location).load();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(18);
+        int remainingMigrations = flyway.info().pending().length;
+        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(remainingMigrations);
+        flyway.validate();
+        assertThat(flyway.info().pending()).isEmpty();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         var reopened = new JdbcWriteCommitJournal(database);
         assertThat(reopened.getEntry(original.queryId()).orElseThrow().cdcSource()).isEqualTo(source);

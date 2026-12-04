@@ -39,9 +39,24 @@ public final class JdbcExternalLanceEvidence {
         }
     }
 
-    /** Validate original S3 receipts and reconfirm the active registration before recording them. */
+    /**
+     * Enroll an observed external registration and its immutable original evidence together.
+     * Storage I/O verifies the supplied versions before the catalog transaction; an observation is
+     * not a complete SDK traversal, retention guarantee, write authority, or public read admission.
+     */
+    public Reference registerObserved(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
+            throws IOException {
+        return enroll(observation, location, byteBudget, true);
+    }
+
+    /** Validate original provider receipts and reconfirm an already active registration before recording them. */
     public Reference record(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
             throws IOException {
+        return enroll(observation, location, byteBudget, false);
+    }
+
+    private Reference enroll(ExternalLanceObservation observation, ObjectLocation location, long byteBudget,
+            boolean register) throws IOException {
         var registration = observation.registration();
         var bytes = JsonMapperFactory.shared().writeValueAsBytes(observation);
         if (bytes.length > MAX_ENCODED) {
@@ -51,11 +66,16 @@ public final class JdbcExternalLanceEvidence {
                 Sha256Digests.sha256Hex(bytes));
         requireReference(ref);
         transaction(c -> {
-            requireActive(c, observation);
+            if (register) requireCatalog(c, observation);
+            else requireActive(c, observation);
             return null;
         });
         verifyObjects(observation, location, byteBudget);
         return transaction(c -> {
+            if (register) {
+                requireCatalog(c, observation);
+                external.registerObserved(c, registration);
+            }
             requireActive(c, observation);
             try (var sql = c.prepareStatement("""
                     INSERT INTO external_lance_registration_evidence
@@ -105,11 +125,16 @@ public final class JdbcExternalLanceEvidence {
 
     private static void verifyObjects(ExternalLanceObservation observation, ObjectLocation location, long byteBudget)
             throws IOException {
-        if (!observation.objects().get(0).namespaceId().equals(location.revisionScopeSha256())) {
+        StorageType storageType = observation.storageType();
+        if (storageType != location.profile().type()
+                || !observation.objects().get(0).namespaceId().equals(location.revisionScopeSha256())) {
             throw new SecurityException("External Lance verification location differs from its catalog");
         }
+        if (storageType == StorageType.OSS && location.profile().credentials().isEmpty()) {
+            throw new SecurityException("External OSS observation requires a scoped credential profile");
+        }
         var loader = JdbcExternalLanceEvidence.class.getClassLoader();
-        try (var provider = ObjectStoreProviders.open(StorageType.S3, loader)) {
+        try (var provider = ObjectStoreProviders.open(storageType, loader)) {
             observation.verify(location, provider.accessor(location.profile()), byteBudget);
         }
     }

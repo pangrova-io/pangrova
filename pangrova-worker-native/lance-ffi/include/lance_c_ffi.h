@@ -224,6 +224,28 @@ typedef struct LanceCObjectStat {
   uint8_t version[PANGROVA_LANCE_STAT_MAX_VERSION_BYTES];
   uint8_t etag[PANGROVA_LANCE_STAT_MAX_ETAG_BYTES];
 } LanceCObjectStat;
+
+/** Private joined-read owner for the future single modern SDK Native cohort.
+ * The existing ABI17 product reader does not accept this table. Each accepted
+ * object transfers one already-admitted host context exactly once:
+ *
+ * - stat/read are synchronous, bounded and joined; output pointers are borrowed
+ *   only inside the call. No URI or provider selection is performed by Rust.
+ * - cancel requests retirement of the governing task and may race an entered
+ *   callback. It is not the operation for releasing one read cursor.
+ * - close releases only this object's context after all its entered callbacks
+ *   have joined. It must not revoke unrelated cursors or task leases.
+ *
+ * The host functions must be thread-safe and never throw across the C ABI.
+ * The Worker owns the actual task retirement and physical read lease. */
+typedef struct LanceCJoinedReadOwner {
+  void* owner;
+  int32_t (*stat)(void*, LanceCObjectStat*);
+  int32_t (*read)(void*, uint64_t, uint8_t*, size_t);
+  void (*cancel)(void*);
+  void (*close)(void*);
+} LanceCJoinedReadOwner;
+
 typedef enum LanceCStatStatus {
   LANCE_C_STAT_OK = 0,
   LANCE_C_STAT_TRANSPORT = -1,

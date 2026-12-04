@@ -1,6 +1,8 @@
 package org.pangrova.testing.integration.catalog;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,9 +14,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.IntSupplier;
+import java.util.function.Supplier;
+import javax.net.ssl.SSLContext;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -23,7 +30,9 @@ import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.lance.LanceConnectorFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -33,6 +42,7 @@ import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvide
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.testing.testkit.MinioContainer;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -46,6 +56,7 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@Isolated
 class ExternalLanceEvidenceIntegrationTest {
     private static final String BUCKET = "lance-external";
     private static final String ROOT = "s3://" + BUCKET + "/external/source.lance";
@@ -70,6 +81,133 @@ class ExternalLanceEvidenceIntegrationTest {
         }
     }
 
+    @Test
+    @Timeout(180)
+    void observedRegistrationAtomicallyEnrollsOriginalEvidence() throws Exception {
+        S3SdkWireFixture.exercise(temporary, BUCKET, fixture ->
+                exerciseObservedRegistration(MigratedPostgres.create(), fixture));
+    }
+
+    @Test
+    @Timeout(180)
+    void observedOssRegistrationUsesDistinctExternalRootAndOfficialVersionedProvider() throws Exception {
+        OssSdkWireFixture.exercise(temporary, "lance-observed", fixture ->
+                exerciseObservedOssRegistration(MigratedPostgres.create(), fixture));
+    }
+
+    static void exerciseObservedRegistration(DataSource db, S3SdkWireFixture.Session fixture) throws Exception {
+        exerciseObservedRegistration(db, new ObservedStorage(StorageType.S3, fixture.wire().endpoint(),
+                fixture::provider, () -> fixture.wire().currentObjects().size()));
+    }
+
+    static void exerciseObservedOssRegistration(DataSource db, OssSdkWireFixture.Session fixture) throws Exception {
+        // The production SPI uses its normal system trust owner. Install only this isolated test CA.
+        var previous = SSLContext.getDefault();
+        try {
+            SSLContext.setDefault(fixture.tls());
+            exerciseObservedRegistration(db, new ObservedStorage(StorageType.OSS, fixture.wire().endpoint(),
+                    fixture::provider, () -> fixture.wire().currentObjects().size()));
+        } finally {
+            SSLContext.setDefault(previous);
+        }
+    }
+
+    private record ObservedStorage(StorageType type, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> provider, IntSupplier objectCount) {
+        String region() { return type == StorageType.S3 ? "us-east-1" : "cn-hangzhou"; }
+
+        String externalRoot() {
+            return (type == StorageType.S3 ? "s3://" : "oss://") + BUCKET + "/external";
+        }
+
+        String datasetRoot() { return externalRoot() + "/source.lance"; }
+
+        Map<String, String> catalogProperties() {
+            String warehouse = type == StorageType.S3 ? "s3://" + BUCKET + "/managed"
+                    : "file:///tmp/lance-observed-managed";
+            String prefix = type == StorageType.S3 ? "native.storage.s3." : "external.storage.oss.";
+            return Map.of("warehouse", warehouse, "external_read_root", externalRoot(),
+                    prefix + "endpoint", endpoint, prefix + "region", region(),
+                    prefix + "path-style-access", "true", prefix + "tls-enabled", "true");
+        }
+
+        ObjectLocation location() {
+            return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, type, datasetRoot(), endpoint, region(),
+                    Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
+                    Map.of("path-style-access", "true"));
+        }
+    }
+
+    private static void exerciseObservedRegistration(DataSource db, ObservedStorage storage) throws Exception {
+        var properties = storage.catalogProperties();
+        new LanceConnectorFactory().validateConfiguration(properties);
+        CatalogStorageRoutingContract.validateRaw("lance", properties);
+        var descriptor = new CatalogDescriptor("external", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                properties, "", Set.of(TENANT));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision());
+        var registry = registry(db, deployment);
+        registry.createSchema(TENANT, "db");
+        var location = storage.location();
+        String root = storage.datasetRoot();
+        var input = loadFixture();
+        var receipts = new HashMap<String, Receipt>();
+        try (var owner = storage.provider().get()) {
+            var objects = owner.accessor(location.profile());
+            var files = input.path("files").fields();
+            while (files.hasNext()) {
+                var file = files.next();
+                byte[] bytes = file.getValue().binaryValue();
+                var written = objects.put(location, file.getKey(), new ByteArrayInputStream(bytes),
+                        bytes.length, "application/octet-stream");
+                receipts.put(file.getKey(), new Receipt(location.revisionScopeSha256(),
+                        root + "/" + file.getKey(), written.immutableVersionId(), bytes.length,
+                        Sha256Digests.sha256Hex(bytes)));
+            }
+        }
+        var old = observation(deployment, input, 1, root, receipts);
+        var next = observation(deployment, input, 2, root, receipts);
+        var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
+        var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
+        var evidence = registry.externalLanceEvidence();
+        assertThat(registry.loadExternal(old.registration().key())).isEmpty();
+        if (storage.type() == StorageType.OSS) {
+            assertThatThrownBy(() -> registry.registerExternal(old.registration()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+            assertThat(registry.loadExternal(old.registration().key())).isEmpty();
+        }
+        assertThatThrownBy(() -> evidence.registerObserved(old, location, 1)).hasMessageContaining("budget");
+        assertThat(registry.loadExternal(old.registration().key())).isEmpty();
+        var a = evidence.registerObserved(old, location, BUDGET);
+        assertThat(registry.loadExternal(old.registration().key()).orElseThrow()
+                .sameRegistration(old.registration())).isTrue();
+        assertThat(evidence.registerObserved(old, location, BUDGET)).isEqualTo(a);
+        assertThat(evidence.record(old, location, BUDGET)).isEqualTo(a);
+        evidence.pin(a, first);
+        registry.unregisterExternal(old.registration());
+        assertThat(registry.loadExternal(old.registration().key())).isEmpty();
+        var b = evidence.registerObserved(next, location, BUDGET);
+        assertThat(registry.loadExternal(next.registration().key()).orElseThrow()
+                .sameRegistration(next.registration())).isTrue();
+        evidence.pin(b, second);
+        var reopened = registry(db, deployment).externalLanceEvidence();
+        assertThat(reopened.verifyAvailable(a, first, location, BUDGET).objects()).isEqualTo(old.objects());
+        assertThat(reopened.verifyAvailable(b, second, location, BUDGET).objects()).isEqualTo(next.objects());
+        registry.unregisterExternal(next.registration());
+        reopened.revoke(a, first);
+        reopened.revoke(b, second);
+        assertThat(registry.loadExternal(next.registration().key())).isEmpty();
+        assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
+    }
+
+    private static JsonNode loadFixture() throws IOException {
+        try (var input = ExternalLanceEvidenceIntegrationTest.class.getResourceAsStream(
+                "/lance/external-observations-14.json")) {
+            return JsonMapperFactory.shared().readTree(input);
+        }
+    }
+
     private void exercise(S3Client s3, URI endpoint) throws Exception {
         var db = MigratedPostgres.create();
         var descriptor = new CatalogDescriptor("external", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE, Map.of(
@@ -86,10 +224,7 @@ class ExternalLanceEvidenceIntegrationTest {
         var location = ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.S3, ROOT,
                 endpoint.toString(), "us-east-1", Map.of("access-key-id", "minioadmin",
                         "secret-access-key", "minioadmin"), Map.of("path-style-access", "true"));
-        JsonNode fixture;
-        try (var input = getClass().getResourceAsStream("/lance/external-observations-14.json")) {
-            fixture = JsonMapperFactory.shared().readTree(input);
-        }
+        JsonNode fixture = loadFixture();
         var receipts = new HashMap<String, Receipt>();
         var files = fixture.path("files").fields();
         while (files.hasNext()) {
@@ -100,8 +235,8 @@ class ExternalLanceEvidenceIntegrationTest {
             receipts.put(file.getKey(), new Receipt(location.revisionScopeSha256(), ROOT + "/" + file.getKey(),
                     put.versionId(), bytes.length, Sha256Digests.sha256Hex(bytes)));
         }
-        var old = observation(deployment, fixture, 1, receipts);
-        var next = observation(deployment, fixture, 2, receipts);
+        var old = observation(deployment, fixture, 1, ROOT, receipts);
+        var next = observation(deployment, fixture, 2, ROOT, receipts);
         var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
         var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
         registry.registerExternal(old.registration());
@@ -180,17 +315,17 @@ class ExternalLanceEvidenceIntegrationTest {
     }
 
     private static ExternalLanceObservation observation(SourceCatalogDeployment deployment, JsonNode fixture,
-            int version, Map<String, Receipt> receipts) throws Exception {
+            int version, String root, Map<String, Receipt> receipts) throws Exception {
         var selected = fixture.path("snapshots").path(Integer.toString(version));
         String manifest = selected.path("manifest").asText();
         var objects = new ArrayList<Receipt>();
         selected.path("paths").forEach(path -> objects.add(receipts.get(path.asText())));
         byte[] schema = fixture.path("schema").binaryValue();
         var key = new SourceTableKey(TENANT, new SchemaTableName("db", "source"));
-        var registration = new ExternalSourceRegistration(key, UUID.randomUUID().toString(), ROOT, version,
+        var registration = new ExternalSourceRegistration(key, UUID.randomUUID().toString(), root, version,
                 HexFormat.of().parseHex(Sha256Digests.sha256Hex(schema)),
                 HexFormat.of().parseHex(receipts.get(manifest).sha256()), schema, deployment.revision());
-        return new ExternalLanceObservation(deployment, registration, ROOT + "/" + manifest, objects);
+        return new ExternalLanceObservation(deployment, registration, root + "/" + manifest, objects);
     }
 
     private static JdbcManagedSourceCatalog registry(DataSource db, SourceCatalogDeployment deployment) {

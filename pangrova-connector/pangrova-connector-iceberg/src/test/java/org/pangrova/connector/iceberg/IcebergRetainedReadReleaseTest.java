@@ -56,6 +56,50 @@ class IcebergRetainedReadReleaseTest {
         }
     }
 
+    static void verifyPublicOriginalFullEligibility(String jdbcUrl, String user, String password, Path warehouse)
+            throws Exception {
+        String name = "original_full_" + UUID.randomUUID();
+        try (var catalog = catalog(name, jdbcUrl, user, password, warehouse.resolve("jdbc"))) {
+            var table = create(catalog);
+            table.newAppend().appendFile(write(table, 1)).commit();
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var selected = IcebergReadBinder.bindData(table,
+                    IcebergTableHandleFactory.fromTable("db", "events", table), null);
+            var snapshot = provider.describeOriginalRetainedFull(SOURCE, "fixture", selected, "fixture-policy")
+                    .orElseThrow();
+            assertThat(provider.recognizesExactReadToken(snapshot)).isTrue();
+            var pin = provider.pin(SOURCE, "fixture", snapshot,
+                    "materialization-retained-v1:" + UUID.randomUUID() + ":TARGET");
+            var physical = selected.schemaIdentity().orElseThrow().tableIdentity();
+            var request = new RetainedReadRelease.Request(UUID.randomUUID(), pin, selected.snapshotId().orElseThrow(),
+                    selected.sourceIdentity(), UUID.fromString(physical.formatTableUuid()), table.location());
+            assertThat(provider.resolveExactSnapshot(pin).snapshotId()).hasValue(request.selectedSnapshot());
+            table.refresh();
+            table.newAppend().appendFile(write(table, 2)).commit();
+            assertThat(provider.resolveExactSnapshot(pin).snapshotId()).hasValue(request.selectedSnapshot());
+            var historical = IcebergReadBinder.bindData(table,
+                    IcebergTableHandleFactory.fromTable("db", "events", table)
+                            .withSnapshotId(request.selectedSnapshot()), null);
+            assertThat(provider.describeOriginalRetainedFull(SOURCE, "fixture", historical, "fixture-policy"))
+                    .isEmpty();
+            assertThat(provider.describeSelected(SOURCE, "fixture", historical, "fixture-policy").snapshotToken())
+                    .isEqualTo(Long.toString(request.selectedSnapshot()));
+            assertThat(provider.releaseRetainedRead(request).matches(request)).isTrue();
+        }
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.resolve("hadoop").toUri().toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.createTable(TABLE, SCHEMA);
+            table.newAppend().appendFile(write(table, 1)).commit();
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var selected = IcebergReadBinder.bindData(table,
+                    IcebergTableHandleFactory.fromTable("db", "events", table), null);
+            assertThat(provider.describeOriginalRetainedFull(SOURCE, "fixture", selected, "fixture-policy"))
+                    .isEmpty();
+            assertThat(provider.describeSelected(SOURCE, "fixture", selected, "fixture-policy").snapshotToken())
+                    .isEqualTo(Long.toString(selected.snapshotId().orElseThrow()));
+        }
+    }
+
     static void verifyJdbcReplay(String jdbcUrl, String user, String password, Path warehouse) throws Exception {
         RetainedReadRelease.Request request;
         long first;
