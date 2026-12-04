@@ -529,9 +529,8 @@ public final class IcebergCompactionExecutor {
                         || !(posObj instanceof Long position) || position < 0) {
                     throw new IllegalStateException("Position-delete record lacks complete row evidence");
                 }
-                if (pathObj != null && posObj != null
-                        && pathObj.toString().equals(dataFilePath)) {
-                    positions.add(((Number) posObj).longValue());
+                if (pathObj.toString().equals(dataFilePath)) {
+                    positions.add(position);
                 }
             }
             if (count != deleteFile.recordCount()) {

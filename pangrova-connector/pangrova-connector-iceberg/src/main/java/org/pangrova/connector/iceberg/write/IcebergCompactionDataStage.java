@@ -178,12 +178,16 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
     }
 
     private static void requirePlainFile(FileScanTask task, int specId) {
-        var file = task.file();
-        if (task.spec().specId() != specId || file.specId() != specId || file.format() != FileFormat.PARQUET
-                || !task.deletes().isEmpty() || task.residual().op() != Expression.Operation.TRUE || task.start() != 0
-                || task.length() != file.fileSizeInBytes() || file.fileSizeInBytes() <= 0 || file.recordCount() < 0) {
+        if (!isPlainFile(task, specId)) {
             throw new IllegalArgumentException("Iceberg data stage requires whole disjoint plain Parquet files");
         }
+    }
+
+    static boolean isPlainFile(FileScanTask task, int specId) {
+        var file = task.file();
+        return task.spec().specId() == specId && file.specId() == specId && file.format() == FileFormat.PARQUET
+                && task.deletes().isEmpty() && task.residual().op() == Expression.Operation.TRUE && task.start() == 0
+                && task.length() == file.fileSizeInBytes() && file.fileSizeInBytes() > 0 && file.recordCount() >= 0;
     }
 
     private static void scan(Table table, FileScanTask task, IcebergRollingDataFiles output, Runnable requireActive) {

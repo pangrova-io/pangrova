@@ -29,8 +29,8 @@ import java.util.List;
 public final class IcebergCompactionGroupCodec {
     private static final int WIRE_VERSION = 1;
     private static final int MAX_TASK_BYTES = 1024 * 1024;
-    private static final int MAX_WIRE_BYTES = 8 * 1024 * 1024;
-    private static final int HEADER_BYTES = Integer.BYTES + Long.BYTES + Integer.BYTES;
+    static final int MAX_WIRE_BYTES = 8 * 1024 * 1024;
+    static final int HEADER_BYTES = Integer.BYTES + Long.BYTES + Integer.BYTES;
 
     private IcebergCompactionGroupCodec() {}
 
@@ -139,14 +139,24 @@ public final class IcebergCompactionGroupCodec {
         }
     }
 
-    private record SourceSchema(String schema, String spec) {
+    /** Number of framed bytes for a task; callers defer objects outside the codec's fixed wire budget. */
+    static int framedTaskBytes(FileScanTask task) {
+        int bytes = ScanTaskParser.toJson(task).getBytes(StandardCharsets.UTF_8).length;
+        return bytes <= MAX_TASK_BYTES ? Integer.BYTES + bytes : -1;
+    }
+
+    record SourceSchema(String schema, String spec) {
         static SourceSchema from(Table table) {
             return new SourceSchema(SchemaParser.toJson(table.schema()), PartitionSpecParser.toJson(table.spec()));
         }
 
+        boolean matches(FileScanTask task) {
+            return schema.equals(SchemaParser.toJson(task.schema()))
+                    && spec.equals(PartitionSpecParser.toJson(task.spec()));
+        }
+
         void requireTask(FileScanTask task) throws IOException {
-            if (!schema.equals(SchemaParser.toJson(task.schema()))
-                    || !spec.equals(PartitionSpecParser.toJson(task.spec()))) {
+            if (!matches(task)) {
                 throw new IOException("Iceberg compaction task differs from its verified source schema or spec");
             }
         }

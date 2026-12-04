@@ -279,6 +279,18 @@ class IcebergCompactionExecutorTest {
 
         assertThat(countDeleteFiles(table)).isGreaterThan(0);
 
+        List<Long> exactIds = new ArrayList<>();
+        try (var tasks = table.newScan().planFiles()) {
+            for (var task : tasks) {
+                IcebergLogicalParquetReader.forEachWholeFile(table, task,
+                        row -> exactIds.add((Long) row.getField("id")));
+            }
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+        assertThat(exactIds).containsExactly(0L, 1L, 3L, 5L, 7L, 8L, 9L);
+
+
         var summary = IcebergCompactionExecutor.compact(table);
 
         assertThat(summary.filesCompacted()).isEqualTo(1);
