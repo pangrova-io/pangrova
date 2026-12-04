@@ -424,7 +424,7 @@ class JournalManagedSourceReadRootsTest {
         assertThat(migrator.validateWithResult().validationSuccessful).isTrue();
         assertThat(migrator.migrate().migrationsExecuted).isZero();
         assertThat(count(source, "SELECT count(*) FROM information_schema.columns "
-                + "WHERE table_schema='public' AND table_name='managed_source_task_read_roots' "
+                + "WHERE table_schema=current_schema() AND table_name='managed_source_task_read_roots' "
                 + "AND column_name='source_format' AND column_default IS NULL")).isOne();
         try (var c = source.getConnection(); var statement = c.prepareStatement("""
                 SELECT r.source_format,r.lance_fingerprint,r.paimon_fingerprint,r.drained_at,

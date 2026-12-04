@@ -126,12 +126,17 @@ build_target() {
   input_capture="$(mktemp "${TMPDIR:-/tmp}/pangrova-lance-inputs.XXXXXX")"
   python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" capture \
     --root "$source_root" --capture "$input_capture"
-  if ! cargo --config "$SDK_CONFIG" metadata --locked --format-version 1 --filter-platform "$target" \
+  # Complete locked dependency acquisition before the warning-strict compilation.
+  # Cargo can report recovered transport warnings while downloading crates.
+  if ! cargo --config "$SDK_CONFIG" fetch --color never --locked --target "$target"; then
+    die "Lance dependency acquisition failed for $target"
+  fi
+  if ! cargo --config "$SDK_CONFIG" metadata --locked --offline --format-version 1 --filter-platform "$target" \
       | python3 "${SCRIPT_DIR}/lance-ffi-provenance.py" verify-sdk-resolution --root "$source_root"; then
     die "Cargo did not resolve the verified Lance SDK for $target"
   fi
   build_log="$(mktemp "${TMPDIR:-/tmp}/pangrova-lance-build.XXXXXX")"
-  if ! cargo --config "$SDK_CONFIG" build --color never --locked --release --target "$target" 2>&1 | tee "$build_log"; then
+  if ! cargo --config "$SDK_CONFIG" build --color never --locked --offline --release --target "$target" 2>&1 | tee "$build_log"; then
     die "Lance compilation failed; diagnostics retained at ${build_log}"
   fi
   if grep -Eq '^warning(\[|:)' "$build_log"; then
