@@ -436,3 +436,36 @@ V242 admits accepted versioned-S3 Paimon members into the existing public snapsh
 vector only with original serving-catalog publication evidence and an independent
 active retained owner for each confirmed member. Historical qualification and
 retirement semantics are unchanged.
+
+V243 records independent Dataset owners of exact accepted versioned-S3 Iceberg
+write publications. Acquired and terminally retired owners remain distinct;
+retirement is not physical reclamation or qualification of a new read cohort.
+
+V244 records the immutable original retained Iceberg parent and admitted
+table-maintenance run identity before private compaction staging. The current
+lease and exact same-PostgreSQL catalog pointer are checked in the admission
+transaction. This is not a normal write receipt, does not create physical
+object slots or publish a snapshot, and grants no cleanup authority. The
+physical maintenance owner, publication transition and durable outcome must
+be qualified independently before a public rewrite is admitted.
+
+V245 records one immutable physical owner identity for an existing ordinary
+write receipt or a recorded Iceberg compaction admission. Original V192 object
+reservations are unchanged; their owner foreign key now identifies the common
+registry, and old ordinary receipts remain retained by its foreign key.
+Existing ordinary write admission and V194 publication checks remain in force.
+A recorded maintenance owner cannot create physical slots or publish a
+snapshot until a separate maintenance lifecycle is qualified.
+
+V246 extends the original V194 accepted-publication evidence to the common
+V245 owner registry, with the existing original maintenance run as the
+logical terminal authority. The ordinary V213 INSERT/OVERWRITE receipt checks
+and the immutable accepted closure/pointer check remain in force. A future
+maintenance publication must preserve the original run admission, exact
+retained parent, verified original slots, new SDK pointer and terminal run
+details in one PostgreSQL transaction. Accepted maintenance run evidence cannot
+be rewritten after settlement. V192/V245 physical slot admission remains
+ordinary-write-only; V246 does not enable object allocation, public COMPACT,
+physical collection, or a new logical commit journal. Actual maintenance
+slot lifecycle and distributed candidate publication require separate SDK and
+end-to-end qualification before public activation.

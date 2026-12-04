@@ -4,6 +4,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.data.GenericRecord;
@@ -17,10 +18,14 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor.CompactionSummary;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.common.text.Utf8Order;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.MinioContainer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -33,6 +38,7 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -100,16 +106,37 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                 }
                 var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "holder", 3,
                         IcebergReadBinder.currentVersion(base).token());
-                var plan = new CatalogWriteObjectReservation.Plan(run.runId().toString(), "b".repeat(64), deployment,
-                        "tenant", "db", "items", run.tableId(), UUID.fromString(base.uuid()),
-                        base.currentSnapshot().snapshotId(), StorageType.S3, scope);
+                var originalPlan = new CatalogWriteObjectReservation.Plan("original", "b".repeat(64), deployment,
+                        "tenant", "db", "items", run.tableId(), UUID.fromString(base.uuid()), -1, StorageType.S3,
+                        scope);
+                var digest = CatalogObjectMembership.retained(scope, original.values().stream()
+                        .sorted(Comparator.comparing(CatalogObjectMembership.Receipt::uri, Utf8Order::compareUnsigned))
+                        .iterator()).digest(scope);
+                var parent = new IcebergCatalogPublication.Retained(originalPlan, baseUri,
+                        base.currentSnapshot().snapshotId(), base.currentSnapshot().sequenceNumber(), digest, original);
+                var admission = new IcebergCompactionAdmission("owner", run, parent);
+                var plan = admission.plan();
+                var originalContents = new ArrayList<String>();
+                var originalVersions = storage.listObjectVersions(r -> r.bucket(BUCKET)).versions();
+                try (var io = IcebergRetainedFileIO.open(ROOT, location,
+                        new S3ObjectStoreAccessorProvider(CREDENTIALS),
+                        IcebergPublicationProof.revisions(plan, original), 256, 4)) {
+                    var verified = IcebergCompactionParent.verifyReadOnly(admission, io,
+                            file -> originalContents.add(file.location()));
+                    assertThat(verified.metadata().metadataFileLocation()).isEqualTo(baseUri);
+                    assertThat(verified.identity()).isEqualTo(IcebergReadSchema.identity(
+                            base, SchemaParser.toJson(base.schema())));
+                    assertThat(verified.identity().formatTableUuid()).isEqualTo(base.uuid());
+                    assertThat(originalContents).hasSize(10);
+                }
+                assertThat(storage.listObjectVersions(r -> r.bucket(BUCKET)).versions()).isEqualTo(originalVersions);
                 for (var file : storage.listObjectsV2(r -> r.bucket(BUCKET)).contents()) {
                     storage.putObject(r -> r.bucket(BUCKET).key(file.key()),
                             RequestBody.fromBytes(new byte[Math.toIntExact(file.size())]));
                 }
                 IcebergCompactionCandidate.Candidate candidate;
                 try (var io = open(plan.executionId(), scope, location, ledger, original)) {
-                    candidate = IcebergCompactionCandidate.stage(run, plan, baseUri, io).orElseThrow();
+                    candidate = IcebergCompactionCandidate.stage(admission, io).orElseThrow();
                 }
                 assertThat(candidate.parentUri()).isEqualTo(baseUri);
                 assertThat(candidate.evidence().snapshotId()).isNotEqualTo(base.currentSnapshot().snapshotId());
@@ -119,17 +146,36 @@ class IcebergCompactionCandidateIntegrationTest extends ContainerTestBase {
                 assertThat(added.keySet().stream().filter(uri -> uri.endsWith(".parquet"))).hasSize(2);
                 assertThat(added.keySet().stream().filter(uri -> uri.endsWith(".avro"))).isNotEmpty();
                 assertThat(candidate.inventory()).containsAllEntriesOf(original).containsAllEntriesOf(added);
+                long originalDataBytes = original.values().stream().filter(r -> r.uri().endsWith(".parquet"))
+                        .mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
+                long producedDataBytes = added.values().stream().filter(r -> r.uri().endsWith(".parquet"))
+                        .mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
+                assertThat(candidate.summary()).isEqualTo(
+                        new CompactionSummary(10, 2, originalDataBytes, originalDataBytes - producedDataBytes, 0));
                 assertThat(candidate.evidence().selected()).extracting(CatalogObjectMembership.Required::uri)
                         .contains(candidate.metadataUri()).doesNotContain(baseUri);
                 assertThat(candidate.evidence().membershipDigest()).matches("[0-9a-f]{64}");
+                var terminal = candidate.terminalEvidence();
+                assertThat(terminal.runId()).isEqualTo(run.runId());
+                assertThat(terminal.fingerprint()).isEqualTo(plan.fingerprint());
+                assertThat(terminal.parentFingerprint()).isEqualTo(admission.parent().plan().fingerprint());
+                assertThat(terminal.snapshotId()).isEqualTo(candidate.evidence().snapshotId());
+                assertThat(terminal.sequence()).isEqualTo(candidate.evidence().sequence());
+                assertThat(terminal.membershipDigest()).isEqualTo(candidate.evidence().membershipDigest());
+                assertThat(terminal.terminalDetails()).containsEntry(
+                        "iceberg_compaction_fingerprint", plan.fingerprint());
                 var versions = storage.listObjectVersions(r -> r.bucket(BUCKET)).versions();
                 try (var io = open(plan.executionId(), scope, location, ledger, candidate.inventory())) {
                     var wrong = new ConnectorMaintenanceRun(run.tableId(), UUID.randomUUID(), "holder", 3,
                             run.versionBefore());
-                    assertThatThrownBy(() -> IcebergCompactionCandidate.stage(wrong, plan, baseUri, io))
+                    assertThatThrownBy(() -> IcebergCompactionCandidate.stage(
+                            new IcebergCompactionAdmission("owner", wrong, parent), io))
                             .hasMessageContaining("different maintenance run");
-                    assertThat(IcebergCompactionCandidate.stage(run, plan, baseUri, io)).contains(candidate);
+                    assertThat(IcebergCompactionCandidate.stage(admission, io)).contains(candidate);
                     var next = IcebergPublicationMetadata.read(io, candidate.metadataUri());
+                    assertThat(terminal.versionAfter()).isEqualTo(IcebergReadBinder.currentVersion(next).token());
+                    assertThat(terminal.terminalDetails()).containsEntry("iceberg_version_after",
+                            IcebergReadBinder.currentVersion(next).token());
                     var table = new BaseTable(new StaticTableOperations(next, io), "lake.db.items");
                     try (var tasks = table.newScan().planFiles()) {
                         assertThat(tasks).hasSize(2).allSatisfy(task -> {

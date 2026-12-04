@@ -203,7 +203,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
                 }
                 var verifyPartition = partitionVerifier(task.file());
                 IcebergCompactionExecutor.forEachSurvivingRow(table, schema, task,
-                        IcebergCompactionExecutor.collectDeletedPositions(table, task), (row, position) -> {
+                        IcebergCompactionExecutor.deletedPositions(table, task), (row, position) -> {
                             verifyPartition.accept(row);
                             List<Object> key = schema.columns().stream().map(field -> row.getField(field.name()))
                                     .map(value -> value instanceof CharSequence chars ? chars.toString() : value)

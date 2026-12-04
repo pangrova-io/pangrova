@@ -3,6 +3,7 @@ package org.pangrova.connector.iceberg;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor.CompactionSummary;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -93,6 +94,26 @@ class IcebergMaintenanceProceduresTest {
     }
 
     // -- compact ---------------------------------------------------------------
+
+    @Test
+    void compactResultPreservesFileCountsBeyondThirtyTwoBits() {
+        // Numeric contract only: this represents a large distributed result, not a physical PB test.
+        long compacted = 3_725_290_299L;
+        long produced = 1_862_645_149L;
+        long deletes = (long) Integer.MAX_VALUE + 3;
+        long rewritten = 500_000_000_000_000_000L;
+        long saved = 250_000_000_000_000_000L;
+        var summary = new CompactionSummary(compacted, produced, rewritten, saved, deletes);
+
+        var rows = IcebergMaintenanceProcedures.compactResult("maint_db.large_table", summary, 100);
+        assertThat(rows).hasSize(1);
+        var row = rows.get(0);
+        assertThat(row.getLong("files_compacted")).isEqualTo(compacted);
+        assertThat(row.getLong("files_produced")).isEqualTo(produced);
+        assertThat(row.getLong("delete_files_removed")).isEqualTo(deletes);
+        assertThat(row.getLong("bytes_rewritten")).isEqualTo(rewritten);
+        assertThat(row.getLong("bytes_saved")).isEqualTo(saved);
+    }
 
     @Test
     void compactEmptyTableReturnsZeroMetrics() {

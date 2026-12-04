@@ -5,10 +5,10 @@ import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.persistence.catalog.postgresql.enums.IcebergPublicationOwnerKind;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.HexFormat;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
@@ -46,10 +46,10 @@ final class JdbcIcebergRetainedOwners {
                 expected.snapshot())
                 .orElseThrow(() -> new IllegalStateException("Iceberg Dataset publication receipt differs"));
         var accepted = JdbcIcebergCatalogPublication.accepted(c, fingerprint);
-        if (accepted == null || !accepted.uri().equals(expected.metadataUri())
-                || accepted.sequence() != expected.sequence()
-                || accepted.outcome().publishedVersion() != expected.snapshot()
-                || !HexFormat.of().formatHex(accepted.outcome().manifestSha256()).equals(expected.membershipDigest())) {
+        if (accepted == null || accepted.ownerKind() != IcebergPublicationOwnerKind.WRITE
+                || !accepted.uri().equals(expected.metadataUri()) || accepted.sequence() != expected.sequence()
+                || accepted.snapshot() != expected.snapshot()
+                || !accepted.membershipDigest().equals(expected.membershipDigest())) {
             throw new IllegalStateException("Iceberg Dataset publication receipt differs");
         }
         return fingerprint;
