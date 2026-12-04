@@ -2,11 +2,38 @@
 //! No numeric coercion, dropped struct fields, or invalid-dimension-to-NULL cast is permitted.
 use std::sync::Arc;
 
-use arrow::array::{new_null_array, Array, ArrayRef, FixedSizeListArray, ListArray, MapArray, StructArray};
-use arrow::compute::concat;
-use arrow::error::ArrowError;
-use arrow::record_batch::RecordBatch;
+use arrow_array::{new_null_array, Array, ArrayRef, FixedSizeListArray, ListArray, MapArray, StructArray};
+use arrow_select::concat::concat;
+use arrow_schema::ArrowError;
+use arrow_array::RecordBatch;
 use arrow_schema::{DataType, FieldRef, SchemaRef};
+
+/// Move the C array out of its caller slot immediately. The schema remains
+/// borrowed, as required by the existing Native physical writer contract.
+pub(crate) fn take_native_array(
+    slot: &mut arrow_array::ffi::FFI_ArrowArray,
+) -> arrow_array::ffi::FFI_ArrowArray {
+    std::mem::replace(slot, arrow_array::ffi::FFI_ArrowArray::empty())
+}
+
+/// # Safety
+/// `array` and `schema` must be a corresponding valid Arrow C Data export.
+/// Consumes the array ownership; never takes ownership of the schema.
+pub(crate) unsafe fn import_native_rows(
+    array: arrow_array::ffi::FFI_ArrowArray,
+    schema: &arrow_schema::ffi::FFI_ArrowSchema,
+) -> Result<RecordBatch, String> {
+    let data = unsafe { arrow_array::ffi::from_ffi(array, schema) }
+        .map_err(|error| error.to_string())?;
+    if !matches!(data.data_type(), DataType::Struct(_)) {
+        return Err("Physical write input must be a complete Arrow struct".into());
+    }
+    let row = StructArray::from(data);
+    if row.null_count() != 0 || row.len() as u64 > crate::reader_output::MAX_BATCH_ROWS {
+        return Err("Physical write requires complete non-null rows within the ABI batch bound".into());
+    }
+    Ok(RecordBatch::from(row))
+}
 
 /// The caller owns the cumulative copy counter. Copies are recorded immediately,
 /// including materialized NULL slots, even when a later field fails validation.
@@ -91,18 +118,28 @@ fn fixed_vector(list: &ListArray, field: &FieldRef, dimension: i32, copied_buffe
         return Ok(Arc::new(FixedSizeListArray::try_new(field.clone(), dimension, values,
             list.nulls().cloned())?));
     }
-    let mut slices = Vec::with_capacity(list.len());
-    for row in 0..list.len() {
-        if list.is_null(row) {
-            // A NULL vector is distinct from a valid vector containing NULL elements.
-            slices.push(new_null_array(field.data_type(), dimension as usize));
-        } else {
-            let value = list.value(row);
-            if value.len() != dimension as usize {
-                return Err(invalid("Physical VECTOR dimension differs from a non-NULL input row"));
-            }
-            slices.push(adapt_array(&value, field.data_type(), copied_buffer_bytes)?);
+    // A sparse block of nullable vectors often contains long runs of the
+    // same shape. Allocate one child array per run rather than one per row.
+    // Complete dimension checks before materializing any padding.
+    for (row, pair) in offsets.windows(2).enumerate() {
+        if list.is_valid(row) && pair[1] - pair[0] != dimension {
+            return Err(invalid("Physical VECTOR dimension differs from a non-NULL input row"));
         }
+    }
+    let mut slices = Vec::new();
+    let mut start = 0;
+    while start < list.len() {
+        let null = list.is_null(start);
+        let mut end = start + 1;
+        while end < list.len() && list.is_null(end) == null { end += 1; }
+        let length = (end - start).checked_mul(dimension as usize)
+            .ok_or_else(|| invalid("Physical VECTOR element count overflow"))?;
+        if null {
+            slices.push(new_null_array(field.data_type(), length));
+        } else {
+            slices.push(list.values().slice(offsets[start] as usize, length));
+        }
+        start = end;
     }
     let values = if slices.is_empty() {
         new_null_array(field.data_type(), 0)
@@ -116,7 +153,7 @@ fn fixed_vector(list: &ListArray, field: &FieldRef, dimension: i32, copied_buffe
         list.nulls().cloned())?))
 }
 
-fn buffer_bytes(data: &arrow::array::ArrayData) -> Result<u64, ArrowError> {
+fn buffer_bytes(data: &arrow_data::ArrayData) -> Result<u64, ArrowError> {
     let mut bytes = 0u64;
     for buffer in data.buffers() {
         bytes = bytes.checked_add(buffer.len() as u64)
@@ -140,9 +177,27 @@ fn invalid(message: &str) -> ArrowError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::types::{Float32Type, Float64Type};
-    use arrow::array::{Float64Array, Int64Array};
+    use arrow_array::types::{Float32Type, Float64Type};
+    use arrow_array::{Float64Array, Int64Array};
     use arrow_schema::{Field, Schema};
+
+    #[test]
+    fn native_row_import_consumes_the_array_and_only_borrows_its_schema() {
+        let values = Int64Array::from(vec![Some(i64::MIN), None, Some(i64::MAX)]);
+        let buffer = values.values().as_ptr();
+        let rows = StructArray::from(vec![(
+            Arc::new(Field::new("id", DataType::Int64, true)), Arc::new(values) as ArrayRef,
+        )]);
+        let (mut array, schema) = arrow_array::ffi::to_ffi(&rows.to_data()).unwrap();
+        drop(rows);
+        let owned = take_native_array(&mut array);
+        assert!(array.is_released());
+        let batch = unsafe { import_native_rows(owned, &schema) }.unwrap();
+        drop(schema);
+        let values = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(values.values().as_ptr(), buffer);
+        assert_eq!(values.iter().collect::<Vec<_>>(), [Some(i64::MIN), None, Some(i64::MAX)]);
+    }
 
     #[test]
     fn sliced_vectors_preserve_double_precision_null_parents_and_null_elements() {
@@ -178,8 +233,8 @@ mod tests {
             Some(1.0000000001), None, Some(-4.0), None, None, None,
             Some(3.0), Some(4.0), Some(5.0)]));
         let vectors = ListArray::try_new(element,
-            arrow::buffer::OffsetBuffer::new(vec![0i32, 3, 6, 9, 12].into()), values.clone(),
-            Some(arrow::buffer::NullBuffer::from(vec![true, true, false, true]))).unwrap().slice(1, 3);
+            arrow_buffer::OffsetBuffer::new(vec![0i32, 3, 6, 9, 12].into()), values.clone(),
+            Some(arrow_buffer::NullBuffer::from(vec![true, true, false, true]))).unwrap().slice(1, 3);
         let target = Arc::new(Field::new("element", DataType::Float64, true));
         let mut copied = 0;
         let actual = fixed_vector(&vectors, &target, 3, &mut copied).unwrap();
@@ -204,8 +259,8 @@ mod tests {
         let values: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0000000001), Some(-4.0),
             None, None, Some(3.0), Some(4.0)]));
         let vectors = ListArray::try_new(Arc::new(Field::new("item", DataType::Float64, true)),
-            arrow::buffer::OffsetBuffer::new(vec![0i32, 2, 4, 6].into()), values.clone(),
-            Some(arrow::buffer::NullBuffer::from(vec![true, false, true]))).unwrap();
+            arrow_buffer::OffsetBuffer::new(vec![0i32, 2, 4, 6].into()), values.clone(),
+            Some(arrow_buffer::NullBuffer::from(vec![true, false, true]))).unwrap();
         let mut copied = 0;
         let actual = fixed_vector(&vectors, &target, 2, &mut copied).unwrap();
         let actual = actual.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
@@ -262,7 +317,7 @@ mod tests {
     fn zero_column_nonempty_input_is_refused_without_silently_losing_rows() {
         let schema = Arc::new(Schema::empty());
         let batch = RecordBatch::try_new_with_options(schema.clone(), Vec::new(),
-            &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(3))).unwrap();
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(3))).unwrap();
         assert_eq!(batch.num_rows(), 3);
         assert!(adapt_batch(&batch, schema, &mut 0).is_err());
     }
@@ -283,18 +338,18 @@ mod tests {
                 Arc::new(Field::new("element", DataType::Float64, true)), 2), true),
             Field::new("id", DataType::Int64, false),
         ]));
-        let mut usage = crate::canonical::pangrova::protocol::v2::ResourceUsage::default();
-        let actual = adapt_batch(&batch, good.clone(), &mut usage.columnar_conversion_copied_bytes).unwrap();
+        let mut copied = 0u64;
+        let actual = adapt_batch(&batch, good.clone(), &mut copied).unwrap();
         let vector = actual.column(0).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
         let one_copy = buffer_bytes(&vector.values().to_data()).unwrap();
         assert!(one_copy > 0);
-        assert_eq!(usage.columnar_conversion_copied_bytes, one_copy);
+        assert_eq!(copied, one_copy);
         let wrong = Arc::new(Schema::new(vec![good.field(0).clone(), Field::new("id", DataType::Utf8, false)]));
-        assert!(adapt_batch(&batch, wrong, &mut usage.columnar_conversion_copied_bytes).is_err());
-        assert_eq!(usage.columnar_conversion_copied_bytes, one_copy * 2);
+        assert!(adapt_batch(&batch, wrong, &mut copied).is_err());
+        assert_eq!(copied, one_copy * 2);
         // A validation refusal before any copy cannot erase observations.
         assert!(adapt_batch(&batch, Arc::new(Schema::empty()),
-            &mut usage.columnar_conversion_copied_bytes).is_err());
-        assert_eq!(usage.columnar_conversion_copied_bytes, one_copy * 2);
+            &mut copied).is_err());
+        assert_eq!(copied, one_copy * 2);
     }
 }

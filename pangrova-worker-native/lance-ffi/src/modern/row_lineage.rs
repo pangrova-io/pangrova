@@ -35,12 +35,14 @@ use crate::{
     row_visibility::read_exact_deletion,
 };
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 use crate::{exact_object::ExactObject, row_visibility::read_exact_deletion_with_receipt};
 
-#[cfg(feature = "schema-fixtures")]
-pub(crate) const MAX_PARTITION_ROWS: u64 = 1_048_576;
-const MAX_STABLE_SCOPE_ROWS: u64 = 1_048_576;
+#[cfg(feature = "snapshot-reader")]
+// An ordinary partition cursor retains at most one bounded page; its physical
+// address domain is not the memory budget of a global stable-row index.
+pub(crate) const MAX_PARTITION_ROWS: u64 = u32::MAX as u64;
+pub(crate) const MAX_STABLE_SCOPE_ROWS: u64 = 1_048_576;
 const MAX_FRAGMENTS: usize = 4096;
 const BATCH_ROWS: u32 = 65_536;
 
@@ -125,13 +127,11 @@ pub(crate) fn require_readable_fragments(manifest: &Manifest) -> Result<()> {
             "Unsupported or unbounded accepted fragment metadata",
         ));
     }
-    let mut ids = HashSet::new();
-    ids.try_reserve(manifest.fragments.len())
-        .map_err(|_| invalid("Accepted fragment metadata exceeds its count bound"))?;
+    crate::fragment_page::require_ordered_fragments(&manifest.fragments)
+        .map_err(Error::invalid_input)?;
     for fragment in manifest.fragments.iter() {
         let id = u32::try_from(fragment.id).map_err(|_| invalid("Invalid accepted fragment ID"))?;
         if id == RowAddress::TOMBSTONE_FRAG
-            || !ids.insert(id)
             || !fragment.overlays.is_empty()
             || fragment.physical_rows.is_none()
         {
@@ -157,7 +157,7 @@ pub(crate) fn require_readable_fragments(manifest: &Manifest) -> Result<()> {
 /// A single immutable partition-page capability with one authority owner
 /// and bounded physical offsets. It cannot claim an arbitrary stable ID,
 /// and never clones the accepted path/digest once per visible row.
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 pub(crate) struct PartitionPage {
     authority: SnapshotAuthority,
     partition: u32,
@@ -165,7 +165,7 @@ pub(crate) struct PartitionPage {
     next_offset: u64,
 }
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 impl PartitionPage {
     pub(crate) fn belongs_to(&self, authority: &SnapshotAuthority, partition: u32) -> bool {
         &self.authority == authority && self.partition == partition
@@ -178,7 +178,7 @@ impl PartitionPage {
     }
 }
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 pub(crate) struct PartitionVisibility {
     authority: SnapshotAuthority,
     partition: u32,
@@ -187,7 +187,7 @@ pub(crate) struct PartitionVisibility {
     receipt: Option<ExactObject>,
 }
 
-#[cfg(feature = "schema-fixtures")]
+#[cfg(feature = "snapshot-reader")]
 impl PartitionVisibility {
     /// Only the named fragment's exact deletion vector affects ordinary
     /// physical visibility. No row-ID sequence from this or other fragments
@@ -450,6 +450,12 @@ impl StableRowScope {
         })
     }
 
+    #[cfg(feature = "ordinary-row-delete")]
+    pub(crate) fn fragment_visibility(&self, id: u32) -> Result<(u64, &DeletionVector)> {
+        let fragment = self.versions.get(&id).ok_or_else(|| invalid("No accepted row lineage for fragment"))?;
+        Ok((fragment.physical_rows, fragment.deletions.as_ref()))
+    }
+
     pub(crate) fn visible_rows(&self) -> u64 {
         self.visible_rows
     }
@@ -624,4 +630,5 @@ fn lineage_projection(file: &DataFile, kinds: &[LineageKind]) -> Result<ReaderPr
 }
 
 #[cfg(all(test, feature = "lineage-fixtures"))]
+#[path = "../../sdk-tests/modern-catalog/src/row_lineage/fixtures.rs"]
 mod fixtures;

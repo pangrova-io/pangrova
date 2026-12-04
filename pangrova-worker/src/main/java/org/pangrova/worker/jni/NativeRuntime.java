@@ -30,6 +30,7 @@ public final class NativeRuntime {
 
     private static volatile boolean initialized = false;
     private static boolean processFinalized;
+    private static AllocationListener activeAllocationListener;
 
     private NativeRuntime() {}
 
@@ -48,6 +49,7 @@ public final class NativeRuntime {
             return;
         }
         nativeInitInternal(configProto, allocationListener);
+        activeAllocationListener = allocationListener;
         initialized = true;
     }
 
@@ -67,12 +69,19 @@ public final class NativeRuntime {
         }
         nativeShutdownInternal();
         initialized = false;
+        activeAllocationListener = null;
     }
 
     /** Finalizes process-owned SDK resources after the runtime has shut down. */
     public static synchronized void finalizeNativeProcess() {
         nativeFinalizeProcess();
         processFinalized = true;
+    }
+
+    /** Reference to the actual runtime's allocation owner; never creates another ledger. */
+    public static synchronized AllocationListener activeAllocationListener() {
+        requireInitialized();
+        return activeAllocationListener;
     }
 
     /**

@@ -215,7 +215,7 @@ public final class WorkerHttpBootstrap {
         if (refs.catalogResourceResolver()
                 instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
             return new NativeDatasetControlService(
-                    refs.taskManager(), catalogs);
+                    refs.taskManager(), catalogs, refs.nativeAllocationListener());
         }
         return null;
     }

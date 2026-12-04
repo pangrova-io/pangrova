@@ -1,0 +1,139 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Objects;
+
+/**
+ * Private catalog-side hydration of format-selected Lance partition requirements.
+ * It returns original immutable receipts, not an execution admission, provider
+ * client, public SQL capability, or catalog publication authority.
+ */
+public interface NativeDatasetReadReceiptPort {
+    long MAX_PARTITION_ROWS = 1_048_576;
+    long PARTITION_ID_LIMIT = Integer.toUnsignedLong(-1);
+
+    /** A format-derived exact root-relative requirement; -1 means no recorded size. */
+    record ObjectRequirement(String relativePath, long expectedBytes) {
+        public ObjectRequirement {
+            AcceptedSourceSnapshot.requireRelativePath(relativePath);
+            if (expectedBytes < -1) {
+                throw new IllegalArgumentException("Invalid required object size");
+            }
+        }
+    }
+
+    /**
+     * One selected partition from an already resolved immutable manifest.
+     * This cohort has the managed dataset root only; external base routes and
+     * semantic schema identity admission are separate capabilities.
+     */
+    record Requirements(SourceRetentionIdentity publication, long partitionId, long physicalRows,
+            List<ObjectRequirement> objects) {
+        public Requirements {
+            Objects.requireNonNull(publication);
+            if (partitionId < 0 || partitionId >= PARTITION_ID_LIMIT || physicalRows < 0
+                    || physicalRows > MAX_PARTITION_ROWS
+                    || objects.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+                throw new IllegalArgumentException("Invalid bounded Native partition receipt requirements");
+            }
+            objects = List.copyOf(objects).stream()
+                    .sorted(Comparator.comparing(ObjectRequirement::relativePath)).toList();
+            int bytes = 0;
+            String previous = null;
+            for (var object : objects) {
+                // Canonical relative path is ASCII, so its length is its byte count.
+                bytes = Math.addExact(bytes, object.relativePath().length());
+                if (bytes > SourceExactClosureAuthority.MAX_SELECTED_PATH_BYTES
+                        || object.relativePath().equals(previous)) {
+                    throw new IllegalArgumentException(
+                            "Partition receipt requirements repeat or exceed their path bound");
+                }
+                previous = object.relativePath();
+            }
+        }
+
+        /** The original durable membership, not a newly observed storage version, supplies the route. */
+        public List<Required> required(AcceptedSourceSnapshot snapshot) {
+            if (!publication.equals(SourceRetentionIdentity.from(snapshot))
+                    || snapshot.exactRevisionScopeSha256().isEmpty()) {
+                throw new IllegalArgumentException(
+                        "Partition requirements differ from the original accepted publication");
+            }
+            var required = new ArrayList<Required>(objects.size());
+            for (var object : objects) {
+                required.add(new Required(snapshot.datasetUri() + "/" + object.relativePath(), object.expectedBytes()));
+            }
+            return List.copyOf(required);
+        }
+    }
+
+    /**
+     * Evidence from the original authority, echoed against this exact selection.
+     * The complete original membership seal is retained separately from the subset digest.
+     */
+    record Hydrated(AcceptedSourceSnapshot snapshot, Requirements requirements, SelectedMembers selected) {
+        public Hydrated {
+            Objects.requireNonNull(selected);
+            var required = requirements.required(snapshot);
+            var scope = new CatalogObjectMembership.Scope(snapshot.exactRevisionScopeSha256(), snapshot.datasetUri());
+            var closure = selected.closure();
+            var manifest = closure.manifest().toMembershipReceipt(scope);
+            if (!closure.publication().equals(requirements.publication())
+                    || !manifest.uri().equals(snapshot.datasetUri() + "/" + snapshot.manifestRelativePath())
+                    || manifest.bytes() != snapshot.manifestSize()
+                    || !Sha256Digests.equalSha256(manifest.sha256(), requirements.publication().manifestSha256())) {
+                throw new IllegalArgumentException("Hydrated manifest differs from its accepted original seal");
+            }
+            var subset = CatalogObjectMembership.verifyExact(
+                    scope, required.iterator(), selected.receipts().iterator());
+            if (!Sha256Digests.equalSha256(subset.digest(scope), selected.selectedMembershipSha256())) {
+                throw new IllegalArgumentException("Hydrated subset differs from the selected receipt digest");
+            }
+        }
+    }
+
+    /** Resolve the exact canonical partition through the same original authority. */
+    default ScanPartitionDetail hydratePartitionReadReceipts(ConnectorSession session,
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, Requirements requirements) {
+        NativeDatasetReadReceiptCodec.requirePartition(partition, snapshot, requirements);
+        return NativeDatasetReadReceiptCodec.bind(partition, hydrateReadReceipts(session, snapshot, requirements));
+    }
+
+    /** The existing authenticated metadata control plans exact SDK requirements, then the same
+     * original catalog authority hydrates those selected members. Not a public scan admission. */
+    ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection);
+
+    /** Plan one actual physical split from the already bound ordinary stage.
+     * This is the private exact receipt path; it does not select a Worker or
+     * activate unqualified production admission. */
+    default DataSplit planReadSplit(ConnectorSession session, DataSplit split, PhysicalProjection finalProjection) {
+        var projection = finalProjection.requireSplit(split);
+        DataSplitProtoCodec.requireStableSplitId(split);
+        var partition = split.getFileDetail().getScanPartition();
+        var snapshot = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), split.getCatalog());
+        var selected = planPartitionReadReceipts(session, partition, snapshot, projection);
+        if (!selected.getExactReadReceipts().getPhysicalProjectionList().equals(projection)
+                || !selected.toBuilder().clearExactReadReceipts().build().equals(partition)) {
+            throw new IllegalArgumentException("Selected receipts differ from the final physical scan");
+        }
+        return split.toBuilder().setFileDetail(split.getFileDetail().toBuilder().setScanPartition(selected)).build();
+    }
+
+    Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            Requirements requirements);
+}

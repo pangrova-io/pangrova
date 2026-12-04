@@ -110,3 +110,44 @@ pub(crate) async fn load_fixture_scope(
         directories,
     )
 }
+
+#[cfg(feature = "schema-fixtures")]
+pub(crate) async fn snapshot_input(
+    root: &FsPath,
+    fixture: &Value,
+    store: &Arc<dyn ObjectStore>,
+) -> crate::modern_read::SnapshotReadInput {
+    use crate::modern_read::{AuthorizedBase, ReadMembership, SnapshotReadInput};
+    let (manifest, objects, directories) = load_fixture_scope(root, fixture, store).await;
+    let entry = &fixture["manifest"];
+    let location =
+        Path::from_absolute_path(directories[&None].join(entry["path"].as_str().unwrap())).unwrap();
+    let receipt = observe(store.as_ref(), &location, None).await.unwrap();
+    assert_eq!(receipt.size, number(&entry["size"]));
+    let hash = entry["sha256"].as_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    SnapshotReadInput {
+        membership: ReadMembership::SdkFixture(fixture["label"].as_str().unwrap().to_owned()),
+        version: number(&fixture["version"]),
+        manifest_sha256: std::array::from_fn(|i| {
+            u8::from_str_radix(&hash[i * 2..i * 2 + 2], 16).unwrap()
+        }),
+        manifest: ExactObject::new(store.clone(), receipt, METADATA_BUDGET as usize).unwrap(),
+        dataset_root: objects.base_roots[&None].clone(),
+        bases: manifest
+            .base_paths
+            .iter()
+            .map(|(&id, base)| {
+                (
+                    id,
+                    AuthorizedBase {
+                        recorded_uri: base.path.clone(),
+                        path: objects.base_roots[&Some(id)].clone(),
+                        is_dataset_root: base.is_dataset_root,
+                    },
+                )
+            })
+            .collect(),
+        objects: objects.receipts,
+    }
+}

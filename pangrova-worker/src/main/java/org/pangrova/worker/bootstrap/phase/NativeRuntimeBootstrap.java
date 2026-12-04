@@ -52,6 +52,7 @@ public final class NativeRuntimeBootstrap {
                                 config.resourceConfig().memoryBudgetBytes(), 0),
                         spillController);
         NativeRuntime.initNativeRuntime(configBytes, listener);
+        refs.setNativeAllocationListener(NativeRuntime.activeAllocationListener());
         refs.setNativeAvailable(true);
         LOG.info("event=native_runtime_initialized");
     }

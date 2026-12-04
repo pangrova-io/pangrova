@@ -9,18 +9,24 @@ import org.pangrova.worker.exception.ControlDeadlineExceededException;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
+import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
+import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.memory.AllocationListener;
+import org.pangrova.worker.catalog.CatalogControlLease;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.task.TaskManager;
 import java.io.IOException;
@@ -28,6 +34,7 @@ import java.io.InputStream;
 import java.util.HashSet;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Authenticated Worker metadata control; never opens a page source or sink. */
 @ThreadSafe
@@ -38,12 +45,21 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private static final int MAX_SCHEMA_NAMES = 4096;
     private final TaskManager tasks;
     private final WorkerCatalogRuntime catalogs;
+    private final AllocationListener nativeAllocationListener;
+    private final AtomicBoolean planDrainUnconfirmed = new AtomicBoolean();
     private final NativeDatasetControlAdmission admission = new NativeDatasetControlAdmission();
 
     /** Creates the synchronous control service with the production catalog authority. */
     public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs) {
+        this(tasks, catalogs, null);
+    }
+
+    /** The existing runtime allocation owner funds private metadata planning. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener) {
         this.tasks = Objects.requireNonNull(tasks, "tasks");
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
+        this.nativeAllocationListener = nativeAllocationListener;
     }
 
     /** Acquires admission before buffering a bounded binary request body. */
@@ -72,6 +88,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     catalog.requireDatasetLocation(request.getDatasetUri());
                     WorkerStorageRevisionScope.requireSourceSnapshot(request.getAcceptedSnapshot(),
                             catalog.storageBinding());
+                }
+                if (command.getCommandType()
+                        == org.pangrova.protocol.v2.RuntimeCommandType
+                                .RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ) {
+                    return executePlan(command, catalog);
                 }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
@@ -115,6 +136,56 @@ public final class NativeDatasetControlService implements AutoCloseable {
         }
     }
 
+    /**
+     * Keep the original catalog lease and the same node/global Native allocation owner
+     * until the synchronous metadata call returns. This is a reservation, not a measured heap claim.
+     */
+    private byte[] executePlan(RuntimeCommand command, CatalogControlLease catalog)
+            throws InvalidProtocolBufferException {
+        var request = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class);
+        var source = NativeDatasetReadPlanCodec.requireRequest(request);
+        var partition = request.getManifestPartition();
+        var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+        catalog.requireDatasetLocation(source.datasetUri());
+        catalog.requireDatasetLocation(original.manifest().uri());
+        WorkerStorageRevisionScope.requireSourceSnapshot(partition.getAcceptedSnapshot(), catalog.storageBinding());
+        if (nativeAllocationListener == null || planDrainUnconfirmed.get()) {
+            throw new IllegalStateException("Retained read planning requires a confirmed original Native memory owner");
+        }
+        long granted = nativeAllocationListener.reserve(request.getMetadataBudgetBytes());
+        boolean release = true;
+        try {
+            if (granted != request.getMetadataBudgetBytes()) {
+                throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
+            }
+            requireDeadline(request.getDeadlineEpochMs());
+            // Once entered, absence of a joined outcome is not release evidence.
+            release = false;
+            byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder()
+                    .addWorkerLocalStorageBindings(catalog.storageBinding()).build().toByteArray());
+            requireNativeResponse(result, command);
+            release = planMemoryReleased(result);
+            return result;
+        } finally {
+            if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
+            if (!release) planDrainUnconfirmed.set(true);
+        }
+    }
+
+    private static boolean planMemoryReleased(byte[] bytes) throws InvalidProtocolBufferException {
+        var result = RuntimeCommandResponse.parseFrom(bytes);
+        if (result.getSuccess()) {
+            return result.getPayload().unpack(DatasetPlanPartitionReadResult.class).getSdkJoined();
+        }
+        // These exact outcomes are produced before open or after confirmed
+        // drain by the existing Native control dispatcher. Never release on
+        // an unknown command outcome or an unconfirmed SDK drain.
+        return switch (result.getError().getCode()) {
+            case "UNKNOWN_COMMAND_TYPE", "INVALID_DATASET_CONTROL_REQUEST", "DATASET_CONTROL_FAILED" -> true;
+            default -> false;
+        };
+    }
+
     private static void requireNativeResponse(byte[] bytes, RuntimeCommand command) {
         if (bytes.length == 0 || bytes.length > MAX_REQUEST_BYTES) {
             throw new IllegalStateException(
@@ -143,6 +214,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS ->
                     org.pangrova.protocol.v2.DatasetScanPartitionsResult.getDescriptor()
                                         .getFullName();
+                case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ ->
+                    DatasetPlanPartitionReadResult.getDescriptor().getFullName();
                 default ->
                                 throw new IllegalArgumentException(
                                         "Not a dataset control operation");
@@ -179,6 +252,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_PREPARE_DISTRIBUTED_WRITE -> validatePrepare(command);
             case RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS -> validateCleanup(command);
             case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS -> validateScan(command);
+            case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> validatePlan(command);
             default ->
                     throw new IllegalArgumentException(
                             "Command is not a dataset metadata operation");
@@ -253,6 +327,15 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 request.getSecurity(),
                 Optional.empty(),
                 request.getDeadlineEpochMs());
+    }
+
+    private static Intent validatePlan(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requirePayload(command, DatasetPlanPartitionReadRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class);
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(request.getCatalog());
+        NativeDatasetReadPlanCodec.requireRequest(request);
+        return new Intent(request.getCatalog(), request.getSecurity(), Optional.empty(), request.getDeadlineEpochMs());
     }
 
     private static void requireScanDigest(org.pangrova.protocol.v2.Checksum value) {

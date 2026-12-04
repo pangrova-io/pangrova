@@ -2,19 +2,25 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 
 import java.net.URI;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.Objects;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 /** Checks old immutable source objects against the actual current catalog storage namespace. */
 final class JdbcSourceNamespace {
     private static final int MAX_NAMESPACE_LENGTH = 8192;
+    private static final String EXTERNAL_OSS_PREFIX = "external.storage.oss.";
+    private static final String NATIVE_OSS_PREFIX = "native.storage.oss.";
 
     private JdbcSourceNamespace() {}
 
@@ -49,7 +55,30 @@ final class JdbcSourceNamespace {
     static String externalRevisionScope(Connection connection, SourceCatalogDeployment deployment, String datasetUri)
             throws SQLException {
         requireCurrentExternal(connection, deployment, datasetUri);
-        return revisionScope(connection, deployment, datasetUri, ExternalLanceObservation.PROFILE);
+        return datasetUri.startsWith("oss://") ? externalOssRevisionScope(connection, deployment, datasetUri)
+                : revisionScope(connection, deployment, datasetUri, ExternalLanceObservation.PROFILE);
+    }
+
+    private static String externalOssRevisionScope(Connection connection, SourceCatalogDeployment deployment,
+            String datasetUri) throws SQLException {
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+        if (!"lance".equals(declaration.provider())) {
+            throw new SecurityException("External OSS observation requires its Lance catalog");
+        }
+        // External routing is independent of the managed warehouse. Reuse the canonical OSS
+        // routing validator on this isolated property view rather than enabling Native OSS.
+        var route = new HashMap<String, String>();
+        declaration.properties().forEach((key, value) -> {
+            if (key.startsWith(EXTERNAL_OSS_PREFIX)) {
+                route.put(NATIVE_OSS_PREFIX + key.substring(EXTERNAL_OSS_PREFIX.length()), value);
+            }
+        });
+        CatalogStorageRoutingContract.requireOssRouting(route);
+        var mode = CatalogStorageRoutingContract.ossAddressing(route);
+        return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.OSS, datasetUri,
+                route.get(NATIVE_OSS_PREFIX + "endpoint"), route.get(NATIVE_OSS_PREFIX + "region"), Map.of(),
+                Map.of("path-style-access", Boolean.toString(mode.pathStyle()),
+                        StorageAddressingMode.OPTION, mode.literal())).revisionScopeSha256();
     }
 
     private static String revisionScope(Connection connection, SourceCatalogDeployment deployment,
@@ -113,8 +142,8 @@ final class JdbcSourceNamespace {
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new SecurityException("Current external source deployment is unavailable");
                 var managed = location(result.getString(1));
-                var external = location(result.getString(2));
-                var dataset = location(datasetUri);
+                var external = externalLocation(result.getString(2));
+                var dataset = externalLocation(datasetUri);
                 if ((sameStorage(managed, external)
                         && (managed.path().startsWith(external.path()) || external.path().startsWith(managed.path())))
                         || !sameStorage(external, dataset) || dataset.path().equals(external.path())
@@ -127,6 +156,14 @@ final class JdbcSourceNamespace {
 
     private static boolean sameStorage(Location left, Location right) {
         return left.kind().equals(right.kind()) && Objects.equals(left.authority(), right.authority());
+    }
+
+    private static Location externalLocation(String value) {
+        if (value != null && value.startsWith("oss://")) {
+            var uri = StorageObjectScope.canonical("oss", value);
+            return new Location("oss", uri.getHost(), Path.of(uri.getPath()));
+        }
+        return location(value);
     }
 
     private static Location location(String value) {

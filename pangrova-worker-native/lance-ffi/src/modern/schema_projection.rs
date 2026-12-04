@@ -6,6 +6,7 @@ use crate::{
     exact_object::{ExactObject, MetadataReadBudget},
     physical_file::{open_scoped_file_with_budget, read_accepted_indices, METADATA_BUDGET},
     row_lineage::{PartitionPage, SnapshotRow},
+    semantic_schema_v3::SemanticSchemaIdentityV3,
 };
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, UInt32Array};
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
@@ -45,11 +46,12 @@ struct FragmentProjection {
     absent: Vec<usize>,
 }
 
+fn ordinary_field_node(field: &Field) -> bool {
+    !field.is_blob() && !field.is_packed_struct() && field.dictionary.is_none()
+}
+
 fn ordinary_field(field: &Field) -> bool {
-    !field.is_blob()
-        && !field.is_packed_struct()
-        && field.dictionary.is_none()
-        && field.children.iter().all(ordinary_field)
+    ordinary_field_node(field) && field.children.iter().all(ordinary_field)
 }
 
 pub(crate) fn select_schema(manifest: &Manifest, columns: &[&str]) -> Result<Schema> {
@@ -190,13 +192,44 @@ fn plan_fragment(
     Ok(FragmentProjection { carriers, absent })
 }
 
+/// Use the exact same logical field-ID planner as the data reader to select
+/// carrier requirements before opening any object. This is a format requirement
+/// only, not an accepted provider receipt or authority to read.
+pub(crate) fn projected_file_indices(
+    manifest: &Manifest,
+    fragment: &Fragment,
+    schema: &Schema,
+) -> Result<Vec<usize>> {
+    Ok(plan_fragment(manifest, fragment, schema)?
+        .carriers
+        .into_iter()
+        .map(|carrier| carrier.file)
+        .collect())
+}
+
+/// Separate the existing ordinary raw grammar from the narrow typed V3
+/// contract. Semantic identity is not a request to decode Blob as SQL data.
+#[derive(Clone, Copy)]
+pub(crate) enum ProjectionSchemaContract {
+    Ordinary,
+    SemanticV3(SemanticSchemaIdentityV3),
+}
+
 /// Do not trust an old same-name raw schema or simply decode bytes as the
 /// requested logical type. The upstream version-specific physical mapping
 /// locates the raw field for each selected column; compare type and ancestry
 /// without names, which can legitimately change on metadata-only rename.
-fn verify_physical_types(reader: &FileReader, file: &DataFile, expected: &Schema) -> Result<()> {
+fn verify_physical_types(
+    reader: &FileReader,
+    file: &DataFile,
+    expected: &Schema,
+    accepted: &Schema,
+    contract: ProjectionSchemaContract,
+) -> Result<()> {
     let raw = reader.schema();
-    if raw.fields.iter().any(|field| !ordinary_field(field)) {
+    if matches!(contract, ProjectionSchemaContract::Ordinary)
+        && raw.fields.iter().any(|field| !ordinary_field(field))
+    {
         return Err(invalid(
             "Specialized raw grammar not supported by ordinary schema projection",
         ));
@@ -209,6 +242,46 @@ fn verify_physical_types(reader: &FileReader, file: &DataFile, expected: &Schema
         }
     }
     let mapping = physical_field_map(file)?;
+    if matches!(contract, ProjectionSchemaContract::SemanticV3(_)) {
+        let selected = expected
+            .fields_pre_order()
+            .map(|field| field.id)
+            .collect::<HashSet<_>>();
+        // Build the accepted raw-ID index once, rather than searching the
+        // manifest schema for each co-resident field.
+        let mut unselected_blobs = HashMap::new();
+        for field in accepted
+            .fields
+            .iter()
+            .filter(|field| field.is_blob_v2() && !selected.contains(&field.id))
+        {
+            if let Some(raw_id) = mapping
+                .get(&field.id)
+                .and_then(|column| by_column.get(column))
+            {
+                if unselected_blobs.insert(*raw_id, field).is_some() {
+                    return Err(invalid("Ambiguous accepted semantic carrier field"));
+                }
+            }
+        }
+        for raw_field in raw.fields.iter().filter(|field| !ordinary_field(field)) {
+            // Only an actual top-level unselected Blob v2 in its qualified
+            // V2.2 physical grammar may coexist with an ordinary projection.
+            // Resolve its original accepted field by exact physical column,
+            // not by its current name or a broad special-encoding allowlist.
+            let known_blob = reader.version() == ConcreteFileVersion::V2_2
+                && raw_field.is_blob_v2()
+                && unselected_blobs.get(&raw_field.id).is_some_and(|field| {
+                    let mut descriptor = (**field).clone();
+                    descriptor.unload_blobs_recursive();
+                    let raw_type = raw_field.data_type();
+                    raw_type == field.data_type() || raw_type == descriptor.data_type()
+                });
+            if !known_blob {
+                return Err(invalid("Unqualified specialized semantic carrier field"));
+            }
+        }
+    }
     for field in expected.fields_pre_order() {
         if let Some(column) = mapping.get(&field.id) {
             let raw_id = by_column.get(column).ok_or_else(|| {
@@ -222,7 +295,9 @@ fn verify_physical_types(reader: &FileReader, file: &DataFile, expected: &Schema
                 .ok_or_else(|| invalid("Missing accepted field ancestry"))?;
             if raw_path.len() != expected_path.len()
                 || raw_path.iter().zip(expected_path).any(|(actual, wanted)| {
-                    actual.logical_type != wanted.logical_type || actual.metadata != wanted.metadata
+                    !ordinary_field_node(actual)
+                        || actual.logical_type != wanted.logical_type
+                        || actual.metadata != wanted.metadata
                 })
             {
                 return Err(invalid("Accepted logical field type or structural ancestry differs from physical carrier"));
@@ -253,22 +328,49 @@ impl DecodedBudget {
     }
 }
 
+/// Official Lance's declared stream schema retains the requested table
+/// metadata, but its decoder converts a StructArray into each RecordBatch.
+/// That Arrow conversion has no schema-level metadata. Restore the exact
+/// accepted table metadata only for V3, never field metadata or a partial or
+/// conflicting batch schema. The historical ordinary contract stays strict.
+fn accepted_batch_schema(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+    contract: ProjectionSchemaContract,
+) -> Result<RecordBatch> {
+    let actual = batch.schema();
+    if actual.as_ref() == schema.as_ref() {
+        return Ok(batch);
+    }
+    if matches!(contract, ProjectionSchemaContract::SemanticV3(_))
+        && actual.fields() == schema.fields()
+        && actual.metadata().is_empty()
+    {
+        return Ok(batch.with_schema(schema.clone())?);
+    }
+    Err(invalid(
+        "Decoded carrier schema differs from accepted projection",
+    ))
+}
+
 async fn read_carrier(
     reader: &FileReader,
     schema: SchemaRef,
     offsets: &[u32],
     budget: &mut DecodedBudget,
+    contract: ProjectionSchemaContract,
 ) -> Result<RecordBatch> {
     let mut batches = Vec::new();
     let mut count = 0_usize;
     let mut bytes = 0_usize;
-    let mut stream = read_accepted_indices(reader, offsets).await?;
+    let (declared, mut stream) = read_accepted_indices(reader, offsets).await?;
+    if declared.as_ref() != schema.as_ref() {
+        return Err(invalid(
+            "Declared carrier schema differs from accepted projection",
+        ));
+    }
     while let Some(batch) = stream.try_next().await? {
-        if batch.schema().as_ref() != schema.as_ref() {
-            return Err(invalid(
-                "Decoded carrier schema differs from accepted projection",
-            ));
-        }
+        let batch = accepted_batch_schema(batch, &schema, contract)?;
         count = count
             .checked_add(batch.num_rows())
             .filter(|count| *count <= offsets.len())
@@ -297,6 +399,7 @@ struct OpenedCarrier {
     schema: SchemaRef,
     exact: ExactObject,
     reader: FileReader,
+    contract: ProjectionSchemaContract,
 }
 
 /// Exact field-ID plan and already opened file readers for one immutable
@@ -324,8 +427,16 @@ impl OpenedFragmentProjection {
         fragment: &Fragment,
         schema: &Schema,
         metadata: &MetadataReadBudget,
+        contract: ProjectionSchemaContract,
     ) -> Result<Self> {
         objects.require_manifest(manifest)?;
+        if let ProjectionSchemaContract::SemanticV3(identity) = contract {
+            if !identity.matches(&ArrowSchema::from(&manifest.schema)) {
+                return Err(invalid(
+                    "Semantic projection identity differs from accepted manifest",
+                ));
+            }
+        }
         if !manifest
             .fragments
             .iter()
@@ -352,12 +463,13 @@ impl OpenedFragmentProjection {
                 metadata.clone(),
             )
             .await?;
-            verify_physical_types(&reader, file, &carrier.schema)?;
+            verify_physical_types(&reader, file, &carrier.schema, &manifest.schema, contract)?;
             carriers.push(OpenedCarrier {
                 positions: carrier.positions,
                 schema: Arc::new(ArrowSchema::from(&carrier.schema)),
                 exact,
                 reader,
+                contract,
             });
         }
         Ok(Self {
@@ -412,8 +524,14 @@ impl OpenedFragmentProjection {
             // A retained reader is not a new provider authority. Revalidate its
             // exact receipt, even if the SDK can satisfy a page from cache.
             carrier.exact.verify().await?;
-            let batch =
-                read_carrier(&carrier.reader, carrier.schema.clone(), offsets, budget).await?;
+            let batch = read_carrier(
+                &carrier.reader,
+                carrier.schema.clone(),
+                offsets,
+                budget,
+                carrier.contract,
+            )
+            .await?;
             for (&position, column) in carrier.positions.iter().zip(batch.columns()) {
                 if values[position].replace(column.clone()).is_some() {
                     return Err(invalid("Ambiguous decoded logical field"));
@@ -502,8 +620,15 @@ pub(crate) async fn read_visible_projection(
         {
             return Err(invalid("Visible row offset outside accepted fragment"));
         }
-        let plan =
-            OpenedFragmentProjection::open(manifest, objects, fragment, &schema, &metadata).await?;
+        let plan = OpenedFragmentProjection::open(
+            manifest,
+            objects,
+            fragment,
+            &schema,
+            &metadata,
+            ProjectionSchemaContract::Ordinary,
+        )
+        .await?;
         let batch = plan.read_offsets(&offsets, &mut budget).await?;
         unique_bytes = unique_bytes
             .checked_add(batch.get_array_memory_size())
@@ -568,5 +693,47 @@ pub(crate) async fn read_visible_projection(
     Ok(output)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "schema-fixtures"))]
+#[path = "../../sdk-tests/modern-catalog/src/schema_projection/fixtures.rs"]
 mod fixtures;
+
+#[test]
+fn semantic_batch_preserves_declared_table_metadata_without_changing_fields() {
+    use arrow_array::Int32Array;
+    use arrow_schema::{DataType, Field};
+    let fields = vec![Field::new("key", DataType::Int32, false)
+        .with_metadata(HashMap::from([("unit".into(), "count".into())]))];
+    let schema = Arc::new(ArrowSchema::new_with_metadata(
+        fields.clone(),
+        HashMap::from([("dataset-policy".into(), "owned".into())]),
+    ));
+    let contract =
+        ProjectionSchemaContract::SemanticV3(SemanticSchemaIdentityV3::from_arrow(schema.as_ref()));
+    let batch = |schema| {
+        RecordBatch::try_new(schema, vec![Arc::new(Int32Array::from(vec![1, 2]))]).unwrap()
+    };
+    let field_only = Arc::new(ArrowSchema::new(fields.clone()));
+    let output = accepted_batch_schema(batch(field_only.clone()), &schema, contract).unwrap();
+    assert_eq!(output.schema(), schema);
+    assert_eq!(
+        output.column(0).as_ref(),
+        batch(field_only.clone()).column(0).as_ref()
+    );
+    assert!(accepted_batch_schema(
+        batch(field_only),
+        &schema,
+        ProjectionSchemaContract::Ordinary
+    )
+    .is_err());
+    let no_field_metadata = Arc::new(ArrowSchema::new(vec![Field::new(
+        "key",
+        DataType::Int32,
+        false,
+    )]));
+    assert!(accepted_batch_schema(batch(no_field_metadata), &schema, contract).is_err());
+    let other_table_policy = Arc::new(ArrowSchema::new_with_metadata(
+        fields,
+        HashMap::from([("dataset-policy".into(), "different".into())]),
+    ));
+    assert!(accepted_batch_schema(batch(other_table_policy), &schema, contract).is_err());
+}

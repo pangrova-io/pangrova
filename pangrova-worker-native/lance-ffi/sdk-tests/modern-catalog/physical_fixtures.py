@@ -38,6 +38,14 @@ def legacy(root: Path) -> None:
         stream.seek(-8, 2)
         assert stream.read() == bytes([0, 0, 3, 0]) + b"LANC"
     assert ds.to_table().to_pylist() == table.to_pylist()
+    # A distinct genuine old SDK snapshot with one deleted physical row.
+    # Keep the original DATA/manifest corpus untouched for both read paths.
+    deleted_root = root / "legacy-deleted-dataset"
+    deleted = lance.write_dataset(table, deleted_root, data_storage_version="2.0")
+    deleted.delete("id = 7")
+    deleted = lance.dataset(deleted_root)
+    assert deleted.version == 2
+    assert deleted.to_table(columns=["id"]).column("id").to_pylist() == [-(2**63), 2**63 - 1]
     print(json.dumps({"sdk": version("pylance"), "file": output.name,
                       **receipt(output)}))
 
@@ -140,6 +148,47 @@ def modern(root: Path) -> None:
     snapshot("explicit", explicit, "explicit", {7: "explicit-base"})
     (root / "blob-fixtures.json").write_text(json.dumps(snapshots, indent=2) + "\n")
     print(json.dumps({"sdk": version("pylance"), "snapshots": [snapshot["label"] for snapshot in snapshots]}))
+
+    # Keep the existing four-snapshot corpus unchanged. This independent
+    # layout puts the Blob before the ordinary key to prove the official raw
+    # footer descriptor children do not shift physical column selection.
+    blob_first = lance.write_dataset(
+        make_blob_table(values, managed=True).select(["payload", "key"]),
+        root / "managed-blob-first", max_rows_per_file=2, **common,
+    )
+    snapshot("managed-blob-first", blob_first, "managed-blob-first", {})
+    (root / "blob-first-fixture.json").write_text(json.dumps(snapshots[-1], indent=2) + "\n")
+
+    # Separate from the four historical layout fixtures. One surviving Blob is
+    # larger than the metadata budget. Only fixture construction supplies the
+    # SDK writer with bytes; both independent readers consume bounded ranges.
+    from fixture_snapshot import snapshot_entry
+    directory = root / "deleted-peer-large-blob"
+    block = bytes(range(256)) * 256
+    tail = b"lance-blob-eof"
+    big = lance.write_dataset(
+        make_blob_table([Blob.from_bytes(b"old"), Blob.from_bytes(block * 1024 + tail)], managed=True),
+        directory, max_rows_per_file=2, **common,
+    )
+    big.delete("key = 0")
+    [fragment] = big.get_fragments()
+    assert fragment.metadata.physical_rows == 2 and fragment.metadata.deletion_file is not None
+    item = snapshot_entry(root, "deleted-peer-large-blob", big, directory, ["key"],
+                          expected_deletion=True, include_lineage=False, include_rows=False)
+    [row] = big.to_table(columns=["key", "payload"], with_row_id=True).to_pylist()
+    desc = row["payload"]
+    assert row["key"] == 1 and desc["kind"] == 4
+    item["objects"].append({"base": None, "path": desc["blob_uri"],
+                            **receipt(directory / desc["blob_uri"])})
+    digest, total = hashlib.sha256(), 0
+    with big.take_blobs("payload", indices=[0], buffer_size=0)[0] as handle:
+        while chunk := handle.read(65536):
+            assert 0 < len(chunk) <= 65536
+            total += len(chunk)
+            digest.update(chunk)
+        assert total == handle.size() == 64 * 1024 * 1024 + len(tail)
+    item.update(row_id=row["_rowid"], payload_sha256=digest.hexdigest(), payload_bytes=total)
+    (root / "deleted-peer-large-blob.json").write_text(json.dumps(item) + "\n")
 
 
 def verify_reverse(root: Path) -> None:

@@ -87,6 +87,8 @@ void cancel(void* opaque) noexcept {
 
 void close(void* opaque) noexcept {
   if (!opaque) return;
+  // This isolated fixture owns a dedicated single-object task; production
+  // per-object callbacks only release their reader under the outer task owner.
   std::unique_ptr<Owner> owner(static_cast<Owner*>(opaque));
   owner->budget->requestCancel();
   owner->lease->revokeAndDrain();
@@ -95,7 +97,7 @@ void close(void* opaque) noexcept {
 }  // namespace
 
 extern "C" int32_t pangrova_joined_owner_fixture_open(uint16_t port, const char* ca, uint32_t scenario,
-    PangrovaJoinedOwnerCallbacks* out) {
+    LanceCJoinedReadOwner* out) {
   if (!out) return code(RangeStatus::INVALID_RANGE);
   *out = {};
   if (!port || !ca || !*ca || scenario > 1) return code(RangeStatus::INVALID_RANGE);

@@ -37,6 +37,8 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
             throw new IllegalArgumentException("External Lance observation exceeds its bounds or deployment");
         }
         String root = registration.datasetUri();
+        StorageType provider = provider(root);
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
         var manifest = root + "/_versions/";
         long version = registration.version();
         String inverted = Long.toUnsignedString(~version);
@@ -50,11 +52,11 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
         var scope = objects.get(0).namespaceId();
         if (!Sha256Digests.isSha256Hex(scope)) throw new IllegalArgumentException("Invalid external storage scope");
         for (var object : objects) {
-            String uri = StorageObjectScope.object("s3", root, object.uri());
+            String uri = StorageObjectScope.object(scheme, root, object.uri());
             if (Utf8Order.compareUnsigned(prior, uri) >= 0 || !scope.equals(object.namespaceId())) {
                 throw new IllegalArgumentException("External Lance objects require one scope and unique sorted paths");
             }
-            revision(object);
+            revision(provider, object);
             prior = uri;
             if (manifestUri.equals(uri)) {
                 selected = HexFormat.of().formatHex(registration.manifestSha256()).equals(object.sha256());
@@ -69,16 +71,29 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
         return List.copyOf(objects);
     }
 
-    static ExactObjectRevision revision(Receipt object) {
-        return new ExactObjectRevision(StorageType.S3, object.namespaceId(),
+    /** Derived from the original URI, without adding a field to the immutable evidence encoding. */
+    StorageType storageType() {
+        return provider(registration.datasetUri());
+    }
+
+    private static StorageType provider(String root) {
+        String scheme = URI.create(root).getScheme();
+        if ("s3".equals(scheme)) return StorageType.S3;
+        if ("oss".equals(scheme)) return StorageType.OSS;
+        throw new IllegalArgumentException("External Lance observation requires an exact S3 or OSS URI");
+    }
+
+    private static ExactObjectRevision revision(StorageType provider, Receipt object) {
+        return new ExactObjectRevision(provider, object.namespaceId(),
                 URI.create(object.uri()).getRawPath().substring(1), object.version(), object.bytes());
     }
 
     /** Reads the exact provider versions and hashes their bodies, with a caller-supplied total byte budget. */
     void verify(ObjectLocation location, ObjectStoreAccessor source, long maxBytes) throws IOException {
         long remaining = maxBytes;
+        StorageType provider = storageType();
         for (var object : objects) {
-            var revision = revision(object);
+            var revision = revision(provider, object);
             location.requireRevisionPath(source.storageType(), revision);
             if (remaining < revision.sizeBytes()) {
                 throw new IllegalArgumentException("External observation exceeds budget");
@@ -86,7 +101,7 @@ public record ExternalLanceObservation(SourceCatalogDeployment deployment, Exter
             remaining -= revision.sizeBytes();
         }
         for (var object : objects) {
-            var revision = revision(object);
+            var revision = revision(provider, object);
             source.statRevision(location, revision);
             var digest = sha256();
             if (revision.sizeBytes() > 0) {

@@ -1,7 +1,9 @@
 //! Typed interpretation of the official physical Blob v2 descriptor. Format
 //! semantics select a range in an already accepted object inventory; they do
 //! not construct storage providers, scan a URI, or confer deletion authority.
-use std::{collections::HashMap, ops::Range};
+#[cfg(all(test, feature = "physical-fixtures"))]
+use std::collections::HashMap;
+use std::ops::Range;
 
 use arrow_array::{Array, StringArray, StructArray, UInt32Array, UInt64Array, UInt8Array};
 use arrow_schema::{DataType, Field};
@@ -148,6 +150,7 @@ pub(crate) struct DataFileLocation {
 /// Positive receipt inventory for the scope, supplied by the caller. An
 /// unknown reference is not an object and must not be looked up by listing.
 /// This proof has no producer or mutable catalog/retention operations.
+#[cfg(all(test, feature = "physical-fixtures"))]
 pub(crate) struct SnapshotInventory {
     pub(crate) snapshot: String,
     pub(crate) files: HashMap<(u32, u32), DataFileLocation>,
@@ -179,6 +182,7 @@ impl ResolvedBlob {
     }
 }
 
+#[cfg(all(test, feature = "physical-fixtures"))]
 impl SnapshotInventory {
     pub(crate) fn resolve(
         &self,
@@ -278,4 +282,5 @@ fn sidecar(file: &DataFileLocation, blob_id: u32) -> Result<Path> {
 }
 
 #[cfg(all(test, feature = "physical-fixtures"))]
+#[path = "../../sdk-tests/modern-catalog/src/blob_descriptor/fixtures.rs"]
 mod fixtures;

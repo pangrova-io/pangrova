@@ -18,6 +18,10 @@ use roaring::RoaringBitmap;
 use std::{collections::HashSet, io::Cursor};
 
 const MAX_ENCODED_DELETION_BYTES: u64 = 8 * 1024 * 1024;
+// Keep the original decoded deletion memory envelope independent of the
+// physical span. Sparse deletions may refer to offsets well above one million.
+const MAX_DECODED_OFFSETS: usize = 1_048_576;
+const MAX_BITMAP_CONTAINERS: usize = MAX_DECODED_OFFSETS.div_ceil(65_536);
 const READ_CHUNK: usize = 64 * 1024;
 fn invalid(message: &'static str) -> Error {
     Error::invalid_input(message)
@@ -56,15 +60,29 @@ pub(crate) async fn read_exact_deletion_with_receipt(
     let Some(deletion) = fragment.deletion_file.as_ref() else {
         return Ok((DeletionVector::NoDeletions, None));
     };
-    if physical_rows == 0 || physical_rows > 1_048_576 || deletion.read_version > manifest.version {
+    if physical_rows == 0 || physical_rows > u64::from(u32::MAX) || deletion.read_version > manifest.version {
         return Err(invalid(
             "Deletion file has invalid accepted row count or read version",
         ));
     }
     let expected = deletion
         .num_deleted_rows
-        .filter(|count| *count > 0 && *count as u64 <= physical_rows)
+        .filter(|count| *count > 0 && *count <= MAX_DECODED_OFFSETS && *count as u64 <= physical_rows)
         .ok_or_else(|| invalid("Missing or invalid accepted deletion count"))?;
+    objects.require_manifest(manifest)?;
+    deletion.validate_location()?;
+    if let Some(bytes) = &deletion.inline {
+        // The verified manifest itself owns these bytes. A separate object
+        // does not exist, even when a shallow clone carries a source base.
+        if deletion.file_type != DeletionFileType::Bitmap
+            || bytes.is_empty() || bytes.len() as u64 > MAX_ENCODED_DELETION_BYTES
+        {
+            return Err(invalid("Inline deletion requires a bounded SDK bitmap"));
+        }
+        metadata.charge(bytes.len() as u64)?;
+        let vector = decode_bitmap(bytes, expected, physical_rows)?;
+        return Ok((vector, None));
+    }
     let path = objects.deletion_path(manifest, fragment.id, deletion)?;
     let exact = objects.require(deletion.base_id, &path)?;
     let size = exact.size();
@@ -88,7 +106,7 @@ pub(crate) async fn read_exact_deletion_with_receipt(
     }
     let vector = match deletion.file_type {
         DeletionFileType::Array => decode_array(bytes, expected)?,
-        DeletionFileType::Bitmap => decode_bitmap(bytes, expected, physical_rows)?,
+        DeletionFileType::Bitmap => decode_bitmap(&bytes, expected, physical_rows)?,
     };
     if vector.len() != expected
         || vector
@@ -306,7 +324,7 @@ fn preflight_bitmap(bytes: &[u8], count: usize, rows: u64) -> Result<()> {
     } else {
         return Err(invalid("Unknown portable deletion bitmap header"));
     };
-    if containers == 0 || containers as u64 > rows.div_ceil(65_536) {
+    if containers == 0 || containers > MAX_BITMAP_CONTAINERS || containers as u64 > rows.div_ceil(65_536) {
         return Err(invalid(
             "Deletion bitmap container count exceeds physical row bound",
         ));
@@ -339,12 +357,12 @@ fn preflight_bitmap(bytes: &[u8], count: usize, rows: u64) -> Result<()> {
     Ok(())
 }
 
-fn decode_bitmap(bytes: Vec<u8>, count: usize, rows: u64) -> Result<DeletionVector> {
-    preflight_bitmap(&bytes, count, rows)?;
+fn decode_bitmap(bytes: &[u8], count: usize, rows: u64) -> Result<DeletionVector> {
+    preflight_bitmap(bytes, count, rows)?;
     let size = bytes.len() as u64;
     let mut reader = Cursor::new(bytes);
     let bitmap = RoaringBitmap::deserialize_from(&mut reader)?;
-    if reader.position() != size || bitmap.len() != count as u64 {
+    if reader.position() != size || bitmap.len() != count as u64 || bitmap.max().is_some_and(|v| u64::from(v) >= rows) {
         return Err(invalid(
             "Deletion bitmap has trailing bytes or wrong cardinality",
         ));
