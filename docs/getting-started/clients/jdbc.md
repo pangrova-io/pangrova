@@ -239,6 +239,12 @@ authentication contract. Use TLS for credentials. Prefer `Properties` to embeddi
 secrets in a URL; URL property components use UTF-8 form decoding, so encode reserved
 characters such as `&`, `=`, `+`, and `:` when they occur in property values.
 
+`Driver.getPropertyInfo` advertises every property name above, but it never echoes a
+credential: `token`, `password`, `sslTrustStorePassword` and `resultTlsPrivateKey`
+report a `null` value even when they are configured through `Properties` or the URL
+query, because tooling that inspects `DriverPropertyInfo` routinely logs or displays
+the reported values. Non-secret properties still report their current value.
+
 Result PEM credentials are separate from the REST Java trust store. They retain
 certificate and endpoint hostname verification and never rewrite the advertised
 endpoint. `Connection.close()` seals new statement admission, cancels active

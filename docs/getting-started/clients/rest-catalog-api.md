@@ -128,17 +128,40 @@ Listing without `parent` returns the catalogs this caller may access. A catalog
 deeper level and returns an empty list.
 
 Creating a **catalog** namespace registers a real catalog deployment, so it requires
-an explicit `connector` provider property; a request without one is rejected with
-`400` instead of inventing a default provider or warehouse. Creating a **schema**
-namespace creates that schema through the catalog's connector and returns `409` when
-the schema already exists. A successful create is durable: the namespace is readable
-after a Coordinator restart and from a second Coordinator instance.
+an explicit `connector` provider property **and** an explicit tenant policy; a request
+missing either is rejected with `400` instead of inventing a default provider,
+warehouse or tenant scope. Creating a **schema** namespace creates that schema through
+the catalog's connector and returns `409` when the schema already exists. A successful
+create is durable: the namespace is readable after a Coordinator restart and from a
+second Coordinator instance.
 
 The create response reports the properties the connector actually published for the
 new namespace, never the request echo. A provider that persists no schema properties
 reports `properties: null`, which is different from an empty published set. A
 provider that has no schema creation capability returns `501` with an explicit
 message rather than a false success.
+
+### Catalog tenant policy
+
+Which tenants may use a catalog is fixed when the catalog namespace is created and
+must be declared explicitly. Exactly one of these reserved properties is required:
+
+| Property | Value | Meaning |
+|----------|-------|---------|
+| `allowed-tenants` | comma-separated tenant ids | Only those tenants may use the catalog |
+| `allow-all-tenants` | `true` | Every tenant may use the catalog |
+
+A request is rejected with `400` when it declares neither property, declares both,
+declares `allow-all-tenants` with any value other than `true`, or lists a blank or
+duplicated tenant in `allowed-tenants`. Both reserved keys are consumed by the tenant
+policy and never reach the connector, so they do not appear in the stored connector
+properties or in a later `GET /v1/namespaces/{namespace}`.
+
+The tenant allowlist is an independent fence from role grants: a caller still needs
+the catalog grant for the operation, and a tenant outside the allowlist cannot reach
+the catalog at all. The policy cannot be changed after creation —
+`POST /v1/namespaces/{namespace}/properties` rejects an update or removal of either
+reserved key with `400`. Re-scope a catalog by creating a new one.
 
 **Examples:**
 
@@ -151,11 +174,11 @@ curl -H "Authorization: Bearer $PANGROVA_TOKEN" \
 curl -H "Authorization: Bearer $PANGROVA_TOKEN" \
   'https://coordinator.example.com:8080/v1/namespaces?parent=warehouse'
 
-# Register a catalog namespace
+# Register a catalog namespace for one tenant
 curl -X POST https://coordinator.example.com:8080/v1/namespaces \
   -H "Authorization: Bearer $PANGROVA_TOKEN" \
   -H 'Content-Type: application/json' \
-  -d '{"namespace": ["warehouse"], "properties": {"connector": "iceberg", "warehouse": "s3://bucket/wh"}}'
+  -d '{"namespace": ["warehouse"], "properties": {"connector": "iceberg", "warehouse": "s3://bucket/wh", "allowed-tenants": "acme"}}'
 
 # Create a schema namespace
 curl -X POST https://coordinator.example.com:8080/v1/namespaces \

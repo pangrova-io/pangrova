@@ -301,21 +301,76 @@ class CatalogRestResourceTest {
     @Test
     void catalogNamespaceCreationIsPersistedAndReadable() throws Exception {
         var created = post("/v1/namespaces", """
-                {"namespace":["created_catalog"],"properties":{"connector":"iceberg","warehouse":"s3://bucket/created"}}""",
-                aliceToken);
-        assertThat(created.statusCode()).isEqualTo(200);
+                {"namespace":["created_catalog"],"properties":{"connector":"iceberg",
+                "warehouse":"s3://bucket/created","allowed-tenants":"%s"}}""".formatted(TENANT_ID), aliceToken);
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
         assertThat(mapper.readTree(created.body()).get("namespace").get(0).asText()).isEqualTo("created_catalog");
+
+        var descriptor = metadata.getCatalogDescriptor("created_catalog").orElseThrow();
+        assertThat(descriptor.allowedTenants()).containsExactly(TENANT_ID);
+        assertThat(descriptor.properties()).doesNotContainKeys("allowed-tenants", "allow-all-tenants");
 
         var loaded = get("/v1/namespaces/created_catalog", aliceToken);
         assertThat(loaded.statusCode()).isEqualTo(200);
         var properties = mapper.readTree(loaded.body()).get("properties");
         assertThat(properties.get("connector").asText()).isEqualTo("iceberg");
         assertThat(properties.get("warehouse").asText()).isEqualTo("s3://bucket/created");
+        assertThat(properties.has("allowed-tenants")).isFalse();
 
         assertThat(head("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(204);
         assertThat(delete("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(204);
         assertThat(get("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(404);
         assertThat(delete("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(404);
+    }
+
+    @Test
+    void catalogNamespaceCreationRequiresAnExplicitTenantPolicy() throws Exception {
+        var undeclared = post("/v1/namespaces", """
+                {"namespace":["undeclared_policy_catalog"],"properties":{"connector":"iceberg"}}""", aliceToken);
+        assertThat(undeclared.statusCode()).as(undeclared.body()).isEqualTo(400);
+        assertThat(undeclared.body()).contains("requires an explicit tenant policy");
+        assertThat(metadata.catalogNames()).doesNotContain("undeclared_policy_catalog");
+
+        var both = post("/v1/namespaces", """
+                {"namespace":["both_policies_catalog"],"properties":{"connector":"iceberg",
+                "allowed-tenants":"%s","allow-all-tenants":"true"}}""".formatted(TENANT_ID), aliceToken);
+        assertThat(both.statusCode()).as(both.body()).isEqualTo(400);
+        assertThat(metadata.catalogNames()).doesNotContain("both_policies_catalog");
+
+        var notOptedIn = post("/v1/namespaces", """
+                {"namespace":["unconfirmed_opt_in_catalog"],"properties":{"connector":"iceberg",
+                "allow-all-tenants":"yes"}}""", aliceToken);
+        assertThat(notOptedIn.statusCode()).as(notOptedIn.body()).isEqualTo(400);
+        assertThat(metadata.catalogNames()).doesNotContain("unconfirmed_opt_in_catalog");
+
+        var duplicateTenant = post("/v1/namespaces", """
+                {"namespace":["duplicate_tenant_catalog"],"properties":{"connector":"iceberg",
+                "allowed-tenants":"%s,%s"}}""".formatted(TENANT_ID, TENANT_ID), aliceToken);
+        assertThat(duplicateTenant.statusCode()).as(duplicateTenant.body()).isEqualTo(400);
+        assertThat(metadata.catalogNames()).doesNotContain("duplicate_tenant_catalog");
+    }
+
+    @Test
+    void catalogNamespaceCreationCanExplicitlyOptIntoEveryTenant() throws Exception {
+        var created = post("/v1/namespaces", """
+                {"namespace":["all_tenants_catalog"],"properties":{"connector":"iceberg",
+                "allow-all-tenants":"true"}}""", aliceToken);
+        assertThat(created.statusCode()).as(created.body()).isEqualTo(200);
+        var descriptor = metadata.getCatalogDescriptor("all_tenants_catalog").orElseThrow();
+        assertThat(descriptor.allowedTenants()).isEmpty();
+        assertThat(descriptor.properties()).doesNotContainKey("allow-all-tenants");
+    }
+
+    @Test
+    void catalogTenantPolicyCannotBeChangedThroughNamespaceProperties() throws Exception {
+        var updated = post("/v1/namespaces/test_catalog/properties", """
+                {"updates":{"allowed-tenants":"%s"},"removals":[]}""".formatted(TENANT_ID), aliceToken);
+        assertThat(updated.statusCode()).as(updated.body()).isEqualTo(400);
+        assertThat(updated.body()).contains("fixed at creation");
+
+        var removed = post("/v1/namespaces/test_catalog/properties", """
+                {"updates":{},"removals":["allow-all-tenants"]}""", aliceToken);
+        assertThat(removed.statusCode()).as(removed.body()).isEqualTo(400);
     }
 
     @Test
@@ -355,7 +410,8 @@ class CatalogRestResourceTest {
     @Test
     void unconfirmedCatalogRegistrationIsNotReportedAsSuccess() throws Exception {
         var created = post("/v1/namespaces", """
-                {"namespace":["unconfirmed_catalog"],"properties":{"connector":"iceberg"}}""", aliceToken);
+                {"namespace":["unconfirmed_catalog"],"properties":{"connector":"iceberg",
+                "allowed-tenants":"%s"}}""".formatted(TENANT_ID), aliceToken);
         assertThat(created.statusCode()).isEqualTo(500);
         assertThat(created.body()).contains("Catalog registration could not be confirmed");
         assertThat(metadata.catalogNames()).doesNotContain("unconfirmed_catalog");
@@ -606,7 +662,8 @@ class CatalogRestResourceTest {
         assertIcebergError(delete("/v1/namespaces/" + CAPABILITY_LESS_CATALOG + UNIT_SEPARATOR
                 + CAPABILITY_LESS_SCHEMA, aliceToken), 501, "UnsupportedOperationException");
         assertIcebergError(post("/v1/namespaces", """
-                {"namespace":["unconfirmed_catalog"],"properties":{"connector":"iceberg"}}""", aliceToken),
+                {"namespace":["unconfirmed_catalog"],"properties":{"connector":"iceberg",
+                "allowed-tenants":"%s"}}""".formatted(TENANT_ID), aliceToken),
                 500, "ServiceFailureException");
     }
 

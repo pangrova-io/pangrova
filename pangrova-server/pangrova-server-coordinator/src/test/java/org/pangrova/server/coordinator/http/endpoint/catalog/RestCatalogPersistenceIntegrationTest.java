@@ -107,7 +107,7 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
             try {
                 second.start();
                 try {
-                    createOnFirst(first, issuer, warehouse);
+                    createOnFirst(first, issuer, warehouse, tenantId);
                     onFirst = assertReadableAndCapture(first, issuer, warehouse);
                     assertThat(assertReadableAndCapture(second, issuer, warehouse)).isEqualTo(onFirst);
                     updateProperties(first, issuer);
@@ -134,11 +134,12 @@ class RestCatalogPersistenceIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static void createOnFirst(CoordinatorBootstrap coordinator, SignedOidcIssuer issuer, String warehouse)
-            throws Exception {
+    private static void createOnFirst(CoordinatorBootstrap coordinator, SignedOidcIssuer issuer, String warehouse,
+            String tenantId) throws Exception {
         var catalog = send(coordinator, issuer, "POST", "/v1/namespaces", """
-                {"namespace":["%s"],"properties":{"connector":"iceberg","type":"hadoop","warehouse":"%s"}}"""
-                .formatted(CATALOG, warehouse));
+                {"namespace":["%s"],"properties":{"connector":"iceberg","type":"hadoop","warehouse":"%s",
+                "allowed-tenants":"%s"}}"""
+                .formatted(CATALOG, warehouse, tenantId));
         assertThat(catalog.statusCode()).as(catalog.body()).isEqualTo(200);
 
         var schema = send(coordinator, issuer, "POST", "/v1/namespaces", """

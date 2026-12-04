@@ -36,8 +36,11 @@ import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Maps REST catalog API operations to Pangrova's internal {@link MetadataService}.
@@ -65,6 +68,15 @@ public final class CatalogRestOperations {
 
     /** Schema used when a single-level namespace addresses tables of a catalog. */
     public static final String DEFAULT_SCHEMA = "default";
+
+    /**
+     * Reserved catalog property declaring the comma-separated tenants allowed to use the catalog.
+     * An empty tenant allowlist means every tenant may use the catalog, so it is never implied.
+     */
+    public static final String ALLOWED_TENANTS_PROPERTY = "allowed-tenants";
+
+    /** Reserved catalog property that explicitly opts a catalog into every tenant. */
+    public static final String ALLOW_ALL_TENANTS_PROPERTY = "allow-all-tenants";
 
     private static final int HTTP_STATUS_NOT_IMPLEMENTED = 501;
 
@@ -146,7 +158,8 @@ public final class CatalogRestOperations {
 
     /**
      * Creates a namespace. A single-level namespace registers a catalog and therefore requires an
-     * explicit provider property; a two-level namespace creates a schema in an existing catalog.
+     * explicit provider property and an explicit tenant policy; a two-level namespace creates a
+     * schema in an existing catalog.
      */
     public CreateNamespaceResponse createNamespace(
             Actor actor, List<String> namespace, Map<String, String> properties) {
@@ -163,14 +176,17 @@ public final class CatalogRestOperations {
                 throw new IllegalArgumentException(
                         "Creating a catalog namespace requires an explicit 'connector' provider property");
             }
+            Set<String> allowedTenants = declaredTenantPolicy(catalog, declared);
             metadataService.createCatalog(session(actor, catalog, null), new CatalogDescriptor(
-                    catalog, CatalogType.CONNECTOR, provider, CatalogState.ACTIVE, declared, "", java.util.Set.of()));
+                    catalog, CatalogType.CONNECTOR, provider, CatalogState.ACTIVE,
+                    withoutTenantPolicy(declared), "", allowedTenants));
             var registered = metadataService.getCatalogDescriptor(catalog);
             if (registered.isEmpty()) {
                 throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
                         "Catalog registration could not be confirmed: " + catalog);
             }
-            LOG.info("event=rest_catalog_created catalog={} provider={}", catalog, provider);
+            LOG.info("event=rest_catalog_created catalog={} provider={} tenants={}", catalog, provider,
+                    allowedTenants.isEmpty() ? "all" : allowedTenants.size());
             return new CreateNamespaceResponse(namespace, registered.get().properties());
         }
         String catalog = namespace.get(0);
@@ -264,6 +280,7 @@ public final class CatalogRestOperations {
             }
         }
         accessControl.checkCanAlterCatalog(actor.user(), ref.catalog());
+        rejectTenantPolicyMutation(ref.catalog(), updates, removals);
         if (metadataService.getCatalogDescriptor(ref.catalog()).isEmpty()) {
             return null;
         }
@@ -358,6 +375,67 @@ public final class CatalogRestOperations {
     }
 
     // ─── Internal Helpers ────────────────────────────────────────────────────────
+
+    /**
+     * Reads the tenant policy a catalog namespace declares. An empty result means the catalog is
+     * explicitly opened to every tenant; a policy is never inferred, because an absent declaration
+     * would silently widen the tenant boundary of the new catalog.
+     */
+    private static Set<String> declaredTenantPolicy(String catalog, Map<String, String> declared) {
+        String tenants = declared.get(ALLOWED_TENANTS_PROPERTY);
+        String allTenants = declared.get(ALLOW_ALL_TENANTS_PROPERTY);
+        if (tenants != null && allTenants != null) {
+            throw new IllegalArgumentException("Catalog namespace declares both '" + ALLOWED_TENANTS_PROPERTY
+                    + "' and '" + ALLOW_ALL_TENANTS_PROPERTY + "'; exactly one tenant policy is required: " + catalog);
+        }
+        if (allTenants != null) {
+            if (!"true".equalsIgnoreCase(allTenants.trim())) {
+                throw new IllegalArgumentException("'" + ALLOW_ALL_TENANTS_PROPERTY
+                        + "' must be 'true' when declared: " + catalog);
+            }
+            return Set.of();
+        }
+        if (tenants == null) {
+            throw new IllegalArgumentException("Creating a catalog namespace requires an explicit tenant policy: "
+                    + "declare '" + ALLOWED_TENANTS_PROPERTY + "' or '" + ALLOW_ALL_TENANTS_PROPERTY + "=true'");
+        }
+        Set<String> parsed = new LinkedHashSet<>();
+        for (String tenant : tenants.split(",", -1)) {
+            String candidate = tenant.trim();
+            if (candidate.isEmpty() || !parsed.add(candidate)) {
+                throw new IllegalArgumentException(
+                        "Invalid or duplicate catalog tenant in '" + ALLOWED_TENANTS_PROPERTY + "': " + catalog);
+            }
+        }
+        return Set.copyOf(parsed);
+    }
+
+    /** The tenant policy is catalog metadata, so it never reaches the connector's own properties. */
+    private static Map<String, String> withoutTenantPolicy(Map<String, String> declared) {
+        if (!declared.containsKey(ALLOWED_TENANTS_PROPERTY) && !declared.containsKey(ALLOW_ALL_TENANTS_PROPERTY)) {
+            return declared;
+        }
+        Map<String, String> connectorProperties = new LinkedHashMap<>(declared);
+        connectorProperties.remove(ALLOWED_TENANTS_PROPERTY);
+        connectorProperties.remove(ALLOW_ALL_TENANTS_PROPERTY);
+        return Map.copyOf(connectorProperties);
+    }
+
+    /**
+     * A catalog's tenant policy is fixed when the catalog is registered, so a namespace property
+     * update that names a policy key is rejected instead of being stored as an inert property.
+     */
+    private static void rejectTenantPolicyMutation(
+            String catalog, Map<String, String> updates, List<String> removals) {
+        boolean declared = updates != null
+                && (updates.containsKey(ALLOWED_TENANTS_PROPERTY) || updates.containsKey(ALLOW_ALL_TENANTS_PROPERTY));
+        boolean removed = removals != null
+                && (removals.contains(ALLOWED_TENANTS_PROPERTY) || removals.contains(ALLOW_ALL_TENANTS_PROPERTY));
+        if (declared || removed) {
+            throw new IllegalArgumentException("Catalog tenant policy is fixed at creation and cannot be changed "
+                    + "through namespace properties: " + catalog);
+        }
+    }
 
     private ResolvedTable resolve(Actor actor, NamespaceRef ref, String table) {
         try {

@@ -112,7 +112,7 @@ class RestCatalogOfficialClientIntegrationTest extends ContainerTestBase {
                     configuration("rest-catalog-official", issuer.uri(), jdbc), temporary.resolve("coordinator"));
             coordinator.start();
             try {
-                createTable(coordinator, issuer, warehouse);
+                createTable(coordinator, issuer, warehouse, tenantId);
                 assertOfficialClientReads(coordinator, issuer, warehouse);
             } finally {
                 coordinator.shutdown();
@@ -120,11 +120,12 @@ class RestCatalogOfficialClientIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static void createTable(CoordinatorBootstrap coordinator, SignedOidcIssuer issuer, String warehouse)
-            throws Exception {
+    private static void createTable(CoordinatorBootstrap coordinator, SignedOidcIssuer issuer, String warehouse,
+            String tenantId) throws Exception {
         var catalog = send(coordinator, issuer, "POST", "/v1/namespaces", """
-                {"namespace":["%s"],"properties":{"connector":"iceberg","type":"hadoop","warehouse":"%s"}}"""
-                .formatted(CATALOG, warehouse));
+                {"namespace":["%s"],"properties":{"connector":"iceberg","type":"hadoop","warehouse":"%s",
+                "allowed-tenants":"%s"}}"""
+                .formatted(CATALOG, warehouse, tenantId));
         assertThat(catalog.statusCode()).as(catalog.body()).isEqualTo(200);
 
         var schema = send(coordinator, issuer, "POST", "/v1/namespaces", """

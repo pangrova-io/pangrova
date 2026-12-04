@@ -171,14 +171,30 @@ class PangrovaDriverConnectionPropertiesTest {
     }
 
     @Test
-    void getPropertyInfo_prefillsCurrentValues() {
+    void getPropertyInfo_prefillsNonSecretValuesAndNeverEchoesSecrets() {
         PangrovaDriver driver = new PangrovaDriver();
         Properties info = new Properties();
         info.setProperty("token", "abc");
+        info.setProperty("password", "hunter2");
+        info.setProperty("sslTrustStorePassword", "changeit");
+        info.setProperty("resultTlsPrivateKey", "/etc/pangrova/result-key.pem");
+        info.setProperty("connectTimeoutMs", "1500");
         DriverPropertyInfo[] infos = driver.getPropertyInfo(BASE_URL, info);
-        DriverPropertyInfo tokenInfo = java.util.Arrays.stream(infos)
-                .filter(i -> i.name.equals("token"))
-                .findFirst().orElseThrow();
-        assertThat(tokenInfo.value).isEqualTo("abc");
+
+        assertThat(property(infos, "connectTimeoutMs").value).isEqualTo("1500");
+        for (String secret : java.util.List.of("token", "password", "sslTrustStorePassword", "resultTlsPrivateKey")) {
+            assertThat(property(infos, secret).value).as(secret + " must not be echoed").isNull();
+        }
+    }
+
+    @Test
+    void getPropertyInfo_neverEchoesSecretsTakenFromTheUrlQuery() {
+        PangrovaDriver driver = new PangrovaDriver();
+        DriverPropertyInfo[] infos = driver.getPropertyInfo(BASE_URL + "?token=url-secret", null);
+        assertThat(property(infos, "token").value).isNull();
+    }
+
+    private static DriverPropertyInfo property(DriverPropertyInfo[] infos, String name) {
+        return java.util.Arrays.stream(infos).filter(i -> i.name.equals(name)).findFirst().orElseThrow();
     }
 }
