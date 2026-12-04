@@ -1548,3 +1548,32 @@ fn sparse_deletions_in_large_fragment_match_official_position_stream() {
         assert!(session.stable_rows.get().is_none());
     });
 }
+
+
+#[test]
+fn retained_blob_survives_peer_row_deletion_and_streams_over_64_mib() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
+        let fixture: Value = serde_json::from_slice(
+            &std::fs::read(root.join("deleted-peer-large-blob.json")).unwrap(),
+        ).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, &fixture, &store).await).await.unwrap();
+        let blob = session.blob(number(&fixture["row_id"]), "payload").await.unwrap().unwrap();
+        assert!(blob.size() > 64 * 1024 * 1024);
+        assert_eq!(blob.size(), number(&fixture["payload_bytes"]));
+        const CHUNK: usize = 64 * 1024;
+        let mut stream = blob.stream_range(0..blob.size(), CHUNK).await.unwrap();
+        drop(blob);
+        drop(session);
+        let mut digest = Sha256::new();
+        let mut total = 0u64;
+        while let Some(bytes) = stream.try_next().await.unwrap() {
+            assert!(!bytes.is_empty() && bytes.len() <= CHUNK);
+            total += bytes.len() as u64;
+            digest.update(bytes);
+        }
+        assert_eq!(total, number(&fixture["payload_bytes"]));
+        assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&fixture["payload_sha256"]));
+    });
+}

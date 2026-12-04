@@ -28,7 +28,7 @@ use crate::{
     blob_descriptor::{self, DataFileLocation, ResolvedBlob},
     exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     joined_owner::JoinedReadTask,
-    physical_file::{legacy_digest, open_exact_blob_file, read_accepted_indices, METADATA_BUDGET},
+    physical_file::{legacy_digest, read_visible_blob_row, METADATA_BUDGET},
     reader_output::{ExportedBatch, ReadProgress, ROW_POSITION},
     row_lineage::{
         require_readable_fragments, PartitionVisibility, StableRowScope, MAX_PARTITION_ROWS,
@@ -593,7 +593,8 @@ impl SnapshotReadSession {
     /// Resolve one qualified Blob through exact stable visibility and the
     /// accepted field's actual single carrier. Need no Arrow binary payload,
     /// provider-specific URI opening, listing or whole-object collection.
-    /// The earlier unmodified-fragment and external-reference limits remain.
+    /// Exact deletion visibility is resolved before the descriptor read; overlays
+    /// and unowned external references remain outside this reader.
     pub(crate) async fn blob(
         self: &Arc<Self>,
         stable_row_id: u64,
@@ -614,26 +615,9 @@ impl SnapshotReadSession {
             .await?;
         let row = stable_rows.resolve(stable_row_id)?;
         let address = row.address();
-        let (reader, field_id) = open_exact_blob_file(
-            &self.objects,
-            &self.manifest,
-            u64::from(address.fragment_id()),
-            &[column],
-            column,
-            self.metadata_budget,
-        )
-        .await?;
-        let (_, mut batches) = read_accepted_indices(&reader, &[address.row_offset()]).await?;
-        let batch = batches
-            .try_next()
-            .await?
-            .filter(|batch| batch.num_rows() == 1 && batch.num_columns() == 1)
-            .ok_or_else(|| invalid("Exact Blob selection did not return one descriptor"))?;
-        if batches.try_next().await?.is_some() {
-            return Err(invalid(
-                "Exact Blob selection emitted more than one descriptor",
-            ));
-        }
+        let (batch, field_id) = read_visible_blob_row(
+            &self.objects, &self.manifest, self.membership.id(), &row, column, self.metadata_budget,
+        ).await?;
         let descriptors = batch
             .column(0)
             .as_any()

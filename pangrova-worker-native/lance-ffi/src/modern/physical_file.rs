@@ -152,7 +152,8 @@ pub(crate) async fn open_ordinary_file(
 /// use the exact accepted manifest's logical field IDs and physical mapping,
 /// following the official dataset fragment reader. Never infer the mapping
 /// from an identifier, a newer manifest, or the flattened file schema.
-#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+// Only the independent descriptor fixture reads an entire, unmodified carrier.
+#[cfg(all(test, feature = "physical-fixtures"))]
 pub(crate) async fn open_exact_blob_file(
     objects: &AcceptedObjects,
     manifest: &Manifest,
@@ -161,16 +162,61 @@ pub(crate) async fn open_exact_blob_file(
     blob_column: &str,
     metadata_budget: u64,
 ) -> Result<(FileReader, u32)> {
-    let fragment = manifest
-        .fragments
-        .iter()
-        .find(|fragment| fragment.id == fragment_id)
+    let fragment = manifest.fragments.iter().find(|f| f.id == fragment_id)
         .ok_or_else(|| Error::invalid_input("Unknown accepted fragment"))?;
-    // This narrow adapter does not yet implement overlays or deleted rows.
-    if !fragment.overlays.is_empty() || fragment.deletion_file.is_some() {
-        return Err(Error::invalid_input(
-            "Blob proof requires a supported unmodified fragment",
-        ));
+    if fragment.deletion_file.is_some() {
+        return Err(Error::invalid_input("Full Blob carrier requires an unmodified fragment"));
+    }
+    open_blob_carrier(objects, manifest, fragment, columns, blob_column, metadata_budget).await
+}
+
+/// Consume an already resolved visible row. Unlike a whole-file reader,
+/// this API exposes just the descriptor at that row's physical address.
+#[cfg(feature = "snapshot-reader")]
+pub(crate) async fn read_visible_blob_row(
+    objects: &AcceptedObjects,
+    manifest: &Manifest,
+    snapshot: &str,
+    row: &crate::row_lineage::SnapshotRow,
+    column: &str,
+    metadata_budget: u64,
+) -> Result<(RecordBatch, u32)> {
+    use futures::TryStreamExt;
+    objects.require_manifest(manifest)?;
+    if !row.belongs_to(objects) || row.snapshot() != snapshot {
+        return Err(Error::invalid_input("Blob row differs from the accepted snapshot"));
+    }
+    let address = row.address();
+    let index = crate::fragment_page::find_fragment(&manifest.fragments, u64::from(address.fragment_id()))
+        .ok_or_else(|| Error::invalid_input("Unknown accepted Blob fragment"))?;
+    let fragment = &manifest.fragments[index];
+    if let Some(deletion) = &fragment.deletion_file {
+        let path = objects.deletion_path(manifest, fragment.id, deletion)?;
+        objects.require(deletion.base_id, &path)?.verify().await?;
+    }
+    let (reader, field_id) =
+        open_blob_carrier(objects, manifest, fragment, &[column], column, metadata_budget).await?;
+    let (_, mut batches) = read_accepted_indices(&reader, &[address.row_offset()]).await?;
+    let batch = batches.try_next().await?
+        .filter(|batch| batch.num_rows() == 1 && batch.num_columns() == 1)
+        .ok_or_else(|| Error::invalid_input("Exact Blob selection did not return one descriptor"))?;
+    if batches.try_next().await?.is_some() {
+        return Err(Error::invalid_input("Exact Blob selection emitted more than one descriptor"));
+    }
+    Ok((batch, field_id))
+}
+
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+async fn open_blob_carrier(
+    objects: &AcceptedObjects,
+    manifest: &Manifest,
+    fragment: &lance_table::format::Fragment,
+    columns: &[&str],
+    blob_column: &str,
+    metadata_budget: u64,
+) -> Result<(FileReader, u32)> {
+    if !fragment.overlays.is_empty() {
+        return Err(Error::invalid_input("Blob row overlays are not supported"));
     }
     let rows = fragment
         .physical_rows

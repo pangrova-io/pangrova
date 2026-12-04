@@ -159,6 +159,37 @@ def modern(root: Path) -> None:
     snapshot("managed-blob-first", blob_first, "managed-blob-first", {})
     (root / "blob-first-fixture.json").write_text(json.dumps(snapshots[-1], indent=2) + "\n")
 
+    # Separate from the four historical layout fixtures. One surviving Blob is
+    # larger than the metadata budget. Only fixture construction supplies the
+    # SDK writer with bytes; both independent readers consume bounded ranges.
+    from fixture_snapshot import snapshot_entry
+    directory = root / "deleted-peer-large-blob"
+    block = bytes(range(256)) * 256
+    tail = b"lance-blob-eof"
+    big = lance.write_dataset(
+        make_blob_table([Blob.from_bytes(b"old"), Blob.from_bytes(block * 1024 + tail)], managed=True),
+        directory, max_rows_per_file=2, **common,
+    )
+    big.delete("key = 0")
+    [fragment] = big.get_fragments()
+    assert fragment.metadata.physical_rows == 2 and fragment.metadata.deletion_file is not None
+    item = snapshot_entry(root, "deleted-peer-large-blob", big, directory, ["key"],
+                          expected_deletion=True, include_lineage=False, include_rows=False)
+    [row] = big.to_table(columns=["key", "payload"], with_row_id=True).to_pylist()
+    desc = row["payload"]
+    assert row["key"] == 1 and desc["kind"] == 4
+    item["objects"].append({"base": None, "path": desc["blob_uri"],
+                            **receipt(directory / desc["blob_uri"])})
+    digest, total = hashlib.sha256(), 0
+    with big.take_blobs("payload", indices=[0], buffer_size=0)[0] as handle:
+        while chunk := handle.read(65536):
+            assert 0 < len(chunk) <= 65536
+            total += len(chunk)
+            digest.update(chunk)
+        assert total == handle.size() == 64 * 1024 * 1024 + len(tail)
+    item.update(row_id=row["_rowid"], payload_sha256=digest.hexdigest(), payload_bytes=total)
+    (root / "deleted-peer-large-blob.json").write_text(json.dumps(item) + "\n")
+
 
 def verify_reverse(root: Path) -> None:
     assert version("pylance") == "0.20.0" and pa.__version__ == "20.0.0"
