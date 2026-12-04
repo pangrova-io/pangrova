@@ -11,6 +11,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.SortOrderComparators;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.util.JsonUtil;
 import org.apache.iceberg.util.StructLikeWrapper;
@@ -20,6 +21,7 @@ import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
 import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.io.CloseableIterable;
@@ -378,10 +380,11 @@ public final class IcebergCompactionExecutor {
         if (rows.isEmpty()) {
             return;
         }
-        sortBySortOrder(rows, table.sortOrder(), schema);
+        SortOrder order = table.sortOrder() == null ? SortOrder.unsorted() : table.sortOrder();
+        sortBySortOrder(rows, order, schema);
         FileScanTask sample = tasks.get(0);
         newDataFiles.addAll(writeDataFiles(table, schema, sample.spec(),
-                sample.file().partition(), rows, targetFileSizeBytes));
+                sample.file().partition(), rows, targetFileSizeBytes, order, ""));
     }
 
     /** Full-file unsorted Parquet groups need no row buffering, including when they have position deletes. */
@@ -434,49 +437,12 @@ public final class IcebergCompactionExecutor {
         if (sortOrder == null || sortOrder.isUnsorted() || records.size() <= 1) {
             return;
         }
-        java.util.Comparator<Record> comparator = buildSortOrderComparator(sortOrder, schema);
-        records.sort(comparator);
-    }
-
-    private static java.util.Comparator<Record> buildSortOrderComparator(
-            org.apache.iceberg.SortOrder sortOrder, Schema schema) {
-        java.util.Comparator<Record> comparator = null;
-        for (org.apache.iceberg.SortField sortField : sortOrder.fields()) {
-            int sourceId = sortField.sourceId();
-            Types.NestedField field = schema.findField(sourceId);
-            if (field == null) {
-                continue;
-            }
-            String fieldName = field.name();
-            boolean ascending = sortField.direction() == org.apache.iceberg.SortDirection.ASC;
-            java.util.Comparator<Record> fieldComparator = (r1, r2) -> {
-                Object v1 = r1.getField(fieldName);
-                Object v2 = r2.getField(fieldName);
-                return compareValues(v1, v2);
-            };
-            if (!ascending) {
-                fieldComparator = fieldComparator.reversed();
-            }
-            comparator = (comparator == null) ? fieldComparator : comparator.thenComparing(fieldComparator);
-        }
-        return comparator != null ? comparator : java.util.Comparator.comparingInt(r -> 0);
-    }
-
-    @SuppressWarnings("unchecked")
-    private static int compareValues(Object v1, Object v2) {
-        if (v1 == null && v2 == null) {
-            return 0;
-        }
-        if (v1 == null) {
-            return 1; // nulls last
-        }
-        if (v2 == null) {
-            return -1; // nulls last
-        }
-        if (v1 instanceof Comparable<?> c1) {
-            return ((Comparable<Object>) c1).compareTo(v2);
-        }
-        return 0;
+        // The official comparator owns transformations, nested source IDs, direction and null order.
+        // Generic records use Java-facing date/time types; the SDK wrappers expose their internal values.
+        var comparator = SortOrderComparators.forSchema(schema, sortOrder);
+        var left = new InternalRecordWrapper(schema.asStruct());
+        var right = new InternalRecordWrapper(schema.asStruct());
+        records.sort((first, second) -> comparator.compare(left.wrap(first), right.wrap(second)));
     }
 
     /** Retain the SDK's position bitmap and read only the DV range belonging to this data file. */
@@ -563,14 +529,7 @@ public final class IcebergCompactionExecutor {
         }
     }
 
-    /** Streams rows into target-sized data files without retaining a second copy. */
-    private static List<DataFile> writeDataFiles(
-            Table table, Schema schema, PartitionSpec spec,
-            org.apache.iceberg.StructLike partition, List<Record> rows,
-            long targetFileSizeBytes) {
-        return writeDataFiles(table, schema, spec, partition, rows, targetFileSizeBytes, SortOrder.unsorted(), "");
-    }
-
+    /** Streams the arranged rows into the actual target-sized SDK output files. */
     private static List<DataFile> writeDataFiles(
             Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, List<Record> rows,

@@ -102,8 +102,9 @@ uses the Iceberg table's Parquet writer properties.
 The Iceberg table property
 `write.target-file-size-bytes` (default 512 MiB) sets the target for both
 file selection and output rolling; it is not a hard Parquet file-size limit.
-Sorted rewrites and
-receipt-backed catalog publication have separate limits.
+Sorted ordinary rewrites use Iceberg's declared transformations, null ordering,
+and sort-order metadata. Sorting currently retains a rewrite group's rows in
+memory; receipt-backed catalog publication has separate limits.
 
 ### OPTIMIZE TABLE
 
