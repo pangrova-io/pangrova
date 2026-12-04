@@ -15,7 +15,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TaskCleanupSchedulingTest {
     @Test
     void resultDrainReleasesExactOwnerAndCancelsItsDeadline() throws Exception {
-        var tasks = new WorkerTaskRegistry(2);
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
         var task = finishedTask("consumed");
         tasks.register(task);
         var timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
@@ -44,7 +44,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void anUnclaimedResultStillHasAnExactDeadlineWithoutScanning() throws Exception {
-        var tasks = new WorkerTaskRegistry(2);
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
         var task = finishedTask("expires");
         tasks.register(task);
         var timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
@@ -69,7 +69,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void retentionEvictsOnlyTerminalOwnerAndIsIdempotent() {
-        var tasks = new WorkerTaskRegistry(256);
+        var tasks = new WorkerTaskRegistry(256, TaskLifecycleMetrics.disabled());
         var terminal = finishedTask("terminal");
         var running = new TaskInfo("running", "other-query", null, Instant.now().minusSeconds(3600));
         running.compareAndSetState(TaskState.RECEIVED, TaskState.RUNNING);
@@ -87,7 +87,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void failedReleaseRemainsOwnedWhileOtherTasksCanBeCleaned() {
-        var tasks = new WorkerTaskRegistry(256);
+        var tasks = new WorkerTaskRegistry(256, TaskLifecycleMetrics.disabled());
         var failed = finishedTask("failed-release");
         var other = finishedTask("other-release");
         tasks.register(failed);
@@ -105,7 +105,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void concurrentReplacementIsNeverRemovedWithRetiredAttempt() {
-        var tasks = new WorkerTaskRegistry(256);
+        var tasks = new WorkerTaskRegistry(256, TaskLifecycleMetrics.disabled());
         var old = finishedTask("attempt-key");
         var replacement = new TaskInfo("attempt-key", "other-query", null, Instant.now());
         tasks.register(old);
@@ -119,7 +119,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void simultaneousAdmissionsRespectCapacityAndFailedRollbacksRemainReachable() throws Exception {
-        var tasks = new WorkerTaskRegistry(1);
+        var tasks = new WorkerTaskRegistry(1, TaskLifecycleMetrics.disabled());
         var ready = new CountDownLatch(2);
         var start = new CountDownLatch(1);
         var pool = Executors.newFixedThreadPool(2);
@@ -161,7 +161,7 @@ class TaskCleanupSchedulingTest {
 
     @Test
     void drainRechecksTheExactTasksAndRejectsPublicationAfterItsSnapshot() throws Exception {
-        var tasks = new WorkerTaskRegistry(2);
+        var tasks = new WorkerTaskRegistry(2, TaskLifecycleMetrics.disabled());
         var first = new TaskInfo("first", "query", null, Instant.now());
         var second = new TaskInfo("second", "query", null, Instant.now());
         tasks.register(first);

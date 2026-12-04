@@ -56,6 +56,7 @@ public final class WorkerComponentRefs {
     private PangrovaWorker worker;
     private WorkerRegistrationClient registrationClient;
     private NativeMetricsPublisher nativeMetricsPublisher;
+    private org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics;
     private ShuffleBufferManager shuffleBufferManager;
     private AutoCloseable cdcConsumer;
     private org.pangrova.worker.execution.WorkerExecutedTaskBackend workerExecutedTaskBackend;
@@ -166,6 +167,14 @@ public final class WorkerComponentRefs {
 
     public void setMetricsExecutor(ScheduledExecutorService v) {
         this.metricsExecutor = v;
+    }
+
+    public org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics() {
+        return workerMetrics;
+    }
+
+    public void setWorkerMetrics(org.pangrova.observability.sdk.metrics.WorkerMetrics v) {
+        this.workerMetrics = v;
     }
 
     public PangrovaWorker worker() {

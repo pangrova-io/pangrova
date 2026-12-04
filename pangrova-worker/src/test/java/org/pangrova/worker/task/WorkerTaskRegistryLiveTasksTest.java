@@ -14,7 +14,7 @@ class WorkerTaskRegistryLiveTasksTest {
 
     @Test
     void onlyTheLastLiveTaskOfAQueryReportsTheQueryDrained() {
-        var tasks = new WorkerTaskRegistry(8);
+        var tasks = new WorkerTaskRegistry(8, TaskLifecycleMetrics.disabled());
         var first = running("first", "query-a");
         var second = running("second", "query-a");
         var other = running("other", "query-b");
@@ -31,7 +31,7 @@ class WorkerTaskRegistryLiveTasksTest {
 
     @Test
     void liveAccountingMatchesTheRegisteredNonTerminalScanThroughInterleavings() {
-        var tasks = new WorkerTaskRegistry(16);
+        var tasks = new WorkerTaskRegistry(16, TaskLifecycleMetrics.disabled());
         var a1 = running("a1", "query-a");
         var a2 = running("a2", "query-a");
         var rolledBack = running("a3", "query-a");
@@ -54,7 +54,7 @@ class WorkerTaskRegistryLiveTasksTest {
 
     @Test
     void rollbackRemovalThenReinsertKeepsTheQueryLive() {
-        var tasks = new WorkerTaskRegistry(8);
+        var tasks = new WorkerTaskRegistry(8, TaskLifecycleMetrics.disabled());
         var rolledBack = running("rolled-back", "query");
         var survivor = running("survivor", "query");
         tasks.register(rolledBack);
@@ -71,7 +71,7 @@ class WorkerTaskRegistryLiveTasksTest {
 
     @Test
     void aTerminalTaskIsNeverCountedAsLive() {
-        var tasks = new WorkerTaskRegistry(8);
+        var tasks = new WorkerTaskRegistry(8, TaskLifecycleMetrics.disabled());
         var terminal = running("terminal", "query");
         finish(terminal);
         tasks.register(terminal);
@@ -82,7 +82,7 @@ class WorkerTaskRegistryLiveTasksTest {
 
     @Test
     void aRejectedConflictingOwnerLeavesNoLiveId() {
-        var tasks = new WorkerTaskRegistry(8);
+        var tasks = new WorkerTaskRegistry(8, TaskLifecycleMetrics.disabled());
         var owner = running("shared", "query");
         finish(owner);
         tasks.register(owner);

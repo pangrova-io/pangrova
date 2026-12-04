@@ -48,7 +48,8 @@ public final class ActualTaskManagerFixture implements AutoCloseable {
         this.reports = reports;
         var monitor = Executors.newSingleThreadExecutor(task -> new Thread(task, "actual-jni-task-monitor"));
         context = new TaskManagerContext(reports, executor, memory, transports, monitor);
-        manager = new TaskManager(context, workerId, 0.0, runtime.admissionIncarnation());
+        manager = new TaskManager(context, workerId, 0.0, runtime.admissionIncarnation(),
+                TaskLifecycleMetrics.disabled());
     }
 
     public TaskManager manager() { return manager; }

@@ -2223,7 +2223,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 }));
         workerAdmissionIncarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
                 java.nio.file.Path.of(org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory()));
-        TaskManager manager = new TaskManager(deps, WORKER_ID, 0.0, workerAdmissionIncarnation);
+        TaskManager manager = new TaskManager(deps, WORKER_ID, 0.0, workerAdmissionIncarnation,
+                org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
         manager.requireControlEpochHandshake();
         manager.observeControlEpoch(requireE2ECoordination().getCurrentEpoch());
         workerCleanupTimer = (java.util.concurrent.ScheduledThreadPoolExecutor)

@@ -193,17 +193,28 @@ worker exit.
 
 | Metric Name | Type | Description |
 |--------|------|------|
-| `pangrova.worker.tasks.received` | Counter | Total tasks received |
-| `pangrova.worker.tasks.completed` | Counter | Total tasks completed |
-| `pangrova.worker.tasks.failed` | Counter | Total tasks failed |
-| `pangrova.worker.tasks.running` | UpDownCounter | Currently running tasks |
-| `pangrova.worker.task.latency` | Histogram | Task execution latency |
+| `pangrova.worker.tasks.received` | Counter | Task records admitted into the task registry |
+| `pangrova.worker.tasks.completed` | Counter | Terminal transitions that reached `FINISHED` |
+| `pangrova.worker.tasks.failed` | Counter | Terminal transitions that reached `FAILED` |
+| `pangrova.worker.tasks.running` | UpDownCounter | Task records holding a running observation claim |
+| `pangrova.worker.task.duration` | Histogram | Task start to terminal instant, in seconds |
 | `pangrova.worker.memory.used` | Gauge | Current memory usage |
 | `pangrova.worker.memory.reserved` | Gauge | Reserved memory |
 | `pangrova.worker.io.bytes.read` | Counter | Total bytes read |
 | `pangrova.worker.io.bytes.written` | Counter | Total bytes written |
 | `pangrova.worker.io.rows.read` | Counter | Total rows read |
 | `pangrova.worker.io.rows.written` | Counter | Total rows written |
+
+`tasks.received` moves once per successful registration; a record retained only for
+rollback cleanup contributes nothing. `tasks.running` moves once per task record because
+the record itself holds an exactly-once observation claim, so removal, an insert-conflict
+rollback, a rejected conflicting task record and a repeated release can never leave an
+unpaired increment or decrement. Terminal observations follow the single terminal
+transition: `task.duration` is recorded for every terminal state, including cancellation,
+while `tasks.completed` and `tasks.failed` count only their own outcome. None of these
+instruments carries dimensional attributes, because a task record exposes no tenant
+accessor. None of them is evidence of remote drain or physical worker exit; the I/O
+counters are registered but still have no production recorder.
 
 ## 4. Distributed Tracing
 
@@ -973,11 +984,10 @@ All Pangrova metrics use the `pangrova_` prefix (Prometheus) or `pangrova.` pref
 
 **Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `queries.running`, `query.duration`, `workers.active`
 
-**Worker**: `memory.used`, `memory.reserved`
+**Worker**: `memory.used`, `memory.reserved`, `tasks.received`, `tasks.completed`, `tasks.failed`, `tasks.running`, `task.duration`
 
-`WorkerMetrics` also registers `tasks.received`, `tasks.completed`, `tasks.failed`,
-`tasks.running`, `task.duration` and the `io.bytes.*` / `io.rows.*` counters, but no
-production path records them yet, so they are not emitted.
+`WorkerMetrics` also registers the `io.bytes.*` / `io.rows.*` counters, but no production
+path records them yet, so they are not emitted.
 
 **Native**: `velox.pipeline.duration`, `velox.operator.duration`, `velox.memory.current_bytes`, `velox.spill.bytes`
 

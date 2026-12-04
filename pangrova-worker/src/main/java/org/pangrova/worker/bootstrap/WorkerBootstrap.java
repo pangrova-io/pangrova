@@ -102,7 +102,7 @@ public final class WorkerBootstrap {
         // governed relation whose callback registration failed or was disabled.
         loadNativeCapabilities(refs, functionConfig);
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);
-        WorkerResourceBootstrap.startWorkerMetrics(refs, observability);
+        refs.setWorkerMetrics(WorkerResourceBootstrap.startWorkerMetrics(refs, observability));
         WorkerTaskBootstrap.startTaskManager(config, refs, observability);
         WorkerHttpBootstrap.startHttp(config, refs, observability, started, fileAudit);
         WorkerHeartbeatBootstrap.register(config, refs);

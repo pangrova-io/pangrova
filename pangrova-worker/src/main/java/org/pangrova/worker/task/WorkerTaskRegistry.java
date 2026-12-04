@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /** Owns local task IDs and live execution records. Canonical admission receipts outlive this registry. */
 final class WorkerTaskRegistry {
     private final int capacity;
+    private final TaskLifecycleMetrics metrics;
     private volatile boolean admissionsClosed;
     private final AtomicLong sequence = new AtomicLong();
     private final ConcurrentHashMap<String, TaskInfo> owners = new ConcurrentHashMap<>();
@@ -23,9 +24,10 @@ final class WorkerTaskRegistry {
     // the entry under ConcurrentHashMap.compute so arming and releasing can never lose an id.
     private final ConcurrentHashMap<String, Set<String>> liveTasksByQuery = new ConcurrentHashMap<>();
 
-    WorkerTaskRegistry(int capacity) {
+    WorkerTaskRegistry(int capacity, TaskLifecycleMetrics metrics) {
         if (capacity < 1) throw new IllegalArgumentException("Task tracking capacity must be positive");
         this.capacity = capacity;
+        this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
     }
 
     String nextId(String queryId) {
@@ -49,6 +51,7 @@ final class WorkerTaskRegistry {
     synchronized void register(TaskInfo info) {
         requireCapacity();
         insert(info);
+        metrics.observeReceived();
     }
 
     /** A failed rollback must stay reachable even if another admission took the last free slot. */
@@ -68,7 +71,8 @@ final class WorkerTaskRegistry {
     }
 
     // Armed before the owner becomes visible so a concurrent terminal transition can never
-    // release a task that was not yet counted as live.
+    // release a task that was not yet counted as live. The running observation is recorded
+    // outside compute so no metric call holds the map bin lock.
     private boolean armLiveTask(TaskInfo info) {
         if (TaskStateTransitions.isTerminal(info.getState())) {
             return false;
@@ -79,6 +83,9 @@ final class WorkerTaskRegistry {
             armed.set(ids.add(info.taskId()));
             return ids;
         });
+        if (armed.get() && info.claimRunningObservation()) {
+            metrics.observeRunningStart();
+        }
         return armed.get();
     }
 
@@ -96,6 +103,9 @@ final class WorkerTaskRegistry {
             remaining.set(true);
             return live;
         });
+        if (info.releaseRunningObservation()) {
+            metrics.observeRunningEnd();
+        }
         return !remaining.get();
     }
 

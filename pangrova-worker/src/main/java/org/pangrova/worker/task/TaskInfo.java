@@ -164,6 +164,14 @@ public final class TaskInfo {
         return execution.terminalTime();
     }
 
+    boolean claimRunningObservation() {
+        return execution.claimRunningObservation();
+    }
+
+    boolean releaseRunningObservation() {
+        return execution.releaseRunningObservation();
+    }
+
     // --- Executor handle (delegated) ---
 
     public long executorHandle() {

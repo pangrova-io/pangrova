@@ -45,6 +45,9 @@ final class TaskExecutionState {
     private volatile byte[] stagedExecutorReleaseReceipt;
     private final java.util.concurrent.atomic.AtomicBoolean cancellationReported =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    // Owns the task's single running observation so a metric +1 can never be paired twice.
+    private final java.util.concurrent.atomic.AtomicBoolean runningObservation =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     private final AtomicLong reportSequence = new AtomicLong(0);
 
     /** Wall-clock instant when the task first transitioned to a terminal
@@ -177,6 +180,18 @@ final class TaskExecutionState {
 
     boolean markCancellationReported() {
         return cancellationReported.compareAndSet(false, true);
+    }
+
+    // --- Running observation (exactly-once metric pairing) ---
+
+    /** Claims this task's single running observation; false when already claimed or released. */
+    boolean claimRunningObservation() {
+        return runningObservation.compareAndSet(false, true);
+    }
+
+    /** Releases the claim; true only for the caller that owned it. */
+    boolean releaseRunningObservation() {
+        return runningObservation.compareAndSet(true, false);
     }
 
     // --- Report sequencing ---

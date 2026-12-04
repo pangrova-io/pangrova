@@ -719,10 +719,24 @@ The following metrics from [14 §3](./observability.md) are emitted by the distr
 | `pangrova.coordinator.queries.running` | QueryManager | Accepted queries without published logical terminal effects, by `tenant_id` |
 | `pangrova.coordinator.query.duration` | QueryManager | Accepted submission to logical terminal publication, by `tenant_id` |
 | `pangrova.worker.memory.used` | ResourceMonitor | Current memory usage |
+| `pangrova.worker.tasks.received` | WorkerTaskRegistry | Task records admitted into the task registry |
+| `pangrova.worker.tasks.running` | WorkerTaskRegistry | Task records holding a running observation claim |
+| `pangrova.worker.tasks.completed` | TaskManager | Terminal transitions that reached `FINISHED` |
+| `pangrova.worker.tasks.failed` | TaskManager | Terminal transitions that reached `FAILED` |
+| `pangrova.worker.task.duration` | TaskManager | Task start to terminal instant, in seconds |
 
-`WorkerMetrics` also registers `pangrova.worker.tasks.received`, `.completed`, `.failed`,
-`.running`, `pangrova.worker.task.duration` and the `pangrova.worker.io.*` counters, but no
-production path records them yet, so they are not emitted.
+The worker task instruments carry no dimensional attributes, because a task record exposes no
+tenant accessor. `tasks.received` moves once per successful registration; a record retained only
+for rollback cleanup contributes nothing. `tasks.running` moves once per task record because the
+record itself holds an exactly-once observation claim, so removal, an insert-conflict rollback, a
+rejected conflicting task record and a repeated release can never leave an unpaired increment or
+decrement. Terminal observations follow the single terminal transition: `task.duration` is recorded
+for every terminal state, including cancellation, while `tasks.completed` and `tasks.failed` count
+only their own outcome. None of these instruments is evidence of remote drain or physical Worker
+exit.
+
+`WorkerMetrics` also registers the `pangrova.worker.io.bytes.*` and `pangrova.worker.io.rows.*`
+counters, but no production path records them yet, so they are not emitted.
 
 ### 7.2 Tracing Spans
 

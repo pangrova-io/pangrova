@@ -145,7 +145,8 @@ public final class SourceFreeNativeWorkerFixture implements AutoCloseable {
         var admissionIncarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
                 admissionDirectory.resolve(java.net.URLEncoder.encode(id, java.nio.charset.StandardCharsets.UTF_8)));
         admissionIncarnations.add(admissionIncarnation);
-        var tasks = new TaskManager(context, id, 0.0, admissionIncarnation);
+        var tasks = new TaskManager(context, id, 0.0, admissionIncarnation,
+                org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
         tasks.requireControlEpochHandshake();
         tasks.observeControlEpoch(1L);
         var http = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(0, LOOPBACK_HOST, results.boundPort())

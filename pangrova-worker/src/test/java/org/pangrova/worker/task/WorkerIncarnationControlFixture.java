@@ -10,7 +10,7 @@ public final class WorkerIncarnationControlFixture implements AutoCloseable {
     private final TaskManager manager;
 
     public WorkerIncarnationControlFixture(Path directory) {
-        manager = new TaskManager(ProcessIncarnationStore.open(directory));
+        manager = new TaskManager(ProcessIncarnationStore.open(directory), TaskLifecycleMetrics.disabled());
     }
 
     public TaskManager manager() {
