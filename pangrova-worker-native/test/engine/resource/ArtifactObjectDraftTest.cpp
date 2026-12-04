@@ -1,0 +1,115 @@
+// Copyright (c) Pangrova contributors. All rights reserved.
+// Licensed under the Apache License, Version 2.0.
+
+#include "TestTempDirectory.h"
+#include "engine/resource/ArtifactObjectDraft.h"
+#include "engine/resource/ScopedArtifactStorage.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+namespace pangrova::resource {
+namespace {
+
+TEST(ArtifactObjectDraftTest, SharesOriginalContentAddressAcrossScopedProviders) {
+  const std::string bytes("ordinary artifact bytes\0\xff\x10", 26);
+  constexpr std::string_view suffix =
+      "/TABULAR_DATA-530641882b171936bacd6216f600d0a813845f9d818c7e4759bf13fef5bc3adb.bin";
+  for (const auto provider : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
+    const auto root = (provider == ArtifactObjectProvider::S3 ? std::string("s3://warehouse") :
+        std::string("oss://warehouse")) + "/generation/attempt-original/chunk-0";
+    std::istringstream source(bytes);
+    std::array<char, 4> window{};
+    const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window);
+    EXPECT_EQ(draft.uri(), root + std::string(suffix));
+    EXPECT_EQ(draft.content().size, bytes.size());
+    ArtifactObjectRevision original(provider, draft.uri(), "original-version",
+        bytes.size(), draft.content().sha256);
+    EXPECT_TRUE(draft.matches(original));
+    rewindFileContent(source);
+    std::string observed;
+    copyExactFileContent(source, draft.content(), window, [&](std::string_view part) {
+      EXPECT_LE(part.size(), window.size());
+      observed.append(part);
+    });
+    EXPECT_EQ(observed, bytes);
+  }
+}
+
+// A transport-free ordinary recording owner. Its positive fixture receipt
+// tests common SPI composition, not physical S3/OSS backend qualification.
+class RecordingArtifactStorage final : public ScopedArtifactStorage {
+ public:
+  explicit RecordingArtifactStorage(ArtifactObjectProvider provider) : provider_(provider) {}
+  ArtifactObjectProvider provider() const noexcept override { return provider_; }
+  void readVersionRange(const ArtifactObjectRevision&, uint64_t, uint64_t, char*) override {
+    throw std::logic_error("Recording test owns preparation only");
+  }
+  const std::string& observed() const { return observed_; }
+  int calls() const { return calls_; }
+
+ private:
+  ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
+      facebook::velox::memory::MemoryPool*) override {
+    ++calls_;
+    std::array<char, 3> window{};
+    copyExactFileContent(source, draft.content(), window, [&](std::string_view bytes) {
+      observed_.append(bytes);
+    });
+    return ArtifactObjectRevision(provider_, draft.uri(), "recorded-original",
+        draft.content().size, draft.content().sha256);
+  }
+
+  const ArtifactObjectProvider provider_;
+  std::string observed_;
+  int calls_ = 0;
+};
+
+TEST(ArtifactObjectDraftTest, TransfersOnePreparedIdentityThroughTheCommonScopedSpi) {
+  const std::string bytes = "ordinary prepared spool contents";
+  for (const auto provider : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
+    pangrova::test::TestTempDirectory directory;
+    const auto spool = directory.path() / "prepared.bin";
+    const auto replacement = directory.path() / "next.bin";
+    ASSERT_TRUE(std::ofstream(spool, std::ios::binary).write(bytes.data(), bytes.size()));
+    const std::string next = "next ordinary spool";
+    ASSERT_TRUE(std::ofstream(replacement, std::ios::binary).write(next.data(), next.size()));
+    std::ifstream source(spool, std::ios::binary);
+    ASSERT_TRUE(source.is_open());
+    const auto root = provider == ArtifactObjectProvider::S3 ?
+        "s3://warehouse/generation" : "oss://warehouse/generation";
+    std::array<char, 4> window{};
+    const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window);
+    // Rotating the spool path between inspection and transfer keeps the original open file intact.
+    std::filesystem::rename(replacement, spool);
+    ASSERT_EQ(std::filesystem::file_size(spool), next.size());
+    rewindFileContent(source);
+    RecordingArtifactStorage storage(provider);
+    const auto original = storage.putVersionedFile(source, draft, nullptr);
+    EXPECT_EQ(storage.calls(), 1);
+    EXPECT_EQ(storage.observed(), bytes);
+    EXPECT_EQ(original.provider(), provider);
+    EXPECT_EQ(original.version(), "recorded-original");
+    EXPECT_TRUE(draft.matches(original));
+  }
+}
+
+TEST(ArtifactObjectDraftTest, PreservesLocalAndTrailingSlashContentAddress) {
+  std::istringstream a("abc"), b("abc");
+  std::array<char, 2> window{};
+  const auto first = ArtifactObjectDraft::inspect(a, "/warehouse/generation", "ROW_LOCATORS", window);
+  const auto second = ArtifactObjectDraft::inspect(b, "/warehouse/generation/", "ROW_LOCATORS", window);
+  EXPECT_EQ(first.uri(), second.uri());
+  EXPECT_EQ(first.uri(),
+      "/warehouse/generation/ROW_LOCATORS-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.bin");
+  EXPECT_EQ(first.content(), second.content());
+}
+
+}  // namespace
+}  // namespace pangrova::resource

@@ -7,6 +7,8 @@ set(_oss_map "${_oss_work}/probe-link.map")
 add_executable(pangrova_oss_range_probe EXCLUDE_FROM_ALL
   "${_oss_tools}/stable_range.cc"
   "${_oss_fixture}/oss/OssScopedVersionReader.cc"
+  "${_oss_fixture}/ExactObjectRoute.cpp"
+  "${_oss_fixture}/FileContentIdentity.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/split/ExactSourceIdentity.cpp"
   "${_oss_fixture}/TaskObjectReadBudget.cpp"
   "${_oss_fixture}/ScopedVersionReadLease.cpp"
@@ -31,10 +33,12 @@ add_custom_target(pangrova_oss_range_qualification
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_oss_work}/artifact"
   COMMAND "$<TARGET_FILE:pangrova_oss_lease_open>"
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/stable_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
+  COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/stable_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" reopen-source
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" lifecycle
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" task-cancel
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" cname-lifecycle
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" cname-task-cancel
+  COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/artifact_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/bench_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
   COMMAND "$<TARGET_FILE:pangrova_oss_lease_call_start>"
   COMMAND bash "${_oss_tools}/record-qualification.sh" "${_oss_work}" "${_oss_archive}"

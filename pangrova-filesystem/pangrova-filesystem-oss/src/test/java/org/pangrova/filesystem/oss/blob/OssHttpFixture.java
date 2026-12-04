@@ -30,6 +30,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -70,6 +71,8 @@ final class OssHttpFixture implements AutoCloseable {
     volatile int exactDeleteStatus = 204;
     volatile String exactDeleteCode;
     volatile boolean loseExactDeleteResponse;
+    record ExactGet(String version, String range) {}
+    final ConcurrentLinkedQueue<ExactGet> exactGets = new ConcurrentLinkedQueue<>();
     final AtomicInteger exactGetRequests = new AtomicInteger();
     volatile String lastExactGetVersion;
     final AtomicInteger puts = new AtomicInteger();
@@ -163,6 +166,7 @@ final class OssHttpFixture implements AutoCloseable {
         exactDeleteCode = null;
         loseExactDeleteResponse = false;
         exactGetRequests.set(0);
+        exactGets.clear();
         lastExactGetVersion = null;
         puts.set(0);
         gets.set(0);
@@ -228,6 +232,7 @@ final class OssHttpFixture implements AutoCloseable {
     private void recordExactGet(HttpExchange exchange, String version) {
         if (versionedMode && version != null && "GET".equals(exchange.getRequestMethod())) {
             exactGetRequests.incrementAndGet();
+            exactGets.add(new ExactGet(version, exchange.getRequestHeaders().getFirst("Range")));
             lastExactGetVersion = version;
         }
     }

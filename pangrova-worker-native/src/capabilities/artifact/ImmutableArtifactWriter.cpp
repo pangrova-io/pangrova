@@ -10,6 +10,7 @@
 #include <string_view>
 #include <utility>
 
+#include "engine/resource/ArtifactObjectDraft.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "velox/common/file/File.h"
@@ -19,26 +20,6 @@ namespace pangrova::artifact {
 namespace {
 
 constexpr size_t kIoChunkBytes = 8U * 1024U * 1024U;
-
-std::string toHex(std::string_view bytes) {
-  constexpr char digits[] = "0123456789abcdef";
-  std::string result;
-  result.reserve(bytes.size() * 2);
-  for (unsigned char value : bytes) {
-    result.push_back(digits[value >> 4]);
-    result.push_back(digits[value & 0x0f]);
-  }
-  return result;
-}
-
-ImmutableArtifactObject inspectLocal(std::istream& input, const std::string& path) {
-  std::string buffer(kIoChunkBytes, '\0');
-  auto identity = resource::inspectFileContent(input, {buffer.data(), buffer.size()});
-  if (identity.size == 0) {
-    throw std::runtime_error("Local artifact output is empty: " + path);
-  }
-  return {"", std::move(identity.sha256), identity.size};
-}
 
 ImmutableArtifactObject inspectRemote(
     const std::shared_ptr<facebook::velox::filesystems::FileSystem>& fs,
@@ -63,23 +44,13 @@ ImmutableArtifactObject inspectRemote(
 void verifyExisting(
     const std::shared_ptr<facebook::velox::filesystems::FileSystem>& fs,
     const ImmutableArtifactObject& expected) {
-  const auto actual = inspectRemote(fs, expected.uri);
-  if (actual.size_bytes != expected.size_bytes ||
-      actual.sha256 != expected.sha256) {
+  const auto actual = inspectRemote(fs, expected.uri());
+  if (actual.sizeBytes() != expected.sizeBytes() ||
+      actual.sha256() != expected.sha256()) {
     throw std::runtime_error(
         "Content-addressed artifact collision or partial object: " +
-        expected.uri);
+        expected.uri());
   }
-}
-
-std::string appendPath(std::string base, const std::string& name) {
-  if (base.empty()) {
-    throw std::invalid_argument("Artifact staging URI must not be empty");
-  }
-  if (base.back() != '/') {
-    base.push_back('/');
-  }
-  return base + name;
 }
 
 }  // namespace
@@ -90,30 +61,27 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     const std::string& object_role,
     const std::string& storage_binding,
     facebook::velox::memory::MemoryPool* task_pool) {
-  if (object_role.empty()) {
-    throw std::invalid_argument("Artifact object role must not be empty");
-  }
   std::ifstream input(local_path, std::ios::binary);
   if (!input) {
     throw std::runtime_error("Cannot open local artifact output: " + local_path);
   }
-  auto object = inspectLocal(input, local_path);
-  object.uri = appendPath(
-      staging_uri, object_role + "-" + toHex(object.sha256) + ".bin");
-
-  if (object.uri.starts_with("s3://") && !storage_binding.empty()) {
-    resource::ScopedArtifactStorage storage(storage_binding);
+  const auto draft = [&] {
+    std::string buffer(kIoChunkBytes, '\0');
+    return resource::ArtifactObjectDraft::inspect(input, staging_uri, object_role, {buffer.data(), buffer.size()});
+  }();
+  if (draft.uri().starts_with("s3://") && !storage_binding.empty()) {
+    auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, storage_binding);
     resource::rewindFileContent(input);
-    object.s3_version_id = storage.putVersionedFile(input, object.uri,
-        object.size_bytes, object.sha256, task_pool);
-    return object;
+    const auto revision = storage->putVersionedFile(input, draft, task_pool);
+    return ImmutableArtifactObject(revision);
   }
-  auto fs = facebook::velox::filesystems::getFileSystem(object.uri, nullptr);
+  const ImmutableArtifactObject object{draft.uri(), draft.content().sha256, draft.content().size};
+  auto fs = facebook::velox::filesystems::getFileSystem(object.uri(), nullptr);
   if (!fs) {
     throw std::runtime_error(
-        "No registered filesystem for artifact URI: " + object.uri);
+        "No registered filesystem for artifact URI: " + object.uri());
   }
-  if (fs->exists(object.uri)) {
+  if (fs->exists(object.uri())) {
     verifyExisting(fs, object);
     return object;
   }
@@ -123,13 +91,13 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     options.shouldCreateParentDirectories = true;
     options.shouldThrowOnFileAlreadyExists = true;
     resource::rewindFileContent(input);
-    auto output = fs->openFileForWrite(object.uri, options);
+    auto output = fs->openFileForWrite(object.uri(), options);
     std::string buffer(kIoChunkBytes, '\0');
-    resource::copyExactFileContent(input, {object.sha256, object.size_bytes}, {buffer.data(), buffer.size()},
+    resource::copyExactFileContent(input, draft.content(), {buffer.data(), buffer.size()},
         [&](std::string_view bytes) { output->append(bytes); });
     output->flush();
     output->close();
-    if (output->size() != object.size_bytes) {
+    if (output->size() != object.sizeBytes()) {
       throw std::runtime_error("Artifact object size changed during write");
     }
   } catch (const resource::FileContentError&) {
@@ -139,7 +107,7 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
   } catch (...) {
     // A concurrent retry may have won the create-if-absent race. Reuse only
     // when the complete object is byte-identical; otherwise preserve failure.
-    if (fs->exists(object.uri)) {
+    if (fs->exists(object.uri())) {
       verifyExisting(fs, object);
       return object;
     }

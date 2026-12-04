@@ -85,6 +85,29 @@ to the pinned SDK's deprecated libcurl calls, not first-party sources.
   Worker performance measurement. Large virtual offsets are covered
   separately, not physical 128 GiB transfer.
 
+The shared scoped-source factory selects the exact original provider before
+DWIO uses any ordinary filesystem path. In the opt-in linked build, the
+Native test also checks that the task-owned OSS read file can open and close
+without issuing a provider request. This does not qualify public dispatch,
+an OSS artifact writer, or a complete distributed DWIO scan.
+
+The separate opt-in Linux target `pangrova_oss_dwio_qualification` builds the
+full linked Native runtime. It generates two actual Parquet generations,
+serves original/current fixture versions over loopback TLS, and reads the
+original retained Iceberg and Paimon whole-file shapes with the official OSS
+SDK and Velox DWIO. Wire-byte counts must match the task's joined read
+counters. Configure a test build with `PANGROVA_LINK_OSS_READER=ON` and run
+`cmake --build build --target pangrova_oss_dwio_qualification`. This is a
+qualification target, not public task admission or a real-cloud verdict.
+
+The same isolated range qualification also streams two immutable versions of
+one artifact through the shared artifact-generation route and existing task
+and credential owner. The provider uses the official signer, the caller owns
+only 4 MiB of scratch, and the independent fixture checks exact original
+version, every requested byte, complete SHA-256, and final accounted calls.
+Private output is not publishable until the digest and final checkpoint pass;
+this is not admission for public artifact reads, writes, retention or GC.
+
 ## Production gates and dependency compatibility
 
 The TLS fixture opens overlapping readers on separate threads and destroys

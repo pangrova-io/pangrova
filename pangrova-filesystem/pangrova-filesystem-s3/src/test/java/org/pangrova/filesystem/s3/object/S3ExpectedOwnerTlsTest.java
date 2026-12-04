@@ -6,9 +6,17 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactMetadataObjectTransfer;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -22,16 +30,20 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.CertificateFactory;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -44,6 +56,148 @@ class S3ExpectedOwnerTlsTest {
     private static final String MODIFIED = "Mon, 01 Jan 2024 00:00:00 GMT";
 
     @TempDir Path directory;
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sharedTransferPreservesTheOriginalS3AckAndVersionedReadback(boolean prepared) throws Exception {
+        try (var fixture = new Fixture(directory); var writer = fixture.client()) {
+            var location = fixture.location;
+            var storage = S3ObjectStoreAccessor.forScopedClient(writer, location.profile());
+            var intent = ReservedObjectTransfer.preflight(storage, location, "object", DATA.length,
+                    Sha256Digests.sha256Hex(DATA));
+            assertThat(fixture.calls).isEmpty();
+            var transitions = new java.util.ArrayList<String>();
+            // Test-only owner oracle; actual provider TLS observes the original version, not latest.
+            var reservation = new ReservedObjectTransfer.OriginalReservation() {
+                private ExactObjectRevision original;
+                @Override public ReservedObjectTransfer.Intent intent() { return intent; }
+                @Override public void requireCurrent() {}
+                @Override public void start() {
+                    assertThat(transitions).isEmpty();
+                    transitions.add("START");
+                }
+                @Override public void acknowledge(ExactObjectRevision revision) {
+                    assertThat(fixture.calls).containsExactly("VERSIONING", "PUT");
+                    assertThat(transitions).containsExactly("START");
+                    original = revision;
+                    transitions.add("ACK");
+                }
+                @Override public ExactObjectRevision acknowledged() { return original; }
+                @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision revision, String digest) {
+                    assertThat(revision).isEqualTo(original);
+                    transitions.add("VERIFY");
+                    return new ReservedObjectTransfer.Verified(revision, digest);
+                }
+            };
+            ReservedObjectTransfer.Verified verified;
+            if (prepared) {
+                var spool = Files.write(directory.resolve("prepared-spool.bin"), DATA);
+                try (var source = FileChannel.open(spool)) {
+                    verified = ReservedObjectTransfer.submitPrepared(storage, location, "object", reservation,
+                            source, "application/octet-stream");
+                    assertThat(source.isOpen()).isTrue();
+                }
+            } else {
+                verified = ReservedObjectTransfer.submit(storage, location, "object", reservation,
+                        input(), "application/octet-stream");
+            }
+            assertThat(verified).isEqualTo(new ReservedObjectTransfer.Verified(
+                    location.exactRevision("object", VERSION, DATA.length), intent.sha256()));
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY");
+            try (var recoveredClient = fixture.client()) {
+                var recovered = S3ObjectStoreAccessor.forScopedClient(recoveredClient, location.profile());
+                assertThat(ReservedObjectTransfer.recoverAcknowledged(recovered, location, "object", reservation))
+                        .isEqualTo(verified);
+            }
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "HEAD", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        }
+    }
+
+    @Test
+    void sharedMetadataTransferJoinsEachRealS3OwnerAndKeepsOneOriginal() throws Exception {
+        try (var fixture = new Fixture(directory)) {
+            var location = fixture.location;
+            String uri = "s3://bucket/root/object";
+            var owners = new AtomicInteger();
+            var closed = new AtomicInteger();
+            var transfer = new ExactMetadataObjectTransfer("s3://bucket/root/", location, () -> {
+                var client = fixture.client();
+                owners.incrementAndGet();
+                return new ObjectStoreAccessorProvider() {
+                    @Override public StorageType storageType() { return StorageType.S3; }
+                    @Override public ObjectStoreAccessor accessor(StorageProfile profile) {
+                        assertThat(profile).isEqualTo(location.profile());
+                        return S3ObjectStoreAccessor.forScopedClient(client, profile);
+                    }
+                    @Override public void close() {
+                        client.close();
+                        closed.incrementAndGet();
+                    }
+                };
+            });
+            var intent = new ReservedObjectTransfer.Intent(location.exactTarget("object", DATA.length),
+                    Sha256Digests.sha256Hex(DATA));
+            transfer.requireTarget(uri, intent.target());
+            assertThat(owners).hasValue(0);
+            var transitions = new ArrayList<String>();
+            var original = new ReservedObjectTransfer.OriginalReservation() {
+                private ExactObjectRevision receipt;
+                @Override public ReservedObjectTransfer.Intent intent() { return intent; }
+                @Override public void requireCurrent() {}
+                @Override public void start() { transitions.add("START"); }
+                @Override public void acknowledge(ExactObjectRevision revision) {
+                    assertThat(fixture.calls).containsExactly("VERSIONING", "PUT");
+                    transitions.add("ACK");
+                    receipt = revision;
+                }
+                @Override public ExactObjectRevision acknowledged() { return receipt; }
+                @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision revision, String digest) {
+                    assertThat(revision).isEqualTo(receipt);
+                    transitions.add("VERIFY");
+                    return new ReservedObjectTransfer.Verified(revision, digest);
+                }
+            };
+            var verified = transfer.submit(uri, DATA, original);
+            assertThat(verified.revision()).isEqualTo(location.exactRevision("object", VERSION, DATA.length));
+            assertThat(closed).hasValue(1);
+            assertThat(transfer.recoverAcknowledged(uri, original)).isEqualTo(verified);
+            assertThat(closed).hasValue(2);
+            assertThat(transfer.read(uri, verified.revision(), verified.sha256(), DATA.length, () -> {}))
+                    .isEqualTo(DATA);
+            assertThat(owners).hasValue(3);
+            assertThat(closed).hasValue(3);
+            assertThat(transitions).containsExactly("START", "ACK", "VERIFY", "VERIFY");
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE",
+                    "HEAD", "RANGE", "HEAD", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        }
+    }
+
+    @Test
+    void boundedVerifiedMetadataReadsTheOriginalS3OwnerReceipt() throws Exception {
+        try (var fixture = new Fixture(directory); var client = fixture.client()) {
+            var location = fixture.location;
+            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+            var original = storage.putReservedRevision(location, "object", input(), DATA.length,
+                    "application/octet-stream");
+            assertThat(original).isEqualTo(location.exactRevision("object", VERSION, DATA.length));
+            assertThat(ExactObjectRangeTransfer.readVerified(storage, location, original,
+                    Sha256Digests.sha256Hex(DATA), DATA.length, () -> {})).isEqualTo(DATA);
+            var target = ByteBuffer.allocateDirect(6).position(2).limit(4);
+            int candidate = ExactObjectRangeTransfer.copy(storage, location, original, 1, 2, target, () -> {});
+            assertThat(candidate).isEqualTo(4);
+            assertThat(target.position()).isEqualTo(2);
+            assertThat(target.get(2)).isEqualTo(DATA[1]);
+            assertThat(target.get(3)).isEqualTo(DATA[2]);
+            assertThat(fixture.calls).containsExactly("VERSIONING", "PUT", "HEAD", "RANGE", "RANGE");
+            assertThat(fixture.uploads).hasSize(1);
+            fixture.verifyOwner();
+        }
+    }
 
     @Test
     void normalObjectOperationsPreserveTheDeclaredBucketOwner() throws Exception {
@@ -194,12 +348,7 @@ class S3ExpectedOwnerTlsTest {
                                 java.util.Base64.getEncoder().encodeToString(Sha256Digests.sha256().digest(DATA)));
                         exchange.sendResponseHeaders(200, -1);
                     }
-                    case "RANGE" -> {
-                        metadata(exchange);
-                        exchange.getResponseHeaders().set("Content-Range", "bytes 1-3/" + DATA.length);
-                        exchange.sendResponseHeaders(206, 3);
-                        exchange.getResponseBody().write(DATA, 1, 3);
-                    }
+                    case "RANGE" -> range(exchange);
                     case "GET" -> get(exchange);
                     case "VERSIONING" -> xml(exchange, "<VersioningConfiguration><Status>Enabled</Status>"
                             + "</VersioningConfiguration>");
@@ -237,6 +386,26 @@ class S3ExpectedOwnerTlsTest {
                     default -> throw new IOException("Unexpected object operation");
                 }
             }
+        }
+
+        private static void range(HttpExchange exchange) throws IOException {
+            String requested = exchange.getRequestHeaders().getFirst("Range");
+            if (!contains(exchange.getRequestURI().getRawQuery(), "versionId=" + VERSION)
+                    || requested == null || !requested.startsWith("bytes=")) {
+                throw new IOException("Fixture range requires its exact original object version");
+            }
+            String[] interval = requested.substring("bytes=".length()).split("-");
+            if (interval.length != 2) throw new IOException("Invalid fixture range");
+            int first = Integer.parseInt(interval[0]);
+            int last = Integer.parseInt(interval[1]);
+            if (first < 0 || last < first || last >= DATA.length) {
+                throw new IOException("Fixture range is outside its original data");
+            }
+            int count = last - first + 1;
+            metadata(exchange);
+            exchange.getResponseHeaders().set("Content-Range", "bytes " + first + "-" + last + "/" + DATA.length);
+            exchange.sendResponseHeaders(206, count);
+            exchange.getResponseBody().write(DATA, first, count);
         }
 
         private void get(HttpExchange exchange) throws IOException {

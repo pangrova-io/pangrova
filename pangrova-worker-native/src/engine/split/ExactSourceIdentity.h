@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "engine/resource/ExactObjectRoute.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
 namespace pangrova::split {
@@ -41,20 +42,7 @@ ExactSourceIdentity requireExactSourceIdentity(const protocol::v2::DataSplit& sp
 // Submission additionally requires the original publication root.
 std::string inspectPaimonExactSourceIdentity(const protocol::v2::DataSplit& split);
 
-// Non-secret literal route derived from the original receipt. This is not a
-// permission or the provider's transport endpoint validation.
-enum class ObjectAddressingMode { VirtualHosted, PathStyle, Cname };
-
-struct ExactSourceStorageRoute {
-  std::string bucket;
-  std::string endpoint;
-  std::string region;
-  ObjectAddressingMode addressing;
-  bool tls;
-  bool pathStyle() const { return addressing == ObjectAddressingMode::PathStyle; }
-  bool cname() const { return addressing == ObjectAddressingMode::Cname; }
-};
-ExactSourceStorageRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
+resource::ExactObjectRoute requireExactSourceStorageRoute(const ExactSourceIdentity& source,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
 }  // namespace pangrova::split

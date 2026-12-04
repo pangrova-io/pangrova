@@ -71,6 +71,28 @@ class ArtifactBuildExecutionTest : public ::testing::Test {
 std::shared_ptr<facebook::velox::memory::MemoryPool>
     ArtifactBuildExecutionTest::pool_;
 
+TEST(ImmutableArtifactObjectTest, RetainsTheActualOriginalStorageReceipt) {
+  const std::string digest(32, 'a');
+  const std::string local_uri = "/warehouse/generation/output.bin";
+  const artifact::ImmutableArtifactObject local(local_uri, digest, 128);
+  EXPECT_EQ(local.uri(), local_uri);
+  EXPECT_EQ(local.sha256(), digest);
+  EXPECT_EQ(local.sizeBytes(), 128);
+  EXPECT_EQ(local.revision(), nullptr);
+  for (const auto provider : {resource::ArtifactObjectProvider::S3, resource::ArtifactObjectProvider::OSS}) {
+    const auto uri = (provider == resource::ArtifactObjectProvider::S3 ? "s3://bucket" : "oss://bucket")
+        + local_uri;
+    const resource::ArtifactObjectRevision original(provider, uri, "recorded-original", 128, digest);
+    const artifact::ImmutableArtifactObject stored(original);
+    ASSERT_NE(stored.revision(), nullptr);
+    EXPECT_EQ(stored.revision()->provider(), provider);
+    EXPECT_EQ(stored.revision()->version(), original.version());
+    EXPECT_EQ(stored.uri(), original.uri());
+    EXPECT_EQ(stored.sha256(), original.sha256());
+    EXPECT_EQ(stored.sizeBytes(), original.size());
+  }
+}
+
 TEST_F(ArtifactBuildExecutionTest, BuildsImmutableDiskAnnWorkPageAndReport) {
   pangrova::test::TestTempDirectory directory;
   facebook::velox::test::VectorMaker maker(pool_.get());
@@ -156,6 +178,7 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableDiskAnnWorkPageAndReport) {
     EXPECT_EQ(std::filesystem::file_size(output.opaque_uri()),
               output.size_bytes());
     EXPECT_EQ(output.checksum().digest().size(), 32);
+    EXPECT_TRUE(output.s3_version_id().empty()); // Unversioned local object has no provider receipt.
     EXPECT_EQ(output.row_count(), 4);
   }
   EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
@@ -760,11 +783,11 @@ TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {
            {"page-a", first}, {"page-b", second}}) {
     auto* input = &config.input_objects.emplace_back();
     input->set_object_id(id);
-    input->set_opaque_uri(object.uri);
-    input->set_size_bytes(object.size_bytes);
+    input->set_opaque_uri(object.uri());
+    input->set_size_bytes(object.sizeBytes());
     input->mutable_checksum()->set_algorithm(
         protocol::v2::Checksum::ALGORITHM_SHA256);
-    input->mutable_checksum()->set_digest(object.sha256);
+    input->mutable_checksum()->set_digest(object.sha256());
     input->set_object_role("BM25_STATS_SHARD");
     input->set_source_object_id(id);
     input->set_row_count(id == "page-a" ? 2 : 3);

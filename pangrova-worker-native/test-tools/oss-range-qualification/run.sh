@@ -49,6 +49,8 @@ cxx_flags=(-std=c++20 -O1 -Wall -Wextra -Werror -I"$worker/src" -I"$generated"
     "${pb_flags[@]}" -I"$source/sdk/include")
 common_sources=(
     "$worker/src/engine/resource/oss/OssScopedVersionReader.cc"
+    "$worker/src/engine/resource/ExactObjectRoute.cpp"
+    "$worker/src/engine/resource/FileContentIdentity.cpp"
     "$worker/src/engine/split/ExactSourceIdentity.cpp"
     "$worker/src/engine/resource/TaskObjectReadBudget.cpp"
     "$worker/src/engine/resource/ScopedVersionReadLease.cpp"
@@ -68,10 +70,12 @@ export PYTHONDONTWRITEBYTECODE=1
 "$cache/oss-range-probe" 1 /dev/null deadline-context
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" deadline-narrow
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
+python3 "$here/stable_fixture.py" "$cache/oss-range-probe" reopen-source
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" lifecycle
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" task-cancel
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-lifecycle
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-task-cancel
+python3 "$here/artifact_fixture.py" "$cache/oss-range-probe"
 python3 "$here/bench_fixture.py" "$cache/oss-range-probe"
 # Pure shared transport-entry fence, independent of either provider SDK.
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \

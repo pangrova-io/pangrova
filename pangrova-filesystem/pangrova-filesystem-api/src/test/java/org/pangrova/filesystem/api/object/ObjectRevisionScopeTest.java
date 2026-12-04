@@ -52,6 +52,20 @@ class ObjectRevisionScopeTest {
     }
 
     @Test
+    void sharesManagedRootReceiptScopeWithNativeWithoutChangingProviderAdmission() {
+        var s3 = ObjectLocation.forRoot("managed-source-v2", StorageType.S3, "s3://bucket/warehouse/table.lance",
+                "https://localhost:9000", "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+        var oss = ObjectLocation.forRoot("managed-source-v2", StorageType.OSS, "oss://bucket/warehouse/table.lance",
+                "https://127.0.0.1:9000", "cn-hangzhou", Map.of(), Map.of("path-style-access", "true"));
+        assertThat(s3.revisionScopeSha256())
+                .isEqualTo("56aaf95b6811e83b88dbb1dad273dca29b8f865825ea433be3049c6b9a46804c");
+        assertThat(oss.revisionScopeSha256())
+                .isEqualTo("b7376ad67b698514cce7c415369eb0ffe55207cbf33f7e992757cdcf066d043d");
+        assertThat(s3.exactRevision("data/member.lance", "original", 17).objectKey())
+                .isEqualTo(oss.exactRevision("data/member.lance", "original", 17).objectKey());
+    }
+
+    @Test
     void cnameHasDistinctScopeWhileLegacyAddressingRetainsExactDigestBytes() {
         String root = "oss://fixture-bucket/warehouse";
         String endpoint = "https://custom.example";

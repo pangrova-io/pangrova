@@ -164,6 +164,7 @@ public final class TabularOutputCohortContract {
         for (int ordinal = 0; ordinal < outputs.size(); ordinal++) {
             var output = outputs.get(ordinal);
             requireChunk(output, workUnitId, ordinal, outputs.size());
+            if (output.exactRevision().isPresent()) requirePersistedRevision(authority, output);
             if (!ids.add(output.objectId()) || !uris.add(output.opaqueUri())
                     || !ownsObject(output.opaqueUri())
                     || !target.getEncryptionKeyRef().equals(output.encryptionKeyRef())
@@ -240,6 +241,11 @@ public final class TabularOutputCohortContract {
     }
 
     private GenerationOutput persistedReceipt(GenerationOutput output) {
+        if (output.exactRevision().isPresent()) {
+            requirePersistedRevision(authority, output);
+            if (!ownsObject(output.opaqueUri())) throw invalid("Exact artifact receipt escapes its frozen root");
+            return output;
+        }
         if (authority.getExactRevisionScopeSha256().isEmpty()) {
             return output;
         }

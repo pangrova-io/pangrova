@@ -28,9 +28,7 @@ public final class GenerationRevisionDigest {
 
     /** Caller has already established the identical canonical order for the main transcript. */
     static void updateOrderedManifest(MessageDigest digest, List<GenerationOutput> ordered) {
-        if (hasReceipts(ordered)) {
-            appendOrdered(digest, ordered);
-        }
+        appendOrdered(digest, ordered);
     }
 
     private static boolean hasReceipts(List<GenerationOutput> outputs) {
@@ -39,8 +37,7 @@ public final class GenerationRevisionDigest {
     }
 
     private static void appendOrdered(MessageDigest digest, List<GenerationOutput> ordered) {
-        var members = ordered.stream().map(output -> new ArtifactStorageReceiptDigest.Member(
-                output.objectId(), output.s3VersionId(), output.exactRevision())).toList();
-        ArtifactStorageReceiptDigest.appendOrdered(digest, members);
+        ArtifactStorageReceiptDigest.appendOrdered(digest, ordered, GenerationOutput::objectId,
+                GenerationOutput::s3VersionId, GenerationOutput::exactRevision);
     }
 }

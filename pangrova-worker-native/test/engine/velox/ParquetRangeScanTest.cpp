@@ -3,6 +3,8 @@
 #include "engine/velox/connector/PangrovaTableHandle.h"
 
 #include "TestMemoryHelper.h"
+#include "OrdinaryOssReadFixture.h"
+#include "engine/split/ExactSourceIdentity.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/velox/filter/PendingFilterRegistry.h"
 #include "engine/velox/filter/DynamicFilterConverter.h"
@@ -20,6 +22,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -57,6 +61,120 @@ int64_t metric(
     const std::string& name) {
   const auto it = stats.find(name);
   return it == stats.end() ? 0 : it->second.sum;
+}
+
+// Actual DWIO Parquet bytes and rows, carried through the retained-source
+// provider SPI using a deterministic in-process source. Transport and linked
+// SDK behavior are qualified separately by pangrova_oss_range_qualification.
+struct LocalExactReadProbe {
+  uint64_t calls = 0;
+  uint64_t bytes = 0;
+};
+
+class LocalExactParquetReader final : public resource::ScopedObjectVersionReader {
+ public:
+  LocalExactParquetReader(std::shared_ptr<const std::string> file,
+      std::shared_ptr<LocalExactReadProbe> probe) : file_(std::move(file)), probe_(std::move(probe)) {}
+
+  void readRange(uint64_t offset, uint64_t count, char* destination,
+      const resource::ScopedRangeReadContext& context) const override {
+    if (!context.beforeCall || !context.stopped || context.stopped() || !destination
+        || offset > file_->size() || count > file_->size() - offset) {
+      throw std::logic_error("Private exact scan fixture requires a bounded joined read");
+    }
+    context.beforeCall();
+    ++probe_->calls;
+    probe_->bytes += count;
+    std::copy_n(file_->data() + offset, count, destination);
+  }
+
+ private:
+  const std::shared_ptr<const std::string> file_;
+  const std::shared_ptr<LocalExactReadProbe> probe_;
+};
+
+TEST(ParquetRangeScanTest, RetainedIcebergAndPaimonUseTheSameExactProviderBoundary) {
+  char temp[] = "/tmp/pangrova-retained-exact-scan-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  auto root = pangrova::test::testRootPool("RetainedExactFormatScan");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  const std::vector<int64_t> expected{10, 11, 12, 20, 21, 22};
+  auto rows = maker.rowVector({"id"}, {maker.flatVector<int64_t>(expected)});
+  const auto path = (directory / "original.parquet").string();
+  writeParquet(path, rows, *root, *pool);
+  std::ifstream input(path, std::ios::binary);
+  ASSERT_TRUE(input.good());
+  auto bytes = std::make_shared<const std::string>(
+      std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+  ASSERT_GT(bytes->size(), 0);
+
+  for (const bool paimon : {false, true}) {
+    SCOPED_TRACE(paimon ? "Paimon exact whole append" : "Iceberg retained whole file");
+    const auto task = resource::test::oss::retainedFormatInput(
+        "https://127.0.0.1:443", paimon, bytes->size(), expected.size());
+    const auto& original = task.splits(0);
+    const auto& storage = task.worker_local_storage_bindings(0);
+    auto budget = std::make_shared<resource::TaskObjectReadBudget>(bytes->size() * 64);
+    auto probe = std::make_shared<LocalExactReadProbe>();
+    unsigned opens = 0;
+    resource::ScopedSourceReaderFactory provider =
+        [&](const protocol::v2::DataSplit& selected,
+            const protocol::v2::ObjectStoreExecutionBinding& admitted, const std::string& tenant) {
+          ++opens;
+          EXPECT_EQ(tenant, task.security().tenant_id());
+          EXPECT_EQ(selected.SerializeAsString(), original.SerializeAsString());
+          EXPECT_EQ(admitted.SerializeAsString(), storage.SerializeAsString());
+          EXPECT_EQ(budget->activeReads(), 1);
+          return std::make_unique<LocalExactParquetReader>(bytes, probe);
+        };
+
+    std::vector<int64_t> actual;
+    {
+      PangrovaVeloxDataSource source(pool.get(), rows->rowType(), rows->rowType(),
+          "", "", nullptr, kDefaultBatchTargetBytes, 1L * 1024 * 1024, nullptr, nullptr, provider);
+      source.setReadBudget(budget);
+      split::SplitConfig selected;
+      selected.connector_id = original.connector_id();
+      selected.split_id = original.split_id();
+      selected.table_name = original.source_id();
+      selected.source_snapshot = original.source_snapshot();
+      selected.data_object_id = original.data_object_id();
+      selected.file_path = original.opaque_location();
+      selected.file_format = split::FileFormatType::PARQUET;
+      selected.length = static_cast<int64_t>(original.length());
+      selected.exact_source = std::make_shared<const split::ExactSourceReadContext>(
+          original, std::make_shared<const protocol::v2::ObjectStoreExecutionBinding>(storage),
+          task.deadline_epoch_ms());
+      if (paimon) {
+        selected.paimon.emplace().snapshot_id = 1;
+      } else {
+        selected.iceberg.emplace().snapshot_id = 1;
+        selected.iceberg->data_file_size_bytes = selected.length;
+      }
+      source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+          PangrovaVeloxConnector::kConnectorId, selected));
+      sdk::ContinueFuture future = folly::makeSemiFuture();
+      for (auto batch = source.next(2, future); batch && *batch; batch = source.next(2, future)) {
+        sdk::DecodedVector decoded(*(*batch)->childAt(0));
+        for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+          actual.push_back(decoded.valueAt<int64_t>(row));
+        }
+      }
+    }
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(opens, 1);
+    EXPECT_GT(probe->calls, 0);
+    const auto reads = budget->snapshot();
+    EXPECT_EQ(reads.payload_calls, probe->calls);
+    EXPECT_EQ(reads.requested_bytes, probe->bytes);
+    EXPECT_EQ(reads.returned_bytes, probe->bytes);
+    EXPECT_EQ(reads.failed_calls, 0);
+    EXPECT_EQ(budget->activeReads(), 0);
+    budget->stopAndDrain();
+  }
 }
 
 TEST(ParquetRangeScanTest, AdjacentRangesKeepFileGlobalDeletePositions) {

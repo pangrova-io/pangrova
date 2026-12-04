@@ -176,8 +176,21 @@ TEST(ExactSourceReadFileTest, OssExactReadRequiresItsLocalCapabilityAndOneOrigin
     return std::make_unique<ProbeReader>(probe);
   };
 
+#ifdef PANGROVA_LINK_OSS_READER
+  // The explicit linked test build opens the original OSS owner locally.
+  // No provider request occurs until a bounded read is issued.
+  {
+    auto linked = ExactSourceReadFile::open(request, 0, budget, pool, cancelled.getToken());
+    EXPECT_EQ(linked->size(), split.exact_source_revision().size_bytes());
+    EXPECT_EQ(linked->getName(), kOssOriginal);
+    EXPECT_FALSE(linked->hasPreadvAsync());
+    EXPECT_EQ(budget->snapshot().payload_calls, 0);
+    EXPECT_EQ(budget->activeReads(), 0);
+  }
+#else
   // No default OSS installation and no implicit S3 or Lance fallback.
   EXPECT_THROW(ExactSourceReadFile::open(request, 0, budget, pool, cancelled.getToken()), std::invalid_argument);
+#endif
   auto duplicate = request;
   *duplicate.add_worker_local_storage_bindings() = storage;
   EXPECT_THROW(ExactSourceReadFile::open(duplicate, 0, budget, pool, cancelled.getToken(), provider),

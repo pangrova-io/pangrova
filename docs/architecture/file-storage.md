@@ -240,6 +240,14 @@ only the version acknowledged by that PUT. Uncertain outcomes remain held for
 reconciliation; neither latest HEAD nor matching content authorizes resubmission
 or reclaim of an unacknowledged version.
 
+For an already opened private artifact spool, the shared
+`ReservedObjectTransfer.submitPrepared` checks the reserved length and digest
+with 64 KiB scratch, then rewinds that same file for the borrowed single PUT.
+The domain's existing durable reservation still owns START, the original ACK,
+and confirmation after exact historical readback. Recovery consumes the saved
+ACK without repeating the PUT. This is a filesystem component contract; it
+does not admit Native OSS artifact publication or authorize physical cleanup.
+
 The OSS implementation sends the declared borrowed byte window once through the
 bounded, non-replayable filesystem stream. It accepts only the documented
 PutObject success status and an unambiguous immutable version and encryption
@@ -546,9 +554,10 @@ copy receipt and successful admission queries to that source. The read host
 must supply current authority and an independent read budget. It checks the
 selection before and after every bounded range, and at admission validates
 the exact historical provider metadata using the shared filesystem SPI. Range
-transfer uses at most 64 KiB scratch, at most 8 MiB per admitted window and
-does not commit buffer progress before the response joins and the current
-authority is confirmed.
+transfer uses at most 64 KiB per transport read and 8 MiB per admitted window.
+Heap-backed buffers receive the bytes directly; other buffers use at most 64
+KiB scratch. The reader does not commit buffer progress before the response
+joins and the current authority is confirmed.
 
 The isolated PostgreSQL and official OSS SDK/TLS fixture verifies historical
 bytes when the current object changes, canonical empty content, owner yield,

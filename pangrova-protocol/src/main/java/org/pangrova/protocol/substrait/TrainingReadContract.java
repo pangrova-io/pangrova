@@ -77,6 +77,7 @@ public final class TrainingReadContract {
     private static boolean validStorageIdentity(TrainingReadDetail read,
             org.pangrova.protocol.v2.ArtifactObject object) {
         String version = object.getS3VersionId();
+        ArtifactStorageAuthorityContract.requireTypedRevision(read.getStorageAuthority(), object);
         if (!read.hasStorageAuthority()) return version.isEmpty();
         var authority = read.getStorageAuthority();
         return ArtifactStorageAuthorityContract.contains(authority, object.getOpaqueUri(), false)

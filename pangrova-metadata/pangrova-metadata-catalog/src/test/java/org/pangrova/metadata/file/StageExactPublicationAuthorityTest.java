@@ -221,18 +221,7 @@ class StageExactPublicationAuthorityTest {
             assertThat(count(db, "stage_import_exact_publication_verifications")).isZero();
             assertThat(count(db, "managed_file_exact_publication_selection")).isZero();
 
-            ExactObjectRevision retained;
-            try (var connection = db.getConnection(); var statement = connection.createStatement();
-                    var rows = statement.executeQuery("""
-                            SELECT r.object_key,a.version_id,r.content_bytes
-                            FROM stage_import_exact_publication_reservations r
-                            JOIN stage_import_exact_publication_acks a USING(publication_id)
-                            """)) {
-                assertThat(rows.next()).isTrue();
-                retained = new ExactObjectRevision(StorageType.OSS, destination.revisionScopeSha256(),
-                        rows.getString(1), rows.getString(2), rows.getLong(3));
-                assertThat(rows.next()).isFalse();
-            }
+            var retained = acknowledgedRevision(db);
             // Provider verification can recover independently, with no second PUT or logical selection.
             assertThat(accessor.statReservedRevision(destination, retained).immutableVersionId())
                     .isEqualTo(retained.versionId());
@@ -600,6 +589,79 @@ class StageExactPublicationAuthorityTest {
             assertThat(count(db, "stage_import_exact_publication_acks")).isOne();
             assertThat(count(db, "managed_file_exact_publication_selection")).isOne();
             assertThat(count(db, "stage_import_copy_root_retirements")).isZero();
+        }
+    }
+
+    @Test
+    void freshStageStoreAndProviderRecoverOriginalMultipartAcknowledgement() throws Exception {
+        verifyHistoricalMultipartRecovery(MigratedPostgres.create());
+    }
+
+    void verifyHistoricalMultipartRecovery(DataSource db) throws Exception {
+        try (var http = new StageExactOssFixture(directory); var source = http.provider()) {
+            var incoming = http.location("incoming");
+            var destination = http.location("managed");
+            var draft = sourceDraft(source.accessor(incoming.profile()), incoming, multipartContent());
+            var first = open(db, destination, draft);
+            try (var writer = http.provider()) {
+                // Stop just before readback, after the original completion ACK is durable.
+                assertThatThrownBy(() -> publishMultipart(first, writer.accessor(destination.profile()),
+                        destination, draft, new Budget(Long.MAX_VALUE, true)))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("fixture readback stopped");
+            }
+            assertThat(count(db, "stage_import_exact_publication_acks")).isOne();
+            assertThat(count(db, "stage_import_exact_publication_verifications")).isZero();
+
+            var original = acknowledgedRevision(db);
+            try (var laterWriter = http.provider()) {
+                String key = destination.requireRevisionPath(StorageType.OSS, original);
+                var later = laterWriter.accessor(destination.profile()).put(destination, key,
+                        new ByteArrayInputStream(new byte[]{42}), 1, "application/octet-stream");
+                assertThat(later.path()).isEqualTo(key);
+                assertThat(later.immutableVersionId()).isNotBlank().isNotEqualTo(original.versionId());
+            }
+            int writesBeforeRecovery = http.writes();
+            int originalHeadsBeforeRecovery = http.managedExactHeads(original);
+
+            // Reconstruct both JDBC adapters: only PostgreSQL retains the completed provider revision.
+            var fence = new JdbcExecutionTransactionFence();
+            var reopened = new JdbcStageImportStore(db, fence, new FixtureAuthority(), destination);
+            var jobs = new JdbcStageImportJobStore(db, fence);
+            var next = afterDrain(new Attempt(jobs, reopened, first.manifest(), first.owner(),
+                    first.request(), first.receipt()));
+            var budget = new Budget();
+            try (var reader = http.provider()) {
+                var selected = publishMultipart(next, reader.accessor(destination.profile()), destination, draft, budget);
+                assertThat(selected.object()).isEqualTo(draft.object());
+                assertThat(selected.revision()).isEqualTo(original);
+            }
+            assertThat(http.writes()).isEqualTo(writesBeforeRecovery);
+            assertThat(http.managedExactHeads(original)).isGreaterThan(originalHeadsBeforeRecovery);
+            assertThat(http.managedLatestHeads()).isZero();
+            assertThat(budget.written).isZero();
+            assertThat(budget.read).isEqualTo(draft.object().size());
+            assertThat(http.multipartInitiations()).isOne();
+            assertThat(http.multipartParts()).isEqualTo(2);
+            assertThat(http.multipartCompletions()).isOne();
+            assertThat(count(db, "stage_import_exact_multipart_custody")).isEqualTo(2);
+            assertThat(count(db, "stage_import_exact_publication_acks")).isOne();
+            assertThat(count(db, "stage_import_exact_publication_verifications")).isOne();
+            assertThat(count(db, "managed_file_exact_publication_selection")).isOne();
+        }
+    }
+
+    private static ExactObjectRevision acknowledgedRevision(DataSource db) throws Exception {
+        try (var connection = db.getConnection(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT r.provider,r.scope_sha256,r.object_key,a.version_id,r.content_bytes
+                        FROM stage_import_exact_publication_reservations r
+                        JOIN stage_import_exact_publication_acks a USING(publication_id)
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            var original = new ExactObjectRevision(StorageType.valueOf(rows.getString(1)), rows.getString(2),
+                    rows.getString(3), rows.getString(4), rows.getLong(5));
+            assertThat(rows.next()).isFalse();
+            return original;
         }
     }
 

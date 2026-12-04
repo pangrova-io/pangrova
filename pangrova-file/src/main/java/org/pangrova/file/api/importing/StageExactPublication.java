@@ -2,12 +2,10 @@ package org.pangrova.file.api.importing;
 
 import org.pangrova.file.api.enums.StageTransferKind;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -17,6 +15,7 @@ import org.pangrova.common.file.RelativeObjectPath;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.file.api.importing.StageImportManifest.CopyReceipt;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 
@@ -26,7 +25,6 @@ public final class StageExactPublication {
     // Same exclusive single-object boundary as the existing Stage preparation. Multipart is a separate cohort.
     public static final long MAX_SINGLE_OBJECT_BYTES = 8L * 1024 * 1024 - 1;
     private static final long RANGE_BYTES = 1024 * 1024;
-    private static final int BUFFER_BYTES = 64 * 1024;
 
     private StageExactPublication() {}
 
@@ -231,20 +229,9 @@ public final class StageExactPublication {
     static VerifiedReadback verify(ObjectStoreAccessor accessor, ObjectLocation destination,
             OriginalAcknowledgement acknowledged, Admission admission, long rangeBytes) throws IOException {
         var revision = acknowledged.revision();
-        requireReservedStat(accessor, destination, revision, admission);
-        var digest = Sha256Digests.sha256();
-        byte[] buffer = new byte[BUFFER_BYTES];
-        for (long offset = 0; offset < revision.sizeBytes();) {
-            long length = Math.min(rangeBytes, revision.sizeBytes() - offset);
-            admission.checkpoint();
-            admission.reserveRead(length);
-            admission.checkpoint();
-            try (var input = accessor.openRevisionRange(destination, revision, offset, length)) {
-                digestRange(input, length, buffer, digest, admission);
-            }
-            offset += length;
-        }
-        String actual = HexFormat.of().formatHex(digest.digest());
+        String actual = ExactObjectRangeTransfer.digestReservedRevision(accessor, destination, revision,
+                acknowledged.reservation().relativePath(), rangeBytes,
+                admission::reserveRead, admission::checkpoint);
         if (!Sha256Digests.equalSha256(actual, acknowledged.reservation().content().object().checksum())) {
             throw new IOException("Stage exact readback differs from prepared SHA-256");
         }
@@ -285,22 +272,6 @@ public final class StageExactPublication {
                 || revision.sizeBytes() != stat.size()) {
             throw new IOException("Stage exact readback metadata differs from original ACK");
         }
-        admission.checkpoint();
-    }
-
-    private static void digestRange(InputStream input, long length, byte[] buffer,
-            java.security.MessageDigest digest, Admission admission) throws IOException {
-        long remaining = length;
-        while (remaining > 0) {
-            admission.checkpoint();
-            int count = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
-            admission.checkpoint();
-            if (count <= 0) throw new IOException("Stage exact readback range ended prematurely");
-            digest.update(buffer, 0, count);
-            remaining -= count;
-        }
-        admission.checkpoint();
-        if (input.read() != -1) throw new IOException("Stage exact readback range exceeded its admitted length");
         admission.checkpoint();
     }
 }

@@ -11,6 +11,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
@@ -23,6 +25,7 @@ import org.pangrova.generation.codec.format.TabularExportManifestCodec;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.substrait.TrainingReadContract;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
@@ -67,6 +70,23 @@ class TrainingDatasetReadPlanTest {
         byte[] external = planned.bytes();
         external[0] ^= 1;
         assertThat(Plan.parseFrom(planned.bytes())).isEqualTo(plan);
+    }
+
+    @Test
+    void carriesThePublishedOriginalTypedReceiptThroughTheActualReadPlan() throws Exception {
+        String scope = "c".repeat(64);
+        var original = new ExactObjectRevision(StorageType.S3, scope, "export/generation/a.arrow", "version-a", 100);
+        var publication = publication(List.of(FIRST.withExactRevision(original)),
+                ByteString.copyFrom(java.util.HexFormat.of().parseHex(scope)));
+        var planned = create(publication, "typed-read", 0, 3, List.of("id"));
+        var detail = Plan.parseFrom(planned.bytes()).getRelations(0).getRoot().getInput()
+                .getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class).getTrainingRead();
+        var object = detail.getObjectRanges(0).getObject();
+        assertThat(object.hasExactRevision()).isTrue();
+        assertThat(ObjectRevisionCodec.decode(object.getExactRevision())).isEqualTo(original);
+        assertThat(object.getS3VersionId()).isEqualTo(original.versionId());
+        assertThat(TrainingReadContract.validate(detail)).isEqualTo(detail.getOutputSchema());
+        assertThat(planned.objectBytes()).isEqualTo(100);
     }
 
     @Test
@@ -207,6 +227,10 @@ class TrainingDatasetReadPlanTest {
     }
 
     private static PublicationFixture publication(List<GenerationOutput> objects) {
+        return publication(objects, ByteString.EMPTY);
+    }
+
+    private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope) {
         var type = Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
                 .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
                 .addTypes(Type.newBuilder().setString(Type.String.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)));
@@ -222,6 +246,7 @@ class TrainingDatasetReadPlanTest {
                 new QualifiedTableName("cat", "db", "source"), Set.of("id", "label"),
                 new QualifiedTableName("cat", "db", "dataset")));
         var storage = ArtifactStorageAuthority.newBuilder().setRootUri(ROOT).setRequireS3Version(true)
+                .setExactRevisionScopeSha256(scope)
                 .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("cat").setConnectorProvider("iceberg")
                         .setCatalogIncarnationId("05333dd7-1303-4c53-9f31-12bb1043d01d").setCatalogRevision(1)
                         .setConfigurationFingerprint(ProtocolChecksums.sha256(ByteString.copyFromUtf8("configuration"))))

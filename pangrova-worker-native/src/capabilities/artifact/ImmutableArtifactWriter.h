@@ -5,16 +5,47 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <variant>
+
+#include "engine/resource/ArtifactObjectRevision.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
 
 namespace pangrova::artifact {
 
-struct ImmutableArtifactObject {
-  std::string uri;
-  std::string sha256;
-  uint64_t size_bytes{0};
-  std::string s3_version_id{};
+// A successful immutable write retains the original provider receipt until
+// the reporting boundary. Unversioned content has no reclaimable revision.
+class ImmutableArtifactObject final {
+ public:
+  ImmutableArtifactObject(std::string uri, std::string sha256, uint64_t size)
+      : identity_(Unversioned{std::move(uri), std::move(sha256), size}) {}
+  explicit ImmutableArtifactObject(const resource::ArtifactObjectRevision& original)
+      : identity_(original) {}
+
+  const resource::ArtifactObjectRevision* revision() const noexcept {
+    return std::get_if<resource::ArtifactObjectRevision>(&identity_);
+  }
+  const std::string& uri() const {
+    if (const auto* original = revision()) return original->uri();
+    return std::get<Unversioned>(identity_).uri;
+  }
+  const std::string& sha256() const {
+    if (const auto* original = revision()) return original->sha256();
+    return std::get<Unversioned>(identity_).sha256;
+  }
+  uint64_t sizeBytes() const {
+    if (const auto* original = revision()) return original->size();
+    return std::get<Unversioned>(identity_).size;
+  }
+
+ private:
+  struct Unversioned {
+    const std::string uri;
+    const std::string sha256;
+    const uint64_t size;
+  };
+  std::variant<Unversioned, resource::ArtifactObjectRevision> identity_;
 };
 
 /** Writes a local build output as a content-addressed immutable object. */

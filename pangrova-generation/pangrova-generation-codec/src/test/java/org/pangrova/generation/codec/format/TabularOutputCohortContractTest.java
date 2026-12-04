@@ -2,17 +2,30 @@ package org.pangrova.generation.codec.format;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.ArtifactWorkReport;
 import org.pangrova.protocol.v2.ArtifactExecutionKind;
 import org.pangrova.protocol.v2.ArtifactFormatRef;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.TabularOutputCohort;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
 
+import java.util.HexFormat;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -75,6 +88,50 @@ class TabularOutputCohortContractTest {
         assertThatThrownBy(() -> TabularOutputCohortContract.fromBinding(target.toBuilder()
                 .setTabularOutputSchema(target.getTabularOutputSchema().toBuilder().setNames(0, "wrong")).build()))
                 .hasMessageContaining("schema");
+    }
+
+    @Test
+    void retainsOriginalTypedReceiptAndReplaysLegacyProjectionForTheSameCohort() {
+        var frozen = target().toBuilder();
+        frozen.getStorageAuthorityBuilder().setExactRevisionScopeSha256(
+                ByteString.copyFrom(HexFormat.of().parseHex(SHA)));
+        var target = frozen.build();
+        var contract = TabularOutputCohortContract.fromBinding(target).orElseThrow();
+        var legacy = chunk(0, 3, "version-one");
+        var original = new ExactObjectRevision(StorageType.S3, SHA, "training/generation/obj-0", "version-one", 7);
+        var persisted = legacy.withExactRevision(original);
+        var owner = new GenerationExecutionOwner("owner", "instance", 5);
+        var identity = new GenerationArtifactReportEvidence.Identity("job", "page", "generation",
+                target.getSourceId(), target.getSourceSnapshot(), 8, 7, owner);
+        for (boolean typed : List.of(false, true)) {
+            var object = ArtifactObject.newBuilder().setObjectId(legacy.objectId()).setOpaqueUri(legacy.opaqueUri())
+                    .setObjectRole(legacy.objectRole()).setSourceObjectId(legacy.sourceObjectId())
+                    .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setRowCount(legacy.rowCount())
+                    .setSizeBytes(legacy.sizeBytes()).setS3VersionId(legacy.s3VersionId())
+                    .setChecksum(sha256(HexFormat.of().parseHex(SHA)));
+            if (typed) object.setExactRevision(ObjectRevisionCodec.encode(original));
+            var work = ArtifactWorkReport.newBuilder().setJobId("job").setPageId("page").setStagingGeneration("generation")
+                    .setSourceId(target.getSourceId()).setSourceSnapshot(target.getSourceSnapshot()).setFencingToken(8)
+                    .setTabularOutputSchemaSha256(ByteString.copyFrom(Sha256Digests.sha256()
+                            .digest(target.getTabularOutputSchema().toByteArray()))).addOutputs(object);
+            work.getUsageBuilder().setSpillBytes(7).setObjectStoreWriteBytes(7);
+            work.setReportChecksum(sha256(Sha256Digests.sha256().digest(work.build().toByteArray())));
+            byte[] bytes = TaskReport.newBuilder().setState(TaskState.TASK_STATE_FINISHED)
+                    .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId("job").setStageId(3).setPartitionId(2)
+                            .setAttemptId(1).setFencingToken(8).setControlEpoch(7)
+                            .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                                    .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())))
+                    .setArtifactWork(work).build().toByteArray();
+            String digest = Sha256Digests.sha256Hex(bytes);
+            assertThat(contract.admitReportEvidence(bytes, digest, identity, List.of(typed ? persisted : legacy)))
+                    .containsExactly(persisted);
+            contract.requireReportEvidence(bytes, digest, identity, List.of(persisted));
+        }
+    }
+
+    private static Checksum sha256(byte[] digest) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(digest)).build();
     }
 
     private static ArtifactWriteBinding target() {

@@ -9,11 +9,14 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 /** Shared synchronous exact range body transfer; callers own authorization, budget and provider lifetime. */
 @Internal
 public final class ExactObjectRangeTransfer {
     public static final int MAX_RANGE_BYTES = 8 * 1024 * 1024;
+    // A streamed verification range does not allocate its full transport window.
+    private static final long MAX_STREAMED_RANGE_BYTES = 64L * 1024 * 1024;
     private static final int BUFFER_BYTES = 64 * 1024;
 
     private ExactObjectRangeTransfer() {}
@@ -63,6 +66,43 @@ public final class ExactObjectRangeTransfer {
     }
 
     /**
+     * Loads a small immutable metadata object, never an unbounded data file. The calling domain
+     * owns the already admitted exact revision, expected complete content digest and live budget.
+     * Returns a private byte array only after positive exact-version stat, complete joined read
+     * and digest verification. Uses the existing bounded range copy, independently of latest.
+     */
+    public static byte[] readVerified(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedSha256, long maximumBytes, Runnable checkpoint)
+            throws IOException {
+        Objects.requireNonNull(accessor);
+        Objects.requireNonNull(location);
+        Objects.requireNonNull(revision);
+        Objects.requireNonNull(checkpoint);
+        if (maximumBytes < 0 || maximumBytes > MAX_RANGE_BYTES || revision.sizeBytes() > maximumBytes
+                || !Sha256Digests.isSha256Hex(expectedSha256) || !accessor.supportsExactVersionReads()) {
+            throw new IllegalArgumentException("Verified metadata exceeds the admitted exact read contract");
+        }
+        String path = location.requireRevisionPath(accessor.storageType(), revision);
+        checkpoint.run();
+        var stat = accessor.statRevision(location, revision);
+        checkpoint.run();
+        if (!matchesObservation(stat, path, revision)) {
+            throw new IOException("Provider did not verify the exact metadata revision");
+        }
+        byte[] bytes = new byte[Math.toIntExact(revision.sizeBytes())];
+        if (bytes.length > 0 && copy(accessor, location, revision, 0, bytes.length,
+                ByteBuffer.wrap(bytes), checkpoint) != bytes.length) {
+            throw new IOException("Verified metadata range did not complete its bounded object");
+        }
+        checkpoint.run();
+        if (!Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(bytes))) {
+            throw new IOException("Verified metadata content differs from its original digest");
+        }
+        checkpoint.run();
+        return bytes;
+    }
+
+    /**
      * Reads back an already acknowledged reserved object, independently of latest. The caller owns
      * the durable original acknowledgement, verification lease and expected checksum comparison.
      * Verifies positive exact metadata even for an empty object, streams every bounded historical
@@ -70,34 +110,77 @@ public final class ExactObjectRangeTransfer {
      */
     public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
             ExactObjectRevision revision, String expectedPath, long expectedSize) throws IOException {
+        return digestReservedRevision(accessor, location, revision, expectedPath, expectedSize, () -> {});
+    }
+
+    /** Same original readback, with the calling domain's live owner/deadline checkpoint. */
+    public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedPath, long expectedSize, Runnable checkpoint)
+            throws IOException {
+        if (expectedSize != revision.sizeBytes()) {
+            throw new IOException("Reserved object receipt differs from its admitted size");
+        }
+        return digestReservedRevision(accessor, location, revision, expectedPath, MAX_RANGE_BYTES,
+                ignored -> {}, checkpoint);
+    }
+
+    /**
+     * Verifies the complete original revision using the caller's transport window and read budget.
+     * Each nonempty window is charged exactly once before opening the provider response. A range
+     * can be larger than a materialized buffer: only one 64 KiB scratch array is needed per scan.
+     */
+    public static String digestReservedRevision(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, String expectedPath, long windowBytes,
+            LongConsumer reserveRead, Runnable checkpoint) throws IOException {
+        Objects.requireNonNull(reserveRead);
+        if (windowBytes <= 0 || windowBytes > MAX_STREAMED_RANGE_BYTES) {
+            throw new IllegalArgumentException("Invalid verification range window");
+        }
         Objects.requireNonNull(expectedPath);
-        if (!expectedPath.equals(location.requireRevisionPath(accessor.storageType(), revision))
-                || expectedSize != revision.sizeBytes()) {
+        Objects.requireNonNull(checkpoint);
+        if (!expectedPath.equals(location.requireRevisionPath(accessor.storageType(), revision))) {
             throw new IOException("Reserved object receipt differs from its admitted identity");
         }
+        checkpoint.run();
         var stat = accessor.statReservedRevision(location, revision);
-        if (!expectedPath.equals(stat.path()) || stat.size() != expectedSize
-                || !revision.versionId().equals(stat.immutableVersionId())) {
+        checkpoint.run();
+        if (!matchesObservation(stat, expectedPath, revision)) {
             throw new IOException("Provider did not verify exact submission identity");
         }
         var digest = Sha256Digests.sha256();
-        byte[] buffer = new byte[BUFFER_BYTES];
+        long expectedSize = revision.sizeBytes();
+        int bufferSize = (int) Math.min(BUFFER_BYTES, Math.min(expectedSize, windowBytes));
+        byte[] buffer = new byte[bufferSize];
         for (long offset = 0; offset < expectedSize;) {
-            long range = Math.min(MAX_RANGE_BYTES, expectedSize - offset);
+            long range = Math.min(windowBytes, expectedSize - offset);
+            checkpoint.run();
+            reserveRead.accept(range);
+            checkpoint.run();
             try (var input = accessor.openRevisionRange(location, revision, offset, range)) {
                 long remaining = range;
                 while (remaining > 0) {
+                    checkpoint.run();
                     int limit = (int) Math.min(remaining, buffer.length);
                     int count = input.read(buffer, 0, limit);
+                    checkpoint.run();
                     if (count <= 0 || count > limit) throw new IOException("Incomplete exact reserved object range");
                     digest.update(buffer, 0, count);
                     remaining -= count;
                 }
+                checkpoint.run();
                 if (input.read() != -1) throw new IOException("Exact reserved object range exceeded its admitted size");
+                checkpoint.run();
             }
+            checkpoint.run();
             offset += range;
         }
+        checkpoint.run();
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static boolean matchesObservation(FileStat stat, String path, ExactObjectRevision revision) {
+        return path.equals(stat.path()) && stat.size() == revision.sizeBytes()
+                && revision.versionId().equals(stat.immutableVersionId());
     }
 
     /** Pure validation before a caller may reserve bytes or enter the provider. */
@@ -112,7 +195,8 @@ public final class ExactObjectRangeTransfer {
     }
 
     /**
-     * Copies one already admitted and charged range with bounded scratch. Closes the exact response
+     * Copies one already admitted and charged range in at most 64 KiB transport reads. Heap buffers
+     * use their backing array directly; other buffers use bounded scratch. Closes the exact response
      * before returning the candidate position; the caller commits it only after its own final checkpoint.
      */
     public static int copy(ObjectStoreAccessor accessor, ObjectLocation location, ExactObjectRevision revision,
@@ -121,16 +205,23 @@ public final class ExactObjectRangeTransfer {
         Objects.requireNonNull(checkpoint);
         checkpoint.run();
         ByteBuffer target = destination.duplicate();
-        byte[] buffer = new byte[Math.min(BUFFER_BYTES, length)];
+        boolean heapBacked = target.hasArray();
+        byte[] buffer = heapBacked ? target.array() : new byte[Math.min(BUFFER_BYTES, length)];
         int remaining = length;
         try (var input = accessor.openRevisionRange(location, revision, offset, length)) {
             while (remaining > 0) {
                 checkpoint.run();
-                int read = input.read(buffer, 0, Math.min(buffer.length, remaining));
+                int start = heapBacked ? target.arrayOffset() + target.position() : 0;
+                int limit = Math.min(BUFFER_BYTES, remaining);
+                int read = input.read(buffer, start, limit);
                 if (read <= 0 || read > remaining) {
                     throw new IOException("Exact object range body is truncated or invalid");
                 }
-                target.put(buffer, 0, read);
+                if (heapBacked) {
+                    target.position(target.position() + read);
+                } else {
+                    target.put(buffer, 0, read);
+                }
                 remaining -= read;
             }
             if (input.read() != -1) {

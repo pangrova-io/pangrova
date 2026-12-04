@@ -1,8 +1,10 @@
 package org.pangrova.generation.api.output;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import java.net.URI;
 import java.util.Objects;
@@ -79,6 +81,44 @@ public record GenerationOutput(
                 sizeBytes, rowCount, checksumSha256, encryptionKeyRef, s3VersionId, Optional.of(revision));
     }
 
+    /**
+     * Immutable metadata for an already allocated physical target, before any provider response.
+     * This value is not a durable reservation or permission to submit the object. The existing
+     * generation owner must establish the original page, attempt, target and upload state.
+     */
+    @Internal
+    public record PreparedPublication(GenerationOutput metadata, ExactObjectRevision.Target target) {
+        public PreparedPublication {
+            Objects.requireNonNull(metadata, "metadata");
+            Objects.requireNonNull(target, "target");
+            if (!metadata.s3VersionId().isEmpty() || metadata.exactRevision().isPresent()
+                    || !Sha256Digests.isSha256Hex(metadata.checksumSha256())
+                    || target.sizeBytes() != metadata.sizeBytes()
+                    || !matchesObjectUri(URI.create(metadata.opaqueUri()), target.provider(), target.objectKey())) {
+                throw new IllegalArgumentException("Prepared artifact metadata differs from its original target");
+            }
+        }
+
+        /**
+         * Projects a durable original ACK and independently verified digest into the existing
+         * immutable output representation. The caller is responsible for establishing both
+         * observations under the original generation owner before invoking this pure projection.
+         * It does not publish the page, authorize another provider, or initiate recovery/cleanup.
+         */
+        public GenerationOutput projectVerified(ExactObjectRevision original, String observedSha256) {
+            Objects.requireNonNull(original, "original provider revision");
+            if (!target.acknowledged(original.versionId()).equals(original)
+                    || !Sha256Digests.equalSha256(metadata.checksumSha256(), observedSha256)) {
+                throw new IllegalArgumentException("Verified artifact differs from its prepared metadata");
+            }
+            String s3Version = original.provider() == StorageType.S3 ? original.versionId() : "";
+            return new GenerationOutput(metadata.objectId(), metadata.opaqueUri(), metadata.objectRole(),
+                    metadata.sourceObjectId(), metadata.ordinal(), metadata.scope(), metadata.sizeBytes(),
+                    metadata.rowCount(), metadata.checksumSha256(), metadata.encryptionKeyRef(), s3Version,
+                    Optional.of(original));
+        }
+    }
+
     /** Existing Native artifact envelopes are explicitly S3-only, not a generic version channel. */
     public String wireS3VersionId() {
         if (exactRevision.isPresent() && exactRevision.orElseThrow().provider() != StorageType.S3) {
@@ -88,17 +128,18 @@ public record GenerationOutput(
     }
 
     private static void requireRevision(String uri, long size, String legacyS3, ExactObjectRevision revision) {
-        if (!matchesObjectUri(URI.create(uri), revision) || revision.sizeBytes() != size
+        if (!matchesObjectUri(URI.create(uri), revision.provider(), revision.objectKey())
+                || revision.sizeBytes() != size
                 || (revision.provider() == StorageType.S3 && !revision.versionId().equals(legacyS3))
                 || (revision.provider() == StorageType.OSS && !legacyS3.isEmpty())) {
             throw new IllegalArgumentException("Artifact receipt does not match immutable object metadata");
         }
     }
 
-    private static boolean matchesObjectUri(URI object, ExactObjectRevision revision) {
-        String scheme = revision.provider() == StorageType.S3 ? "s3" : "oss";
+    private static boolean matchesObjectUri(URI object, StorageType provider, String objectKey) {
+        String scheme = provider == StorageType.S3 ? "s3" : "oss";
         return scheme.equals(object.getScheme()) && object.getHost() != null && object.getUserInfo() == null
                 && object.getPort() == -1 && object.getQuery() == null && object.getFragment() == null
-                && ("/" + revision.objectKey()).equals(object.getRawPath()) && object.normalize().equals(object);
+                && ("/" + objectKey).equals(object.getRawPath()) && object.normalize().equals(object);
     }
 }

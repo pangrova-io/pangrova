@@ -157,10 +157,10 @@ proto::ArtifactObject artifactObject(
     uint32_t ordinal) {
   proto::ArtifactObject result;
   result.set_object_id("generated-column-1:9:object-1:" + role);
-  result.set_opaque_uri(object.uri);
-  result.set_size_bytes(object.size_bytes);
+  result.set_opaque_uri(object.uri());
+  result.set_size_bytes(object.sizeBytes());
   result.mutable_checksum()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
-  result.mutable_checksum()->set_digest(object.sha256);
+  result.mutable_checksum()->set_digest(object.sha256());
   result.set_object_role(role);
   result.set_source_object_id("object-1");
   result.set_row_count(2);
@@ -196,8 +196,8 @@ proto::OperatorBinding overlayBinding(
   policy->set_retry_class(proto::RETRY_CLASS_IDEMPOTENT);
   auto* resources = binding.mutable_resources();
   resources->set_fill_keys(2);
-  resources->set_object_store_read_bytes(values.size_bytes +
-                                         locators.size_bytes);
+  resources->set_object_store_read_bytes(values.sizeBytes() +
+                                         locators.sizeBytes());
   auto* artifact_binding = binding.add_artifacts();
   artifact_binding->set_artifact_id("generated-column-1");
   artifact_binding->set_artifact_type("GENERATED_COLUMN_VALUES");

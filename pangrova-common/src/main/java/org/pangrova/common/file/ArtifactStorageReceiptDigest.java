@@ -8,39 +8,49 @@ import java.security.MessageDigest;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /** Canonical receipt appendix shared by immutable artifact manifests, independent of storage admission. */
 @Internal
 public final class ArtifactStorageReceiptDigest {
     private ArtifactStorageReceiptDigest() {}
 
-    /** Logical object identity and its original receipt metadata; neither constitutes a read or write grant. */
-    public record Member(String objectId, String s3VersionId, Optional<ExactObjectRevision> exactRevision) {
-        public Member {
-            Objects.requireNonNull(objectId, "objectId");
-            Objects.requireNonNull(s3VersionId, "s3VersionId");
-            Objects.requireNonNull(exactRevision, "exactRevision");
+    /**
+     * Appends the established receipt domains directly from the caller's canonical member order.
+     * Accessors must provide the immutable values of that same list for every pass. In particular,
+     * large generation manifests need not allocate a second list of projected receipt wrappers.
+     */
+    public static <T> void appendOrdered(MessageDigest digest, List<T> ordered,
+            Function<? super T, String> objectId, Function<? super T, String> s3VersionId,
+            Function<? super T, Optional<ExactObjectRevision>> exactRevision) {
+        boolean legacy = false;
+        boolean typed = false;
+        for (T member : ordered) {
+            legacy |= !Objects.requireNonNull(s3VersionId.apply(member), "s3VersionId").isEmpty();
+            typed |= Objects.requireNonNull(exactRevision.apply(member), "exactRevision").isPresent();
+            if (legacy && typed) break;
         }
-    }
-
-    /** Appends the established receipt domains in the manifest's existing canonical member order. */
-    public static void appendOrdered(MessageDigest digest, List<Member> ordered) {
-        if (ordered.stream().anyMatch(member -> !member.s3VersionId().isEmpty())) {
-            update(digest, "artifact-storage-receipts-v1");
-            for (Member member : ordered) {
-                update(digest, member.objectId());
-                update(digest, member.s3VersionId());
+        if (!legacy && !typed) return;
+        var lengthFrame = ByteBuffer.allocate(Integer.BYTES);
+        if (legacy) {
+            update(digest, lengthFrame, "artifact-storage-receipts-v1");
+            for (T member : ordered) {
+                update(digest, lengthFrame, objectId.apply(member));
+                update(digest, lengthFrame, s3VersionId.apply(member));
             }
         }
-        if (ordered.stream().anyMatch(member -> member.exactRevision().isPresent())) {
-            update(digest, "artifact-storage-receipts-v2");
-            update(digest, Integer.toString(ordered.size()));
-            for (Member member : ordered) {
-                update(digest, member.objectId());
-                if (member.exactRevision().isEmpty()) {
-                    update(digest, "");
+        if (typed) {
+            update(digest, lengthFrame, "artifact-storage-receipts-v2");
+            update(digest, lengthFrame, Integer.toString(ordered.size()));
+            for (T member : ordered) {
+                update(digest, lengthFrame, objectId.apply(member));
+                var revision = exactRevision.apply(member);
+                if (revision.isEmpty()) {
+                    update(digest, lengthFrame, "");
                 } else {
-                    fields(member.exactRevision().orElseThrow()).forEach(value -> update(digest, value));
+                    for (String value : fields(revision.orElseThrow())) {
+                        update(digest, lengthFrame, value);
+                    }
                 }
             }
         }
@@ -52,9 +62,10 @@ public final class ArtifactStorageReceiptDigest {
                 revision.versionId(), Long.toString(revision.sizeBytes()));
     }
 
-    private static void update(MessageDigest digest, String value) {
+    private static void update(MessageDigest digest, ByteBuffer lengthFrame, String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-        digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+        lengthFrame.putInt(0, bytes.length);
+        digest.update(lengthFrame.array());
         digest.update(bytes);
     }
 }

@@ -478,7 +478,7 @@ if(PANGROVA_LINK_OSS_READER)
   set(_oss_reader "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedVersionReader.cc")
   target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}")
   set_source_files_properties("${_oss_reader}" PROPERTIES INCLUDE_DIRECTORIES "${_oss_source}/sdk/include")
-  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedArtifactStorage.cpp"
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedSourceReaderFactory.cpp"
     APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
   add_dependencies(pangrova_native_core_objects pangrova_oss_sdk_qualification)
   target_link_libraries(pangrova_native_deps INTERFACE
@@ -679,6 +679,7 @@ if(PANGROVA_BUILD_TESTS)
     target_include_directories(pangrova_native_tests PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src
       ${CMAKE_CURRENT_SOURCE_DIR}/test
+      ${CMAKE_CURRENT_SOURCE_DIR}/test-tools/oss-range-qualification
     )
     # Keep tests and Velox in one Mach-O image. Velox RTTI is hidden, so linking
     # tests through the dylib makes header-level dynamic_cast calls compare
@@ -732,6 +733,7 @@ if(PANGROVA_BUILD_TESTS)
     endif()
 
     if(PANGROVA_LINK_OSS_READER)
+      target_compile_definitions(pangrova_native_tests PRIVATE PANGROVA_LINK_OSS_READER=1)
       target_sources(pangrova_native_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/oss-range-qualification/OssLinkedSourceReaderTest.cpp")
       target_include_directories(pangrova_native_tests PRIVATE "${_oss_source}/sdk/include")
@@ -748,6 +750,9 @@ if(PANGROVA_BUILD_TESTS)
   find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PANGROVA_PRODUCTION_BUILD)
     include(PangrovaOssQualification)
+    if(PANGROVA_LINK_OSS_READER)
+      include(PangrovaOssDwioQualification)
+    endif()
   endif()
   if(Python3_Interpreter_FOUND)
     add_test(

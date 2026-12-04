@@ -9,10 +9,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
 
+#include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/ScopedObjectVersionReader.h"
 #include "engine/resource/ScopedTaskReadDeadline.h"
@@ -93,6 +95,55 @@ class StorageReadLease final : public std::enable_shared_from_this<StorageReadLe
     return reserve(bytes, until, TaskObjectReadBudget::Operation::PAYLOAD);
   }
 
+  // Both source-file and artifact owners join exactly one call against this
+  // original anchored task deadline. No second outer range reservation.
+  RangeStatus readOriginalRange(const ScopedObjectVersionReader& reader, uint64_t originalSize,
+      const ScopedTaskReadDeadline& taskDeadline, uint64_t offset, std::span<uint8_t> destination,
+      Deadline until) {
+    if (offset > originalSize || destination.size() > kExactReadRangeBytes
+        || destination.size() > originalSize - offset) {
+      return RangeStatus::INVALID_RANGE;
+    }
+    const auto taskUntil = taskDeadline.callDeadline();
+    if (!taskUntil) return RangeStatus::DEADLINE;
+    auto reservation = admit(destination.size(), std::min(until, *taskUntil));
+    const auto currentStatus = [&] {
+      const auto status = reservation.status();
+      if (status != RangeStatus::OK) return status;
+      return taskDeadline.callDeadline() ? RangeStatus::OK : RangeStatus::DEADLINE;
+    };
+    auto status = currentStatus();
+    if (status != RangeStatus::OK || destination.empty()) return status;
+    ScopedRangeReadContext context;
+    context.deadline = reservation.deadline();
+    context.stopped = [&] { return currentStatus() != RangeStatus::OK; };
+    context.beforeCall = [&] {
+      const auto current = currentStatus();
+      if (current != RangeStatus::OK) throw ScopedRangeReadError(current);
+      reservation.startCall();
+    };
+    try {
+      reader.readRange(offset, destination.size(), reinterpret_cast<char*>(destination.data()), context);
+      // Count the genuine completed backend bytes before releasing this drain owner.
+      reservation.completeCall(destination.size());
+      status = currentStatus();
+      if (status != RangeStatus::OK) std::fill(destination.begin(), destination.end(), uint8_t{0});
+      return status;
+    } catch (const ScopedRangeReadError& failure) {
+      status = currentStatus();
+      return status == RangeStatus::OK ? failure.status() : status;
+    }
+  }
+
+  // A private composite read checks this before consuming bytes or reporting
+  // success. This is only a checkpoint; reservations still admit each I/O.
+  void requireReadActive(const ScopedTaskReadDeadline& taskDeadline, Deadline until) const {
+    if (revoked_.load() || budget_->stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
+    if (Clock::now() >= std::min(until, expires_) || !taskDeadline.callDeadline()) {
+      throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    }
+  }
+
   // One explicit metadata-only observation through the original scoped
   // reader. It shares the task/credential drain fences and call limit with
   // range reads; neither the object size nor HEAD headers charge payload.
@@ -159,6 +210,10 @@ class StorageReadLease final : public std::enable_shared_from_this<StorageReadLe
     if (!reader) throw std::invalid_argument("Exact object reader unavailable");
     return reader;
   }
+
+  // A caller cancelling its original task notifies that existing task owner.
+  // Individual reader close still releases only the reader.
+  void requestTaskCancel() const { budget_->requestCancel(); }
 
   void revokeAndDrain() {
     std::unique_lock lock(mutex_);

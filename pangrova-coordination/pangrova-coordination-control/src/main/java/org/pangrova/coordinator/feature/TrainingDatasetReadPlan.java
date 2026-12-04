@@ -14,6 +14,7 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.codec.format.TabularExportManifestCodec;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.substrait.TrainingReadContract;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
@@ -171,13 +172,15 @@ final class TrainingDatasetReadPlan {
     }
 
     private static ArtifactObject object(GenerationOutput output) {
-        return ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
+        var object = ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
                 .setObjectRole(output.objectRole()).setSourceObjectId(output.sourceObjectId())
                 .setOrdinal(output.ordinal()).setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
                 .setSizeBytes(output.sizeBytes()).setRowCount(output.rowCount())
                 .setChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(digest(output.checksumSha256())))
-                .setEncryptionKeyRef(output.encryptionKeyRef()).setS3VersionId(output.wireS3VersionId()).build();
+                .setEncryptionKeyRef(output.encryptionKeyRef()).setS3VersionId(output.wireS3VersionId());
+        output.exactRevision().ifPresent(revision -> object.setExactRevision(ObjectRevisionCodec.encode(revision)));
+        return object.build();
     }
 
     private static ByteString digest(String hex) {

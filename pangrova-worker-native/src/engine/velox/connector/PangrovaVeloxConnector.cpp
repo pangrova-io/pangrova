@@ -199,8 +199,10 @@ PangrovaVeloxDataSource::PangrovaVeloxDataSource(
     int64_t preferredOutputBatchBytes,
     int64_t eagerFirstStripeThresholdBytes,
     facebook::velox::core::ExpressionEvaluator* expressionEvaluator,
-    std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig)
+    std::shared_ptr<const facebook::velox::config::ConfigBase> fileSystemConfig,
+    resource::ScopedSourceReaderFactory scopedSourceReaderFactory)
     : file_system_config_(std::move(fileSystemConfig)),
+      scoped_source_reader_factory_(std::move(scopedSourceReaderFactory)),
       pool_(pool),
       output_type_(outputType),
       scan_schema_(scanSchema),
@@ -476,8 +478,10 @@ void PangrovaVeloxDataSource::createReaderPair(
     bool allowPredicatePushdown) {
 #if PANGROVA_HAS_VELOX_DWIO
   const auto& target_type = requestedType ? requestedType : output_type_;
-  auto cleanPath = split::normalizeToS3Uri(
-      split::stripFilePrefix(splitConfig.file_path));
+  // Exact sources are opened exclusively by the scoped provider SPI. The
+  // legacy path converter applies only to the ambient Velox filesystem.
+  const auto cleanPath = splitConfig.exact_source ? splitConfig.file_path
+      : split::normalizeToS3Uri(split::stripFilePrefix(splitConfig.file_path));
   const auto format = resolveFileFormat(splitConfig.file_format);
 
   std::shared_ptr<facebook::velox::ReadFile> readFile;
@@ -485,7 +489,7 @@ void PangrovaVeloxDataSource::createReaderPair(
     const auto& exact = *splitConfig.exact_source;
     readFile = resource::ExactSourceReadFile::open(exact.split, *exact.storage,
         exact.storage->tenant_id(), exact.deadline_epoch_ms, read_budget_,
-        pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
+        pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_, scoped_source_reader_factory_);
   } else {
     if (cleanPath.starts_with("s3://") && !splitConfig.file_system_config) {
       throw std::runtime_error("Native S3 read requires the exact Worker-local catalog");
@@ -873,8 +877,8 @@ void PangrovaVeloxDataSource::openVeloxReader(
   velox_reader_.reset();
   velox_row_reader_.reset();
 
-  auto filePath = split::normalizeToS3Uri(
-      split::stripFilePrefix(split.file_path));
+  const auto filePath = split.exact_source ? split.file_path
+      : split::normalizeToS3Uri(split::stripFilePrefix(split.file_path));
 
   try {
     // Positional deletes use the original file row numbers. The outer
@@ -1952,8 +1956,10 @@ int64_t PangrovaVeloxDataSource::estimatedRowSize() {
 
 PangrovaVeloxConnector::PangrovaVeloxConnector(
     const std::string& id,
-    std::shared_ptr<const facebook::velox::config::ConfigBase> config)
-    : Connector(id, std::move(config)) {}
+    std::shared_ptr<const facebook::velox::config::ConfigBase> config,
+    resource::ScopedSourceReaderFactory scopedSourceReaderFactory)
+    : Connector(id, std::move(config)),
+      scoped_source_reader_factory_(std::move(scopedSourceReaderFactory)) {}
 
 std::unique_ptr<facebook::velox::connector::DataSource>
 PangrovaVeloxConnector::createDataSource(
@@ -2015,7 +2021,7 @@ PangrovaVeloxConnector::createDataSource(
       assignedSourceFilter(remainingFilter, outputType, sourceType),
       preferredBatchBytes,
       eagerFirstStripeThreshold,
-      connectorQueryCtx->expressionEvaluator(), connectorConfig());
+      connectorQueryCtx->expressionEvaluator(), connectorConfig(), scoped_source_reader_factory_);
   source->setCancellationToken(connectorQueryCtx->cancellationToken());
   source->setReadBudget(std::move(readBudget));
   return std::make_unique<ColumnAssignmentDataSource>(

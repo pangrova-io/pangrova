@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <utility>
+
+#include "pangrova/protocol/v2/task.pb.h"
+
+namespace pangrova::resource {
+
+// Non-secret literal route derived from the retained original receipt. It is
+// not a permission or the provider's transport endpoint validation.
+enum class ObjectAddressingMode { VirtualHosted, PathStyle, Cname };
+
+struct ExactObjectRoute {
+  std::string bucket;
+  std::string endpoint;
+  std::string region;
+  ObjectAddressingMode addressing;
+  bool tls;
+  bool pathStyle() const { return addressing == ObjectAddressingMode::PathStyle; }
+  bool cname() const { return addressing == ObjectAddressingMode::Cname; }
+};
+
+// Fixed vocabulary from the Java filesystem route contracts. Only an ordinary
+// source uses the catalog warehouse itself; other profiles require a child root.
+enum class ExactObjectRouteProfile {
+  OrdinarySource, IcebergWarehouse, PaimonRetainedSource, ArtifactGeneration, ManagedSource
+};
+
+struct ExactObjectRouteIdentity {
+  protocol::v2::ExactObjectRevisionRef::Provider provider;
+  std::string_view uri;
+  std::string_view object_key;
+  std::string_view scope_sha256;
+  std::string_view catalog;
+  std::string_view root_uri;
+  ExactObjectRouteProfile profile;
+};
+
+bool boundedExactObjectField(std::string_view value, std::size_t maximum);
+
+// Common version-envelope shape shared by exact source and artifact routes.
+// Object key/root membership and task admission remain separately verified.
+bool validExactObjectRevisionEnvelope(const protocol::v2::ExactObjectRevisionRef& receipt);
+// The artifact wire retains the original typed S3 receipt under the already
+// admitted generation owner. Missing typed fields retain the historical wire;
+// this contract does not admit other providers.
+void requireTypedArtifactRevision(const protocol::v2::ArtifactStorageAuthority& authority,
+    const protocol::v2::ArtifactObject& object);
+
+std::string_view exactObjectProviderName(protocol::v2::ExactObjectRevisionRef::Provider provider);
+
+// Views point into the supplied URI, which must outlive their use.
+std::pair<std::string_view, std::string_view> requireExactObjectLocation(
+    protocol::v2::ExactObjectRevisionRef::Provider provider, std::string_view uri, bool root);
+
+ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& original,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
+// Private retained member/artifact route. The supplied original catalog and
+// receipt remain with the trusted existing owner, not a newly created grant.
+ExactObjectRoute requireRetainedExactObjectRoute(
+    const protocol::v2::ExactObjectRevisionRef& original, std::string_view uri,
+    const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
+    ExactObjectRouteProfile profile, const protocol::v2::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant);
+
+}  // namespace pangrova::resource
