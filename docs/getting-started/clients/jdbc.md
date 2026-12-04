@@ -74,6 +74,27 @@ try-with-resources. Closing a partial result closes Flight and requests
 cancellation if its query is still active. `isBeforeFirst()` and `isLast()`
 are optional JDBC operations and are unsupported for the streaming cursor.
 
+### Transaction semantics
+
+Pangrova has no explicit transactions: every statement is its own stateless
+submission, so a connection is always in auto-commit mode. `getAutoCommit()`
+returns `true` and `setAutoCommit(true)` is accepted; `setAutoCommit(false)`
+throws `SQLFeatureNotSupportedException`. Auto-commit mode can never be
+disabled, so `commit()` also throws `SQLFeatureNotSupportedException` rather
+than reporting a commit that never happened — the JDBC contract requires
+`commit()` to fail while the connection is in auto-commit mode. `rollback()`,
+`setSavepoint()`, `releaseSavepoint()`, `rollback(Savepoint)` and
+`setTransactionIsolation()` throw `SQLFeatureNotSupportedException` as well,
+and `getTransactionIsolation()` returns `TRANSACTION_NONE`.
+`DatabaseMetaData` reports the same facts: `supportsTransactions()`,
+`supportsMultipleTransactions()` and `supportsSavepoints()` are `false`, and
+`getDefaultTransactionIsolation()` is `TRANSACTION_NONE`.
+
+Durable multi-statement sessions are a separate, explicitly authorized
+lifecycle; see [SQL Session](../../sql-reference/session.md). Opening,
+replaying and closing such a session does not make `commit()` or `rollback()`
+available on this connection.
+
 ### Scalar result values
 
 The forward-only SQL result and detached JDBC metadata result use the same
