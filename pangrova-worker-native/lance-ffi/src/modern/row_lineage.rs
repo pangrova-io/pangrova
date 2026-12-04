@@ -39,8 +39,10 @@ use crate::{
 use crate::{exact_object::ExactObject, row_visibility::read_exact_deletion_with_receipt};
 
 #[cfg(feature = "snapshot-reader")]
-pub(crate) const MAX_PARTITION_ROWS: u64 = 1_048_576;
-const MAX_STABLE_SCOPE_ROWS: u64 = 1_048_576;
+// An ordinary partition cursor retains at most one bounded page; its physical
+// address domain is not the memory budget of a global stable-row index.
+pub(crate) const MAX_PARTITION_ROWS: u64 = u32::MAX as u64;
+pub(crate) const MAX_STABLE_SCOPE_ROWS: u64 = 1_048_576;
 const MAX_FRAGMENTS: usize = 4096;
 const BATCH_ROWS: u32 = 65_536;
 

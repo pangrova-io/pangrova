@@ -607,7 +607,7 @@ impl SnapshotReadSession {
                     self.membership.id().to_owned(),
                     &self.manifest,
                     &self.objects,
-                    self.row_budget,
+                    self.row_budget.min(crate::row_lineage::MAX_STABLE_SCOPE_ROWS),
                     self.metadata_budget,
                 )
             })

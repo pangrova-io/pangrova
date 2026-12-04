@@ -1159,7 +1159,7 @@ fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carr
             let total = number(&fixture["total_physical_rows"]);
             assert!(total > physical_rows);
             if fixture["stable"] == true {
-                assert!(total > MAX_PARTITION_ROWS);
+                assert!(total > crate::row_lineage::MAX_STABLE_SCOPE_ROWS);
             }
             // Positive inventory contains only this actual partition's file
             // and deletion receipts, not any unselected partition/lineage.
@@ -1509,5 +1509,42 @@ fn partition_page_cannot_move_to_another_fragment_or_receipt_admission() {
             .read_ordered(&page, METADATA_BUDGET as usize)
             .await
             .is_err());
+    });
+}
+
+
+/// Independently written and mutated SDK fragment. Compare the complete
+/// Arrow C Data position stream to the official scanner, without collecting
+/// the large partition on either side.
+#[test]
+fn sparse_deletions_in_large_fragment_match_official_position_stream() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT");
+        let fixture: Value = serde_json::from_slice(
+            &std::fs::read(root.join("large-visible-offsets.json")).unwrap(),
+        ).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let frag = &fixture["fragments"][0];
+        let rows = number(&frag["rows"]);
+        assert!(rows > crate::row_lineage::MAX_STABLE_SCOPE_ROWS);
+        let session = SnapshotReadSession::open(input(&root, &fixture, &store).await,
+            rows, METADATA_BUDGET, METADATA_BUDGET as usize).await.unwrap();
+        let mut reader = session.partition(number(&frag["id"]), rows,
+            hash(&fixture["manifest"]["sha256"]), legacy_digest(&session.schema()).unwrap()).unwrap();
+        reader.set_projection(&[ROW_POSITION]).unwrap();
+        let mut digest = Sha256::new();
+        let mut count = 0u64;
+        while let Some(pair) = reader.next(4096).await.unwrap() {
+            let batch = import(pair);
+            assert!((1..=4096).contains(&batch.num_rows()));
+            let positions = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            for pos in positions.values() {
+                digest.update(pos.to_le_bytes());
+            }
+            count += batch.num_rows() as u64;
+        }
+        assert_eq!(count, number(&fixture["visible_count"]));
+        assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&fixture["visible_sha256"]));
+        assert!(session.stable_rows.get().is_none());
     });
 }

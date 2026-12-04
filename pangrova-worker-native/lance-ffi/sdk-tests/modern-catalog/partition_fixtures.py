@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
 from importlib.metadata import version
 from pathlib import Path
 
@@ -74,6 +75,31 @@ def generate(root: Path) -> None:
                                7_000, ["key"], False)
     assert legacy["total_physical_rows"] == 15_000
     assert len(legacy["rows"]) == 7_000 - 2049
+    # Stream a whole partition larger than the legacy stable-index limit.
+    # Both the input and the independent visible-offset oracle are bounded.
+    directory = root / "sparse-large-partition"
+    rows = 1_048_576 + 8193
+    schema = pa.schema([("key", pa.int64())])
+    batches = (data(start, min(4096, rows - start)).to_batches()[0]
+               for start in range(0, rows, 4096))
+    ds = lance.write_dataset(pa.RecordBatchReader.from_batches(schema, batches), directory,
+                             data_storage_version="2.2", max_rows_per_file=rows)
+    removed = (0, 4097, rows - 2)
+    ds.delete(f"key IN ({','.join(map(str, removed))})")
+    [fragment] = ds.get_fragments()
+    assert fragment.metadata.physical_rows == rows
+    big = snapshot_entry(root, "sparse-large-partition", ds, directory, ["key"],
+                         expected_deletion=True, include_lineage=False, include_rows=False)
+    digest = hashlib.sha256()
+    count = 0
+    for batch in ds.scanner(columns=["key"], with_row_address=True, batch_size=4096).to_batches():
+        offsets = batch.column("_rowaddr").to_numpy().astype("<u8", copy=False)
+        assert batch.num_rows <= 4096 and np.array_equal(offsets, batch.column("key").to_numpy())
+        digest.update(offsets.tobytes())
+        count += len(offsets)
+    assert count == rows - len(removed)
+    big["visible_count"], big["visible_sha256"] = count, digest.hexdigest()
+    (root / "large-visible-offsets.json").write_text(json.dumps(big) + "\n")
     snapshots = [entry, legacy]
     (root / "partition-fixtures.json").write_text(json.dumps(snapshots, indent=2) + "\n")
     print(json.dumps({"sdk": version("pylance"), "partitions": [
