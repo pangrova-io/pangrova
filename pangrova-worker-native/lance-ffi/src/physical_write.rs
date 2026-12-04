@@ -12,15 +12,14 @@ use object_store::{PutMode, PutOptions};
 use prost::Message;
 
 use crate::canonical::pangrova::protocol::v2::{
-    PhysicalColumnStatistics, PhysicalFileReceipt, PhysicalFileWriteBinding,
-    PhysicalFileWriteFragment, ResourceUsage, TaskAttemptId,
+    PhysicalFileWriteBinding, ResourceUsage, TaskAttemptId,
 };
 use crate::physical_payload::OwnedPayload;
 use crate::physical_schema::adapt_batch;
 use crate::physical_write_metrics::WriteMetrics;
 use crate::physical_stage::FileStage;
 use crate::storage::{AtomicCommitStore, StorageContext};
-use crate::physical_write_plan::{checksum, PhysicalWritePlan};
+use crate::physical_write_plan::{file_receipt, fragment, PhysicalWritePlan};
 
 pub(crate) struct StageConfig<'a> {
     pub directory: &'a Path,
@@ -159,7 +158,7 @@ impl PhysicalWriter {
             );
         }
         self.published = true;
-        Ok(self.fragment(Vec::new()).encode_to_vec())
+        Ok(fragment(&self.binding, &self.attempt, &self.metrics, Vec::new()).encode_to_vec())
     }
 
     pub(crate) async fn publish(&mut self, mut payload: OwnedPayload) -> Result<Vec<u8>, String> {
@@ -172,13 +171,7 @@ impl PhysicalWriter {
         let size = self.stage.size()?;
         let (major, minor) = self.stage.version()?;
         let digest = self.stage.load(payload.as_mut_slice())?;
-        let minimum = self.binding.files[0]
-            .restored_max_sequence
-            .checked_add(1)
-            .ok_or("Sequence overflow")?;
-        let maximum = minimum
-            .checked_add(i64::try_from(self.metrics.rows - 1).map_err(|_| "Sequence overflow")?)
-            .ok_or("Sequence overflow")?;
+        let receipt = file_receipt(&self.binding, &self.metrics, size, major, minor, &digest)?;
         let uri = &self.binding.files[0].opaque_location;
         let backend = AtomicCommitStore::for_uri(uri)?;
         let (store, path) = ObjectStore::from_uri_and_params(
@@ -203,47 +196,7 @@ impl PhysicalWriter {
             .await
             .map_err(|error| format!("Immutable physical file creation failed: {error}"))?;
         self.published = true;
-        let columns = self
-            .binding
-            .columns
-            .iter()
-            .zip(&self.metrics.null_counts)
-            .map(|(column, count)| PhysicalColumnStatistics {
-                field_id: column.field_id,
-                column_name: column.name.clone(),
-                null_count: Some(*count),
-                collection_policy: "SDK_DISABLED".into(),
-                ..Default::default()
-            })
-            .collect();
-        let receipt = PhysicalFileReceipt {
-            allocation: Some(self.binding.files[0].clone()),
-            size_bytes: size,
-            physical_rows: self.metrics.rows,
-            schema_id: self.binding.schema_id,
-            file_format: self.binding.file_format,
-            encoding_major: major as u32,
-            encoding_minor: minor as u32,
-            object_checksum: Some(checksum(&digest)),
-            min_sequence: minimum,
-            max_sequence: maximum,
-            columns,
-            ..Default::default()
-        };
-        Ok(self.fragment(vec![receipt]).encode_to_vec())
-    }
-
-    fn fragment(&self, files: Vec<PhysicalFileReceipt>) -> PhysicalFileWriteFragment {
-        PhysicalFileWriteFragment {
-            contract_version: 1,
-            write_id: self.binding.write_id.clone(),
-            generation: self.binding.generation.clone(),
-            task_attempt: Some(self.attempt.clone()),
-            physical_schema_checksum: self.binding.physical_schema_checksum.clone(),
-            files,
-            input_rows: self.metrics.rows,
-            input_bytes: self.metrics.input_bytes,
-        }
+        Ok(fragment(&self.binding, &self.attempt, &self.metrics, vec![receipt]).encode_to_vec())
     }
 
     pub(crate) fn resource_usage(&self) -> ResourceUsage {

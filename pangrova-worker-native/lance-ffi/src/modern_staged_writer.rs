@@ -233,14 +233,38 @@ impl ModernStagedWriter {
         self.state = StageState::Failed;
         let batch = unsafe { crate::physical_schema::import_native_rows(owned, schema) }
             .map_err(Error::invalid_input)?;
+        self.state = StageState::Open;
+        self.write_native_rows(&batch).await
+    }
+
+    /// Use the same physical adaptation after the one ordinary C ABI imports
+    /// its owned array. No separate interpretation of vector types or metrics.
+    pub(crate) async fn write_native_rows(&mut self, batch: &RecordBatch) -> Result<()> {
+        if self.state != StageState::Open {
+            return Err(Error::invalid_input("Modern physical stage is closed or failed"));
+        }
+        self.state = StageState::Failed;
         crate::blob_contract::require_physical_file_schema(batch.schema().as_ref())
             .map_err(Error::invalid_input)?;
         let input_bytes = batch.get_array_memory_size() as u64;
         let adapted = crate::physical_schema::adapt_batch(
-            &batch, self.schema.clone(), &mut self.metrics.columnar_conversion_copied_bytes,
+            batch, self.schema.clone(), &mut self.metrics.columnar_conversion_copied_bytes,
         )?;
         self.state = StageState::Open;
         self.write_observed(&adapted, input_bytes).await
+    }
+
+    pub(crate) fn metrics(&self) -> &WriteMetrics {
+        &self.metrics
+    }
+
+    /// Only official successful finish (including an unused empty stage)
+    /// has established terminal encoder/sink completion here.
+    pub(crate) fn close_completed_stage(&self) -> Result<()> {
+        if !matches!(self.state, StageState::Closed(_)) || self.writer.is_some() {
+            return Err(Error::invalid_input("Official stage has not completed successfully"));
+        }
+        self.stage.close().map_err(Error::invalid_input)
     }
 
     pub(crate) fn conversion_copied_bytes(&self) -> u64 {
@@ -477,6 +501,85 @@ mod tests {
                 batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()
             }).collect::<Vec<_>>();
             assert_eq!(values, [10, 20, 30]);
+
+            // The ordinary exact allocation now owns the real SDK writer
+            // and the actual immutable provider call (local official SDK).
+            use crate::modern_physical_write::AllocatedPhysicalWriter;
+            use crate::canonical::pangrova::protocol::v2::PhysicalFileWriteFragment;
+            use crate::physical_payload::{NativePayload, OwnedPayload};
+            use std::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
+            struct PayloadOwner { bytes: Vec<u8>, released: Arc<AtomicUsize> }
+            unsafe extern "C" fn release(owner: *mut c_void) {
+                let owner = unsafe { Box::from_raw(owner.cast::<PayloadOwner>()) };
+                owner.released.fetch_add(1, Ordering::AcqRel);
+            }
+
+            let mut allocated = AllocatedPhysicalWriter::open(
+                storage.clone(), &binding.encode_to_vec(), attempt.clone(), "tenant",
+                &parent, 2 << 20, 1 << 20,
+            ).unwrap();
+            let incoming = arrow_array::StructArray::from(batch.clone());
+            let (mut array, format) = arrow_array::ffi::to_ffi(&incoming.to_data()).unwrap();
+            drop(incoming);
+            let imported = unsafe { crate::physical_schema::import_native_rows(
+                crate::physical_schema::take_native_array(&mut array), &format,
+            ) }.unwrap();
+            assert!(array.is_released());
+            allocated.write(&imported).await.unwrap();
+            let size = allocated.finish_stage().await.unwrap();
+            assert!(size > 0 && !std::path::Path::new(&uri).exists());
+            let released = Arc::new(AtomicUsize::new(0));
+            let mut owner = Box::new(PayloadOwner {
+                bytes: vec![0; size as usize], released: released.clone(),
+            });
+            let data = owner.bytes.as_mut_ptr();
+            let len = owner.bytes.len();
+            let payload = NativePayload {
+                data, len, owner: Box::into_raw(owner).cast(), release: Some(release),
+            };
+            let wire = allocated.publish(unsafe { OwnedPayload::take(payload) }.unwrap()).await.unwrap();
+            let fragment = PhysicalFileWriteFragment::decode(wire.as_slice()).unwrap();
+            assert_eq!(released.load(Ordering::Acquire), 1);
+            assert_eq!(fragment.task_attempt, Some(attempt.clone()));
+            assert_eq!(fragment.input_rows, 3);
+            assert!(fragment.input_bytes > 0);
+            assert_eq!(fragment.files.len(), 1);
+            let receipt = &fragment.files[0];
+            assert_eq!(receipt.allocation.as_ref(), Some(&binding.files[0]));
+            assert_eq!(receipt.physical_rows, 3);
+            assert_eq!(receipt.size_bytes, size);
+            assert_eq!((receipt.min_sequence, receipt.max_sequence), (0, 2));
+            assert_eq!((receipt.encoding_major, receipt.encoding_minor), (0, 3));
+            assert_eq!(receipt.columns[0].null_count, Some(0));
+            let actual = std::fs::read(&uri).unwrap();
+            assert_eq!(receipt.object_checksum, Some(checksum(&Sha256::digest(&actual))));
+            allocated.close_completed_stage().unwrap();
+            assert_eq!(allocated.resource_usage().columnar_conversion_copied_bytes, 0);
+
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let path = object_store::path::Path::from_absolute_path(&uri).unwrap();
+            let observed = crate::control_metadata::observe(store.as_ref(), &path, None).await.unwrap();
+            let final_object = crate::exact_object::ExactObject::new(store, observed, 1 << 20).unwrap();
+            let reader = crate::physical_file::open_exact_file(
+                final_object, ConcreteFileVersion::V2_0, 3,
+                Some(crate::physical_file::legacy_digest(plan.schema.as_ref()).unwrap()),
+                crate::physical_file::METADATA_BUDGET,
+            ).await.unwrap();
+            let read = crate::physical_file::read_projected(&reader, &["id"], 0..3, 2)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let values = read.iter().flat_map(|b| {
+                b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()
+            }).collect::<Vec<_>>();
+            assert_eq!(values, [10, 20, 30]);
+
+            let mut empty = AllocatedPhysicalWriter::open(
+                storage.clone(), &binding.encode_to_vec(), attempt, "tenant",
+                &parent, 2 << 20, 1 << 20,
+            ).unwrap();
+            assert_eq!(empty.finish_stage().await.unwrap(), 0);
+            let no_file = PhysicalFileWriteFragment::decode(empty.empty_fragment().unwrap().as_slice()).unwrap();
+            assert!(no_file.files.is_empty() && no_file.input_rows == 0);
+            empty.close_completed_stage().unwrap();
         });
     }
 

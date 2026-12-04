@@ -9,9 +9,10 @@ use sha2::{Digest, Sha256};
 
 use crate::canonical::pangrova::protocol::v2::{
     checksum::Algorithm as ChecksumAlgorithm, Checksum, FileFormat, PhysicalFileWriteBinding,
-    TaskAttemptId,
+    PhysicalColumnStatistics, PhysicalFileReceipt, PhysicalFileWriteFragment, TaskAttemptId,
 };
 use crate::storage::{AtomicCommitStore, StorageContext};
+use crate::physical_write_metrics::WriteMetrics;
 use crate::write_identity::hex_digest;
 
 pub(crate) struct PhysicalWritePlan {
@@ -159,4 +160,63 @@ fn validate_schema(binding: &PhysicalFileWriteBinding, schema: &SchemaRef) -> Re
         }
     }
     Ok(())
+}
+
+/// Construct the exact ordinary physical-file facts before the provider call.
+/// The caller must never return them as a write receipt until that conditional
+/// create completes successfully.
+pub(crate) fn file_receipt(
+    binding: &PhysicalFileWriteBinding, metrics: &WriteMetrics, size: u64,
+    major: u16, minor: u16, digest: &[u8; 32],
+) -> Result<PhysicalFileReceipt, String> {
+    if metrics.rows == 0 || metrics.null_counts.len() != binding.columns.len() {
+        return Err("Physical receipt requires nonempty rows and complete column observations".into());
+    }
+    let minimum = binding.files[0]
+        .restored_max_sequence
+        .checked_add(1)
+        .ok_or("Sequence overflow")?;
+    let maximum = minimum
+        .checked_add(i64::try_from(metrics.rows - 1).map_err(|_| "Sequence overflow")?)
+        .ok_or("Sequence overflow")?;
+    let columns = binding
+        .columns
+        .iter()
+        .zip(&metrics.null_counts)
+        .map(|(column, count)| PhysicalColumnStatistics {
+            field_id: column.field_id,
+            column_name: column.name.clone(),
+            null_count: Some(*count),
+            collection_policy: "SDK_DISABLED".into(),
+            ..Default::default()
+        })
+        .collect();
+    let receipt = PhysicalFileReceipt {
+        allocation: Some(binding.files[0].clone()),
+        size_bytes: size,
+        physical_rows: metrics.rows,
+        schema_id: binding.schema_id,
+        file_format: binding.file_format,
+        encoding_major: major as u32,
+        encoding_minor: minor as u32,
+        object_checksum: Some(checksum(digest)),
+        min_sequence: minimum,
+        max_sequence: maximum,
+        columns,
+        ..Default::default()
+    };
+    Ok(receipt)
+}
+
+pub(crate) fn fragment(binding: &PhysicalFileWriteBinding, attempt: &TaskAttemptId, metrics: &WriteMetrics, files: Vec<PhysicalFileReceipt>) -> PhysicalFileWriteFragment {
+    PhysicalFileWriteFragment {
+        contract_version: 1,
+        write_id: binding.write_id.clone(),
+        generation: binding.generation.clone(),
+        task_attempt: Some(attempt.clone()),
+        physical_schema_checksum: binding.physical_schema_checksum.clone(),
+        files,
+        input_rows: metrics.rows,
+        input_bytes: metrics.input_bytes,
+    }
 }

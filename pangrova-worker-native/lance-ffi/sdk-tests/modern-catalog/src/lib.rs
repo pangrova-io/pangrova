@@ -38,6 +38,9 @@ mod physical_write_metrics;
 #[path = "../../../src/physical_write_plan.rs"]
 mod physical_write_plan;
 #[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[path = "../../../src/modern_physical_write.rs"]
+mod modern_physical_write;
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
 #[path = "../../../src/write_identity.rs"]
 mod write_identity;
 #[cfg(feature = "staged-writer")]
