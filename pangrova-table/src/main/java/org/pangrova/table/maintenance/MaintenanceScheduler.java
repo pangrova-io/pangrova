@@ -42,6 +42,8 @@ import java.util.concurrent.TimeUnit;
 public class MaintenanceScheduler implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(MaintenanceScheduler.class);
+    private static final Comparator<MaintenanceTask> READY_ORDER = Comparator
+            .comparing(MaintenanceTask::priority).thenComparing(MaintenanceTask::createdAt);
 
     private final TableMaintenance maintenance;
     private final MaintenanceConfig config;
@@ -137,7 +139,11 @@ public class MaintenanceScheduler implements AutoCloseable {
                 break;
             }
             synchronized (lock) {
-                MaintenanceTask task = taskQueue.poll();
+                if (!running) {
+                    concurrencyLimiter.release();
+                    break;
+                }
+                MaintenanceTask task = pollReadyTaskUnsafe();
                 if (task == null) {
                     concurrencyLimiter.release();
                     break;
@@ -192,10 +198,12 @@ public class MaintenanceScheduler implements AutoCloseable {
 
     @Override
     public void close() {
-        running = false;
+        synchronized (lock) {
+            running = false;
+            taskExecutor.shutdown();
+        }
         stopPeriodicScan();
         scanScheduler.shutdownNow();
-        taskExecutor.shutdown();
     }
 
     /**
@@ -243,8 +251,28 @@ public class MaintenanceScheduler implements AutoCloseable {
         return last == null || Instant.now().isAfter(last.plus(interval));
     }
 
+    /** Must be called under {@code lock}. A queued table must not occupy two execution slots. */
+    private MaintenanceTask pollReadyTaskUnsafe() {
+        var next = taskQueue.stream()
+                .filter(task -> !isInFlightUnsafe(task.tableName()))
+                .min(READY_ORDER).orElse(null);
+        if (next != null) taskQueue.remove(next);
+        return next;
+    }
+
     /** Must be called under {@code lock}. */
     private void enqueueWithBackpressureUnsafe(MaintenanceTask task) {
+        var pending = taskQueue.stream()
+                .filter(existing -> sameWork(existing, task))
+                .findFirst().orElse(null);
+        if (pending != null) {
+            // THRESHOLD and INTERVAL both ask for compaction. Promote urgency, preserving queue age.
+            if (task.priority().compareTo(pending.priority()) < 0) {
+                taskQueue.remove(pending);
+                taskQueue.offer(new MaintenanceTask(task.tableName(), task.priority(), pending.createdAt()));
+            }
+            return;
+        }
         if (taskQueue.size() < config.taskQueueCapacity()) {
             taskQueue.offer(task);
             return;
@@ -252,10 +280,17 @@ public class MaintenanceScheduler implements AutoCloseable {
         replaceLowestPriority(task);
     }
 
+    private static boolean sameWork(MaintenanceTask first, MaintenanceTask second) {
+        // A periodic policy cycle is not interchangeable with write-triggered compaction.
+        return first.tableName().equals(second.tableName())
+                && ((first.priority() == TriggerPriority.SCHEDULED_SCAN)
+                        == (second.priority() == TriggerPriority.SCHEDULED_SCAN));
+    }
+
     /** Must be called under {@code lock}. */
     private void replaceLowestPriority(MaintenanceTask newTask) {
         MaintenanceTask lowest = taskQueue.stream()
-            .max(Comparator.comparingInt(t -> t.priority().ordinal()))
+            .max(READY_ORDER)
             .orElse(null);
         if (lowest != null && newTask.priority().ordinal() < lowest.priority().ordinal()) {
             taskQueue.remove(lowest);
@@ -273,6 +308,7 @@ public class MaintenanceScheduler implements AutoCloseable {
         // The future returned by the SPI must be cancelled on timeout; a derived
         // future does not propagate cancellation upstream, so track it separately.
         CompletableFuture<?> issued = null;
+        boolean completed = false;
         try {
             // A write-triggered task is a compaction of the data just written. Only
             // the periodic scan visits the full retention policy, so expiry and
@@ -291,6 +327,7 @@ public class MaintenanceScheduler implements AutoCloseable {
             ScheduledMaintenanceOutcome outcome = awaited
                 .orTimeout(config.taskTimeout().toMillis(), TimeUnit.MILLISECONDS)
                 .join();
+            completed = true;
             if (outcome == ScheduledMaintenanceOutcome.COMPACTION_COMPLETED) {
                 synchronized (lock) {
                     lastCompactionTime.put(task.tableName(), Instant.now());
@@ -316,6 +353,9 @@ public class MaintenanceScheduler implements AutoCloseable {
                 inFlightTasks.remove(task.tableName());
             }
             concurrencyLimiter.release();
+            // A normal SPI outcome frees the scheduling slot. Pick another ready table immediately,
+            // rather than idling until the next write trigger or periodic catalog scan.
+            if (completed) processTaskQueue();
         }
     }
 
