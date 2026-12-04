@@ -73,7 +73,7 @@ class IcebergCompactionEvolutionTest {
                     if (task.file().specId() == previousSpec) compacted.add(task.file());
                 }
             }
-            assertThat(compacted).hasSize(summary.filesProduced() - 1);
+            assertThat((long) compacted.size()).isEqualTo(summary.filesProduced() - 1);
             assertThat(compacted).hasSizeGreaterThan(1);
             assertThat(compacted.stream().mapToLong(DataFile::recordCount).sum()).isEqualTo(ROWS);
             for (DataFile file : compacted) {

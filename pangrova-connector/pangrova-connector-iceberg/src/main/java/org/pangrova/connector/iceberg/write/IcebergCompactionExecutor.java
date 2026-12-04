@@ -287,7 +287,7 @@ public final class IcebergCompactionExecutor {
                     }
                 }
                 for (FileScanTask task : group.fileScanTasks()) {
-                    totalBytesRewritten += task.file().fileSizeInBytes();
+                    totalBytesRewritten = Math.addExact(totalBytesRewritten, task.file().fileSizeInBytes());
                 }
             }
         } catch (IOException e) {
@@ -302,8 +302,8 @@ public final class IcebergCompactionExecutor {
 
         long totalBytesProduced = newDataFiles.stream()
                 .mapToLong(DataFile::fileSizeInBytes)
-                .sum();
-        long bytesSaved = totalBytesRewritten - totalBytesProduced;
+                .reduce(0L, Math::addExact);
+        long bytesSaved = Math.subtractExact(totalBytesRewritten, totalBytesProduced);
 
         LOG.info("event=compact_done table={} groups={} targetFileSizeBytes={} filesCompacted={} filesProduced={} "
                         + "bytesRewritten={} bytesSaved={} deleteFilesRemoved={}",
@@ -569,10 +569,10 @@ public final class IcebergCompactionExecutor {
      * @param deleteFilesRemoved number of delete files (DVs + position deletes) removed
      */
     public record CompactionSummary(
-            int filesCompacted,
-            int filesProduced,
+            long filesCompacted,
+            long filesProduced,
             long bytesRewritten,
             long bytesSaved,
-            int deleteFilesRemoved
+            long deleteFilesRemoved
     ) {}
 }

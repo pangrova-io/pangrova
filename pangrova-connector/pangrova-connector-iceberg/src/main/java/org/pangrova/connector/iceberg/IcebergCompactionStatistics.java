@@ -16,7 +16,7 @@ final class IcebergCompactionStatistics {
 
     private final Map<String, FileMeasure> original = new HashMap<>();
     private final Set<String> candidate = new HashSet<>();
-    private int filesProduced;
+    private long filesProduced;
     private long bytesProduced;
 
     void original(ContentFile<?> file) {
@@ -40,21 +40,21 @@ final class IcebergCompactionStatistics {
             if (observed.content() != FileContent.DATA) {
                 throw new IllegalStateException("Compaction cannot introduce new delete files");
             }
-            filesProduced = Math.addExact(filesProduced, 1);
+            filesProduced = Math.addExact(filesProduced, 1L);
             bytesProduced = Math.addExact(bytesProduced, observed.bytes());
         }
     }
 
     CompactionSummary summary() {
-        int filesCompacted = 0;
-        int deleteFilesRemoved = 0;
+        long filesCompacted = 0;
+        long deleteFilesRemoved = 0;
         long bytesRewritten = 0;
         for (var measure : original.values()) {
             if (measure.content() == FileContent.DATA) {
-                filesCompacted = Math.addExact(filesCompacted, 1);
+                filesCompacted = Math.addExact(filesCompacted, 1L);
                 bytesRewritten = Math.addExact(bytesRewritten, measure.bytes());
             } else {
-                deleteFilesRemoved = Math.addExact(deleteFilesRemoved, 1);
+                deleteFilesRemoved = Math.addExact(deleteFilesRemoved, 1L);
             }
         }
         if (filesCompacted == 0) {
