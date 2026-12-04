@@ -225,7 +225,7 @@ class PaimonStagedFileIOTest {
         var parent = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(), previous);
         var journal = new PaimonSharedObjectFileIOTest.StageJournal();
         var capture = new Capture();
-        var closure = new PaimonAppendManifestClosure.Budget(16_000_000, 32, 200, 200, 200_000);
+        var closure = new PaimonManifestClosure.Budget(16_000_000, 32, 200, 200, 200_000);
         try (var staged = PaimonSharedObjectFileIO.staging(planned, parent, members, journal, location,
                 new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
                 scratch, 16 * 1024 * 1024, 128 * 1024 * 1024)) {

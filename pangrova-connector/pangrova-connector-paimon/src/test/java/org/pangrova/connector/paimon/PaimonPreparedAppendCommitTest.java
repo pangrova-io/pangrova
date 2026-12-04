@@ -50,7 +50,7 @@ class PaimonPreparedAppendCommitTest {
             var table = PaimonAppendManifestClosureTest.table(local);
             var parent = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", "s3://bucket/root/events",
                     "journaled-sdk-writer", UUID.randomUUID(), 0);
-            var budget = new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+            var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
             var plan = new PaimonPreparedAppendCommit.Plan(parent, null, PaimonTableIdentity.schemaFingerprint(table.schema()),
                     Sha256Digests.sha256Hex("original-authorized-execution"), budget);
             var journal = new Journal();
@@ -144,7 +144,7 @@ class PaimonPreparedAppendCommitTest {
             var table = PaimonAppendManifestClosureTest.table(local);
             var parent = new PaimonSnapshotCommitPolicy.Head(UUID.randomUUID(), "main", "s3://bucket/root/events",
                     "journaled-sdk-writer", UUID.randomUUID(), 0);
-            var budget = new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+            var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
             var plan = new PaimonPreparedAppendCommit.Plan(parent, null, PaimonTableIdentity.schemaFingerprint(table.schema()),
                     Sha256Digests.sha256Hex("borrowed-sdk-owner"), budget);
             var journal = new Journal();
@@ -228,7 +228,7 @@ class PaimonPreparedAppendCommitTest {
     }
 
     private static void verifySecondGeneration(FileStoreTable table, LocalFileIO io, FileSystemCatalog local,
-            PaimonSnapshotCommitPolicy.Head genesis, PaimonAppendManifestClosure.Budget budget,
+            PaimonSnapshotCommitPolicy.Head genesis, PaimonManifestClosure.Budget budget,
             PaimonPreparedAppendCommit.Plan first, Journal journal) throws Exception {
         var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "installed", 1),
                 "tenant", genesis.tableId(), "main", "db", "events", genesis.scope(), 0, first.schemaFingerprint());

@@ -182,7 +182,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink {
                     throw failure;
                 }
                 var proven = PaimonRetainedSchema.open(head, allocation.root().schemaFingerprint(),
-                        selected.load().orElseThrow(), historical, PaimonAppendManifestClosure.Budget.maximum());
+                        selected.load().orElseThrow(), historical, PaimonManifestClosure.Budget.maximum());
                 if (!seed.json().equals(org.apache.paimon.utils.JsonSerdeUtil.toJson(proven.schema()))) {
                     throw new IllegalArgumentException(
                             "Paimon Worker original parent schema differs from enrolled seed");

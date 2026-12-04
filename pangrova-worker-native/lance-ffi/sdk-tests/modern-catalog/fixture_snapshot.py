@@ -5,7 +5,7 @@ from fixture_receipt import receipt
 
 def snapshot_entry(root: Path, label: str, dataset, directory: Path, columns: list[str], *,
                    expected_deletion: bool = False, selected_fragments: set[int] | None = None,
-                   include_lineage: bool = True) -> dict:
+                   include_lineage: bool = True, include_rows: bool = True) -> dict:
     base_paths = dataset.base_paths()
     bases = [{"id": base_id, "root": Path(base.path).resolve().relative_to(root).as_posix(),
               "is_dataset_root": base.is_dataset_root} for base_id, base in sorted(base_paths.items())]
@@ -48,7 +48,9 @@ def snapshot_entry(root: Path, label: str, dataset, directory: Path, columns: li
                           "overlays": bool(metadata.overlays), "spilled": placement, "files": files})
     assert any(fragment["deleted"] for fragment in fragments) == expected_deletion
     oracle_columns = columns + (["_row_created_at_version", "_row_last_updated_at_version"] if include_lineage else [])
-    if selected_fragments is None:
+    if not include_rows:
+        rows = []  # Large partition oracles are streamed separately.
+    elif selected_fragments is None:
         rows = dataset.to_table(columns=oracle_columns, with_row_id=include_lineage,
                                 with_row_address=True).to_pylist()
     else:

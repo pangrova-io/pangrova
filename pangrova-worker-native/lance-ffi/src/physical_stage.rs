@@ -2,6 +2,12 @@
 use std::fmt::{Display, Formatter};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(pangrova_sdk_local_stage_output)]
+use std::{
+    fs::OpenOptions,
+    io::{self, Write},
+    sync::Mutex,
+};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -26,6 +32,8 @@ pub(crate) struct FileStage {
     opened: Arc<AtomicBool>,
     object: Path,
     limit: u64,
+    #[cfg(pangrova_sdk_local_stage_output)]
+    local_digest: Arc<Mutex<Option<[u8; 32]>>>,
 }
 
 impl FileStage {
@@ -62,6 +70,8 @@ impl FileStage {
             opened: Arc::new(AtomicBool::new(false)),
             object,
             limit: spill_bytes,
+            #[cfg(pangrova_sdk_local_stage_output)]
+            local_digest: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -78,21 +88,91 @@ impl FileStage {
         &self.object
     }
 
-    /// Read directly into the caller's real accounted payload allocation, without a file-sized Vec.
+    /// Open the same private stage through one explicitly owned local sink.
+    /// It shares the existing write-before ledger and single-open ownership
+    /// with both SDK ObjectStore representations.
+    #[cfg(pangrova_sdk_local_stage_output)]
+    pub(crate) fn open_local_output(&self) -> io::Result<LocalStageOutput> {
+        if self.opened.swap(true, Ordering::AcqRel) {
+            return Err(io::Error::other("Physical stage may only be written once"));
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.file)?;
+        Ok(LocalStageOutput {
+            file: Some(file),
+            quota: self.quota.clone(),
+            position: 0,
+            failed: false,
+            hasher: Sha256::new(),
+            closed_digest: Arc::clone(&self.local_digest),
+        })
+    }
+
+    /// One-pass digest of bytes actually completed by the local writer. It is
+    /// not the later provider's exact object receipt or publication evidence.
+    #[cfg(pangrova_sdk_local_stage_output)]
+    pub(crate) fn closed_local_digest(&self) -> io::Result<[u8; 32]> {
+        let digest = *self.local_digest
+            .lock()
+            .map_err(|_| io::Error::other("Physical local stage digest is unavailable"))?;
+        digest.ok_or_else(|| io::Error::other("Physical local stage has no closed content digest"))
+    }
+
+    /// Open one existing private file. Callers supply the actual transfer buffer;
+    /// neither the reader nor checksum validation allocates a file-sized payload.
+    fn transfer(&self) -> std::result::Result<StageTransfer, String> {
+        let expected = self.size()?;
+        let input = File::open(&self.file).map_err(|error| error.to_string())?;
+        Ok(StageTransfer {
+            input,
+            remaining: expected,
+            digest: Sha256::new(),
+        })
+    }
+
+    /// Legacy single-PUT destination already owns the entire Native payload.
+    /// Fill its final storage directly and digest while the bytes are hot.
     pub(crate) fn load(&self, output: &mut [u8]) -> std::result::Result<[u8; 32], String> {
-        let size = self.size()?;
-        if output.len() as u64 != size {
+        let mut transfer = self.transfer()?;
+        if output.len() as u64 != transfer.remaining {
             return Err("Payload allocation differs from closed file size".into());
         }
-        let mut input = File::open(&self.file).map_err(|error| error.to_string())?;
-        input
-            .read_exact(output)
-            .map_err(|error| error.to_string())?;
-        let mut tail = [0u8; 1];
-        if input.read(&mut tail).map_err(|error| error.to_string())? != 0 {
-            return Err("Closed staged file changed while loading payload".into());
+        for chunk in output.chunks_mut(TRANSFER_CHUNK) {
+            transfer.read_chunk(chunk)?;
         }
-        Ok(Sha256::digest(output).into())
+        transfer.finish()
+    }
+
+    /// Feed an already-owned unpublished destination, with a caller-supplied
+    /// buffer and synchronous backpressure. This operation does not select a
+    /// provider or path, close/publish the sink, or mint an object receipt.
+    #[cfg(pangrova_sdk_local_stage_output)]
+    pub(crate) fn transfer_into(
+        &self,
+        sink: &mut impl Write,
+        scratch: &mut [u8],
+    ) -> std::result::Result<(), String> {
+        if scratch.is_empty() {
+            return Err("Closed stage transfer requires a nonempty scratch buffer".into());
+        }
+        let expected = self
+            .closed_local_digest()
+            .map_err(|error| error.to_string())?;
+        let mut transfer = self.transfer()?;
+        while transfer.remaining != 0 {
+            let len = transfer.remaining
+                .min(TRANSFER_CHUNK as u64)
+                .min(scratch.len() as u64) as usize;
+            let chunk = &mut scratch[..len];
+            transfer.read_chunk(chunk)?;
+            sink.write_all(chunk).map_err(|error| error.to_string())?;
+        }
+        if transfer.finish()? != expected {
+            return Err("Transferred stage differs from its closed content digest".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn size(&self) -> std::result::Result<u64, String> {
@@ -133,6 +213,34 @@ impl FileStage {
     }
 }
 
+// Per-call transfer bound, independent of encoded file length.
+const TRANSFER_CHUNK: usize = 64 * 1024;
+
+struct StageTransfer {
+    input: File,
+    remaining: u64,
+    digest: Sha256,
+}
+impl StageTransfer {
+    fn read_chunk(&mut self, output: &mut [u8]) -> std::result::Result<(), String> {
+        let remaining = self.remaining
+            .checked_sub(output.len() as u64)
+            .ok_or("Stage transfer exceeds the sealed encoding length")?;
+        self.input.read_exact(output).map_err(|error| error.to_string())?;
+        self.digest.update(&*output);
+        self.remaining = remaining;
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::result::Result<[u8; 32], String> {
+        let mut tail = [0; 1];
+        if self.remaining != 0 || self.input.read(&mut tail).map_err(|error| error.to_string())? != 0 {
+            return Err("Closed staged file changed while transferring bytes".into());
+        }
+        Ok(self.digest.finalize().into())
+    }
+}
+
 impl Drop for FileStage {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.directory) {
@@ -140,6 +248,80 @@ impl Drop for FileStage {
                 eprintln!("Physical file staging cleanup failed: {error}");
             }
         }
+    }
+}
+
+/// Local spill output whose writes complete on the calling staging thread.
+/// No multipart upload, detached operation or second allocation is created.
+#[cfg(pangrova_sdk_local_stage_output)]
+pub(crate) struct LocalStageOutput {
+    file: Option<File>,
+    quota: Arc<Quota>,
+    position: u64,
+    failed: bool,
+    hasher: Sha256,
+    closed_digest: Arc<Mutex<Option<[u8; 32]>>>,
+}
+
+#[cfg(pangrova_sdk_local_stage_output)]
+impl LocalStageOutput {
+    pub(crate) fn position(&self) -> u64 {
+        self.position
+    }
+
+    pub(crate) fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.failed {
+            return Err(io::Error::other("Physical local stage is closed or failed"));
+        }
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("Physical local stage is closed"))?;
+        self.failed = true;
+        let next = self
+            .position
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("Physical stage position overflow"))?;
+        // Reserve before any bytes are written. A partial I/O failure retains
+        // its conservative allocation, and this terminal sink cannot resume.
+        self.quota.reserve(bytes.len()).map_err(io::Error::other)?;
+        file.write_all(bytes)?;
+        self.hasher.update(bytes);
+        self.position = next;
+        self.failed = false;
+        Ok(bytes.len())
+    }
+
+    pub(crate) fn flush(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("Physical local stage has failed"));
+        }
+        if let Some(file) = self.file.as_mut() {
+            self.failed = true;
+            file.flush()?;
+            self.failed = false;
+        }
+        Ok(())
+    }
+
+    /// Idempotent successful local closure, not a remote publication receipt.
+    pub(crate) fn finish(&mut self) -> io::Result<u64> {
+        self.flush()?;
+        if let Some(file) = self.file.as_ref() {
+            self.failed = true;
+            if file.metadata()?.len() != self.position {
+                return Err(io::Error::other(
+                    "Physical local stage size differs from closed output",
+                ));
+            }
+            self.file.take();
+            let digest: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
+            *self.closed_digest.lock().map_err(|_| {
+                io::Error::other("Physical local stage digest could not be closed")
+            })? = Some(digest);
+            self.failed = false;
+        }
+        Ok(self.position)
     }
 }
 
@@ -221,7 +403,11 @@ impl BoundedStore {
             quota: self.quota.clone(),
         }))
     }
-    pub(crate) async fn get_bounded(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
+    pub(crate) async fn get_bounded(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> Result<GetResult> {
         self.require(location)?;
         self.inner.get_opts(location, options).await
     }

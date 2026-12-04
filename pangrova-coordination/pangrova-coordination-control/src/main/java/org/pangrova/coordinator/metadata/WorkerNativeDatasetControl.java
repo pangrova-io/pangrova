@@ -8,6 +8,9 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceWinnerChecksums;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
@@ -23,6 +26,8 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
 import org.pangrova.protocol.v2.DatasetScanPartitionsRequest;
+import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintResult;
 import org.pangrova.protocol.v2.DistributedWriteFragment;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -50,6 +55,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -73,7 +79,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
-public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane {
+public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
@@ -168,6 +174,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Dependencies dependencies;
     private final NativeDatasetControlClient client;
     private final SourcePublicationOperations sourceOperations;
+    private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
@@ -175,6 +182,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.sourceOperations = new SourcePublicationOperations(sourceCatalog);
+        this.readReceiptAuthority = sourceCatalog instanceof SourceExactClosureAuthority exact
+                ? Optional.of(exact) : Optional.empty();
         this.client = Objects.requireNonNull(client);
     }
 
@@ -221,6 +230,41 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var response = client.call(endpoint(), command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,
                 request.build()), deadline);
         return NativeDatasetScanPages.decode(response, binding, snapshot, afterPartitionId, pageSize);
+    }
+
+    /** Plan against the original manifest alone; hydrate only the actual SDK-selected members. */
+    @Override public ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection) {
+        var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
+                partition.getPhysicalRows(), List.of());
+        var original = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
+        long deadline = deadline();
+        var request = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(catalogBinding())
+                .setSecurity(security(session)).setManifestPartition(original)
+                .addAllPhysicalProjection(physicalProjection).setDeadlineEpochMs(deadline)
+                .setMetadataBudgetBytes(NativeDatasetReadPlanCodec.MAX_METADATA_BYTES).build();
+        NativeDatasetReadPlanCodec.requireRequest(request);
+        var planned = client.call(endpoint(), command(
+                RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request), deadline);
+        var selected = NativeDatasetReadPlanCodec.decode(request, planned);
+        var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
+        NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
+        return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());
+    }
+
+    /** Private metadata port; no Native task or public reader is issued here. */
+    @Override public Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            Requirements requirements) {
+        if (!security(session).getTenantId().equals(snapshot.tenant())) {
+            throw new SecurityException("Read receipt membership tenant differs");
+        }
+        // Reuse the exact same catalog deployment codec as scanPartitions.
+        org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding());
+        var required = requirements.required(snapshot);
+        var selected = readReceiptAuthority.orElseThrow(() ->
+                new IllegalStateException("Original source receipt authority is not available"))
+                .selectAcceptedExactMembers(snapshot, required);
+        return new Hydrated(snapshot, requirements, selected);
     }
 
     @Override public void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation) {

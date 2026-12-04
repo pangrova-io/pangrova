@@ -329,15 +329,7 @@ public final class JdbcPaimonCatalogAuthority {
                     || proposal.parentSnapshot() != plan.parentSnapshot()) {
                 throw new IllegalStateException("Paimon original append has not been accepted");
             }
-            try (var read = c.prepareStatement("SELECT reference_revision,snapshot_id FROM paimon_catalog_publications "
-                    + "WHERE fingerprint=?")) {
-                read.setString(1, plan.fingerprint());
-                try (var row = read.executeQuery()) {
-                    if (!row.next()) throw new IllegalStateException("Paimon accepted publication is missing");
-                    return JdbcPaimonAcceptedRequests.requirePublication(c, plan.root(),
-                            row.getObject("reference_revision", UUID.class), row.getLong("snapshot_id"));
-                }
-            }
+            return JdbcPaimonCatalogPublications.requireAccepted(c, plan);
         });
     }
 
@@ -393,7 +385,7 @@ public final class JdbcPaimonCatalogAuthority {
             boolean current) throws SQLException {
         if (!prepared(connection, p)) throw new IllegalStateException("No authoritative Paimon prepare");
         var proof = committed(p);
-        if (accepted(connection, p)) {
+        if (JdbcPaimonCatalogPublications.accepted(connection, p)) {
             if (!proof.equals(intent.publication()) || intent.state() != WriteCommitState.COMMITTED) {
                 throw new IllegalStateException("Catalog and journal disagree on Paimon publication");
             }
@@ -401,29 +393,7 @@ public final class JdbcPaimonCatalogAuthority {
         }
         if (!current && intent.state() == WriteCommitState.PENDING && intent.publication() == null) return false;
         requireWritable(intent, current);
-        UUID next = UUID.randomUUID();
-        try (var insert = connection.prepareStatement("INSERT INTO paimon_catalog_publications "
-                + "(fingerprint,table_uuid,branch,parent_revision,parent_snapshot,reference_revision,snapshot_id) "
-                + "VALUES(?,?,?,?,?,?,?)"); var head = connection.prepareStatement("UPDATE paimon_catalog_heads "
-                    + "SET reference_revision=?,accepted_revision=?,snapshot_id=? WHERE table_uuid=? AND branch=? "
-                    + "AND reference_revision=? AND snapshot_id=?")) {
-            insert.setString(1, p.fingerprint());
-            insert.setObject(2, p.tableUuid());
-            insert.setString(3, p.branch());
-            insert.setObject(4, p.parentRevision());
-            insert.setLong(5, p.parentSnapshot());
-            insert.setObject(6, next);
-            insert.setLong(7, proof.publishedVersion());
-            insert.executeUpdate();
-            head.setObject(1, next);
-            head.setObject(2, next);
-            head.setLong(3, proof.publishedVersion());
-            head.setObject(4, p.tableUuid());
-            head.setString(5, p.branch());
-            head.setObject(6, p.parentRevision());
-            head.setLong(7, p.parentSnapshot());
-            if (head.executeUpdate() != 1) throw new IllegalStateException("Stale Paimon catalog head");
-        }
+        JdbcPaimonCatalogPublications.insertSuccessor(connection, p, proof.publishedVersion());
         JdbcWriteCommitJournal.commitPublication(connection, intent, proof);
         return true;
     }
@@ -431,7 +401,9 @@ public final class JdbcPaimonCatalogAuthority {
     /** Same authority and CAS lock as publish; an exclusive, prepared, never-accepted claim may be aborted. */
     public void abort(ExecutionAnchor owner, PaimonCatalogProposal p) {
         transact(owner, p, (connection, intent, current) -> {
-            if (accepted(connection, p)) throw new IllegalStateException("Cannot abort a published Paimon snapshot");
+            if (JdbcPaimonCatalogPublications.accepted(connection, p)) {
+                throw new IllegalStateException("Cannot abort a published Paimon snapshot");
+            }
             if (!prepared(connection, p)) throw new IllegalStateException("No authoritative Paimon prepare");
             JdbcWriteCommitJournal.abortIntent(connection, intent);
         });
@@ -642,7 +614,7 @@ public final class JdbcPaimonCatalogAuthority {
         if (intent.state() == WriteCommitState.ABORTED) throw new IllegalStateException("Aborted Paimon write");
         requireIntent(owner, proposal, intent);
         lockHead(connection, proposal, intent);
-        boolean published = accepted(connection, proposal);
+        boolean published = JdbcPaimonCatalogPublications.accepted(connection, proposal);
         if (published != (intent.state() == WriteCommitState.COMMITTED)
                 || !Objects.equals(intent.publication(), published ? committed(proposal) : null)) {
             throw new IllegalStateException("Catalog and journal disagree on Paimon replay");
@@ -743,15 +715,6 @@ public final class JdbcPaimonCatalogAuthority {
                     throw new IllegalStateException("Paimon durable prepare differs from this replay");
                 }
                 return true;
-            }
-        }
-    }
-
-    private static boolean accepted(Connection c, PaimonCatalogProposal p) throws SQLException {
-        try (var read = c.prepareStatement("SELECT 1 FROM paimon_catalog_publications WHERE fingerprint=?")) {
-            read.setString(1, p.fingerprint());
-            try (var row = read.executeQuery()) {
-                return row.next();
             }
         }
     }

@@ -1,0 +1,123 @@
+package org.pangrova.coordinator.feature;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import io.substrait.proto.Expression;
+import io.substrait.proto.FetchRel;
+import io.substrait.proto.FilterRel;
+import io.substrait.proto.FunctionArgument;
+import io.substrait.proto.Plan;
+import io.substrait.proto.Rel;
+import io.substrait.proto.SortField;
+import io.substrait.proto.SortRel;
+import io.substrait.proto.Type;
+import io.substrait.proto.SimpleExtensionDeclaration;
+import io.substrait.proto.SimpleExtensionURN;
+import java.util.List;
+import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
+import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
+import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
+import org.pangrova.protocol.v2.FunctionKind;
+
+/**
+ * A bounded, sparse keyset page over exactly one physical object. The trusted caller must independently
+ * prove immutable object membership and a unique Native locator. No admission or cursor is created here.
+ */
+final class PhysicalLocatorPagePlan {
+    static final int MAX_PAGE_ROWS = 4096;
+    static final long BEFORE_FIRST = -1;
+    private static final String COMPARISON = FunctionBindingDeclarations.canonicalUrn(
+            FunctionKind.FUNCTION_KIND_SCALAR, "comparison", "gt");
+    private static final String SIGNATURE = "gt:i64_i64";
+    private static final int MAX_ANCHOR = 1_000_000;
+
+    private final Plan template;
+    private final int comparisonAnchor;
+
+    PhysicalLocatorPagePlan(byte[] protectedBytes, List<String> source) {
+        try {
+            var augmented = PhysicalRowLocatorPlanAugmenter.prepend(protectedBytes, source);
+            var builder = SubstraitPlanCodec.parse(augmented).toBuilder();
+            comparisonAnchor = registerComparison(builder);
+            template = builder.build();
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Augmented locator plan is invalid", failure);
+        }
+    }
+
+    /** Compile once per reopened exact plan. Variable page bounds do not require reparsing the protected plan. */
+    static PhysicalLocatorPagePlan forRelation(AuthorizedRelation relation) {
+        if (!relation.splitIndependent() || relation.sources().size() != 1
+                || relation.stageGraph().stages().size() != 1 || !relation.stageGraph().transfers().isEmpty()) {
+            throw new IllegalArgumentException("Locator page requires a deterministic one-source projection/filter");
+        }
+        var source = relation.sources().get(0);
+        return new PhysicalLocatorPagePlan(relation.planBytes(),
+                List.of(source.catalogName(), source.schemaName(), source.tableName()));
+    }
+
+    byte[] page(long afterExclusive, int maxRows) {
+        if (afterExclusive < BEFORE_FIRST || maxRows <= 0 || maxRows > MAX_PAGE_ROWS) {
+            throw new IllegalArgumentException("Physical locator page bounds are invalid");
+        }
+        var root = template.getRelations(0).getRoot();
+        var key = SubstraitRelationLayout.rootFieldReference(0);
+        var after = Expression.newBuilder().setScalarFunction(Expression.ScalarFunction.newBuilder()
+                .setFunctionReference(comparisonAnchor)
+                .setOutputType(Type.newBuilder().setBool(Type.Boolean.newBuilder()
+                        .setNullability(Type.Nullability.NULLABILITY_REQUIRED)))
+                .addArguments(FunctionArgument.newBuilder().setValue(key))
+                .addArguments(FunctionArgument.newBuilder().setValue(literal(afterExclusive))));
+        var filter = Rel.newBuilder().setFilter(FilterRel.newBuilder()
+                .setInput(root.getInput()).setCondition(after));
+        var sort = Rel.newBuilder().setSort(SortRel.newBuilder().setInput(filter)
+                .addSorts(SortField.newBuilder().setExpr(key)
+                        .setDirection(SortField.SortDirection.SORT_DIRECTION_ASC_NULLS_LAST)));
+        // The current Native converter lowers Fetch(Sort(...)) into local partial/final TopN.
+        // Output is bounded by a per-page keyset and retains sparse physical positions, not an OFFSET.
+        var fetch = Rel.newBuilder().setFetch(FetchRel.newBuilder().setInput(sort)
+                .setOffsetExpr(literal(0)).setCountExpr(literal(maxRows)));
+        var pageRoot = root.toBuilder().setInput(fetch);
+        return template.toBuilder().setRelations(0, template.getRelations(0).toBuilder().setRoot(pageRoot))
+                .build().toByteArray();
+    }
+
+    private static Expression literal(long value) {
+        return Expression.newBuilder().setLiteral(Expression.Literal.newBuilder().setI64(value)).build();
+    }
+
+    private static int registerComparison(Plan.Builder plan) {
+        int urn = -1;
+        int nextUrn = 0;
+        for (var entry : plan.getExtensionUrnsList()) {
+            int anchor = entry.getExtensionUrnAnchor();
+            nextUrn = Math.max(nextUrn, next(anchor));
+            if (COMPARISON.equals(entry.getUrn())) urn = anchor;
+        }
+        if (urn < 0) {
+            urn = nextUrn;
+            plan.addExtensionUrns(SimpleExtensionURN.newBuilder().setExtensionUrnAnchor(urn).setUrn(COMPARISON));
+        }
+        int nextFunction = 0;
+        for (var entry : plan.getExtensionsList()) {
+            if (!entry.hasExtensionFunction()) continue;
+            var function = entry.getExtensionFunction();
+            nextFunction = Math.max(nextFunction, next(function.getFunctionAnchor()));
+            if (function.getExtensionUrnReference() == urn && SIGNATURE.equals(function.getName())) {
+                return function.getFunctionAnchor();
+            }
+        }
+        plan.addExtensions(SimpleExtensionDeclaration.newBuilder().setExtensionFunction(
+                SimpleExtensionDeclaration.ExtensionFunction.newBuilder().setExtensionUrnReference(urn)
+                        .setFunctionAnchor(nextFunction).setName(SIGNATURE)));
+        return nextFunction;
+    }
+
+    private static int next(int anchor) {
+        if (anchor < 0 || anchor >= MAX_ANCHOR) {
+            throw new IllegalArgumentException("Locator page plan exceeds extension anchor budget");
+        }
+        return anchor + 1;
+    }
+}

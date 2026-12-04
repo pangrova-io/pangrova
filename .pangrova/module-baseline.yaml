@@ -530,6 +530,7 @@ artifacts:
       - org.pangrova.connector.api.cache
       - org.pangrova.connector.api.clustering
       - org.pangrova.connector.api.commit
+      - org.pangrova.connector.api.compaction
       - org.pangrova.connector.api.constants
       - org.pangrova.connector.api.data
       - org.pangrova.connector.api.enums
@@ -564,6 +565,7 @@ artifacts:
       - org.pangrova.connector.api.cache
       - org.pangrova.connector.api.clustering
       - org.pangrova.connector.api.commit
+      - org.pangrova.connector.api.compaction
       - org.pangrova.connector.api.constants
       - org.pangrova.connector.api.data
       - org.pangrova.connector.api.enums

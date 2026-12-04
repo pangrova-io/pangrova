@@ -131,8 +131,8 @@ final class PaimonWriteStage {
 
     private void add(String uri, PaimonRetainedObjects.Member member) {
         long used = uri.getBytes(StandardCharsets.UTF_8).length + member.identityBytes();
-        if (used > PaimonAppendManifestClosure.Budget.MAX_PATH_BYTES - identityBytes
-                || exact.size() >= PaimonAppendManifestClosure.Budget.MAX_OBJECTS
+        if (used > PaimonManifestClosure.Budget.MAX_PATH_BYTES - identityBytes
+                || exact.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
                 || exact.putIfAbsent(uri, member) != null) {
             throw new IllegalStateException("Paimon staged append exceeds its retained object inventory");
         }

@@ -17,6 +17,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -66,6 +67,7 @@ import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.domain.Schedule;
+import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.ScheduleSettlement;
 import org.pangrova.materialization.api.enums.ScheduleState;
 import org.pangrova.materialization.api.port.SchedulingPauseCommand;
@@ -185,6 +187,134 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     @Test
+    void successiveScheduledPublicationsKeepTheOriginalCadenceAcrossRepositories() throws Exception {
+        verifySuccessiveScheduledPublications(MigratedPostgres.create());
+    }
+
+    static void verifySuccessiveScheduledPublications(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        // Model ordinary completed callbacks whose publication instants precede the current scheduler tick.
+        // This makes the two due windows deterministic without waiting for wall-clock intervals.
+        var now = Instant.now().minusSeconds(10).truncatedTo(ChronoUnit.MICROS);
+        var object = objectId(uniqueTenant());
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var definition = definition(object, source, principal, now);
+        var lag = new TargetLag(Duration.ofSeconds(2));
+        var schedule = Schedule.scheduled(object, lag, now.plus(lag.value()));
+        var command = CommandId.random();
+        repository.createObject(header, definition, schedule, command, definitionIntent(header, definition, schedule),
+                event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+        var first = reserveRetentionAttempt(dataSource, repository, header, definition, scheduledVector(source, now, 1),
+                command, TriggerKind.CREATION, now);
+        publishRetentionAttempt(dataSource, repository, first, now.plusSeconds(1));
+        Instant expectedDue = schedule.nextDueAt().orElseThrow();
+        for (int window = 1; window <= 2; window++) {
+            // New repository instances model successive scheduler and completion callbacks on independent callers.
+            repository = new JdbcMaterializationRepository(dataSource);
+            var current = repository.findObject(object).orElseThrow();
+            var claim = repository.claimDueSchedule("scheduler-" + window, Duration.ofMinutes(1)).orElseThrow();
+            assertThat(claim.schedule().nextDueAt()).contains(expectedDue);
+            assertThat(new JdbcMaterializationRepository(dataSource).findSchedule(object)).contains(claim.schedule());
+            var publicationAt = now.plusSeconds(3L * window);
+            var vector = scheduledVector(source, publicationAt, window + 1);
+            var next = reserveRetentionAttempt(dataSource, repository, current, definition, vector,
+                    claim.commandId(), TriggerKind.SCHEDULED, publicationAt, Optional.of(claim));
+            var previous = current.publishedGeneration().orElseThrow();
+            publishRetentionAttempt(dataSource, repository, next, publicationAt);
+
+            var completion = new JdbcMaterializationRepository(dataSource);
+            assertThat(completion.settleScheduleClaim(claim, new ScheduleSettlement.Success())).isTrue();
+            var stored = completion.findSchedule(object).orElseThrow();
+            assertThat(stored.lease()).isEmpty();
+            assertThat(stored.state()).isEqualTo(ScheduleState.ACTIVE);
+            assertThat(stored.lastSuccessAt()).contains(publicationAt);
+            expectedDue = lag.deadlineFrom(publicationAt);
+            assertThat(stored.nextDueAt()).contains(expectedDue);
+            assertThat(stored.consecutiveFailures()).isZero();
+            assertThat(completion.findPublishedGeneration(object)).get().satisfies(published -> {
+                assertThat(published.id()).isEqualTo(next.generation().id());
+                assertThat(published.sourceVector()).isEqualTo(vector);
+                assertThat(published.publishedAt()).contains(publicationAt);
+            });
+            assertThat(completion.findGeneration(previous)).get()
+                    .satisfies(retired -> assertThat(retired.state()).isEqualTo(GenerationState.RETIRED));
+            var receipt = completion.findAttemptCommand(object.tenant(), claim.commandId()).orElseThrow();
+            assertThat(receipt.publication()).get()
+                    .satisfies(publication -> assertThat(publication.generation()).isEqualTo(next.generation().id()));
+        }
+    }
+
+    @Test
+    void independentDueSchedulesReturnThePersistedRowsBeforePublication() throws Exception {
+        verifyIndependentScheduledClaims(MigratedPostgres.create());
+    }
+
+    static void verifyIndependentScheduledClaims(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var lag = new TargetLag(Duration.ofMinutes(1));
+        Instant start = Instant.now().minusSeconds(120).truncatedTo(ChronoUnit.MICROS);
+        var objects = new ArrayList<MaterializationId>();
+        var definitions = new ArrayList<DefinitionRevision>();
+        for (int i = 0; i < 4; i++) {
+            Instant created = start.plusSeconds(i);
+            var object = objectId(uniqueTenant());
+            var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                    IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), created);
+            var definition = definition(object, source, principal, created);
+            var schedule = Schedule.scheduled(object, lag, lag.deadlineFrom(created));
+            var command = CommandId.random();
+            repository.createObject(header, definition, schedule, command, definitionIntent(header, definition, schedule),
+                    event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, created));
+            var initial = reserveRetentionAttempt(dataSource, repository, header, definition,
+                    scheduledVector(source, created, 1), command, TriggerKind.CREATION, created);
+            publishRetentionAttempt(dataSource, repository, initial, created.plusSeconds(1));
+            objects.add(object);
+            definitions.add(definition);
+        }
+        var claims = new ArrayList<ScheduleClaim>();
+        for (int i = 0; i < objects.size(); i++) {
+            var peer = new JdbcMaterializationRepository(dataSource);
+            var prior = peer.findSchedule(objects.get(i)).orElseThrow();
+            // Include a sub-microsecond duration so the claim is compared to actually stored timestamps,
+            // not a Java-only provisional lease.
+            var claim = peer.claimDueSchedule("scheduler-" + i, Duration.ofMinutes(1).plusNanos(123)).orElseThrow();
+            assertThat(claim.object()).isEqualTo(objects.get(i));
+            assertThat(claim.schedule().version()).isEqualTo(prior.version() + 1);
+            assertThat(claim.schedule().nextDueAt()).isEqualTo(prior.nextDueAt());
+            assertThat(repository.findSchedule(claim.object())).contains(claim.schedule());
+            claims.add(claim);
+        }
+        for (int i = 0; i < claims.size(); i++) {
+            var claim = claims.get(i);
+            var peer = new JdbcMaterializationRepository(dataSource);
+            var header = peer.findObject(claim.object()).orElseThrow();
+            var publishedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            var vector = scheduledVector(source, publishedAt, 2);
+            var next = reserveRetentionAttempt(dataSource, peer, header, definitions.get(i), vector,
+                    claim.commandId(), TriggerKind.SCHEDULED, publishedAt, Optional.of(claim));
+            publishRetentionAttempt(dataSource, peer, next, publishedAt);
+            assertThat(peer.settleScheduleClaim(claim, new ScheduleSettlement.Success())).isTrue();
+            var saved = repository.findSchedule(claim.object()).orElseThrow();
+            assertThat(saved.lease()).isEmpty();
+            assertThat(saved.version()).isEqualTo(claim.schedule().version() + 1);
+            assertThat(saved.lastSuccessAt()).contains(publishedAt);
+            assertThat(saved.nextDueAt()).contains(lag.deadlineFrom(publishedAt));
+            assertThat(repository.findPublishedGeneration(claim.object())).get()
+                    .satisfies(generation -> assertThat(generation.sourceVector()).isEqualTo(vector));
+        }
+    }
+
+    private static SourceVector scheduledVector(SourceRef source, Instant now, int number) {
+        return new SourceVector(Map.of(source,
+                new SourceSnapshotRef("iceberg", "snap-" + number, "b".repeat(64), "c".repeat(64), now, true)), number);
+    }
+
+    @Test
     void ordinaryCrashLeftoversAndExpiredRefreshReadersAreNotReleaseEvidence() throws Exception {
         exerciseConservativeRetention(MigratedPostgres.create());
     }
@@ -267,6 +397,13 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     private static RetentionAttempt reserveRetentionAttempt(DataSource dataSource, MaterializationRepository repository,
             MaterializationObject header, DefinitionRevision definition, SourceVector vector, CommandId command,
             TriggerKind trigger, Instant now) throws SQLException {
+        return reserveRetentionAttempt(dataSource, repository, header, definition, vector, command, trigger, now,
+                Optional.empty());
+    }
+
+    private static RetentionAttempt reserveRetentionAttempt(DataSource dataSource, MaterializationRepository repository,
+            MaterializationObject header, DefinitionRevision definition, SourceVector vector, CommandId command,
+            TriggerKind trigger, Instant now, Optional<ScheduleClaim> claim) throws SQLException {
         var authority = seedCoordinatorAuthority(dataSource);
         var fence = new ExecutionFence(authority.anchor(), CONTROL_EPOCH, now.plusSeconds(600));
         var candidate = candidateTable();
@@ -281,8 +418,8 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 now, now.plusSeconds(600));
         var pins = vector.snapshots().entrySet().stream().map(entry -> SourcePin.acquired(attemptId,
                 entry.getKey(), entry.getValue(), now.plusSeconds(10))).toList();
-        repository.reserveAttempt(attempt, generation, pins, capability, attemptIntent(repository, attempt, Optional.empty()),
-                Optional.empty(), reservationEvent(attempt, generation));
+        repository.reserveAttempt(attempt, generation, pins, capability, attemptIntent(repository, attempt, claim),
+                claim, reservationEvent(attempt, generation));
         return new RetentionAttempt(attempt, generation, authority);
     }
 

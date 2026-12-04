@@ -30,6 +30,8 @@ import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.domain.PolicySnapshot;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.materialization.api.enums.RefreshMode;
+import org.pangrova.materialization.api.enums.MaterializationKind;
 import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.materialization.api.domain.TenantId;
 import org.pangrova.materialization.api.port.DefinitionPlanner;
@@ -116,7 +118,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                 new SourceVector(snapshots, VECTOR_VERSION),
                 dependencies(planned, request),
                 policies,
-                supportedRefreshKinds(planned, snapshots.keySet(), alignment),
+                refreshKinds(planned, snapshots, alignment),
                 alignment);
     }
 
@@ -163,8 +165,9 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             return Optional.empty();
         }
         var read = selected.orElseThrow();
-        var request = new PlanningRequest(definition.object(), kind, definition.sql(), definition.definer(),
-                definition.definerGroups(), definition.revision(), definition.sessionProperties());
+        var request = new PlanningRequest(definition.object(), kind, RefreshMode.FULL, definition.sql(),
+                definition.definer(), definition.definerGroups(), definition.revision(),
+                definition.sessionProperties());
         String policy = policyFingerprint(source, request, planned);
         if (!policy.equals(previous.policyFingerprint())
                 || !policy.equals(definition.policySnapshot().fingerprints().get(source))) {
@@ -242,6 +245,15 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * the interval, and prove the corresponding change set. Every other shape
      * is full-only; there is no heuristic downgrade at refresh time.</p>
      */
+    private Set<RefreshKind> refreshKinds(PlannedQuery planned, Map<SourceRef, SourceSnapshotRef> snapshots,
+            PartitionAlignment alignment) {
+        if (snapshots.entrySet().stream().anyMatch(member ->
+                provider(member.getKey(), member.getKey().connectorId()).recognizesExactReadToken(member.getValue()))) {
+            return Set.of(RefreshKind.FULL);
+        }
+        return supportedRefreshKinds(planned, snapshots.keySet(), alignment);
+    }
+
     private Set<RefreshKind> supportedRefreshKinds(PlannedQuery planned, Set<SourceRef> sources,
             PartitionAlignment alignment) {
         Set<RefreshKind> kinds = new LinkedHashSet<>();
@@ -335,9 +347,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             try {
                 provider.capabilities(source).requireCompatibleVersion();
                 described = empty
-                        ? provider.describeEmpty(source, tenant.value(),
-                                binding.sourceIdentity(), policy)
-                        : provider.describeSelected(source, tenant.value(), binding, policy);
+                        ? provider.describeEmpty(source, tenant.value(), binding.sourceIdentity(), policy)
+                        : describeSource(planned, request, descriptor, source, provider, binding, policy);
             } catch (MaterializationSourceException failure) {
                 throw MaterializationException.capabilityUnavailable(
                         "cannot describe source " + source.canonicalName()
@@ -351,6 +362,35 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             MaterializationSourceReadAdmission.requireNativeCtas(source, described);
             snapshots.put(source, described);
         }
+    }
+
+    private SourceSnapshotRef describeSource(PlannedQuery planned, PlanningRequest request,
+            SplitSourceDescriptor descriptor, SourceRef source, SourceProvider provider,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policy) {
+        if (originalFullShape(planned, request, descriptor, source, selected)) {
+            var retained = provider.describeOriginalRetainedFull(source, tenant.value(), selected, policy);
+            if (retained.isPresent()) {
+                var snapshot = retained.orElseThrow();
+                if (!snapshot.pinnable() || !provider.recognizesExactReadToken(snapshot)) {
+                    throw MaterializationException.capabilityUnavailable(
+                            "Original retained FULL requires an exact releasable source");
+                }
+                return snapshot;
+            }
+        }
+        return provider.describeSelected(source, tenant.value(), selected, policy);
+    }
+
+    private static boolean originalFullShape(PlannedQuery planned, PlanningRequest request,
+            SplitSourceDescriptor descriptor, SourceRef source,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
+        return request.kind() == MaterializationKind.DYNAMIC_TABLE && request.refreshMode() == RefreshMode.FULL
+                && "iceberg".equals(source.connectorId()) && !InternalNamespace.SCHEMA_NAME.equals(source.schema())
+                && planned.splitSources().size() == 1 && planned.physicalToLogicalDynamicTables().isEmpty()
+                && planned.isAppendOnlyScanCompatible() && planned.isResultCacheSafe()
+                && descriptor.relationAuthority().relation().metadataKind().isEmpty()
+                && selected.state() == ReadSnapshotState.SNAPSHOT && selected.statisticsVersion().isPresent()
+                && selected.schemaIdentity().isPresent();
     }
 
     private SourceProvider provider(SourceRef source, String connectorId) {

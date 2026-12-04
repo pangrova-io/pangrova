@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.persistence.catalog.postgresql.enums.IcebergPublicationOwnerKind;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
@@ -21,6 +22,8 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,8 +42,17 @@ final class JdbcIcebergCatalogPublication {
 
     record Member(UUID reservation, String fingerprint, Receipt receipt) {}
 
-    record Accepted(String fingerprint, String baseUri, String uri, UUID metadataSlot, long sequence,
-            long count, NativeWriteFinalization outcome) {}
+    /** Common immutable publication proof. Only an ordinary write has a native DML finalization. */
+    record Accepted(String fingerprint, String baseUri, String uri, UUID metadataSlot, long snapshot,
+            long sequence, long count, String membershipDigest, IcebergPublicationOwnerKind ownerKind) {
+        NativeWriteFinalization writeOutcome() {
+            if (ownerKind != IcebergPublicationOwnerKind.WRITE) {
+                throw new IllegalStateException("Iceberg maintenance publication is not an ordinary write receipt");
+            }
+            return new NativeWriteFinalization(NativeWriteCommitOutcome.COMMITTED, snapshot,
+                    HexFormat.of().parseHex(membershipDigest));
+        }
+    }
 
     record WriteInput(String schema, String parent, Member base, Map<String, Member> inventory, Accepted accepted) {
         WriteInput {
@@ -76,7 +88,7 @@ final class JdbcIcebergCatalogPublication {
         var accepted = accepted(c, p.fingerprint());
         if (accepted != null) {
             if (!accepted.baseUri().equals(baseUri) || intent.state() != WriteCommitState.COMMITTED
-                    || !accepted.outcome().equals(intent.publication())) {
+                    || !accepted.writeOutcome().equals(intent.publication())) {
                 throw new IllegalStateException("Iceberg replay differs from the exact accepted publication");
             }
             return new WriteInput(schema, null, null, Map.of(), accepted);
@@ -113,7 +125,7 @@ final class JdbcIcebergCatalogPublication {
             if (!input.accepted().uri().equals(request.metadataUri())) {
                 throw new IllegalStateException("Iceberg replay differs from the exact accepted publication");
             }
-            return new Prepared(input.schema(), null, null, null, Map.of(), input.accepted().outcome());
+            return new Prepared(input.schema(), null, null, null, Map.of(), input.accepted().writeOutcome());
         }
         var next = input.inventory().get(request.metadataUri());
         if (next == null || !Sha256Digests.equalSha256(next.fingerprint(), p.fingerprint())) {
@@ -165,30 +177,79 @@ final class JdbcIcebergCatalogPublication {
 
     static void loadRetained(Connection c, CatalogWriteObjectReservation.Plan p, Accepted accepted,
             Inventory inventory) throws SQLException {
-        var inherited = new ArrayList<Receipt>();
+        CatalogObjectMembership seal;
+        // A forward-only JDBC cursor keeps the result page bounded. SQL's bytea order is the
+        // canonical unsigned UTF-8 URI order, independent of the database's text collation.
         try (var read = c.prepareStatement("""
                 SELECT s.* FROM iceberg_catalog_publication_members m
                 JOIN write_commit_reserved_objects s ON s.reservation=m.reservation
-                WHERE m.fingerprint=? ORDER BY s.uri COLLATE "C" LIMIT ?
-                """)) {
+                WHERE m.fingerprint=? ORDER BY convert_to(s.uri,'UTF8') LIMIT ?
+                """, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
             read.setString(1, accepted.fingerprint());
             read.setInt(2, MAX_OBJECTS + 1);
+            read.setFetchSize(PAGE);
             try (var rows = read.executeQuery()) {
-                while (rows.next()) {
-                    var member = retainedMember(rows, p);
-                    inventory.add(member);
-                    inherited.add(member.receipt());
+                seal = CatalogObjectMembership.retained(p.scope(), new RetainedMemberCursor(rows, p, inventory));
+            } catch (RetainedReadFailure failure) {
+                var original = (SQLException) failure.getCause();
+                for (var suppressed : failure.getSuppressed()) {
+                    if (suppressed != original) original.addSuppressed(suppressed);
                 }
+                throw original;
             }
         }
-        inherited.sort((a, b) -> java.util.Arrays.compareUnsigned(
-                a.uri().getBytes(StandardCharsets.UTF_8), b.uri().getBytes(StandardCharsets.UTF_8)));
-        var seal = CatalogObjectMembership.retained(p.scope(), inherited.iterator());
         if (seal.objectCount(p.scope()) != accepted.count()
-                || !Sha256Digests.equalSha256(seal.digest(p.scope()), hex(accepted.outcome().manifestSha256()))
+                || !Sha256Digests.equalSha256(seal.digest(p.scope()), accepted.membershipDigest())
                 || !inventory.rows.containsKey(accepted.uri())) {
             throw new IllegalStateException("Retained Iceberg parent membership differs");
         }
+    }
+
+    private static final class RetainedMemberCursor implements Iterator<Receipt> {
+        private final ResultSet rows;
+        private final CatalogWriteObjectReservation.Plan plan;
+        private final Inventory inventory;
+        private boolean loaded;
+        private boolean available;
+
+        RetainedMemberCursor(ResultSet rows, CatalogWriteObjectReservation.Plan plan, Inventory inventory) {
+            this.rows = rows;
+            this.plan = plan;
+            this.inventory = inventory;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (!loaded) {
+                try {
+                    available = rows.next();
+                    loaded = true;
+                } catch (SQLException failure) {
+                    throw new RetainedReadFailure(failure);
+                }
+            }
+            return available;
+        }
+
+        @Override
+        public Receipt next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            try {
+                var member = retainedMember(rows, plan);
+                inventory.add(member);
+                loaded = false;
+                return member.receipt();
+            } catch (SQLException failure) {
+                throw new RetainedReadFailure(failure);
+            }
+        }
+    }
+
+    /** Preserves the original checked JDBC failure across the seal's Iterator contract. */
+    private static final class RetainedReadFailure extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        RetainedReadFailure(SQLException cause) { super(cause); }
     }
 
     private static Member retainedMember(ResultSet row, CatalogWriteObjectReservation.Plan p) throws SQLException {
@@ -292,26 +353,32 @@ final class JdbcIcebergCatalogPublication {
 
     static Accepted accepted(Connection c, String fingerprint) throws SQLException {
         try (var read = c.prepareStatement("""
-                SELECT a.*,b.uri AS base_uri,n.uri,r.state,r.published_version,r.manifest_sha256
+                SELECT a.*,b.uri AS base_uri,n.uri,o.write_fingerprint IS NOT NULL AS ordinary_write,
+                  CASE WHEN o.write_fingerprint IS NOT NULL THEN
+                    (r.state='COMMITTED' AND r.published_version=a.snapshot_id
+                     AND r.manifest_sha256=a.membership_sha256)
+                  ELSE iceberg_compaction_terminal_matches(a,mr) END AS committed
                 FROM iceberg_catalog_publications a
                 JOIN write_commit_reserved_objects b ON b.reservation=a.base_slot
                 JOIN write_commit_reserved_objects n ON n.reservation=a.metadata_slot
-                JOIN write_commit_receipts r ON r.commit_fingerprint=a.fingerprint
+                JOIN iceberg_object_owners o ON o.fingerprint=a.fingerprint
+                LEFT JOIN write_commit_receipts r ON r.commit_fingerprint=o.write_fingerprint
+                LEFT JOIN iceberg_compaction_admissions m ON m.fingerprint=o.compaction_fingerprint
+                LEFT JOIN table_control_maintenance_run mr ON mr.run_id=m.run_id
                 WHERE a.fingerprint=?
                 """)) {
             read.setString(1, fingerprint);
             try (var row = read.executeQuery()) {
                 if (!row.next()) return null;
-                long snapshot = row.getLong("snapshot_id");
-                byte[] digest = row.getBytes("membership_sha256");
-                if (!"COMMITTED".equals(row.getString("state")) || snapshot != row.getLong("published_version")
-                        || !Sha256Digests.equalSha256(hex(digest), hex(row.getBytes("manifest_sha256")))) {
-                    throw new IllegalStateException("Iceberg accepted pointer and compact write receipt disagree");
+                if (!row.getBoolean("committed")) {
+                    throw new IllegalStateException("Iceberg accepted pointer and original terminal receipt disagree");
                 }
                 return new Accepted(fingerprint, row.getString("base_uri"), row.getString("uri"),
-                        row.getObject("metadata_slot", UUID.class), row.getLong("sequence_number"),
-                        row.getLong("member_count"), new NativeWriteFinalization(
-                            NativeWriteCommitOutcome.COMMITTED, snapshot, digest));
+                        row.getObject("metadata_slot", UUID.class), row.getLong("snapshot_id"),
+                        row.getLong("sequence_number"), row.getLong("member_count"),
+                        hex(row.getBytes("membership_sha256")),
+                        row.getBoolean("ordinary_write") ? IcebergPublicationOwnerKind.WRITE
+                                : IcebergPublicationOwnerKind.COMPACTION);
             }
         }
     }

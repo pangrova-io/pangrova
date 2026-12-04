@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from re import fullmatch
 from datetime import datetime, timezone
@@ -291,7 +291,12 @@ def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeReques
             else:
                 raise DatasetReadError("dataset stream contains extra rows after the requested range")
             _check_expiry(expires)
-        yield batch
+        try:
+            yield batch
+        finally:
+            # GeneratorExit or an application exception can unwind a yield.
+            # Clear the batch even when a closed frame remains referenced.
+            del batch
         position = end
 
 
@@ -326,7 +331,11 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator
         with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
             if tuple(stream.schema.names) != request.columns:
                 raise ProtocolError("Dataset result schema differs from the exact projection")
-            yield DatasetRangeSession(request, expires, _verified_page_batches(stream, request, expires))
+            # Close the suspended generator before releasing its transport and
+            # admission. Retaining a session after context exit must not retain
+            # the last delivered Arrow batch or leave a readable iterator.
+            with closing(_verified_page_batches(stream, request, expires)) as batches:
+                yield DatasetRangeSession(request, expires, batches)
     except BaseException as exc:
         primary = exc
         raise
@@ -376,7 +385,10 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
             with reader(replace(request, start=position)) as session:
                 for batch in session.batches:
                     end = position + batch.num_rows
-                    yield position, end, batch
+                    try:
+                        yield position, end, batch
+                    finally:
+                        del batch
                     position = end
                 if position != session.request.stop:
                     raise DatasetReadError("dataset page did not cover its exact range")

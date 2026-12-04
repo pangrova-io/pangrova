@@ -362,9 +362,9 @@ class PaimonSharedObjectFileIOTest {
         assertThatThrownBy(() -> new PaimonReservedObjectWriter(plan, journal, owner.store, location(owner)))
                 .hasMessageContaining("exact explicitly credentialed");
         assertThat(journal.slots).isEmpty();
-        var budget = new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+        var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
         var snapshot = table.snapshotManager().latestSnapshot();
-        var selected = PaimonAppendManifestClosure.inspect(table, snapshot, local, budget);
+        var selected = PaimonManifestClosure.inspectAppend(table, snapshot, local, budget);
         var receipts = new HashMap<String, PaimonRetainedObjects.Member>();
         while (selected.hasNext()) {
             var sdkPath = java.nio.file.Path.of(selected.next().uri());
@@ -445,7 +445,7 @@ class PaimonSharedObjectFileIOTest {
         var writer = new Owner(provider, false);
         var head = new PaimonSnapshotCommitPolicy.Head(java.util.UUID.randomUUID(), "main",
                 path(writer, "events").toString(), "fenced-deployment", java.util.UUID.randomUUID(), 0);
-        var budget = new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+        var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
         var objects = stagedObjects(table, snapshot, local, writer, head, budget);
         var inventory = new PaimonRetainedObjects(head.scope(), objects);
         var root = new org.pangrova.protocol.catalog.PaimonRetainedPublication.Root(
@@ -529,7 +529,7 @@ class PaimonSharedObjectFileIOTest {
         var location = location(owner);
         var head = new PaimonSnapshotCommitPolicy.Head(java.util.UUID.randomUUID(), "main", path(owner, "events").toString(),
                 "catalog-pin", java.util.UUID.randomUUID(), 1);
-        var budget = new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+        var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
         var source = stagedObjects(table, snapshot, local, owner, head, budget);
         var frozen = new PaimonRetainedObjects(head.scope(), source);
         int expected = source.size();
@@ -579,18 +579,40 @@ class PaimonSharedObjectFileIOTest {
 
     static PaimonSharedObjectFileIO stagedInput(org.apache.paimon.table.FileStoreTable table,
             org.apache.paimon.Snapshot snapshot, org.apache.paimon.fs.local.LocalFileIO local,
-            PaimonSnapshotCommitPolicy.Head head, PaimonAppendManifestClosure.Budget budget) throws IOException {
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws IOException {
         var owner = new Owner(StorageType.S3, false);
         var objects = stagedObjects(table, snapshot, local, owner, head, budget);
         return PaimonSharedObjectFileIO.retained(path(owner, "").toString(), location(owner), owner,
                 new PaimonRetainedObjects(head.scope(), objects));
     }
 
+    /** Normal exact-version fixture for a locally SDK-authored COMPACT closure, not a real cloud provider. */
+    static PaimonSharedObjectFileIO compactionInput(org.apache.paimon.table.FileStoreTable table,
+            org.apache.paimon.Snapshot snapshot, org.apache.paimon.fs.local.LocalFileIO local,
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws IOException {
+        var owner = new Owner(StorageType.S3, false);
+        var route = location(owner);
+        var selected = PaimonManifestClosure.inspectCompactionSelection(table, snapshot, local, budget, () -> {});
+        var objects = new HashMap<String, PaimonRetainedObjects.Member>();
+        for (var file : selected.objects()) {
+            var localFile = java.nio.file.Path.of(file.uri());
+            String key = "events/" + java.nio.file.Path.of(table.location().toString()).relativize(localFile);
+            byte[] bytes = java.nio.file.Files.readAllBytes(localFile);
+            String version = "compacted-" + objects.size();
+            owner.store.replace(key, version, bytes);
+            objects.put(path(owner, key).toString(), new PaimonRetainedObjects.Member(head.namespaceId(),
+                    route.exactRevision(key, version, bytes.length),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes)));
+        }
+        return PaimonSharedObjectFileIO.retained(path(owner, "").toString(), route, owner,
+                new PaimonRetainedObjects(head.scope(), objects));
+    }
+
     private static Map<String, PaimonRetainedObjects.Member> stagedObjects(org.apache.paimon.table.FileStoreTable table,
             org.apache.paimon.Snapshot snapshot, org.apache.paimon.fs.local.LocalFileIO local, Owner owner,
-            PaimonSnapshotCommitPolicy.Head head, PaimonAppendManifestClosure.Budget budget) throws IOException {
+            PaimonSnapshotCommitPolicy.Head head, PaimonManifestClosure.Budget budget) throws IOException {
         var location = location(owner);
-        var selected = PaimonAppendManifestClosure.inspect(table, snapshot, local, budget);
+        var selected = PaimonManifestClosure.inspectAppend(table, snapshot, local, budget);
         var source = new HashMap<String, PaimonRetainedObjects.Member>();
         while (selected.hasNext()) {
             var file = selected.next();

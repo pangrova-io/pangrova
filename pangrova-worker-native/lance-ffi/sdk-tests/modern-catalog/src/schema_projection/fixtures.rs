@@ -470,11 +470,12 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         };
         use lance_io::object_store::ObjectStore as LanceStore;
         use lance_table::{
-            format::ManifestBuildConfig,
+            format::pb,
             io::{commit::write_manifest_file_to_path, manifest::read_manifest},
-            transaction::{validate_operation, Operation, Transaction},
+            transaction::Transaction,
         };
-        use object_store::path::Path;
+        use object_store::{path::Path, ObjectStoreExt};
+        use prost::Message;
         use sha2::{Digest, Sha256};
 
         let root = root();
@@ -499,39 +500,76 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         )
         .await
         .unwrap();
-        // Use the actual durable field tree, not a conversion from positional
-        // Arrow IDs. This is the official table-layer Project operation; the
-        // Python public Dataset conversion is separately rejected in the corpus.
+        // The production-shaped adapter takes the exact accepted session and
+        // original persistent field IDs, not a caller-supplied Arrow schema.
+        let input = crate::fixture_scope::snapshot_input(&root, snapshot, &store).await;
+        let source_hash = input.manifest_sha256;
+        let session = crate::modern_read::SnapshotReadSession::open(
+            input,
+            1_048_576,
+            METADATA_BUDGET,
+            MAX_DECODED_BUDGET,
+        )
+        .await
+        .unwrap();
         let mut schema = original.schema.clone();
         schema.fields.reverse();
-        let operation = Operation::Project {
-            schema: schema.clone(),
-            preserves_nullability: true,
-        };
-        validate_operation(Some(&original), &operation).unwrap();
-        let transaction = Transaction::new(original.version, operation, None);
-        let config = ManifestBuildConfig {
-            auto_set_feature_flags: true,
-            timestamp_nanos: original.timestamp_nanos + 1,
-            use_stable_row_ids: true,
-            use_legacy_format: None,
-            storage_format: None,
-            disable_transaction_file: true,
-            migration_next_row_id: None,
-            activate_non_reusable_field_ids: false,
-            spilled_row_lineage: Arc::default(),
-        };
-        let (mut built, indices) = transaction
-            .build_manifest(Some(&original), vec![], "", &config)
+        let order = schema.fields.iter().map(|field| field.id).collect::<Vec<_>>();
+        let timestamp = original.timestamp_nanos + 1;
+        let transaction_id = uuid::Uuid::new_v4();
+        let intent_id = "a".repeat(64);
+        let candidate = session
+            .prepare_schema_reorder(&order, &intent_id, transaction_id, timestamp)
+            .await
             .unwrap();
+        drop(session);
+        assert_eq!(candidate.source_manifest_sha256, source_hash);
+        assert_eq!(candidate.transaction.read_version, original.version);
+        assert_eq!(candidate.transaction.uuid, transaction_id.hyphenated().to_string());
+        assert_eq!(candidate.transaction.tag.as_deref(), Some(intent_id.as_str()));
+        let transaction = candidate.transaction;
+        let transaction_bytes = candidate.transaction_bytes;
+        let mut built = candidate.manifest;
         assert_eq!(built.version, original.version + 1);
         assert_eq!(built.schema.fields, schema.fields);
         assert_eq!(built.fragments, original.fragments);
         assert_eq!(built.next_row_id, original.next_row_id);
+        assert!(built.uses_stable_row_ids());
+        assert_eq!(built.timestamp_nanos, timestamp);
+        assert_eq!(built.data_storage_format, original.data_storage_format);
         // Persist the actual SDK output to an isolated memory object, then
         // freeze and re-open the bytes via the same exact receipt adapter.
         // This does NOT publish a Dataset commit or grant write authority.
         let sdk = LanceStore::memory();
+        let sidecar = Path::from(format!(
+            "_transactions/{}",
+            built.transaction_file.as_deref().unwrap()
+        ));
+        sdk.inner
+            .put(&sidecar, transaction_bytes.clone().into())
+            .await
+            .unwrap();
+        let sidecar_receipt = observe(sdk.inner.as_ref(), &sidecar, None).await.unwrap();
+        let exact_sidecar = ExactObject::new(
+            sdk.inner.clone(),
+            sidecar_receipt,
+            METADATA_BUDGET as usize,
+        )
+        .unwrap();
+        let mut chunks = exact_sidecar
+            .stream_range(0..exact_sidecar.size(), 65_536)
+            .await
+            .unwrap();
+        let mut persisted = Vec::new();
+        while let Some(chunk) = chunks.try_next().await.unwrap() {
+            persisted.extend_from_slice(&chunk);
+        }
+        assert_eq!(persisted, transaction_bytes);
+        assert_eq!(
+            Transaction::try_from(pb::Transaction::decode(persisted.as_slice()).unwrap())
+                .unwrap(),
+            transaction
+        );
         let path = Path::from(format!(
             "_versions/{:020}.manifest",
             u64::MAX - built.version
@@ -539,7 +577,7 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         write_manifest_file_to_path(
             &sdk,
             &mut built,
-            Some(indices),
+            None,
             &path,
             Some(lance_table::format::Transaction::try_from(&transaction).unwrap()),
         )
@@ -559,8 +597,14 @@ fn official_table_project_persists_id_preserving_reorder_without_rewriting_real_
         )));
         let accepted = read_manifest(&frozen, &path, Some(size)).await.unwrap();
         assert_eq!(accepted.version, built.version);
+        assert_eq!(accepted.transaction_file, built.transaction_file);
+        assert_eq!(accepted.tag.as_deref(), Some(intent_id.as_str()));
         assert_eq!(accepted.schema.fields, schema.fields);
         assert_eq!(accepted.fragments, original.fragments);
+        assert_eq!(accepted.next_row_id, original.next_row_id);
+        assert!(accepted.uses_stable_row_ids());
+        assert_eq!(accepted.timestamp_nanos, timestamp);
+        assert_eq!(accepted.data_storage_format, original.data_storage_format);
         objects.authority =
             SnapshotAuthority::verified(path, accepted.version, format!("{:x}", digest.finalize()));
         let scope = StableRowScope::from_manifest(

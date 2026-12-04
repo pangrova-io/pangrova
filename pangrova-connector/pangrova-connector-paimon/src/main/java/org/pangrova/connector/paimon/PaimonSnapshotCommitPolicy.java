@@ -98,24 +98,46 @@ public final class PaimonSnapshotCommitPolicy {
      * Strong prepare ingress for the qualified append subset. Metadata codecs run only through the independently
      * admitted historical view; the prepared ledger must match these selected paths and all format-declared sizes.
      */
-    static AppendSelection appendMembership(Head head, String schemaFingerprint, Snapshot snapshot,
-            PaimonSharedObjectFileIO historical, PaimonAppendManifestClosure.Budget budget) throws IOException {
+    static VerifiedSelection appendMembership(Head head, String schemaFingerprint, Snapshot snapshot,
+            PaimonSharedObjectFileIO historical, PaimonManifestClosure.Budget budget) throws IOException {
         historical.requireRetainedScope(head.scope());
         var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
         return appendSelection(head, snapshot, bound, historical);
     }
 
-    static AppendSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+    static VerifiedSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
             PaimonSharedObjectFileIO historical) throws IOException {
         return appendSelection(head, snapshot, bound, historical, () -> {});
     }
 
-    static AppendSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+    static VerifiedSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
             PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
         checkpoint.run();
         historical.requireRetainedScope(head.scope());
-        var selected = PaimonAppendManifestClosure.inspectSelection(
+        var selected = PaimonManifestClosure.inspectAppendSelection(
                 bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        return sealSelection(head, snapshot, selected, historical, checkpoint);
+    }
+
+    /**
+     * Private COMPACT candidate selection. The accepted append reader remains
+     * unchanged: callers must open the independently admitted candidate view.
+     * This is an exact receipt/closure proof, not a catalog publication.
+     */
+    static VerifiedSelection compactionMembership(Head head, String schemaFingerprint, Snapshot snapshot,
+            PaimonSharedObjectFileIO historical, PaimonManifestClosure.Budget budget, Runnable checkpoint)
+            throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
+        var selected = PaimonManifestClosure.inspectCompactionSelection(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        return sealSelection(head, snapshot, selected, historical, checkpoint);
+    }
+
+    private static VerifiedSelection sealSelection(Head head, Snapshot snapshot,
+            PaimonManifestClosure.Selection selected, PaimonSharedObjectFileIO historical, Runnable checkpoint)
+            throws IOException {
         var exact = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
         for (var object : selected.objects()) {
             checkpoint.run();
@@ -127,12 +149,12 @@ public final class PaimonSnapshotCommitPolicy {
         var membership = verifySelection(head, snapshot, selected.objects().iterator(),
                 PaimonCatalogAppendSession.checkpointed(exact.iterator(), checkpoint));
         checkpoint.run();
-        return new AppendSelection(membership, exact, selected.dataFiles());
+        return new VerifiedSelection(membership, exact, selected.dataFiles());
     }
 
-    record AppendSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts,
-            Map<String, PaimonAppendManifestClosure.DataFile> dataFiles) {
-        AppendSelection {
+    record VerifiedSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts,
+            Map<String, PaimonManifestClosure.DataFile> dataFiles) {
+        VerifiedSelection {
             receipts = java.util.List.copyOf(receipts);
             dataFiles = Map.copyOf(dataFiles);
         }

@@ -149,6 +149,64 @@ class IcebergCompactionExecutorTest {
         }
     }
 
+    @Test
+    void stagesOnePlainGroupWithoutPublishingAndSeparatelyCommitsExactOutput() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "plain_group_stage");
+        var table = catalog.createTable(id, TEST_SCHEMA, PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(),
+                Map.of("format-version", "2"));
+        writePartitionFile(table, "blue", 4);
+        writePartitionFile(table, "blue", 3);
+        writePartitionFile(table, "red", 1);
+        long snapshot = table.currentSnapshot().snapshotId();
+        long sequence = table.currentSnapshot().sequenceNumber();
+        List<FileScanTask> input = new ArrayList<>();
+        var blue = org.apache.iceberg.expressions.Expressions.equal("name", "blue");
+        try (var tasks = table.newScan().useSnapshot(snapshot).filter(blue).planFiles()) {
+            tasks.forEach(input::add);
+        }
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        var unusedDiscard = new java.util.concurrent.atomic.AtomicBoolean();
+        UUID attempt = UUID.randomUUID();
+        var limits = new IcebergCompactionDataStage.Limits(2, 4L * 1024 * 1024,
+                1, 4L * 1024 * 1024, 2L * 1024 * 1024);
+        // The actual official SDK tasks cross the immutable format-local metadata boundary.
+        var encoded = IcebergCompactionGroupCodec.encode(table, snapshot, input, limits);
+        var decoded = IcebergCompactionGroupCodec.decode(table, snapshot, encoded.bytes(), encoded.sha256(), limits);
+        assertThat(decoded).extracting(task -> task.file().location())
+                .containsExactlyInAnyOrderElementsOf(input.stream().map(task -> task.file().location()).toList());
+        var second = IcebergCompactionGroupCodec.encode(table, snapshot, decoded, limits);
+        assertThat(second.sha256()).isEqualTo(encoded.sha256());
+        assertThat(second.bytes()).isEqualTo(encoded.bytes());
+        IcebergCompactionDataStage.Result result;
+        try (var stage = new IcebergCompactionDataStage(table, snapshot, decoded, attempt, limits,
+                () -> unusedDiscard.set(true))) {
+            result = stage.execute(attempts::incrementAndGet);
+        }
+        assertThat(attempts.get()).isGreaterThan(3);
+        assertThat(unusedDiscard).isFalse();
+        assertThat(result.inputRows()).isEqualTo(2L);
+        assertThat(result.files()).singleElement().satisfies(file -> {
+            assertThat(file.path().toString()).contains("/data/compact-" + attempt + "-");
+            assertThat(file.recordCount()).isEqualTo(2L);
+            assertThat(table.io().newInputFile(file.path().toString()).getLength()).isEqualTo(file.fileSizeInBytes());
+        });
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id")).containsExactlyInAnyOrder(4L, 3L, 1L);
+        var oldFiles = input.stream().map(FileScanTask::file).collect(java.util.stream.Collectors.toSet());
+        table.newRewrite().validateFromSnapshot(snapshot).dataSequenceNumber(sequence)
+                .rewriteFiles(oldFiles, new java.util.HashSet<>(result.files())).commit();
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(snapshot);
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id")).containsExactlyInAnyOrder(4L, 3L, 1L);
+        try (var files = table.newScan().useSnapshot(snapshot).planFiles()) {
+            assertThat(files).hasSize(3);
+        }
+        try (var files = table.newScan().planFiles()) {
+            assertThat(files).hasSize(2);
+        }
+    }
+
     private static void writePartitionFile(Table table, String name, long id) throws IOException {
         var partition = new org.apache.iceberg.PartitionKey(table.spec(), table.schema());
         var row = GenericRecord.create(table.schema());
@@ -179,13 +237,14 @@ class IcebergCompactionExecutorTest {
         assertThat(countDeleteFiles(table)).isGreaterThan(0);
 
         // Run compaction
+        long originalBytes = totalDataFileBytes(table);
         var summary = IcebergCompactionExecutor.compact(table);
 
         // Verify compaction results
         assertThat(summary.filesCompacted()).isEqualTo(1);
         assertThat(summary.filesProduced()).isEqualTo(1);
-        assertThat(summary.bytesRewritten()).isGreaterThan(0L);
-        assertThat(summary.bytesSaved()).isGreaterThan(0L);
+        assertThat(summary.bytesRewritten()).isEqualTo(originalBytes);
+        assertThat(summary.bytesSaved()).isEqualTo(originalBytes - totalDataFileBytes(table));
         assertThat(summary.deleteFilesRemoved()).isGreaterThan(0);
 
         // Verify no delete files remain after compaction
@@ -220,6 +279,18 @@ class IcebergCompactionExecutorTest {
         commitDeletes(table, List.of(posDeleteFile));
 
         assertThat(countDeleteFiles(table)).isGreaterThan(0);
+
+        List<Long> exactIds = new ArrayList<>();
+        try (var tasks = table.newScan().planFiles()) {
+            for (var task : tasks) {
+                IcebergLogicalParquetReader.forEachWholeFile(table, task,
+                        row -> exactIds.add((Long) row.getField("id")));
+            }
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+        assertThat(exactIds).containsExactly(0L, 1L, 3L, 5L, 7L, 8L, 9L);
+
 
         var summary = IcebergCompactionExecutor.compact(table);
 
@@ -297,6 +368,39 @@ class IcebergCompactionExecutorTest {
         table.refresh();
         assertThat(findAllDataFilePaths(table)).hasSize(1);
         assertThat(readAllRows(table)).hasSize(30);
+    }
+
+    @Test
+    void compactPlainPartitionedFilesPreservesRowsAndStartingSequence() throws IOException {
+        var table = catalog.createTable(TableIdentifier.of(NAMESPACE, "plain_streamed_partitions"), TEST_SCHEMA,
+                PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(), Map.of("format-version", "2"));
+        for (String region : List.of("east", "west")) {
+            for (long id = 0; id < 6; id++) {
+                writePartitionFile(table, region, id);
+            }
+        }
+        table.refresh();
+        var parent = table.currentSnapshot();
+        UUID runId = UUID.randomUUID();
+        var summary = IcebergCompactionExecutor.compact(table,
+                IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES, runId);
+        assertThat(summary.filesCompacted()).isEqualTo(12);
+        assertThat(summary.filesProduced()).isEqualTo(2);
+        assertThat(summary.deleteFilesRemoved()).isZero();
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(parent.snapshotId());
+        assertThat(table.currentSnapshot().summary().get(IcebergCompactionExecutor.COMPACTION_RUN))
+                .isEqualTo(runId.toString());
+        try (var files = table.newScan().planFiles()) {
+            assertThat(files).hasSize(2).allSatisfy(task -> {
+                assertThat(task.file().recordCount()).isEqualTo(6);
+                assertThat(task.file().dataSequenceNumber()).isEqualTo(parent.sequenceNumber());
+                assertThat(task.file().fileSequenceNumber()).isEqualTo(table.currentSnapshot().sequenceNumber());
+            });
+        }
+        var actual = readAllRows(table).stream().map(row -> row.getField("name") + ":" + row.getField("id")).toList();
+        assertThat(actual).containsExactlyInAnyOrder("east:0", "east:1", "east:2", "east:3", "east:4", "east:5",
+                "west:0", "west:1", "west:2", "west:3", "west:4", "west:5");
     }
 
     @Test
@@ -453,6 +557,61 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
+    void explicitFileSizeTargetControlsRewritePlanningAndOutput() throws IOException {
+        Table table = createV3Table("planning_file_size");
+        for (int i = 0; i < 6; i++) {
+            writeDataFile(table, 8);
+        }
+        long target;
+        try (var tasks = table.newScan().planFiles()) {
+            target = tasks.iterator().next().file().fileSizeInBytes();
+        }
+        long original = table.currentSnapshot().snapshotId();
+        var unchanged = IcebergCompactionExecutor.compact(table, target);
+        assertThat(unchanged.filesCompacted()).isZero();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(original);
+
+        table.updateProperties().set(org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                Long.toString(target)).commit();
+        assertThat(IcebergCompactionExecutor.requiresRewrite(table)).isFalse();
+        assertThat(IcebergCompactionExecutor.compact(table).filesCompacted()).isZero();
+
+        var combined = IcebergCompactionExecutor.compact(table, 32 * target);
+        assertThat(combined.filesCompacted()).isEqualTo(6);
+        assertThat(combined.filesProduced()).isOne();
+        assertThat(readAllRows(table)).hasSize(48);
+    }
+
+    @Test
+    void compactReadsOnlyTheDeletionVectorForEachFileInASharedPuffin() throws IOException {
+        Table table = createV3Table("shared_puffin_compact");
+        writeDataFile(table, 4);
+        writeDataFile(table, 4);
+        var paths = findAllDataFilePaths(table);
+        var factory = org.apache.iceberg.io.OutputFileFactory.builderFor(table, 0, 0)
+                .format(org.apache.iceberg.FileFormat.PUFFIN).build();
+        var writer = new org.apache.iceberg.deletes.BaseDVFileWriter(factory, ignored -> null);
+        try (writer) {
+            writer.delete(paths.get(0), 0L, table.spec(), null);
+            writer.delete(paths.get(1), 3L, table.spec(), null);
+        }
+        var vectors = writer.result().deleteFiles();
+        assertThat(vectors).hasSize(2);
+        assertThat(vectors.get(0).location()).isEqualTo(vectors.get(1).location());
+        assertThat(vectors.get(0).contentOffset()).isNotEqualTo(vectors.get(1).contentOffset());
+        commitDeletes(table, vectors);
+        long parent = table.currentSnapshot().snapshotId();
+
+        var summary = IcebergCompactionExecutor.compact(table);
+        assertThat(summary.filesCompacted()).isEqualTo(2);
+        assertThat(summary.deleteFilesRemoved()).isEqualTo(2);
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(parent);
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id"))
+                .containsExactlyInAnyOrder(0L, 1L, 1L, 2L, 2L, 3L);
+        assertThat(countDeleteFiles(table)).isZero();
+    }
+
+    @Test
     void compactMultipleDataFilesWithDvsCompactsAllAndTracksMetrics() {
         Table table = createV3Table("multi_file_dv_compact_test");
 
@@ -477,6 +636,7 @@ class IcebergCompactionExecutorTest {
         assertThat(countDeleteFiles(table)).isEqualTo(2);
 
         // Run compaction
+        long originalBytes = totalDataFileBytes(table);
         var parent = table.currentSnapshot();
         var summary = IcebergCompactionExecutor.compact(table);
 
@@ -484,8 +644,8 @@ class IcebergCompactionExecutorTest {
         // output, so two inputs still produce a single file.
         assertThat(summary.filesCompacted()).isEqualTo(2);
         assertThat(summary.filesProduced()).isEqualTo(1);
-        assertThat(summary.bytesRewritten()).isGreaterThan(0L);
-        assertThat(summary.bytesSaved()).isGreaterThan(0L);
+        assertThat(summary.bytesRewritten()).isEqualTo(originalBytes);
+        assertThat(summary.bytesSaved()).isEqualTo(originalBytes - totalDataFileBytes(table));
         assertThat(summary.deleteFilesRemoved()).isEqualTo(2);
 
         // Verify no delete files remain
@@ -599,6 +759,21 @@ class IcebergCompactionExecutorTest {
             throw new java.io.UncheckedIOException(e);
         }
         return count;
+    }
+
+    private static long totalDataFileBytes(Table table) {
+        table.refresh();
+        long total = 0;
+        try (var tasks = table.newScan().planFiles()) {
+            for (var task : tasks) {
+                long length = table.io().newInputFile(task.file().location()).getLength();
+                assertThat(length).isEqualTo(task.file().fileSizeInBytes());
+                total = Math.addExact(total, length);
+            }
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+        return total;
     }
 
     private List<Record> readAllRows(Table table) {

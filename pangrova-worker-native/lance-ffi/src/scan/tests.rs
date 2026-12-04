@@ -54,6 +54,7 @@ async fn page(uri: &str, version: u64, after: Option<u64>) -> SdkPage {
         partition_id: fragment.id, physical_rows: fragment.physical_rows.unwrap() as u64,
         manifest_sha256: manifest_sha256.clone(), physical_schema_sha256: physical_schema_sha256.clone(),
         accepted_snapshot: None,
+        exact_read_receipts: None,
     }).collect();
     SdkPage { version, total_partitions: pinned.manifest().fragments.len() as u64,
         next_partition_id: if has_more { partitions.last().unwrap().partition_id } else { 0 },

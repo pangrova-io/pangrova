@@ -521,6 +521,24 @@ class ClientTest(unittest.TestCase):
                 query.batches()
         self.assertEqual(sum(p == "/v1/query/submit" for _, p, _, _ in fixture.requests), 1)
 
+    def test_resultless_batches_keep_the_confirmed_outcome_after_owner_retires_it(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        observations = iter([(200, fixture.status())])
+
+        def response(method, path, body):
+            if path == "/v1/query/submit":
+                return 200, fixture.receipt(body)
+            return next(observations, (404, {"error_code": "NOT_FOUND", "message": "Query retired"}))
+
+        fixture.override = response
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with client.submit("CREATE TABLE example (id BIGINT)") as query, query.batches() as batches:
+                self.assertEqual(list(batches), [])
+                self.assertEqual(batches.terminal_status.state, "FINISHED")
+                self.assertFalse(batches.terminal_status.drained)
+        self.assertEqual([method for method, _, _, _ in fixture.requests], ["POST", "GET"])
+
     def test_recovered_outcome_never_advertises_lost_stream(self):
         fixture = CoordinatorFixture()
         fixture.recovery = True

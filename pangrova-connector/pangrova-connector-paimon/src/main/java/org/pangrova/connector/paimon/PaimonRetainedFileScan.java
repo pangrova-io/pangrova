@@ -254,7 +254,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
         Snapshot snapshot = input.loader().load().orElseThrow();
         checkpoint.run();
         var bound = PaimonRetainedSchema.open(input.head(), accepted.accepted().root().schemaFingerprint(), snapshot,
-                input.io(), PaimonAppendManifestClosure.Budget.maximum());
+                input.io(), PaimonManifestClosure.Budget.maximum());
         checkpoint.run();
         var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound, checkpoint);
         checkpoint.run();
@@ -269,7 +269,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     }
 
     private static List<File> reconcile(PaimonRetainedPublication accepted, Snapshot snapshot,
-            PaimonSnapshotCommitPolicy.AppendSelection verified, List<org.apache.paimon.table.source.Split> sdk,
+            PaimonSnapshotCommitPolicy.VerifiedSelection verified, List<org.apache.paimon.table.source.Split> sdk,
             ObjectLocation location, Runnable checkpoint) throws IOException {
         checkpoint.run();
         var primary = new HashMap<>(verified.dataFiles());
@@ -331,7 +331,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
         return data;
     }
 
-    private static void requireFile(RawFile raw, DataFileMeta metadata, PaimonAppendManifestClosure.DataFile declared,
+    private static void requireFile(RawFile raw, DataFileMeta metadata, PaimonManifestClosure.DataFile declared,
             CatalogObjectMembership.Receipt receipt, long schemaId) throws IOException {
         if (declared == null || receipt == null || raw.offset() != 0 || raw.length() != declared.bytes()
                 || raw.fileSize() != declared.bytes() || receipt.bytes() != declared.bytes()
@@ -344,7 +344,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     }
 
     private static Split identity(PaimonRetainedPublication publication, CatalogObjectMembership.Receipt receipt,
-            PaimonAppendManifestClosure.DataFile file) {
+            PaimonManifestClosure.DataFile file) {
         var digest = Sha256Digests.sha256();
         var root = publication.root();
         var deployment = root.deployment();

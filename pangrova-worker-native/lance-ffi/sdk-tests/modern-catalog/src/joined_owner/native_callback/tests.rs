@@ -10,7 +10,7 @@ unsafe extern "C" {
         port: u16,
         ca: *const std::ffi::c_char,
         scenario: u32,
-        out: *mut NativeOwnerCallbacks,
+        out: *mut LanceCJoinedReadOwner,
     ) -> i32;
     fn pangrova_joined_owner_fixture_counts(
         owner: *mut c_void,
@@ -36,7 +36,7 @@ fn admitted_owner(task: Arc<JoinedReadTask>, scenario: u32) -> Arc<NativeCallbac
     assert_eq!(selected, scenario);
     let port: u16 = std::env::var("PANGROVA_JOINED_OWNER_FIXTURE_PORT").unwrap().parse().unwrap();
     let ca = CString::new(std::env::var("PANGROVA_JOINED_OWNER_FIXTURE_CA").unwrap()).unwrap();
-    let mut table = NativeOwnerCallbacks {
+    let mut table = LanceCJoinedReadOwner {
         owner: std::ptr::null_mut(),
         stat: None,
         read: None,
@@ -123,7 +123,7 @@ fn actual_native_oss_cancel_drains_dropped_sdk_callback_without_reentry() {
             _ = &mut entered => panic!("Provider fixture must hold the entered body"),
         }
         assert_eq!(counts(&owner).3, 1);
-        owner.cancel();
+        owner.request_task_cancel();
         drop(entered);
         assert_eq!(task.pending.lock().unwrap().len(), 1);
         // A dropped SDK future has transferred the blocking handle to the

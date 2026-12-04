@@ -20,12 +20,16 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.HexFormat;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,6 +52,66 @@ class SourcePreparationControlTest {
             assertThat(fixture.manager.sealAdmission(request.admissionSeal())).isPresent();
             assertThatThrownBy(() -> fixture.control.execute(request)).isInstanceOf(TaskAdmissionException.class);
             assertThat(calls).hasValue(0);
+            fixture.assertReleased();
+        }
+    }
+
+    @Test
+    void sealingDuringLeaseAdmissionLeavesCapacityForTheNextPreparation() throws Exception {
+        var onAdmission = new AtomicReference<Runnable>();
+        var clock = new Clock() {
+            @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+            @Override public Clock withZone(ZoneId zone) { return Clock.system(zone); }
+            @Override public Instant instant() {
+                var seal = onAdmission.getAndSet(null);
+                if (seal != null) seal.run();
+                return Instant.now();
+            }
+        };
+        var reads = new AtomicInteger();
+        try (var fixture = new Fixture((nonce, scope, budget) -> {
+            reads.incrementAndGet();
+            return PROOF;
+        }, (nonce, scope, proof) -> proof, clock)) {
+            // Seal after the Worker reserved the request, while the stage lease is being admitted.
+            for (int index = 0; index < 8; index++) {
+                var request = request("sealed-during-admission-" + index, fixture.manager);
+                onAdmission.set(() -> fixture.manager.sealAdmission(request.admissionSeal()));
+                assertThatThrownBy(() -> fixture.control.execute(request))
+                        .isInstanceOf(TaskAdmissionException.class).hasMessageContaining("sealed");
+                fixture.assertReleased();
+            }
+            assertThat(reads).hasValue(0);
+            assertThat(fixture.control.execute(request("next-preparation", fixture.manager)).hasSource()).isTrue();
+            assertThat(reads).hasValue(1);
+            fixture.assertReleased();
+        }
+    }
+
+    @Test
+    void deadlineAtStageEntryReleasesTheHandedOffPreparationAndRetainsItsFailure() throws Exception {
+        long deadline = System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1);
+        var stageClock = Clock.fixed(Instant.ofEpochMilli(deadline), ZoneOffset.UTC);
+        var reads = new AtomicInteger();
+        try (var fixture = new Fixture((nonce, scope, budget) -> {
+            reads.incrementAndGet();
+            budget.reserveRead(5);
+            return PROOF;
+        }, (nonce, scope, proof) -> proof, stageClock)) {
+            var expired = request("deadline-at-stage-entry", fixture.manager, deadline);
+            assertThatThrownBy(() -> fixture.control.execute(expired))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("deadline expired");
+            fixture.assertReleased();
+            assertThat(fixture.manager.getInFlightTaskCount()).isZero();
+            var replay = fixture.control.execute(expired);
+            assertThat(replay.getError().getErrorClass()).isEqualTo(ErrorClass.ERROR_CLASS_DEADLINE);
+            assertThat(replay.getIoJoined()).isTrue();
+            assertThat(replay.getUsage().getObjectStoreReadBytes()).isZero();
+            assertThat(reads).hasValue(0);
+
+            var next = request("fresh-after-deadline", fixture.manager, deadline + TimeUnit.HOURS.toMillis(1));
+            assertThat(fixture.control.execute(next).hasSource()).isTrue();
+            assertThat(reads).hasValue(1);
             fixture.assertReleased();
         }
     }
@@ -290,7 +354,10 @@ class SourcePreparationControlTest {
     }
 
     private static PrepareCopySourceRequest request(String taskId, TaskManager manager) {
-        long deadline = System.currentTimeMillis() + 60_000;
+        return request(taskId, manager, System.currentTimeMillis() + 60_000);
+    }
+
+    private static PrepareCopySourceRequest request(String taskId, TaskManager manager, long deadline) {
         var scope = new CopySourceReadHttp.Scope("tenant", "user", "incoming",
                 "f92e704f-2443-4d3a-a496-cd6507dd97db", 1, "s3://incoming/file.parquet",
                 "s3://managed/copy", "a".repeat(64), "query", taskId, "coordinator", "test", 1, 1, deadline);
@@ -320,8 +387,11 @@ class SourcePreparationControlTest {
 
         private Fixture(CopyStageLeases.Stager stager) { this(stager, (nonce, scope, proof) -> PROOF); }
         private Fixture(CopyStageLeases.Stager stager, CopyStageLeases.ProofValidator validator) {
+            this(stager, validator, Clock.systemUTC());
+        }
+        private Fixture(CopyStageLeases.Stager stager, CopyStageLeases.ProofValidator validator, Clock clock) {
             manager.setQuotaEnforcer(quota);
-            control = new SourcePreparationControl(manager, new CopyStageLeases(stager, validator, Clock.systemUTC(), null), node);
+            control = new SourcePreparationControl(manager, new CopyStageLeases(stager, validator, clock, null), node);
         }
         private void assertReleased() {
             assertThat(node.getUsedBytes()).isZero();
@@ -330,7 +400,11 @@ class SourcePreparationControlTest {
             assertThat(quota.getTenantMemoryUsage("tenant")).isZero();
         }
         @Override public void close() throws Exception {
-            try { control.close(); } finally { manager.close(); }
+            try {
+                control.close();
+            } finally {
+                manager.close();
+            }
         }
     }
 }

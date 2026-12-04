@@ -10,6 +10,7 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import org.apache.iceberg.FileFormat;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
@@ -21,8 +22,9 @@ import org.pangrova.connector.iceberg.handle.IcebergSplit;
 /** Owns one Iceberg file plan and converts only the requested batch of splits. */
 final class IcebergSplitSource implements ConnectorSplitSource {
     private final String tableName;
-    private final Supplier<CloseableIterable<FileScanTask>> planFiles;
-    private final Function<FileScanTask, IcebergSplit> convert;
+    private Supplier<CloseableIterable<FileScanTask>> planFiles;
+    private Function<FileScanTask, ? extends ConnectorSplit> convert;
+    private Runnable closeOwner;
     private final SplitPlanningBudget budget; // Standalone consumers own their enumeration limits.
     private final long targetSize;
     private final int cacheLimit;
@@ -41,7 +43,14 @@ final class IcebergSplitSource implements ConnectorSplitSource {
     IcebergSplitSource(String tableName, Supplier<CloseableIterable<FileScanTask>> planFiles,
                        Function<FileScanTask, IcebergSplit> convert, SplitPlanningBudget budget,
                        long targetSize, int cacheLimit, Consumer<List<ConnectorSplit>> cacheResult) {
+        this(tableName, planFiles, convert, budget, targetSize, cacheLimit, cacheResult, () -> {});
+    }
+
+    private IcebergSplitSource(String tableName, Supplier<CloseableIterable<FileScanTask>> planFiles,
+            Function<FileScanTask, ? extends ConnectorSplit> convert, SplitPlanningBudget budget,
+            long targetSize, int cacheLimit, Consumer<List<ConnectorSplit>> cacheResult, Runnable closeOwner) {
         this.tableName = tableName;
+        this.closeOwner = closeOwner;
         this.planFiles = planFiles;
         this.convert = convert;
         this.budget = budget;
@@ -49,6 +58,12 @@ final class IcebergSplitSource implements ConnectorSplitSource {
         this.cacheLimit = cacheLimit;
         this.cacheResult = cacheResult;
         this.cacheCandidate = cacheResult == null ? null : new ArrayList<>();
+    }
+
+    /** A selected whole-object view owns its SDK file reader until enumeration has drained. */
+    static IcebergSplitSource wholeFiles(String tableName, Supplier<CloseableIterable<FileScanTask>> planFiles,
+            Function<FileScanTask, ? extends ConnectorSplit> convert, SplitPlanningBudget budget, Runnable closeOwner) {
+        return new IcebergSplitSource(tableName, planFiles, convert, budget, 0, 0, null, closeOwner);
     }
 
     @Override
@@ -92,8 +107,11 @@ final class IcebergSplitSource implements ConnectorSplitSource {
     private ConnectorSplit nextSplit() {
         if (pendingFile == null) {
             FileScanTask task = iterator.next();
-            IcebergSplit split = convert.apply(task);
-            if (targetSize <= 0 || task.file().format() != FileFormat.PARQUET
+            var converted = convert.apply(task);
+            if (targetSize <= 0) return converted;
+            // Byte-range mode is created only by the normal IcebergSplit constructor.
+            var split = (IcebergSplit) converted;
+            if (task.file().format() != FileFormat.PARQUET
                     || task.start() != 0 || task.length() != task.file().fileSizeInBytes()
                     || task.length() <= targetSize) {
                 return split;
@@ -164,9 +182,17 @@ final class IcebergSplitSource implements ConnectorSplitSource {
         cacheCandidate = null;
         iterator = null;
         clearPendingFile();
-        if (files == null) return;
         var plan = files;
+        var owner = closeOwner;
         files = null;
+        planFiles = null;
+        convert = null;
+        closeOwner = null;
+        ResourceCloser.closeAll(null, () -> closePlan(plan), owner);
+    }
+
+    private void closePlan(CloseableIterable<FileScanTask> plan) {
+        if (plan == null) return;
         try {
             // The SDK's plan iterable owns its concat/parallel iterator and background work.
             plan.close();
