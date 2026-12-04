@@ -83,7 +83,7 @@ dependencies = [
  "arrow-json",
  "arrow-ord",
  "arrow-row",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "arrow-string",
 ]
@@ -97,7 +97,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "chrono",
  "half",
  "num",
@@ -112,7 +112,7 @@ dependencies = [
  "ahash",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "chrono",
  "chrono-tz",
  "half",
@@ -140,7 +140,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "atoi",
  "base64",
@@ -162,7 +162,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "chrono",
  "csv",
  "csv-core",
@@ -178,7 +178,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd962fc3bf7f60705b25bcaa8eb3318b2545aa1d528656525ebdd6a17a6cd6fb"
 dependencies = [
  "arrow-buffer",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "half",
  "num",
 ]
@@ -193,7 +193,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "flatbuffers",
  "lz4_flex",
  "zstd",
@@ -209,7 +209,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "chrono",
  "half",
  "indexmap",
@@ -228,7 +228,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "half",
  "num",
@@ -244,7 +244,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "half",
 ]
 
@@ -258,6 +258,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrow-schema"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e7574c4175cc731e0d26a8384bc25d455c5e220250988a772c1af843592444b"
+
+[[package]]
 name = "arrow-select"
 version = "53.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -267,7 +273,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "num",
 ]
 
@@ -280,7 +286,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "memchr",
  "num",
@@ -1160,7 +1166,7 @@ dependencies = [
  "arrow",
  "arrow-array",
  "arrow-ipc",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "async-trait",
  "bytes",
  "chrono",
@@ -1206,7 +1212,7 @@ version = "42.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "998761705551f11ffa4ee692cc285b44eb1def6e0d28c4eaf5041b9e2810dc1e"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "async-trait",
  "datafusion-common",
  "datafusion-execution",
@@ -1225,7 +1231,7 @@ dependencies = [
  "arrow",
  "arrow-array",
  "arrow-buffer",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "chrono",
  "half",
  "hashbrown 0.14.5",
@@ -1333,7 +1339,7 @@ checksum = "e68cf5aa7ebcac08bd04bb709a9a6d4963eafd227da62b628133bc509c40f5a0"
 dependencies = [
  "ahash",
  "arrow",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "datafusion-common",
  "datafusion-execution",
  "datafusion-expr",
@@ -1370,7 +1376,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "datafusion-common",
  "datafusion-execution",
  "datafusion-expr",
@@ -1426,7 +1432,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-string",
  "base64",
  "chrono",
@@ -1467,7 +1473,7 @@ version = "42.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "25ca088eb904bf1cfc9c5e5653110c70a6eaba43164085a9d180b35b77ce3b8b"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "datafusion-common",
  "datafusion-execution",
  "datafusion-physical-expr",
@@ -1486,7 +1492,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "async-trait",
  "chrono",
  "datafusion-common",
@@ -1518,7 +1524,7 @@ checksum = "66b9b75b9da10ed656073ac0553708f17eb8fa5a7b065ef9848914c93150ab9e"
 dependencies = [
  "arrow",
  "arrow-array",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "datafusion-common",
  "datafusion-expr",
  "log",
@@ -2395,7 +2401,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-ord",
  "arrow-row",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "async-recursion",
  "async-trait",
@@ -2454,7 +2460,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "bytes",
  "getrandom 0.2.17",
@@ -2472,7 +2478,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-data",
  "arrow-ipc",
- "arrow-schema",
+ "arrow-schema 60.2.0",
  "arrow-select",
  "async-trait",
  "bytes",
@@ -2505,7 +2511,7 @@ checksum = "0ae9e04a71eef248add2f9450b32c726fa28835d7a77a0cebed0833564b59344"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "async-trait",
  "byteorder",
  "bytes",
@@ -2545,7 +2551,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "async-trait",
  "datafusion",
@@ -2575,7 +2581,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "bytemuck",
  "byteorder",
@@ -2612,7 +2618,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "async-recursion",
  "async-trait",
@@ -2647,7 +2653,7 @@ dependencies = [
  "arrow",
  "arrow-array",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "async-recursion",
  "async-trait",
@@ -2703,7 +2709,7 @@ dependencies = [
  "arrow-buffer",
  "arrow-cast",
  "arrow-data",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "arrow-select",
  "async-priority-channel",
  "async-recursion",
@@ -2740,7 +2746,7 @@ checksum = "6430b82c3c7d4bb822dc297b85ec1d5f764420e37a697590ce2a7a040ebb5131"
 dependencies = [
  "arrow-array",
  "arrow-ord",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "bitvec",
  "cc",
  "deepsize",
@@ -2767,7 +2773,7 @@ dependencies = [
  "arrow-array",
  "arrow-buffer",
  "arrow-ipc",
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "async-trait",
  "aws-credential-types",
  "byteorder",
@@ -3261,7 +3267,7 @@ dependencies = [
 name = "pangrova-lance-schema-fence"
 version = "0.1.0"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 53.4.1",
  "flatbuffers",
  "sha2 0.10.9",
 ]

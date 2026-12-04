@@ -22,7 +22,7 @@ arrow-array = "53"
 arrow-data = "53"
 arrow-ipc = "53"
 arrow-select = "53"
-arrow-schema = "53"
+arrow-schema = "60"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 futures = "0.3"
 prost = "0.13"
