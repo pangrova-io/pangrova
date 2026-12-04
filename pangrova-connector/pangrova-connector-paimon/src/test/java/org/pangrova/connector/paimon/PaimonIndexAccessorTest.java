@@ -4,6 +4,10 @@ import org.junit.jupiter.api.Test;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.fs.Path;
@@ -11,6 +15,8 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
 import java.math.BigDecimal;
 import org.pangrova.connector.api.enums.SnapshotRelation;
+import org.pangrova.connector.api.enums.ColumnComparisonOperator;
+import org.pangrova.connector.api.index.statistics.FileColumnStatistics;
 import org.pangrova.connector.api.index.ColumnValueReader;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 
@@ -113,6 +119,112 @@ class PaimonIndexAccessorTest extends PaimonDeleteFixture {
                         .map(split -> (org.apache.paimon.table.source.DataSplit) split)
                         .flatMap(split -> split.dataFiles().stream())
                         .findFirst().orElseThrow().creationTimeEpochMillis()));
+    }
+
+    @Test
+    void reportsRealDenseSdkStatisticsByColumnAndPreservesUnknownCounts() throws Exception {
+        createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full",
+                "metadata.stats-dense-store", "true", "fields.region.stats-mode", "none",
+                "fields.day.stats-mode", "counts"));
+        var first = new StoredRow(11L, "north", "2026-12-04", "alpha");
+        var second = new StoredRow(12L, "south", null, null);
+        writeRows(first, second);
+
+        var file = onlySdkFile();
+        assertThat(file.valueStatsCols()).containsExactly("id", "day", "payload");
+        assertThat(file.valueStats().minValues().getFieldCount()).isEqualTo(3);
+        var stats = currentColumnStatistics();
+        assertThat(stats).extracting(FileColumnStatistics::columnName)
+                .containsExactly("id", "day", "payload");
+        var id = statistic(stats, "id");
+        assertThat(id.minValue()).isEqualTo(11L);
+        assertThat(id.maxValue()).isEqualTo(12L);
+        assertThat(id.nullCount()).isZero();
+        assertThat(id.allRowsSatisfy(ColumnComparisonOperator.GREATER_THAN, 10L)).isTrue();
+        var day = statistic(stats, "day");
+        assertThat(day.minValue()).isNull();
+        assertThat(day.maxValue()).isNull();
+        assertThat(day.nullCount()).isEqualTo(1L);
+        var payload = statistic(stats, "payload");
+        assertThat(payload.minValue()).isEqualTo("alpha");
+        assertThat(payload.maxValue()).isEqualTo("alpha");
+        assertThat(payload.nullCount()).isEqualTo(1L);
+        assertThat(payload.allRowsSatisfy(ColumnComparisonOperator.EQUAL, "alpha")).isFalse();
+        assertThat(stats).allMatch(column -> column.approximateNdv() == -1 && column.totalSizeBytes() == -1);
+        assertThat(readRows()).containsExactlyInAnyOrder(first, second);
+    }
+
+    @Test
+    void leavesDisabledNonDenseSdkStatisticsUnknown() throws Exception {
+        createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full",
+                "metadata.stats-dense-store", "false", "fields.region.stats-mode", "none"));
+        var written = new StoredRow(31L, "unmeasured", "day", "actual");
+        writeRows(written);
+
+        var file = onlySdkFile();
+        assertThat(file.valueStatsCols()).isNull();
+        assertThat(file.valueStats().nullCounts().isNullAt(1)).isTrue();
+        assertThat(file.valueStats().minValues().isNullAt(1)).isTrue();
+        assertThat(file.valueStats().maxValues().isNullAt(1)).isTrue();
+        var stats = currentColumnStatistics();
+        assertThat(stats).extracting(FileColumnStatistics::columnName).containsExactly("id", "day", "payload");
+        assertThat(statistic(stats, "id").nullCount()).isZero();
+        assertThat(statistic(stats, "payload").minValue()).isEqualTo("actual");
+        assertThat(readRows()).containsExactly(written);
+    }
+
+    @Test
+    void projectsHistoricalDenseStatisticsThroughOfficialFieldIdEvolution() throws Exception {
+        createTable(false, true, Map.of("file.format", "parquet", "metadata.stats-mode", "full",
+                "metadata.stats-dense-store", "true", "fields.region.stats-mode", "none"));
+        writeRows(new StoredRow(21L, "north", "day", "preserved"));
+        var old = onlySdkFile();
+        assertThat(old.valueStatsCols()).contains("payload").doesNotContain("region");
+        catalog.alterTable(IDENTIFIER, List.of(SchemaChange.renameColumn("payload", "description"),
+                SchemaChange.addColumn("payload", DataTypes.STRING())), false);
+        catalog.invalidateTable(IDENTIFIER);
+
+        var table = (FileStoreTable) freshTable();
+        assertThat(table.schema().id()).isGreaterThan(old.schemaId());
+        assertThat(onlySdkFile().schemaId()).isEqualTo(old.schemaId());
+        var stats = currentColumnStatistics();
+        var historical = statistic(stats, "description");
+        assertThat(historical.minValue()).isEqualTo("preserved");
+        assertThat(historical.maxValue()).isEqualTo("preserved");
+        assertThat(historical.nullCount()).isZero();
+        assertThat(stats).extracting(FileColumnStatistics::columnName).doesNotContain("payload");
+        var reader = table.newReadBuilder().withProjection(new int[]{3, 4});
+        try (var rows = reader.newRead().createReader(reader.newScan().plan()).toCloseableIterator()) {
+            assertThat(rows.hasNext()).isTrue();
+            var row = rows.next();
+            assertThat(row.getString(0).toString()).isEqualTo("preserved");
+            assertThat(row.isNullAt(1)).isTrue();
+            assertThat(rows.hasNext()).isFalse();
+        }
+    }
+
+    private DataFileMeta onlySdkFile() throws Exception {
+        var files = ((FileStoreTable) freshTable()).newReadBuilder().newScan().plan().splits().stream()
+                .filter(split -> split instanceof DataSplit).map(DataSplit.class::cast)
+                .flatMap(split -> split.dataFiles().stream()).toList();
+        assertThat(files).hasSize(1);
+        return files.get(0);
+    }
+
+    private List<FileColumnStatistics> currentColumnStatistics() throws Exception {
+        var metadata = new PaimonMetadata(catalog, "index_catalog", new PaimonSplitRegistry());
+        var support = metadata.getIndexSupport().orElseThrow();
+        var files = support.getSnapshotAwareMetadata(DATABASE, TABLE_NAME).orElseThrow()
+                .listFilesAtSnapshot(Long.toString(snapshotId()));
+        assertThat(files).hasSize(1);
+        var statistics = metadata.getFileStatistics("index_catalog", DATABASE, TABLE_NAME,
+                List.of(files.get(0).path()));
+        assertThat(statistics).hasSize(1);
+        return statistics.get(0).columnStatistics();
+    }
+
+    private static FileColumnStatistics statistic(List<FileColumnStatistics> fields, String name) {
+        return fields.stream().filter(field -> field.columnName().equals(name)).findFirst().orElseThrow();
     }
 
     @Test
