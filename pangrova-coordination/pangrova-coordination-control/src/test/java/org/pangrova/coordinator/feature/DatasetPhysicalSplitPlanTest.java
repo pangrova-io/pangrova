@@ -98,6 +98,118 @@ class DatasetPhysicalSplitPlanTest {
     }
 
     @Test
+    void resumesBoundedPagesOfTheOriginalMembersAfterReopeningTheIcebergScan() throws Exception {
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("raw"));
+            var table = catalog.createTable(TableIdentifier.of("raw", "source"),
+                    new org.apache.iceberg.Schema(Types.NestedField.required(1, "id", Types.LongType.get())));
+            var files = List.of(writeIds(table, "a", 0, 11, -1, 13, 14),
+                    writeIds(table, "b", 21, 0, 22), writeIds(table, "c", -1));
+            var append = table.newAppend();
+            files.forEach(append::appendFile);
+            append.commit();
+            var metadata = new IcebergMetadata(catalog, "lake");
+            var session = SessionContextConverter.toConnectorSession(new QuerySession("stable-pages", Map.of(),
+                    new UserIdentity("reader", java.util.Set.of(), Map.of(), Instant.EPOCH), "tenant", Optional.empty(),
+                    new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture()),
+                    "lake", "raw");
+            var selected = metadata.bindRead(session, metadata.getTableHandle(session,
+                    new SchemaTableName("raw", "source")));
+            long snapshot = selected.snapshotId().orElseThrow();
+            var relation = compile(selected);
+            var root = "s3://bucket/table";
+            var route = ObjectLocation.forRoot(ExactSourceReadContract.ICEBERG_REVISION_PROFILE, StorageType.S3,
+                    root, "https://storage.example.com", "region", Map.of(), Map.of());
+            var hold = new org.pangrova.ai.control.feature.DatasetSourceHold(
+                    new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source("lake.raw.source",
+                            Long.toString(snapshot), "ICEBERG", "table-uuid", root, SHA),
+                    Sha256Digests.sha256Hex(CATALOG.toByteArray()), selected.sourceIdentity(), "dataset-owner");
+            var context = new DatasetStableScanPlan.Context(SHA, SHA, Sha256Digests.sha256Hex(relation.planBytes()),
+                    hold);
+            // Local official SDK owns rows/positions. Only the accepted S3 version receipt is a fixture.
+            var descriptors = files.stream().map(file -> {
+                String key = Path.of(java.net.URI.create(file.location()).getPath()).getFileName().toString();
+                var candidate = split("s3", key, false, snapshot, file.fileSizeInBytes());
+                return ExactSourceReadContract.attachIceberg(candidate,
+                        route.exactRevision(key, "fixture-original", file.fileSizeInBytes()), root);
+            }).toList();
+            var first = DatasetStableScanPlan.fromAcceptedSplits(context, descriptors);
+            var original = first.pages(relation);
+            var cursor = original.beginning();
+            table.newAppend().appendFile(writeIds(table, "later", 99)).commit();
+            var oldRows = new java.util.HashMap<String, List<Long>>();
+            var columns = new org.apache.iceberg.Schema(table.schema().findField("id"),
+                    org.apache.iceberg.MetadataColumns.FILE_PATH, org.apache.iceberg.MetadataColumns.ROW_POSITION);
+            try (var rows = org.apache.iceberg.data.IcebergGenerics.read(table).project(columns)
+                    .where(org.apache.iceberg.expressions.Expressions.greaterThan("id", 0L))
+                    .useSnapshot(snapshot).build()) {
+                for (var row : rows) {
+                    var key = Path.of(java.net.URI.create(row.getField("_file").toString()).getPath()).getFileName();
+                    oldRows.computeIfAbsent(key.toString(), ignored -> new java.util.ArrayList<>())
+                            .add((Long) row.getField("_pos"));
+                }
+            }
+            assertThat(oldRows).containsOnlyKeys("a.parquet", "b.parquet");
+            assertThat(oldRows.get("a.parquet")).containsExactly(1L, 3L, 4L);
+            assertThat(oldRows.get("b.parquet")).containsExactly(0L, 2L);
+            var reverse = new java.util.ArrayList<>(descriptors);
+            java.util.Collections.reverse(reverse);
+            var reopened = DatasetStableScanPlan.fromAcceptedSplits(context, reverse).pages(relation);
+            var delivered = new java.util.ArrayList<String>();
+            int pageCount = 0;
+            var active = original;
+            while (true) {
+                var page = active.prepare(cursor, 2);
+                if (page.isEmpty()) break;
+                var next = page.orElseThrow();
+                assertThat(++pageCount).isLessThanOrEqualTo(5);
+                var source = next.member().descriptor();
+                assertThat(descriptors).contains(source);
+                var key = Path.of(java.net.URI.create(source.getOpaqueLocation()).getPath()).getFileName().toString();
+                var fetch = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(next.planBytes())
+                        .getRelations(0).getRoot().getInput().getFetch();
+                long after = fetch.getInput().getSort().getInput().getFilter().getCondition().getScalarFunction()
+                        .getArguments(1).getValue().getLiteral().getI64();
+                assertThat(after).isEqualTo(cursor.afterExclusive());
+                long limit = fetch.getCountExpr().getLiteral().getI64();
+                assertThat(limit).isEqualTo(2);
+                var positions = oldRows.getOrDefault(key, List.of()).stream().mapToLong(Long::longValue)
+                        .filter(offset -> offset > after).sorted().limit(limit).toArray();
+                for (long offset : positions) delivered.add(key + ":" + offset);
+                cursor = next.afterDelivery(positions);
+                if (active == original && cursor.afterExclusive() >= 0) {
+                    // Reopen at an actual delivered row, not at the start or a member boundary.
+                    var retried = reopened.prepare(cursor, 2).orElseThrow();
+                    var uninterrupted = original.prepare(cursor, 2).orElseThrow();
+                    assertThat(retried.member().descriptor()).isEqualTo(uninterrupted.member().descriptor());
+                    assertThat(retried.planBytes()).containsExactly(uninterrupted.planBytes());
+                    active = reopened;
+                }
+            }
+            assertThat(active).isSameAs(reopened);
+            assertThat(pageCount).isEqualTo(5);
+            assertThat(delivered).containsExactlyInAnyOrder("a.parquet:1", "a.parquet:3", "a.parquet:4",
+                    "b.parquet:0", "b.parquet:2");
+            assertThat(first.pages(relation).prepare(cursor, 2)).isEmpty();
+        }
+    }
+
+    private static org.apache.iceberg.DataFile writeIds(org.apache.iceberg.Table table, String name, long... values)
+            throws Exception {
+        var writer = Parquet.<org.apache.iceberg.data.Record>writeData(table.io().newOutputFile(
+                        table.location() + "/data/" + name + ".parquet")).schema(table.schema())
+                .createWriterFunc(GenericParquetWriter::create).withSpec(PartitionSpec.unpartitioned()).build();
+        try (writer) {
+            for (long value : values) {
+                var row = GenericRecord.create(table.schema());
+                row.setField("id", value);
+                writer.write(row);
+            }
+        }
+        return writer.toDataFile();
+    }
+
+    @Test
     void providerScopeAndAllCanonicalSplitBytesDefineStableMembership() {
         for (StorageType provider : List.of(StorageType.S3, StorageType.OSS)) {
             String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
@@ -379,16 +491,20 @@ class DatasetPhysicalSplitPlanTest {
     }
 
     private static DataSplit split(String scheme, String name, boolean reversed, long snapshot) {
+        return split(scheme, name, reversed, snapshot, 100);
+    }
+
+    private static DataSplit split(String scheme, String name, boolean reversed, long snapshot, long length) {
         var uri = scheme + "://bucket/table/" + name;
         var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                 .setIceberg(IcebergSplitDetail.newBuilder().setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
-                        .setSnapshotId(snapshot).setDataFileSizeBytes(100));
+                        .setSnapshotId(snapshot).setDataFileSizeBytes(length));
         var paths = RequiredSubfields.newBuilder().addPaths("field").build();
         for (String key : reversed ? List.of("b", "a") : List.of("a", "b")) detail.putRequiredSubfields(key, paths);
         return DataSplit.newBuilder().setSplitId(DataSplitProtoCodec.stableSplitId("iceberg", "lake.raw.source",
-                        Long.toString(snapshot), uri, uri, 0, 100))
+                        Long.toString(snapshot), uri, uri, 0, length))
                 .setConnectorId("iceberg").setSourceId("lake.raw.source")
-                .setSourceSnapshot(Long.toString(snapshot)).setDataObjectId(uri).setOpaqueLocation(uri).setLength(100)
+                .setSourceSnapshot(Long.toString(snapshot)).setDataObjectId(uri).setOpaqueLocation(uri).setLength(length)
                 .setCatalog(CATALOG).setFileDetail(detail).build();
     }
 }

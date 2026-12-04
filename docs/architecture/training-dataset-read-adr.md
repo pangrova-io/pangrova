@@ -207,6 +207,14 @@ before returning a candidate checkpoint (memory is at most one bounded page
 plus a bounded incoming Flight batch); the application still owns committing
 that checkpoint. A crash before consumer commit safely replays the page.
 
+The internal page planner consumes the original retained file descriptor. Its
+in-process position is the split plan digest, a member index in the committed
+order, and the last confirmed physical row position within that member. For
+example, a full page ending at position 17 resumes on the same file with
+`position > 17`; a successful short or empty page starts the next member.
+Preparing a page does not dispatch it or persist progress. No public snapshot
+checkpoint or row order is promised.
+
 This is not yet a public Dataset stable-split route. Normal Native data and
 manifest readers must enforce the exact object revisions, provide unique
 locator scope and qualify the ordered execution before enabling admission.

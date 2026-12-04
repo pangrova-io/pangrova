@@ -13,7 +13,6 @@ import io.substrait.proto.Type;
 import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SimpleExtensionURN;
 import java.util.List;
-import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
@@ -25,44 +24,47 @@ import org.pangrova.protocol.v2.FunctionKind;
  * A bounded, sparse keyset page over exactly one physical object. The trusted caller must independently
  * prove immutable object membership and a unique Native locator. No admission or cursor is created here.
  */
-@Internal
-public final class PhysicalLocatorPagePlan {
-    public static final int MAX_PAGE_ROWS = 4096;
-    public static final long BEFORE_FIRST = -1;
+final class PhysicalLocatorPagePlan {
+    static final int MAX_PAGE_ROWS = 4096;
+    static final long BEFORE_FIRST = -1;
     private static final String COMPARISON = FunctionBindingDeclarations.canonicalUrn(
             FunctionKind.FUNCTION_KIND_SCALAR, "comparison", "gt");
     private static final String SIGNATURE = "gt:i64_i64";
     private static final int MAX_ANCHOR = 1_000_000;
 
-    private PhysicalLocatorPagePlan() {}
+    private final Plan template;
+    private final int comparisonAnchor;
 
-    /** Uses a protected, reproducible single-stage relation, never caller-supplied SQL or serialized bytes. */
-    public static byte[] create(AuthorizedRelation relation, long afterExclusive, int maxRows) {
+    PhysicalLocatorPagePlan(byte[] protectedBytes, List<String> source) {
+        try {
+            var augmented = PhysicalRowLocatorPlanAugmenter.prepend(protectedBytes, source);
+            var builder = SubstraitPlanCodec.parse(augmented).toBuilder();
+            comparisonAnchor = registerComparison(builder);
+            template = builder.build();
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Augmented locator plan is invalid", failure);
+        }
+    }
+
+    /** Compile once per reopened exact plan. Variable page bounds do not require reparsing the protected plan. */
+    static PhysicalLocatorPagePlan forRelation(AuthorizedRelation relation) {
         if (!relation.splitIndependent() || relation.sources().size() != 1
                 || relation.stageGraph().stages().size() != 1 || !relation.stageGraph().transfers().isEmpty()) {
             throw new IllegalArgumentException("Locator page requires a deterministic one-source projection/filter");
         }
         var source = relation.sources().get(0);
-        return create(relation.planBytes(), List.of(source.catalogName(), source.schemaName(), source.tableName()),
-                afterExclusive, maxRows);
+        return new PhysicalLocatorPagePlan(relation.planBytes(),
+                List.of(source.catalogName(), source.schemaName(), source.tableName()));
     }
 
-    static byte[] create(byte[] authorizedPlan, List<String> source, long afterExclusive, int maxRows) {
+    byte[] page(long afterExclusive, int maxRows) {
         if (afterExclusive < BEFORE_FIRST || maxRows <= 0 || maxRows > MAX_PAGE_ROWS) {
             throw new IllegalArgumentException("Physical locator page bounds are invalid");
         }
-        Plan.Builder plan;
-        try {
-            byte[] augmented = PhysicalRowLocatorPlanAugmenter.prepend(authorizedPlan, source);
-            plan = SubstraitPlanCodec.parse(augmented).toBuilder();
-        } catch (InvalidProtocolBufferException failure) {
-            throw new IllegalArgumentException("Augmented locator plan is invalid", failure);
-        }
-        int gt = registerComparison(plan);
-        var root = plan.getRelations(0).getRoot();
+        var root = template.getRelations(0).getRoot();
         var key = SubstraitRelationLayout.rootFieldReference(0);
         var after = Expression.newBuilder().setScalarFunction(Expression.ScalarFunction.newBuilder()
-                .setFunctionReference(gt)
+                .setFunctionReference(comparisonAnchor)
                 .setOutputType(Type.newBuilder().setBool(Type.Boolean.newBuilder()
                         .setNullability(Type.Nullability.NULLABILITY_REQUIRED)))
                 .addArguments(FunctionArgument.newBuilder().setValue(key))
@@ -76,7 +78,8 @@ public final class PhysicalLocatorPagePlan {
         // Output is bounded by a per-page keyset and retains sparse physical positions, not an OFFSET.
         var fetch = Rel.newBuilder().setFetch(FetchRel.newBuilder().setInput(sort)
                 .setOffsetExpr(literal(0)).setCountExpr(literal(maxRows)));
-        return plan.setRelations(0, plan.getRelations(0).toBuilder().setRoot(root.toBuilder().setInput(fetch)))
+        var pageRoot = root.toBuilder().setInput(fetch);
+        return template.toBuilder().setRelations(0, template.getRelations(0).toBuilder().setRoot(pageRoot))
                 .build().toByteArray();
     }
 

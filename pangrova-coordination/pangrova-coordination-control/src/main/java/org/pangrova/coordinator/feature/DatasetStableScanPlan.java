@@ -96,10 +96,12 @@ public final class DatasetStableScanPlan {
         @Override public int hashCode() { return Objects.hash(id, descriptorSha256); }
     }
 
+    private final Context context;
     private final String sha256;
     private final List<Member> members;
 
-    private DatasetStableScanPlan(String sha256, List<Member> members) {
+    private DatasetStableScanPlan(Context context, String sha256, List<Member> members) {
+        this.context = context;
         this.sha256 = sha256;
         this.members = List.copyOf(members);
     }
@@ -107,6 +109,23 @@ public final class DatasetStableScanPlan {
     public String sha256() { return sha256; }
 
     public List<Member> members() { return members; }
+
+    /** Builds bounded pages from this exact plan, never from a reconstructed path or a current snapshot. */
+    DatasetScanPages pages(AuthorizedRelation relation) {
+        if (!Sha256Digests.matchesSha256(relation.planBytes(), context.planSha256())) {
+            throw new IllegalStateException("Stable page compilation differs from the retained Dataset plan");
+        }
+        var template = PhysicalLocatorPagePlan.forRelation(relation);
+        var source = relation.sources().get(0);
+        var selection = source.readBinding().orElseThrow();
+        var hold = context.hold();
+        if (!source.qualifiedName().equals(hold.source().id())
+                || !selection.sourceIdentity().equals(hold.readIdentity()) || selection.snapshotId().isEmpty()
+                || !Long.toString(selection.snapshotId().orElseThrow()).equals(hold.source().snapshot())) {
+            throw new IllegalStateException("Stable page selection differs from the original source");
+        }
+        return new DatasetScanPages(this, template);
+    }
 
     /** Internal planning entry; never activates the returned descriptors or a read lease. */
     static DatasetStableScanPlan prepare(TrainingDatasetStatementService statements, Key key,
@@ -229,7 +248,7 @@ public final class DatasetStableScanPlan {
                 frame(digest, member.descriptorSha256());
                 ordered.add(member);
             });
-            return new DatasetStableScanPlan(HexFormat.of().formatHex(digest.digest()), ordered);
+            return new DatasetStableScanPlan(context, HexFormat.of().formatHex(digest.digest()), ordered);
         }
     }
 
