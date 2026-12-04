@@ -662,6 +662,48 @@ impl SnapshotReadSession {
         )
     }
 
+    /// Ordinary replacement uses the modern accepted V3 source and the
+    /// official fresh field-ID allocation. The private local file stage
+    /// cannot publish or alter that source.
+    #[cfg(feature = "ordinary-create")]
+    pub(crate) async fn stage_ordinary_replacement(
+        &self,
+        parent: &std::path::Path,
+        spill_bytes: u64,
+        writer_cache_bytes: u64,
+        schema: SchemaRef,
+    ) -> Result<crate::modern_dataset_stage::DatasetOverwriteStage> {
+        self.manifest_object.verify().await?;
+        if !matches!(&self.membership, ReadMembership::CatalogV3 { .. }) {
+            return Err(invalid("Ordinary replacement requires its accepted V3 source"));
+        }
+        crate::modern_dataset_stage::DatasetOverwriteStage::open_replacement(
+            &self.manifest, self.manifest_sha256, self.objects.root(None)?.clone(),
+            parent, spill_bytes, writer_cache_bytes, schema,
+        )
+    }
+
+    /// The candidate references only newly allocated successful outputs.
+    /// The original exact accepted version and historical objects remain
+    /// owned by the existing metadata lifecycle.
+    #[cfg(feature = "ordinary-create")]
+    pub(crate) async fn prepare_ordinary_replacement_many(
+        &self,
+        stages: &[crate::modern_dataset_stage::CompletedOverwriteFile],
+        intent_id: &str,
+        transaction_id: uuid::Uuid,
+        timestamp_nanos: u128,
+    ) -> Result<crate::modern_snapshot_change::PreparedSnapshotChange> {
+        self.manifest_object.verify().await?;
+        if !matches!(&self.membership, ReadMembership::CatalogV3 { .. }) {
+            return Err(invalid("Ordinary replacement requires its accepted V3 source"));
+        }
+        crate::modern_dataset_stage::DatasetOverwriteStage::prepare_replacement_many(
+            &self.manifest, self.manifest_sha256, self.objects.root(None)?, stages,
+            intent_id, transaction_id, timestamp_nanos, self.metadata_budget,
+        )
+    }
+
     async fn stable_scope(&self) -> Result<&StableRowScope> {
         self.stable_rows.get_or_try_init(|| {
             StableRowScope::from_manifest(

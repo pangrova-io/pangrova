@@ -70,7 +70,7 @@ mod modern_staged_writer;
 #[cfg(feature = "ordinary-create")]
 #[path = "../../../src/modern_dataset_stage.rs"]
 mod modern_dataset_stage;
-#[cfg(any(feature = "schema-project", feature = "ordinary-append", feature = "ordinary-row-delete"))]
+#[cfg(any(feature = "schema-project", feature = "ordinary-append", feature = "ordinary-create", feature = "ordinary-row-delete"))]
 #[path = "../../../src/modern_snapshot_change.rs"]
 mod modern_snapshot_change;
 #[cfg(feature = "catalog")]

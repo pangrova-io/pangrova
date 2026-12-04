@@ -19,7 +19,7 @@ pub(crate) struct PreparedSnapshotChange {
     pub(crate) transaction: Transaction,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) manifest: Manifest,
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
     pub(crate) files: Vec<crate::modern_staged_writer::VerifiedStagedFile>,
 }
 
@@ -106,6 +106,47 @@ pub(crate) fn build_ordinary_change(
     timestamp_nanos: u128,
     metadata_budget: u64,
 ) -> Result<PreparedSnapshotChange> {
+    build_ordinary_change_with_mark(
+        original, source_manifest_sha256, operation, original.max_allocated_field_id,
+        intent_id, transaction_id, timestamp_nanos, metadata_budget,
+    )
+}
+
+/// Replacement alone advances the existing field-identity high water mark.
+/// Append/project/delete still prove that it did not change.
+#[cfg(feature = "ordinary-create")]
+pub(crate) fn build_ordinary_replacement(
+    original: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    operation: Operation,
+    expected_field_mark: i32,
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    if !matches!(&operation, Operation::Overwrite { .. })
+        || !original.uses_non_reusable_field_ids()
+        || expected_field_mark <= original.max_field_id()
+    {
+        return Err(invalid("Replacement must allocate fresh durable field IDs"));
+    }
+    build_ordinary_change_with_mark(
+        original, source_manifest_sha256, operation, Some(expected_field_mark),
+        intent_id, transaction_id, timestamp_nanos, metadata_budget,
+    )
+}
+
+fn build_ordinary_change_with_mark(
+    original: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    operation: Operation,
+    expected_field_mark: Option<i32>,
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
     let next_version = original
         .version
         .checked_add(1)
@@ -147,7 +188,7 @@ pub(crate) fn build_ordinary_change(
 
     if !indices.is_empty()
         || manifest.version != next_version
-        || manifest.max_allocated_field_id != original.max_allocated_field_id
+        || manifest.max_allocated_field_id != expected_field_mark
         || (manifest.reader_feature_flags ^ original.reader_feature_flags) & !visibility_bits != 0
         || (manifest.writer_feature_flags ^ original.writer_feature_flags) & !visibility_bits != 0
         || manifest.branch != original.branch
@@ -185,7 +226,7 @@ pub(crate) fn build_ordinary_change(
         transaction,
         transaction_bytes,
         manifest,
-        #[cfg(feature = "ordinary-append")]
+        #[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
         files: Vec::new(),
     })
 }
