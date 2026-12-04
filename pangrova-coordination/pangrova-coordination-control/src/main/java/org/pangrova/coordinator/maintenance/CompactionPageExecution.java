@@ -7,9 +7,11 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.LongSupplier;
 
 /**
  * Single-page maintenance orchestration. Placement, execution, cancellation and actual Worker
@@ -22,12 +24,19 @@ public final class CompactionPageExecution {
     private final CompactionMaintenance connector;
     private final CompactionPageAuthority authority;
     private final StageExecutor stages;
+    private final LongSupplier monotonicNanos;
 
     public CompactionPageExecution(CompactionMaintenance connector, CompactionPageAuthority authority,
             StageExecutor stages) {
+        this(connector, authority, stages, System::nanoTime);
+    }
+
+    CompactionPageExecution(CompactionMaintenance connector, CompactionPageAuthority authority,
+            StageExecutor stages, LongSupplier monotonicNanos) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.authority = Objects.requireNonNull(authority, "maintenance authority");
         this.stages = Objects.requireNonNull(stages, "stage executor");
+        this.monotonicNanos = Objects.requireNonNull(monotonicNanos, "monotonic clock");
     }
 
     /**
@@ -63,20 +72,35 @@ public final class CompactionPageExecution {
      * The next cursor is derived from the original durable settlements, not from stage acknowledgements.
      *
      * <p>Recovery can call this again with the same starting cursor. Existing page outcomes are replayed
-     * through the original authority, so the reported measurements cover the same logical batch and
-     * should replace, not be added to, an earlier report of that batch.</p>
+     * through the original authority, so the measurements should replace, not be added to, an earlier
+     * report of the same starting cursor.</p>
      */
     public BatchProgress advanceBatch(CompactionPlanPage.Cursor requested, int pageLimit,
             Runnable requireAuthority) {
+        return advanceBatch(requested, pageLimit, Duration.ofNanos(Long.MAX_VALUE), requireAuthority);
+    }
+
+    /**
+     * Bounds a scheduler visit by elapsed monotonic time as well as page count. This is a yield
+     * boundary, not a timeout: an already-issued page is always advanced through its existing
+     * settlement before considering the elapsed quantum. No Worker cancellation or release is inferred.
+     * Replayed pages may take less time, so a retry may advance a longer logical prefix.
+     */
+    public BatchProgress advanceBatch(CompactionPlanPage.Cursor requested, int pageLimit,
+            Duration elapsedLimit, Runnable requireAuthority) {
         if (pageLimit <= 0 || pageLimit > MAX_PAGES_PER_BATCH) {
             throw new IllegalArgumentException("Compaction batch must request between 1 and "
                     + MAX_PAGES_PER_BATCH + " pages");
         }
+        long quantum = Objects.requireNonNull(elapsedLimit, "elapsed limit").toNanos();
+        if (quantum <= 0) throw new IllegalArgumentException("Compaction elapsed limit must be positive");
         var next = Optional.of(Objects.requireNonNull(requested, "requested cursor"));
         Objects.requireNonNull(requireAuthority, "authority fence");
         var statistics = Optional.of(CompactionWorkStatistics.empty());
         int completed = 0;
+        long started = monotonicNanos.getAsLong();
         while (completed < pageLimit && next.isPresent()) {
+            if (completed > 0 && monotonicNanos.getAsLong() - started >= quantum) break;
             var state = advance(next.orElseThrow(), requireAuthority);
             statistics = accumulateStatistics(statistics, state);
             next = state.issued().page().next();

@@ -13,6 +13,7 @@ import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -22,6 +23,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
@@ -84,6 +86,39 @@ class CompactionPageExecutionTest {
                 "issue:2", "stage:2", "settle:2", "issue:3", "stage:3", "settle:3");
         assertThat(fixture.planReads).isEqualTo(3);
         assertThat(fixture.actualStages).isEqualTo(4);
+    }
+
+    @Test
+    void yieldsAfterDurablePageSettlementWhenElapsedQuantumIsConsumed() {
+        var fixture = new Fixture();
+        var third = new CompactionPlanPage.Cursor(PLAN, 3, Optional.of("continuation-2"));
+        fixture.pages.put(SECOND, new CompactionPlanPage(SECOND, List.of(group(2)), Optional.of(third)));
+        fixture.pages.put(third, new CompactionPlanPage(third, List.of(group(3)), Optional.empty()));
+        var clock = new AtomicLong();
+        fixture.afterSettlement = () -> clock.addAndGet(4);
+        var execution = new CompactionPageExecution(fixture, fixture, fixture, clock::get);
+
+        // Time is consumed by complete Worker stages. The second page must settle before yielding,
+        // even though the requested quantum is smaller than the total time of the two stages.
+        var partial = execution.advanceBatch(FIRST, 4, Duration.ofNanos(7), fixture::requireAuthority);
+        assertThat(partial.completedPages()).isEqualTo(2);
+        assertThat(partial.next()).contains(third);
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0",
+                "issue:2", "stage:2", "settle:2");
+        assertThat(fixture.actualStages).isEqualTo(3);
+        assertThat(clock.get()).isEqualTo(8);
+
+        // A fresh scheduler visit may replay the settled prefix faster than the initial visit.
+        // It must not invent new attempts or skip the next durably unissued page.
+        var resumed = new CompactionPageExecution(fixture, fixture, fixture, clock::get)
+                .advanceBatch(FIRST, 4, Duration.ofNanos(7), fixture::requireAuthority);
+        assertThat(resumed.next()).isEmpty();
+        assertThat(resumed.completedPages()).isEqualTo(3);
+        assertThat(fixture.actualStages).isEqualTo(4);
+        assertThat(fixture.planReads).isEqualTo(3);
+        assertThat(resumed.statistics()).contains(new CompactionWorkStatistics(3, 4, 8, 2000, 64, 4, 1024));
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0",
+                "issue:2", "stage:2", "settle:2", "issue:3", "stage:3", "settle:3");
     }
 
     @Test
@@ -242,6 +277,7 @@ class CompactionPageExecutionTest {
         private boolean withholdDrains;
         private boolean loseLeaseAfterStage;
         private boolean leaseHeld = true;
+        private Runnable afterSettlement = () -> {};
 
         private Fixture() {
             pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0), group(1)), Optional.of(SECOND)));
@@ -328,6 +364,7 @@ class CompactionPageExecutionTest {
             var settled = new State(issued, Optional.of(receipts));
             records.put(issued.page().cursor(), settled);
             events.add("settle:" + issued.page().cursor().ordinal());
+            afterSettlement.run();
             if (failAfterSettlement) {
                 failAfterSettlement = false;
                 throw new IllegalStateException("settlement acknowledgement lost");
