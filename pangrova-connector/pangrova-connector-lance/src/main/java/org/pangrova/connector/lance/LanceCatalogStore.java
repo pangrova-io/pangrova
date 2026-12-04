@@ -18,9 +18,15 @@ import java.util.Optional;
 /** Format codec over the sole metadata source authority; this connector never opens a JDBC connection. */
 final class LanceCatalogStore {
     private final ManagedSourceCatalog authority;
+    private final int pageBound;
 
     LanceCatalogStore(ManagedSourceCatalog authority) {
+        this(authority, ManagedSourceCatalog.MAX_LISTING_PAGE);
+    }
+
+    LanceCatalogStore(ManagedSourceCatalog authority, int pageBound) {
         this.authority = java.util.Objects.requireNonNull(authority);
+        this.pageBound = ManagedSourceCatalog.requireListingPage(pageBound);
     }
 
     void createSchema(String catalog, String tenant, String schema) {
@@ -29,14 +35,40 @@ final class LanceCatalogStore {
         authority.createSchema(tenant, schema);
     }
 
+    /** Reads every schema page without ever holding more than one bounded page per authority read. */
     List<String> listSchemas(String catalog, String tenant) {
         requireCatalog(catalog);
-        return authority.listSchemas(tenant);
+        List<String> values = new java.util.ArrayList<>();
+        String after = "";
+        while (true) {
+            List<String> page = authority.listSchemas(tenant, after, pageBound);
+            values.addAll(page);
+            if (page.size() < pageBound) {
+                return List.copyOf(values);
+            }
+            after = page.get(page.size() - 1);
+        }
     }
 
-    List<SchemaTableName> list(String catalog, String tenant) {
+    boolean schemaExists(String catalog, String tenant, String schema) {
         requireCatalog(catalog);
-        return authority.listTables(tenant);
+        requireSchema(schema);
+        return authority.schemaExists(tenant, schema);
+    }
+
+    /** Reads every table page, pushing the optional schema restriction into the authority read. */
+    List<SchemaTableName> list(String catalog, String tenant, Optional<String> schema) {
+        requireCatalog(catalog);
+        List<SchemaTableName> values = new java.util.ArrayList<>();
+        SchemaTableName after = new SchemaTableName("", "");
+        while (true) {
+            List<SchemaTableName> page = authority.listTables(tenant, schema, after, pageBound);
+            values.addAll(page);
+            if (page.size() < pageBound) {
+                return List.copyOf(values);
+            }
+            after = page.get(page.size() - 1);
+        }
     }
 
     void create(LanceTableHandle table) {

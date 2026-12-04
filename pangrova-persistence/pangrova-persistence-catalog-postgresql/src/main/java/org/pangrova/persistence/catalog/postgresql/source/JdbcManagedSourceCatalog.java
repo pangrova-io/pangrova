@@ -213,12 +213,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
-    @Override public List<String> listSchemas(String tenant) {
+    @Override public List<String> listSchemas(String tenant, String afterSchema, int limit) {
+        int bound = ManagedSourceCatalog.requireListingPage(limit);
+        String cursor = afterSchema == null ? "" : afterSchema;
         return transaction(connection -> {
             guard.requireCatalog(connection, tenant);
             try (var statement = connection.prepareStatement("SELECT schema_name FROM managed_source_schemas "
-                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? ORDER BY schema_name")) {
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name>? "
+                + "ORDER BY schema_name LIMIT ?")) {
                 bindCatalog(statement, tenant);
+                statement.setString(4, cursor);
+                statement.setInt(5, bound);
                 try (var result = statement.executeQuery()) {
                     List<String> values = new ArrayList<>();
                     while (result.next()) values.add(result.getString(1));
@@ -228,21 +233,56 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
-    @Override public List<SchemaTableName> listTables(String tenant) {
+    @Override public boolean schemaExists(String tenant, String schema) {
+        text(schema);
         return transaction(connection -> {
             guard.requireCatalog(connection, tenant);
-            try (var statement = connection.prepareStatement(
-                "SELECT schema_name,table_name FROM managed_source_heads "
-                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? ORDER BY "
-                + "schema_name,table_name")) {
-                bindCatalog(statement, tenant);
+            try (var statement = connection.prepareStatement("SELECT 1 FROM managed_source_schemas "
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=? LIMIT 1")) {
+                bindNamespace(statement, tenant, schema);
                 try (var result = statement.executeQuery()) {
-                    List<SchemaTableName> values = new ArrayList<>();
-                    while (result.next()) values.add(new SchemaTableName(result.getString(1), result.getString(2)));
-                    return List.copyOf(values);
+                    return result.next();
                 }
             }
         });
+    }
+
+    @Override public List<SchemaTableName> listTables(String tenant, Optional<String> schema,
+            SchemaTableName after, int limit) {
+        int bound = ManagedSourceCatalog.requireListingPage(limit);
+        SchemaTableName cursor = after == null ? new SchemaTableName("", "") : after;
+        return transaction(connection -> {
+            guard.requireCatalog(connection, tenant);
+            if (schema.isPresent()) {
+                try (var statement = connection.prepareStatement(
+                    "SELECT schema_name,table_name FROM managed_source_heads "
+                    + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=? "
+                    + "AND table_name>? ORDER BY schema_name,table_name LIMIT ?")) {
+                    bindNamespace(statement, tenant, schema.get());
+                    statement.setString(5, cursor.table());
+                    statement.setInt(6, bound);
+                    return readHeads(statement);
+                }
+            }
+            try (var statement = connection.prepareStatement(
+                "SELECT schema_name,table_name FROM managed_source_heads "
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
+                + "AND (schema_name,table_name)>(?,?) ORDER BY schema_name,table_name LIMIT ?")) {
+                bindCatalog(statement, tenant);
+                statement.setString(4, cursor.schema());
+                statement.setString(5, cursor.table());
+                statement.setInt(6, bound);
+                return readHeads(statement);
+            }
+        });
+    }
+
+    private static List<SchemaTableName> readHeads(PreparedStatement statement) throws SQLException {
+        try (var result = statement.executeQuery()) {
+            List<SchemaTableName> values = new ArrayList<>();
+            while (result.next()) values.add(new SchemaTableName(result.getString(1), result.getString(2)));
+            return List.copyOf(values);
+        }
     }
 
     @Override public void create(SourceTableState table) {

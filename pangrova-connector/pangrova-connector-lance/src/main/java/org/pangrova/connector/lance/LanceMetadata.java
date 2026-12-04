@@ -87,7 +87,7 @@ public final class LanceMetadata implements ConnectorMetadata {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Lance publishes no schema properties; declared schema properties are rejected, never dropped");
         }
-        if (store.get().listSchemas(catalog, tenant).contains(schemaName)) {
+        if (store.get().schemaExists(catalog, tenant, schemaName)) {
             throw new SchemaAlreadyExistsException(schemaName);
         }
         store.get().createSchema(catalog, tenant, schemaName);
@@ -101,15 +101,14 @@ public final class LanceMetadata implements ConnectorMetadata {
     @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
         String tenant = LanceSessionIdentity.tenant(session);
         LanceCatalogStore.requireSchema(schemaName);
-        if (!store.get().listSchemas(catalog, tenant).contains(schemaName)) {
+        if (!store.get().schemaExists(catalog, tenant, schemaName)) {
             throw new SchemaNotFoundException(schemaName);
         }
         return Optional.empty();
     }
     @Override public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
         String tenant = LanceSessionIdentity.tenant(session);
-        return store.get().list(catalog, tenant).stream()
-                .filter(table -> schemaName.isEmpty() || schemaName.orElseThrow().equals(table.schema())).toList();
+        return store.get().list(catalog, tenant, schemaName);
     }
     @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
         String tenant = LanceSessionIdentity.tenant(session);

@@ -60,6 +60,16 @@ and `JournalWriteException` belong to `persistence-query-api`. The same-connecti
 are standalone API values; the `ManagedSourceCatalog` extension consumes them.
 This split preserves the original validation, authority checks and SQL transaction owners.
 
+`ManagedSourceCatalog` reads schema and table names as bounded keyset pages. Every listing
+call takes an exclusive cursor plus a page bound, the port fixes `MAX_LISTING_PAGE` and
+rejects a bound outside `1..MAX_LISTING_PAGE` before any statement is prepared, and
+`schemaExists` is a dedicated single-row read rather than a listing. The PostgreSQL
+implementation orders by the stored primary key using the column's own collation, so the
+cursor predicate and the `ORDER BY` can never disagree, and it pushes a schema filter into
+SQL instead of filtering a materialized list. `LanceCatalogStore` is the only owner that
+loops those pages, so a catalog read holds at most one page of names; the SQL-facing
+`ConnectorMetadata.listTables` still returns the complete name list to Calcite.
+
 `ConnectorSplitSource.fixed(splits)` snapshots its input, returns at most the positive requested batch
 size, and supports idempotent close. `ConnectorBinaryPageCodec` uses **CUSTOM_BINARY**,
 not Arrow IPC. It supports null/string/int/long/double/boolean; unsupported values
