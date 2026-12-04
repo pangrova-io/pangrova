@@ -7,6 +7,8 @@ import org.apache.iceberg.StaticTableOperations;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
+import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import org.pangrova.connector.api.metadata.Constraint;
@@ -39,11 +41,22 @@ import java.util.function.Supplier;
 public final class IcebergRetainedFileScan {
     private IcebergRetainedFileScan() {}
 
+    /** Explicit materialized metadata view for callers which own the complete inventory budget. */
     public static List<DataSplit> plan(IcebergCatalogPublication.Retained retained, SourceCatalogDeclaration catalog,
             Supplier<ObjectStoreAccessorProvider> stores) throws IOException {
         var snapshot = retained.forRead(catalog);
-        return withTable(snapshot, stores, table -> plan(snapshot, table, null, null, null).stream()
-                .map(SelectedSplit::toDataSplit).toList());
+        // Existing explicit metadata materialization callers may still collect the complete plan.
+        var source = open(snapshot, stores, null, null, null, ignored -> {});
+        var result = new ArrayList<DataSplit>();
+        try {
+            while (!source.isFinished()) {
+                source.getNextBatch(256).forEach(split ->
+                        result.add(CanonicalConnectorSplit.from(split)));
+            }
+            return List.copyOf(result);
+        } finally {
+            source.close();
+        }
     }
 
     @FunctionalInterface
@@ -53,6 +66,17 @@ public final class IcebergRetainedFileScan {
 
     static <T> T withTable(RetainedIcebergSnapshot retained, Supplier<ObjectStoreAccessorProvider> stores,
             TableRead<T> action) throws IOException {
+        try (var view = openTable(retained, stores)) {
+            return action.apply(view.table());
+        }
+    }
+
+    private record TableView(BaseTable table, IcebergRetainedFileIO io) implements AutoCloseable {
+        @Override public void close() { io.close(); }
+    }
+
+    private static TableView openTable(RetainedIcebergSnapshot retained,
+            Supplier<ObjectStoreAccessorProvider> stores) throws IOException {
         var catalog = retained.catalog();
         if (!catalog.allowedTenants().isEmpty() && !catalog.allowedTenants().contains(retained.key().tenant())) {
             throw new SecurityException("Iceberg read tenant is outside the accepted catalog");
@@ -71,8 +95,9 @@ public final class IcebergRetainedFileScan {
         if (!Sha256Digests.equalSha256(membership.digest(scope), retained.membershipDigest())) {
             throw new IllegalArgumentException("Retained Iceberg membership differs from its original seal or root");
         }
-        try (var io = IcebergRetainedFileIO.open(scope.tableRoot(), location, stores.get(), revisions,
-                IcebergExactInputFile.MAX_WINDOW_BYTES, 4)) {
+        var io = IcebergRetainedFileIO.open(scope.tableRoot(), location, stores.get(), revisions,
+                IcebergExactInputFile.MAX_WINDOW_BYTES, 4);
+        try {
             var metadata = IcebergPublicationMetadata.read(io, retained.metadataUri());
             if (metadata.formatVersion() != 2 || !metadata.uuid().equals(retained.tableUuid().toString())
                     || !metadata.location().equals(scope.tableRoot())
@@ -83,7 +108,10 @@ public final class IcebergRetainedFileScan {
                 throw new IllegalStateException("Selected Iceberg metadata differs from the committed snapshot");
             }
             String source = qualified(retained);
-            return action.apply(new BaseTable(new StaticTableOperations(metadata, io), source));
+            return new TableView(new BaseTable(new StaticTableOperations(metadata, io), source), io);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, io);
+            throw failure;
         }
     }
 
@@ -92,8 +120,21 @@ public final class IcebergRetainedFileScan {
         return retained.catalog().deployment().catalog() + "." + name.schema() + "." + name.table();
     }
 
-    static List<SelectedSplit> plan(RetainedIcebergSnapshot retained, BaseTable table, IcebergTableHandle handle,
-            Constraint constraint, SplitPlanningBudget budget) throws IOException {
+    static ConnectorSplitSource open(RetainedIcebergSnapshot retained, Supplier<ObjectStoreAccessorProvider> stores,
+            IcebergTableHandle handle, Constraint constraint, SplitPlanningBudget budget,
+            java.util.function.Consumer<BaseTable> validate) throws IOException {
+        var view = openTable(retained, stores);
+        try {
+            validate.accept(view.table());
+            return source(retained, view.table(), handle, constraint, budget, view::close);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, view);
+            throw failure;
+        }
+    }
+
+    static ConnectorSplitSource source(RetainedIcebergSnapshot retained, BaseTable table, IcebergTableHandle handle,
+            Constraint constraint, SplitPlanningBudget budget, Runnable closeView) {
         var catalog = retained.catalog();
         var deployment = catalog.deployment();
         var binding = CatalogExecutionBinding.newBuilder().setCatalogName(deployment.catalog())
@@ -110,29 +151,25 @@ public final class IcebergRetainedFileScan {
                         .thenComparingInt(ColumnMapping::sourceFieldId)
                         .thenComparing(ColumnMapping::sourceName, Utf8Order::compareUnsigned))
                 .toList();
-        var result = new ArrayList<SelectedSplit>();
         var paths = new HashSet<String>();
-        try (var tasks = scan.planFiles()) {
-            for (var task : tasks) {
-                if (budget != null) budget.check(result.size() + 1L);
-                String uri = task.file().location();
-                var member = retained.members().get(uri);
-                if (member == null || !paths.add(uri)) {
-                    throw new IllegalStateException("Selected Iceberg data file lacks a unique original receipt");
-                }
-                var planned = converter.convert(task, source, handle == null ? "TIME_TRAVEL" : handle.readMode(),
-                        retained.snapshot(),
-                        0, 0, scan.schema(), mappings);
-                var split = planned.toDataSplit().toBuilder().setCatalog(binding).build();
-                // Map.copyOf in the ordinary split has no iteration-order guarantee.
-                var partitions = split.getPartitionValuesList().stream().sorted(
-                        (a, b) -> Utf8Order.compareUnsigned(a.getColumnName(), b.getColumnName())).toList();
-                var canonical = split.toBuilder().clearPartitionValues().addAllPartitionValues(partitions).build();
-                result.add(new SelectedSplit(planned, ExactSourceReadContract.attachIceberg(
-                        canonical, member.revision(), retained.tableRoot())));
+        var selectedScan = scan;
+        return IcebergSplitSource.wholeFiles(source, selectedScan::planFiles, task -> {
+            String uri = task.file().location();
+            var member = retained.members().get(uri);
+            if (member == null || !paths.add(uri)) {
+                throw new IllegalStateException("Selected Iceberg data file lacks a unique original receipt");
             }
-        }
-        return List.copyOf(result);
+            var planned = converter.convert(task, source, handle == null ? "TIME_TRAVEL" : handle.readMode(),
+                    retained.snapshot(),
+                    0, 0, selectedScan.schema(), mappings);
+            var split = planned.toDataSplit().toBuilder().setCatalog(binding).build();
+            // Map.copyOf in the ordinary split has no iteration-order guarantee.
+            var partitions = split.getPartitionValuesList().stream().sorted(
+                    (a, b) -> Utf8Order.compareUnsigned(a.getColumnName(), b.getColumnName())).toList();
+            var canonical = split.toBuilder().clearPartitionValues().addAllPartitionValues(partitions).build();
+            return new SelectedSplit(planned, ExactSourceReadContract.attachIceberg(
+                    canonical, member.revision(), retained.tableRoot()));
+        }, budget, closeView);
     }
 
     record SelectedSplit(IcebergSplit source, DataSplit toDataSplit) implements CanonicalConnectorSplit {

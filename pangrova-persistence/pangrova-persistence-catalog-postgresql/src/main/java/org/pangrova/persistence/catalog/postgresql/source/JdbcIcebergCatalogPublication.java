@@ -22,6 +22,8 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -175,30 +177,79 @@ final class JdbcIcebergCatalogPublication {
 
     static void loadRetained(Connection c, CatalogWriteObjectReservation.Plan p, Accepted accepted,
             Inventory inventory) throws SQLException {
-        var inherited = new ArrayList<Receipt>();
+        CatalogObjectMembership seal;
+        // A forward-only JDBC cursor keeps the result page bounded. SQL's bytea order is the
+        // canonical unsigned UTF-8 URI order, independent of the database's text collation.
         try (var read = c.prepareStatement("""
                 SELECT s.* FROM iceberg_catalog_publication_members m
                 JOIN write_commit_reserved_objects s ON s.reservation=m.reservation
-                WHERE m.fingerprint=? ORDER BY s.uri COLLATE "C" LIMIT ?
-                """)) {
+                WHERE m.fingerprint=? ORDER BY convert_to(s.uri,'UTF8') LIMIT ?
+                """, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
             read.setString(1, accepted.fingerprint());
             read.setInt(2, MAX_OBJECTS + 1);
+            read.setFetchSize(PAGE);
             try (var rows = read.executeQuery()) {
-                while (rows.next()) {
-                    var member = retainedMember(rows, p);
-                    inventory.add(member);
-                    inherited.add(member.receipt());
+                seal = CatalogObjectMembership.retained(p.scope(), new RetainedMemberCursor(rows, p, inventory));
+            } catch (RetainedReadFailure failure) {
+                var original = (SQLException) failure.getCause();
+                for (var suppressed : failure.getSuppressed()) {
+                    if (suppressed != original) original.addSuppressed(suppressed);
                 }
+                throw original;
             }
         }
-        inherited.sort((a, b) -> java.util.Arrays.compareUnsigned(
-                a.uri().getBytes(StandardCharsets.UTF_8), b.uri().getBytes(StandardCharsets.UTF_8)));
-        var seal = CatalogObjectMembership.retained(p.scope(), inherited.iterator());
         if (seal.objectCount(p.scope()) != accepted.count()
                 || !Sha256Digests.equalSha256(seal.digest(p.scope()), accepted.membershipDigest())
                 || !inventory.rows.containsKey(accepted.uri())) {
             throw new IllegalStateException("Retained Iceberg parent membership differs");
         }
+    }
+
+    private static final class RetainedMemberCursor implements Iterator<Receipt> {
+        private final ResultSet rows;
+        private final CatalogWriteObjectReservation.Plan plan;
+        private final Inventory inventory;
+        private boolean loaded;
+        private boolean available;
+
+        RetainedMemberCursor(ResultSet rows, CatalogWriteObjectReservation.Plan plan, Inventory inventory) {
+            this.rows = rows;
+            this.plan = plan;
+            this.inventory = inventory;
+        }
+
+        @Override
+        public boolean hasNext() {
+            if (!loaded) {
+                try {
+                    available = rows.next();
+                    loaded = true;
+                } catch (SQLException failure) {
+                    throw new RetainedReadFailure(failure);
+                }
+            }
+            return available;
+        }
+
+        @Override
+        public Receipt next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            try {
+                var member = retainedMember(rows, plan);
+                inventory.add(member);
+                loaded = false;
+                return member.receipt();
+            } catch (SQLException failure) {
+                throw new RetainedReadFailure(failure);
+            }
+        }
+    }
+
+    /** Preserves the original checked JDBC failure across the seal's Iterator contract. */
+    private static final class RetainedReadFailure extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        RetainedReadFailure(SQLException cause) { super(cause); }
     }
 
     private static Member retainedMember(ResultSet row, CatalogWriteObjectReservation.Plan p) throws SQLException {

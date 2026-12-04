@@ -133,6 +133,45 @@ final class IcebergServingReadFixture {
         })).isInstanceOf(SecurityException.class).hasMessageContaining("lease expired");
     }
 
+    static List<DataSplit> streamRetainedBatches(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, long snapshot) {
+        var host = authority(db, first);
+        var context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
+            @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
+        };
+        var properties = new HashMap<>(first.declaration().properties());
+        properties.put("native.storage.s3.access-key", "fixture");
+        properties.put("native.storage.s3.secret-key", "fixture");
+        var connector = new IcebergConnectorFactory().create("lake", properties, context);
+        try {
+            var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("reader", "lake",
+                    "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "historical-read"));
+            var metadata = connector.getMetadata(session);
+            var found = metadata.discoverRead(session, new SchemaTableName("db", "docs"));
+            var selector = ((IcebergTableHandle) found.handle()).withSnapshotId(snapshot);
+            var bound = found.binder().bind(session, selector, identity ->
+                    assertThat(identity.orElseThrow().formatTableUuid()).isEqualTo(first.plan().tableUuid().toString()));
+            metadata.validateReadBinding(session, bound);
+            var source = connector.getSplitManager().getBoundSplits(null, session, metadata, bound, null,
+                    Constraint.EMPTY, SplitPlanningBudget.standard());
+            try {
+                assertThat(source.getNextBatch(1)).hasSize(1);
+                assertThat(source.isFinished()).isFalse();
+            } finally {
+                source.close();
+            }
+            assertThat(source.isFinished()).isTrue();
+            var reopened = connector.getSplitManager().getBoundSplits(null, session, metadata, bound, null,
+                    Constraint.EMPTY, SplitPlanningBudget.standard());
+            var result = drain(reopened, 1);
+            metadata.validateReadBinding(session, bound);
+            return result;
+        } finally {
+            connector.shutdown();
+        }
+    }
+
     static String observeVersion(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
         var host = authority(db, first);
         var context = new ConnectorContext() {
@@ -228,16 +267,25 @@ final class IcebergServingReadFixture {
             if (!verifyUnqualifiedRewrites) verifyOrdinaryLifecycle(metadata, session, materializations);
             var splits = connector.getSplitManager().getBoundSplits(null, session, metadata, bound, null,
                     Constraint.EMPTY, SplitPlanningBudget.standard());
-            try {
-                var page = splits.getNextBatch(2).stream().map(CanonicalConnectorSplit::from).toList();
-                assertThat(splits.isFinished()).isTrue();
-                return page;
-            } finally {
-                splits.close();
-            }
+            return drain(splits, 2);
         } finally {
             connector.shutdown();
         }
+    }
+
+    private static List<DataSplit> drain(org.pangrova.connector.api.metadata.ConnectorSplitSource source,
+            int batchSize) {
+        var result = new java.util.ArrayList<DataSplit>();
+        try {
+            while (!source.isFinished()) {
+                var batch = source.getNextBatch(batchSize);
+                assertThat(batch.size()).isLessThanOrEqualTo(batchSize);
+                batch.forEach(split -> result.add(CanonicalConnectorSplit.from(split)));
+            }
+        } finally {
+            source.close();
+        }
+        return List.copyOf(result);
     }
 
     private static void verifyDatasetOwners(DataSource db, ConnectorMetadata metadata, ConnectorSession session,

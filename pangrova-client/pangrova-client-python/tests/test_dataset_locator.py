@@ -1,5 +1,6 @@
 """Actual Arrow Flight transport + production terminal-confirming reader; endpoint authority is a fixture."""
 
+from hashlib import sha256
 from threading import Thread
 from time import monotonic
 import unittest
@@ -85,6 +86,38 @@ class LocatorPageTest(unittest.TestCase):
         self.assertTrue(empty.exhausted)
         self.assertEqual(empty.candidate.confirmed_position, first.candidate.confirmed_position)
         self.assertTrue(LocatorCheckpoint.from_token(empty.candidate.to_token()).exhausted)
+
+    def test_large_sparse_stream_preserves_order_across_bounded_flight_pages(self):
+        page_rows = 4096
+        total_rows = 16 * page_rows + 7
+        checkpoint = INITIAL
+        expected = sha256()
+        delivered = sha256()
+        maximum_arrow_bytes = 0
+        # Each page is independently streamed by Flight; only its payload and the
+        # previous application-confirmed position are retained by the consumer.
+        for start in range(0, total_rows, page_rows):
+            stop = min(start + page_rows, total_rows)
+            positions = range(start * 3, stop * 3, 3)
+            batches = [_batch(list(positions[i:i + 251])) for i in range(0, len(positions), 251)]
+            page = self._read(batches, checkpoint, rows=page_rows, size=2 * 1024 * 1024)
+            self.assertEqual(page.candidate.confirmed_position, (stop - 1) * 3)
+            self.assertEqual(page.exhausted, stop == total_rows)
+            for pos in positions:
+                expected.update(f"row-{pos}\n".encode())
+            for batch in page.batches:
+                for value in batch.column(0).to_pylist():
+                    delivered.update((value + "\n").encode())
+            maximum_arrow_bytes = max(maximum_arrow_bytes, sum(
+                batch.get_total_buffer_size() for batch in page.batches))
+            checkpoint = LocatorCheckpoint.from_token(page.candidate.to_token())
+            # Simulate consumer commit and release, followed by a fresh connection.
+            del page, batches
+        self.assertEqual(delivered.digest(), expected.digest())
+        self.assertTrue(checkpoint.exhausted)
+        self.assertLess(maximum_arrow_bytes, 2 * 1024 * 1024)
+        print(f"Flight rows={total_rows}, max retained Arrow page bytes={maximum_arrow_bytes}, "
+              f"process Arrow peak bytes={pa.default_memory_pool().max_memory()}")
 
     def test_rejects_late_reorder_duplicate_over_budget_or_failed_terminal_before_ack(self):
         for batches in ([_batch([5]), _batch([3])], [_batch([3]), _batch([3])], [_batch([None])]):

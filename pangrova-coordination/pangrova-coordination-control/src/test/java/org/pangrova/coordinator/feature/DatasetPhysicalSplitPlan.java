@@ -219,7 +219,7 @@ public final class DatasetPhysicalSplitPlan {
         if (from.exhausted()) throw new IllegalStateException("Physical Dataset checkpoint member is exhausted");
         requireCompilation(context, current);
         return new PreparedPage(member, from,
-                PhysicalLocatorPagePlan.create(current, from.confirmedPosition(), maxRows));
+                PhysicalLocatorPagePlan.forRelation(current).page(from.confirmedPosition(), maxRows));
     }
 
     private static void requireCompilation(Context context, AuthorizedRelation relation) {
