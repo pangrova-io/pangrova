@@ -231,6 +231,14 @@ impl AcceptedAppendStage {
         self.writer.write(batch).await
     }
 
+    pub(crate) async fn write_native_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.writer.write_native_batch(batch).await
+    }
+
+    pub(crate) fn conversion_copied_bytes(&self) -> u64 {
+        self.writer.conversion_copied_bytes()
+    }
+
     pub(crate) async fn finish(
         &mut self,
     ) -> Result<Option<lance_file::writer::FileWriteSummary>> {

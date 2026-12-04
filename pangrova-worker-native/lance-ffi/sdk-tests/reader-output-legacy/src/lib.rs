@@ -3,3 +3,7 @@
 #[cfg(test)]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;
+
+#[cfg(test)]
+#[path = "../../../src/physical_schema.rs"]
+mod physical_schema;

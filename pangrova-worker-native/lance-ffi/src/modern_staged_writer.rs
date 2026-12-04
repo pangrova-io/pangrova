@@ -94,6 +94,7 @@ pub(crate) struct ModernStagedWriter {
     column_indices: Vec<i32>,
     facts: Option<StagedFileFacts>,
     rows: u64,
+    conversion_copied_bytes: u64,
     state: StageState,
 }
 
@@ -177,8 +178,29 @@ impl ModernStagedWriter {
             column_indices,
             facts: None,
             rows: 0,
+            conversion_copied_bytes: 0,
             state: StageState::Open,
         })
+    }
+
+    /// Adapt only the existing Native physical output representation before
+    /// writing an ordinary batch. The accepted Lance field IDs and schema
+    /// remain authoritative. The direct SDK write path still requires an
+    /// exact schema and does not coerce mismatched numeric values.
+    pub(crate) async fn write_native_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if self.state != StageState::Open {
+            return Err(Error::invalid_input("Modern physical stage is closed or failed"));
+        }
+        self.state = StageState::Failed;
+        let adapted = crate::physical_schema::adapt_batch(
+            batch, self.schema.clone(), &mut self.conversion_copied_bytes,
+        )?;
+        self.state = StageState::Open;
+        self.write(&adapted).await
+    }
+
+    pub(crate) fn conversion_copied_bytes(&self) -> u64 {
+        self.conversion_copied_bytes
     }
 
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -375,6 +397,60 @@ mod tests {
                     .unwrap();
             assert_eq!(decoded.try_next().await.unwrap().unwrap(), batch);
             assert!(decoded.try_next().await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn native_nullable_vectors_reopen_from_the_official_staged_file() {
+        use arrow_array::{ffi, types::Float64Type, FixedSizeListArray, Float64Array, ListArray, StructArray};
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let dim = 2;
+            let child = Arc::new(Field::new("item", DataType::Float64, true));
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("embedding", DataType::FixedSizeList(child, dim), true),
+            ]));
+            let value = |i: usize| i as f64 + 0.0000000001;
+            let vectors = ListArray::from_iter_primitive::<Float64Type, _, _>(
+                (0..4096).map(|i| if (1024..3072).contains(&i) { None }
+                    else { Some(vec![Some(value(i)), None]) }),
+            );
+            let source = Arc::new(ArrowSchema::new(vec![
+                Field::new("embedding", vectors.data_type().clone(), true),
+            ]));
+            let ordinary = RecordBatch::try_new(source, vec![Arc::new(vectors)]).unwrap();
+            let row = StructArray::from(ordinary);
+            let (array, format) = ffi::to_ffi(&row.to_data()).unwrap();
+            drop(row);
+            let imported = RecordBatch::from(StructArray::from(unsafe { ffi::from_ffi(array, &format).unwrap() }));
+            let mut writer = ModernStagedWriter::open(&std::env::temp_dir(), 4 << 20, 64 << 10, schema.clone()).unwrap();
+            writer.write_native_batch(&imported).await.unwrap();
+            assert!(writer.conversion_copied_bytes() >= 4096 * dim as u64 * 8);
+            let facts = writer.finish().await.unwrap().unwrap();
+            assert_eq!(facts.num_rows, 4096);
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let meta = crate::control_metadata::observe(store.as_ref(), writer.closed_stage().unwrap().object(), None).await.unwrap();
+            let exact = crate::exact_object::ExactObject::new(store, meta, 1 << 20).unwrap();
+            let reader = crate::physical_file::open_exact_file(exact, ConcreteFileVersion::V2_0, 4096,
+                Some(crate::physical_file::legacy_digest(schema.as_ref()).unwrap()), crate::physical_file::METADATA_BUDGET,
+            ).await.unwrap();
+            let mut stream = crate::physical_file::read_projected(&reader, &["embedding"], 0..4096, 257).await.unwrap();
+            let mut seen = 0;
+            while let Some(batch) = stream.try_next().await.unwrap() {
+                let column = batch.column(0).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+                for row in 0..column.len() {
+                    assert_eq!(column.is_null(row), (1024..3072).contains(&seen));
+                    if column.is_valid(row) {
+                        let child = column.value(row);
+                        let doubles = child.as_any().downcast_ref::<Float64Array>().unwrap();
+                        assert_eq!(doubles.value(0), value(seen));
+                        assert!(doubles.is_null(1));
+                    }
+                    seen += 1;
+                }
+            }
+            assert_eq!(seen, 4096);
         });
     }
 

@@ -29,6 +29,9 @@ mod exact_object;
 #[path = "../../../src/modern/joined_owner.rs"]
 mod joined_owner;
 #[cfg(feature = "staged-writer")]
+#[path = "../../../src/physical_schema.rs"]
+mod physical_schema;
+#[cfg(feature = "staged-writer")]
 #[path = "../../../src/modern_staged_writer.rs"]
 mod modern_staged_writer;
 #[cfg(any(feature = "schema-project", feature = "ordinary-append", feature = "ordinary-row-delete"))]

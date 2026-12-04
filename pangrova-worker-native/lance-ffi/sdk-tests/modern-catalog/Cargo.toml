@@ -14,7 +14,7 @@ arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:pang
 # the fixture writer, or the native callback fixture.
 snapshot-reader = ["catalog", "arrow-fence", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
 # Ordinary staged write adapter against the official Writer SPI; no provider publish.
-staged-writer = ["catalog"]
+staged-writer = ["catalog", "dep:arrow-select", "dep:arrow-data"]
 # Ordinary metadata-only project preparation on the exact accepted parent.
 schema-project = ["snapshot-reader", "dep:prost"]
 ordinary-append = ["snapshot-reader", "staged-writer", "dep:prost"]
@@ -48,6 +48,7 @@ arrow-array = { version = "=59.3.3", features = ["ffi"], optional = true }
 arrow-schema = { version = "=59.3.3", features = ["ffi"], optional = true }
 arrow-ipc = { version = "=59.3.3", optional = true }
 arrow-select = { version = "=59.3.3", optional = true }
+arrow-data = { version = "=59.3.3", optional = true }
 roaring = { version = "=0.11.5", optional = true }
 pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
 sha2 = { version = "=0.10.9", optional = true }
@@ -58,6 +59,9 @@ serde_json = { version = "1", optional = true }
 prost = { version = "=0.14.6", optional = true }
 prost-types = { version = "=0.14.6", optional = true }
 percent-encoding = { version = "2", optional = true }
+
+[dev-dependencies]
+arrow-buffer = "=59.3.3"
 
 [build-dependencies]
 prost-build = { version = "=0.14.6", optional = true }
