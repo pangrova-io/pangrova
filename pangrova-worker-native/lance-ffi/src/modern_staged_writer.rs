@@ -379,6 +379,82 @@ mod tests {
     }
 
     #[test]
+    fn sealed_sdk_file_transfers_through_bounded_scratch_and_reopens() {
+        use std::io::Write;
+
+        struct CountingFile {
+            file: std::fs::File,
+            calls: usize,
+            max_write: usize,
+            bytes: u64,
+        }
+        impl Write for CountingFile {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let written = self.file.write(bytes)?;
+                self.calls += 1;
+                self.max_write = self.max_write.max(bytes.len());
+                self.bytes += written as u64;
+                Ok(written)
+            }
+            fn flush(&mut self) -> io::Result<()> { self.file.flush() }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let schema = Arc::new(ArrowSchema::new(vec![Field::new("key", DataType::Int64, false)]));
+            let mut writer = ModernStagedWriter::open(
+                &std::env::temp_dir(), 8 << 20, 64 << 10, schema.clone(),
+            ).unwrap();
+            // The input and output sides both stay bounded regardless of the
+            // size of the encoded file. Generate independent ordinary values
+            // rather than a run which the encoder can compress to one page.
+            let mut state = 17u64;
+            let mut last = 0;
+            let rows = 32 * 4096;
+            for _ in 0..32 {
+                let column = Int64Array::from_iter_values((0..4096).map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    last = state as i64;
+                    last
+                }));
+                writer.write(&RecordBatch::try_new(schema.clone(), vec![Arc::new(column)]).unwrap()).await.unwrap();
+            }
+            let summary = writer.finish().await.unwrap().unwrap();
+            assert_eq!(summary.num_rows, rows);
+            assert!(summary.size_bytes > 512 << 10);
+
+            let local = LocalFileSystem::new();
+            let target = FileStage::new(&std::env::temp_dir(), 8 << 20).unwrap();
+            let mut sink = CountingFile {
+                file: std::fs::File::create_new(local.path_to_filesystem(target.object()).unwrap()).unwrap(),
+                calls: 0, max_write: 0, bytes: 0,
+            };
+            let mut scratch = [0; 4093]; // deliberately not aligned to a file page
+            writer.closed_stage().unwrap().transfer_into(&mut sink, &mut scratch).unwrap();
+            sink.flush().unwrap();
+            assert_eq!(sink.bytes, summary.size_bytes);
+            assert_eq!(sink.max_write, scratch.len());
+            assert!(sink.calls > 128);
+            drop(sink);
+            drop(writer); // reopen the independent destination, not its source
+
+            let store: Arc<dyn ObjectStore> = Arc::new(local);
+            let meta = crate::control_metadata::observe(store.as_ref(), target.object(), None).await.unwrap();
+            let exact = crate::exact_object::ExactObject::new(store, meta, 1 << 20).unwrap();
+            let reader = crate::physical_file::open_exact_file(
+                exact, ConcreteFileVersion::V2_0, rows, Some(crate::physical_file::legacy_digest(schema.as_ref()).unwrap()),
+                crate::physical_file::METADATA_BUDGET,
+            ).await.unwrap();
+            let mut batches = crate::physical_file::read_projected(&reader, &["key"], rows - 1..rows, 1).await.unwrap();
+            let batch = batches.try_next().await.unwrap().unwrap();
+            assert_eq!(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), last);
+            assert!(batches.try_next().await.unwrap().is_none());
+        });
+    }
+
+    #[test]
     fn official_staged_writer_round_trips_real_ordinary_file_with_exact_summary() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

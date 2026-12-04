@@ -120,21 +120,59 @@ impl FileStage {
         digest.ok_or_else(|| io::Error::other("Physical local stage has no closed content digest"))
     }
 
-    /// Read directly into the caller's real accounted payload allocation, without a file-sized Vec.
+    /// Open one existing private file. Callers supply the actual transfer buffer;
+    /// neither the reader nor checksum validation allocates a file-sized payload.
+    fn transfer(&self) -> std::result::Result<StageTransfer, String> {
+        let expected = self.size()?;
+        let input = File::open(&self.file).map_err(|error| error.to_string())?;
+        Ok(StageTransfer {
+            input,
+            remaining: expected,
+            digest: Sha256::new(),
+        })
+    }
+
+    /// Legacy single-PUT destination already owns the entire Native payload.
+    /// Fill its final storage directly and digest while the bytes are hot.
     pub(crate) fn load(&self, output: &mut [u8]) -> std::result::Result<[u8; 32], String> {
-        let size = self.size()?;
-        if output.len() as u64 != size {
+        let mut transfer = self.transfer()?;
+        if output.len() as u64 != transfer.remaining {
             return Err("Payload allocation differs from closed file size".into());
         }
-        let mut input = File::open(&self.file).map_err(|error| error.to_string())?;
-        input
-            .read_exact(output)
-            .map_err(|error| error.to_string())?;
-        let mut tail = [0u8; 1];
-        if input.read(&mut tail).map_err(|error| error.to_string())? != 0 {
-            return Err("Closed staged file changed while loading payload".into());
+        for chunk in output.chunks_mut(TRANSFER_CHUNK) {
+            transfer.read_chunk(chunk)?;
         }
-        Ok(Sha256::digest(output).into())
+        transfer.finish()
+    }
+
+    /// Feed an already-owned unpublished destination, with a caller-supplied
+    /// buffer and synchronous backpressure. This operation does not select a
+    /// provider or path, close/publish the sink, or mint an object receipt.
+    #[cfg(pangrova_sdk_local_stage_output)]
+    pub(crate) fn transfer_into(
+        &self,
+        sink: &mut impl Write,
+        scratch: &mut [u8],
+    ) -> std::result::Result<(), String> {
+        if scratch.is_empty() {
+            return Err("Closed stage transfer requires a nonempty scratch buffer".into());
+        }
+        let expected = self
+            .closed_local_digest()
+            .map_err(|error| error.to_string())?;
+        let mut transfer = self.transfer()?;
+        while transfer.remaining != 0 {
+            let len = transfer.remaining
+                .min(TRANSFER_CHUNK as u64)
+                .min(scratch.len() as u64) as usize;
+            let chunk = &mut scratch[..len];
+            transfer.read_chunk(chunk)?;
+            sink.write_all(chunk).map_err(|error| error.to_string())?;
+        }
+        if transfer.finish()? != expected {
+            return Err("Transferred stage differs from its closed content digest".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn size(&self) -> std::result::Result<u64, String> {
@@ -172,6 +210,34 @@ impl FileStage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.to_string()),
         }
+    }
+}
+
+// Per-call transfer bound, independent of encoded file length.
+const TRANSFER_CHUNK: usize = 64 * 1024;
+
+struct StageTransfer {
+    input: File,
+    remaining: u64,
+    digest: Sha256,
+}
+impl StageTransfer {
+    fn read_chunk(&mut self, output: &mut [u8]) -> std::result::Result<(), String> {
+        let remaining = self.remaining
+            .checked_sub(output.len() as u64)
+            .ok_or("Stage transfer exceeds the sealed encoding length")?;
+        self.input.read_exact(output).map_err(|error| error.to_string())?;
+        self.digest.update(&*output);
+        self.remaining = remaining;
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::result::Result<[u8; 32], String> {
+        let mut tail = [0; 1];
+        if self.remaining != 0 || self.input.read(&mut tail).map_err(|error| error.to_string())? != 0 {
+            return Err("Closed staged file changed while transferring bytes".into());
+        }
+        Ok(self.digest.finalize().into())
     }
 }
 

@@ -177,9 +177,10 @@ fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
         // Isolated provider output is frozen by an exact receipt, never a
         // mutation of the historical dataset fixture or its original store.
         use object_store::ObjectStoreExt;
-        let stage = writer.closed_stage().unwrap();
-        let mut bytes = vec![0; summary.size_bytes as usize];
-        assert_eq!(stage.load(&mut bytes).unwrap(), facts.content_sha256);
+        let mut bytes = Vec::new(); // Small in-memory test destination only.
+        writer.transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+        assert_eq!(bytes.len() as u64, summary.size_bytes);
+        assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(&bytes)), facts.content_sha256);
         let allocated_name = "candidate-ordinary-append.lance";
         let output_path = session.objects.root(None).unwrap().clone()
             .join("data").join(allocated_name);
@@ -306,7 +307,7 @@ fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
             (before.created_at, before.last_updated_at),
             (after.created_at, after.last_updated_at)
         );
-        let observed = observe(store.as_ref(), stage.object(), None).await.unwrap();
+        let observed = observe(store.as_ref(), writer.closed_stage().unwrap().object(), None).await.unwrap();
         let exact = ExactObject::new(store, observed, 1_048_576).unwrap();
         let physical = crate::physical_file::open_exact_file(
             exact,

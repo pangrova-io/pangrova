@@ -237,6 +237,19 @@ impl AcceptedAppendStage {
         self.writer.closed_facts()
     }
 
+    /// Transfer only this exact accepted append's sealed encoding. The
+    /// caller owns the destination, any provider-specific conditional create,
+    /// and its independent original-version receipt. Do not commit a sink
+    /// unless this complete byte-and-digest check succeeded.
+    pub(crate) fn transfer_into(
+        &self,
+        sink: &mut impl std::io::Write,
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        self.writer.closed_stage()?.transfer_into(sink, scratch)
+            .map_err(Error::invalid_input)
+    }
+
     pub(crate) fn closed_stage(&self) -> Result<&crate::physical_stage::FileStage> {
         self.writer.closed_stage()
     }
