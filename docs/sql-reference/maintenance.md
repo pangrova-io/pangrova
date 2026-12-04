@@ -99,6 +99,14 @@ snapshot. If the exact commit cannot be identified, its snapshot and file
 metrics remain unknown; the observation never reissues the write. This does
 not qualify atomic publication for retained Paimon tables.
 
+For ordinary append-only Paimon tables using `bucket = -1`, the connector uses
+Paimon's dedicated append compaction planner and tasks rather than its bucketed
+writer. Candidate eligibility and grouping follow the table's SDK compaction
+settings. This path supports one SDK planning batch; larger inventories require
+distributed compaction and are not reported as successfully compacted by this
+path. Compaction does not trigger automatic snapshot or partition expiration;
+reclamation remains a separate maintenance operation.
+
 ### OPTIMIZE TABLE
 
 Registered as `MaintenanceOperation.OPTIMIZE` under the same ownership, policy,

@@ -126,6 +126,87 @@ class PaimonProcedureEffectsTest {
     }
 
     @Test
+    void manualBucketCompactionPreservesTheParentUnderAggressiveRetentionOptions() throws Exception {
+        write(1, "one");
+        write(2, "two");
+        write(1, "updated");
+        var current = freshTable();
+        var parent = current.latestSnapshot().orElseThrow();
+        // Dynamic options configure this invocation without altering the durable table declaration.
+        var table = current.copy(Map.of("snapshot.num-retained.min", "1", "snapshot.num-retained.max", "1",
+                "snapshot.expire.execution-mode", "sync"));
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+
+        var result = PaimonCompaction.execute(table, warehouse.resolve("compact-spill").toString(),
+                java.util.Optional.of(run));
+
+        assertThat(result.observation()).isEqualTo(
+                org.pangrova.connector.paimon.enums.PaimonCompactionObservation.COMMITTED);
+        var after = freshTable();
+        assertThat(after.latestSnapshot().orElseThrow().id()).isEqualTo(parent.id() + 1);
+        assertThat(after.snapshotManager().snapshot(parent.id()).uuid()).isEqualTo(parent.uuid());
+        assertThat(rows(after.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
+                .isEqualTo(Map.of(1L, "updated", 2L, "two"));
+        assertThat(rows(after)).isEqualTo(Map.of(1L, "updated", 2L, "two"));
+    }
+
+    @Test
+    void compactsUnbucketedAppendPartitionsThroughTheDedicatedSdkTasks() throws Exception {
+        var id = Identifier.create("db", "unbucketed");
+        var table = unbucketed(id);
+        appendUnbucketed(table, 1, "east");
+        appendUnbucketed(table, 2, "east");
+        appendUnbucketed(table, 3, "west");
+        appendUnbucketed(table, 4, "west");
+        appendUnbucketed(table, 5, "north");
+        table = reload(id);
+        var parent = table.latestSnapshot().orElseThrow();
+        var input = new PaimonSnapshotAwareMetadata(table).listFilesAtSnapshot(Long.toString(parent.id()));
+        assertThat(input).hasSize(5);
+
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+        var summary = metadata.executeCompaction(null, Map.of("arg0", "db.unbucketed"), run).get(0);
+        var after = reload(id);
+        var compact = after.latestSnapshot().orElseThrow();
+        assertThat(compact.id()).isEqualTo(parent.id() + 1);
+        assertThat(compact.commitKind().name()).isEqualTo("COMPACT");
+        assertThat(summary.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("committed_snapshot_id")).isEqualTo(compact.id());
+        assertThat(summary.getLong("planned_buckets")).isEqualTo(2L);
+        assertThat(summary.getLong("files_compacted")).isEqualTo(4L);
+        assertThat(summary.getLong("files_produced")).isEqualTo(2L);
+        var afterFiles = new PaimonSnapshotAwareMetadata(after).listFilesAtSnapshot(Long.toString(compact.id()));
+        assertThat(afterFiles).hasSize(3);
+        assertThat(rows(after)).isEqualTo(Map.of(1L, "east", 2L, "east", 3L, "west", 4L, "west", 5L, "north"));
+        assertThat(after.snapshotManager().snapshot(parent.id()).uuid()).isEqualTo(parent.uuid());
+        assertThat(new PaimonSnapshotAwareMetadata(after).listFilesAtSnapshot(Long.toString(parent.id())))
+                .containsExactlyInAnyOrderElementsOf(input);
+    }
+
+    @Test
+    void reportsNoWorkForUnbucketedAppendBelowCompactionThreshold() throws Exception {
+        var id = Identifier.create("db", "unbucketed");
+        var table = unbucketed(id);
+        appendUnbucketed(table, 1, "east");
+        table = reload(id);
+        var parent = table.latestSnapshot().orElseThrow();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+
+        var summary = metadata.executeCompaction(null, Map.of("arg0", "db.unbucketed"), run).get(0);
+
+        assertThat(summary.getString("compaction_observation")).isEqualTo("NO_WORK");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("files_compacted")).isZero();
+        assertThat(summary.getLong("planned_buckets")).isZero();
+        assertThat(reload(id).latestSnapshot().orElseThrow().uuid()).isEqualTo(parent.uuid());
+        assertThat(rows(reload(id))).isEqualTo(Map.of(1L, "east"));
+    }
+
+    @Test
     void recoversOriginalCompactionReceiptAfterLaterCommitsAdvanceTheHead() throws Exception {
         write(1, "before");
         write(2, "retained");
@@ -328,6 +409,29 @@ class PaimonProcedureEffectsTest {
             assertThat(snapshotId()).as(procedure).isEqualTo(before);
             assertThat(freshTable().branchManager().branches()).as(procedure).doesNotContain("review");
             assertThat(rows()).as(procedure).containsExactlyEntriesOf(Map.of(1L, "live"));
+        }
+    }
+
+    private FileStoreTable unbucketed(Identifier id) throws Exception {
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("region", DataTypes.STRING()).partitionKeys("region")
+                .option("bucket", "-1").option("file.format", "parquet")
+                .option("compaction.min.file-num", "2")
+                .option("compaction.file-num-limit", "5")
+                .option("manifest.merge-min-count", "1000").build(), false);
+        return reload(id);
+    }
+
+    private FileStoreTable reload(Identifier id) throws Exception {
+        catalog.invalidateTable(id);
+        return (FileStoreTable) catalog.getTable(id);
+    }
+
+    private void appendUnbucketed(FileStoreTable table, long id, String region) throws Exception {
+        var builder = table.newBatchWriteBuilder();
+        try (var write = builder.newWrite(); var commit = builder.newCommit()) {
+            write.write(GenericRow.of(id, BinaryString.fromString(region)));
+            commit.commit(write.prepareCommit());
         }
     }
 

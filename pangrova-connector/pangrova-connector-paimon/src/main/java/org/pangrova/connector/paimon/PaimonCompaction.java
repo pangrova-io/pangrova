@@ -2,13 +2,20 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.append.AppendCompactCoordinator;
+import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.options.Options;
+import org.apache.paimon.operation.BaseAppendFileStoreWrite;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.Split;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,7 +24,9 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.paimon.enums.PaimonCompactionObservation;
 import org.pangrova.types.value.TypedRow;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -63,25 +72,29 @@ final class PaimonCompaction {
             throws Exception {
         var before = table.snapshotManager().latestSnapshot();
         run.ifPresent(value -> requireOriginal(table, before, value));
+        if (before == null) return noWork(0, Optional.empty());
         FileStoreTable compactTable = resolveTableForCompact(table);
-        // The existing ordinary SDK bucket compaction semantics are preserved.
+        // Use the SDK's own commit-user generator (including the configured prefix).
+        // Carry the coordinator run in the unique SDK attempt for exact observation.
+        String commitUser = compactTable.coreOptions().createCommitUser()
+                + run.map(value -> "_compact_" + value.runId()).orElse("_compact");
+        if (compactTable.bucketMode() == BucketMode.BUCKET_UNAWARE) {
+            return compactUnbucketed(compactTable, before, commitUser, tempDir);
+        }
+
+        // The existing ordinary SDK fixed-bucket compaction semantics are preserved.
         // The distributed retained path will supply its separately bounded plan.
         var splits = compactTable.newReadBuilder().newScan().plan().splits();
         if (splits.isEmpty()) {
             return noWork(0, Optional.empty());
         }
-
-        // Use the SDK's own commit-user generator (including the configured prefix).
-        // Carry the coordinator run in the unique SDK attempt for exact observation.
-        String commitUser = compactTable.coreOptions().createCommitUser()
-                + run.map(value -> "_compact_" + value.runId()).orElse("_compact");
         var ignoreEmpty = Options.fromMap(compactTable.options())
                 .getOptional(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT).orElse(true);
         Set<PartitionBucket> planned = new HashSet<>();
         boolean noDataChange;
         try (var io = new IOManagerImpl(tempDir);
              var writer = compactTable.newWrite(commitUser).withIgnorePreviousFiles(false);
-             var commit = compactTable.newCommit(commitUser).withOverwrite(null).ignoreEmptyCommit(ignoreEmpty)) {
+             var commit = openCompactionCommit(compactTable, commitUser, ignoreEmpty)) {
             writer.withIOManager(io);
             for (Split split : splits) {
                 if (!(split instanceof DataSplit data)) {
@@ -104,6 +117,58 @@ final class PaimonCompaction {
         // a failed procedure. Read only the uniquely owned snapshot, never a
         // concurrent writer's latest snapshot.
         return observeAcknowledged(compactTable, before, commitUser, planned.size(), noDataChange);
+    }
+
+    /**
+     * BUCKET_UNAWARE writes use the SDK NoopCompactManager: calling writer.compact does not
+     * implement this layout's maintenance. Use the official dedicated append planner and tasks.
+     */
+    private static Result compactUnbucketed(FileStoreTable table, Snapshot before, String commitUser,
+            String tempDir) throws Exception {
+        if (!PaimonManifestClosure.ordinaryCompaction(table.coreOptions())
+                || !PaimonManifestClosure.ordinaryStorage(table.coreOptions())) {
+            throw new UnsupportedOperationException("Unbucketed COMPACT requires ordinary append files");
+        }
+        var coordinator = new AppendCompactCoordinator(table, false);
+        List<AppendCompactTask> tasks;
+        try {
+            tasks = coordinator.run();
+        } catch (EndOfScanException empty) {
+            tasks = List.of();
+        }
+        // Do not pretend a bounded first planning batch represents a whole larger inventory.
+        // The distributed maintenance executor owns multi-batch planning and publication.
+        if (coordinator.batchRemainFiles()) {
+            throw new UnsupportedOperationException("Unbucketed COMPACT exceeds one SDK planning batch");
+        }
+        var manager = table.snapshotManager();
+        manager.invalidateCache();
+        var source = manager.latestSnapshot();
+        if (source == null || source.id() != before.id() || !source.uuid().equals(before.uuid())) {
+            throw new IllegalStateException("Paimon compaction source changed during planning");
+        }
+        if (tasks.isEmpty()) return noWork(0, Optional.empty());
+
+        var partitions = new HashSet<BinaryRow>();
+        var messages = new ArrayList<CommitMessage>(tasks.size());
+        try (var io = new IOManagerImpl(tempDir); var writer = table.newWrite(commitUser);
+             var commit = openCompactionCommit(table, commitUser, true)) {
+            writer.withIOManager(io);
+            for (var task : tasks) {
+                partitions.add(task.partition().copy());
+                messages.add(task.doCompact(table, (BaseAppendFileStoreWrite) writer.getWrite()));
+            }
+            commit.commit(messages);
+        }
+        return observeAcknowledged(table, before, commitUser, partitions.size(), false);
+    }
+
+    /** Compaction publishes its data-file effect, never the SDK's automatic expiration side effects. */
+    private static TableCommitImpl openCompactionCommit(FileStoreTable table, String commitUser,
+            boolean ignoreEmpty) {
+        // Only the commit view is write-only. Fixed-bucket writers still need their compaction manager.
+        return table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "true")).newCommit(commitUser)
+                .withOverwrite(null).ignoreEmptyCommit(ignoreEmpty);
     }
 
     private static void requireOriginal(FileStoreTable table, Snapshot snapshot, ConnectorMaintenanceRun run) {
