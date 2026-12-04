@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from re import fullmatch
 from datetime import datetime, timezone
@@ -329,7 +329,11 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator
         with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
             if tuple(stream.schema.names) != request.columns:
                 raise ProtocolError("Dataset result schema differs from the exact projection")
-            yield DatasetRangeSession(request, expires, _verified_page_batches(stream, request, expires))
+            # Close the suspended generator before releasing its transport and
+            # admission. Retaining a session after context exit must not retain
+            # the last delivered Arrow batch or leave a readable iterator.
+            with closing(_verified_page_batches(stream, request, expires)) as batches:
+                yield DatasetRangeSession(request, expires, batches)
     except BaseException as exc:
         primary = exc
         raise

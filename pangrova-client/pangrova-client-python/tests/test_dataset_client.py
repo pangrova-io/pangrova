@@ -313,6 +313,41 @@ class DatasetClientTest(unittest.TestCase):
                     next(session.batches)
         self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
 
+    def test_direct_range_closes_retained_page_iterator_and_releases_consumed_arrow_buffer(self):
+        self.flight_server.label_bytes = 4 * 1024 * 1024
+        request = replace(self._request(), columns=("id", "label"))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        delivered = sha256()
+        with self.rest.client() as client:
+            with open_dataset_range(client, request) as session:
+                batch = next(session.batches)
+                self.assertEqual(batch.num_rows, 2)
+                for value in batch.column("label").to_pylist():
+                    delivered.update(value)
+                checkpoint = checkpoint.advance(0, batch.num_rows)
+                previous = ref(batch)
+                del batch
+            # Keep the public session object deliberately. Its page iterator
+            # must be closed by context exit, not by eventual garbage collection.
+            self.assertTrue(previous() is None, "closed range session still retains the consumed batch")
+            self.assertIsNone(next(session.batches, None))
+            self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+            restored = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict())))
+            with open_dataset_range(client, restored.remaining_request(request)) as reopened:
+                for batch in reopened.batches:
+                    start = restored.next_position
+                    self.assertEqual(batch.column("id").to_pylist(), [2])
+                    for value in batch.column("label").to_pylist():
+                        delivered.update(value)
+                    restored = restored.advance(start, start + batch.num_rows)
+                    del batch
+            self.assertTrue(restored.complete)
+        expected = sha256()
+        for position in range(3):
+            expected.update(bytes([position]) * self.flight_server.label_bytes)
+        self.assertEqual(delivered.digest(), expected.digest())
+        self.assertEqual(self.flight_server.calls, 2)
+
     def test_interrupted_flight_read_closes_exact_read_id(self):
         request = self._request()
         with iter_dataset_range(self.rest.client, request) as stream:
