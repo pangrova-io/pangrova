@@ -18,7 +18,12 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
@@ -134,6 +139,73 @@ class MaintenanceSchedulerTest {
         assertThat(scheduler.queueSize()).isEqualTo(1);
 
         spi.unblockCompaction();
+    }
+
+    @Test
+    void repeatedPendingWritesCoalesceAndCompletedSlotsDrainTheRemainingTables() {
+        spi.blockCompaction();
+        var tables = List.of("busy_a", "busy_b", "pending", "other");
+        try {
+            scheduler.onWriteComplete("busy_a", stubWriteResult());
+            scheduler.onWriteComplete("busy_b", stubWriteResult());
+            for (int i = 0; i < 20; i++) {
+                scheduler.onWriteComplete("pending", stubWriteResult());
+            }
+            assertThat(scheduler.queueSize()).isEqualTo(1);
+            scheduler.onWriteComplete("other", stubWriteResult());
+            assertThat(scheduler.queueSize()).isEqualTo(2);
+            assertThat(scheduler.isInFlight("busy_a")).isTrue();
+            assertThat(scheduler.isInFlight("busy_b")).isTrue();
+        } finally {
+            spi.unblockCompaction();
+        }
+
+        // No new write trigger or scan is supplied. A normal completion must fill each free slot.
+        awaitDrained(tables, 4);
+        assertThat(spi.compactionCalls.get()).isEqualTo(4);
+        assertThat(tables).allMatch(table -> spi.callsFor(table) == 1);
+    }
+
+    @Test
+    void pendingCompactionPromotionPreservesSeparatePolicyCycleAndOtherReadyTables() throws Exception {
+        spi.scheduledDue = true;
+        spi.blockCompaction();
+        var now = Instant.now();
+        try {
+            scheduler.enqueueWithBackpressure(new MaintenanceTask("shared", TriggerPriority.INTERVAL, now));
+            scheduler.enqueueWithBackpressure(new MaintenanceTask("shared", TriggerPriority.THRESHOLD, now));
+            scheduler.enqueueWithBackpressure(new MaintenanceTask("shared", TriggerPriority.SCHEDULED_SCAN, now));
+            scheduler.enqueueWithBackpressure(new MaintenanceTask("independent", TriggerPriority.INTERVAL, now));
+            // The two compaction triggers share one pending request; the full policy cycle remains distinct.
+            assertThat(scheduler.queueSize()).isEqualTo(3);
+
+            scheduler.processTaskQueue();
+
+            assertThat(scheduler.isInFlight("shared")).isTrue();
+            assertThat(scheduler.isInFlight("independent")).isTrue();
+            assertThat(scheduler.queueSize()).isEqualTo(1);
+            assertThat(spi.scheduledCycle.getCount()).isOne();
+        } finally {
+            spi.unblockCompaction();
+        }
+
+        assertThat(spi.scheduledCycle.await(5, TimeUnit.SECONDS)).isTrue();
+        awaitDrained(List.of("shared", "independent"), 2);
+        assertThat(spi.compactionCalls.get()).isEqualTo(2);
+        assertThat(spi.callsFor("shared")).isOne();
+        assertThat(spi.callsFor("independent")).isOne();
+    }
+
+    private void awaitDrained(List<String> tables, int expectedCalls) {
+        assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            while ((spi.compactionCalls.get() < expectedCalls || scheduler.queueSize() != 0
+                    || tables.stream().anyMatch(scheduler::isInFlight))
+                    && !Thread.currentThread().isInterrupted()) {
+                Thread.yield();
+            }
+            assertThat(scheduler.queueSize()).isZero();
+            assertThat(tables).noneMatch(scheduler::isInFlight);
+        });
     }
 
     @Test
@@ -346,6 +418,7 @@ class MaintenanceSchedulerTest {
         private volatile boolean scheduledDue;
         private volatile boolean skipCompaction;
         private final AtomicInteger compactionCalls = new AtomicInteger();
+        private final ConcurrentHashMap<String, AtomicInteger> callsByTable = new ConcurrentHashMap<>();
         private volatile ScheduledMaintenanceOutcome cycleOutcome = ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED;
 
         void blockCompaction() {
@@ -363,9 +436,15 @@ class MaintenanceSchedulerTest {
             statuses.put(tableName, status);
         }
 
+        int callsFor(String tableName) {
+            var calls = callsByTable.get(tableName);
+            return calls == null ? 0 : calls.get();
+        }
+
         @Override
         public CompletableFuture<CompactionResult> compactAsync(String tableName) {
             compactionCalls.incrementAndGet();
+            callsByTable.computeIfAbsent(tableName, ignored -> new AtomicInteger()).incrementAndGet();
             if (skipCompaction) {
                 return CompletableFuture.completedFuture(CompactionResult.skipped(tableName));
             }
