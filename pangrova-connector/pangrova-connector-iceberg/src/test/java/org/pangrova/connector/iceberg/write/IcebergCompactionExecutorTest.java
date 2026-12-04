@@ -237,13 +237,14 @@ class IcebergCompactionExecutorTest {
         assertThat(countDeleteFiles(table)).isGreaterThan(0);
 
         // Run compaction
+        long originalBytes = totalDataFileBytes(table);
         var summary = IcebergCompactionExecutor.compact(table);
 
         // Verify compaction results
         assertThat(summary.filesCompacted()).isEqualTo(1);
         assertThat(summary.filesProduced()).isEqualTo(1);
-        assertThat(summary.bytesRewritten()).isGreaterThan(0L);
-        assertThat(summary.bytesSaved()).isGreaterThan(0L);
+        assertThat(summary.bytesRewritten()).isEqualTo(originalBytes);
+        assertThat(summary.bytesSaved()).isEqualTo(originalBytes - totalDataFileBytes(table));
         assertThat(summary.deleteFilesRemoved()).isGreaterThan(0);
 
         // Verify no delete files remain after compaction
@@ -635,6 +636,7 @@ class IcebergCompactionExecutorTest {
         assertThat(countDeleteFiles(table)).isEqualTo(2);
 
         // Run compaction
+        long originalBytes = totalDataFileBytes(table);
         var parent = table.currentSnapshot();
         var summary = IcebergCompactionExecutor.compact(table);
 
@@ -642,8 +644,8 @@ class IcebergCompactionExecutorTest {
         // output, so two inputs still produce a single file.
         assertThat(summary.filesCompacted()).isEqualTo(2);
         assertThat(summary.filesProduced()).isEqualTo(1);
-        assertThat(summary.bytesRewritten()).isGreaterThan(0L);
-        assertThat(summary.bytesSaved()).isGreaterThan(0L);
+        assertThat(summary.bytesRewritten()).isEqualTo(originalBytes);
+        assertThat(summary.bytesSaved()).isEqualTo(originalBytes - totalDataFileBytes(table));
         assertThat(summary.deleteFilesRemoved()).isEqualTo(2);
 
         // Verify no delete files remain
@@ -757,6 +759,21 @@ class IcebergCompactionExecutorTest {
             throw new java.io.UncheckedIOException(e);
         }
         return count;
+    }
+
+    private static long totalDataFileBytes(Table table) {
+        table.refresh();
+        long total = 0;
+        try (var tasks = table.newScan().planFiles()) {
+            for (var task : tasks) {
+                long length = table.io().newInputFile(task.file().location()).getLength();
+                assertThat(length).isEqualTo(task.file().fileSizeInBytes());
+                total = Math.addExact(total, length);
+            }
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+        return total;
     }
 
     private List<Record> readAllRows(Table table) {

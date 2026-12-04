@@ -109,6 +109,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
         String path = table.location() + "/data/" + filePrefix + UUID.randomUUID() + ".parquet";
         OutputFile outputFile = table.io().newOutputFile(path);
         return Parquet.writeData(outputFile)
+                .forTable(table)
                 .schema(schema)
                 .withSpec(spec)
                 .withPartition(partition)

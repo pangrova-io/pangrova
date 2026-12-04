@@ -274,18 +274,14 @@ public final class IcebergCompactionExecutor {
                 groupCount++;
                 boolean mergeable = isMergeableGroup(table, group);
                 if (mergeable) {
-                    rewriteGroup(table, group, targetFileSizeBytes,
+                    rewriteGroup(table, group.fileScanTasks(), targetFileSizeBytes,
                             oldDataFiles, oldDeleteFiles, newDataFiles);
                 } else {
                     // Mixed partition specs cannot share one output file without the
-                    // per-row PartitionKey rewrite; keep the strict per-file path.
+                    // per-row PartitionKey rewrite; stream each original-spec file separately.
                     for (FileScanTask task : group.fileScanTasks()) {
-                        DataFile newFile = rewriteTask(table, task);
-                        oldDataFiles.add(task.file());
-                        task.deletes().forEach(oldDeleteFiles::add);
-                        if (newFile != null) {
-                            newDataFiles.add(newFile);
-                        }
+                        rewriteGroup(table, List.of(task), targetFileSizeBytes,
+                                oldDataFiles, oldDeleteFiles, newDataFiles);
                     }
                 }
                 for (FileScanTask task : group.fileScanTasks()) {
@@ -361,18 +357,18 @@ public final class IcebergCompactionExecutor {
         return true;
     }
 
-    private static void rewriteGroup(Table table, RewriteFileGroup group,
+    private static void rewriteGroup(Table table, List<FileScanTask> tasks,
                                      long targetFileSizeBytes,
                                      Set<DataFile> oldDataFiles,
                                      Set<DeleteFile> oldDeleteFiles,
                                      Set<DataFile> newDataFiles) {
-        if (isStreamingGroup(table, group)) {
-            rewriteStreamingGroup(table, group, targetFileSizeBytes, oldDataFiles, oldDeleteFiles, newDataFiles);
+        if (isStreamingGroup(table, tasks)) {
+            rewriteStreamingGroup(table, tasks, targetFileSizeBytes, oldDataFiles, oldDeleteFiles, newDataFiles);
             return;
         }
         Schema schema = table.schema();
         List<Record> rows = new ArrayList<>();
-        for (FileScanTask task : group.fileScanTasks()) {
+        for (FileScanTask task : tasks) {
             rejectEqualityDeletes(task);
             var deletedPositions = deletedPositions(table, task);
             rows.addAll(readSurvivingRows(table, schema, task, deletedPositions));
@@ -383,26 +379,26 @@ public final class IcebergCompactionExecutor {
             return;
         }
         sortBySortOrder(rows, table.sortOrder(), schema);
-        FileScanTask sample = group.fileScanTasks().get(0);
+        FileScanTask sample = tasks.get(0);
         newDataFiles.addAll(writeDataFiles(table, schema, sample.spec(),
                 sample.file().partition(), rows, targetFileSizeBytes));
     }
 
     /** Full-file unsorted Parquet groups need no row buffering, including when they have position deletes. */
-    private static boolean isStreamingGroup(Table table, RewriteFileGroup group) {
+    private static boolean isStreamingGroup(Table table, List<FileScanTask> tasks) {
         return (table.sortOrder() == null || table.sortOrder().isUnsorted())
-                && group.fileScanTasks().stream().allMatch(task -> task.file().format() == FileFormat.PARQUET
+                && tasks.stream().allMatch(task -> task.file().format() == FileFormat.PARQUET
                         && task.start() == 0 && task.length() == task.file().fileSizeInBytes());
     }
 
     /** Keeps one rolling SDK writer and no whole-group row list. The existing REPLACE decision is unchanged. */
-    private static void rewriteStreamingGroup(Table table, RewriteFileGroup group, long targetFileSizeBytes,
+    private static void rewriteStreamingGroup(Table table, List<FileScanTask> tasks, long targetFileSizeBytes,
             Set<DataFile> oldDataFiles, Set<DeleteFile> oldDeleteFiles, Set<DataFile> newDataFiles) {
-        var sample = group.fileScanTasks().get(0);
+        var sample = tasks.get(0);
         var schema = table.schema();
         try (var output = new IcebergRollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
                 targetFileSizeBytes, SortOrder.unsorted(), "")) {
-            for (var task : group.fileScanTasks()) {
+            for (var task : tasks) {
                 rejectEqualityDeletes(task);
                 long rows = scanSurvivingRows(table, schema, task, deletedPositions(table, task),
                         (row, position) -> output.write(row), true);
@@ -426,20 +422,6 @@ public final class IcebergCompactionExecutor {
                                 + "row-level key match: " + deleteFile.path());
             }
         }
-    }
-
-    private static DataFile rewriteTask(Table table, FileScanTask task) {
-        Schema schema = table.schema();
-        rejectEqualityDeletes(task);
-        var deletedPositions = deletedPositions(table, task);
-        List<Record> surviving = readSurvivingRows(table, schema, task, deletedPositions);
-
-        if (surviving.isEmpty()) {
-            return null;
-        }
-
-        sortBySortOrder(surviving, table.sortOrder(), schema);
-        return writeDataFile(table, schema, task.spec(), task.file().partition(), surviving);
     }
 
     /**
@@ -579,13 +561,6 @@ public final class IcebergCompactionExecutor {
             throw new UncheckedIOException(
                     "Failed to read data file: " + task.file().path(), e);
         }
-    }
-
-    private static DataFile writeDataFile(
-            Table table, Schema schema, PartitionSpec spec,
-            org.apache.iceberg.StructLike partition, List<Record> rows) {
-        return writeDataFiles(table, schema, spec, partition, rows,
-                Long.MAX_VALUE).get(0);
     }
 
     /** Streams rows into target-sized data files without retaining a second copy. */
