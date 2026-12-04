@@ -531,6 +531,9 @@ or impose a new timeout on running tasks. Resource release must succeed before r
 The timer is closed with the task subsystem, including partial bootstrap failure.
 The registry also owns per-query live task membership, so a terminal transition retires that
 query's execution-owner fence without scanning every tracked task.
+Terminal truth comes from the task state transition table alone: drain, cleanup, admission
+sealing and executor release all read it, so a state with no declared successor is terminal
+everywhere and an undeclared state fails fast instead of being treated as terminal.
 
 ### External connector plugins
 

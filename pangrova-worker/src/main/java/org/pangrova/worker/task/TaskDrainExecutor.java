@@ -13,7 +13,7 @@
  */
 package org.pangrova.worker.task;
 
-import org.pangrova.worker.enums.TaskState;
+import org.pangrova.worker.task.state.TaskStateTransitions;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -73,7 +73,7 @@ final class TaskDrainExecutor {
         beginDraining();
         Set<String> pending = new HashSet<>();
         for (TaskInfo info : tasks.values()) {
-            if (!isTerminal(info.getState())) pending.add(info.taskId());
+            if (!TaskStateTransitions.isTerminal(info.getState())) pending.add(info.taskId());
         }
         LOG.info("event=task_manager_draining count={} timeoutSeconds={}", pending.size(), timeoutSeconds);
         if (pending.isEmpty()) return;
@@ -85,27 +85,13 @@ final class TaskDrainExecutor {
         LOG.info("event=task_manager_drained");
     }
 
-    private static boolean isTerminal(TaskState state) {
-        return state == TaskState.FINISHED
-                || state == TaskState.FAILED
-                || state == TaskState.CANCELLED;
-    }
-
-    private static boolean isActive(TaskState state) {
-        return state == TaskState.RECEIVED
-                || state == TaskState.INITIALIZING
-                || state == TaskState.RUNNING
-                || state == TaskState.FINISHING
-                || state == TaskState.CANCELLING;
-    }
-
     private void awaitTerminalTasks(Set<String> pending, int timeoutSeconds) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
         synchronized (terminalChanges) {
             while (true) {
                 pending.removeIf(id -> {
                     TaskInfo info = tasks.get(id);
-                    return info == null || isTerminal(info.getState());
+                    return info == null || TaskStateTransitions.isTerminal(info.getState());
                 });
                 if (pending.isEmpty()) return;
                 long remaining = deadline - System.nanoTime();
@@ -127,7 +113,7 @@ final class TaskDrainExecutor {
     private int forceCancelNonTerminal() {
         int forceCancelled = 0;
         for (TaskInfo info : tasks.values()) {
-            if (!isTerminal(info.getState())) {
+            if (!TaskStateTransitions.isTerminal(info.getState())) {
                 cancelTask.accept(info.taskId());
                 forceCancelled++;
             }
@@ -138,7 +124,7 @@ final class TaskDrainExecutor {
     int cancelAllRunningTasks() {
         int cancelled = 0;
         for (var entry : tasks.entries()) {
-            if (isActive(entry.getValue().getState())) {
+            if (!TaskStateTransitions.isTerminal(entry.getValue().getState())) {
                 cancelTask.accept(entry.getKey());
                 cancelled++;
             }
@@ -154,7 +140,7 @@ final class TaskDrainExecutor {
         Throwable failure = null;
         if (lifecycleManager != null) {
             for (var entry : tasks.entries()) {
-                if (isTerminal(entry.getValue().getState())) {
+                if (TaskStateTransitions.isTerminal(entry.getValue().getState())) {
                     try {
                         lifecycleManager.releaseFinishedTaskExecutor(entry.getValue());
                         released++;

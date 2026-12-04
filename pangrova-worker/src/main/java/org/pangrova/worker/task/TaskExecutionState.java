@@ -4,6 +4,7 @@ import org.pangrova.protocol.rest.task.TaskReportEvidence;
 
 import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.worker.enums.TaskState;
+import org.pangrova.worker.task.state.TaskStateTransitions;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CompletableFuture;
@@ -92,7 +93,7 @@ final class TaskExecutionState {
 
     boolean compareAndSetState(TaskState expected, TaskState update) {
         boolean ok = state.compareAndSet(expected, update);
-        if (ok && isTerminal(update)) {
+        if (ok && TaskStateTransitions.isTerminal(update)) {
             if (update != TaskState.FINISHED) commitMetadata.set(null);
             // Record terminal time on first successful transition to a terminal state.
             terminalEpochMillis.compareAndSet(0L, System.currentTimeMillis());
@@ -113,12 +114,6 @@ final class TaskExecutionState {
     java.time.Instant terminalTime() {
         long t = terminalEpochMillis.get();
         return t == 0L ? null : java.time.Instant.ofEpochMilli(t);
-    }
-
-    private static boolean isTerminal(TaskState s) {
-        return s == TaskState.FINISHED
-                || s == TaskState.FAILED
-                || s == TaskState.CANCELLED;
     }
 
     // --- Executor handle (CAS for double-release prevention) ---
