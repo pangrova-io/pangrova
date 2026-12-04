@@ -116,7 +116,7 @@ mod physical_payload;
 #[path = "../../../src/modern_artifact_storage_ffi.rs"]
 mod modern_artifact_storage_ffi;
 
-#[cfg(feature = "arrow-fence")]
+#[cfg(any(feature = "arrow-fence", feature = "staged-writer"))]
 #[path = "../../../src/reader_output.rs"]
 mod reader_output;
 #[cfg(feature = "arrow-fence")]

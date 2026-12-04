@@ -8,6 +8,33 @@ use arrow_schema::ArrowError;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, FieldRef, SchemaRef};
 
+/// Move the C array out of its caller slot immediately. The schema remains
+/// borrowed, as required by the existing Native physical writer contract.
+pub(crate) fn take_native_array(
+    slot: &mut arrow_array::ffi::FFI_ArrowArray,
+) -> arrow_array::ffi::FFI_ArrowArray {
+    std::mem::replace(slot, arrow_array::ffi::FFI_ArrowArray::empty())
+}
+
+/// # Safety
+/// `array` and `schema` must be a corresponding valid Arrow C Data export.
+/// Consumes the array ownership; never takes ownership of the schema.
+pub(crate) unsafe fn import_native_rows(
+    array: arrow_array::ffi::FFI_ArrowArray,
+    schema: &arrow_schema::ffi::FFI_ArrowSchema,
+) -> Result<RecordBatch, String> {
+    let data = unsafe { arrow_array::ffi::from_ffi(array, schema) }
+        .map_err(|error| error.to_string())?;
+    if !matches!(data.data_type(), DataType::Struct(_)) {
+        return Err("Physical write input must be a complete Arrow struct".into());
+    }
+    let row = StructArray::from(data);
+    if row.null_count() != 0 || row.len() as u64 > crate::reader_output::MAX_BATCH_ROWS {
+        return Err("Physical write requires complete non-null rows within the ABI batch bound".into());
+    }
+    Ok(RecordBatch::from(row))
+}
+
 /// The caller owns the cumulative copy counter. Copies are recorded immediately,
 /// including materialized NULL slots, even when a later field fails validation.
 /// This measures output-buffer lengths, not allocator traffic or peak memory.
@@ -153,6 +180,24 @@ mod tests {
     use arrow_array::types::{Float32Type, Float64Type};
     use arrow_array::{Float64Array, Int64Array};
     use arrow_schema::{Field, Schema};
+
+    #[test]
+    fn native_row_import_consumes_the_array_and_only_borrows_its_schema() {
+        let values = Int64Array::from(vec![Some(i64::MIN), None, Some(i64::MAX)]);
+        let buffer = values.values().as_ptr();
+        let rows = StructArray::from(vec![(
+            Arc::new(Field::new("id", DataType::Int64, true)), Arc::new(values) as ArrayRef,
+        )]);
+        let (mut array, schema) = arrow_array::ffi::to_ffi(&rows.to_data()).unwrap();
+        drop(rows);
+        let owned = take_native_array(&mut array);
+        assert!(array.is_released());
+        let batch = unsafe { import_native_rows(owned, &schema) }.unwrap();
+        drop(schema);
+        let values = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(values.values().as_ptr(), buffer);
+        assert_eq!(values.iter().collect::<Vec<_>>(), [Some(i64::MIN), None, Some(i64::MAX)]);
+    }
 
     #[test]
     fn sliced_vectors_preserve_double_precision_null_parents_and_null_elements() {

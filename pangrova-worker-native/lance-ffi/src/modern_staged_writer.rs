@@ -187,13 +187,26 @@ impl ModernStagedWriter {
     /// writing an ordinary batch. The accepted Lance field IDs and schema
     /// remain authoritative. The direct SDK write path still requires an
     /// exact schema and does not coerce mismatched numeric values.
-    pub(crate) async fn write_native_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    ///
+    /// # Safety
+    /// The caller supplies a valid Arrow C Data array/schema pair and keeps
+    /// the schema alive through this call. The array is consumed exactly once.
+    pub(crate) async unsafe fn write_native_c_data(
+        &mut self,
+        array: &mut arrow_array::ffi::FFI_ArrowArray,
+        schema: &arrow_schema::ffi::FFI_ArrowSchema,
+    ) -> Result<()> {
+        let owned = crate::physical_schema::take_native_array(array);
         if self.state != StageState::Open {
             return Err(Error::invalid_input("Modern physical stage is closed or failed"));
         }
         self.state = StageState::Failed;
+        let batch = unsafe { crate::physical_schema::import_native_rows(owned, schema) }
+            .map_err(Error::invalid_input)?;
+        crate::blob_contract::require_physical_file_schema(batch.schema().as_ref())
+            .map_err(Error::invalid_input)?;
         let adapted = crate::physical_schema::adapt_batch(
-            batch, self.schema.clone(), &mut self.conversion_copied_bytes,
+            &batch, self.schema.clone(), &mut self.conversion_copied_bytes,
         )?;
         self.state = StageState::Open;
         self.write(&adapted).await
@@ -421,11 +434,11 @@ mod tests {
             ]));
             let ordinary = RecordBatch::try_new(source, vec![Arc::new(vectors)]).unwrap();
             let row = StructArray::from(ordinary);
-            let (array, format) = ffi::to_ffi(&row.to_data()).unwrap();
+            let (mut array, format) = ffi::to_ffi(&row.to_data()).unwrap();
             drop(row);
-            let imported = RecordBatch::from(StructArray::from(unsafe { ffi::from_ffi(array, &format).unwrap() }));
             let mut writer = ModernStagedWriter::open(&std::env::temp_dir(), 4 << 20, 64 << 10, schema.clone()).unwrap();
-            writer.write_native_batch(&imported).await.unwrap();
+            unsafe { writer.write_native_c_data(&mut array, &format).await }.unwrap();
+            assert!(array.is_released());
             assert!(writer.conversion_copied_bytes() >= 4096 * dim as u64 * 8);
             let facts = writer.finish().await.unwrap().unwrap();
             assert_eq!(facts.num_rows, 4096);

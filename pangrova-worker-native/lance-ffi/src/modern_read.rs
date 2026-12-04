@@ -231,8 +231,14 @@ impl AcceptedAppendStage {
         self.writer.write(batch).await
     }
 
-    pub(crate) async fn write_native_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.writer.write_native_batch(batch).await
+    /// # Safety
+    /// The supplied C Data array and borrowed schema form one valid Native batch.
+    pub(crate) async unsafe fn write_native_c_data(
+        &mut self,
+        array: &mut arrow_array::ffi::FFI_ArrowArray,
+        schema: &FFI_ArrowSchema,
+    ) -> Result<()> {
+        unsafe { self.writer.write_native_c_data(array, schema).await }
     }
 
     pub(crate) fn conversion_copied_bytes(&self) -> u64 {

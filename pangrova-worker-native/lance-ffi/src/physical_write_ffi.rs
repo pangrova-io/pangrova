@@ -4,8 +4,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
-use arrow::array::{Array, RecordBatch, StructArray};
-use arrow::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use lance_io::object_writer::ObjectWritePublication;
 use tokio::runtime::Runtime;
 
@@ -106,10 +105,7 @@ pub extern "C" fn lance_ffi_physical_writer_write_batch(
             set_last_error("Physical write requires an owned Arrow array");
             return -1;
         }
-        let owned = unsafe { ptr::read(array) };
-        unsafe {
-            ptr::write(array, FFI_ArrowArray::empty());
-        }
+        let owned = crate::physical_schema::take_native_array(unsafe { &mut *array });
         if writer.is_null() || schema.is_null() {
             if !writer.is_null() {
                 unsafe {
@@ -125,21 +121,7 @@ pub extern "C" fn lance_ffi_physical_writer_write_batch(
             return -1;
         }
         writer.failed = true;
-        let result = unsafe { from_ffi(owned, &*schema) }
-            .map_err(|error| error.to_string())
-            .and_then(|data| {
-                if !matches!(data.data_type(), arrow_schema::DataType::Struct(_)) {
-                    return Err("Physical write input must be a complete Arrow struct".into());
-                }
-                let row = StructArray::from(data);
-                if row.null_count() != 0 || row.len() as u64 > crate::MAX_BATCH_ROWS {
-                    return Err(
-                        "Physical write requires complete non-null rows within the ABI batch bound"
-                            .into(),
-                    );
-                }
-                Ok(RecordBatch::from(row))
-            });
+        let result = unsafe { crate::physical_schema::import_native_rows(owned, &*schema) };
         let result = result.and_then(|batch| writer.runtime.block_on(writer.inner.write(batch)));
         match result {
             Ok(()) => {
