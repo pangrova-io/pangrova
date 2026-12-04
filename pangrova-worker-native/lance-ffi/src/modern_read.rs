@@ -198,6 +198,10 @@ pub(crate) struct SnapshotReadSession {
     decoded_budget: usize,
 }
 
+#[cfg(feature = "ordinary-row-delete")]
+#[path = "modern/row_delete.rs"]
+mod row_delete;
+
 /// Actual physical partition metadata from the immutable accepted manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManifestPartition {
@@ -603,6 +607,15 @@ impl SnapshotReadSession {
         )
     }
 
+    async fn stable_scope(&self) -> Result<&StableRowScope> {
+        self.stable_rows.get_or_try_init(|| {
+            StableRowScope::from_manifest(
+                self.membership.id().to_owned(), &self.manifest, &self.objects,
+                self.row_budget.min(crate::row_lineage::MAX_STABLE_SCOPE_ROWS), self.metadata_budget,
+            )
+        }).await
+    }
+
     /// Resolve one qualified Blob through exact stable visibility and the
     /// accepted field's actual single carrier. Need no Arrow binary payload,
     /// provider-specific URI opening, listing or whole-object collection.
@@ -614,18 +627,7 @@ impl SnapshotReadSession {
         column: &str,
     ) -> Result<Option<BlobRead>> {
         self.manifest_object.verify().await?;
-        let stable_rows = self
-            .stable_rows
-            .get_or_try_init(|| {
-                StableRowScope::from_manifest(
-                    self.membership.id().to_owned(),
-                    &self.manifest,
-                    &self.objects,
-                    self.row_budget.min(crate::row_lineage::MAX_STABLE_SCOPE_ROWS),
-                    self.metadata_budget,
-                )
-            })
-            .await?;
+        let stable_rows = self.stable_scope().await?;
         let row = stable_rows.resolve(stable_row_id)?;
         let address = row.address();
         let (batch, field_id) = read_visible_blob_row(
@@ -969,12 +971,9 @@ impl PartitionReader {
                 }
             }
         }
-        if let Some(deletion) = &fragment.deletion_file {
-            if deletion.inline.is_some() {
-                return Err(invalid(
-                    "Inline deletion encoding is not qualified for this reader",
-                ));
-            }
+        // Inline bitmaps are already covered by the exact manifest. Only a
+        // sidecar requires its own provider receipt.
+        if let Some(deletion) = fragment.deletion_file.as_ref().filter(|d| !d.is_inline()) {
             let path = objects.deletion_path(manifest, fragment.id, deletion)?;
             if selected.insert((deletion.base_id, path), None).is_some() {
                 return Err(invalid("Deletion object overlaps a selected carrier"));

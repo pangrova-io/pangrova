@@ -97,7 +97,7 @@ pub(crate) fn prepare_reorder(
 /// semantics for metadata projects and append. The original manifest is
 /// exact and already admitted by the caller. This function performs no CAS,
 /// storage publication, index rewrite or sidecar regeneration on retry.
-fn build_ordinary_change(
+pub(crate) fn build_ordinary_change(
     original: &Manifest,
     source_manifest_sha256: [u8; 32],
     operation: Operation,
@@ -124,6 +124,13 @@ fn build_ordinary_change(
     {
         return Err(invalid("Unqualified ordinary stable snapshot change"));
     }
+    // The official Delete builder alone adds or removes visibility bits
+    // as the first/last deletion vectors appear. Verify them against the
+    // candidate's fragments rather than admitting arbitrary feature drift.
+    use lance_table::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS};
+    let visibility_bits = if matches!(&operation, Operation::Delete { .. }) {
+        FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS
+    } else { 0 };
     validate_operation(Some(original), &operation)?;
     let uuid = transaction_id.hyphenated().to_string();
     let transaction = TransactionBuilder::new(original.version, operation)
@@ -141,8 +148,8 @@ fn build_ordinary_change(
     if !indices.is_empty()
         || manifest.version != next_version
         || manifest.max_allocated_field_id != original.max_allocated_field_id
-        || manifest.reader_feature_flags != original.reader_feature_flags
-        || manifest.writer_feature_flags != original.writer_feature_flags
+        || (manifest.reader_feature_flags ^ original.reader_feature_flags) & !visibility_bits != 0
+        || (manifest.writer_feature_flags ^ original.writer_feature_flags) & !visibility_bits != 0
         || manifest.branch != original.branch
         || manifest.base_paths != original.base_paths
         || manifest.config != original.config
@@ -155,6 +162,18 @@ fn build_ordinary_change(
         || manifest.transaction_file.as_deref() != Some(transaction_file.as_str())
     {
         return Err(invalid("SDK transaction changed unrelated snapshot facts"));
+    }
+    if visibility_bits != 0 {
+        let mut expected = 0;
+        for deletion in manifest.fragments.iter().filter_map(|fragment| fragment.deletion_file.as_ref()) {
+            expected |= FLAG_DELETION_FILES;
+            if deletion.is_inline() { expected |= FLAG_INLINE_DELETIONS; }
+        }
+        if manifest.reader_feature_flags & visibility_bits != expected
+            || manifest.writer_feature_flags & visibility_bits != expected
+        {
+            return Err(invalid("SDK deletion feature flags disagree with the candidate visibility"));
+        }
     }
     let transaction_bytes = pb::Transaction::try_from(&transaction)?.encode_to_vec();
     if transaction_bytes.is_empty() || transaction_bytes.len() as u64 > metadata_budget {

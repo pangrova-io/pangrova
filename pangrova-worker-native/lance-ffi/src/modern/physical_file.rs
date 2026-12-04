@@ -190,7 +190,7 @@ pub(crate) async fn read_visible_blob_row(
     let index = crate::fragment_page::find_fragment(&manifest.fragments, u64::from(address.fragment_id()))
         .ok_or_else(|| Error::invalid_input("Unknown accepted Blob fragment"))?;
     let fragment = &manifest.fragments[index];
-    if let Some(deletion) = &fragment.deletion_file {
+    if let Some(deletion) = fragment.deletion_file.as_ref().filter(|d| !d.is_inline()) {
         let path = objects.deletion_path(manifest, fragment.id, deletion)?;
         objects.require(deletion.base_id, &path)?.verify().await?;
     }

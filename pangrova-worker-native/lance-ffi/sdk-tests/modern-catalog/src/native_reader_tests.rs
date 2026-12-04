@@ -133,6 +133,68 @@ fn owned_partition_retains_exact_snapshot_until_close_and_c_data_lives_on() {
 }
 
 #[test]
+fn official_row_delete_preserves_parent_and_reopens_inline_visibility() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let document: Value = serde_json::from_slice(&std::fs::read(root.join("lineage-fixtures.json")).unwrap()).unwrap();
+        let fixture = document.as_array().unwrap().iter().find(|entry| entry["label"] == "2.0-inline").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, fixture, &store).await).await.unwrap();
+        let mut change = session.prepare_row_delete(
+            &[1, 4, 5, 6, 7, 1], &"7".repeat(64), uuid::Uuid::new_v4(), session.manifest.timestamp_nanos + 1,
+        ).await.unwrap();
+        assert_eq!(change.source_manifest_sha256, session.manifest_sha256);
+        assert_eq!(change.transaction.read_version, session.manifest.version);
+        assert_eq!(change.manifest.version, session.manifest.version + 1);
+        let sdk = LanceStore::memory();
+        let dataset_root = session.objects.root(None).unwrap().clone();
+        let intent = "7".repeat(64);
+        let path = dataset_root.clone().join("_pangrova").join("prepared").join(format!("{intent}.manifest"));
+        lance_table::io::commit::write_manifest_file_to_path(&sdk, &mut change.manifest, None, &path, Some(lance_table::format::Transaction::try_from(&change.transaction).unwrap())).await.unwrap();
+        let accepted = read_manifest(&sdk, &path, None).await.unwrap();
+        assert_eq!(accepted.fragments.len(), 2);
+        let first = &accepted.fragments[0];
+        let deletion = first.deletion_file.as_ref().unwrap();
+        assert_eq!(deletion.num_deleted_rows, Some(1));
+        assert!(deletion.is_inline());
+        let official = lance_table::io::deletion::read_deletion_file(first.id, deletion, &path, &sdk).await.unwrap();
+        assert_eq!(official.iter().collect::<Vec<_>>(), vec![1]);
+        assert_eq!(accepted.fragments[1], session.manifest.fragments[2]);
+        assert!(session.manifest.fragments[0].deletion_file.is_none());
+        let mut objects = session.objects.clone();
+        let raw = sdk.read_one_all(&path).await.unwrap();
+        let digest: [u8; 32] = Sha256::digest(&raw).into();
+        objects.authority = SnapshotAuthority::verified(path.clone(), accepted.version, format!("{:x}", Sha256::digest(&raw)));
+        let post = StableRowScope::from_manifest("delete-candidate".into(), &accepted, &objects, 1_048_576, METADATA_BUDGET).await.unwrap();
+        assert_eq!(post.visible_rows(), 7);
+        // A normal selected partition may read physical row positions using
+        // the manifest alone. No synthetic deletion path or object receipt.
+        let schema_sha256 = legacy_digest(&session.schema()).unwrap();
+        let receipt = observe(sdk.inner.as_ref(), &path, None).await.unwrap();
+        let current = open(SnapshotReadInput {
+            membership: ReadMembership::CatalogV1 { id: intent, schema_sha256 },
+            version: accepted.version, manifest_sha256: digest,
+            manifest: ExactObject::new(sdk.inner.clone(), receipt, 1 << 20).unwrap(),
+            dataset_root, bases: HashMap::new(), objects: HashMap::new(),
+        }).await.unwrap();
+        let mut partition = current.partition(0, 4, digest, schema_sha256).unwrap();
+        partition.set_projection(&[ROW_POSITION]).unwrap();
+        assert!(partition.required_objects().unwrap().is_empty());
+        let mut selected = partition.into_exact_selection().unwrap();
+        let batch = import(selected.next(4).await.unwrap().unwrap());
+        let returned: Vec<_> = (0..batch.num_rows()).map(|row| scalar(batch.column(0).as_ref(), row)).collect();
+        assert_eq!(returned, vec![json!(0), json!(2), json!(3)]);
+        assert!(selected.next(4).await.unwrap().is_none());
+        let before = session.stable_rows.get().unwrap();
+        assert_eq!(before.visible_rows(), 12);
+        assert_eq!(before.resolve(1).unwrap().address().row_offset(), 1);
+        for id in [0, 2, 3, 8, 9, 10, 11] {
+            assert_eq!(post.resolve(id).unwrap().address(), before.resolve(id).unwrap().address());
+        }
+    });
+}
+
+#[test]
 fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");

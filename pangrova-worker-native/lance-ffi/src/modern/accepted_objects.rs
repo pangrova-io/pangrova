@@ -112,6 +112,10 @@ impl AcceptedObjects {
         deletion: &DeletionFile,
     ) -> Result<Path> {
         self.require_manifest(manifest)?;
+        deletion.validate_location()?;
+        if deletion.is_inline() {
+            return Err(Error::invalid_input("Inline deletion is owned by its manifest, not a separate object"));
+        }
         // Deletion locations are relative to a dataset root even when a data
         // file uses a non-dataset base. Follow the official format helper.
         if let Some(id) = deletion.base_id {

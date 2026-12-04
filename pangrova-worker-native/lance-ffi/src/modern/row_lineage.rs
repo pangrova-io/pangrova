@@ -450,6 +450,12 @@ impl StableRowScope {
         })
     }
 
+    #[cfg(feature = "ordinary-row-delete")]
+    pub(crate) fn fragment_visibility(&self, id: u32) -> Result<(u64, &DeletionVector)> {
+        let fragment = self.versions.get(&id).ok_or_else(|| invalid("No accepted row lineage for fragment"))?;
+        Ok((fragment.physical_rows, fragment.deletions.as_ref()))
+    }
+
     pub(crate) fn visible_rows(&self) -> u64 {
         self.visible_rows
     }
