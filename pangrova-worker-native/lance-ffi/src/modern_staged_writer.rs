@@ -87,6 +87,40 @@ pub(crate) struct StagedFileFacts {
     pub(crate) metrics: WriteMetrics,
 }
 
+#[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
+impl StagedFileFacts {
+    /// Check the ordinary allocated data object against this one sealed
+    /// encoding. The existing caller-owned immutable receipt is the only
+    /// storage input; no latest lookup or publication is performed.
+    pub(crate) async fn verify_allocated_output(
+        &self,
+        root: &object_store::path::Path,
+        allocated_name: &str,
+        output: &crate::exact_object::ExactObject,
+    ) -> Result<()> {
+        use futures::TryStreamExt;
+        use sha2::{Digest, Sha256};
+        let name = object_store::path::Path::parse(allocated_name)?;
+        if name.as_ref() != allocated_name
+            || name.parts().count() != 1
+            || !allocated_name.ends_with(".lance")
+            || output.location() != &root.clone().join("data").join(allocated_name)
+            || output.size() != self.summary.size_bytes
+        {
+            return Err(Error::invalid_input("Output differs from its original allocated stage"));
+        }
+        let mut stream = output.stream_range(0..output.size(), 64 * 1024).await?;
+        let mut digest = Sha256::new();
+        while let Some(chunk) = stream.try_next().await? {
+            digest.update(chunk);
+        }
+        if <[u8; 32]>::from(digest.finalize()) != self.content_sha256 {
+            return Err(Error::invalid_input("Output bytes differ from the closed SDK stage"));
+        }
+        Ok(())
+    }
+}
+
 /// A private ordinary physical stage; the caller's exact format selects the SDK encoder.
 /// Future provider publication and failure joins are independent gates;
 /// successful SDK file closure alone cannot establish either.
@@ -353,6 +387,16 @@ impl ModernStagedWriter {
         });
         self.state = StageState::Closed(Some(summary));
         Ok(Some(summary))
+    }
+
+    /// Empty creation is an actual successfully completed SDK stage, not an
+    /// unfinished stage for which no facts happen to exist.
+    pub(crate) fn completed_facts(&self) -> Result<Option<&StagedFileFacts>> {
+        match self.state {
+            StageState::Closed(None) => Ok(None),
+            StageState::Closed(Some(_)) => self.closed_facts().map(Some),
+            _ => Err(Error::invalid_input("Official stage has not completed")),
+        }
     }
 
     pub(crate) fn closed_facts(&self) -> Result<&StagedFileFacts> {

@@ -18,10 +18,11 @@ staged-writer = ["catalog", "arrow-fence", "dep:arrow-select", "dep:arrow-data"]
 # Ordinary metadata-only project preparation on the exact accepted parent.
 schema-project = ["snapshot-reader", "dep:prost"]
 ordinary-append = ["snapshot-reader", "staged-writer", "dep:prost"]
+ordinary-create = ["snapshot-reader", "staged-writer", "dep:prost"]
 ordinary-row-delete = ["snapshot-reader", "dep:prost"]
 physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
 lineage-fixtures = ["physical-fixtures"]
-schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append", "ordinary-row-delete"]
+schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
 native-owner-fixtures = ["snapshot-reader"]
 # Real private standalone C ABI, not linked into the old production SDK.
 native-read-abi = ["snapshot-reader", "dep:reqwest", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]

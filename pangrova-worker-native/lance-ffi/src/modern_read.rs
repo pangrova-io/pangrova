@@ -599,25 +599,11 @@ impl SnapshotReadSession {
         timestamp_nanos: u128,
     ) -> Result<crate::modern_snapshot_change::PreparedSnapshotChange> {
         self.manifest_object.verify().await?;
-        let name = Path::parse(allocated_name)?;
         let facts = stage.closed_facts()?;
-        if stage.source_manifest_sha256 != self.manifest_sha256
-            || name.as_ref() != allocated_name
-            || name.parts().count() != 1
-            || !allocated_name.ends_with(".lance")
-            || output.location() != &self.objects.root(None)?.clone().join("data").join(allocated_name)
-            || output.size() != facts.summary.size_bytes
-        {
-            return Err(invalid("Append output differs from the original allocated stage"));
+        if stage.source_manifest_sha256 != self.manifest_sha256 {
+            return Err(invalid("Append stage differs from the original accepted manifest"));
         }
-        let mut stream = output.stream_range(0..output.size(), 64 * 1024).await?;
-        let mut digest = Sha256::new();
-        while let Some(chunk) = stream.try_next().await? {
-            digest.update(chunk);
-        }
-        if <[u8; 32]>::from(digest.finalize()) != facts.content_sha256 {
-            return Err(invalid("Append output bytes differ from the closed SDK stage"));
-        }
+        facts.verify_allocated_output(self.objects.root(None)?, allocated_name, output).await?;
         crate::modern_snapshot_change::prepare_append(
             &self.manifest,
             self.manifest_sha256,

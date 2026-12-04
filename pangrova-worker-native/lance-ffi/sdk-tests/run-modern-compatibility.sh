@@ -63,7 +63,7 @@ fi
 df -h "$work"
 # Build the private reader, ordinary staged writer and schema project as a
 # normal library without test-only authority, before the real SDK corpus.
-official_features=snapshot-reader,staged-writer,schema-project,ordinary-append,ordinary-row-delete,native-read-abi
+official_features=snapshot-reader,staged-writer,schema-project,ordinary-append,ordinary-create,ordinary-row-delete,native-read-abi
 cargo metadata --locked --format-version 1 --filter-platform "$host" \
   --manifest-path "$fixture/Cargo.toml" --no-default-features --features "$official_features" \
   | python3 "$sdk_tests/../../bin/lance-ffi-provenance.py" verify-official-resolution --root "$sdk_tests/../../.."
@@ -82,7 +82,7 @@ cargo test --locked --jobs 1 --target "$host" \
 # wheel; no Arrow C++/legacy Rust library is linked.
 CARGO_TERM_COLOR=never cargo rustc --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" --no-default-features \
-  --features snapshot-reader,staged-writer,schema-project,ordinary-append,ordinary-row-delete,native-read-abi \
+  --features snapshot-reader,staged-writer,schema-project,ordinary-append,ordinary-create,ordinary-row-delete,native-read-abi \
   --lib --crate-type staticlib -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
 archive="$CARGO_TARGET_DIR/$host/debug/libpangrova_lance_modern_catalog_proof.a"
 test -f "$archive"
