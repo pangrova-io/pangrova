@@ -152,6 +152,8 @@ public class OpenTelemetryConfig {
 | `pangrova.coordinator.queries.submitted` | Counter | Total queries submitted |
 | `pangrova.coordinator.queries.completed` | Counter | Total queries completed successfully |
 | `pangrova.coordinator.queries.failed` | Counter | Total queries failed |
+| `pangrova.coordinator.queries.running` | UpDownCounter | Accepted queries without published logical terminal effects, by `tenant_id` |
+| `pangrova.coordinator.query.duration` | Histogram | Accepted submission to logical terminal publication, by `tenant_id` |
 | `pangrova.coordinator.queries.admission.rejections` | Counter | Rejections by admission or by the dispatch executor, grouped by `reason` |
 | `pangrova.coordinator.queries.dispatch.queue_ms` | Histogram | Time from dispatch enqueue attempt until its executor callback starts |
 | `pangrova.coordinator.stage.dispatch.latency_ms` | Histogram | Actual dispatch phase duration, by phase and success or failure |
@@ -177,6 +179,15 @@ the exact execution grant and release of any bound tenant reservation. A
 pending recovery, stale grant, or later observation generates no sample. The
 counter adds no database calls. A lost commit acknowledgement or a process exit
 before recording can leave a committed retirement uncounted.
+
+`queries.running` and `query.duration` are paired per query: the accepted
+submission records the increment and the single logical terminal publication
+records both the decrement and the duration. A query whose terminal effects are
+already published cannot claim the increment, and an increment that fails to
+record releases its claim, so neither instrument can drift. Both carry only the
+`tenant_id` attribute, which is always present; a session without tenant scoping
+reports `default`. Neither instrument is evidence of remote drain or physical
+worker exit.
 
 ### 3.2 Worker Metrics
 
@@ -956,11 +967,11 @@ All Pangrova metrics use the `pangrova_` prefix (Prometheus) or `pangrova.` pref
 | Monotonic count | Counter | `pangrova.coordinator.queries.submitted` |
 | Request latency | Histogram | `pangrova.coordinator.stage.preparation.run_ms` |
 | Current value | Gauge | `pangrova.worker.memory.used` |
-| Non-monotonic count | UpDownCounter | `pangrova.worker.tasks.running` |
+| Non-monotonic count | UpDownCounter | `pangrova.coordinator.queries.running` |
 
 ### Component Metrics
 
-**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `workers.active`
+**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `queries.running`, `query.duration`, `workers.active`
 
 **Worker**: `memory.used`, `memory.reserved`
 

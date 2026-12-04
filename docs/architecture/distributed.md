@@ -716,6 +716,8 @@ The following metrics from [14 §3](./observability.md) are emitted by the distr
 | Metric | Source Component | Description |
 |--------|-----------------|-------------|
 | `pangrova.coordinator.workers.active` | WorkerManager | Active Worker count |
+| `pangrova.coordinator.queries.running` | QueryManager | Accepted queries without published logical terminal effects, by `tenant_id` |
+| `pangrova.coordinator.query.duration` | QueryManager | Accepted submission to logical terminal publication, by `tenant_id` |
 | `pangrova.worker.memory.used` | ResourceMonitor | Current memory usage |
 
 `WorkerMetrics` also registers `pangrova.worker.tasks.received`, `.completed`, `.failed`,

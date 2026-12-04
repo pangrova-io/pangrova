@@ -14,6 +14,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -87,6 +88,12 @@ public class QueryStateMachine {
     private volatile boolean controlPlaneWriteFinalization;
     private volatile boolean readOnlyTaskExecution;
     private final AtomicBoolean terminalEffectsApplied = new AtomicBoolean();
+    @GuardedBy("this")
+    private boolean runningObservationClaimed;
+    @GuardedBy("this")
+    private boolean runningObservationReleased;
+    @GuardedBy("this")
+    private long runningObservedAtNanos;
     private final AtomicBoolean retirementCheckInProgress = new AtomicBoolean();
     private volatile boolean physicalCleanupApplied;
     private final AtomicBoolean journalOwnership = new AtomicBoolean();
@@ -748,6 +755,26 @@ public class QueryStateMachine {
     /** Logical publication evidence; does not certify physical resource release. */
     public boolean terminalEffectsApplied() {
         return terminalEffectsApplied.get();
+    }
+
+    /**
+     * Claims the single running observation of this query.
+     *
+     * <p>Returns false once a terminal already published its effects, so a claim that loses
+     * the race against terminal publication can never leave an unpaired increment behind.</p>
+     */
+    public synchronized boolean claimRunningObservation(long nanos) {
+        if (runningObservationClaimed || terminalEffectsApplied.get()) return false;
+        runningObservationClaimed = true;
+        runningObservedAtNanos = nanos;
+        return true;
+    }
+
+    /** Releases the single running observation and returns its start, or empty when nothing is paired. */
+    public synchronized OptionalLong releaseRunningObservation() {
+        if (!runningObservationClaimed || runningObservationReleased) return OptionalLong.empty();
+        runningObservationReleased = true;
+        return OptionalLong.of(runningObservedAtNanos);
     }
 
     // ── Stage state aggregation ──
