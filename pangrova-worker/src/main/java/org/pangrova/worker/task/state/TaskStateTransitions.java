@@ -25,4 +25,9 @@ public final class TaskStateTransitions {
     public static boolean isAllowed(TaskState current, TaskState next) {
         return TRANSITIONS.getOrDefault(current, Set.of()).contains(next);
     }
+
+    /** Returns whether the state has no legal successor, so a task reaches it at most once. */
+    public static boolean isTerminal(TaskState state) {
+        return TRANSITIONS.getOrDefault(state, Set.of()).isEmpty();
+    }
 }

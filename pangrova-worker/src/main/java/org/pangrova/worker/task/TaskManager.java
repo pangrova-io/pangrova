@@ -654,7 +654,7 @@ public class TaskManager implements AutoCloseable {
             }
             if (info.compareAndSetState(current, target)) {
                 LOG.debug("event=task_transition taskId={} from={} to={}", taskId, current, target);
-                if (isTerminalState(target)) {
+                if (TaskStateTransitions.isTerminal(target)) {
                     onTerminalTransition(info, taskId);
                 }
                 return true;
@@ -663,20 +663,12 @@ public class TaskManager implements AutoCloseable {
         }
     }
 
-    private static boolean isTerminalState(TaskState state) {
-        return state == TaskState.FINISHED || state == TaskState.FAILED
-                || state == TaskState.CANCELLED;
-    }
-
     private void onTerminalTransition(TaskInfo info, String taskId) {
         QueryCancellationPropagator prop = cancellationPropagator;
         if (prop != null) {
             prop.deregisterTask(info.queryId(), taskId);
         }
-        boolean hasLiveTask = tasks.values().stream()
-                .filter(task -> task.queryId().equals(info.queryId()))
-                .anyMatch(task -> !isTerminalState(task.getState()));
-        if (!hasLiveTask) {
+        if (tasks.releaseLiveTask(info)) {
             executionOwnerFence.retire(info.queryId());
         }
         drainExecutor.signalTerminalTransition();

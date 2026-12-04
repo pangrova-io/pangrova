@@ -529,6 +529,8 @@ every `min(60, worker.task.result-retention-seconds)` seconds; cleanup occurs on
 the retention age is exceeded. This setting does not extend result authorization deadlines
 or impose a new timeout on running tasks. Resource release must succeed before registry removal.
 The timer is closed with the task subsystem, including partial bootstrap failure.
+The registry also owns per-query live task membership, so a terminal transition retires that
+query's execution-owner fence without scanning every tracked task.
 
 ### External connector plugins
 
