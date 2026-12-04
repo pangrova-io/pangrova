@@ -27,8 +27,23 @@ fn ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses() {
 fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bool) {
     let fixture = PathBuf::from(std::env::var("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT").unwrap())
         .join(name);
-    let isolated = Isolated(std::env::temp_dir().join(format!("pangrova-ordinary-dataset-{}", uuid::Uuid::new_v4())));
-    let dataset = isolated.0.join("dataset");
+    // The linked consumer uses the exact same genuine generated source and
+    // canonical page, not a second hand-built membership. Normal unit tests
+    // retain their original automatically scoped temporary owner.
+    let export = std::env::var_os("PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT").map(PathBuf::from);
+    let temporary = export.is_none().then(|| {
+        Isolated(std::env::temp_dir().join(format!(
+            "pangrova-ordinary-dataset-{}", uuid::Uuid::new_v4()
+        )))
+    });
+    let scope = if let Some(root) = &export {
+        let scope = root.join(name);
+        fs::create_dir(&scope).unwrap();
+        scope
+    } else {
+        temporary.as_ref().unwrap().0.clone()
+    };
+    let dataset = scope.join("dataset");
     fs::create_dir_all(dataset.join("data")).unwrap();
     fs::create_dir_all(dataset.join("_pangrova/prepared")).unwrap();
     let member = "a".repeat(64);
@@ -88,7 +103,7 @@ fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bo
     };
     let binding = ObjectStoreExecutionBinding {
         catalog: Some(catalog.clone()), tenant_id: "fixture".into(),
-        warehouse_uri: isolated.0.to_str().unwrap().into(), ..Default::default()
+        warehouse_uri: scope.to_str().unwrap().into(), ..Default::default()
     }.encode_to_vec();
     let storage = unsafe { lance_ffi_storage_open(binding.as_ptr(), binding.len()) };
     assert!(!storage.is_null());
@@ -106,8 +121,8 @@ fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bo
     }.encode_to_vec();
     let mut output = LanceCBuffer::empty();
     assert_eq!(unsafe { lance_ffi_scan_partitions(storage, request.as_ptr(), request.len(), &mut output) }, 0);
-    let page = DatasetScanPartitionsResult::decode(
-        unsafe { std::slice::from_raw_parts(output.data, output.len) }).unwrap();
+    let page_bytes = unsafe { std::slice::from_raw_parts(output.data, output.len) }.to_vec();
+    let page = DatasetScanPartitionsResult::decode(page_bytes.as_slice()).unwrap();
     unsafe { lance_ffi_buffer_free(output); }
     assert_eq!(page.accepted_snapshot.as_ref(), Some(&source));
     assert_eq!(page.total_partitions, 1);
@@ -121,6 +136,13 @@ fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bo
         file_format: FileFormat::Lance as i32,
         read_unit: Some(ReadUnit::ScanPartition(partition)), ..Default::default()
     }.encode_to_vec();
+    if export.is_some() {
+        fs::write(scope.join("binding.pb"), &binding).unwrap();
+        fs::write(scope.join("request.pb"), &request).unwrap();
+        fs::write(scope.join("page.pb"), page_bytes).unwrap();
+        fs::write(scope.join("split.pb"), &split).unwrap();
+        fs::write(scope.join("dataset.txt"), format!("{}\n{version}\n", dataset.display())).unwrap();
+    }
     let uri = CString::new(dataset.to_str().unwrap()).unwrap();
     let reader = unsafe { lance_ffi_reader_open(storage, uri.as_ptr(), version, split.as_ptr(), split.len(), 0) };
     assert!(!reader.is_null());

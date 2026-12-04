@@ -28,6 +28,9 @@ native-owner-fixtures = ["snapshot-reader"]
 native-read-abi = ["snapshot-reader", "dep:reqwest", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]
 # Existing ordinary managed Dataset API, distinct from retained selected reads.
 managed-dataset-abi = ["native-read-abi", "dep:lance"]
+# One coherent official SDK archive for positive Native qualification. It
+# cannot replace the production ABI while the ordinary write lifecycle is open.
+official-candidate = ["managed-dataset-abi", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
 transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
 catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:flatbuffers", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
 

@@ -4,6 +4,8 @@
 import argparse
 import hashlib
 import json
+import re
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -169,11 +171,124 @@ def verify_official_resolution(root, metadata):
         raise ValueError("The modern runtime must not link the independent original schema oracle")
     print(f"Official SDK graph verified: Lance {expected_lance}, Arrow {expected_arrow_major}, "
           f"FlatBuffers {expected_flatbuffers}; direct Object Store {expected_object_store}")
+    # Normalize only the selected non-dev closure, omitting runner-specific
+    # local registry/cache paths from the retained qualification receipt.
+    return sorted((entry["name"], entry["version"], entry["source"] or "workspace")
+                  for entry in selected_packages)
+
+# The explicitly incomplete official archive is never accepted by the
+# production seal/verify modes above. It is evidence for the eventual
+# single-SDK cutover, not an ABI17 claim or a partial production artifact.
+PENDING_OFFICIAL_SYMBOLS = frozenset({
+    "lance_ffi_abi_version",
+    "lance_ffi_cleanup_objects",
+    "lance_ffi_prepare_write",
+    "lance_ffi_writer_open",
+    "lance_ffi_writer_write_batch",
+    "lance_ffi_writer_finish",
+    "lance_ffi_writer_drain",
+    "lance_ffi_writer_destroy",
+})
+
+
+def official_candidate_inputs(root):
+    native = root / "pangrova-worker-native"
+    crate = native / "lance-ffi"
+    candidate = crate / "sdk-tests/modern-catalog"
+    files = [
+        candidate / "Cargo.toml", candidate / "Cargo.lock", candidate / "build.rs",
+        crate / "rust-toolchain.toml", crate / ".cargo/config.toml",
+        native / "bin/lance-ffi-provenance.py",
+        candidate / "modern_managed_abi_probe.cc", candidate / "modern_write_abi_probe.cc",
+        candidate / "physical_fixtures.py",
+        root / ".github/workflows/lance-sdk-compatibility.yml",
+    ]
+    for directory in (
+        crate / "src", crate / "include", candidate / "src", crate / "schema-fence/src",
+        root / ".pangrova/scripts/proto-descriptors",
+        root / "pangrova-protocol/src/main/proto",
+        root / "pangrova-protocol/src/main/proto-imports",
+    ):
+        if not directory.is_dir():
+            raise ValueError(f"Missing official Lance candidate input: {directory}")
+        files.extend(path for path in directory.rglob("*") if path.is_file())
+    return {str(path.relative_to(root)): digest(path) for path in sorted(files)}
+
+
+def official_abi_surface(header, archive):
+    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", header.read_text(), flags=re.S)
+    declared = set(re.findall(r"\b(lance_ffi_[a-z0-9_]+)\s*\(", source))
+    if not declared:
+        raise ValueError("Canonical Lance header exposes no C ABI")
+    defined = set()
+    pattern = re.compile(r"^\s*[0-9a-fA-F]+\s+[A-Za-z]\s+_?(lance_ffi_[a-z0-9_]+)$")
+    with subprocess.Popen(["nm", "-g", "--defined-only", str(archive)],
+                          stdout=subprocess.PIPE, text=True) as process:
+        for line in process.stdout:
+            match = pattern.fullmatch(line.rstrip())
+            if match is None:
+                continue
+            name = match.group(1)
+            if name in defined:
+                raise ValueError(f"Duplicate official Lance C symbol: {name}")
+            defined.add(name)
+        if process.wait() != 0:
+            raise ValueError(f"Cannot inspect actual official Lance archive: {archive}")
+    if defined - declared:
+        raise ValueError(f"Unexpected official Lance C symbols: {sorted(defined - declared)}")
+    if declared - defined != PENDING_OFFICIAL_SYMBOLS:
+        raise ValueError(f"Official Lance C ABI changed: missing {sorted(declared - defined)}; "
+                         f"expected {sorted(PENDING_OFFICIAL_SYMBOLS)}. Review completion before cutover.")
+    return {"declared": sorted(declared), "defined": sorted(defined),
+            "pending": sorted(declared - defined)}
+
+
+def record_official_candidate(root, archive, header, target, captured, metadata):
+    with archive.open("rb") as stream:
+        if archive.suffix != ".a" or stream.read(8) != b"!<arch>\n":
+            raise ValueError("Record an actual self-contained official static archive")
+    before = json.loads(captured.read_text())
+    if before != official_candidate_inputs(root):
+        raise ValueError("Official candidate inputs changed during compilation")
+    expected_header = root / "pangrova-worker-native/lance-ffi/include/lance_c_ffi.h"
+    if digest(header) != digest(expected_header):
+        raise ValueError("Official candidate header differs from the canonical source")
+    resolved_packages = verify_official_resolution(root, metadata)
+    selected_root = metadata["resolve"]["root"]
+    features = next(node["features"] for node in metadata["resolve"]["nodes"]
+                    if node["id"] == selected_root)
+    required = {
+        "official-candidate", "managed-dataset-abi", "native-read-abi", "staged-writer",
+        "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete",
+    }
+    if not required.issubset(features) or any(feature.endswith("fixtures") for feature in features):
+        raise ValueError("Expected the complete non-test official candidate feature graph")
+    surface = official_abi_surface(header, archive)
+    receipt = {
+        "version": 1,
+        "status": "qualification-only",
+        "production_eligible": False,
+        "target": target,
+        "inputs": before,
+        "archive_sha256": digest(archive),
+        "header_sha256": digest(header),
+        "features": sorted(features),
+        "resolved_packages": resolved_packages,
+        "canonical_abi": surface,
+    }
+    path = Path(str(archive) + ".candidate.json")
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+    temporary.replace(path)
+    print(f"Official qualification archive: {len(surface['defined'])}/{len(surface['declared'])} "
+          f"canonical symbols, {len(surface['pending'])} pending; not production eligible")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("capture", "seal", "verify", "prepare-sdk-lock", "verify-sdk-resolution",
-                                         "verify-official-resolution"))
+                                         "verify-official-resolution", "capture-official-candidate",
+                                         "record-official-candidate"))
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--capture", type=Path)
     parser.add_argument("--archive", type=Path)
@@ -191,6 +306,11 @@ def main():
             verify(args.root, args.archive, args.header, args.target)
         elif args.mode == "verify-official-resolution":
             verify_official_resolution(args.root, json.load(sys.stdin))
+        elif args.mode == "capture-official-candidate":
+            args.capture.write_text(json.dumps(official_candidate_inputs(args.root), sort_keys=True))
+        elif args.mode == "record-official-candidate":
+            record_official_candidate(args.root, args.archive, args.header, args.target,
+                                      args.capture, json.load(sys.stdin))
         else:
             verify_sdk_resolution(args.root, json.load(sys.stdin))
     except (OSError, ValueError) as failure:

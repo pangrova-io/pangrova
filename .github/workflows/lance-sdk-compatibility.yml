@@ -91,7 +91,7 @@ jobs:
   ordinary-full-dataset:
     needs: protocol-contract
     if: ${{ !cancelled() }}
-    name: Official full Dataset SDK and ordinary C Data reader
+    name: Official full SDK single archive and ordinary C Data reader
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -114,7 +114,7 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
           echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
-      - name: Build the full official Dataset crate and read a real historical Dataset through the ordinary ABI
+      - name: Build one official qualification archive and read real historical Datasets through its canonical ABI
         shell: bash
         run: |
           set -euo pipefail
@@ -130,13 +130,68 @@ jobs:
           export CARGO_TARGET_DIR="$work/target"
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test -n "$host"
+          provenance=pangrova-worker-native/bin/lance-ffi-provenance.py
+          header=pangrova-worker-native/lance-ffi/include/lance_c_ffi.h
           cargo metadata --locked --format-version 1 --filter-platform "$host" \
-            --manifest-path "$fixture/Cargo.toml" --no-default-features --features managed-dataset-abi \
-            | python3 pangrova-worker-native/bin/lance-ffi-provenance.py verify-official-resolution --root .
-          cargo build --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
-            --no-default-features --features managed-dataset-abi --lib
+            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate \
+            > "$work/official-candidate-graph.json"
+          python3 "$provenance" verify-official-resolution --root . < "$work/official-candidate-graph.json"
+          python3 "$provenance" capture-official-candidate --root . --capture "$work/official-candidate-inputs.json"
+          CARGO_TERM_COLOR=never cargo rustc --locked --jobs 1 --target "$host" \
+            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate \
+            --lib --crate-type staticlib -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
+          archive="$CARGO_TARGET_DIR/$host/debug/libpangrova_lance_modern_catalog_proof.a"
+          test -f "$archive"
+          python3 "$provenance" record-official-candidate --root . --capture "$work/official-candidate-inputs.json" \
+            --archive "$archive" --header "$header" --target "$host" < "$work/official-candidate-graph.json"
+          cp -- "$archive.candidate.json" "$work/official-candidate-receipt.json"
+          link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
+          test -n "$link_flags"
+          read -r -a native_libs <<< "$link_flags"
+          arrow_include="$("$legacy" -c 'import pyarrow; print(pyarrow.get_include())')"
+          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
+            -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
+            "$fixture/modern_managed_abi_probe.cc" "$archive" "${native_libs[@]}" \
+            -o "$work/modern-managed-abi-probe"
+          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
+            -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
+            "$fixture/modern_write_abi_probe.cc" "$archive" "${native_libs[@]}" \
+            -o "$work/modern-write-abi-probe"
+          # Generate the real bounded request and exact fixture after linking,
+          # so its original admission deadline remains valid for the C++ read.
+          export PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT="$work/managed-abi"
+          mkdir -- "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT"
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
-            --no-default-features --features managed-dataset-abi,physical-fixtures \
+            --no-default-features --features official-candidate,physical-fixtures \
             modern_managed_read::tests::ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses \
             -- --exact --test-threads=1 2>&1 | tee "$work/ordinary-dataset-test.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/ordinary-dataset-test.log"
+          "$work/modern-managed-abi-probe" "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT" \
+            | tee "$work/ordinary-dataset-cpp.log"
+          # Prove the already implemented bounded physical stage on this same
+          # full SDK archive, not a second reduced dependency graph.
+          export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/physical-abi"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
+            --no-default-features --features official-candidate,physical-fixtures \
+            modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
+            -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-fixture.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-fixture.log"
+          "$work/modern-write-abi-probe" "$PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT" \
+            | tee "$work/full-graph-writer-cpp.log"
+          PANGROVA_LANCE_MODERN_WRITE_ABI_VERIFY=1 cargo test --locked --jobs 1 --target "$host" \
+            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate,physical-fixtures \
+            modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
+            -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-reopen.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-reopen.log"
+      - name: Retain qualification-only SDK receipt (no production binary)
+        uses: actions/upload-artifact@v7
+        with:
+          name: lance-official-candidate-receipt
+          path: |
+            ${{ runner.temp }}/lance-ordinary-dataset/official-candidate-receipt.json
+            ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
+            ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-cpp.log
+            ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-fixture.log
+            ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-cpp.log
+            ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-reopen.log
+          if-no-files-found: error
