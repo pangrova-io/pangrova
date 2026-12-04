@@ -33,6 +33,8 @@ use object_store::{path::Path, Error as ObjectStoreError, PutMode, PutOptions, P
 use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
+#[macro_use]
+mod ffi_guard;
 mod managed;
 mod managed_reference;
 use managed_reference::{remaining_commit_time, MAX_MANIFEST_BYTES};
@@ -46,7 +48,7 @@ mod physical_write_metrics;
 mod physical_write_plan;
 mod write_identity;
 use storage::AtomicCommitStore;
-use write_identity::hex_digest;
+use write_identity::{hex_digest, parse_required_string, parse_task_attempt};
 mod scan;
 mod fragment_page;
 mod scan_identity;
@@ -75,17 +77,6 @@ const MAX_TRANSACTION_SIDECAR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INLINE_FRAGMENT_BYTES: usize = 64 * 1024;
 const MAX_AGGREGATE_TRANSACTION_BYTES: usize = 256 * 1024 * 1024;
 
-macro_rules! ffi_guard {
-    ($operation:literal, $failure_value:expr, $body:block) => {{
-        match ::std::panic::catch_unwind(::std::panic::AssertUnwindSafe(|| $body)) {
-            Ok(value) => value,
-            Err(payload) => {
-                $crate::set_last_error(&$crate::panic_message($operation, payload));
-                $failure_value
-            }
-        }
-    }};
-}
 
 mod physical_payload;
 mod artifact_storage_ffi;
@@ -204,6 +195,10 @@ pub struct LanceCBuffer {
 /// Immutable scoped storage authority decoded from the canonical Worker-local contract.
 pub struct LanceCStorage {
     context: StorageContext,
+}
+
+impl LanceCStorage {
+    pub(crate) fn context(&self) -> &StorageContext { &self.context }
 }
 
 #[no_mangle]
@@ -636,25 +631,6 @@ fn join_writer(writer: &mut LanceCWriter) -> Result<Option<Transaction>, String>
     }
 }
 
-fn parse_required_string(
-    value: *const c_char,
-    name: &str,
-    max_len: usize,
-) -> Result<String, String> {
-    if value.is_null() {
-        return Err(format!("{name} must not be NULL"));
-    }
-    let value = unsafe { CStr::from_ptr(value) }
-        .to_str()
-        .map_err(|error| format!("invalid UTF-8 in {name}: {error}"))?;
-    if value.trim().is_empty() {
-        return Err(format!("{name} must not be blank"));
-    }
-    if value.len() > max_len {
-        return Err(format!("{name} exceeds {max_len} bytes"));
-    }
-    Ok(value.to_owned())
-}
 
 fn parse_sha256(
     value: *const u8,
@@ -671,15 +647,6 @@ fn parse_sha256(
     Ok(digest)
 }
 
-fn parse_task_attempt(value: *const u8, len: usize) -> Result<CanonicalTaskAttemptId, String> {
-    if value.is_null() || len == 0 || len > 64 * 1024 {
-        return Err("task_attempt must contain 1..65536 protobuf bytes".to_owned());
-    }
-    let attempt = CanonicalTaskAttemptId::decode(unsafe { slice::from_raw_parts(value, len) })
-        .map_err(|error| format!("invalid canonical TaskAttemptId protobuf: {error}"))?;
-    attempt.validate()?;
-    Ok(attempt)
-}
 
 fn sha256(value: &[u8]) -> Vec<u8> {
     Sha256::digest(value).to_vec()
@@ -835,16 +802,6 @@ fn set_last_error(msg: &str) {
     });
 }
 
-fn panic_message(operation: &str, payload: Box<dyn std::any::Any + Send>) -> String {
-    let detail = if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic".to_owned()
-    };
-    format!("Lance C FFI {operation} panicked: {detail}")
-}
 
 /// Retrieve the last error message. Returns NULL if no error.
 /// The returned pointer is valid until the next FFI call on the same thread.
@@ -881,6 +838,10 @@ fn new_runtime() -> Arc<Runtime> {
             .build()
             .expect("failed to create tokio runtime for Lance C FFI"),
     )
+}
+
+fn physical_writer_runtime() -> Result<Arc<Runtime>, String> {
+    Ok(get_or_create_runtime())
 }
 
 fn get_or_create_runtime() -> Arc<Runtime> {

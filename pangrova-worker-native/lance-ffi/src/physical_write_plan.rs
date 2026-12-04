@@ -1,7 +1,7 @@
 //! Original ordinary physical task and immutable-file allocation contract.
 //! The SDK only encodes data. Connector-owned task identity, schema and
 //! storage admission are evaluated here before either implementation stages it.
-use std::io::Cursor;
+use std::{io::Cursor, path::Path};
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::SchemaRef;
 use prost::Message;
@@ -14,6 +14,12 @@ use crate::canonical::pangrova::protocol::v2::{
 use crate::storage::{AtomicCommitStore, StorageContext};
 use crate::physical_write_metrics::WriteMetrics;
 use crate::write_identity::hex_digest;
+
+pub(crate) struct StageConfig<'a> {
+    pub(crate) directory: &'a Path,
+    pub(crate) spill_bytes: u64,
+    pub(crate) object_write_bytes: u64,
+}
 
 pub(crate) struct PhysicalWritePlan {
     pub(crate) binding: PhysicalFileWriteBinding,

@@ -1,5 +1,7 @@
 //! Canonical identity shared by both Dataset and physical writes.
 use crate::canonical::pangrova::protocol::v2::TaskAttemptId;
+use std::{ffi::{c_char, CStr}, slice};
+use prost::Message;
 
 impl TaskAttemptId {
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -32,4 +34,34 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
         output.push(HEX[(byte & 0x0f) as usize] as char);
     }
     output
+}
+
+pub(crate) fn parse_required_string(
+    value: *const c_char,
+    name: &str,
+    max_len: usize,
+) -> Result<String, String> {
+    if value.is_null() {
+        return Err(format!("{name} must not be NULL"));
+    }
+    let value = unsafe { CStr::from_ptr(value) }
+        .to_str()
+        .map_err(|error| format!("invalid UTF-8 in {name}: {error}"))?;
+    if value.trim().is_empty() {
+        return Err(format!("{name} must not be blank"));
+    }
+    if value.len() > max_len {
+        return Err(format!("{name} exceeds {max_len} bytes"));
+    }
+    Ok(value.to_owned())
+}
+
+pub(crate) fn parse_task_attempt(value: *const u8, len: usize) -> Result<TaskAttemptId, String> {
+    if value.is_null() || len == 0 || len > 64 * 1024 {
+        return Err("task_attempt must contain 1..65536 protobuf bytes".to_owned());
+    }
+    let attempt = TaskAttemptId::decode(unsafe { slice::from_raw_parts(value, len) })
+        .map_err(|error| format!("invalid canonical TaskAttemptId protobuf: {error}"))?;
+    attempt.validate()?;
+    Ok(attempt)
 }

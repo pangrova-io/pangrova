@@ -1,5 +1,4 @@
 //! One physical FileWriter and conditional object publication, never a Dataset transaction.
-use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -19,13 +18,8 @@ use crate::physical_schema::adapt_batch;
 use crate::physical_write_metrics::WriteMetrics;
 use crate::physical_stage::FileStage;
 use crate::storage::{AtomicCommitStore, StorageContext};
-use crate::physical_write_plan::{file_receipt, fragment, PhysicalWritePlan};
-
-pub(crate) struct StageConfig<'a> {
-    pub directory: &'a Path,
-    pub spill_bytes: u64,
-    pub object_write_bytes: u64,
-}
+use crate::physical_write_plan::{file_receipt, fragment, PhysicalWritePlan, StageConfig};
+use crate::write_drain::LanceCWriteDrainEvidence;
 
 pub(crate) struct PhysicalWriter {
     storage: StorageContext,
@@ -226,6 +220,19 @@ impl PhysicalWriter {
             Ok(())
         } else {
             Err(failures.join("; "))
+        }
+    }
+
+    pub(crate) fn drain_evidence(&self) -> LanceCWriteDrainEvidence {
+        LanceCWriteDrainEvidence {
+            encoders_and_uploads_joined: u32::from(self.drained),
+            private_stage_cleaned: u32::from(self.stage_cleaned),
+            staging_publication: match self.staging_publication {
+                None => 0,
+                Some(ObjectWritePublication::NotPublished) => 1,
+                Some(ObjectWritePublication::Published) => 2,
+                Some(ObjectWritePublication::Unknown) => 3,
+            },
         }
     }
 

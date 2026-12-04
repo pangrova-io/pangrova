@@ -506,18 +506,14 @@ mod tests {
             // and the actual immutable provider call (local official SDK).
             use crate::modern_physical_write::AllocatedPhysicalWriter;
             use crate::canonical::pangrova::protocol::v2::PhysicalFileWriteFragment;
-            use crate::physical_payload::{NativePayload, OwnedPayload};
-            use std::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
-            struct PayloadOwner { bytes: Vec<u8>, released: Arc<AtomicUsize> }
-            unsafe extern "C" fn release(owner: *mut c_void) {
-                let owner = unsafe { Box::from_raw(owner.cast::<PayloadOwner>()) };
-                owner.released.fetch_add(1, Ordering::AcqRel);
-            }
-
+            use crate::physical_payload::OwnedPayload;
+            use std::sync::atomic::Ordering;
             let mut allocated = AllocatedPhysicalWriter::open(
                 storage.clone(), &binding.encode_to_vec(), attempt.clone(), "tenant",
-                &parent, 2 << 20, 1 << 20,
-            ).unwrap();
+                crate::physical_write_plan::StageConfig {
+                    directory: &parent, spill_bytes: 2 << 20, object_write_bytes: 1 << 20,
+                },
+            ).await.unwrap();
             let incoming = arrow_array::StructArray::from(batch.clone());
             let (mut array, format) = arrow_array::ffi::to_ffi(&incoming.to_data()).unwrap();
             drop(incoming);
@@ -525,18 +521,10 @@ mod tests {
                 crate::physical_schema::take_native_array(&mut array), &format,
             ) }.unwrap();
             assert!(array.is_released());
-            allocated.write(&imported).await.unwrap();
+            allocated.write(imported).await.unwrap();
             let size = allocated.finish_stage().await.unwrap();
             assert!(size > 0 && !std::path::Path::new(&uri).exists());
-            let released = Arc::new(AtomicUsize::new(0));
-            let mut owner = Box::new(PayloadOwner {
-                bytes: vec![0; size as usize], released: released.clone(),
-            });
-            let data = owner.bytes.as_mut_ptr();
-            let len = owner.bytes.len();
-            let payload = NativePayload {
-                data, len, owner: Box::into_raw(owner).cast(), release: Some(release),
-            };
+            let (payload, released) = native_payload(size);
             let wire = allocated.publish(unsafe { OwnedPayload::take(payload) }.unwrap()).await.unwrap();
             let fragment = PhysicalFileWriteFragment::decode(wire.as_slice()).unwrap();
             assert_eq!(released.load(Ordering::Acquire), 1);
@@ -553,7 +541,8 @@ mod tests {
             assert_eq!(receipt.columns[0].null_count, Some(0));
             let actual = std::fs::read(&uri).unwrap();
             assert_eq!(receipt.object_checksum, Some(checksum(&Sha256::digest(&actual))));
-            allocated.close_completed_stage().unwrap();
+            allocated.drain().await.unwrap();
+            assert!(allocated.can_destroy());
             assert_eq!(allocated.resource_usage().columnar_conversion_copied_bytes, 0);
 
             let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
@@ -573,13 +562,189 @@ mod tests {
             assert_eq!(values, [10, 20, 30]);
 
             let mut empty = AllocatedPhysicalWriter::open(
-                storage.clone(), &binding.encode_to_vec(), attempt, "tenant",
-                &parent, 2 << 20, 1 << 20,
-            ).unwrap();
+                storage.clone(), &binding.encode_to_vec(), attempt.clone(), "tenant",
+                crate::physical_write_plan::StageConfig {
+                    directory: &parent, spill_bytes: 2 << 20, object_write_bytes: 1 << 20,
+                },
+            ).await.unwrap();
             assert_eq!(empty.finish_stage().await.unwrap(), 0);
             let no_file = PhysicalFileWriteFragment::decode(empty.empty_fragment().unwrap().as_slice()).unwrap();
             assert!(no_file.files.is_empty() && no_file.input_rows == 0);
-            empty.close_completed_stage().unwrap();
+            empty.drain().await.unwrap();
+            assert!(empty.can_destroy());
+        });
+        verify_physical_writer_abi(&parent, &binding, &attempt, plan.schema.clone());
+    }
+
+    #[cfg(feature = "native-read-abi")]
+    fn native_payload(size: u64) -> (crate::physical_payload::NativePayload, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
+        use crate::physical_payload::NativePayload;
+        struct PayloadOwner { bytes: Vec<u8>, released: Arc<AtomicUsize> }
+        unsafe extern "C" fn release(owner: *mut c_void) {
+            let owner = unsafe { Box::from_raw(owner.cast::<PayloadOwner>()) };
+            owner.released.fetch_add(1, Ordering::AcqRel);
+        }
+        let released = Arc::new(AtomicUsize::new(0));
+        let mut owner = Box::new(PayloadOwner {
+            bytes: vec![0; usize::try_from(size).unwrap()], released: released.clone(),
+        });
+        let data = owner.bytes.as_mut_ptr();
+        let len = owner.bytes.len();
+        (NativePayload { data, len, owner: Box::into_raw(owner).cast(), release: Some(release) }, released)
+    }
+
+    #[cfg(feature = "native-read-abi")]
+    fn allocated_test_binding(
+        original: &crate::canonical::pangrova::protocol::v2::PhysicalFileWriteBinding,
+        attempt: &crate::canonical::pangrova::protocol::v2::TaskAttemptId,
+        directory: &Path, name: &str,
+    ) -> crate::canonical::pangrova::protocol::v2::PhysicalFileWriteBinding {
+        use crate::physical_write_plan::checksum;
+        use crate::write_identity::hex_digest;
+        use prost::Message;
+        use sha2::{Digest, Sha256};
+        let mut binding = original.clone();
+        let suffix = format!("attempt-{}", hex_digest(&Sha256::digest(attempt.encode_to_vec())));
+        binding.allocation_prefix = directory.to_str().unwrap().to_owned();
+        binding.attempt_prefix = format!("{}/{suffix}", binding.allocation_prefix);
+        let allocation = &mut binding.files[0];
+        allocation.file_name = format!("{name}.{suffix}.lance");
+        allocation.opaque_location = format!("{}/{}", binding.allocation_prefix, allocation.file_name);
+        allocation.allocation_checksum = None;
+        allocation.allocation_checksum = Some(checksum(&Sha256::digest(allocation.encode_to_vec())));
+        binding
+    }
+
+    #[cfg(feature = "native-read-abi")]
+    fn storage_bytes(
+        binding: &crate::canonical::pangrova::protocol::v2::PhysicalFileWriteBinding,
+        directory: &Path,
+    ) -> Vec<u8> {
+        use crate::canonical::pangrova::protocol::v2::ObjectStoreExecutionBinding;
+        use prost::Message;
+        ObjectStoreExecutionBinding {
+            catalog: binding.catalog.clone(),
+            tenant_id: "tenant".into(),
+            warehouse_uri: directory.to_str().unwrap().into(),
+            ..Default::default()
+        }.encode_to_vec()
+    }
+
+    #[cfg(feature = "native-read-abi")]
+    fn verify_physical_writer_abi(
+        parent: &Path,
+        original: &crate::canonical::pangrova::protocol::v2::PhysicalFileWriteBinding,
+        attempt: &crate::canonical::pangrova::protocol::v2::TaskAttemptId,
+        schema: SchemaRef,
+    ) {
+        use crate::canonical::pangrova::protocol::v2::PhysicalFileWriteFragment;
+        use crate::modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_open, lance_ffi_storage_close, LanceCBuffer};
+        use crate::physical_write_ffi::*;
+        use crate::write_drain::LanceCWriteDrainEvidence;
+        use prost::Message;
+        use sha2::{Digest, Sha256};
+        use std::{ffi::CString, sync::atomic::Ordering};
+
+        let storage_wire = storage_bytes(original, parent);
+        let storage = unsafe { lance_ffi_storage_open(storage_wire.as_ptr(), storage_wire.len()) };
+        assert!(!storage.is_null());
+        let tenant = CString::new("tenant").unwrap();
+        let spill = CString::new(parent.to_str().unwrap()).unwrap();
+        let attempt_bytes = attempt.encode_to_vec();
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![10, 20, 30]))]).unwrap();
+        for (name, publish) in [("c-api", true), ("graceful-cancel", false)] {
+            let binding = allocated_test_binding(original, attempt, parent, name);
+            let wire = binding.encode_to_vec();
+            let path = &binding.files[0].opaque_location;
+            let options = LanceCPhysicalWriterOptions {
+                binding: wire.as_ptr(), binding_len: wire.len(),
+                task_attempt: attempt_bytes.as_ptr(), task_attempt_len: attempt_bytes.len(),
+                tenant_id: tenant.as_ptr(), spill_directory: spill.as_ptr(),
+                spill_bytes: 2 << 20, object_write_bytes: 1 << 20,
+            };
+            let writer = lance_ffi_physical_writer_open(storage, &options);
+            assert!(!writer.is_null());
+            let row = arrow_array::StructArray::from(batch.clone());
+            let (mut array, schema) = arrow_array::ffi::to_ffi(&row.to_data()).unwrap();
+            drop(row);
+            assert_eq!(lance_ffi_physical_writer_write_batch(writer, &mut array, &schema), 0);
+            assert!(array.is_released());
+            assert!(!std::path::Path::new(path).exists());
+            if publish {
+                let mut size = 0;
+                assert_eq!(lance_ffi_physical_writer_finish_stage(writer, &mut size), 0);
+                let (payload, released) = native_payload(size);
+                let mut result = LanceCBuffer::empty();
+                assert_eq!(lance_ffi_physical_writer_publish(writer, payload, &mut result), 0);
+                let fragment = PhysicalFileWriteFragment::decode(unsafe {
+                    std::slice::from_raw_parts(result.data, result.len)
+                }).unwrap();
+                unsafe { lance_ffi_buffer_free(result); }
+                assert_eq!(released.load(Ordering::Acquire), 1);
+                assert_eq!(fragment.files[0].allocation.as_ref(), Some(&binding.files[0]));
+                assert_eq!(fragment.files[0].size_bytes, size);
+                assert_eq!(fragment.files[0].physical_rows, 3);
+                let actual = std::fs::read(path).unwrap();
+                assert_eq!(fragment.files[0].object_checksum.as_ref().unwrap().digest,
+                    Sha256::digest(&actual).as_slice());
+            }
+            let mut evidence = LanceCWriteDrainEvidence::default();
+            assert_eq!(lance_ffi_physical_writer_drain(writer, &mut evidence), 0);
+            assert_eq!((evidence.encoders_and_uploads_joined, evidence.private_stage_cleaned, evidence.staging_publication),
+                (1, 1, 2));
+            assert_eq!(lance_ffi_physical_writer_destroy(writer), 0);
+            assert_eq!(std::path::Path::new(path).exists(), publish);
+        }
+        unsafe { lance_ffi_storage_close(storage); }
+        if let Some(root) = std::env::var_os("PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT") {
+            let root = std::path::PathBuf::from(root);
+            if std::env::var_os("PANGROVA_LANCE_MODERN_WRITE_ABI_VERIFY").is_some() {
+                verify_linked_physical_result(&root);
+                return;
+            }
+            std::fs::create_dir_all(&root).unwrap();
+            let binding = allocated_test_binding(original, attempt, &root, "cpp");
+            std::fs::write(root.join("storage.pb"), storage_bytes(&binding, &root)).unwrap();
+            std::fs::write(root.join("write.pb"), binding.encode_to_vec()).unwrap();
+            std::fs::write(root.join("attempt.pb"), attempt_bytes).unwrap();
+            std::fs::write(root.join("object-path.txt"), &binding.files[0].opaque_location).unwrap();
+        }
+    }
+
+    #[cfg(feature = "native-read-abi")]
+    fn verify_linked_physical_result(root: &Path) {
+        use crate::canonical::pangrova::protocol::v2::{PhysicalFileWriteBinding, PhysicalFileWriteFragment};
+        use crate::physical_write_plan::checksum;
+        use prost::Message;
+        use sha2::{Digest, Sha256};
+        let binding = PhysicalFileWriteBinding::decode(std::fs::read(root.join("write.pb")).unwrap().as_slice()).unwrap();
+        let fragment = PhysicalFileWriteFragment::decode(std::fs::read(root.join("receipt.pb")).unwrap().as_slice()).unwrap();
+        assert_eq!(fragment.input_rows, 3);
+        let receipt = &fragment.files[0];
+        assert_eq!(receipt.allocation.as_ref(), Some(&binding.files[0]));
+        let actual = std::fs::read(&binding.files[0].opaque_location).unwrap();
+        assert_eq!(receipt.size_bytes, actual.len() as u64);
+        assert_eq!(receipt.object_checksum, Some(checksum(&Sha256::digest(&actual))));
+        let schema = arrow_ipc::reader::StreamReader::try_new(
+            std::io::Cursor::new(&binding.physical_schema), None,
+        ).unwrap().schema();
+        crate::modern_read_ffi::runtime().unwrap().block_on(async {
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let path = object_store::path::Path::from_absolute_path(&binding.files[0].opaque_location).unwrap();
+            let observed = crate::control_metadata::observe(store.as_ref(), &path, None).await.unwrap();
+            let object = crate::exact_object::ExactObject::new(store, observed, 1 << 20).unwrap();
+            let reader = crate::physical_file::open_exact_file(
+                object, ConcreteFileVersion::V2_0, 3,
+                Some(crate::physical_file::legacy_digest(schema.as_ref()).unwrap()),
+                crate::physical_file::METADATA_BUDGET,
+            ).await.unwrap();
+            let batches = crate::physical_file::read_projected(&reader, &["id"], 0..3, 2)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let values = batches.iter().flat_map(|b| {
+                b.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().iter().copied()
+            }).collect::<Vec<_>>();
+            assert_eq!(values, [101, 202, 303]);
         });
     }
 

@@ -2,8 +2,7 @@
 //! official Object Store conditional create. This is not a Dataset commit.
 //! The production C ABI remains gated until its cancellation and ownership
 //! lifecycle can join every SDK task, including failed writes.
-use std::path::Path;
-
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use arrow_array::RecordBatch;
 use object_store::{PutMode, PutOptions};
 use prost::Message;
@@ -11,7 +10,8 @@ use prost::Message;
 use crate::canonical::pangrova::protocol::v2::{ResourceUsage, TaskAttemptId};
 use crate::modern_staged_writer::ModernStagedWriter;
 use crate::physical_payload::OwnedPayload;
-use crate::physical_write_plan::{file_receipt, fragment, PhysicalWritePlan};
+use crate::physical_write_plan::{file_receipt, fragment, PhysicalWritePlan, StageConfig};
+use crate::write_drain::LanceCWriteDrainEvidence;
 use crate::storage::StorageContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,7 @@ enum Phase {
     Open,
     Sealed(u64),
     Published,
+    Drained,
     Failed,
 }
 
@@ -29,27 +30,29 @@ pub(crate) struct AllocatedPhysicalWriter {
     plan: PhysicalWritePlan,
     stage: ModernStagedWriter,
     phase: Phase,
+    drain: LanceCWriteDrainEvidence,
+    payload_release: Option<Arc<AtomicBool>>,
 }
 
 impl AllocatedPhysicalWriter {
-    pub(crate) fn open(
+    pub(crate) async fn open(
         storage: StorageContext, binding: &[u8], attempt: TaskAttemptId, tenant: &str,
-        spill_directory: &Path, spill_bytes: u64, object_write_bytes: u64,
+        config: StageConfig<'_>,
     ) -> Result<Self, String> {
         let plan = PhysicalWritePlan::decode(
-            &storage, binding, attempt, tenant, spill_bytes, object_write_bytes,
+            &storage, binding, attempt, tenant, config.spill_bytes, config.object_write_bytes,
         )?;
-        let stage = ModernStagedWriter::open_for_plan(spill_directory, &plan)
+        let stage = ModernStagedWriter::open_for_plan(config.directory, &plan)
             .map_err(|error| error.to_string())?;
-        Ok(Self { storage, plan, stage, phase: Phase::Open })
+        Ok(Self { storage, plan, stage, phase: Phase::Open, drain: LanceCWriteDrainEvidence::default(), payload_release: None })
     }
 
-    pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<(), String> {
+    pub(crate) async fn write(&mut self, batch: RecordBatch) -> Result<(), String> {
         if self.phase != Phase::Open {
             return Err("Physical writer is closed or failed".into());
         }
         self.phase = Phase::Failed;
-        self.stage.write_native_rows(batch).await.map_err(|error| error.to_string())?;
+        self.stage.write_native_rows(&batch).await.map_err(|error| error.to_string())?;
         self.phase = Phase::Open;
         Ok(())
     }
@@ -94,7 +97,9 @@ impl AllocatedPhysicalWriter {
         let (store, path) = self.storage.ordinary_object_store(uri).await?;
         // One conditional create, exactly the allocated object. No check-and-
         // overwrite fallback, publication inference or second storage owner.
-        store.put_opts(&path, payload.into_bytes().into(), PutOptions {
+        let (bytes, released) = payload.into_tracked_bytes();
+        self.payload_release = Some(released);
+        store.put_opts(&path, bytes.into(), PutOptions {
             mode: PutMode::Create,
             ..Default::default()
         }).await.map_err(|error| format!("Immutable physical file creation failed: {error}"))?;
@@ -109,12 +114,33 @@ impl AllocatedPhysicalWriter {
         }
     }
 
-    /// Success cleanup is explicit. The caller must not infer a successful
-    /// failure/cancellation drain from this method.
-    pub(crate) fn close_completed_stage(&self) -> Result<(), String> {
-        if !matches!(self.phase, Phase::Published | Phase::Sealed(_)) {
-            return Err("Physical encoding or publication has not been settled".into());
+    /// The released SDK does not prove joins after an earlier SDK failure.
+    /// Before any such failure, finish drains all scheduled encoding into
+    /// the already bounded local stage; on cancellation this never publishes
+    /// a provider object. Cleanup is separately observed.
+    pub(crate) async fn drain(&mut self) -> Result<(), String> {
+        let nonempty = match self.phase {
+            Phase::Open => self.finish_stage().await? != 0,
+            Phase::Sealed(size) => size != 0,
+            Phase::Published => self.stage.metrics().rows != 0,
+            Phase::Drained => return Ok(()),
+            Phase::Failed => return Err("Official SDK failure drain is not yet proven".into()),
+        };
+        if self.payload_release.as_ref().is_some_and(|status| !status.load(Ordering::Acquire)) {
+            return Err("Official provider still retains the Native payload owner".into());
         }
-        self.stage.close_completed_stage().map_err(|error| error.to_string())
+        self.drain.encoders_and_uploads_joined = 1;
+        self.drain.staging_publication = if nonempty { 2 } else { 1 };
+        self.stage.close_completed_stage().map_err(|error| error.to_string())?;
+        self.drain.private_stage_cleaned = 1;
+        self.phase = Phase::Drained;
+        Ok(())
+    }
+
+    pub(crate) fn drain_evidence(&self) -> LanceCWriteDrainEvidence { self.drain }
+
+    pub(crate) fn can_destroy(&self) -> bool {
+        self.phase == Phase::Drained
+            && self.drain.encoders_and_uploads_joined == 1 && self.drain.private_stage_cleaned == 1
     }
 }

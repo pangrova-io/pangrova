@@ -6,6 +6,21 @@
 //! publication. Neither is linked into ABI17 yet.
 #![cfg(any(test, feature = "snapshot-reader", feature = "staged-writer"))]
 
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[macro_use]
+#[path = "../../../src/ffi_guard.rs"]
+mod ffi_guard;
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+fn set_last_error(error: &str) { modern_read_ffi::set_error(error.to_owned()); }
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+fn physical_writer_runtime() -> Result<std::sync::Arc<tokio::runtime::Runtime>, String> {
+    modern_read_ffi::runtime()
+}
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+use modern_storage_ffi::{LanceCStorage, LanceCBuffer, into_c_buffer};
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+use write_identity::{parse_required_string, parse_task_attempt};
+
 #[cfg(feature = "transport")]
 #[path = "../../../src/control_metadata.rs"]
 mod control_metadata;
@@ -40,6 +55,12 @@ mod physical_write_plan;
 #[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
 #[path = "../../../src/modern_physical_write.rs"]
 mod modern_physical_write;
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[path = "../../../src/write_drain.rs"]
+mod write_drain;
+#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[path = "../../../src/physical_write_ffi.rs"]
+mod physical_write_ffi;
 #[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
 #[path = "../../../src/write_identity.rs"]
 mod write_identity;

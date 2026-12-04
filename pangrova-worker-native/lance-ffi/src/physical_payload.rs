@@ -45,6 +45,35 @@ impl OwnedPayload {
     }
 
     pub(crate) fn into_bytes(self) -> bytes::Bytes { bytes::Bytes::from_owner(self) }
+
+    #[cfg(pangrova_sdk_modern_storage)]
+    pub(crate) fn into_tracked_bytes(self) -> (bytes::Bytes, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let released = Arc::new(AtomicBool::new(false));
+        let bytes = bytes::Bytes::from_owner(TrackedPayload { inner: Some(self), released: released.clone() });
+        (bytes, released)
+    }
+}
+
+#[cfg(pangrova_sdk_modern_storage)]
+struct TrackedPayload {
+    inner: Option<OwnedPayload>,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(pangrova_sdk_modern_storage)]
+impl AsRef<[u8]> for TrackedPayload {
+    fn as_ref(&self) -> &[u8] { self.inner.as_ref().expect("live Native payload").as_ref() }
+}
+
+#[cfg(pangrova_sdk_modern_storage)]
+impl Drop for TrackedPayload {
+    fn drop(&mut self) {
+        // Observe the original allocation release, not merely the last Rust
+        // request future or a presumed provider-body lifetime.
+        drop(self.inner.take());
+        self.released.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl AsRef<[u8]> for OwnedPayload {

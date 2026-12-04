@@ -71,6 +71,7 @@ cargo build --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
   --no-default-features --features "$official_features" --lib
 export PANGROVA_LANCE_MODERN_READ_ABI_FIXTURE_ROOT="$work/modern-read-abi"
+export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/modern-write-abi"
 cargo test --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
   --features schema-fixtures,transaction-compatibility,native-read-abi -- --test-threads=1
@@ -93,4 +94,14 @@ arrow_include="$("$modern" -c 'import pyarrow; print(pyarrow.get_include())')"
   -I "$sdk_tests/../include" -I "$arrow_include" \
   "$fixture/modern_read_abi_probe.cc" "$archive" "${native_libs[@]}" -o "$work/modern-read-abi-probe"
 "$work/modern-read-abi-probe" "$PANGROVA_LANCE_MODERN_READ_ABI_FIXTURE_ROOT/read-unit.txt"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
+  -I "$sdk_tests/../include" -I "$arrow_include" \
+  "$fixture/modern_write_abi_probe.cc" "$archive" "${native_libs[@]}" -o "$work/modern-write-abi-probe"
+"$work/modern-write-abi-probe" "$PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT"
+PANGROVA_LANCE_MODERN_WRITE_ABI_VERIFY=1 cargo test --locked --jobs 1 --target "$host" \
+  --manifest-path "$fixture/Cargo.toml" --features schema-fixtures,transaction-compatibility,native-read-abi \
+  modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
+  -- --exact --test-threads=1 2>&1 | tee "$work/modern-write-abi-reopen.log"
+grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/modern-write-abi-reopen.log"
+
 "$legacy" "$fixture/physical_fixtures.py" verify-reverse "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"

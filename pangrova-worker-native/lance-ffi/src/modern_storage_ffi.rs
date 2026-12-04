@@ -31,7 +31,7 @@ pub struct LanceCStorage {
 }
 
 impl LanceCStorage {
-    #[cfg(feature = "managed-dataset-abi")]
+    #[cfg(any(feature = "managed-dataset-abi", feature = "staged-writer"))]
     pub(crate) fn context(&self) -> &StorageContext { &self.context }
 }
 

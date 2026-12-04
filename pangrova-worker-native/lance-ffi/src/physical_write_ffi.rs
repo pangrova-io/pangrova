@@ -4,15 +4,19 @@ use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
-use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
-use lance_io::object_writer::ObjectWritePublication;
+use arrow_array::ffi::FFI_ArrowArray;
+use arrow_schema::ffi::FFI_ArrowSchema;
 use tokio::runtime::Runtime;
 
 use crate::physical_payload::{NativePayload, OwnedPayload};
-use crate::physical_write::{PhysicalWriter, StageConfig};
+#[cfg(not(pangrova_sdk_modern_storage))]
+use crate::physical_write::PhysicalWriter;
+#[cfg(pangrova_sdk_modern_storage)]
+use crate::modern_physical_write::AllocatedPhysicalWriter as PhysicalWriter;
+use crate::physical_write_plan::StageConfig;
 use crate::write_drain::LanceCWriteDrainEvidence;
 use crate::{
-    get_or_create_runtime, into_c_buffer, parse_required_string, parse_task_attempt,
+    physical_writer_runtime, into_c_buffer, parse_required_string, parse_task_attempt,
     set_last_error, LanceCBuffer, LanceCStorage,
 };
 
@@ -68,9 +72,9 @@ fn open(
     let directory = parse_required_string(options.spill_directory, "spill_directory", 8192)?;
     let attempt = parse_task_attempt(options.task_attempt, options.task_attempt_len)?;
     let binding = unsafe { std::slice::from_raw_parts(options.binding, options.binding_len) };
-    let runtime = get_or_create_runtime();
+    let runtime = physical_writer_runtime()?;
     let inner = runtime.block_on(PhysicalWriter::open(
-        unsafe { &*storage }.context.clone(),
+        unsafe { &*storage }.context().clone(),
         binding,
         attempt,
         &tenant,
@@ -275,16 +279,7 @@ pub extern "C" fn lance_ffi_physical_writer_drain(
         let runtime = writer.runtime.clone();
         let result = runtime.block_on(writer.inner.drain());
         unsafe {
-            *evidence = LanceCWriteDrainEvidence {
-                encoders_and_uploads_joined: u32::from(writer.inner.drained),
-                private_stage_cleaned: u32::from(writer.inner.stage_cleaned),
-                staging_publication: match writer.inner.staging_publication {
-                    None => 0,
-                    Some(ObjectWritePublication::NotPublished) => 1,
-                    Some(ObjectWritePublication::Published) => 2,
-                    Some(ObjectWritePublication::Unknown) => 3,
-                },
-            };
+            *evidence = writer.inner.drain_evidence();
         }
         match result {
             Ok(()) => 0,
@@ -316,7 +311,9 @@ pub extern "C" fn lance_ffi_physical_writer_destroy(writer: *mut LanceCPhysicalW
     })
 }
 
-#[cfg(test)]
+// The released ABI17 assertions remain on the current production graph.
+// The modern graph does not claim its ABI version until every symbol is ported.
+#[cfg(all(test, not(pangrova_sdk_modern_storage)))]
 mod tests {
     #[test]
     fn physical_drain_and_destroy_require_real_owner_and_never_invent_evidence() {
