@@ -241,6 +241,28 @@ class IndexDdlReadAuthorizationTest {
     }
 
     @Test
+    void createRejectsANewIndexWhenAdmissionIsAtCapacity() {
+        executor = executorAtCapacity(accessControl(new AtomicReference<>(), false, false, false),
+                metadataStore(null));
+
+        assertThatThrownBy(() -> executor.executeCreateIndex(create(), SESSION))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
+                .hasMessageContaining("Index build admission is at capacity");
+    }
+
+    @Test
+    void createIfNotExistsIsNotRejectedWhenAdmissionIsAtCapacity() {
+        executor = executorAtCapacity(accessControl(new AtomicReference<>(), false, false, false),
+                metadataStore(index(), true));
+
+        var rows = executor.executeCreateIndex(new CreateIndexStatement(
+                "idx", TABLE, List.of("col1"), "BLOOM_FILTER", true, Map.of()), SESSION);
+
+        assertThat(rows).hasSize(1);
+        assertThat(rows.get(0).getString("index_id")).isEqualTo("index-1");
+    }
+
+    @Test
     void showIndexesReturnsTheStablePublicDescriptorContract() {
         executor = executor(accessControl(new AtomicReference<>(), false, false, false), metadataStore(index()));
 
@@ -284,6 +306,21 @@ class IndexDdlReadAuthorizationTest {
                 new IndexingConfig("index-ddl-authorization", false, null, null),
                 null, null, null), null);
         var registry = catalogRegistry(table);
+        var dependencies = new IndexDdlContext(store, new IndexBuildServices(builder, null),
+                registry, new ConnectorAccessorResolver(registry));
+        return new IndexDdlExecutor(dependencies, null, accessControl);
+    }
+
+    private IndexDdlExecutor executorAtCapacity(AccessControl accessControl, IndexMetadataStore store) {
+        builder = new IndexBuildCoordinator(new IndexBuildContext(
+                new IndexingConfig("index-ddl-authorization", false,
+                        new org.pangrova.indexing.config.RuntimeConfig(
+                                new org.pangrova.indexing.config.BuildConfig(1, 1, 500, 1, 1), null, null),
+                        null),
+                null, null, null), null);
+        builder.pauseBuilds();
+        builder.submitBuildTask(index("filler"), List.of(), null, null);
+        var registry = catalogRegistry(table("col1"));
         var dependencies = new IndexDdlContext(store, new IndexBuildServices(builder, null),
                 registry, new ConnectorAccessorResolver(registry));
         return new IndexDdlExecutor(dependencies, null, accessControl);

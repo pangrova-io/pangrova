@@ -225,7 +225,7 @@ class IndexBuildCancellationTest {
         };
         var config = new IndexingConfig("test-index", false,
                 new org.pangrova.indexing.config.RuntimeConfig(
-                        new org.pangrova.indexing.config.BuildConfig(2, 2, 500, 1), null, null),
+                        new org.pangrova.indexing.config.BuildConfig(2, 2, 500, 1, 64), null, null),
                 null);
         try (var harness = new Harness(config, provider)) {
             var first = harness.builder.submitBuildTask(descriptor("42", "tenant-a"), List.of(), null, null);

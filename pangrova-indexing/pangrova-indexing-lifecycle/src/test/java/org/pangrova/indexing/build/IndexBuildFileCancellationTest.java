@@ -46,7 +46,7 @@ class IndexBuildFileCancellationTest {
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
                 .register(IndexType.HASH, new HashSerializer()).build());
         var config = new IndexingConfig(root.toString(), true,
-                new RuntimeConfig(new BuildConfig(1, 1, 1), null, null), null);
+                new RuntimeConfig(new BuildConfig(1, 1, 1, 2, 64), null, null), null);
         var fs = new RecordingFileSystem();
         var reads = new AtomicInteger();
         var rowsRead = new AtomicInteger();

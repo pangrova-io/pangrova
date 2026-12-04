@@ -31,7 +31,8 @@ public final class CoordinatorIndexingConfiguration {
                 config.getInt(IndexingOptions.BUILD_THREAD_POOL_SIZE),
                 config.getInt(IndexingOptions.BUILD_PARALLELISM),
                 config.getInt(IndexingOptions.BUILD_BATCH_FLUSH_SIZE),
-                config.getInt(IndexingOptions.BUILD_MAX_CONCURRENT_PER_TENANT));
+                config.getInt(IndexingOptions.BUILD_MAX_CONCURRENT_PER_TENANT),
+                config.getInt(IndexingOptions.BUILD_MAX_PENDING));
         var cache = cacheBytes < 0 ? CacheConfig.DEFAULT : new CacheConfig(cacheBytes);
         var eval = new EvalConfig(
                 config.getInt(IndexingOptions.EVAL_PARALLELISM),

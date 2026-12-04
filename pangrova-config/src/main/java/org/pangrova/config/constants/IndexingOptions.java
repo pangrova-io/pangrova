@@ -24,6 +24,10 @@ public final class IndexingOptions {
             ConfigOptions.key("indexing.build.max-concurrent-per-tenant")
                     .intType().defaultValue(2)
                     .withDescription("Maximum admitted scalar builds for one tenant").build();
+    public static final ConfigOption<Integer> BUILD_MAX_PENDING =
+            ConfigOptions.key("indexing.build.max-pending")
+                    .intType().defaultValue(64)
+                    .withDescription("Maximum deferred scalar builds retained while dispatch is at capacity").build();
     public static final ConfigOption<Long> CACHE_SIZE_BYTES = ConfigOptions.key("indexing.cache.size-bytes")
             .longType().defaultValue(-1L)
             .withDescription("Coordinator scalar evaluation cache bytes; "
@@ -108,7 +112,7 @@ public final class IndexingOptions {
 
     public static final List<ConfigOption<?>> ALL = List.of(
             BUILD_THREAD_POOL_SIZE, BUILD_PARALLELISM, BUILD_BATCH_FLUSH_SIZE,
-            BUILD_MAX_CONCURRENT_PER_TENANT, CACHE_SIZE_BYTES, EVAL_PARALLELISM,
+            BUILD_MAX_CONCURRENT_PER_TENANT, BUILD_MAX_PENDING, CACHE_SIZE_BYTES, EVAL_PARALLELISM,
             EVAL_TIMEOUT_MS, EVAL_CIRCUIT_FAILURE_THRESHOLD, EVAL_CIRCUIT_OPEN_SECONDS,
             EVAL_INCLUDE_STALE, GC_INTERVAL_MINUTES, GC_GRACE_PERIOD_MINUTES,
             COMMIT_LISTENER_ENABLED, COMMIT_LISTENER_POLL_BATCH_SIZE,
