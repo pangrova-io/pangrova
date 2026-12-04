@@ -24,8 +24,9 @@ import java.util.Map;
  * from the connector's native (Iceberg) metadata rather than a JDBC sidecar.
  *
  * <ul>
- *   <li>min/max/nullCount come from {@link DataFile#lowerBounds()} / {@code upperBounds()} /
- *       {@code nullValueCounts()} (manifest stats).</li>
+ *   <li>Min/max bounds come from the physical manifest and conservatively cover surviving rows.
+ *       A live null count is reported only when {@link DataFile#nullValueCounts()} and the
+ *       live row count prove it; missing or ambiguous null counts must not prove a complete match.</li>
  *   <li>NDV is read from the table's Puffin {@link org.apache.iceberg.StatisticsFile}
  *       (Apache DataSketches Theta v1) when present — the Iceberg-standard format
  *       written by Spark/Trino {@code ANALYZE}. See {@link IcebergStatisticsCollector}
@@ -62,8 +63,8 @@ final class IcebergFileStatisticsReader {
      * @param schema      table schema (for column ordering and bound decoding)
      * @param puffinNdv   field-ID → NDV from the snapshot's Puffin stats files;
      *                    pass an empty map if no Puffin stats are present
-     * @return column statistics list, possibly empty if the data file has no
-     *         lower/upper bounds in its manifest
+     * @return available column evidence, possibly empty if the file has no
+     *         manifest or supplied NDV evidence
      */
     static List<FileColumnStatistics> buildFileColumnStatistics(
             Table table, FileScanTask task, Schema schema, Map<Integer, Long> puffinNdv) {
@@ -78,6 +79,7 @@ final class IcebergFileStatisticsReader {
      * a small row count.
      */
     static final long UNKNOWN_ROW_COUNT = -1L;
+    private static final long UNKNOWN_NULL_COUNT = -1L;
 
     /**
      * Returns {@code dataFile.recordCount()} minus the count of unique deleted
@@ -119,7 +121,7 @@ final class IcebergFileStatisticsReader {
         return false;
     }
 
-    private static List<FileColumnStatistics> extractColumnStatistics(
+    static List<FileColumnStatistics> extractColumnStatistics(
             DataFile dataFile, Schema schema,
             Map<Integer, Long> puffinNdv, long liveRowCount) {
         Map<Integer, ByteBuffer> lowerBounds = dataFile.lowerBounds();
@@ -128,8 +130,12 @@ final class IcebergFileStatisticsReader {
         List<FileColumnStatistics> stats = new ArrayList<>();
 
         for (Types.NestedField field : schema.columns()) {
-            stats.add(buildColumnStatistics(
-                    field, lowerBounds, upperBounds, nullCounts, puffinNdv, liveRowCount));
+            var column = buildColumnStatistics(field, lowerBounds, upperBounds, nullCounts, puffinNdv,
+                    dataFile.recordCount(), liveRowCount);
+            if (column.minValue() != null || column.maxValue() != null
+                    || column.nullCount() >= 0 || column.approximateNdv() >= 0) {
+                stats.add(column);
+            }
         }
         return stats;
     }
@@ -140,7 +146,7 @@ final class IcebergFileStatisticsReader {
             Map<Integer, ByteBuffer> upperBounds,
             Map<Integer, Long> nullCounts,
             Map<Integer, Long> puffinNdv,
-            long liveRowCount) {
+            long physicalRowCount, long liveRowCount) {
         int fieldId = field.fieldId();
         Comparable<?> minVal = null;
         Comparable<?> maxVal = null;
@@ -152,16 +158,30 @@ final class IcebergFileStatisticsReader {
                 maxVal = convertBound(field.type(), upperBuf);
             }
         }
-        long nullCount = resolveNullCount(nullCounts, fieldId);
+        long nullCount = resolveNullCount(nullCounts, fieldId, physicalRowCount, liveRowCount);
         long ndv = capNdv(puffinNdv, fieldId, liveRowCount);
         return new FileColumnStatistics(
                 field.name(), minVal, maxVal, nullCount,
                 liveRowCount, ndv, 0L);
     }
 
-    private static long resolveNullCount(Map<Integer, Long> nullCounts, int fieldId) {
-        return nullCounts != null && nullCounts.containsKey(fieldId)
-                ? nullCounts.get(fieldId) : 0L;
+    private static long resolveNullCount(Map<Integer, Long> nullCounts, int fieldId,
+            long physicalRowCount, long liveRowCount) {
+        if (liveRowCount == 0) {
+            return 0L;
+        }
+        Long physical = nullCounts == null ? null : nullCounts.get(fieldId);
+        if (physical == null || physical < 0 || physical > physicalRowCount) {
+            return UNKNOWN_NULL_COUNT;
+        }
+        if (physical == 0 || liveRowCount == physicalRowCount) {
+            return physical;
+        }
+        if (physical == physicalRowCount && liveRowCount >= 0) {
+            return liveRowCount;
+        }
+        // Deleting some rows from a mixed-null file does not reveal which values were deleted.
+        return UNKNOWN_NULL_COUNT;
     }
 
     private static long capNdv(Map<Integer, Long> puffinNdv, int fieldId, long liveRowCount) {
@@ -174,8 +194,11 @@ final class IcebergFileStatisticsReader {
 
     private static Comparable<?> convertBound(Type type, ByteBuffer buffer) {
         try {
-            return (Comparable<?>) org.apache.iceberg.types.Conversions
-                    .fromByteBuffer(type, buffer);
+            Object value = org.apache.iceberg.types.Conversions.fromByteBuffer(type, buffer.duplicate());
+            if (value instanceof CharSequence text) {
+                return text.toString();
+            }
+            return value instanceof Comparable<?> bound ? bound : null;
         } catch (Exception e) {
             return null;
         }
