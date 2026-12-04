@@ -3,8 +3,6 @@
 //! The original accepted closure still owns every input object and the
 //! governing catalog must admit the new manifest and transaction separately.
 use std::collections::HashMap;
-#[cfg(feature = "ordinary-append")]
-use std::num::NonZeroU64;
 
 use lance_core::{Error, Result};
 use lance_table::{
@@ -21,6 +19,8 @@ pub(crate) struct PreparedSnapshotChange {
     pub(crate) transaction: Transaction,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) manifest: Manifest,
+    #[cfg(feature = "ordinary-append")]
+    pub(crate) files: Vec<crate::modern_staged_writer::VerifiedStagedFile>,
 }
 
 fn invalid(message: &'static str) -> Error {
@@ -185,106 +185,94 @@ pub(crate) fn build_ordinary_change(
         transaction,
         transaction_bytes,
         manifest,
+        #[cfg(feature = "ordinary-append")]
+        files: Vec::new(),
     })
 }
 
-/// Only one ordinary allocated data file of the exact accepted format, on an unindexed stable
-/// dataset. The caller has verified that the exact original provider object
-/// contains precisely the successful staged output. No current-object
-/// lookup or physical commit is made here.
+/// Ordinary allocated files of the exact accepted format, on an unindexed
+/// stable dataset. Each closed file came from the caller's original exact
+/// receipt. Only native SDK fragment metadata is aggregated here.
 #[cfg(feature = "ordinary-append")]
-pub(crate) fn prepare_append(
+pub(crate) fn prepare_append_many(
     original: &Manifest,
     source_manifest_sha256: [u8; 32],
-    allocated_name: &str,
-    facts: &crate::modern_staged_writer::StagedFileFacts,
+    files: &[crate::modern_staged_writer::VerifiedStagedFile],
     intent_id: &str,
     transaction_id: Uuid,
     timestamp_nanos: u128,
     metadata_budget: u64,
 ) -> Result<PreparedSnapshotChange> {
-    use lance_file::{version::ConcreteFileVersion, versions};
-    use lance_table::format::{DataFile, Fragment};
+    use lance_file::version::ConcreteFileVersion;
+    use std::collections::HashSet;
+    use crate::modern_staged_writer::MAX_ORDINARY_STAGED_FILES;
     let format = original.data_storage_format.lance_file_format();
     if !matches!(format, ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_2)
-        || facts.format != format
-        || !facts.semantic_schema.matches(&arrow_schema::Schema::from(&original.schema))
         || !original.base_paths.is_empty()
         || original.fragments.is_empty()
-        || original.fragments.iter().any(|fragment| {
-            fragment.deletion_file.is_some()
-                || !fragment.overlays.is_empty()
-                || fragment
-                    .files
-                    .iter()
-                    .any(|file| file.path == allocated_name)
-        })
+        || files.is_empty() || files.len() > MAX_ORDINARY_STAGED_FILES
     {
-        return Err(invalid("Unqualified ordinary append base or data file"));
+        return Err(invalid("Unqualified ordinary append base or data files"));
     }
-    let (fields, columns) = versions::data_file_columns(format, &original.schema);
-    if fields != facts.field_ids || columns != facts.column_indices {
-        return Err(invalid(
-            "Closed append stage differs from original durable schema",
-        ));
+    let mut names = HashSet::with_capacity(files.len());
+    let mut fragments = Vec::with_capacity(files.len());
+    let mut rows = 0u64;
+    for file in files {
+        let fragment = file.fragment();
+        let path = &fragment.files[0].path;
+        if !names.insert(path.as_str()) {
+            return Err(invalid("Ordinary append data file allocations repeat"));
+        }
+        let count = fragment.physical_rows
+            .ok_or_else(|| invalid("Closed append stage lacks a physical row count"))?;
+        rows = rows.checked_add(count as u64)
+            .ok_or_else(|| invalid("Ordinary append row count overflow"))?;
+        fragments.push(fragment.clone());
     }
-    let rows = usize::try_from(facts.summary.num_rows)
-        .map_err(|_| invalid("Closed append row count exceeds SDK domain"))?;
-    if rows == 0 {
-        return Err(invalid("Ordinary append requires nonempty closed data"));
+    if original.fragments.iter().any(|fragment| {
+        fragment.deletion_file.is_some()
+            || !fragment.overlays.is_empty()
+            || fragment.files.iter().any(|file| names.contains(file.path.as_str()))
+    }) {
+        return Err(invalid("Unqualified ordinary append base or overlapping data files"));
     }
-    let next_fragment_id = original
-        .max_fragment_id
-        .and_then(|id| id.checked_add(1))
-        .ok_or_else(|| invalid("Ordinary append requires an available fragment ID"))?;
-    let next_row_id = original
-        .next_row_id
-        .checked_add(facts.summary.num_rows)
+    let previous_fragment_id = original.max_fragment_id
+        .ok_or_else(|| invalid("Ordinary append requires an existing fragment ID"))?;
+    let next_fragment_id = previous_fragment_id.checked_add(files.len() as u32)
+        .ok_or_else(|| invalid("Ordinary append exhausted fragment IDs"))?;
+    let next_row_id = original.next_row_id.checked_add(rows)
         .ok_or_else(|| invalid("Ordinary append exhausted the stable row-ID range"))?;
-    let bytes = NonZeroU64::new(facts.summary.size_bytes)
-        .ok_or_else(|| invalid("Closed append has no physical bytes"))?;
-    let file = DataFile::new(
-        allocated_name,
-        fields,
-        columns,
-        format,
-        Some(bytes),
-        None,
-    );
-    let mut fragment = Fragment::new(0).with_physical_rows(rows);
-    fragment.files.push(file.clone());
-    let candidate = build_ordinary_change(
+    let expected_fragments = original.fragments.len().checked_add(fragments.len())
+        .ok_or_else(|| invalid("Ordinary append fragment count overflow"))?;
+    let mut candidate = build_ordinary_change(
         original,
         source_manifest_sha256,
-        Operation::Append {
-            fragments: vec![fragment],
-        },
+        Operation::Append { fragments: fragments.clone() },
         intent_id,
         transaction_id,
         timestamp_nanos,
         metadata_budget,
     )?;
     let manifest = &candidate.manifest;
-    let added = manifest.fragments.last();
     if manifest.schema.fields != original.schema.fields
         || manifest.schema.metadata != original.schema.metadata
-        || manifest.fragments.len() != original.fragments.len() + 1
+        || manifest.fragments.len() != expected_fragments
         || manifest.fragments[..original.fragments.len()] != original.fragments[..]
         || manifest.max_fragment_id != Some(next_fragment_id)
         || manifest.next_row_id != next_row_id
-        || !added.is_some_and(|fragment| {
-            fragment.id == u64::from(next_fragment_id)
-                && fragment.physical_rows == Some(rows)
-                && fragment.files.as_slice() == std::slice::from_ref(&file)
-                && fragment.row_id_meta.is_some()
-                && fragment.created_at_version_meta.is_some()
-                && fragment.last_updated_at_version_meta.is_some()
-                && fragment.deletion_file.is_none()
-        })
+        || !manifest.fragments[original.fragments.len()..].iter().zip(&fragments).enumerate()
+            .all(|(index, (actual, staged))| {
+                actual.id == u64::from(previous_fragment_id) + 1 + index as u64
+                    && actual.physical_rows == staged.physical_rows
+                    && actual.files == staged.files
+                    && actual.row_id_meta.is_some()
+                    && actual.created_at_version_meta.is_some()
+                    && actual.last_updated_at_version_meta.is_some()
+                    && actual.deletion_file.is_none()
+            })
     {
-        return Err(invalid(
-            "Official append candidate changed inherited objects or row identity",
-        ));
+        return Err(invalid("Official append candidate changed inherited objects or row identity"));
     }
+    candidate.files = files.to_vec();
     Ok(candidate)
 }

@@ -225,6 +225,14 @@ pub(crate) struct AcceptedAppendStage {
     writer: crate::modern_staged_writer::ModernStagedWriter,
 }
 
+/// Closed immutable append metadata remains tied to the same original
+/// accepted manifest even after the local encoder and spill are released.
+#[cfg(feature = "ordinary-append")]
+pub(crate) struct VerifiedAppendFile {
+    source_manifest_sha256: [u8; 32],
+    file: crate::modern_staged_writer::VerifiedStagedFile,
+}
+
 #[cfg(feature = "staged-writer")]
 impl AcceptedAppendStage {
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
@@ -598,17 +606,55 @@ impl SnapshotReadSession {
         transaction_id: uuid::Uuid,
         timestamp_nanos: u128,
     ) -> Result<crate::modern_snapshot_change::PreparedSnapshotChange> {
+        let file = self.verify_ordinary_append_file(stage, output, allocated_name).await?;
+        self.prepare_ordinary_append_many(&[file], intent_id, transaction_id, timestamp_nanos).await
+    }
+
+    /// Materialize only the original closed file's verified metadata. The
+    /// caller may release its completed encoder/stage before assembly.
+    #[cfg(feature = "ordinary-append")]
+    pub(crate) async fn verify_ordinary_append_file(
+        &self,
+        stage: &AcceptedAppendStage,
+        output: &ExactObject,
+        allocated_name: &str,
+    ) -> Result<VerifiedAppendFile> {
         self.manifest_object.verify().await?;
         let facts = stage.closed_facts()?;
         if stage.source_manifest_sha256 != self.manifest_sha256 {
             return Err(invalid("Append stage differs from the original accepted manifest"));
         }
-        facts.verify_allocated_output(self.objects.root(None)?, allocated_name, output).await?;
-        crate::modern_snapshot_change::prepare_append(
+        let file = facts.verify_data_file(
+            &self.manifest.schema,
+            self.manifest.data_storage_format.lance_file_format(),
+            self.objects.root(None)?,
+            allocated_name,
+            output,
+        ).await?;
+        Ok(VerifiedAppendFile { source_manifest_sha256: self.manifest_sha256, file })
+    }
+
+    /// Prepare a deterministic metadata-only append from the caller's
+    /// existing attempt order, using the same original accepted manifest.
+    #[cfg(feature = "ordinary-append")]
+    pub(crate) async fn prepare_ordinary_append_many(
+        &self,
+        files: &[VerifiedAppendFile],
+        intent_id: &str,
+        transaction_id: uuid::Uuid,
+        timestamp_nanos: u128,
+    ) -> Result<crate::modern_snapshot_change::PreparedSnapshotChange> {
+        self.manifest_object.verify().await?;
+        if files.is_empty() || files.len() > crate::modern_staged_writer::MAX_ORDINARY_STAGED_FILES
+            || files.iter().any(|file| file.source_manifest_sha256 != self.manifest_sha256)
+        {
+            return Err(invalid("Append file stages differ from the original accepted manifest"));
+        }
+        let files = files.iter().map(|file| file.file.clone()).collect::<Vec<_>>();
+        crate::modern_snapshot_change::prepare_append_many(
             &self.manifest,
             self.manifest_sha256,
-            allocated_name,
-            facts,
+            &files,
             intent_id,
             transaction_id,
             timestamp_nanos,

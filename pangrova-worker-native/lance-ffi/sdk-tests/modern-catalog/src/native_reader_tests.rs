@@ -204,6 +204,87 @@ fn ordinary_append_stage_encodes_a_real_accepted_v22_snapshot_schema() {
     verify_ordinary_append("2.2-inline", lance_file::version::ConcreteFileVersion::V2_2);
 }
 
+#[test]
+fn assembles_ordinary_append_from_multiple_verified_files_on_exact_parent() {
+    runtime().block_on(async {
+        use lance_table::{format::RowIdMeta, rowids::read_row_ids};
+        use object_store::ObjectStoreExt;
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let document: Value = serde_json::from_slice(
+            &std::fs::read(root.join("lineage-fixtures.json")).unwrap()
+        ).unwrap();
+        let fixture = document.as_array().unwrap().iter()
+            .find(|entry| entry["label"] == "2.2-inline").unwrap();
+        let original_store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, fixture, &original_store).await).await.unwrap();
+        let fragment = &fixture["fragments"][0];
+        let expected_schema = session.schema();
+        let mut partition = session.partition(
+            number(&fragment["id"]), number(&fragment["rows"]),
+            hash(&fixture["manifest"]["sha256"]), legacy_digest(&expected_schema).unwrap(),
+        ).unwrap();
+        let original = import(partition.next(2).await.unwrap().unwrap());
+        assert_eq!(original.num_rows(), 2);
+        let output_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut files = Vec::new();
+        let mut outputs = Vec::new();
+        for (index, name) in ["ordinary-first.lance", "ordinary-second.lance"].into_iter().enumerate() {
+            let mut stage = session.stage_ordinary_append(
+                &std::env::temp_dir(), 1_048_576, 65_536,
+            ).await.unwrap();
+            stage.write(&original.slice(index, 1)).await.unwrap();
+            let summary = stage.finish().await.unwrap().unwrap();
+            let mut bytes = Vec::new();
+            stage.transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+            assert_eq!(bytes.len() as u64, summary.size_bytes);
+            let path = session.objects.root(None).unwrap().clone().join("data").join(name);
+            output_store.put(&path, bytes.into()).await.unwrap();
+            let receipt = observe(output_store.as_ref(), &path, None).await.unwrap();
+            let output = ExactObject::new(output_store.clone(), receipt, 1_048_576).unwrap();
+            files.push(session.verify_ordinary_append_file(&stage, &output, name).await.unwrap());
+            // Only exact metadata remains after each successful local encoder.
+            drop(stage);
+            outputs.push(output);
+        }
+        let mut candidate = session.prepare_ordinary_append_many(
+            &files, &"e".repeat(64), uuid::Uuid::new_v4(), session.manifest.timestamp_nanos + 1,
+        ).await.unwrap();
+        assert_eq!(candidate.source_manifest_sha256, session.manifest_sha256);
+        assert_eq!(candidate.transaction.read_version, session.manifest.version);
+        assert_eq!(candidate.manifest.next_row_id, session.manifest.next_row_id + 2);
+        assert_eq!(candidate.files.len(), 2);
+        assert_eq!(candidate.manifest.fragments[..session.manifest.fragments.len()], session.manifest.fragments[..]);
+
+        // Persist and independently reopen the real official candidate in
+        // isolation; never write to the original accepted dataset.
+        let sdk = LanceStore::memory();
+        let location = Path::from("isolated-multifile-append-candidate.manifest");
+        let transaction = lance_table::format::Transaction::try_from(&candidate.transaction).unwrap();
+        let written = lance_table::io::commit::write_manifest_file_to_path(
+            &sdk, &mut candidate.manifest, None, &location, Some(transaction),
+        ).await.unwrap();
+        let opened = read_manifest(&sdk, &location, Some(written.size as u64)).await.unwrap();
+        assert_eq!(opened.fragments, candidate.manifest.fragments);
+        assert_eq!(opened.fragments[..session.manifest.fragments.len()], session.manifest.fragments[..]);
+        for (index, added) in opened.fragments[session.manifest.fragments.len()..].iter().enumerate() {
+            let output = &outputs[index];
+            assert_eq!(candidate.files[index].receipt(), output.original_metadata());
+            let Some(RowIdMeta::Inline(ids)) = added.row_id_meta.as_ref() else {
+                panic!("small official append fragments carry inline stable IDs");
+            };
+            assert_eq!(read_row_ids(ids).unwrap().iter().collect::<Vec<_>>(),
+                vec![session.manifest.next_row_id + index as u64]);
+            let physical = crate::physical_file::open_exact_file(
+                output.clone(), lance_file::version::ConcreteFileVersion::V2_2, 1, None, METADATA_BUDGET,
+            ).await.unwrap();
+            let names = expected_schema.fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>();
+            let mut decoded = crate::physical_file::read_projected(&physical, &names, 0..1, 1).await.unwrap();
+            assert_eq!(decoded.try_next().await.unwrap().unwrap(), original.slice(index, 1));
+            assert!(decoded.try_next().await.unwrap().is_none());
+        }
+    });
+}
+
 fn verify_ordinary_append(label: &str, format: lance_file::version::ConcreteFileVersion) {
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");

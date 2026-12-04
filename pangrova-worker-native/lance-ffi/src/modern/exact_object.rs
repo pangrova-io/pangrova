@@ -87,7 +87,7 @@ impl ExactObject {
         self.receipt.size
     }
 
-    #[cfg(feature = "ordinary-create")]
+    #[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
     pub(crate) fn original_metadata(&self) -> &ObjectMeta {
         &self.receipt
     }

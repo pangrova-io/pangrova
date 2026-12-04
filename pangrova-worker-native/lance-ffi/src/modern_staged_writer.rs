@@ -87,12 +87,40 @@ pub(crate) struct StagedFileFacts {
     pub(crate) metrics: WriteMetrics,
 }
 
+/// The SDK's actual ordinary fragment plus the original exact output receipt.
+/// A verified file owns metadata only: neither an encoder nor a provider handle.
+#[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
+#[derive(Clone)]
+pub(crate) struct VerifiedStagedFile {
+    fragment: lance_table::format::Fragment,
+    receipt: object_store::ObjectMeta,
+    content_sha256: [u8; 32],
+}
+
+#[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
+impl VerifiedStagedFile {
+    pub(crate) fn fragment(&self) -> &lance_table::format::Fragment {
+        &self.fragment
+    }
+
+    pub(crate) fn receipt(&self) -> &object_store::ObjectMeta {
+        &self.receipt
+    }
+
+    pub(crate) fn content_sha256(&self) -> [u8; 32] {
+        self.content_sha256
+    }
+}
+
+#[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
+pub(crate) const MAX_ORDINARY_STAGED_FILES: usize = 4096;
+
 #[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
 impl StagedFileFacts {
     /// Check the ordinary allocated data object against this one sealed
     /// encoding. The existing caller-owned immutable receipt is the only
     /// storage input; no latest lookup or publication is performed.
-    pub(crate) async fn verify_allocated_output(
+    async fn verify_allocated_output(
         &self,
         root: &object_store::path::Path,
         allocated_name: &str,
@@ -118,6 +146,43 @@ impl StagedFileFacts {
             return Err(Error::invalid_input("Output bytes differ from the closed SDK stage"));
         }
         Ok(())
+    }
+
+    /// Convert the successful sealed encoding into one SDK fragment and
+    /// preserve its exact immutable receipt for either CREATE or APPEND.
+    pub(crate) async fn verify_data_file(
+        &self,
+        schema: &Schema,
+        format: ConcreteFileVersion,
+        root: &object_store::path::Path,
+        allocated_name: &str,
+        output: &crate::exact_object::ExactObject,
+    ) -> Result<VerifiedStagedFile> {
+        use lance_table::format::{DataFile, Fragment};
+        self.verify_allocated_output(root, allocated_name, output).await?;
+        if self.format != format
+            || !self.semantic_schema.matches(&arrow_schema::Schema::from(schema))
+        {
+            return Err(Error::invalid_input("Closed SDK stage differs from the selected schema or format"));
+        }
+        let (fields, columns) = versions::data_file_columns(format, schema);
+        if fields != self.field_ids || columns != self.column_indices {
+            return Err(Error::invalid_input("Closed SDK stage differs from the durable physical field map"));
+        }
+        let rows = usize::try_from(self.summary.num_rows)
+            .map_err(|_| Error::invalid_input("Closed stage row count exceeds the SDK domain"))?;
+        if rows == 0 {
+            return Err(Error::invalid_input("A completed ordinary data file requires rows"));
+        }
+        let bytes = std::num::NonZeroU64::new(self.summary.size_bytes)
+            .ok_or_else(|| Error::invalid_input("Closed SDK stage has no physical bytes"))?;
+        let mut fragment = Fragment::new(0).with_physical_rows(rows);
+        fragment.files.push(DataFile::new(allocated_name, fields, columns, format, Some(bytes), None));
+        Ok(VerifiedStagedFile {
+            fragment,
+            receipt: output.original_metadata().clone(),
+            content_sha256: self.content_sha256,
+        })
     }
 }
 

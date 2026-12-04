@@ -6,30 +6,25 @@ use std::{collections::HashSet, path::Path as FsPath};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use lance_core::{datatypes::Schema, Error, Result};
-use lance_file::{version::ConcreteFileVersion, versions, writer::FileWriteSummary};
+use lance_file::{version::ConcreteFileVersion, writer::FileWriteSummary};
 use lance_table::{
-    format::{pb, DataFile, DataStorageFormat, Fragment, Manifest, ManifestBuildConfig},
+    format::{pb, DataStorageFormat, Manifest, ManifestBuildConfig},
     transaction::{validate_operation, Operation, Transaction, TransactionBuilder},
 };
-use object_store::{path::Path, ObjectMeta};
+use object_store::path::Path;
 use prost::Message;
 use uuid::Uuid;
 
-use crate::{exact_object::ExactObject, modern_staged_writer::ModernStagedWriter};
+use crate::{
+    exact_object::ExactObject,
+    modern_staged_writer::{ModernStagedWriter, VerifiedStagedFile, MAX_ORDINARY_STAGED_FILES},
+};
 
 pub(crate) struct PreparedInitialSnapshot {
     pub(crate) transaction: Transaction,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) manifest: Manifest,
-    pub(crate) files: Vec<CompletedInitialObject>,
-}
-
-/// The same provider-selected metadata and closed-byte digest travel with
-/// the generated fragment; assembly never rediscover its object version.
-#[derive(Clone)]
-pub(crate) struct CompletedInitialObject {
-    pub(crate) receipt: ObjectMeta,
-    pub(crate) content_sha256: [u8; 32],
+    pub(crate) files: Vec<VerifiedStagedFile>,
 }
 
 /// One ordinary bounded, allocated file (or an empty, declared-schema
@@ -45,10 +40,8 @@ pub(crate) struct InitialDatasetStage {
 pub(crate) struct CompletedInitialFile {
     schema: Schema,
     root: Path,
-    output: Option<(Fragment, CompletedInitialObject)>,
+    output: Option<VerifiedStagedFile>,
 }
-
-const MAX_INITIAL_STAGES: usize = 4096;
 
 impl InitialDatasetStage {
     pub(crate) fn open(
@@ -128,7 +121,7 @@ impl InitialDatasetStage {
         if transaction_id.is_nil() || timestamp_nanos == 0
             || intent_id.len() != 64
             || !intent_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || stages.is_empty() || stages.len() > MAX_INITIAL_STAGES
+            || stages.is_empty() || stages.len() > MAX_ORDINARY_STAGED_FILES
         {
             return Err(Error::invalid_input("Initial Dataset requires its bounded durable intent"));
         }
@@ -142,7 +135,8 @@ impl InitialDatasetStage {
             if stage.root != first.root || stage.schema != first.schema {
                 return Err(Error::invalid_input("Initial file stages differ in allocated root or declared schema"));
             }
-            if let Some((fragment, file)) = stage.output.as_ref() {
+            if let Some(file) = stage.output.as_ref() {
+                let fragment = file.fragment();
                 if !paths.insert(fragment.files[0].path.clone()) {
                     return Err(Error::invalid_input("Initial Dataset file allocations repeat"));
                 }
@@ -204,32 +198,12 @@ impl InitialDatasetStage {
     async fn closed_fragment(
         &self,
         output: Option<(&str, &ExactObject)>,
-    ) -> Result<Option<(Fragment, CompletedInitialObject)>> {
-        let format = ConcreteFileVersion::V2_2;
+    ) -> Result<Option<VerifiedStagedFile>> {
         match (self.writer.completed_facts()?, output) {
             (None, None) => Ok(None),
-            (Some(facts), Some((allocated_name, object))) => {
-                facts.verify_allocated_output(&self.root, allocated_name, object).await?;
-                if facts.format != format
-                    || !facts.semantic_schema.matches(&arrow_schema::Schema::from(&self.schema))
-                {
-                    return Err(Error::invalid_input("Initial Dataset schema differs from its closed stage"));
-                }
-                let (fields, columns) = versions::data_file_columns(format, &self.schema);
-                if fields != facts.field_ids || columns != facts.column_indices {
-                    return Err(Error::invalid_input("Initial Dataset physical field map differs from its schema"));
-                }
-                let rows = usize::try_from(facts.summary.num_rows)
-                    .map_err(|_| Error::invalid_input("Initial Dataset row count exceeds the SDK domain"))?;
-                let bytes = std::num::NonZeroU64::new(facts.summary.size_bytes)
-                    .ok_or_else(|| Error::invalid_input("Initial Dataset has no physical bytes"))?;
-                let mut fragment = Fragment::new(0).with_physical_rows(rows);
-                fragment.files.push(DataFile::new(allocated_name, fields, columns, format, Some(bytes), None));
-                Ok(Some((fragment, CompletedInitialObject {
-                    receipt: object.original_metadata().clone(),
-                    content_sha256: facts.content_sha256,
-                })))
-            }
+            (Some(facts), Some((allocated_name, object))) => facts
+                .verify_data_file(&self.schema, ConcreteFileVersion::V2_2, &self.root, allocated_name, object)
+                .await.map(Some),
             _ => Err(Error::invalid_input("Initial Dataset stage and allocated output disagree")),
         }
     }
@@ -287,8 +261,8 @@ mod tests {
                 assert_eq!(prepared.manifest.fragments.len(), usize::from(!empty));
                 assert_eq!(prepared.files.len(), usize::from(!empty));
                 if let Some(object) = &output {
-                    assert_eq!(&prepared.files[0].receipt, object.original_metadata());
-                    assert_ne!(prepared.files[0].content_sha256, [0; 32]);
+                    assert_eq!(prepared.files[0].receipt(), object.original_metadata());
+                    assert_ne!(prepared.files[0].content_sha256(), [0; 32]);
                 }
                 assert!(prepared.manifest.uses_stable_row_ids());
                 assert!(prepared.manifest.uses_non_reusable_field_ids());
@@ -366,13 +340,13 @@ mod tests {
                 assert_eq!(prepared.files.len(), 2);
                 for (file, source_index) in prepared.files.iter().zip([0, 2]) {
                     let original = outputs[source_index].as_ref().unwrap();
-                    assert_eq!(&file.receipt, original.original_metadata());
+                    assert_eq!(file.receipt(), original.original_metadata());
                     let mut digest = sha2::Sha256::new();
                     let mut bytes = original.stream_range(0..original.size(), 65_536).await.unwrap();
                     while let Some(chunk) = bytes.try_next().await.unwrap() {
                         sha2::Digest::update(&mut digest, chunk);
                     }
-                    assert_eq!(<[u8; 32]>::from(sha2::Digest::finalize(digest)), file.content_sha256);
+                    assert_eq!(<[u8; 32]>::from(sha2::Digest::finalize(digest)), file.content_sha256());
                 }
                 let sdk = LanceStore::memory();
                 let location = Path::from("multifile-candidate.manifest");
