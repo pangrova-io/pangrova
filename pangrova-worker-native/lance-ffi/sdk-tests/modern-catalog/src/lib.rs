@@ -6,11 +6,11 @@
 //! publication. Neither is linked into ABI17 yet.
 #![cfg(any(test, feature = "snapshot-reader", feature = "staged-writer"))]
 
-#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[cfg(feature = "native-read-abi")]
 #[macro_use]
 #[path = "../../../src/ffi_guard.rs"]
 mod ffi_guard;
-#[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
+#[cfg(feature = "native-read-abi")]
 fn set_last_error(error: &str) { modern_read_ffi::set_error(error.to_owned()); }
 #[cfg(all(feature = "native-read-abi", feature = "staged-writer"))]
 fn physical_writer_runtime() -> Result<std::sync::Arc<tokio::runtime::Runtime>, String> {
@@ -154,6 +154,9 @@ mod physical_payload;
 #[cfg(feature = "native-read-abi")]
 #[path = "../../../src/modern_artifact_storage_ffi.rs"]
 mod modern_artifact_storage_ffi;
+#[cfg(feature = "native-read-abi")]
+#[path = "../../../src/source_version_ffi.rs"]
+mod source_version_ffi;
 
 #[cfg(any(feature = "arrow-fence", feature = "staged-writer"))]
 #[path = "../../../src/reader_output.rs"]

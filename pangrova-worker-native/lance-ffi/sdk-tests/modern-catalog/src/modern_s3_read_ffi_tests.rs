@@ -1,7 +1,7 @@
 //! Ordinary same-provider ABI stat/read through the actual released SDK,
 //! using only the isolated positive historical endpoint fixture.
 use super::*;
-use crate::exact_version_range::tests::{historical_fixture, pooled_historical_fixture, OFFSET, SIZE, VERSION};
+use crate::exact_version_range::tests::{historical_fixture, historical_fixture_for_key, pooled_historical_fixture, OFFSET, SIZE, VERSION};
 use sha2::{Digest, Sha256};
 use std::ffi::CStr;
 
@@ -10,12 +10,17 @@ fn original_scope(endpoint: &str) -> [u8; 32] {
 }
 
 fn profile_scope(endpoint: &str, profile: &str) -> [u8; 32] {
+    profile_scope_for_root(endpoint, profile, "warehouse")
+}
+
+fn profile_scope_for_root(endpoint: &str, profile: &str, root: &str) -> [u8; 32] {
+
     // Exact same original Java ObjectLocation route framing. This endpoint
     // is dynamically allocated by the local ordinary test, never ambient.
     let mut hash = Sha256::new();
     for value in [
-        "pangrova-object-route-v1", profile, "S3", "bucket", "warehouse",
-        endpoint, "us-east-1", "warehouse", "true", "", "",
+        "pangrova-object-route-v1", profile, "S3", "bucket", root,
+        endpoint, "us-east-1", root, "true", "", "",
     ] {
         hash.update((value.len() as u32).to_be_bytes());
         hash.update(value.as_bytes());
@@ -177,4 +182,72 @@ fn modern_iceberg_source_preserves_original_publication_root() {
 #[test]
 fn modern_paimon_source_preserves_original_publication_root() {
     verify_original_source(3, "paimon-retained-source-v1", "s3://bucket/warehouse");
+}
+
+#[test]
+fn canonical_original_source_interfaces_read_the_actual_official_version() {
+    use crate::canonical::pangrova::protocol::v2::{
+        CatalogExecutionBinding, Checksum, ObjectStoreExecutionBinding, S3ExecutionSettings,
+        checksum::Algorithm,
+    };
+    use crate::modern_storage_ffi::{lance_ffi_storage_open, lance_ffi_storage_close};
+    use crate::source_version_ffi::{
+        lance_ffi_source_version_reader_open, lance_ffi_iceberg_source_version_reader_open,
+        lance_ffi_paimon_source_version_reader_open,
+    };
+    use std::ffi::CString;
+    use prost::Message;
+    for (kind, connector, profile, root) in [
+        (0, "iceberg", "ordinary-source-file-v1", "warehouse"),
+        (1, "iceberg", "iceberg-warehouse", "warehouse/table"),
+        (2, "paimon", "paimon-retained-source-v1", "warehouse/table"),
+    ] {
+        historical_fixture_for_key("warehouse/table/file.lance", |endpoint| {
+            let catalog = CatalogExecutionBinding {
+                catalog_name: "lake".into(), connector_provider: connector.into(),
+                catalog_incarnation_id: "ordinary-incarnation".into(), catalog_revision: 1,
+                configuration_fingerprint: Some(Checksum {
+                    algorithm: Algorithm::Sha256 as i32, digest: vec![1; 32],
+                }),
+                ..Default::default()
+            };
+            let storage_wire = ObjectStoreExecutionBinding {
+                catalog: Some(catalog.clone()), tenant_id: "tenant".into(),
+                warehouse_uri: "s3://bucket/warehouse".into(),
+                s3: Some(S3ExecutionSettings {
+                    endpoint: endpoint.into(), region: "us-east-1".into(), path_style_access: true,
+                    tls_enabled: false, access_key: "fixture-access".into(),
+                    secret_key: "fixture-secret".into(), security_token: "fixture-session".into(),
+                }),
+                ..Default::default()
+            }.encode_to_vec();
+            let storage = unsafe { lance_ffi_storage_open(storage_wire.as_ptr(), storage_wire.len()) };
+            assert!(!storage.is_null(), "{}", error());
+            let source = CString::new("s3://bucket/warehouse/table/file.lance").unwrap();
+            let version = CString::new(VERSION).unwrap();
+            let tenant = CString::new("tenant").unwrap();
+            let table = CString::new("s3://bucket/warehouse/table").unwrap();
+            let scope = profile_scope_for_root(endpoint, profile, root);
+            let original = catalog.encode_to_vec();
+            let reader = match kind {
+                0 => lance_ffi_source_version_reader_open(storage, source.as_ptr(), version.as_ptr(),
+                    SIZE, scope.as_ptr(), original.as_ptr(), original.len(), tenant.as_ptr()),
+                1 => lance_ffi_iceberg_source_version_reader_open(storage, source.as_ptr(), version.as_ptr(),
+                    SIZE, scope.as_ptr(), original.as_ptr(), original.len(), tenant.as_ptr(), table.as_ptr()),
+                _ => lance_ffi_paimon_source_version_reader_open(storage, source.as_ptr(), version.as_ptr(),
+                    SIZE, scope.as_ptr(), original.as_ptr(), original.len(), tenant.as_ptr(), table.as_ptr()),
+            };
+            assert!(!reader.is_null(), "{}", error());
+            unsafe { lance_ffi_storage_close(storage); }
+            let mut stat = LanceCObjectStat::default();
+            assert_eq!(unsafe { lance_ffi_version_reader_stat(reader, 5_000, &mut stat) }, 0, "{}", error());
+            assert_eq!(stat.size, SIZE);
+            assert_eq!(&stat.version[..stat.version_len as usize], VERSION.as_bytes());
+            let mut bytes = [0; 4];
+            assert_eq!(unsafe { lance_ffi_version_reader_read_with_timeout(
+                reader, OFFSET, bytes.as_mut_ptr(), bytes.len(), 5_000) }, 0, "{}", error());
+            assert_eq!(bytes, *b"old!");
+            unsafe { lance_ffi_version_reader_close(reader); }
+        });
+    }
 }

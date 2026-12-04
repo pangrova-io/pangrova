@@ -2,7 +2,7 @@
 //! graph. Publication and durable original-attempt custody remain outside
 //! this transport adapter; no latest-version inference or physical cleanup.
 
-use std::{ffi::{c_char, CStr}, ptr, slice};
+use std::{ffi::c_char, ptr, slice};
 
 use object_store::{ObjectStore, PutMode, PutOptions};
 use sha2::{Digest, Sha256};
@@ -16,19 +16,7 @@ use crate::{
 
 const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
 
-fn valid_version(version: &str) -> bool {
-    !version.trim().is_empty() && version != "null" && version.len() <= 1024
-        && !version.chars().any(char::is_control)
-}
-
-// The input strings and Native payload remain valid through the existing
-// synchronous, joined ABI. The storage owner validates the original scope.
-unsafe fn text<'a>(value: *const c_char) -> Result<&'a str, String> {
-    if value.is_null() {
-        return Err("Missing scoped artifact I/O parameter".into());
-    }
-    unsafe { CStr::from_ptr(value) }.to_str().map_err(|_| "Invalid artifact I/O UTF-8".into())
-}
+use crate::source_version_ffi::{text, valid_version};
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_artifact_put_versioned(

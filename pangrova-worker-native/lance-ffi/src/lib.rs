@@ -80,6 +80,7 @@ const MAX_AGGREGATE_TRANSACTION_BYTES: usize = 256 * 1024 * 1024;
 
 mod physical_payload;
 mod artifact_storage_ffi;
+mod source_version_ffi;
 mod exact_range_policy;
 mod exact_s3_transport;
 mod exact_version_range;

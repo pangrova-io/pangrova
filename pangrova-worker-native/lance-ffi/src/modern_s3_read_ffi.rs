@@ -38,6 +38,12 @@ pub struct LanceCVersionReader {
     reader: ExactVersionReader,
     runtime: Arc<Runtime>,
 }
+impl LanceCVersionReader {
+    pub(crate) fn from_exact(reader: ExactVersionReader, runtime: Arc<Runtime>) -> Self {
+        Self { reader, runtime }
+    }
+}
+
 
 // The common runtime owns the sole existing C error symbol.
 #[cfg(test)]

@@ -49,19 +49,23 @@ fn request(reader: &mut BufReader<TcpStream>) -> String {
 }
 
 pub(crate) fn historical_fixture(exercise: impl FnOnce(&str)) {
+    historical_fixture_for_key("warehouse/file.lance", exercise);
+}
+
+pub(crate) fn historical_fixture_for_key(key: &'static str, exercise: impl FnOnce(&str)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
         let mut head = BufReader::new(accept(&listener));
         let headers = request(&mut head);
-        assert!(headers.starts_with(&format!("HEAD /bucket/warehouse/file.lance?versionId={VERSION} HTTP/1.1")));
+        assert!(headers.starts_with(&format!("HEAD /bucket/{key}?versionId={VERSION} HTTP/1.1")));
         assert!(!headers.to_ascii_lowercase().contains("\r\nrange:"));
         write!(head.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\nx-amz-version-id: {VERSION}\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"original-etag\"\r\nConnection: close\r\n\r\n").unwrap();
         drop(head);
         let mut get = BufReader::new(accept(&listener));
         let headers = request(&mut get);
-        assert!(headers.starts_with(&format!("GET /bucket/warehouse/file.lance?versionId={VERSION} HTTP/1.1")));
+        assert!(headers.starts_with(&format!("GET /bucket/{key}?versionId={VERSION} HTTP/1.1")));
         assert!(headers.to_ascii_lowercase().contains(&format!("range: bytes={OFFSET}-{}\r\n", OFFSET+3)));
         write!(get.get_mut(), "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes {OFFSET}-{}/{SIZE}\r\nx-amz-version-id: {VERSION}\r\nConnection: close\r\n\r\nold!", OFFSET+3).unwrap();
     });
