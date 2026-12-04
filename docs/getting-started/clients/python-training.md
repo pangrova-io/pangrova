@@ -112,6 +112,12 @@ independently loaded original request to require complete identity agreement.
 A completed checkpoint returns `None`: do not open an empty range or establish
 a new read. It remains a local value even after retention expires.
 
+The range iterator releases its own reference to a consumed Arrow batch
+before requesting the next batch or page. The application should likewise
+finish processing and release each batch instead of appending batches into a
+list. This bounds client-held row buffers; Flight transport buffering and
+buffers explicitly retained by the application are separate.
+
 The checkpoint is not a signed server receipt or proof that application
 processing committed. The application owns persistence and the coordination
 of its consumed results and checkpoint. Actual remaining requests still

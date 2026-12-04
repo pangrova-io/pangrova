@@ -2,16 +2,19 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from threading import Thread
 from time import sleep
 import unittest
+from unittest.mock import patch
+from weakref import ref
 
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from pangrova.client import Client
+from pangrova.client import Client, QueryBatchStream
 from pangrova.errors import ProtocolError, RequestError, QueryError
 from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status
@@ -23,6 +26,7 @@ class FixtureFlight(flight.FlightServerBase):
         self.calls = 0
         self.rows = [0, 1, 2]
         self.extra_rows = []
+        self.label_bytes = 0
 
     def do_get(self, context, ticket):
         self.calls += 1
@@ -30,6 +34,15 @@ class FixtureFlight(flight.FlightServerBase):
         if prefix != "fixture-range-ticket":
             raise ValueError("unexpected fixture ticket")
         values = self.rows[int(start):int(stop)] + self.extra_rows
+        if self.label_bytes:
+            # Generate one genuinely large variable-width Arrow batch at a time.
+            schema = pa.schema([("id", pa.int64()), ("label", pa.binary())])
+            def batches():
+                for i in range(0, len(values), 2):
+                    ids = values[i:i + 2]
+                    yield pa.record_batch([pa.array(ids, pa.int64()), pa.array([
+                        bytes([value % 251]) * self.label_bytes for value in ids], pa.binary())], schema=schema)
+            return flight.GeneratorStream(schema, batches())
         batches = [pa.record_batch({"id": values[index:index + 2]}) for index in range(0, len(values), 2)]
         return flight.RecordBatchStream(pa.Table.from_batches(batches))
 
@@ -403,6 +416,63 @@ class DatasetClientTest(unittest.TestCase):
         self.assertEqual([(p["start"], p["stop"]) for p in plans], [(0, 9), (2, 9), (5, 9)])
         self.assertEqual([(p["start"], p["stop"]) for p in opens], [(0, 5), (2, 5), (5, 9)])
         self.assertEqual(next_position, 2)  # caller-persisted position
+
+    def test_large_mixed_lineage_range_resume_releases_previous_client_batch_before_reading_next(self):
+        mib = 1024 * 1024
+        self._configure_segments(9, [(0, 5, 50 * mib), (5, 9, 30 * mib)])
+        self.flight_server.label_bytes = 4 * mib
+        self.rest.manifest["sourceVersions"] = [
+            {"sourceId": "lake.raw.iceberg", "format": "ICEBERG", "snapshot": "100"},
+            {"sourceId": "lake.raw.lance", "format": "LANCE", "snapshot": "200"},
+            {"sourceId": "lake.raw.paimon", "format": "PAIMON", "snapshot": "300"},
+        ]
+        with self.rest.client() as client:
+            status = get_dataset_version_status(client, "lake", "training", "samples", 7)
+        self.assertEqual([source.format for source in status.source_versions], ["ICEBERG", "LANCE", "PAIMON"])
+        request = replace(self._request(), columns=("id", "label"))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        delivered = sha256()
+        expected = sha256()
+        observed_rows = []
+        previous = None
+        maximum_batch_bytes = 0
+        original = QueryBatchStream.__next__
+
+        def monitored(query_stream):
+            # The EOF probe retains its undelivered final batch by design; only
+            # previously delivered and released application buffers must be gone.
+            if previous is not None:
+                self.assertTrue(previous() is None, "client generator kept the previous consumed batch alive")
+            return original(query_stream)
+
+        def consume(start, stop, batch):
+            nonlocal checkpoint, previous, maximum_batch_bytes
+            observed_rows.extend(batch.column("id").to_pylist())
+            for value in batch.column("label").to_pylist():
+                delivered.update(value)
+            maximum_batch_bytes = max(maximum_batch_bytes, batch.get_total_buffer_size())
+            checkpoint = checkpoint.advance(start, stop)
+            previous = ref(batch)
+
+        with patch.object(QueryBatchStream, "__next__", monitored):
+            with iter_dataset_range(self.rest.client, request) as stream:
+                start, stop, batch = next(stream)
+                consume(start, stop, batch)
+                del batch
+            checkpoint = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict())))
+            with iter_dataset_range(self.rest.client, checkpoint.remaining_request(request)) as stream:
+                for start, stop, batch in stream:
+                    consume(start, stop, batch)
+                    del batch
+        for value in range(9):
+            expected.update(bytes([value % 251]) * self.flight_server.label_bytes)
+        self.assertEqual(delivered.digest(), expected.digest())
+        self.assertEqual(observed_rows, list(range(9)))
+        self.assertTrue(checkpoint.complete)
+        self.assertIsNone(checkpoint.remaining_request(request))
+        self.assertLessEqual(maximum_batch_bytes, 8 * mib + 100)
+        print(f"Verified client rows=9, max batch bytes={maximum_batch_bytes}, "
+              f"process Arrow peak bytes={pa.default_memory_pool().max_memory()}")
 
     def test_persisted_checkpoint_resumes_exact_original_range_and_completed_value_has_no_io(self):
         mib = 1024 * 1024

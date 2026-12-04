@@ -293,6 +293,9 @@ def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeReques
             _check_expiry(expires)
         yield batch
         position = end
+        # After the caller resumes the generator, the transport must not
+        # allocate another batch while this reader pins its consumed buffers.
+        del batch
 
 
 @contextmanager
@@ -378,6 +381,7 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
                     end = position + batch.num_rows
                     yield position, end, batch
                     position = end
+                    del batch
                 if position != session.request.stop:
                     raise DatasetReadError("dataset page did not cover its exact range")
 
