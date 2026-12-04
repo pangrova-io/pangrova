@@ -13,6 +13,7 @@
 
 #include "indexing/text/bm25/Bm25Analyzer.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
+#include "indexing/text/bm25/Bm25Scoring.h"
 
 namespace pangrova::text::bm25 {
 namespace {
@@ -122,18 +123,9 @@ class PostingTopK final {
   std::vector<Bm25SearchResult> top_;
 };
 
-double normalizedLength(double length, double b, double average_length) {
-  return 1.0 - b + b * length / average_length;
-}
-
 void addPostingContribution(double& score, const Bm25Posting& posting,
     double idf, double k1, double normalization) {
-  const double frequency = posting.term_frequency;
-  const double factor = k1 >= 1.0
-      ? frequency * (1.0 + 1.0 / k1) / (frequency / k1 + normalization)
-      : frequency * (k1 + 1.0) / (frequency + k1 * normalization);
-  // Keep the original arithmetic, zero initialization and contribution order.
-  score += idf * factor;
+  addTermContribution(score, posting.term_frequency, idf, k1, normalization);
   if (!std::isfinite(score)) {
     throw std::runtime_error("BM25 score is not finite");
   }

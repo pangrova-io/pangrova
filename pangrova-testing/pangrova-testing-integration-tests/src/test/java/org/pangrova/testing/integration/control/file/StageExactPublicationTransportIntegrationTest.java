@@ -211,7 +211,7 @@ class StageExactPublicationTransportIntegrationTest {
             }
         }
         // Actual first process and owned provider/draft have exited. The same real original seal
-        // is validated by StageImportCurrentAuthority before the successor obtains custody.
+        // is validated by JdbcStageImportAuthority before the successor obtains custody.
         var first = issued.attempt();
         byte[] drain = CanonicalTaskAdmissionSeals.closedWithoutOwner(issued.seal()).toByteArray();
         first.store().closePredecessor(first.manifest().importId(), first.manifest().sha256(),

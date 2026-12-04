@@ -45,7 +45,7 @@ artifact names distinct from validation artifacts.
 | Dev artifact hygiene | `check-dev-artifacts.sh`; rejects caches and a recreated `docs/internal/` | Lint |
 | Contributor paths | `check-environment-specific-info.sh` | Lint |
 | Instruction layout | `.pangrova/setup.sh --check` | Lint |
-| Proto descriptors | `proto-descriptor-diff.sh` (exact drift, not compatibility proof) | Runtime CI |
+| Proto descriptors | `proto-descriptor-diff.sh` (independent binary + deterministic semantic manifest exact-drift checks; not compatibility proof) | Runtime CI |
 | Stub patterns | `detect-dead-stubs.sh` (heuristic) | Runtime CI |
 | Wiring and reachability | `SpiReachabilityTest`, `BootstrapReachabilityTest` | Maven tests |
 | Golden plans | `TpchPlanStabilityTest`, `TpcdsPlanStabilityTest`; review changed goldens | Maven tests |

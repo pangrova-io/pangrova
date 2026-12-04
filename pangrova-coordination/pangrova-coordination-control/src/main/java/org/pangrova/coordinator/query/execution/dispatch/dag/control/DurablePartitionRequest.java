@@ -8,7 +8,7 @@ import org.pangrova.execution.deadline.TaskLeaseDeadlines;
 
 import org.pangrova.generation.execution.binding.GenerationPartitionBinder;
 import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
-import org.pangrova.execution.binding.TaskRequestFactory;
+import org.pangrova.execution.context.TaskRequestFactory;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore.PreparedPartition;
 import org.pangrova.protocol.rest.config.ShuffleConfig;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -39,12 +39,12 @@ public final class DurablePartitionRequest {
 
     /** Shares the validated template, plan bytes and checksum for one durable stage. */
     public static final class StageRequestPlan {
-        private final GenerationPartitionBinder.StageBindings bindings;
+        private final GenerationPartitionBinder.ValidatedStageInputs bindings;
         private final TaskRequestFactory.FrozenStagePlan plan;
 
         /** Freezes the canonical request plan before taking any partition claim. */
         public StageRequestPlan(StagePlan stage, List<ModelSnapshot> models) {
-            bindings = new GenerationPartitionBinder.StageBindings(stage, models);
+            bindings = new GenerationPartitionBinder.ValidatedStageInputs(stage, models);
             plan = new TaskRequestFactory.FrozenStagePlan(bindings.planBytes());
         }
     }

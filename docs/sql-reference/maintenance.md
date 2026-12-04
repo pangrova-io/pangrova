@@ -326,7 +326,10 @@ the catalog pointer. Published snapshots remain readable by version. A private
 SDK compaction stage can author replacement data, manifests and metadata under
 original object-version receipts. Public SQL requires a separate atomic
 maintenance publication before it can expose those replacements. Tables without a receipt-backed publication use the SDK
-rewrite procedures shown above. For data compaction, rewritten files use the
+rewrite procedures shown above. The enrolled exact-version cohort also rejects
+ordinary snapshot, orphan-cleanup and reference mutations until they can
+advance the accepted publication together with the SDK pointer. For data
+compaction, rewritten files use the
 original planning snapshot's data sequence number so later delete files still apply.
 
 Iceberg expiration is metadata-only. Dry runs use the official SDK planner on

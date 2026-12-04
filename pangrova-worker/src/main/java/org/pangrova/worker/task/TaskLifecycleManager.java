@@ -1,6 +1,7 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.worker.enums.TaskState;
+import org.pangrova.worker.exception.NativeOperationRetiredException;
 
 import org.pangrova.observability.api.tracing.Span;
 import org.pangrova.observability.api.enums.SpanKind;
@@ -343,17 +344,13 @@ final class TaskLifecycleManager {
      * Requests Native cancellation. The completion monitor's synchronous
      * releaseTask call joins the Native driver before terminal reporting.
      */
-    void cancelNativeExecutor(TaskInfo info) {
-        if (deps == null || deps.taskExecutor() == null) {
-            return;
-        }
+    boolean cancelNativeExecutor(TaskInfo info, boolean exactAdmissionSeal) {
+        if (deps == null || deps.taskExecutor() == null) return true;
         long handle = info.executorHandle();
-        if (handle == 0) {
-            return;
-        }
+        if (handle == 0) return true;
         if (info.isWorkerExecuted()) {
             deps.taskExecutor().cancelTask(handle);
-            return;
+            return true;
         }
         RuntimeException failure = null;
         if (exchangeTransport != null) {
@@ -368,14 +365,17 @@ final class TaskLifecycleManager {
             deps.taskExecutor().cancelTask(handle);
         } catch (RuntimeException observed) {
             if (failure == null) {
+                // A fenced seal may observe, but never certify, this task's own release. Only a
+                // rejected JNI entry counts here: exchange revocation and in-call failures stay strict.
+                if (exactAdmissionSeal && observed instanceof NativeOperationRetiredException
+                        && info.hasExecutorReleaseOwner() && observed.getSuppressed().length == 0) return false;
                 failure = observed;
             } else if (failure != observed) {
                 failure.addSuppressed(observed);
             }
         }
-        if (failure != null) {
-            throw failure;
-        }
+        if (failure != null) throw failure;
+        return true;
     }
 
     /**

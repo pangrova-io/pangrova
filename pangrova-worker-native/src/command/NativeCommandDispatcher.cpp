@@ -39,7 +39,6 @@
 #include "engine/shuffle/FlightShuffleServer.h"
 #include "engine/shuffle/ShuffleTicketKeys.h"
 #include "engine/shuffle/TicketSigner.h"
-#include "vector/diskann/DiskAnnIndexCache.h"
 #include "engine/velox/exchange/PendingEndpointRegistry.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 

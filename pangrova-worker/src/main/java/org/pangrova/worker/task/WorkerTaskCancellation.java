@@ -19,6 +19,10 @@ final class WorkerTaskCancellation {
     }
 
     TaskCancelResult cancelTask(String taskId) {
+        return cancelTask(taskId, false);
+    }
+
+    TaskCancelResult cancelTask(String taskId, boolean exactAdmissionSeal) {
         TaskInfo info = tasks.get(taskId);
         if (info == null) {
             return TaskCancelResult.notFound(taskId);
@@ -36,7 +40,9 @@ final class WorkerTaskCancellation {
                 && !callback.transition(taskId, TaskState.CANCELLING)) {
             return TaskCancelResult.notCancellable(taskId, current.name());
         }
-        lifecycle.cancelNativeExecutor(info);
+        if (!lifecycle.cancelNativeExecutor(info, exactAdmissionSeal)) {
+            return TaskCancelResult.notCancellable(taskId, info.getState().name());
+        }
         // Terminal resource release does not reopen the exact admission identity.
         LOG.info("event=task_cancel_requested taskId={} queryId={}", taskId, info.queryId());
         return TaskCancelResult.cancelled();

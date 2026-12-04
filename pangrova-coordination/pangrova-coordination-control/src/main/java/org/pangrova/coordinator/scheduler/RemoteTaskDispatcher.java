@@ -42,7 +42,7 @@ import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
-import org.pangrova.execution.binding.TaskDispatchAuthority;
+import org.pangrova.execution.context.TaskDispatchAuthority;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.slf4j.Logger;
@@ -601,6 +601,13 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
 
     @Override
     public SchedulerCancelResult cancelTask(SubmitTaskRequest request, String workerHost, int httpPort) {
+        return cancelTask(request, workerHost, httpPort, WorkerTaskControlClient.CANCEL_TIMEOUT);
+    }
+
+    @Override
+    public SchedulerCancelResult cancelTask(SubmitTaskRequest request, String workerHost, int httpPort,
+            Duration timeout) {
+        org.pangrova.common.validation.Preconditions.requirePositiveDuration(timeout, "Cancellation timeout");
         if (!request.taskRequest().getAttempt().hasWorkerExecutionIdentity()) {
             return SchedulerCancelResult.failed("Issued task has no physical Worker execution identity", false);
         }
@@ -610,7 +617,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
             return SchedulerCancelResult.failed("Ambiguous current Worker admission domain", true);
         }
         var address = destinations.get(0);
-        return taskControlClient.cancelTask(seal, address.host(), address.port());
+        return taskControlClient.cancelTask(seal, address.host(), address.port(), timeout);
     }
 
     /** Sends an already journaled managed FILE preparation using the existing private mTLS transport. */

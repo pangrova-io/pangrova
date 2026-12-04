@@ -12,7 +12,7 @@ the default failure threshold.
 
 **Risk and recovery contract:** Active tasks and shuffle ownership may need recovery. The configured heartbeat timeout is 30 seconds by default; sweep delay and actual recovery time must be measured.
 
-[Repository qualification scenario](https://github.com/pangrova-io/pangrova/blob/main/engineering-records/operations/game-day/scenarios/gd-002-worker-crash-shuffle.md). It is a staging exercise, not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
+A staging exercise is not production qualification or a guarantee of recovery timing. Use only in an approved isolated environment; this runbook describes diagnosis and recovery, not instructions for introducing faults.
 
 ## Step 1: Confirm the failure
 

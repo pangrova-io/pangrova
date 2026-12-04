@@ -33,7 +33,7 @@ import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.task.TaskCancelRetrier;
-import org.pangrova.observability.sdk.tracing.QueryTracer;
+import org.pangrova.observability.tracing.QueryTracer;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.shuffle.api.ShuffleCleanupRecovery;
 import org.pangrova.shuffle.api.ShuffleLifecycleManager;
@@ -406,7 +406,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.workerManager(), deps.taskScheduler(), deps.cacheAffinityAssigner(),
                 deps.spillBudget() != null
                         ? deps.spillBudget() : new SpillBudget(0),
-                deps.embeddingModelRegistry(), deps.taskTracker()::placementLoad);
+                deps.embeddingModelRegistry(), deps.taskTracker()::placementLoad,
+                deps.taskTracker()::preparedWorkerGrants, deps.taskTracker()::retainsWorkerGrant);
     }
 
     private static DAGDispatchEngine createDagEngine(

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.scheduler;
 
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
 import org.pangrova.execution.task.DispatchResult;
@@ -75,12 +76,21 @@ public interface TaskDispatcher {
      * Cancels a running task on the specified worker.
      * Default implementation returns a FAILED result.
      *
-     * @param taskId     the task to cancel
+     * @param request    the exact issued task to cancel
      * @param workerHost the host of the worker running the task
      * @param httpPort   the HTTP port of the worker
      * @return structured cancel result with status, error detail, and retryability
      */
     default SchedulerCancelResult cancelTask(SubmitTaskRequest request, String workerHost, int httpPort) {
         return SchedulerCancelResult.failed("Cancel not supported by this dispatcher", false);
+    }
+
+    /**
+     * Requests the same exact admission seal with a caller-owned transport deadline.
+     * The default must not promise a bound that its transport cannot enforce.
+     */
+    default SchedulerCancelResult cancelTask(SubmitTaskRequest request, String workerHost, int httpPort,
+            Duration timeout) {
+        return SchedulerCancelResult.failed("Bounded cancellation not supported by this dispatcher", false);
     }
 }

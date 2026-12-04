@@ -30,8 +30,8 @@ enforced by CI.
   Name a class for the contract it implements or the resource it owns; Pangrova-owned
   types avoid `Adapter` and `Bridge` suffixes.
 - Name Pangrova-owned types and source files for the value, decision or resource
-  that they own. Do not end a name in `Binding`, `Wiring` or `Wireing`, including
-  nested types and the subject of a test or fixture. Prefer the actual domain
+  that they own. Do not end a name in `Binding`, `Wiring` or `Wireing` (including
+  their plural forms). This also applies to nested types and test or fixture subjects. Prefer the actual domain
   term (such as a selected snapshot, a write target or a dispatch authority);
   another catch-all suffix is not a fix. The CI domain-name gate permits only
   enumerated pre-existing protocol identities at the interoperability boundary.

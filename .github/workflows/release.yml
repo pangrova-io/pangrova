@@ -13,10 +13,31 @@ on:
 
 env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_tag || github.ref_name }}
+  RELEASE_CANDIDATE: ${{ github.event_name == 'workflow_dispatch' }}
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
 
 jobs:
+  release-version:
+    name: Validate tag and project version
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Verify release version policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          mode=()
+          if [[ "$RELEASE_CANDIDATE" == true ]]; then mode=(--candidate); fi
+          python3 deploy/release/package-release.py version-check --project . \
+            --tag "$RELEASE_TAG" "${mode[@]}"
+
   validation:
+    needs: release-version
     name: Validate release revision
     permissions:
       contents: read
@@ -151,7 +172,10 @@ jobs:
         env:
           CLASSIFIER: ${{ matrix.platform.classifier }}
         run: |
-          python3 deploy/release/package-release.py assemble --project . \
+          set -euo pipefail
+          mode=()
+          if [[ "$RELEASE_CANDIDATE" == true ]]; then mode=(--candidate); fi
+          python3 deploy/release/package-release.py assemble --project . "${mode[@]}" \
             --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --classifier "$CLASSIFIER" \
             --native-dir validated-native --bundle-dir validated-bundle \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" --output release-output
@@ -189,7 +213,10 @@ jobs:
 
       - name: Verify complete unique release asset set
         run: |
-          python3 deploy/release/package-release.py collect --project . \
+          set -euo pipefail
+          mode=()
+          if [[ "$RELEASE_CANDIDATE" == true ]]; then mode=(--candidate); fi
+          python3 deploy/release/package-release.py collect --project . "${mode[@]}" \
             --artifact-root artifacts --output release-assets \
             --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT"

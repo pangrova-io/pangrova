@@ -57,7 +57,8 @@ public final class IcebergTableHandleFactory {
         String schemaJson = SchemaParser.toJson(table.schema());
         String partitionSpecJson = PartitionSpecParser.toJson(table.spec());
         int formatVersion = extractFormatVersion(table);
-        Map<String, String> properties = table.properties();
+        Map<String, String> properties = new java.util.LinkedHashMap<>(table.properties());
+        properties.remove(IcebergTableHandle.RETAINED_READ_ONLY_PROPERTY);
 
         return new IcebergTableHandle(
                 schemaName,

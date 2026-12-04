@@ -521,6 +521,17 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('mvn -B -Pnative-runtime,full-regression verify', production)
         self.assertNotIn('continue-on-error', production)
 
+    def test_production_regression_stages_the_separate_shuffle_executable(self):
+        dockerfile = (ROOT / 'deploy/docker/Dockerfile').read_text()
+        self.assertIn('pangrova-shuffle/pangrova-shuffle-service,', dockerfile)
+        self.assertIn('shuffle_exec=(pangrova-shuffle/pangrova-shuffle-service/target/'
+                      'pangrova-shuffle-service-*-exec.jar)', dockerfile)
+        self.assertIn('cp "${shuffle_exec[0]}" /dist/shuffle/', dockerfile)
+        stage = (ROOT / '.pangrova/scripts/stage-production-regression-native.sh').read_text()
+        self.assertIn('docker cp "$native_container:/opt/pangrova/shuffle" "$native_stage/shuffle"', stage)
+        self.assertIn('${#shuffle_jars[@]} -eq 1', stage)
+        self.assertIn('lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar', stage)
+
     def test_production_cache_uses_the_canonical_dependency_stage_and_trusted_writer(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()
         image = workflow.split('  production-image:\n', 1)[1].split('  production-regression:', 1)[0]
@@ -553,6 +564,21 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn("needs.linux-native.result == 'success'", regression)
         self.assertNotIn('needs.native-sanitizers', regression)
         self.assertIn("'native-build', 'native-sanitizers'", jobs['validation'])
+
+    def test_failed_daily_java_reports_are_retained_without_weakening_gate(self):
+        workflow = (WORKFLOWS / 'ci.yml').read_text()
+        java = workflow.split('  java-build:\n', 1)[1].split('  production-image:', 1)[0]
+        daily, report = java.split('      - name: Retain failed daily Java test reports\n', 1)
+        self.assertIn('id: daily-tests', daily)
+        self.assertIn("mvn -B verify -Pnative-runtime -pl '!pangrova-native-bundle'", daily)
+        self.assertNotIn('continue-on-error:', daily)
+        report = report.split('      - name: Retain same-source CLI', 1)[0]
+        self.assertIn("if: failure() && steps.daily-tests.outcome == 'failure'", report)
+        self.assertIn('actions/upload-artifact@v7', report)
+        self.assertIn('java-daily-failure-jdk-${{ matrix.java }}-attempt-${{ github.run_attempt }}', report)
+        self.assertIn("path: '**/target/surefire-reports/'", report)
+        self.assertIn('if-no-files-found: warn', report)
+        self.assertIn('retention-days: 7', report)
 
     def test_local_file_acceptance_runs_in_its_own_native_process(self):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
@@ -589,6 +615,7 @@ class PythonScopeTest(unittest.TestCase):
             'docs/getting-started/clients/python.md',
             'docs/getting-started/clients/python-training.md',
             '.pangrova/scripts/test-python-sdk.sh',
+            '.pangrova/scripts/run_python_sdk_contracts.py',
             '.github/workflows/ci.yml',
             'pangrova-protocol/src/main/java/example/QueryStatus.java',
             'pangrova-server/pangrova-server-coordinator/src/main/java/example/Query.java',
@@ -971,6 +998,10 @@ class RuntimeScopeTest(unittest.TestCase):
                  'pangrova-worker/src/test/resources/docs/fixture.md',
                  'pangrova-client/pangrova-client-cli/pom.xml',
                  '.pangrova/scripts/proto-descriptors/canonical-v2.descriptor',
+                 '.pangrova/scripts/proto-descriptors/canonical-v2.semantic.txt',
+                 '.pangrova/scripts/ProtoDescriptorManifest.java',
+                 '.pangrova/scripts/proto-descriptor-diff.sh',
+                 '.pangrova/scripts/tests/proto-descriptor-semantic-test.sh',
                  '.pangrova/scripts/stage-production-regression-native.sh',
                  '.pangrova/scripts/macos-native-stage.sh',
                  '.pangrova/scripts/verify-iceberg-release.sh',
@@ -1016,7 +1047,12 @@ class WorkflowPolicyTest(unittest.TestCase):
         release = (ROOT / '.github/workflows/release.yml').read_text()
         self.assertIn('workflow_call:', self.workflow)
         self.assertIn('uses: ./.github/workflows/ci.yml', release)
+        preflight = release.split('  release-version:\n', 1)[1].split('  validation:\n', 1)[0]
+        validation = release.split('  validation:\n', 1)[1].split('  native-build:\n', 1)[0]
+        self.assertIn('package-release.py version-check', preflight)
+        self.assertIn('needs: release-version', validation)
         self.assertIn('needs: [native-build, validation]', release)
+        self.assertEqual(3, release.count('mode=(--candidate)'))
         self.assertIn('name: release-dist-', release)
         self.assertIn('package-release.py collect', release)
         publish = release.split('  publish:\n', 1)[1]

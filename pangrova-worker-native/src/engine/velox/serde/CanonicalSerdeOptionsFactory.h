@@ -14,9 +14,9 @@ namespace pangrova::velox {
 class CanonicalSerdeOptionsFactory final
     : public facebook::velox::VectorSerdeOptionsFactory {
  public:
-  using SchemaBindings = std::unordered_map<std::string, substrait::NamedStruct>;
+  using NodeSchemas = std::unordered_map<std::string, substrait::NamedStruct>;
 
-  CanonicalSerdeOptionsFactory(SchemaBindings schemas, int64_t maximumBytes);
+  CanonicalSerdeOptionsFactory(NodeSchemas schemas, int64_t maximumBytes);
 
   std::unique_ptr<facebook::velox::VectorSerde::Options> create(
       const std::string& kind, const std::string& planNodeId) const override;
@@ -25,7 +25,7 @@ class CanonicalSerdeOptionsFactory final
   using OwnedSchemas = std::unordered_map<
       std::string, std::shared_ptr<const substrait::NamedStruct>>;
 
-  static OwnedSchemas admitSchemas(SchemaBindings schemas, int64_t maximumBytes);
+  static OwnedSchemas admitSchemas(NodeSchemas schemas, int64_t maximumBytes);
 
   const OwnedSchemas schemas_;
   const int64_t maximum_bytes_;

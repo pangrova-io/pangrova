@@ -34,9 +34,15 @@ class JdbcWriteCommitJournalInitializationTest extends ContainerTestBase {
         var journal = new JdbcWriteCommitJournal(source);
         assertThat(journal.getEntry("absent")).isEmpty();
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("ALTER TABLE write_commit_journal DROP COLUMN principal");
+            // Rename only the isolated fixture column; preserve the canonical dependent view.
+            // The journal must still reject the missing required canonical column.
+            statement.execute("ALTER TABLE write_commit_journal RENAME COLUMN principal TO fixture_principal");
         }
         assertThatThrownBy(() -> new JdbcWriteCommitJournal(source))
-                .isInstanceOf(JournalWriteException.class).hasMessageContaining("canonical schema");
+                .isInstanceOfSatisfying(JournalWriteException.class, failure -> {
+                    assertThat(failure).hasMessageContaining("canonical schema");
+                    assertThat(failure.admissionOutcome())
+                            .isEqualTo(JournalAdmissionOutcome.REJECTED_BEFORE_TRANSFER);
+                });
     }
 }

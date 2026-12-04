@@ -1,5 +1,9 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
+import javax.sql.DataSource;
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
+import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import org.junit.jupiter.api.Test;
@@ -41,7 +45,11 @@ import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStor
 class StageImportAbortAuthorityPostgresTest {
     @Test
     void exactRetiredPrewriteConflictCanAbortWithoutFabricatingARedoIntent() throws Exception {
-        var db = MigratedPostgres.create();
+        exactRetiredPrewriteConflictCanAbortWithoutFabricatingARedoIntent(MigratedPostgres.create());
+    }
+
+    // The same positive contract can be qualified against an independently migrated PostgreSQL test host.
+    void exactRetiredPrewriteConflictCanAbortWithoutFabricatingARedoIntent(DataSource db) throws Exception {
         UUID id = UUID.randomUUID();
         var source = new StageImportManifest.Source("file.bin", "v1", "opaque", 5);
         var manifest = new StageImportManifest(id, "tenant", "alice", "stage-import:" + id, UUID.randomUUID(),
@@ -101,9 +109,11 @@ class StageImportAbortAuthorityPostgresTest {
                     new QueryTerminalOutcome(ResultDisposition.NONE,
                             new QueryFailure("DML-0002", "USER_ERROR", "destination advanced"), null)), child);
         }
-        var authority = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
-                null, null, null, null, null, null, null), db, new CatalogRegistry(memoryTableStores(), null),
+        var current = new StageImportCurrentAuthority(new StageImportCurrentAuthority.Dependencies(
+                null, null, null, null, null, null, null), new JdbcStageImportBaseReader(db),
+                new CatalogRegistry(memoryTableStores(), null),
                 manifest.backendSha256(), StagePublicationMode.GOVERNED_CONTENT);
+        var authority = new JdbcStageImportAuthority(current);
         var actor = new UserIdentity("alice", Set.of(), Map.of("tenant_id", "tenant"), Instant.EPOCH);
         try (var c = db.getConnection()) {
             c.setAutoCommit(false);
@@ -115,6 +125,8 @@ class StageImportAbortAuthorityPostgresTest {
         try (var c = db.getConnection()) {
             c.setAutoCommit(false);
             authority.requireAborted(c, state, actor);
+            assertThat(c.isClosed()).isFalse();
+            assertThat(c.getAutoCommit()).isFalse();
             c.commit();
         }
         // The real receipt trigger itself forbids fabricating a pending record without its journal owner.

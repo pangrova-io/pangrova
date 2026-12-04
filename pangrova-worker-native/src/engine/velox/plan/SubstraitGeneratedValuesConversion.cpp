@@ -40,7 +40,7 @@
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
 #include "engine/velox/runtime/TableFunctionRegistry.h"
 
-#include "capabilities/capability/LogicalTypeContract.h"
+#include "capabilities/capability/EmbeddingVectorContract.h"
 
 namespace pangrova::velox {
 

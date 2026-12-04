@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = {'.java', '.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.hh', '.hxx', '.rs', '.py', '.proto'}
-GENERIC = re.compile(r'(?:binding|wir(?:e)?ing)(?:(?:integration|property|smoke|unit|e2e|regression)?tests?|fixtures?)?$',
+GENERIC = re.compile(r'(?:bindings?|wir(?:e)?ings?)(?:(?:integration|property|smoke|unit|e2e|regression)?tests?|fixtures?)?$',
                      re.IGNORECASE)
 V2 = 'pangrova-protocol/src/main/proto/pangrova/protocol/v2/'
 EXECUTION = V2 + 'execution_binding.proto'

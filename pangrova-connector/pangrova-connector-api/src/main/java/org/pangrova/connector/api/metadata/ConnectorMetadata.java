@@ -431,6 +431,16 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Trusted metadata-only Dataset qualification may require a different retained owner authority.
+     * This SPI does not admit a public read, publication, dispatch or physical reclamation.
+     * Ordinary connectors preserve their existing incarnation-fenced retention behavior.
+     */
+    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+            getRetainedSnapshotQualificationPinProvider(ConnectorSession session) {
+        return getRetainedSnapshotPinProvider(session);
+    }
+
+    /**
      * Returns the clustering capability for this connector.
      *
      * <p>Connectors that support data recluster (Iceberg RewriteDataFiles,

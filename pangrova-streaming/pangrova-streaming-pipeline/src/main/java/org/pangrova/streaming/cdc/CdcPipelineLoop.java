@@ -38,7 +38,7 @@ import java.util.Map;
  * <p>Each caller owns the executor used to run the loop.
  * The loop integrates with {@link CdcQuotaEnforcer} for backpressure,
  * {@link org.pangrova.streaming.watermark.WatermarkTracker} for restoring existing watermark state,
- * and {@link org.pangrova.streaming.maintenance.MaintenanceScheduler} for compaction scheduling.</p>
+ * and {@link CdcWriteCompletionListener} for write-completion notification.</p>
  *
  * <p>Concurrency strategy: the {@code running} flag is volatile for cross-thread visibility
  * (stop() called from scheduler thread, run() executes on pipeline thread).
@@ -319,7 +319,7 @@ public final class CdcPipelineLoop implements Runnable {
                 0,
                 0,
                 Instant.now());
-            deps.maintenanceScheduler().onWriteComplete(config.targetTable(), maintenanceResult);
+            deps.writeCompletionListener().onWriteComplete(config.targetTable(), maintenanceResult);
         } finally {
             deps.quotaEnforcer().onWriteComplete(estimatedBytes);
         }
