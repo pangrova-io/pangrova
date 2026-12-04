@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 use arrow_array::{ffi, Array, Int64Array, RecordBatch, StructArray};
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::{ffi::FFI_ArrowSchema, DataType, Field, Schema};
-use pangrova_lance_schema_fence::{fingerprint, import_c_schema};
+use crate::physical_schema_identity::{fingerprint, import_c_schema};
 use sha2::{Digest, Sha256};
 
 use crate::semantic_schema_v3::SemanticSchemaIdentityV3;
@@ -207,4 +207,15 @@ fn semantic_schema_identity_freezes_nested_metadata_and_modern_types() {
         hex_digest(identity.digest()),
         "ff5eaba898366115734f6f325d49a43e4529de9dceaae2de4527568c11a40725"
     );
+}
+
+
+#[test]
+fn current_official_arrow_has_the_original_persisted_v1_schema_identities() {
+    use crate::schema_identity_corpus::{corpus, EXPECTED_SHA256};
+    for ((name, schema), (expected_name, expected)) in corpus().into_iter().zip(EXPECTED_SHA256) {
+        assert_eq!(name, expected_name);
+        let actual = crate::physical_schema_identity::try_fingerprint(&schema).unwrap();
+        assert_eq!(hex_digest(actual), expected, "{name}");
+    }
 }

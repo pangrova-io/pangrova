@@ -4,7 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 use arrow_array::{ffi, Array, Int64Array, RecordBatch, StructArray};
 use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions};
 use arrow_schema::{ffi::FFI_ArrowSchema, DataType, Field, Schema};
-use pangrova_lance_schema_fence::{fingerprint, import_c_schema};
+use crate::physical_schema_identity::{fingerprint, import_c_schema};
 use sha2::{Digest, Sha256};
 
 use crate::semantic_schema::SemanticSchemaIdentity;

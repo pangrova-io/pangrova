@@ -73,6 +73,12 @@ mod row_visibility;
 #[path = "../../../src/modern/schema_projection.rs"]
 mod schema_projection;
 
+#[cfg(any(feature = "catalog", feature = "arrow-fence"))]
+#[path = "../../../src/physical_schema_identity.rs"]
+mod physical_schema_identity;
+#[cfg(all(test, feature = "arrow-fence"))]
+#[path = "../../../schema-fence/src/corpus.rs"]
+mod schema_identity_corpus;
 #[cfg(all(test, feature = "arrow-fence"))]
 mod arrow_fence_v3_tests;
 #[cfg(feature = "snapshot-reader")]

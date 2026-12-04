@@ -17,7 +17,7 @@ fn membership() -> AcceptedManifest {
     let schema = Schema::new(vec![Field::new("id", DataType::Int64, false)]);
     let c_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(&schema).unwrap();
     let legacy = unsafe {
-        pangrova_lance_schema_fence::import_c_schema(std::ptr::from_ref(&c_schema).cast())
+        crate::physical_schema_identity::import_c_schema(std::ptr::from_ref(&c_schema).cast())
     }
     .unwrap();
     AcceptedManifest {
@@ -26,7 +26,7 @@ fn membership() -> AcceptedManifest {
         membership_id: "a".repeat(64),
         size: 1,
         digest: [0; 32],
-        schema_digest: pangrova_lance_schema_fence::fingerprint(&legacy),
+        schema_digest: crate::physical_schema_identity::fingerprint(&legacy),
         storage_version: None,
         naming: ManifestNamingScheme::V2,
     }

@@ -469,10 +469,10 @@ async fn read_accepted_manifest(
     crate::blob_contract::require_managed_dataset_schema(&schema).map_err(Error::invalid_input)?;
     let c_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(&schema)?;
     let legacy = unsafe {
-        pangrova_lance_schema_fence::import_c_schema(std::ptr::from_ref(&c_schema).cast())
+        crate::physical_schema_identity::import_c_schema(std::ptr::from_ref(&c_schema).cast())
     }
     .map_err(|error| Error::invalid_input(error.to_string()))?;
-    if pangrova_lance_schema_fence::try_fingerprint(&legacy)
+    if crate::physical_schema_identity::try_fingerprint(&legacy)
         .map_err(|error| Error::invalid_input(error.to_string()))?
         != resolver.accepted.schema_digest
     {

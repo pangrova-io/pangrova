@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
       - 'pangrova-protocol/src/main/proto-imports/**'
       - '.pangrova/scripts/proto-descriptors/**'
@@ -16,6 +17,7 @@ on:
     branches: [main, develop]
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
       - 'pangrova-protocol/src/main/proto-imports/**'
       - '.pangrova/scripts/proto-descriptors/**'
@@ -128,6 +130,9 @@ jobs:
           export CARGO_TARGET_DIR="$work/target"
           host="$(rustc -vV | sed -n 's/^host: //p')"
           test -n "$host"
+          cargo metadata --locked --format-version 1 --filter-platform "$host" \
+            --manifest-path "$fixture/Cargo.toml" --no-default-features --features managed-dataset-abi \
+            | python3 pangrova-worker-native/bin/lance-ffi-provenance.py verify-official-resolution --root .
           cargo build --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
             --no-default-features --features managed-dataset-abi --lib
           cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \

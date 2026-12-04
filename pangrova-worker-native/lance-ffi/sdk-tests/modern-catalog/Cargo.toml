@@ -9,7 +9,7 @@ description = "Independent exact modern Lance 15 catalog authority and Object St
 default = ["transport"]
 transport = ["dep:object_store", "dep:bytes", "dep:futures", "dep:tokio", "dep:uuid"]
 # Small standalone Arrow/C Data gate; no Lance engine or provider transport.
-arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:pangrova-lance-schema-fence", "dep:sha2"]
+arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:flatbuffers", "dep:sha2"]
 # The modern read core must also build without cfg(test), fixture authority,
 # the fixture writer, or the native callback fixture.
 snapshot-reader = ["catalog", "arrow-fence", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
@@ -28,7 +28,7 @@ native-read-abi = ["snapshot-reader", "dep:reqwest", "dep:prost", "dep:prost-bui
 # Existing ordinary managed Dataset API, distinct from retained selected reads.
 managed-dataset-abi = ["native-read-abi", "dep:lance"]
 transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
-catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:pangrova-lance-schema-fence", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
+catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:flatbuffers", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
 
 [dependencies]
 object_store = { version = "=0.14.2", features = ["aws"], optional = true }
@@ -50,7 +50,7 @@ arrow-ipc = { version = "=59.3.3", optional = true }
 arrow-select = { version = "=59.3.3", optional = true }
 arrow-data = { version = "=59.3.3", optional = true }
 roaring = { version = "=0.11.5", optional = true }
-pangrova-lance-schema-fence = { path = "../../schema-fence", optional = true }
+flatbuffers = { version = "=25.12.19", default-features = false, optional = true }
 sha2 = { version = "=0.10.9", optional = true }
 async-trait = { version = "0.1", optional = true }
 url = { version = "=2.5.9", optional = true }

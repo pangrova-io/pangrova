@@ -300,15 +300,12 @@ pub unsafe extern "C" fn lance_ffi_schema_fingerprint(
         if schema.is_null() || out_sha256.is_null() || out_len != 32 {
             return Err("Schema and 32-byte fingerprint output are required".into());
         }
-        // Both imports borrow the exact Arrow C schema, never its array
-        // buffers or its release callback. The original ordinary managed
-        // schema policy remains in force; no V3 or Blob admission here.
+        // Parse the borrowed C schema once with the actual official Arrow
+        // runtime; the fixed V1 byte codec does not need another SDK.
         let current = arrow_schema::Schema::try_from(unsafe { &*schema })
             .map_err(|error| error.to_string())?;
         crate::blob_contract::require_managed_dataset_schema(&current)?;
-        let historical = unsafe { pangrova_lance_schema_fence::import_c_schema(schema.cast()) }
-            .map_err(|error| error.to_string())?;
-        let fingerprint = pangrova_lance_schema_fence::try_fingerprint(&historical)
+        let fingerprint = crate::physical_schema_identity::try_fingerprint(&current)
             .map_err(|error| error.to_string())?;
         unsafe { ptr::copy_nonoverlapping(fingerprint.as_ptr(), out_sha256, fingerprint.len()); }
         Ok(0)

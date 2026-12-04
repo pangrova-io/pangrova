@@ -63,9 +63,13 @@ fi
 df -h "$work"
 # Build the private reader, ordinary staged writer and schema project as a
 # normal library without test-only authority, before the real SDK corpus.
+official_features=snapshot-reader,staged-writer,schema-project,ordinary-append,ordinary-row-delete,native-read-abi
+cargo metadata --locked --format-version 1 --filter-platform "$host" \
+  --manifest-path "$fixture/Cargo.toml" --no-default-features --features "$official_features" \
+  | python3 "$sdk_tests/../../bin/lance-ffi-provenance.py" verify-official-resolution --root "$sdk_tests/../../.."
 cargo build --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \
-  --no-default-features --features snapshot-reader,staged-writer,schema-project,ordinary-append,ordinary-row-delete,native-read-abi --lib
+  --no-default-features --features "$official_features" --lib
 export PANGROVA_LANCE_MODERN_READ_ABI_FIXTURE_ROOT="$work/modern-read-abi"
 cargo test --locked --jobs 1 --target "$host" \
   --manifest-path "$fixture/Cargo.toml" \

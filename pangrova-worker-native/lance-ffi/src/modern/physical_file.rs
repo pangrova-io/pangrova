@@ -38,11 +38,11 @@ pub(crate) const METADATA_BUDGET: u64 = 64 * 1024 * 1024;
 pub(crate) fn legacy_digest(schema: &ArrowSchema) -> Result<[u8; 32]> {
     crate::blob_contract::require_physical_file_schema(schema).map_err(Error::invalid_input)?;
     let c_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(schema)?;
-    let old = unsafe {
-        pangrova_lance_schema_fence::import_c_schema(std::ptr::from_ref(&c_schema).cast())
+    let normalized = unsafe {
+        crate::physical_schema_identity::import_c_schema(std::ptr::from_ref(&c_schema).cast())
     }
     .map_err(|error| Error::invalid_input(error.to_string()))?;
-    pangrova_lance_schema_fence::try_fingerprint(&old)
+    crate::physical_schema_identity::try_fingerprint(&normalized)
         .map_err(|error| Error::invalid_input(error.to_string()))
 }
 
