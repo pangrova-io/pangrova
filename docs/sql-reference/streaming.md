@@ -74,11 +74,13 @@ alone never completes a range. A completed range with no decoded rows still
 finishes its original connector INSERT or MERGE sink and publishes a real
 fingerprint-bearing catalog commit before acknowledging offsets. No
 processing time or event counts are inferred from invisible offsets.
-MAINTENANCE records the actual range observation with the original write
-intent and compact commit receipt. This retains exact source format,
-record/control/row counts and observed source times through recovery.
-COMBINED Worker receipts currently retain offsets without event-time
-observations; missing event time remains unknown, not the processing clock.
+In COMBINED mode, each successful Worker reports the counts of consumed records,
+control records, decoded envelopes and missing event times for each staged range.
+It also reports the earliest and latest source event times when available.
+The Coordinator validates these observations against the issued task and its
+source ranges before publication. Both COMBINED and MAINTENANCE retain the
+range observations in the write intent and compact commit receipt. An event
+with no source time keeps its timestamp unknown.
 Both roles recover offsets from the exact committed journal receipt under the
 current stream checkpoint. A missing prior interval blocks advancement; replay
 of an already acknowledged receipt is idempotent.
