@@ -6,6 +6,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
@@ -20,6 +21,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.HadoopTestGuard;
+import org.pangrova.connector.iceberg.IcebergMaintenanceProcedures;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -43,8 +45,10 @@ class IcebergCompactionSortOrderTest {
         HadoopTestGuard.assumeHadoopCompatible();
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             catalog.createNamespace(Namespace.of("sort"));
+            Path output = warehouse.resolve("sorted-data");
             var table = catalog.createTable(TableIdentifier.of("sort", "compact"),
-                    SCHEMA, PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+                    SCHEMA, PartitionSpec.unpartitioned(), Map.of("format-version", "2",
+                            TableProperties.WRITE_DATA_LOCATION, output.toString()));
             table.replaceSortOrder().asc(Expressions.truncate("key", 1), NullOrder.NULLS_FIRST)
                     .desc("id", NullOrder.NULLS_LAST).commit();
             append(table, 1, "aa");
@@ -55,14 +59,17 @@ class IcebergCompactionSortOrderTest {
             append(table, 6, "ac");
             long before = table.currentSnapshot().snapshotId();
 
-            var summary = IcebergCompactionExecutor.compact(table);
+            var summary = new IcebergMaintenanceProcedures(catalog)
+                    .execute("compact", Map.of("arg0", "sort.compact")).get(0);
             table.refresh();
-            assertThat(summary.filesCompacted()).isEqualTo(6);
-            assertThat(summary.filesProduced()).isOne();
+            assertThat(summary.getLong("files_compacted")).isEqualTo(6);
+            assertThat(summary.getLong("files_produced")).isOne();
             assertThat(table.currentSnapshot().parentId()).isEqualTo(before);
             List<Long> order = new ArrayList<>();
             try (var tasks = table.newScan().planFiles()) {
                 for (var task : tasks) {
+                    var path = new org.apache.hadoop.fs.Path(task.file().location());
+                    assertThat(Path.of(path.toUri().getPath()).getParent()).isEqualTo(output);
                     try (CloseableIterable<Record> rows = Parquet.read(table.io().newInputFile(task.file().location()))
                             .project(table.schema())
                             .createReaderFunc(fileSchema ->

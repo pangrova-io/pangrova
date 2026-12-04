@@ -98,7 +98,10 @@ Puffin object, only the byte range for that input file is read. This path does
 not buffer all surviving rows in the rewrite group. If a table has evolved
 its partition specification, files from different specifications are streamed
 separately and written under their original partition specification. Output
-uses the Iceberg table's Parquet writer properties.
+uses the Iceberg table's Parquet writer properties. Ordinary COMPACT allocates
+replacement files through the table's Iceberg location provider, which applies
+the configured data location (`write.data.path`) and the output file's partition
+specification.
 The Iceberg table property
 `write.target-file-size-bytes` (default 512 MiB) sets the target for both
 file selection and output rolling; it is not a hard Parquet file-size limit.

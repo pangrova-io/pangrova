@@ -46,9 +46,11 @@ class IcebergCompactionEvolutionTest {
         HadoopTestGuard.assumeHadoopCompatible();
         try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             catalog.createNamespace(Namespace.of("evolution"));
+            Path output = warehouse.resolve("compacted-data");
             var table = catalog.createTable(TableIdentifier.of("evolution", "compact"),
                     SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("region").build(),
                     Map.of("format-version", "2",
+                            TableProperties.WRITE_DATA_LOCATION, output.toString(),
                             TableProperties.PARQUET_COMPRESSION, "uncompressed",
                             TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES, "32768",
                             TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, Long.toString(TARGET)));
@@ -70,6 +72,9 @@ class IcebergCompactionEvolutionTest {
             List<DataFile> compacted = new ArrayList<>();
             try (var tasks = table.newScan().planFiles()) {
                 for (var task : tasks) {
+                    var file = new org.apache.hadoop.fs.Path(task.file().location());
+                    var partition = task.spec().partitionToPath(task.file().partition());
+                    assertThat(Path.of(file.toUri().getPath()).getParent()).isEqualTo(output.resolve(partition));
                     if (task.file().specId() == previousSpec) compacted.add(task.file());
                 }
             }
@@ -101,6 +106,31 @@ class IcebergCompactionEvolutionTest {
             assertThat(count).isEqualTo(ROWS + 2);
             try (var tasks = table.newScan().useSnapshot(before).planFiles()) {
                 assertThat(tasks).hasSize(2);
+            }
+        }
+    }
+
+    @Test
+    void admittedRunKeepsItsOriginalTableDataRoot() throws IOException {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("private_stage"));
+            var table = catalog.createTable(TableIdentifier.of("private_stage", "compact"), SCHEMA,
+                    PartitionSpec.unpartitioned(), Map.of("format-version", "2",
+                            TableProperties.WRITE_DATA_LOCATION, warehouse.resolve("ordinary-data").toString()));
+            for (int i = 0; i < 5; i++) append(table, "test", i, 1);
+            var run = UUID.randomUUID();
+            var result = IcebergCompactionExecutor.compact(table, run);
+            assertThat(result.filesCompacted()).isEqualTo(5);
+            assertThat(result.filesProduced()).isOne();
+            table.refresh();
+            assertThat(table.currentSnapshot().summary().get(IcebergCompactionExecutor.COMPACTION_RUN))
+                    .isEqualTo(run.toString());
+            try (var tasks = table.newScan().planFiles()) {
+                assertThat(tasks).singleElement().satisfies(task -> {
+                    var file = new org.apache.hadoop.fs.Path(task.file().location());
+                    assertThat(file.getParent()).isEqualTo(new org.apache.hadoop.fs.Path(table.location(), "data"));
+                });
             }
         }
     }

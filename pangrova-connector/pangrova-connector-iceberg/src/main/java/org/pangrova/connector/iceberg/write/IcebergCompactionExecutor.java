@@ -101,7 +101,7 @@ public final class IcebergCompactionExecutor {
                 arrange.accept(rows);
                 FileScanTask sample = group.get(0);
                 writeDataFiles(table, table.schema(), sample.spec(), sample.file().partition(), rows,
-                        DEFAULT_TARGET_FILE_SIZE_BYTES, order, "recluster-" + attemptId + "-")
+                        DEFAULT_TARGET_FILE_SIZE_BYTES, order, table.location() + "/data/recluster-" + attemptId + "-")
                         .forEach(file -> fragments.add(ContentFileParser.toJson(file, table.spec())));
             }
         }
@@ -226,7 +226,7 @@ public final class IcebergCompactionExecutor {
      * @return summary with file counts and bytes rewritten
      */
     public static CompactionSummary compact(Table table) {
-        return compactAtCurrentHead(table, null, null);
+        return compactAtCurrentHead(table, null, null, null);
     }
 
     /**
@@ -244,17 +244,18 @@ public final class IcebergCompactionExecutor {
         return compact(table, targetFileSizeBytes, null);
     }
 
-    /** Uses the immutable input table's configured target for an admitted run. */
+    /** Stages an admitted candidate inside its original receipt owner's table root. */
     public static CompactionSummary compact(Table table, UUID runId) {
-        return compactAtCurrentHead(table, null, runId);
+        return compactAtCurrentHead(table, null, runId, table.location() + "/data/");
     }
 
     /** Records the original admitted maintenance run in the SDK's REPLACE snapshot when supplied. */
     public static CompactionSummary compact(Table table, long targetFileSizeBytes, UUID runId) {
-        return compactAtCurrentHead(table, targetFileSizeBytes, runId);
+        return compactAtCurrentHead(table, targetFileSizeBytes, runId, null);
     }
 
-    private static CompactionSummary compactAtCurrentHead(Table table, Long requestedTarget, UUID runId) {
+    private static CompactionSummary compactAtCurrentHead(Table table, Long requestedTarget, UUID runId,
+            String stagedPathPrefix) {
         table.refresh();
         long targetFileSizeBytes = requestedTarget == null ? configuredTarget(table) : requestedTarget;
         if (targetFileSizeBytes <= 0) {
@@ -277,13 +278,13 @@ public final class IcebergCompactionExecutor {
                 boolean mergeable = isMergeableGroup(table, group);
                 if (mergeable) {
                     rewriteGroup(table, group.fileScanTasks(), targetFileSizeBytes,
-                            oldDataFiles, oldDeleteFiles, newDataFiles);
+                            oldDataFiles, oldDeleteFiles, newDataFiles, stagedPathPrefix);
                 } else {
                     // Mixed partition specs cannot share one output file without the
                     // per-row PartitionKey rewrite; stream each original-spec file separately.
                     for (FileScanTask task : group.fileScanTasks()) {
                         rewriteGroup(table, List.of(task), targetFileSizeBytes,
-                                oldDataFiles, oldDeleteFiles, newDataFiles);
+                                oldDataFiles, oldDeleteFiles, newDataFiles, stagedPathPrefix);
                     }
                 }
                 for (FileScanTask task : group.fileScanTasks()) {
@@ -363,9 +364,10 @@ public final class IcebergCompactionExecutor {
                                      long targetFileSizeBytes,
                                      Set<DataFile> oldDataFiles,
                                      Set<DeleteFile> oldDeleteFiles,
-                                     Set<DataFile> newDataFiles) {
+                                     Set<DataFile> newDataFiles, String stagedPathPrefix) {
         if (isStreamingGroup(table, tasks)) {
-            rewriteStreamingGroup(table, tasks, targetFileSizeBytes, oldDataFiles, oldDeleteFiles, newDataFiles);
+            rewriteStreamingGroup(table, tasks, targetFileSizeBytes, oldDataFiles, oldDeleteFiles, newDataFiles,
+                    stagedPathPrefix);
             return;
         }
         Schema schema = table.schema();
@@ -384,7 +386,7 @@ public final class IcebergCompactionExecutor {
         sortBySortOrder(rows, order, schema);
         FileScanTask sample = tasks.get(0);
         newDataFiles.addAll(writeDataFiles(table, schema, sample.spec(),
-                sample.file().partition(), rows, targetFileSizeBytes, order, ""));
+                sample.file().partition(), rows, targetFileSizeBytes, order, stagedPathPrefix));
     }
 
     /** Full-file unsorted Parquet groups need no row buffering, including when they have position deletes. */
@@ -396,11 +398,12 @@ public final class IcebergCompactionExecutor {
 
     /** Keeps one rolling SDK writer and no whole-group row list. The existing REPLACE decision is unchanged. */
     private static void rewriteStreamingGroup(Table table, List<FileScanTask> tasks, long targetFileSizeBytes,
-            Set<DataFile> oldDataFiles, Set<DeleteFile> oldDeleteFiles, Set<DataFile> newDataFiles) {
+            Set<DataFile> oldDataFiles, Set<DeleteFile> oldDeleteFiles, Set<DataFile> newDataFiles,
+            String stagedPathPrefix) {
         var sample = tasks.get(0);
         var schema = table.schema();
         try (var output = new IcebergRollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
-                targetFileSizeBytes, SortOrder.unsorted(), "")) {
+                targetFileSizeBytes, SortOrder.unsorted(), stagedPathPrefix)) {
             for (var task : tasks) {
                 rejectEqualityDeletes(task);
                 long rows = scanSurvivingRows(table, schema, task, deletedPositions(table, task),
@@ -533,9 +536,9 @@ public final class IcebergCompactionExecutor {
     private static List<DataFile> writeDataFiles(
             Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, List<Record> rows,
-            long targetFileSizeBytes, SortOrder order, String filePrefix) {
+            long targetFileSizeBytes, SortOrder order, String stagedPathPrefix) {
         try (var output = new IcebergRollingDataFiles(table, schema, spec, partition, targetFileSizeBytes, order,
-                filePrefix)) {
+                stagedPathPrefix)) {
             for (Record row : rows) {
                 output.write(row);
             }

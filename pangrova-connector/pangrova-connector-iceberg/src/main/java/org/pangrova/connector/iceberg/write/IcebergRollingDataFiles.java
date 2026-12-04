@@ -25,7 +25,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     private final org.apache.iceberg.StructLike partition;
     private final long targetBytes;
     private final SortOrder order;
-    private final String filePrefix;
+    private final String stagedPathPrefix;
     private final int maxFiles;
     private final long maxBytes;
     private final Runnable beforeIo;
@@ -34,13 +34,13 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     private DataWriter<Record> current;
 
     IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
-            org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String filePrefix) {
-        this(table, schema, spec, partition, targetBytes, order, filePrefix,
+            org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix) {
+        this(table, schema, spec, partition, targetBytes, order, stagedPathPrefix,
                 Integer.MAX_VALUE, Long.MAX_VALUE, () -> {});
     }
 
     IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
-            org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String filePrefix,
+            org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix,
             int maxFiles, long maxBytes, Runnable beforeIo) {
         this.table = table;
         this.schema = schema;
@@ -48,7 +48,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
         this.partition = partition;
         this.targetBytes = targetBytes;
         this.order = order;
-        this.filePrefix = filePrefix;
+        this.stagedPathPrefix = stagedPathPrefix;
         this.maxFiles = maxFiles;
         this.maxBytes = maxBytes;
         this.beforeIo = beforeIo;
@@ -61,7 +61,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
                     throw new IllegalStateException("Iceberg compaction exceeds its admitted stage output");
                 }
                 beforeIo.run();
-                current = newWriter(table, schema, spec, partition, order, filePrefix);
+                current = newWriter(table, schema, spec, partition, order, stagedPathPrefix);
             }
             current.write(row);
             if (current.length() >= targetBytes) {
@@ -104,9 +104,12 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     }
 
     private static DataWriter<Record> newWriter(Table table, Schema schema,
-            PartitionSpec spec, org.apache.iceberg.StructLike partition, SortOrder order, String filePrefix)
+            PartitionSpec spec, org.apache.iceberg.StructLike partition, SortOrder order, String stagedPathPrefix)
             throws IOException {
-        String path = table.location() + "/data/" + filePrefix + UUID.randomUUID() + ".parquet";
+        String name = UUID.randomUUID() + ".parquet";
+        String path = stagedPathPrefix == null
+                ? table.locationProvider().newDataLocation(spec, partition, name)
+                : stagedPathPrefix + name;
         OutputFile outputFile = table.io().newOutputFile(path);
         return Parquet.writeData(outputFile)
                 .forTable(table)
