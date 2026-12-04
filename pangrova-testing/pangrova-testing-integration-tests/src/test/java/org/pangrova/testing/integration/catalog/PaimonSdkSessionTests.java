@@ -261,7 +261,7 @@ final class PaimonSdkSessionTests {
         assertThat(currentRevision(db, root.tableUuid())).isEqualTo(publicationRevision);
         assertThat(objects.puts()).isEqualTo(beforeReplayPuts);
         assertThat(objects.ranges()).isEqualTo(beforeReplayReads);
-        inspectCompaction(db, declaration, retained, objects, seed);
+        inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen), objects, seed);
     }
 
     private static UUID currentRevision(DataSource db, UUID tableId) throws Exception {
@@ -276,7 +276,8 @@ final class PaimonSdkSessionTests {
     }
 
     private static void inspectCompaction(DataSource db, SourceCatalogDeclaration declaration,
-            PaimonRetainedPublication retained, PaimonSdkStorageProbe objects, PaimonInitialSchema seed) throws Exception {
+            PaimonAcceptedRequest original, PaimonSdkStorageProbe objects, PaimonInitialSchema seed) throws Exception {
+        var retained = original.accepted();
         var root = retained.root();
         var version = PaimonCompactionAuthority.version(retained).token();
         var now = Instant.now();
@@ -309,6 +310,8 @@ final class PaimonSdkSessionTests {
             int ranges = objects.ranges();
             var admission = new JdbcPaimonCompactionAuthority(db, root.deployment()).inspect(key, "alice", context);
             assertThat(admission.publication()).isEqualTo(retained).isEqualTo(selected.publication());
+            assertThat(admission.source()).isEqualTo(original);
+            assertThat(admission.source().original().requestWire()).containsExactly(original.original().requestWire());
             assertThat(admission.seed()).isEqualTo(selected.seed()).isEqualTo(seed);
             assertThat(admission.declaration()).isEqualTo(declaration);
             assertThat(admission.run()).isEqualTo(context);

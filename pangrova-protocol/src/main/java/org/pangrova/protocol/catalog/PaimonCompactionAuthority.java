@@ -35,15 +35,16 @@ public interface PaimonCompactionAuthority {
      * owner or worker task authorization; those require separate admission and receipts.
      */
     record Admission(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
-            PaimonRetainedPublication publication, PaimonInitialSchema seed, SourceCatalogDeclaration declaration) {
+            PaimonAcceptedRequest source, PaimonInitialSchema seed, SourceCatalogDeclaration declaration) {
         /** Verifies the exact accepted source identity before returning the observation. */
         public Admission {
             Objects.requireNonNull(key);
             Objects.requireNonNull(principal);
             Objects.requireNonNull(run);
-            Objects.requireNonNull(publication);
+            Objects.requireNonNull(source);
             Objects.requireNonNull(seed);
             Objects.requireNonNull(declaration);
+            var publication = source.accepted();
             var root = publication.root();
             if (!key.tenant().equals(root.tenant()) || !key.table().schema().equals(root.schema())
                     || !key.table().table().equals(root.table())
@@ -54,6 +55,11 @@ public interface PaimonCompactionAuthority {
                     || !version(publication).token().equals(run.versionBefore())) {
                 throw new IllegalArgumentException("Paimon compaction admission differs from the retained head");
             }
+        }
+
+        /** The exact accepted source and original immutable SDK request form one observation. */
+        public PaimonRetainedPublication publication() {
+            return source.accepted();
         }
     }
 }

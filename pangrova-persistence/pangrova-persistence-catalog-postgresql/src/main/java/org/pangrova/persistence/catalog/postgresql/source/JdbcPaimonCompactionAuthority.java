@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 
 import javax.sql.DataSource;
@@ -31,7 +32,9 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
             var selected = selection.select(c, key, OptionalLong.empty(), declaration).orElseThrow(() ->
                     new IllegalStateException("No current retained Paimon publication for maintenance"));
             JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
-            return new Admission(key, principal, run, selected.publication(), selected.seed(), selected.declaration());
+            var original = new PaimonAcceptedRequest(selected.publication(),
+                    JdbcPaimonAcceptedRequests.original(c, selected.publication()));
+            return new Admission(key, principal, run, original, selected.seed(), selected.declaration());
         });
     }
 }
