@@ -214,8 +214,10 @@ AS SELECT * FROM catalog.schema.orders WHERE status = 'ACTIVE';
 
 A continuous query is created as a Dynamic Table whose target lag is the
 `REFRESH EVERY` interval. Creation bootstraps a full generation; the durable
-materialization scheduler refreshes it at that interval. The default remains
-`FULL`. A single replay-safe current Iceberg projection/filter on an official
+materialization scheduler claims it when due. After a successful scheduled
+refresh, the next deadline is its durable publication time plus the interval.
+This is a scheduling target, not a guaranteed execution interval. The default
+remains `FULL`. A single replay-safe current Iceberg projection/filter on an official
 JDBC catalog with local HadoopFileIO can select the original retained FULL
 path; its owner and release follow the same durable materialization lifecycle.
 Other supported ordinary sources retain the existing FULL path. The first
@@ -667,7 +669,10 @@ attempt exists, its fields are null. The published refresh kind and definition
 revision describe only the committed generation currently referenced by the
 head. The first or repair refresh can be `FULL` while the requested mode
 is `INCREMENTAL`. The publication timestamp and schedule deadline do not
-by themselves establish that source snapshots are current.
+by themselves establish that source snapshots are current. Schedule
+`last_success_at` records the last successfully settled scheduled publication;
+`published_at` records the current generation's publication, which can also
+come from creation or a manual refresh.
 
 Listings do not open every source: they report `NOT_OBSERVED` with a null
 observation time. An explicit `DESCRIBE DYNAMIC TABLE` or

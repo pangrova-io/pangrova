@@ -73,9 +73,12 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
   `TARGET_LAG = 'PT0S'` is rejected because a zero lag is ambiguous between
   "always fresh" and "never scheduled".
 - A positive target lag creates an `ACTIVE` durable schedule. The
-  leader-elected coordinator claims due schedules with a fenced lease and
-  targets freshness from the last successful publication, with bounded
-  backoff and suspension after repeated failures.
+  leader-elected coordinator claims due schedules with a fenced lease. The
+  first deadline is measured from the creation request; after a scheduled
+  refresh is settled successfully, the next deadline uses its durable
+  publication time, not its callback completion time. Manual refreshes update
+  the published generation, not this schedule cadence. Failed scheduled
+  refreshes use bounded backoff and suspend after repeated failures.
 - `REFRESH_MODE = SNAPSHOT` selects full recomputation.
 - `REFRESH_MODE = AUTO` persists incremental mode. It never degrades to full
   behind the user's back: creation or refresh fails closed unless a registered
