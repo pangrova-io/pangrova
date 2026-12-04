@@ -53,5 +53,10 @@ public interface CompactionPageAuthority {
             Objects.requireNonNull(settled, "settlement");
             settled = settled.map(receipts -> issued.page().verifyStaged(issued.attempts(), receipts));
         }
+
+        /** Outstanding work has no settled statistics; a settled empty page has measured zero work. */
+        public Optional<CompactionWorkStatistics> workStatistics() {
+            return settled.map(receipts -> CompactionWorkStatistics.measure(issued.page(), receipts));
+        }
     }
 }
