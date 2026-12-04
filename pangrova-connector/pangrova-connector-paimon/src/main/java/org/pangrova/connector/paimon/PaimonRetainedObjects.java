@@ -27,7 +27,7 @@ final class PaimonRetainedObjects {
     PaimonRetainedObjects(CatalogObjectMembership.Scope scope, Map<String, Member> source) {
         this.scope = Objects.requireNonNull(scope);
         Objects.requireNonNull(source);
-        if (source.isEmpty() || source.size() > PaimonAppendManifestClosure.Budget.MAX_OBJECTS) {
+        if (source.isEmpty() || source.size() > PaimonManifestClosure.Budget.MAX_OBJECTS) {
             throw new IllegalArgumentException("Invalid pin size");
         }
         var copy = new HashMap<String, Member>();
@@ -40,8 +40,8 @@ final class PaimonRetainedObjects {
                 throw new IllegalArgumentException("Pin namespace differs");
             }
             bytes += uri.getBytes(StandardCharsets.UTF_8).length + item.identityBytes();
-            if (bytes > PaimonAppendManifestClosure.Budget.MAX_PATH_BYTES
-                    || copy.size() >= PaimonAppendManifestClosure.Budget.MAX_OBJECTS) {
+            if (bytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES
+                    || copy.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS) {
                 throw new IllegalArgumentException("Paimon retained input exceeds its inventory budget");
             }
             copy.put(uri, item);

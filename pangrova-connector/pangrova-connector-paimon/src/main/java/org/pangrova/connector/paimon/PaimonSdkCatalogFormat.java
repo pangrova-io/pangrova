@@ -81,7 +81,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         if (schema.id() != 0 || schema.fields().isEmpty() || !schema.primaryKeys().isEmpty()
                 || !"parquet".equals(schema.options().get("file.format"))
                 || !"-1".equals(schema.options().get("bucket"))
-                || !PaimonAppendManifestClosure.ordinarySchema(schema.logicalRowType())) {
+                || !PaimonManifestClosure.ordinarySchema(schema.logicalRowType())) {
             throw new IllegalArgumentException("Initial Paimon declaration is outside the qualified append cohort");
         }
     }

@@ -29,8 +29,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PaimonAppendManifestClosureTest {
     @TempDir java.nio.file.Path directory;
-    private final PaimonAppendManifestClosure.Budget standard =
-            new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
+    private final PaimonManifestClosure.Budget standard =
+            new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
 
     @Test
     void matchesEverySdkPartitionAndRejectsRedistributedRowsWithUnchangedGrandTotals() throws Exception {
@@ -52,7 +52,7 @@ class PaimonAppendManifestClosureTest {
                 writer.write(GenericRow.of(4, null));
                 commit.commit(writer.prepareCommit());
             }
-            var inventory = PaimonAppendManifestClosure.inspectSelection(table,
+            var inventory = PaimonManifestClosure.inspectAppendSelection(table,
                     table.snapshotManager().latestSnapshot(), io, standard);
             assertThat(inventory.objects()).anyMatch(member -> member.uri().endsWith(".index"));
             assertThat(inventory.dataFiles()).hasSize(3);
@@ -134,7 +134,7 @@ class PaimonAppendManifestClosureTest {
             var snapshot = t.snapshotManager().latestSnapshot();
             var original = walk(t, snapshot, io, standard);
             observing.set(true);
-            assertThatThrownBy(() -> PaimonAppendManifestClosure.inspectSelection(t, snapshot, io, standard,
+            assertThatThrownBy(() -> PaimonManifestClosure.inspectAppendSelection(t, snapshot, io, standard,
                     () -> {
                         if (cancelled.get()) throw new IllegalStateException("qualification query closed");
                     })).hasMessageContaining("qualification query closed");
@@ -153,11 +153,11 @@ class PaimonAppendManifestClosureTest {
             append(t, 10);
             var s = t.snapshotManager().latestSnapshot();
             assertThatThrownBy(() -> walk(t, s, new LocalFileIO(), standard)).isInstanceOf(IllegalArgumentException.class);
-            for (var low : List.of(new PaimonAppendManifestClosure.Budget(1, 20, 100, 100, 100_000),
-                    new PaimonAppendManifestClosure.Budget(16_000_000, 1, 100, 100, 100_000),
-                    new PaimonAppendManifestClosure.Budget(16_000_000, 20, 1, 100, 100_000),
-                    new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 1, 100_000),
-                    new PaimonAppendManifestClosure.Budget(16_000_000, 20, 100, 100, 1))) {
+            for (var low : List.of(new PaimonManifestClosure.Budget(1, 20, 100, 100, 100_000),
+                    new PaimonManifestClosure.Budget(16_000_000, 1, 100, 100, 100_000),
+                    new PaimonManifestClosure.Budget(16_000_000, 20, 1, 100, 100_000),
+                    new PaimonManifestClosure.Budget(16_000_000, 20, 100, 1, 100_000),
+                    new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 1))) {
                 assertThatThrownBy(() -> walk(t, s, io, low)).isInstanceOf(IllegalArgumentException.class);
             }
         }
@@ -165,13 +165,13 @@ class PaimonAppendManifestClosureTest {
 
     @Test
     void aCallerCannotDisableBudgetChecksWithEffectivelyUnlimitedValues() {
-        assertThatThrownBy(() -> new PaimonAppendManifestClosure.Budget(Long.MAX_VALUE, Integer.MAX_VALUE,
+        assertThatThrownBy(() -> new PaimonManifestClosure.Budget(Long.MAX_VALUE, Integer.MAX_VALUE,
                 Integer.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
     void rejectsEveryUnqualifiedBlobOrExternalObjectDependencyDeclaredByTheCurrentSdk() {
-        assertThat(PaimonAppendManifestClosure.ordinaryStorage(new CoreOptions(new Options()))).isTrue();
+        assertThat(PaimonManifestClosure.ordinaryStorage(new CoreOptions(new Options()))).isTrue();
         var unqualified = List.of(
                 Map.of(CoreOptions.BLOB_FIELD.key(), "payload"),
                 Map.of(CoreOptions.BLOB_DESCRIPTOR_FIELD.key(), "payload"),
@@ -185,7 +185,7 @@ class PaimonAppendManifestClosureTest {
                 Map.of("blob-external-storage-path", "file:///outside"));
         for (var declaration : unqualified) {
             var options = new CoreOptions(Options.fromMap(declaration));
-            assertThat(PaimonAppendManifestClosure.ordinaryStorage(options)).as(declaration.toString()).isFalse();
+            assertThat(PaimonManifestClosure.ordinaryStorage(options)).as(declaration.toString()).isFalse();
         }
     }
 
@@ -218,8 +218,8 @@ class PaimonAppendManifestClosureTest {
     }
 
     private static List<CatalogObjectMembership.Required> walk(FileStoreTable t, org.apache.paimon.Snapshot s,
-            LocalFileIO io, PaimonAppendManifestClosure.Budget budget) throws Exception {
-        var selection = PaimonAppendManifestClosure.inspect(t, s, io, budget);
+            LocalFileIO io, PaimonManifestClosure.Budget budget) throws Exception {
+        var selection = PaimonManifestClosure.inspectAppend(t, s, io, budget);
         Iterable<CatalogObjectMembership.Required> rows = () -> selection;
         return StreamSupport.stream(rows.spliterator(), false).toList();
     }

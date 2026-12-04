@@ -65,7 +65,7 @@ public final class PaimonCatalogSystemTables {
             Supplier<ObjectStoreAccessorProvider> stores, Consumer<InternalRow> consumer) throws Exception {
         Objects.requireNonNull(view);
         Objects.requireNonNull(consumer);
-        var budget = PaimonAppendManifestClosure.Budget.maximum();
+        var budget = PaimonManifestClosure.Budget.maximum();
         try (var selected = PaimonCatalogAppendSession.openAccepted(accepted, members, location, stores)) {
             var snapshot = selected.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(selected.head(), accepted.accepted().root().schemaFingerprint(),
@@ -150,7 +150,7 @@ public final class PaimonCatalogSystemTables {
     }
 
     static Map<PartitionTotals, Integer> partitionCoverage(FileStoreTable table,
-            Collection<PaimonAppendManifestClosure.DataFile> files) {
+            Collection<PaimonManifestClosure.DataFile> files) {
         // SDK groups by the typed binary identity first. Its displayed key=value strings can collide.
         var totals = new HashMap<BinaryRow, PartitionTotals>();
         var type = table.schema().logicalPartitionType();
@@ -189,7 +189,7 @@ public final class PaimonCatalogSystemTables {
         private final Map<String, Long> pending = new HashMap<>();
         private final long expectedRecords;
         private final Map<PartitionTotals, Integer> partitions = new HashMap<>();
-        private final Map<String, PaimonAppendManifestClosure.DataFile> primary;
+        private final Map<String, PaimonManifestClosure.DataFile> primary;
         private long expectedFiles;
         private long expectedBytes;
         private long files;
@@ -197,7 +197,7 @@ public final class PaimonCatalogSystemTables {
         private long records;
 
         private Coverage(PaimonSystemTableView view, PaimonSnapshotCommitPolicy.Head head, Snapshot snapshot,
-                PaimonSnapshotCommitPolicy.AppendSelection verified, FileStoreTable table) {
+                PaimonSnapshotCommitPolicy.VerifiedSelection verified, FileStoreTable table) {
             this.view = view;
             manifestRoot = head.tableRoot() + "/manifest/";
             expectedRecords = snapshot.totalRecordCount();

@@ -18,6 +18,8 @@ import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotDataFile;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.paimon.index.PaimonSnapshotAwareMetadata;
 import org.pangrova.common.connector.SnapshotPinTags;
 
 import java.nio.file.Files;
@@ -26,6 +28,9 @@ import java.nio.file.attribute.FileTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -78,6 +83,173 @@ class PaimonProcedureEffectsTest {
         assertThat(rows()).isEqualTo(expected);
         assertThat(freshTable().latestSnapshot().orElseThrow().commitKind().name())
                 .isEqualTo("COMPACT");
+    }
+
+    @Test
+    void controlledCompactionReportsItsOwnSdkSnapshotAndPhysicalFileDelta() throws Exception {
+        write(1, "before");
+        write(2, "retained");
+        write(1, "after");
+        var before = freshTable();
+        var parent = before.latestSnapshot().orElseThrow();
+        var version = PaimonReadBinder.version(before, parent).token();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1, version);
+        var inputFiles = new PaimonSnapshotAwareMetadata(before).listFilesAtSnapshot(Long.toString(parent.id()));
+
+        var summary = metadata.executeCompaction(null, Map.of("arg0", TABLE_NAME), run).get(0);
+
+        var after = freshTable();
+        var committed = after.latestSnapshot().orElseThrow();
+        assertThat(committed.commitKind().name()).isEqualTo("COMPACT");
+        assertThat(summary.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("committed_snapshot_id")).isEqualTo(committed.id());
+        assertThat(summary.getString("committed_snapshot_uuid")).isEqualTo(committed.uuid());
+        assertThat(summary.getString("commit_user")).isEqualTo(committed.commitUser())
+                .endsWith("_compact_" + run.runId());
+        assertThat(summary.getLong("planned_buckets")).isEqualTo(1L);
+        assertThat(rows()).isEqualTo(Map.of(1L, "after", 2L, "retained"));
+
+        var outputFiles = new PaimonSnapshotAwareMetadata(after).listFilesAtSnapshot(Long.toString(committed.id()));
+        Set<String> inputPaths = inputFiles.stream().map(SnapshotDataFile::path).collect(Collectors.toSet());
+        Set<String> outputPaths = outputFiles.stream().map(SnapshotDataFile::path).collect(Collectors.toSet());
+        var removed = inputFiles.stream().filter(file -> !outputPaths.contains(file.path())).toList();
+        var added = outputFiles.stream().filter(file -> !inputPaths.contains(file.path())).toList();
+        long inputBytes = removed.stream().mapToLong(SnapshotDataFile::sizeBytes).sum();
+        long outputBytes = added.stream().mapToLong(SnapshotDataFile::sizeBytes).sum();
+        assertThat(removed).isNotEmpty();
+        assertThat(added).isNotEmpty();
+        assertThat(summary.getLong("files_compacted")).isEqualTo((long) removed.size());
+        assertThat(summary.getLong("files_produced")).isEqualTo((long) added.size());
+        assertThat(summary.getLong("bytes_rewritten")).isEqualTo(inputBytes);
+        assertThat(summary.getLong("bytes_saved")).isEqualTo(inputBytes - outputBytes);
+    }
+
+    @Test
+    void manualBucketCompactionPreservesTheParentUnderAggressiveRetentionOptions() throws Exception {
+        write(1, "one");
+        write(2, "two");
+        write(1, "updated");
+        var current = freshTable();
+        var parent = current.latestSnapshot().orElseThrow();
+        // Dynamic options configure this invocation without altering the durable table declaration.
+        var table = current.copy(Map.of("snapshot.num-retained.min", "1", "snapshot.num-retained.max", "1",
+                "snapshot.expire.execution-mode", "sync"));
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+
+        var result = PaimonCompaction.execute(table, warehouse.resolve("compact-spill").toString(),
+                java.util.Optional.of(run));
+
+        assertThat(result.observation()).isEqualTo(
+                org.pangrova.connector.paimon.enums.PaimonCompactionObservation.COMMITTED);
+        var after = freshTable();
+        assertThat(after.latestSnapshot().orElseThrow().id()).isEqualTo(parent.id() + 1);
+        assertThat(after.snapshotManager().snapshot(parent.id()).uuid()).isEqualTo(parent.uuid());
+        assertThat(rows(after.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
+                .isEqualTo(Map.of(1L, "updated", 2L, "two"));
+        assertThat(rows(after)).isEqualTo(Map.of(1L, "updated", 2L, "two"));
+    }
+
+    @Test
+    void compactsUnbucketedAppendPartitionsThroughTheDedicatedSdkTasks() throws Exception {
+        var id = Identifier.create("db", "unbucketed");
+        var table = unbucketed(id);
+        appendUnbucketed(table, 1, "east");
+        appendUnbucketed(table, 2, "east");
+        appendUnbucketed(table, 3, "west");
+        appendUnbucketed(table, 4, "west");
+        appendUnbucketed(table, 5, "north");
+        table = reload(id);
+        var parent = table.latestSnapshot().orElseThrow();
+        var input = new PaimonSnapshotAwareMetadata(table).listFilesAtSnapshot(Long.toString(parent.id()));
+        assertThat(input).hasSize(5);
+
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+        var summary = metadata.executeCompaction(null, Map.of("arg0", "db.unbucketed"), run).get(0);
+        var after = reload(id);
+        var compact = after.latestSnapshot().orElseThrow();
+        assertThat(compact.id()).isEqualTo(parent.id() + 1);
+        assertThat(compact.commitKind().name()).isEqualTo("COMPACT");
+        assertThat(summary.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("committed_snapshot_id")).isEqualTo(compact.id());
+        assertThat(summary.getLong("planned_buckets")).isEqualTo(2L);
+        assertThat(summary.getLong("files_compacted")).isEqualTo(4L);
+        assertThat(summary.getLong("files_produced")).isEqualTo(2L);
+        var afterFiles = new PaimonSnapshotAwareMetadata(after).listFilesAtSnapshot(Long.toString(compact.id()));
+        assertThat(afterFiles).hasSize(3);
+        assertThat(rows(after)).isEqualTo(Map.of(1L, "east", 2L, "east", 3L, "west", 4L, "west", 5L, "north"));
+        assertThat(after.snapshotManager().snapshot(parent.id()).uuid()).isEqualTo(parent.uuid());
+        assertThat(new PaimonSnapshotAwareMetadata(after).listFilesAtSnapshot(Long.toString(parent.id())))
+                .containsExactlyInAnyOrderElementsOf(input);
+    }
+
+    @Test
+    void reportsNoWorkForUnbucketedAppendBelowCompactionThreshold() throws Exception {
+        var id = Identifier.create("db", "unbucketed");
+        var table = unbucketed(id);
+        appendUnbucketed(table, 1, "east");
+        table = reload(id);
+        var parent = table.latestSnapshot().orElseThrow();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+
+        var summary = metadata.executeCompaction(null, Map.of("arg0", "db.unbucketed"), run).get(0);
+
+        assertThat(summary.getString("compaction_observation")).isEqualTo("NO_WORK");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("files_compacted")).isZero();
+        assertThat(summary.getLong("planned_buckets")).isZero();
+        assertThat(reload(id).latestSnapshot().orElseThrow().uuid()).isEqualTo(parent.uuid());
+        assertThat(rows(reload(id))).isEqualTo(Map.of(1L, "east"));
+    }
+
+    @Test
+    void recoversOriginalCompactionReceiptAfterLaterCommitsAdvanceTheHead() throws Exception {
+        write(1, "before");
+        write(2, "retained");
+        write(1, "after");
+        var table = freshTable();
+        var parent = table.latestSnapshot().orElseThrow();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+        var acknowledged = metadata.executeCompaction(null, Map.of("arg0", TABLE_NAME), run).get(0);
+        long originalId = acknowledged.getLong("committed_snapshot_id");
+        assertThat(originalId).isEqualTo(parent.id() + 1);
+
+        // Real, distinct SDK commits advance beyond the recent observation window.
+        for (long id = 10; id < 75; id++) write(id, "next");
+        long headBeforeObservation = snapshotId();
+        assertThat(headBeforeObservation - originalId).isGreaterThanOrEqualTo(65);
+        var observed = PaimonCompaction.observeAcknowledged(freshTable(), parent,
+                acknowledged.getString("commit_user"), 1, false);
+        var receipt = observed.receipt().orElseThrow();
+        assertThat(receipt.snapshotId()).isEqualTo(originalId);
+        assertThat(receipt.snapshotUuid()).isEqualTo(acknowledged.getString("committed_snapshot_uuid"));
+        assertThat(receipt.commitUser()).isEqualTo(acknowledged.getString("commit_user"));
+        assertThat(observed.metrics().orElseThrow().bytesRewritten())
+                .isEqualTo(acknowledged.getLong("bytes_rewritten"));
+        assertThat(snapshotId()).isEqualTo(headBeforeObservation);
+        assertThat(rows()).hasSize(67).containsEntry(1L, "after");
+    }
+
+    @Test
+    void emptyControlledCompactionReportsNoWorkAndNoCommit() throws Exception {
+        var table = freshTable();
+        var version = PaimonReadBinder.version(table, null).token();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1, version);
+
+        var summary = metadata.executeCompaction(null, Map.of("arg0", TABLE_NAME), run).get(0);
+
+        assertThat(summary.getString("compaction_observation")).isEqualTo("NO_WORK");
+        assertThat(summary.getString("maintenance_run_id")).isEqualTo(run.runId().toString());
+        assertThat(summary.getLong("planned_buckets")).isZero();
+        assertThat(summary.getLong("files_compacted")).isZero();
+        assertThat(summary.getLong("files_produced")).isZero();
+        assertThat(summary.getLong("bytes_rewritten")).isZero();
+        assertThat(freshTable().latestSnapshot()).isEmpty();
     }
 
     @Test
@@ -237,6 +409,29 @@ class PaimonProcedureEffectsTest {
             assertThat(snapshotId()).as(procedure).isEqualTo(before);
             assertThat(freshTable().branchManager().branches()).as(procedure).doesNotContain("review");
             assertThat(rows()).as(procedure).containsExactlyEntriesOf(Map.of(1L, "live"));
+        }
+    }
+
+    private FileStoreTable unbucketed(Identifier id) throws Exception {
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("region", DataTypes.STRING()).partitionKeys("region")
+                .option("bucket", "-1").option("file.format", "parquet")
+                .option("compaction.min.file-num", "2")
+                .option("compaction.file-num-limit", "5")
+                .option("manifest.merge-min-count", "1000").build(), false);
+        return reload(id);
+    }
+
+    private FileStoreTable reload(Identifier id) throws Exception {
+        catalog.invalidateTable(id);
+        return (FileStoreTable) catalog.getTable(id);
+    }
+
+    private void appendUnbucketed(FileStoreTable table, long id, String region) throws Exception {
+        var builder = table.newBatchWriteBuilder();
+        try (var write = builder.newWrite(); var commit = builder.newCommit()) {
+            write.write(GenericRow.of(id, BinaryString.fromString(region)));
+            commit.commit(write.prepareCommit());
         }
     }
 

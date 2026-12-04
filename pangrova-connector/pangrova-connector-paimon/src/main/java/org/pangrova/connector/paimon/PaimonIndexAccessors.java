@@ -15,18 +15,21 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.io.DataFileMeta;
-import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.stats.SimpleStatsEvolutions;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -103,20 +106,18 @@ final class PaimonIndexAccessors {
         try {
             Identifier tableId = PaimonTableIdentity.physicalIdentifier(catalog, schemaName, tableName);
             Table table = PaimonTableIdentity.loadFresh(catalog, tableId);
-            if (!(table instanceof FileStoreTable)) {
+            if (!(table instanceof FileStoreTable fileStore)) {
                 return List.of();
             }
             Set<String> targetPaths = new HashSet<>(dataFilePaths);
-            String tableLocation = PaimonDataFileExtractor.extractTableLocation(table);
-            List<DataField> fields = table.rowType().getFields();
+            var projection = new ColumnStatsProjection(fileStore);
 
             List<DataFileStatistics> result = new ArrayList<>();
             for (Split split : table.newReadBuilder().newScan().plan().splits()) {
                 if (!(split instanceof DataSplit dataSplit)) {
                     continue;
                 }
-                collectMatchingFileStats(tableLocation, dataSplit, fields,
-                        targetPaths, result);
+                collectMatchingFileStats(dataSplit, projection, targetPaths, result);
             }
             return result;
         } catch (Exception e) {
@@ -126,62 +127,106 @@ final class PaimonIndexAccessors {
         }
     }
 
-    private static void collectMatchingFileStats(String tableLocation, DataSplit dataSplit,
-                                                 List<DataField> fields, Set<String> targetPaths,
-                                                 List<DataFileStatistics> result) {
+    private static void collectMatchingFileStats(DataSplit dataSplit, ColumnStatsProjection projection,
+                                                 Set<String> targetPaths, List<DataFileStatistics> result) {
         for (DataFileMeta fileMeta : dataSplit.dataFiles()) {
             String filePath = PaimonDataFileExtractor.buildFilePath(dataSplit, fileMeta);
             if (!targetPaths.contains(filePath)) {
                 continue;
             }
-            List<FileColumnStatistics> colStats = extractPaimonColumnStats(fileMeta, fields);
+            List<FileColumnStatistics> colStats = projection.read(fileMeta);
             result.add(new DataFileStatistics(
                     filePath, String.valueOf(dataSplit.snapshotId()),
                     fileMeta.rowCount(), fileMeta.fileSize(), colStats));
         }
     }
 
-    private static List<FileColumnStatistics> extractPaimonColumnStats(
-            DataFileMeta fileMeta, List<DataField> fields) {
-        List<FileColumnStatistics> stats = new ArrayList<>();
-        SimpleStats valueStats = fileMeta.valueStats();
-        if (valueStats == null) {
-            return stats;
+    private record StatsSchema(List<DataField> fields, Map<Integer, DataType> types) {
+        static StatsSchema from(List<DataField> fields) {
+            var types = new HashMap<Integer, DataType>();
+            fields.forEach(field -> types.put(field.id(), field.type()));
+            return new StatsSchema(List.copyOf(fields), Map.copyOf(types));
         }
-        InternalRow minValues = valueStats.minValues();
-        InternalRow maxValues = valueStats.maxValues();
-        InternalArray nullCounts = valueStats.nullCounts();
-        if (minValues == null || maxValues == null) {
-            return stats;
+    }
+
+    /**
+     * Paimon can store only selected columns in dense manifest statistics. Reuse the official
+     * schema/field projection, and publish bounds only for the same physical field ID and type.
+     */
+    private static final class ColumnStatsProjection {
+        private final FileStoreTable table;
+        private final List<DataField> current;
+        private final Map<Long, StatsSchema> schemas = new HashMap<>();
+        private final SimpleStatsEvolutions evolutions;
+
+        private ColumnStatsProjection(FileStoreTable table) {
+            this.table = table;
+            this.current = table.rowType().getFields();
+            schemas.put(table.schema().id(), StatsSchema.from(current));
+            this.evolutions = new SimpleStatsEvolutions(id -> schema(id).fields(), table.schema().id());
         }
-        for (int i = 0; i < fields.size(); i++) {
-            DataField field = fields.get(i);
+
+        private StatsSchema schema(long id) {
+            return schemas.computeIfAbsent(id,
+                    version -> StatsSchema.from(table.schemaManager().schema(version).fields()));
+        }
+
+        private List<FileColumnStatistics> read(DataFileMeta file) {
+            var raw = file.valueStats();
+            if (raw == null || file.writeCols() != null || raw.minValues() == null || raw.maxValues() == null) {
+                // Partial-column files need a separate logical data-evolution interpretation.
+                return List.of();
+            }
             try {
-                FileColumnStatistics fieldStats = buildFieldStats(
-                        fileMeta, field, minValues, maxValues, nullCounts, i);
-                if (fieldStats != null) {
-                    stats.add(fieldStats);
-                }
-            } catch (Exception e) {
-                LOG.debug("action=column_stats_skip column={} type={} error={}",
-                        field.name(), field.type(), e.getMessage());
+                var source = schema(file.schemaId());
+                var projection = evolutions.getOrCreate(file.schemaId());
+                var dense = file.valueStatsCols();
+                var min = projection.evolution(raw.minValues(), dense);
+                var max = projection.evolution(raw.maxValues(), dense);
+                var counts = raw.nullCounts() == null ? null
+                        : projection.evolution(raw.nullCounts(), file.rowCount(), dense);
+                return readFields(file, source, min, max, counts);
+            } catch (RuntimeException failure) {
+                // An unavailable historical schema or projection cannot turn into manufactured stats.
+                LOG.debug("action=file_stats_skip file={} error={}", file.fileName(), failure.getMessage());
+                return List.of();
             }
         }
-        return stats;
+
+        private List<FileColumnStatistics> readFields(DataFileMeta file, StatsSchema source,
+                InternalRow min, InternalRow max, InternalArray nullCounts) {
+            var result = new ArrayList<FileColumnStatistics>();
+            for (int i = 0; i < current.size(); i++) {
+                var field = current.get(i);
+                // The SDK may cast evolved statistics for a restricted query predicate. The generic
+                // comparison SPI cannot assume such a cast is ordered for every possible predicate.
+                if (!field.type().equals(source.types().get(field.id()))) continue;
+                try {
+                    var stats = buildFieldStats(file, field, min, max, nullCounts, i);
+                    if (stats != null) result.add(stats);
+                } catch (RuntimeException failure) {
+                    LOG.debug("action=column_stats_skip column={} type={} error={}",
+                            field.name(), field.type(), failure.getMessage());
+                }
+            }
+            return result;
+        }
     }
 
     private static FileColumnStatistics buildFieldStats(
-            DataFileMeta fileMeta, DataField field, InternalRow minValues,
+            DataFileMeta file, DataField field, InternalRow minValues,
             InternalRow maxValues, InternalArray nullCounts, int index) {
-        Comparable<?> minVal = PaimonTypeMapper.extractComparable(minValues, index, field.type());
-        Comparable<?> maxVal = PaimonTypeMapper.extractComparable(maxValues, index, field.type());
-        if (minVal == null || maxVal == null) {
-            return null;
-        }
-        long nullCount = nullCounts != null && index < nullCounts.size()
-                ? nullCounts.getLong(index) : 0L;
-        return new FileColumnStatistics(
-                field.name(), minVal, maxVal, nullCount,
-                fileMeta.rowCount(), 0L, 0L);
+        Comparable<?> min = PaimonTypeMapper.extractComparable(minValues, index, field.type());
+        Comparable<?> max = PaimonTypeMapper.extractComparable(maxValues, index, field.type());
+        long nullCount = resolveNullCount(nullCounts, index, file.rowCount());
+        if (min == null && max == null && nullCount < 0) return null;
+        // NDV and column byte size are not present in Paimon's SimpleStats.
+        return new FileColumnStatistics(field.name(), min, max, nullCount, file.rowCount(), -1L, -1L);
+    }
+
+    private static long resolveNullCount(InternalArray counts, int index, long rows) {
+        if (counts == null || index >= counts.size() || counts.isNullAt(index)) return -1L;
+        long value = counts.getLong(index);
+        return value >= 0 && value <= rows ? value : -1L;
     }
 }

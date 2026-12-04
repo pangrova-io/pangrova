@@ -66,7 +66,8 @@ import java.util.function.Function;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
-        org.pangrova.protocol.catalog.PaimonServingCatalog.Provider, IcebergCompactionAdmission.Provider {
+        org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
+        org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -106,6 +107,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return new JdbcPaimonServingCatalog(dataSource, deployment);
     }
 
+    @Override
+    public org.pangrova.protocol.catalog.PaimonCompactionAuthority paimonCompactionAuthority() {
+        return new JdbcPaimonCompactionAuthority(dataSource, deployment);
+    }
+
     private void requireExecutionOwner(Connection connection, ExecutionAnchor expected) throws SQLException {
         executionFence.requireCurrent(connection, expected.executionId(), expected.ownerId(),
                 expected.ownerIncarnation(), expected.fencingToken());
@@ -142,7 +148,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         if (!JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) return Optional.empty();
         var selected = JdbcIcebergRetainedSnapshots.selectRetained(c, deployment, key, OptionalLong.empty())
                 .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
-        JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+        JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
         return Optional.of(new IcebergCompactionAdmission(principal, run, selected.retained()));
     }
 
@@ -183,9 +189,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             if (JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) {
                 var current = JdbcIcebergRetainedSnapshots.select(c, deployment, key, OptionalLong.empty())
                         .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
-                if (run != null) JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, false);
+                if (run != null) JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, false);
                 T result = enrolled.apply(current);
-                if (run != null) JdbcIcebergMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+                if (run != null) JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
                 return result;
             }
             return rewrite.get();

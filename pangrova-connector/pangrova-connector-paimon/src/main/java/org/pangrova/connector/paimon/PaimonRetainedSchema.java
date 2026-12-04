@@ -19,10 +19,10 @@ final class PaimonRetainedSchema {
 
     private PaimonRetainedSchema() {}
 
-    record Bound(FileStoreTable table, TableSchema schema, PaimonAppendManifestClosure.Budget remaining) {}
+    record Bound(FileStoreTable table, TableSchema schema, PaimonManifestClosure.Budget remaining) {}
 
     static Bound open(PaimonSnapshotCommitPolicy.Head head, String expectedFingerprint, Snapshot snapshot,
-            PaimonSharedObjectFileIO io, PaimonAppendManifestClosure.Budget budget) throws IOException {
+            PaimonSharedObjectFileIO io, PaimonManifestClosure.Budget budget) throws IOException {
         if (!"main".equals(head.branch()) || snapshot.schemaId() < 0 || snapshot.version() != 3) {
             throw new IllegalArgumentException("Unsupported Paimon retained schema identity");
         }
@@ -48,7 +48,7 @@ final class PaimonRetainedSchema {
                 || !Sha256Digests.equalSha256(PaimonTableIdentity.schemaFingerprint(schema), expectedFingerprint)) {
             throw new IOException("Retained Paimon declaration differs from its catalog authority");
         }
-        var remaining = new PaimonAppendManifestClosure.Budget(budget.metadataBytes() - length,
+        var remaining = new PaimonManifestClosure.Budget(budget.metadataBytes() - length,
                 budget.metadataOpens() - 1, budget.records(), budget.uniqueObjects(), budget.pathBytes());
         return new Bound(FileStoreTableFactory.create(io, root, schema), schema, remaining);
     }
