@@ -2,6 +2,9 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorSplitSource;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorReadDiscovery;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
@@ -154,6 +157,18 @@ final class IcebergAcceptedReads {
     <T> T withTable(RetainedIcebergSnapshot selected, IcebergRetainedFileScan.TableRead<T> read) {
         try {
             return IcebergRetainedFileScan.withTable(selected, stores, read);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot read the original Iceberg publication", failure);
+        }
+    }
+
+    ConnectorSplitSource openSplits(RetainedIcebergSnapshot selected, IcebergTableHandle handle,
+            ConnectorReadSelection binding, Constraint constraint, SplitPlanningBudget budget) {
+        try {
+            return IcebergRetainedFileScan.open(selected, stores, handle, constraint, budget, table -> {
+                if (binding != null) IcebergReadBinder.validate(table, handle, binding);
+                else IcebergReadBinder.validateSelected(table, handle);
+            });
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot read the original Iceberg publication", failure);
         }

@@ -175,12 +175,7 @@ public class IcebergSplitManager implements ConnectorSplitManager {
         if (IcebergTableHandle.READ_MODE_INCREMENTAL.equals(handle.readMode())) {
             throw new UnsupportedOperationException("Retained Iceberg publication needs one snapshot");
         }
-        return acceptedReads.withTable(selected, table -> {
-            if (binding != null) IcebergReadBinder.validate(table, handle, binding);
-            else IcebergReadBinder.validateSelected(table, handle);
-            return ConnectorSplitSource.fixed(
-                    IcebergRetainedFileScan.plan(selected, table, handle, constraint, budget));
-        });
+        return acceptedReads.openSplits(selected, handle, binding, constraint, budget);
     }
 
     private ConnectorSplitSource planBoundSplits(ConnectorSession session, IcebergTableHandle handle,
