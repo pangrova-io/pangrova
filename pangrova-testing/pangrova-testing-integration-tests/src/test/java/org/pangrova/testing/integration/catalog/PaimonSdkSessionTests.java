@@ -248,6 +248,19 @@ final class PaimonSdkSessionTests {
                 .isEqualTo(WriteCommitState.COMMITTED);
         var publicationRevision = currentRevision(db, root.tableUuid());
         var retained = new JdbcPaimonRetainedPublications(db).observe(root, publicationRevision, 1);
+        // A fresh catalog host must recover the exact accepted result from the original committed intent.
+        var resumed = new JdbcPaimonCatalogAuthority(db, deployment, security);
+        int beforeReplayPuts = objects.puts();
+        int beforeReplayReads = objects.ranges();
+        assertThat(resumed.committedPublication(intent.owner(), plan)).isEqualTo(retained);
+        var frozen = resumed.preparedForReplay(intent.owner()).orElseThrow();
+        try (var http = new PaimonCatalogWireHarness(resumed, intent.owner())) {
+            assertThat(http.commit(frozen)).isTrue();
+        }
+        assertThat(resumed.committedPublication(intent.owner(), plan)).isEqualTo(retained);
+        assertThat(currentRevision(db, root.tableUuid())).isEqualTo(publicationRevision);
+        assertThat(objects.puts()).isEqualTo(beforeReplayPuts);
+        assertThat(objects.ranges()).isEqualTo(beforeReplayReads);
         inspectCompaction(db, declaration, retained, objects, seed);
     }
 
