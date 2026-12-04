@@ -37,8 +37,6 @@ public final class CoordinatorIndexingConfiguration {
         var eval = new EvalConfig(
                 config.getInt(IndexingOptions.EVAL_PARALLELISM),
                 config.getLong(IndexingOptions.EVAL_TIMEOUT_MS),
-                config.getInt(IndexingOptions.EVAL_CIRCUIT_FAILURE_THRESHOLD),
-                config.getInt(IndexingOptions.EVAL_CIRCUIT_OPEN_SECONDS),
                 config.getBoolean(IndexingOptions.EVAL_INCLUDE_STALE));
         var gc = new GcConfig(
                 config.getInt(IndexingOptions.GC_INTERVAL_MINUTES),

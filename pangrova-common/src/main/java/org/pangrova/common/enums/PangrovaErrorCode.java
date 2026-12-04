@@ -182,7 +182,6 @@ public enum PangrovaErrorCode {
     DML_SOURCE_TOO_LARGE("DML-0004", "MERGE source table exceeds row limit"),
 
     INDEX_BUILD_FAILED("INDEX-0001", "Index build failed"),
-    INDEX_EVAL_CIRCUIT_OPEN("INDEX-0002", "Index evaluation circuit breaker open"),
     INDEX_GC_CONFLICT("INDEX-0003", "Index GC conditional removal conflict"),
     INDEX_SERDE_VERSION_MISMATCH("INDEX-0004", "Index serde version mismatch"),
 

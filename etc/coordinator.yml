@@ -151,8 +151,6 @@ indexing:
   eval:
     parallelism: 8
     timeout-ms: 5000
-    circuit-failure-threshold: 5
-    circuit-open-seconds: 60
     include-stale: true
   gc:
     interval-minutes: 60

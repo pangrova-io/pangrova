@@ -38,14 +38,6 @@ public final class IndexingOptions {
     public static final ConfigOption<Long> EVAL_TIMEOUT_MS = ConfigOptions.key("indexing.eval.timeout-ms")
             .longType().defaultValue(5_000L)
             .withDescription("Timeout for one scalar split evaluation").build();
-    public static final ConfigOption<Integer> EVAL_CIRCUIT_FAILURE_THRESHOLD =
-            ConfigOptions.key("indexing.eval.circuit-failure-threshold")
-                    .intType().defaultValue(5)
-                    .withDescription("Failures before the scalar evaluation circuit opens").build();
-    public static final ConfigOption<Integer> EVAL_CIRCUIT_OPEN_SECONDS =
-            ConfigOptions.key("indexing.eval.circuit-open-seconds")
-                    .intType().defaultValue(60)
-                    .withDescription("Seconds the scalar evaluation circuit stays open").build();
     public static final ConfigOption<Boolean> EVAL_INCLUDE_STALE = ConfigOptions.key("indexing.eval.include-stale")
             .booleanType().defaultValue(true)
             .withDescription("Allow conservative evaluation hints for STALE scalar indexes").build();
@@ -113,7 +105,7 @@ public final class IndexingOptions {
     public static final List<ConfigOption<?>> ALL = List.of(
             BUILD_THREAD_POOL_SIZE, BUILD_PARALLELISM, BUILD_BATCH_FLUSH_SIZE,
             BUILD_MAX_CONCURRENT_PER_TENANT, BUILD_MAX_PENDING, CACHE_SIZE_BYTES, EVAL_PARALLELISM,
-            EVAL_TIMEOUT_MS, EVAL_CIRCUIT_FAILURE_THRESHOLD, EVAL_CIRCUIT_OPEN_SECONDS,
+            EVAL_TIMEOUT_MS,
             EVAL_INCLUDE_STALE, GC_INTERVAL_MINUTES, GC_GRACE_PERIOD_MINUTES,
             COMMIT_LISTENER_ENABLED, COMMIT_LISTENER_POLL_BATCH_SIZE,
             CONSISTENCY_CHECK_INTERVAL_MINUTES, CONSISTENCY_REBUILD_THRESHOLD,

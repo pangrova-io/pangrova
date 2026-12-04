@@ -16,9 +16,6 @@ class IndexPersistenceGuaranteesTest {
         assertThatThrownBy(() -> store.pollCacheEvents(0, 5)).isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> store.insertCacheEvent("drop", "i", "c", "s", "t", Instant.EPOCH))
                 .isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> store.getBreakerState("i")).isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> store.updateBreakerState("i", 1, Instant.EPOCH, null, "OPEN"))
-                .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> store.deleteFileMappingsByGeneration("i", 2))
                 .isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> store.isIndexGenerationBuildable("i", 2))

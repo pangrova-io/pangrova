@@ -2,7 +2,6 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import javax.sql.DataSource;
 
-import org.pangrova.persistence.indexing.api.metadata.BreakerState;
 import org.pangrova.persistence.indexing.api.metadata.CacheEvent;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.OrphanRemoval;
@@ -18,7 +17,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -261,40 +259,4 @@ final class JdbcIndexGcStore extends JdbcIndexMetadataStoreBase {
         });
     }
 
-    // --- Circuit breaker state ---
-
-    Optional<BreakerState> getBreakerState(String indexId) {
-        String sql = "SELECT index_id, failure_count, last_failure_at, last_success_at, state "
-                + "FROM index_eval_breaker_state WHERE index_id=?";
-        return executeQuery(sql, ps -> ps.setString(1, indexId), rs -> {
-            if (!rs.next()) {
-                return Optional.empty();
-            }
-            Timestamp failTs = rs.getTimestamp("last_failure_at");
-            Timestamp succTs = rs.getTimestamp("last_success_at");
-            return Optional.of(new BreakerState(
-                    rs.getString("index_id"),
-                    rs.getInt("failure_count"),
-                    failTs != null ? failTs.toInstant() : null,
-                    succTs != null ? succTs.toInstant() : null,
-                    rs.getString("state")));
-        });
-    }
-
-    void updateBreakerState(String indexId, int failureCount,
-                            Instant lastFailureAt, Instant lastSuccessAt, String state) {
-        String sql = "INSERT INTO index_eval_breaker_state "
-                + "(index_id, failure_count, last_failure_at, last_success_at, state) "
-                + "VALUES (?,?,?,?,?) "
-                + "ON CONFLICT (index_id) DO UPDATE SET "
-                + "failure_count=EXCLUDED.failure_count, last_failure_at=EXCLUDED.last_failure_at, "
-                + "last_success_at=EXCLUDED.last_success_at, state=EXCLUDED.state";
-        executeUpdate(sql, ps -> {
-            ps.setString(1, indexId);
-            ps.setInt(2, failureCount);
-            ps.setTimestamp(3, lastFailureAt != null ? Timestamp.from(lastFailureAt) : null);
-            ps.setTimestamp(4, lastSuccessAt != null ? Timestamp.from(lastSuccessAt) : null);
-            ps.setString(5, state);
-        });
-    }
 }

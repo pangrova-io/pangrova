@@ -7,4 +7,4 @@ import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents;
 @Experimental
 public interface IndexMetadataStore extends IndexDescriptors, IndexBuildGenerations, IndexPublications,
         IndexFileMappings, IndexGenerationCoverage, IndexCleanup, IndexCommitLog, IndexCacheEvents,
-        IndexBreakerStates, IndexFileStatistics, IndexSchemaEvolutionStore, ScalarSnapshotPins, ScalarArtifactIntents {}
+        IndexFileStatistics, IndexSchemaEvolutionStore, ScalarSnapshotPins, ScalarArtifactIntents {}

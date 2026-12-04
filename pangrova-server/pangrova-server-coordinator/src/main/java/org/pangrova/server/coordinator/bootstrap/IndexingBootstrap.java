@@ -29,7 +29,6 @@ import org.pangrova.indexing.build.IndexBuildCoordinator;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
-import org.pangrova.indexing.evaluation.IndexEvaluationService;
 import org.pangrova.indexing.build.IndexBuildMetrics;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
@@ -61,7 +60,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Bootstraps all indexing subsystem components in dependency order.
  *
  * <p>Initialization: IndexEngineRegistry → IndexCache → IndexStorageManager →
- * IndexBuildCoordinator → IndexEvaluationService → IndexSplitFilter →
+ * IndexBuildCoordinator → IndexSplitFilter →
  * StuckBuildRecovery → GC → ConsistencyChecker → DDL executor registration.</p>
  *
  * <p>The coordinator performs L0 (min/max metadata) and L1 (native connector)
@@ -84,7 +83,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     private IndexCache indexCache;
     private IndexStorageManager storageManager;
     private IndexBuildCoordinator buildCoordinator;
-    private IndexEvaluationService evaluationService;
     private IndexSplitFilter splitFilter;
     private IndexCommitHandler commitHandler;
     private IndexGarbageCollector garbageCollector;
@@ -305,20 +303,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 config, engineRegistry, storageManager, serializer,
                 buildClaims, generationChecker, scalarSnapshotPins, null);
         buildCoordinator = new IndexBuildCoordinator(buildDeps, buildMetrics, metadataStore);
-
-        // F-IDX-BREAKER: back the breaker with the shared metadata store so a
-        // tripped circuit is observed cluster-wide (multi-coordinator Active-Active),
-        // not just locally. Degrades to empty state when the metadata store is not
-        // JDBC-backed (default interface methods), matching prior noOp behaviour.
-        int circuitFailureThreshold = config.runtime().eval().circuitFailureThreshold();
-        java.time.Duration circuitOpenDuration =
-                java.time.Duration.ofSeconds(config.runtime().eval().circuitOpenDurationSeconds());
-        var breakerStateStore = new org.pangrova.coordinator.indexing.MetadataBreakerStateStore(
-                metadataStore, circuitFailureThreshold, circuitOpenDuration);
-        var circuitBreaker = new org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker(
-                circuitFailureThreshold, circuitOpenDuration, breakerStateStore);
-        evaluationService = new IndexEvaluationService(
-                engineRegistry, indexCache, storageManager, serializer, circuitBreaker);
 
         var evalConfig = new IndexEvalConfig(
                 evalMetrics, config.evalTimeoutMs(), config.evalParallelism());
