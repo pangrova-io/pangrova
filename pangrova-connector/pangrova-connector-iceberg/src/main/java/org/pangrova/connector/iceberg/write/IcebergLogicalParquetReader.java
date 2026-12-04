@@ -28,7 +28,7 @@ public final class IcebergLogicalParquetReader {
             throw new IllegalStateException("Logical row proof position delete exceeds file rows");
         }
         long[] count = {0};
-        long actual = IcebergCompactionExecutor.scanSurvivingRows(table, table.schema(), task, deleted,
+        long actual = IcebergCompactionExecutor.scanSurvivingRows(table, table.schema(), task, deleted::contains,
                 (record, position) -> {
                     if (++count[0] > file.recordCount() - deleted.size()) {
                         throw new IllegalStateException("Logical row proof exceeded complete file row count");

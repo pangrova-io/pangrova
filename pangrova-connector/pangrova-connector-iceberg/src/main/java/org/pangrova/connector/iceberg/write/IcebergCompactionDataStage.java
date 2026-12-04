@@ -188,7 +188,7 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
 
     private static void scan(Table table, FileScanTask task, IcebergRollingDataFiles output, Runnable requireActive) {
         requireActive.run();
-        long rows = IcebergCompactionExecutor.scanSurvivingRows(table, table.schema(), task, Set.of(),
+        long rows = IcebergCompactionExecutor.scanSurvivingRows(table, table.schema(), task, ignored -> false,
                 (row, position) -> {
                     if ((position & (CHECK_ROWS - 1)) == 0) requireActive.run();
                     output.write(row);

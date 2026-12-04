@@ -17,13 +17,11 @@ import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
+import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
-import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.parquet.Parquet;
-import org.apache.iceberg.puffin.Puffin;
-import org.apache.iceberg.puffin.PuffinReader;
 import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,7 +31,6 @@ import org.apache.iceberg.expressions.Expressions;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -42,6 +39,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.function.LongPredicate;
 import java.util.function.ObjLongConsumer;
 
 /**
@@ -58,6 +56,7 @@ public final class IcebergCompactionExecutor {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergCompactionExecutor.class);
 
+    private static final LongPredicate NO_DELETES = position -> false;
     private static final Schema POS_DELETE_SCHEMA = new Schema(
             Types.NestedField.required(2147483546, "file_path", Types.StringType.get()),
             Types.NestedField.required(2147483545, "pos", Types.LongType.get()));
@@ -91,7 +90,7 @@ public final class IcebergCompactionExecutor {
             List<Record> rows = new ArrayList<>();
             for (FileScanTask task : group) {
                 requireActive.run();
-                rows.addAll(readSurvivingRows(table, table.schema(), task, Set.of()));
+                rows.addAll(readSurvivingRows(table, table.schema(), task, NO_DELETES));
             }
             if (!rows.isEmpty()) {
                 requireActive.run();
@@ -354,15 +353,15 @@ public final class IcebergCompactionExecutor {
                                      Set<DataFile> oldDataFiles,
                                      Set<DeleteFile> oldDeleteFiles,
                                      Set<DataFile> newDataFiles) {
-        if (isPlainStreamingGroup(table, group)) {
-            rewritePlainStreamingGroup(table, group, targetFileSizeBytes, oldDataFiles, newDataFiles);
+        if (isStreamingGroup(table, group)) {
+            rewriteStreamingGroup(table, group, targetFileSizeBytes, oldDataFiles, oldDeleteFiles, newDataFiles);
             return;
         }
         Schema schema = table.schema();
         List<Record> rows = new ArrayList<>();
         for (FileScanTask task : group.fileScanTasks()) {
             rejectEqualityDeletes(task);
-            Set<Long> deletedPositions = collectDeletedPositions(table, task);
+            var deletedPositions = deletedPositions(table, task);
             rows.addAll(readSurvivingRows(table, schema, task, deletedPositions));
             oldDataFiles.add(task.file());
             task.deletes().forEach(oldDeleteFiles::add);
@@ -376,28 +375,29 @@ public final class IcebergCompactionExecutor {
                 sample.file().partition(), rows, targetFileSizeBytes));
     }
 
-    /** Only full-file, unsorted Parquet groups without attached deletes use the row-streamed path. */
-    private static boolean isPlainStreamingGroup(Table table, RewriteFileGroup group) {
+    /** Full-file unsorted Parquet groups need no row buffering, including when they have position deletes. */
+    private static boolean isStreamingGroup(Table table, RewriteFileGroup group) {
         return (table.sortOrder() == null || table.sortOrder().isUnsorted())
-                && group.fileScanTasks().stream().allMatch(task -> task.deletes().isEmpty()
-                        && task.file().format() == FileFormat.PARQUET && task.start() == 0
-                        && task.length() == task.file().fileSizeInBytes());
+                && group.fileScanTasks().stream().allMatch(task -> task.file().format() == FileFormat.PARQUET
+                        && task.start() == 0 && task.length() == task.file().fileSizeInBytes());
     }
 
     /** Keeps one rolling SDK writer and no whole-group row list. The existing REPLACE decision is unchanged. */
-    private static void rewritePlainStreamingGroup(Table table, RewriteFileGroup group, long targetFileSizeBytes,
-            Set<DataFile> oldDataFiles, Set<DataFile> newDataFiles) {
+    private static void rewriteStreamingGroup(Table table, RewriteFileGroup group, long targetFileSizeBytes,
+            Set<DataFile> oldDataFiles, Set<DeleteFile> oldDeleteFiles, Set<DataFile> newDataFiles) {
         var sample = group.fileScanTasks().get(0);
         var schema = table.schema();
         try (var output = new IcebergRollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
                 targetFileSizeBytes, SortOrder.unsorted(), "")) {
             for (var task : group.fileScanTasks()) {
-                long rows = scanSurvivingRows(table, schema, task, Set.of(),
+                rejectEqualityDeletes(task);
+                long rows = scanSurvivingRows(table, schema, task, deletedPositions(table, task),
                         (row, position) -> output.write(row), true);
                 if (rows != task.file().recordCount()) {
-                    throw new IllegalStateException("Plain compaction scan differs from its original file row count");
+                    throw new IllegalStateException("Compaction scan differs from its original file row count");
                 }
                 oldDataFiles.add(task.file());
+                oldDeleteFiles.addAll(task.deletes());
             }
             newDataFiles.addAll(output.finish());
         } catch (IOException failure) {
@@ -418,7 +418,7 @@ public final class IcebergCompactionExecutor {
     private static DataFile rewriteTask(Table table, FileScanTask task) {
         Schema schema = table.schema();
         rejectEqualityDeletes(task);
-        Set<Long> deletedPositions = collectDeletedPositions(table, task);
+        var deletedPositions = deletedPositions(table, task);
         List<Record> surviving = readSurvivingRows(table, schema, task, deletedPositions);
 
         if (surviving.isEmpty()) {
@@ -484,69 +484,22 @@ public final class IcebergCompactionExecutor {
         return 0;
     }
 
-    static Set<Long> collectDeletedPositions(Table table, FileScanTask task) {
-        Set<Long> positions = new HashSet<>();
-        String dataFilePath = task.file().path().toString();
-
-        for (DeleteFile deleteFile : task.deletes()) {
-            if (deleteFile.format() == FileFormat.PUFFIN) {
-                readDvPositions(table, deleteFile, positions);
-            } else {
-                readPositionDeletePositions(table, deleteFile, dataFilePath, positions);
-            }
-        }
-        return positions;
-    }
-
-    private static void readDvPositions(
-            Table table, DeleteFile dvFile, Set<Long> positions) {
-        try (PuffinReader reader = Puffin
-                .read(table.io().newInputFile(dvFile.path().toString()))
-                .build()) {
-
-            var blobs = reader.fileMetadata().blobs();
-            if (blobs.isEmpty()) {
-                return;
-            }
-
-            for (var blobMeta : blobs) {
-                for (var pair : reader.readAll(List.of(blobMeta))) {
-                    ByteBuffer blobData = pair.second();
-                    byte[] bytes = toByteArray(blobData);
-                    PositionDeleteIndex index =
-                            PositionDeleteIndex.deserialize(bytes, dvFile);
-                    index.forEach(pos -> positions.add(pos));
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read deletion vector: " + dvFile.path(), e);
-        }
-    }
-
-    private static byte[] toByteArray(ByteBuffer buffer) {
-        byte[] bytes = new byte[buffer.remaining()];
-        buffer.get(bytes);
-        return bytes;
-    }
-
-    private static void readPositionDeletePositions(
-            Table table, DeleteFile deleteFile, String dataFilePath,
-            Set<Long> positions) {
-        readPositionDeletePositions(table, deleteFile, dataFilePath, positions, false);
+    /** Retain the SDK's position bitmap and read only the DV range belonging to this data file. */
+    static LongPredicate deletedPositions(Table table, FileScanTask task) {
+        return IcebergPositionDeletes.load(table, task)::isDeleted;
     }
 
     static Set<Long> collectExactPositionDeletes(Table table, FileScanTask task) {
         Set<Long> positions = new HashSet<>();
         for (DeleteFile file : task.deletes()) {
-            readPositionDeletePositions(table, file, task.file().path().toString(), positions, true);
+            readPositionDeletePositions(table, file, task.file().path().toString(), positions);
         }
         return positions;
     }
 
     private static void readPositionDeletePositions(
             Table table, DeleteFile deleteFile, String dataFilePath,
-            Set<Long> positions, boolean exact) {
+            Set<Long> positions) {
         long count = 0;
         try (CloseableIterable<Record> reader = Parquet
                 .read(table.io().newInputFile(deleteFile.path().toString()))
@@ -559,8 +512,8 @@ public final class IcebergCompactionExecutor {
                 // Position delete records: field 0 = file_path, field 1 = pos
                 Object pathObj = record.get(0, Object.class);
                 Object posObj = record.get(1, Object.class);
-                if (exact && (++count > deleteFile.recordCount() || pathObj == null
-                        || !(posObj instanceof Long position) || position < 0)) {
+                if (++count > deleteFile.recordCount() || pathObj == null
+                        || !(posObj instanceof Long position) || position < 0) {
                     throw new IllegalStateException("Position-delete record lacks complete row evidence");
                 }
                 if (pathObj != null && posObj != null
@@ -568,7 +521,7 @@ public final class IcebergCompactionExecutor {
                     positions.add(((Number) posObj).longValue());
                 }
             }
-            if (exact && count != deleteFile.recordCount()) {
+            if (count != deleteFile.recordCount()) {
                 throw new IllegalStateException("Position-delete record count differs from exact file evidence");
             }
         } catch (IOException e) {
@@ -579,19 +532,19 @@ public final class IcebergCompactionExecutor {
 
     private static List<Record> readSurvivingRows(
             Table table, Schema schema, FileScanTask task,
-            Set<Long> deletedPositions) {
+            LongPredicate deletedPositions) {
         List<Record> surviving = new ArrayList<>();
         forEachSurvivingRow(table, schema, task, deletedPositions, (row, position) -> surviving.add(row));
         return surviving;
     }
 
     static void forEachSurvivingRow(Table table, Schema schema, FileScanTask task,
-            Set<Long> deletedPositions, ObjLongConsumer<Record> consumer) {
+            LongPredicate deletedPositions, ObjLongConsumer<Record> consumer) {
         scanSurvivingRows(table, schema, task, deletedPositions, consumer, false);
     }
 
     static long scanSurvivingRows(Table table, Schema schema, FileScanTask task,
-            Set<Long> deletedPositions, ObjLongConsumer<Record> consumer, boolean exact) {
+            LongPredicate deletedPositions, ObjLongConsumer<Record> consumer, boolean exact) {
         try (CloseableIterable<Record> reader = Parquet
                 .read(table.io().newInputFile(task.file().path().toString()))
                 .project(schema)
@@ -604,7 +557,7 @@ public final class IcebergCompactionExecutor {
                 if (exact && position >= task.file().recordCount()) {
                     throw new IllegalStateException("Logical scan exceeded exact physical file row count");
                 }
-                if (!deletedPositions.contains(position)) {
+                if (!deletedPositions.test(position)) {
                     consumer.accept(row, position);
                 }
                 position++;

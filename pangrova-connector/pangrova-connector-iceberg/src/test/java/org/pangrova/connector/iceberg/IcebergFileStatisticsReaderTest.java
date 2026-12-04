@@ -95,6 +95,36 @@ class IcebergFileStatisticsReaderTest {
     }
 
     @Test
+    void liveRowCountUsesOnlyTheReferencedVectorInASharedPuffin() throws IOException {
+        Table table = createV3Table("stats_shared_puffin");
+        String small = writeDataFile(table, 4);
+        String large = writeDataFile(table, 9);
+        var factory = org.apache.iceberg.io.OutputFileFactory.builderFor(table, 0, 0)
+                .format(org.apache.iceberg.FileFormat.PUFFIN).build();
+        var writer = new org.apache.iceberg.deletes.BaseDVFileWriter(factory, ignored -> null);
+        try (writer) {
+            writer.delete(small, 0L, table.spec(), null);
+            writer.delete(large, 1L, table.spec(), null);
+            writer.delete(large, 2L, table.spec(), null);
+        }
+        var vectors = writer.result().deleteFiles();
+        assertThat(vectors).hasSize(2);
+        assertThat(vectors.get(0).location()).isEqualTo(vectors.get(1).location());
+        assertThat(vectors.get(0).contentOffset()).isNotEqualTo(vectors.get(1).contentOffset());
+        var delta = table.newRowDelta();
+        vectors.forEach(delta::addDeletes);
+        delta.commit();
+        table.refresh();
+
+        var counts = new java.util.HashMap<String, Long>();
+        try (var tasks = table.newScan().planFiles()) {
+            tasks.forEach(task -> counts.put(task.file().location(),
+                    IcebergFileStatisticsReader.liveRowCount(table, task)));
+        }
+        assertThat(counts).isEqualTo(Map.of(small, 3L, large, 7L));
+    }
+
+    @Test
     void liveRowCount_neverNegative_evenIfAllRowsDeleted() {
         Table table = createV3Table("live_all_deleted");
         String dataFilePath = writeDataFile(table, 5);

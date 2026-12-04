@@ -1,34 +1,23 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.index.statistics.FileColumnStatistics;
+import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
-import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.data.Record;
-import org.apache.iceberg.data.parquet.GenericParquetReaders;
-import org.apache.iceberg.deletes.PositionDeleteIndex;
-import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.parquet.Parquet;
-import org.apache.iceberg.puffin.Puffin;
-import org.apache.iceberg.puffin.PuffinReader;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Builds per-file column statistics for L0 partition pruning, sourcing values
@@ -112,8 +101,7 @@ final class IcebergFileStatisticsReader {
             return UNKNOWN_ROW_COUNT;
         }
         try {
-            Set<Long> deleted = collectDeletedPositions(table, task);
-            long live = total - deleted.size();
+            long live = total - IcebergPositionDeletes.load(table, task).cardinality();
             return Math.max(live, 0L);
         } catch (RuntimeException e) {
             LOG.debug("event=live_row_count_unknown reason=delete_read_failed file={} error={}",
@@ -129,86 +117,6 @@ final class IcebergFileStatisticsReader {
             }
         }
         return false;
-    }
-
-    /**
-     * Aggregates unique deleted row positions across all delete files associated
-     * with the given scan task, including v3 Puffin deletion vectors and v2
-     * positional delete Parquet files.
-     *
-     * <p>Callers must screen equality deletes first: they reference values, not
-     * positions, so they cannot be represented in this position set.</p>
-     */
-    private static Set<Long> collectDeletedPositions(Table table, FileScanTask task) {
-        Set<Long> positions = new HashSet<>();
-        String dataFilePath = task.file().path().toString();
-        for (DeleteFile deleteFile : task.deletes()) {
-            if (deleteFile.format() == FileFormat.PUFFIN) {
-                readDvPositions(table, deleteFile, positions);
-            } else if (deleteFile.content() == FileContent.POSITION_DELETES) {
-                readPositionDeletePositions(table, deleteFile, dataFilePath, positions);
-            } else {
-                throw new IllegalStateException(
-                        "Unsupported delete content " + deleteFile.content()
-                                + " for row-count statistics: " + deleteFile.path());
-            }
-        }
-        return positions;
-    }
-
-    private static void readDvPositions(
-            Table table, DeleteFile dvFile, Set<Long> positions) {
-        try (PuffinReader reader = Puffin
-                .read(table.io().newInputFile(dvFile.path().toString()))
-                .build()) {
-            var blobs = reader.fileMetadata().blobs();
-            if (blobs.isEmpty()) {
-                return;
-            }
-            for (var blobMeta : blobs) {
-                for (var pair : reader.readAll(List.of(blobMeta))) {
-                    ByteBuffer blobData = pair.second();
-                    byte[] bytes = toByteArray(blobData);
-                    PositionDeleteIndex index =
-                            PositionDeleteIndex.deserialize(bytes, dvFile);
-                    index.forEach(positions::add);
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read deletion vector for stats: " + dvFile.path(), e);
-        }
-    }
-
-    private static byte[] toByteArray(ByteBuffer buffer) {
-        byte[] bytes = new byte[buffer.remaining()];
-        buffer.get(bytes);
-        return bytes;
-    }
-
-    private static final Schema POS_DELETE_SCHEMA = new Schema(
-            Types.NestedField.required(2147483546, "file_path", Types.StringType.get()),
-            Types.NestedField.required(2147483545, "pos", Types.LongType.get()));
-
-    private static void readPositionDeletePositions(
-            Table table, DeleteFile deleteFile, String dataFilePath, Set<Long> positions) {
-        try (CloseableIterable<Record> reader = Parquet
-                .read(table.io().newInputFile(deleteFile.path().toString()))
-                .project(POS_DELETE_SCHEMA)
-                .createReaderFunc(fs -> GenericParquetReaders.buildReader(POS_DELETE_SCHEMA, fs))
-                .build()) {
-            for (Record record : reader) {
-                Object pathObj = record.get(0, Object.class);
-                Object posObj = record.get(1, Object.class);
-                if (pathObj != null && posObj != null
-                        && pathObj.toString().equals(dataFilePath)) {
-                    positions.add(((Number) posObj).longValue());
-                }
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read position delete file for stats: " + deleteFile.path(), e);
-        }
     }
 
     private static List<FileColumnStatistics> extractColumnStatistics(

@@ -544,6 +544,35 @@ class IcebergCompactionExecutorTest {
     }
 
     @Test
+    void compactReadsOnlyTheDeletionVectorForEachFileInASharedPuffin() throws IOException {
+        Table table = createV3Table("shared_puffin_compact");
+        writeDataFile(table, 4);
+        writeDataFile(table, 4);
+        var paths = findAllDataFilePaths(table);
+        var factory = org.apache.iceberg.io.OutputFileFactory.builderFor(table, 0, 0)
+                .format(org.apache.iceberg.FileFormat.PUFFIN).build();
+        var writer = new org.apache.iceberg.deletes.BaseDVFileWriter(factory, ignored -> null);
+        try (writer) {
+            writer.delete(paths.get(0), 0L, table.spec(), null);
+            writer.delete(paths.get(1), 3L, table.spec(), null);
+        }
+        var vectors = writer.result().deleteFiles();
+        assertThat(vectors).hasSize(2);
+        assertThat(vectors.get(0).location()).isEqualTo(vectors.get(1).location());
+        assertThat(vectors.get(0).contentOffset()).isNotEqualTo(vectors.get(1).contentOffset());
+        commitDeletes(table, vectors);
+        long parent = table.currentSnapshot().snapshotId();
+
+        var summary = IcebergCompactionExecutor.compact(table);
+        assertThat(summary.filesCompacted()).isEqualTo(2);
+        assertThat(summary.deleteFilesRemoved()).isEqualTo(2);
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(parent);
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id"))
+                .containsExactlyInAnyOrder(0L, 1L, 1L, 2L, 2L, 3L);
+        assertThat(countDeleteFiles(table)).isZero();
+    }
+
+    @Test
     void compactMultipleDataFilesWithDvsCompactsAllAndTracksMetrics() {
         Table table = createV3Table("multi_file_dv_compact_test");
 
