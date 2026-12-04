@@ -5,7 +5,6 @@
 //! runtime knowledge. All Arrow data crosses the boundary as ArrowArray +
 //! ArrowSchema structs (zero-copy when possible).
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
@@ -1846,6 +1845,7 @@ mod tests {
         GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOpts,
         PutResult,
     };
+    use std::collections::HashMap;
     use std::path::PathBuf;
 
     struct TempDataset(PathBuf);
